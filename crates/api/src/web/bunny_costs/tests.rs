@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse as _, Response},
 };
 use chrono::TimeZone as _;
@@ -21,6 +21,8 @@ const MC: &str = "Placeholder-App-MiXeD";
 const CORE: &str = "PLACEHOLDER-CORE-DB";
 const GUILD: &str = "PLACEHOLDER-GUILD-DB";
 const STORAGE: &str = "0000";
+const CDN_ZONE: &str = "000042"; // Synthetic, positive pull zone ID.
+const CDN_STATS: &str = include_str!("fixtures/cdn_statistics.json");
 
 fn instant() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 17, 12, 30, 0).unwrap()
@@ -42,6 +44,15 @@ fn config() -> Config {
     })
 }
 
+fn cdn_config(pricing: Option<&str>) -> Config {
+    Config::load(|name| match name {
+        "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(KEY.into()),
+        "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(CDN_ZONE.into()),
+        "JMODGUARD_BUNNY_CDN_PRICING" => pricing.map(str::to_owned),
+        _ => None,
+    })
+}
+
 #[derive(Default)]
 struct MockData {
     status: Option<StatusCode>,
@@ -52,6 +63,7 @@ struct MockData {
     allocated_volume_gb: Option<f64>,
     traffic: Option<Value>,
     storage: Option<BTreeMap<NaiveDate, u64>>,
+    cdn_stats: Option<Value>,
 }
 
 struct Mock {
@@ -87,11 +99,13 @@ impl Mock {
 
 async fn mock_reply(
     State(state): State<Arc<Mutex<MockData>>>,
+    method: Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    assert_eq!(method, Method::GET);
     assert_eq!(headers.get("accesskey").unwrap(), KEY);
-    let (status, delay, charts, monthly_cost, allocated_volume_gb, traffic, storage) = {
+    let (status, delay, charts, monthly_cost, allocated_volume_gb, traffic, storage, cdn_stats) = {
         let mut state = state.lock().unwrap();
         state.requests.push(uri.clone());
         (
@@ -102,6 +116,7 @@ async fn mock_reply(
             state.allocated_volume_gb,
             state.traffic.clone(),
             state.storage.clone(),
+            state.cdn_stats.clone(),
         )
     };
     tokio::time::sleep(delay).await;
@@ -110,6 +125,12 @@ async fn mock_reply(
     }
     let date = "2026-11-17T00:00:00Z";
     let body = match uri.path() {
+        "/statistics" => cdn_stats.unwrap_or_else(|| {
+            let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
+            stats["unusedKey"] = json!(KEY);
+            stats["unusedZone"] = json!(CDN_ZONE);
+            stats
+        }),
         path if path == format!("/mc/apps/{MC}/summary") => {
             let mut summary = json!({"monthlyCost": monthly_cost, "unused": KEY, "unusedId": MC});
             if let Some(gb) = allocated_volume_gb {
@@ -169,6 +190,8 @@ fn unset_and_partial_config_only_enable_complete_pairs() {
     for (variable, value) in [
         ("JMODGUARD_BUNNY_MC_APP_ID", MC),
         ("JMODGUARD_BUNNY_MC_STATS_KEY", KEY),
+        ("JMODGUARD_BUNNY_CDN_STATS_KEY", KEY),
+        ("JMODGUARD_BUNNY_PULL_ZONE_ID", CDN_ZONE),
     ] {
         let cfg = Config::load(|name| (name == variable).then(|| value.to_owned()));
         assert!(cfg.sources.is_empty());
@@ -195,6 +218,95 @@ fn unset_and_partial_config_only_enable_complete_pairs() {
     assert!(!view.to_string().contains(KEY));
     assert!(!view.to_string().contains(GUILD));
     assert!(!view.to_string().contains(MC));
+
+    let out_of_range = "9".repeat(21);
+    for zone in ["", "-1", "0", " 42", "placeholder-zone", &out_of_range] {
+        let cfg = Config::load(|name| match name {
+            "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(KEY.into()),
+            "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(zone.into()),
+            _ => None,
+        });
+        assert!(cfg.sources.is_empty());
+    }
+    let cfg = Config::load(|name| match name {
+        "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(" ".into()),
+        "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(CDN_ZONE.into()),
+        _ => None,
+    });
+    assert!(cfg.sources.is_empty());
+}
+
+#[tokio::test]
+async fn cdn_statistics_use_the_exact_scoped_query_and_price_total_bandwidth() {
+    let mock = Mock::start().await;
+    let client = mock.client(Duration::from_secs(2));
+    let cfg = cdn_config(Some("standard"));
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let window = Window {
+        month,
+        from: midnight(month),
+        to: now,
+    };
+    let data = collect(&client, &cfg.sources[0], window, false)
+        .await
+        .unwrap();
+    let usage = data.cdn.unwrap().usage;
+    assert_eq!(usage.bandwidth_bytes, 12_500_000_000);
+    assert_eq!(usage.requests, 3200);
+    assert_eq!(usage.cache_hit_rate, 72.5);
+    assert_eq!(usage.origin_bytes, 3_400_000_000);
+    assert_eq!(usage.origin_response_ms, 38);
+    assert_eq!(usage.errors, [Some(5.0), Some(7.0), Some(0.0)]);
+    assert_eq!(usage.bandwidth.len(), 2, "discard out-of-window dates");
+    assert_eq!(usage.bandwidth[&month], 4_500_000_000.0);
+    assert_eq!(usage.requests_served[&now.date_naive()], 2200.0);
+    assert_eq!(usage.cache_hit[&month], 70.0);
+    assert_eq!(usage.origin_traffic[&now.date_naive()], 3_400_000_000.0);
+    assert_eq!(usage.origin_response[&now.date_naive()], 38.0);
+    assert_eq!(usage.error_charts[1][&now.date_naive()], 7.0);
+    assert_eq!(
+        usage.top_countries,
+        [
+            ("SE", 3_500_000_000),
+            ("US", 3_000_000_000),
+            ("JP", 1_000_000_000),
+            ("GB", 900_000_000),
+            ("CA", 800_000_000)
+        ]
+        .map(|(code, bytes)| (code.to_owned(), bytes))
+    );
+    // 12.5 decimal GB x $0.01, extrapolated over the 30-day UTC month.
+    assert_eq!(data.month_to_date, Some(0.125));
+    assert!((data.projection.unwrap() - 0.125 * 30.0 / (16.0 + 12.5 / 24.0)).abs() < 1e-12);
+
+    let mut idle: Value = serde_json::from_str(CDN_STATS).unwrap();
+    idle["TotalBandwidthUsed"] = json!(0);
+    idle["Error5xxChart"] = Value::Null;
+    mock.state.lock().unwrap().cdn_stats = Some(idle);
+    let data = collect(&client, &cfg.sources[0], window, false)
+        .await
+        .unwrap();
+    assert_eq!(data.month_to_date, Some(0.0));
+    assert_eq!(data.cdn.unwrap().usage.errors[2], None);
+
+    let requests = &mock.state.lock().unwrap().requests;
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.path(), "/statistics");
+        assert_eq!(
+            request.query().unwrap(),
+            concat!(
+                "pullZone={ZONE}&dateFrom=2026-11-01T00%3A00%3A00.000Z",
+                "&dateTo=2026-11-17T12%3A29%3A59.999Z",
+                "&loadBandwidthUsed=true&loadUserBalanceHistory=false",
+                "&loadOriginResponseTimes=true&loadOriginTraffic=true",
+                "&loadRequestsServed=true&loadOriginShieldBandwidth=true",
+                "&loadGeographicTrafficDistribution=true&loadErrors=true"
+            )
+            .replace("{ZONE}", CDN_ZONE),
+        );
+    }
 }
 
 #[tokio::test]
@@ -226,6 +338,7 @@ async fn allowed_routes_keep_identifier_case_and_send_required_query_windows() {
                 let expected = 0.01 * 30.0 / (16.0 + 12.5 / 24.0);
                 assert!((result.projection.unwrap() - expected).abs() < 1e-10);
             }
+            Service::Cdn => unreachable!("CDN has a separate scoped configuration"),
         }
     }
 
@@ -675,6 +788,200 @@ impl Drop for DbFile {
         }
         jmodguard::tenant::remove_sidecars(&self.0);
     }
+}
+
+#[tokio::test]
+async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure() {
+    use super::super::resources::tests::owner_response_at;
+
+    let file = DbFile(std::env::temp_dir().join(format!("bunny_cdn_{}.db", rand::random::<u64>())));
+    let mut api_cfg = ApiProcessConfig::default();
+    api_cfg.db.path = file.0.clone();
+    api_cfg.bot.owner_id = 99;
+    let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+    let cfg = cdn_config(Some("standard"));
+    let source = &cfg.sources[0];
+    app.bunny_costs.enable(&cfg);
+    let mock = Mock::start().await;
+    let now = instant();
+    let later = now + Duration::from_hours(7);
+    let mut feed = Feed::default();
+    let log = Log::default();
+    let output = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || output.clone())
+        .finish();
+    let assert_clean = |text: &str| {
+        for forbidden in [
+            KEY,
+            CDN_ZONE,
+            "UserBalanceHistoryChart",
+            "87654.321",
+            "Example City",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "sensitive field crossed its boundary"
+            );
+        }
+    };
+    async {
+        let client = mock.client(Duration::from_secs(2));
+        mock.state.lock().unwrap().status = Some(StatusCode::FORBIDDEN);
+        assert_eq!(
+            refresh(&app, &client, source, &mut feed, now).await,
+            Err(Failure::Http(403))
+        );
+        let unavailable = owner_response_at(&app, now).await;
+        assert_eq!(unavailable["provider"]["cdn"]["status"], "unavailable");
+        assert_eq!(unavailable["provider"]["cdn"]["configured_resources"], 1);
+        assert!(unavailable["provider"]["cdn"]["last_updated_secs"].is_null());
+        assert!(unavailable["provider"].get("cdn_usage").is_none());
+
+        mock.state.lock().unwrap().status = None;
+        refresh(&app, &client, source, &mut feed, now)
+            .await
+            .unwrap();
+        let previous = backfill_windows(Service::Cdn, now)[0];
+        let historical = collect(&client, source, previous, true).await.unwrap();
+        save(
+            &app,
+            source,
+            &mut feed,
+            previous.month,
+            now.timestamp(),
+            historical,
+        )
+        .await
+        .unwrap();
+        let stored: String = app
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                "SELECT json_group_array(json(data)) FROM bunny_cost_snapshots WHERE service=?1",
+                params![Service::Cdn.name()],
+                |row| Ok(row.get(0)?),
+            )
+            })
+            .await
+            .unwrap();
+        assert_clean(&stored);
+        let stored: Vec<BunnyCostSnapshot> = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|row| row.data.cdn.is_some()));
+        assert!(
+            stored
+                .iter()
+                .all(|row| row.data.month_to_date == Some(0.125))
+        );
+
+        {
+            let cache = app.bunny_costs.0.read().unwrap();
+            let cached = &cache.as_ref().unwrap()[&Service::Cdn].months;
+            assert_eq!(cached.len(), 2);
+            assert_clean(&serde_json::to_string(cached).unwrap());
+        }
+        let available = owner_response_at(&app, now).await;
+        assert_clean(&available.to_string());
+        let provider = &available["provider"];
+        assert_eq!(provider["cdn"]["status"], "available");
+        assert_eq!(provider["cdn"]["month_to_date_usd"], 0.125);
+        assert_eq!(provider["cdn"]["last_updated_secs"], now.timestamp());
+        assert_eq!(provider["cdn_usage"]["requests"], 3200);
+        assert_eq!(provider["history"][0]["cdn"]["usd"], 0.125);
+        assert_eq!(provider["history"][0]["cdn"]["partial"], false);
+
+        for (status, delay, expected) in [
+            (StatusCode::FORBIDDEN, Duration::ZERO, Failure::Http(403)),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Duration::ZERO,
+                Failure::Http(503),
+            ),
+            (StatusCode::OK, Duration::from_secs(1), Failure::Timeout),
+        ] {
+            {
+                let mut state = mock.state.lock().unwrap();
+                state.status = Some(status);
+                state.delay = delay;
+            }
+            let short = mock.client(if expected == Failure::Timeout {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(2)
+            });
+            assert_eq!(
+                refresh(&app, &short, source, &mut feed, later).await,
+                Err(expected)
+            );
+            let stale = owner_response_at(&app, later).await;
+            assert_clean(&stale.to_string());
+            let stale = &stale["provider"];
+            assert_eq!(stale["cdn"]["status"], "unavailable");
+            assert_eq!(stale["cdn"]["last_updated_secs"], now.timestamp());
+            assert_eq!(stale["cdn"]["month_to_date_usd"], 0.125);
+            assert_eq!(stale["cdn_usage"], provider["cdn_usage"]);
+            assert_eq!(stale["history"], provider["history"]);
+        }
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_clean(&logs);
+    assert!(!logs.contains("pullZone="));
+    assert!(!logs.contains("reflected request"));
+    for failure in ["Http(403)", "Http(503)", "Timeout"] {
+        assert!(logs.contains(failure));
+    }
+
+    // A restart with missing or unsupported pricing reuses the saved usage
+    // and observation time, but suppresses the cached Standard estimates.
+    let client = mock.client(Duration::from_secs(2));
+    for pricing in [None, Some("volume")] {
+        let cfg = cdn_config(pricing);
+        let source = &cfg.sources[0];
+        app.bunny_costs.enable(&cfg);
+        let mut feed = Feed::default();
+        refresh(&app, &client, source, &mut feed, now)
+            .await
+            .unwrap();
+        let report = owner_response_at(&app, now).await;
+        let provider = &report["provider"];
+        assert_eq!(provider["cdn"]["status"], "available");
+        assert!(provider["cdn"]["month_to_date_usd"].is_null());
+        assert!(provider["cdn"]["projected_usd"].is_null());
+        assert_eq!(provider["cdn"]["last_updated_secs"], now.timestamp());
+        assert_eq!(provider["cdn_usage"]["requests"], 3200);
+        assert!(provider["history"].as_array().unwrap().is_empty());
+    }
+
+    // A successful refresh without pricing still commits usage through the
+    // bot writer, including when it replaces an earlier priced snapshot.
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.status = None;
+        state.delay = Duration::ZERO;
+    }
+    let cfg = cdn_config(None);
+    let source = &cfg.sources[0];
+    app.bunny_costs.enable(&cfg);
+    refresh(&app, &client, source, &mut Feed::default(), later)
+        .await
+        .unwrap();
+    let month = month_start(now.date_naive());
+    let stored = db::bunny_cost_snapshots(&app.db, source.service, source.digest(), month, month)
+        .await
+        .unwrap();
+    let [stored] = stored.as_slice() else {
+        panic!("expected one current CDN snapshot");
+    };
+    assert_eq!(stored.fetched_at, later.timestamp());
+    assert!(stored.data.month_to_date.is_none());
+    assert!(stored.data.projection.is_none());
+    assert_eq!(stored.data.cdn.as_ref().unwrap().usage.requests, 3200);
 }
 
 #[tokio::test]

@@ -79,12 +79,17 @@ keys restricted to the listed resources. Example values are placeholders.
 | `JMODGUARD_BUNNY_DB_CORE_ID` | `<CORE-DB-ID>` | Core database ID, as issued by Bunny |
 | `JMODGUARD_BUNNY_DB_GUILD_ID` | `<GUILD-DB-ID>` | Guild database ID, as issued by Bunny |
 | `JMODGUARD_BUNNY_STORAGE_ZONE_ID` | `<storage-zone-id>` | Storage zone ID |
+| `JMODGUARD_BUNNY_CDN_STATS_KEY` | `<cdn-stats-key>` | Key with `PullZone.Statistics` restricted to the configured pull zone |
+| `JMODGUARD_BUNNY_PULL_ZONE_ID` | `<pull-zone-id>` | Positive numeric CDN pull zone ID |
+| `JMODGUARD_BUNNY_CDN_PRICING` | `standard` | Optional. Set to `standard` only if the zone uses Standard Network pricing for the usage being reported. |
 
 Set a matching key and ID for each service you want to see. Either database
 ID can be used by itself. Copy uppercase database IDs as issued. The API
 does not trim or change ID case. The Bunny panel appears only when the API can
-start a collector for at least one valid key-and-ID pair. Scoped keys cannot
-read CDN statistics.
+start a collector for at least one valid key-and-ID pair. The CDN panel
+requires both CDN settings and a bot build that supports CDN snapshots on the
+authenticated writer link. The CDN collector requests only the configured
+zone's statistics and discards account balance history when parsing.
 
 Costs use UTC calendar months and USD. Bunny's app-summary `monthlyCost` is
 the authoritative Magic Containers projection. The month-to-date subtotal
@@ -136,11 +141,23 @@ taxes and credits. Storage projections extrapolate based on the fraction of the 
 elapsed. See [Storage pricing](https://bunny.net/docs/storage/pricing)
 and [Database pricing](https://bunny.net/database/#pricing).
 
+CDN usage includes daily bandwidth, requests, cache hit rate, origin traffic and
+response time, 3xx/4xx/5xx responses, and the top five edge countries by traffic.
+Without Standard Network confirmation, the panel still shows usage and omits CDN
+cost from current and historical subtotals. With `JMODGUARD_BUNNY_CDN_PRICING=standard`,
+the estimate uses total bandwidth in decimal GB and the lowest
+[Standard Network regional rate](https://bunny.net/pricing/cdn/), $0.01/GB
+for Europe and North America. The statistics endpoint does not provide a
+verified breakdown by billable region. The estimate is a lower bound at
+Standard list prices. The CDN projection extrapolates the estimate over the
+elapsed fraction of the UTC month.
+
 Successful figures refresh about every six hours. API failures keep the last
 successful same-month figures with their timestamp and trigger bounded retries.
-History groups daily estimates into monthly snapshots for each configured
-resource. It preserves collected days as missing days fill in. Backfill uses up
-to 365 days for Magic Containers and Storage and 180 days for Database.
+History groups collected data into monthly snapshots for each configured
+resource. It preserves collected coverage as missing days fill in. Backfill
+uses up to 365 days for Magic Containers, Storage and CDN, and 180 days for
+Database.
 The authenticated bot writer link must be configured to save snapshots. The
 backup for the core database includes this history.
 

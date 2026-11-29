@@ -483,9 +483,11 @@ estimates. The Magic Containers projection comes from Bunny's monthly summary.
 Its partial estimates cover CPU, RAM, egress, and allocated volumes when
 available. The CPU detail shows estimated average cores per pod for the latest
 closed hour, converted from the reported percentage of the standard allocation.
-The history marks incomplete months and keeps missing values
-separate from $0. Scoped Bunny keys leave CDN costs unavailable. The owner
-page reads snapshots and stays usable during a provider outage.
+The history shows a subtotal of known estimates, marks partial service costs,
+and keeps missing values separate from $0. A configured CDN pull zone adds
+month-to-date usage. Confirm Standard Network pricing to include its lower-bound
+cost estimate. The owner page reads snapshots and keeps the most recent
+same-month figures and timestamp during a provider outage.
 See [Bunny provider configuration](CONFIGURATION.md#bunny-provider-cost-estimates).
 
 Below are bot activity (Gateway events per minute and by type, logical Discord REST requests,
