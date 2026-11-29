@@ -103,6 +103,37 @@ assert.equal(config["bump-patch-for-minor-pre-major"], true);
 assert.deepEqual(Object.keys(config.packages), ["."]);
 assert.deepEqual(Object.keys(manifest), ["."]);
 assert.match(manifest["."], /^[0-9]+\.[0-9]+\.[0-9]+$/);
+// Release PRs must bump the workspace packages in Cargo.lock, or --locked CI fails.
+// Release Please runs every updater for a path (slashes trimmed here, globs
+// expanded), so allow exactly one Cargo.lock updater and no globs.
+// String entries use the generic updater on that path.
+const extraFiles = config.packages["."]["extra-files"];
+assert.ok(extraFiles.every((f) => !f.glob));
+const lockFiles = extraFiles.filter(
+  (f) => (typeof f === "string" ? f : f.path).replace(/^\/+|\/+$/g, "") === "Cargo.lock",
+);
+assert.equal(lockFiles.length, 1);
+const [lockFile] = lockFiles;
+assert.equal(lockFile.type, "toml");
+const names = [...lockFile.jsonpath.matchAll(/@\.name\.value === '([^']+)'/g)].map((m) => m[1]);
+assert.equal(
+  lockFile.jsonpath,
+  `$.package[?(${[...names].sort().map((n) => `@.name.value === '${n}'`).join(" || ")})].version`,
+);
+assert.ok(names.includes("jmodguard"));
+// The selector matches by name: each name must be one local entry at the release version.
+const lockEntries = fs.readFileSync("Cargo.lock", "utf8").split("\n[[package]]\n").slice(1)
+  .map((entry) => ({
+    name: entry.match(/^name = "([^"]+)"$/m)[1],
+    version: entry.match(/^version = "([^"]+)"$/m)[1],
+    local: !/^source = /m.test(entry),
+  }));
+for (const name of names) {
+  assert.deepEqual(
+    lockEntries.filter((p) => p.name === name),
+    [{ name, version: manifest["."], local: true }],
+  );
+}
 JS
 
 with_main
