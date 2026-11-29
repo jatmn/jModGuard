@@ -17,6 +17,11 @@
           "type": "toml",
           "path": "Cargo.toml",
           "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value === 'jmodguard' || @.name.value === 'jmodguard-api' || @.name.value === 'jmodguard-bot' || @.name.value === 'jmodguard-integration-tests' || @.name.value === 'jmodguard-runtime' || @.name.value === 'jmodguard-updater')].version"
         }
       ]
     }
