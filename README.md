@@ -30,9 +30,10 @@ jModGuard is a Discord moderation bot for server admins and mod teams, designed 
 
 The standard deployment runs the bot and API in private Magic Containers, stores data in Bunny Database, and serves the WebUI from Bunny Storage through Bunny CDN.
 
-1. [Create a Discord application](docs/SETUP.md#2-create-the-discord-application), invite the bot to your server, and configure Discord sign-in for the WebUI.
+1. [Create a Discord application](docs/SETUP.md#2-create-the-discord-application) and collect its bot token and OAuth credentials.
 2. Follow the [Bunny.net deployment guide](docs/DEPLOY-BUNNY.md) to set up the database, containers, and CDN. The bot initializes the database so the API can start serving the WebUI.
-3. Sign in to the WebUI and [set up your rules, commands, and log channels](docs/SETUP.md#9-recommended-first-time-configuration).
+3. [Configure the HTTPS OAuth redirect and invite the bot to your server](docs/DEPLOY-BUNNY.md#discord-application-required-for-bunny).
+4. Sign in to the WebUI and [set up your rules, commands, and log channels](docs/SETUP.md#9-recommended-first-time-configuration).
 
 ### Other deployments
 
