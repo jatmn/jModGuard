@@ -44,11 +44,14 @@ own HTML with HTTP 200 and that the stylesheet returns HTTP 200 with a
 Fill in the API’s [`[legal]` configuration](CONFIGURATION.md#public-legal-details)
 before publishing the policy URLs. Before acting on a deletion request, verify
 that the requester controls the Discord account the request is about and use
-that account’s Discord user ID. Review its live member-directory and message-snapshot data
-across the hosted guild stores.
+that account’s Discord user ID. Review its live member-directory entries, saved
+message snapshots, moderation cases and case history across the hosted guild stores.
 Coordinate the manual removal with the operator responsible for the bot’s
-guild-store writes so queued work and member sync are accounted for. Preserve
-moderation cases and their history. Confirm what was removed and what was
+guild-store writes so queued work and member sync are accounted for. Remove matching
+directory entries and snapshots. Remove the requester’s Discord IDs, message excerpts
+and other identifying data from cases and their history, including notes and evidence.
+Keep any remaining case record only if the server still needs it for moderation.
+Confirm what was removed and what was
 retained to the requester privately. The policy gives the initial response
 target and explains that later Discord events can recreate entries.
 
