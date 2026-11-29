@@ -104,14 +104,19 @@ assert.deepEqual(Object.keys(config.packages), ["."]);
 assert.deepEqual(Object.keys(manifest), ["."]);
 assert.match(manifest["."], /^[0-9]+\.[0-9]+\.[0-9]+$/);
 // Release PRs must bump every workspace package in Cargo.lock, or --locked CI fails.
-const stripComments = (toml) => toml.replace(/#.*$/gm, "");
-const membersArray = stripComments(fs.readFileSync("Cargo.toml", "utf8"))
-  .match(/^members\s*=\s*\[([^\]]*)\]/m)[1];
-const members = [...membersArray.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-const packageName = (dir) =>
-  stripComments(fs.readFileSync(`${dir}/Cargo.toml`, "utf8"))
-    .match(/^\[package\][^[]*?^name\s*=\s*"([^"]+)"/m)[1];
-const names = members.map(packageName).sort();
+// Cargo.lock lists every workspace member, explicit or path-enrolled, without a
+// `source`; the ones at the release version inherit it and need the same bump.
+const lockEntries = fs.readFileSync("Cargo.lock", "utf8").split("\n[[package]]\n").slice(1)
+  .map((entry) => ({
+    name: entry.match(/^name = "([^"]+)"$/m)[1],
+    version: entry.match(/^version = "([^"]+)"$/m)[1],
+    local: !/^source = /m.test(entry),
+  }));
+const names = lockEntries
+  .filter((p) => p.local && p.version === manifest["."]).map((p) => p.name).sort();
+assert.ok(names.includes("jmodguard"));
+// The selector matches by name, so no registry or git package may share one.
+assert.deepEqual(lockEntries.filter((p) => !p.local && names.includes(p.name)), []);
 const lockFile = config.packages["."]["extra-files"].find((f) => f.path === "Cargo.lock");
 assert.equal(lockFile?.type, "toml");
 assert.equal(
