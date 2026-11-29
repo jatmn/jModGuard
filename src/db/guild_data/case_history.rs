@@ -27,6 +27,8 @@ pub enum CaseHistoryBody {
         revision: String,
         description: String,
     },
+    /// A deletion request removed this entry's text.
+    Removed {},
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +40,9 @@ pub struct CaseHistoryData {
     pub actor_id: Option<i64>,
     pub recorded_at_ms: i64,
     pub body: CaseHistoryBody,
+    /// A deletion request removed the actor, who was the requester.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor_removed: bool,
 }
 
 /// Explicit trusted budgets; no new installation defaults are chosen here. Entry
@@ -110,6 +115,7 @@ fn validate(data: &CaseHistoryData, limits: CaseHistoryLimits) -> Result<()> {
             );
             [rule_id, revision, description]
         }
+        CaseHistoryBody::Removed {} => ["", "", ""],
     };
     let bytes = strings.into_iter().try_fold(0usize, |total, text| {
         total.checked_add(text.len()).ok_or(CaseError::Limit)
@@ -187,6 +193,7 @@ impl GuildDataStore {
             actor_id,
             recorded_at_ms: chrono::Utc::now().timestamp_millis().max(1),
             body: CaseHistoryBody::Note { text },
+            actor_removed: false,
         };
         self.append_history(
             scope,

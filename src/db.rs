@@ -66,6 +66,8 @@ pub mod guild_data;
 pub mod guild_stores;
 mod tenant_lifecycle;
 pub use tenant_lifecycle::*;
+mod user_erasure;
+pub use user_erasure::*;
 mod settings;
 pub use settings::*;
 mod control_apply;

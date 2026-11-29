@@ -1288,6 +1288,7 @@ impl EventHandler for Handler {
                 && let Some(enrollment) = crate::cases::capture(self.app(), guild_id.get()).await
             {
                 let data = crate::db::guild_data::CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: crate::db::guild_data::CaseSource::DiscordAudit { entry_id },
                     action: action.clone(),

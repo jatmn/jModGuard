@@ -23,6 +23,8 @@ const MEMBER_NAME_SCHEMA: &str =
     include_str!("../../migrations/guild/0022_member_name_sort_key.sql");
 const ONBOARDING_TRAP_SCHEMA: &str =
     include_str!("../../migrations/guild/0023_onboarding_trap.sql");
+const DELETION_REQUESTS_SCHEMA: &str =
+    include_str!("../../migrations/guild/0024_deletion_requests.sql");
 mod bunny_transfer;
 #[cfg(any(test, feature = "test-support"))]
 mod historical_schema;
@@ -38,6 +40,8 @@ mod cases;
 pub use cases::*;
 mod case_listing;
 pub use case_listing::*;
+mod deletion_requests;
+pub use deletion_requests::*;
 mod erasure;
 pub(crate) use erasure::ErasureProgress;
 mod snapshots;
@@ -365,6 +369,17 @@ fn verify_identity_version(
                 "trigger",
                 "guild_case_member_visibility_immutable guild_member_case_index_hide_private guild_server_names_clear_onboarding_observation",
             ),
+            (25, "table", "guild_deletion_requests guild_erasure_grants"),
+            (
+                25,
+                "index",
+                "guild_deletion_requests_state guild_deletion_requests_expiry",
+            ),
+            (
+                25,
+                "trigger",
+                "guild_deletion_request_insert guild_deletion_request_update guild_erasure_grant_insert",
+            ),
         ];
         let missing = |kind: &str, name: &str| {
             StoreCheckError::Schema(format!(
@@ -553,6 +568,9 @@ fn initialize_store(
                 tx.execute_batch_bounded(ONBOARDING_TRAP_SCHEMA, 1024 * 1024)?;
             }
         }
+        if version < 25 {
+            tx.execute_batch_bounded(DELETION_REQUESTS_SCHEMA, 1024 * 1024)?;
+        }
         tx.pragma_update(None, "user_version", VERSION)?;
         verify_identity(&tx, expected)?;
         return tx.commit();
@@ -570,6 +588,7 @@ fn initialize_store(
     tx.execute_batch_bounded(MEMBER_LIST_SCHEMA, 32_000_000)?;
     tx.execute_batch_bounded(MEMBER_NAME_SCHEMA, 1024 * 1024)?;
     tx.execute_batch_bounded(ONBOARDING_TRAP_SCHEMA, 1024 * 1024)?;
+    tx.execute_batch_bounded(DELETION_REQUESTS_SCHEMA, 1024 * 1024)?;
     tx.ensure_mutation_receipt()?;
     tx.execute_rows(
         "INSERT INTO store_identity(singleton,schema_family,store_id,dedicated_guild_id) VALUES(1,?1,?2,?3)",

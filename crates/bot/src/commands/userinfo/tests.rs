@@ -695,6 +695,7 @@ async fn load_case_lines_from_store_rejects_default_budget_oversize_payload() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),

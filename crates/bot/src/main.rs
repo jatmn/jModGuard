@@ -521,6 +521,30 @@ async fn main() -> Result<()> {
     {
         let app = Arc::clone(&app);
         tokio::spawn(async move {
+            let mut poll = IdlePoll::UserErasure.interval(poll_start, Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = shutdown_signal() => break,
+                    _ = poll.tick() => {
+                        if !app.activation.may_record() {
+                            continue;
+                        }
+                        let snapshots = Arc::clone(&app);
+                        let forget = move |guild: i64, author: i64| snapshots.snapshots.forget_author(guild, author);
+                        if let Err(error) = app.tenant.drive_user_erasures(&forget).await
+                            && !db::is_primary_outage(&error)
+                        {
+                            tracing::warn!("deletion requests deferred: {error:#}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
             let mut cursor = 0;
             let mut history_cursor = 0;
             let mut poll = IdlePoll::BanRecovery.interval(poll_start, Duration::from_secs(5));

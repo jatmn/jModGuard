@@ -254,6 +254,7 @@ async fn remote_store_identity_and_binding_survive_lost_commit_responses() {
     let case_id = CaseId::new();
     let limits = CaseLimits::default();
     let facts = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::DiscordAudit { entry_id: 123 },
         action: CaseAction::Ban,
@@ -434,6 +435,7 @@ async fn remote_store_identity_and_binding_survive_lost_commit_responses() {
     let history = CaseHistoryData {
         actor_id: None,
         recorded_at_ms: 1100,
+        actor_removed: false,
         body: CaseHistoryBody::Correction {
             outcome: Some(CaseOutcome::Succeeded),
             reason: None,
@@ -639,6 +641,7 @@ async fn remote_store_identity_and_binding_survive_lost_commit_responses() {
             .unwrap()
     );
     let alias_facts = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: app_source.clone(),
         ..facts.clone()
@@ -658,6 +661,7 @@ async fn remote_store_identity_and_binding_survive_lost_commit_responses() {
     );
     let live_case = CaseId::new();
     let live_facts = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::DiscordAudit { entry_id: 124 },
         ..facts.clone()
@@ -686,6 +690,7 @@ async fn remote_store_identity_and_binding_survive_lost_commit_responses() {
             scoped.clone(),
             late_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: late_source.clone(),
                 occurred_at_ms: 1_001,

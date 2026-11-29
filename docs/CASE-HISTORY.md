@@ -68,6 +68,10 @@ the case payload, in that same transaction. A history deletion failure rolls bac
 removal. A racing append either lands before removal and is deleted, or sees a removed
 parent and fails. The parent's minimal source replay marker survives; neither a new history
 ID nor a retried old ID can append to it. There is no separate entry-edit/delete operation.
+A [deletion request](DELETION-REQUESTS.md) is the one exception: under a
+transaction-scoped grant it replaces an entry's text with `{"removed":{}}`, or
+clears an actor who was the requester (`actor_removed`), keeping the entry ID and
+sequence.
 
 Closing membership denies history access immediately. `purge_closed_cases` also deletes
 each purged parent's history atomically. An [unsettled evidence object](CASE-EVIDENCE.md)
@@ -76,7 +80,7 @@ rows or bytes; cleanup work includes the admitted history for those cases. Per-c
 budgets bound normal admitted growth, but lowering them does not shrink existing cleanup
 work. An interrupted failed transaction leaves the parent and its history together.
 
-Guards prevent history updates, cross-scope/orphan insertions and INSERT OR REPLACE bypass,
+Guards prevent ungranted history updates, cross-scope/orphan insertions and INSERT OR REPLACE bypass,
 and refuse direct deletion while the parent is live and its membership active. They work
 without foreign-key or recursive-trigger settings. Database administrators can still replace
 schema; this is not a database privilege boundary. Live guild erasure and external evidence ownership are coordinated by

@@ -43,7 +43,7 @@ Use a new local SQLite path or an empty remote libSQL database, with matching bo
 binaries. Start the bot to initialize it, then the API. Core migration
 `0023_baseline.sql` creates the v0.2.0 schema and migrations 0024–0031 run after it.
 Guild stores start from `0016_baseline.sql` at schema version 17 and run migrations
-0017–0023 after it. Existing installations at or past those baseline versions
+0017–0024 after it. Existing installations at or past those baseline versions
 resume from their recorded version. For a recognized earlier database, upgrade
 to v0.2.0 first. Keep the family marker and version intact when upgrading.
 
@@ -119,8 +119,8 @@ across guilds ([MEMBERS.md](MEMBERS.md)).
 
 ## Separate guild-store family
 
-The `GuildDataStore` library initializes/verifies `jmodguard-guild-1`, version 24,
-using `migrations/guild/0016_baseline.sql` through `0023_onboarding_trap.sql`.
+The `GuildDataStore` library initializes/verifies `jmodguard-guild-1`, version 25,
+using `migrations/guild/0016_baseline.sql` through `0024_deletion_requests.sql`.
 The v0.2.0 baseline includes the version 16 payload format with optional immutable
 ban attempt tags, and the version 17 `guild_member_pending_rejoin_notes` table for
 durable member-rejoin log delivery.
@@ -137,12 +137,16 @@ Version 24 stores onboarding setup observations and private case visibility in
 separate columns, preserving legacy JSON payloads. For stores on schema 23, use
 matching bot and API images with the [paired upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery).
 The new bot migrates the stores before the matching API starts.
+Version 25 adds [deletion requests](DELETION-REQUESTS.md) and the
+transaction-scoped grants that let an erasure redact one person's data from
+cases, case history, evidence and unresolved audits. Existing rows are not
+changed. For stores on schema 24, use the same paired upgrade.
 Earlier binaries must not open stores that use a newer guild schema. This separate
 database holds identity, placement bindings, receipts, membership/log-channel
 settings, selected cases, history, sources, evidence ownership, Bunny transfer
 progress, tenant settings, bounded latest-message snapshots and the bounded
 [member directory](MEMBERS.md). Initialize verifies and upgrades a matching earlier
-store atomically at bot startup. Ordinary opens require version 24. See
+store atomically at bot startup. Ordinary opens require version 25. See
 [tenant runtime](TENANT-RUNTIME.md). Core is at migration 0031. Each opener refuses
 the other family. No records are moved by startup.
 Guild migration 0009 adds bounded latest-message snapshots with fixed 24-hour expiry

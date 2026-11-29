@@ -119,6 +119,11 @@ can bind on the existing placement. A placement already absent at cleanup also
 settles the job as superseded. A changed placement or an unconfirmed deletion
 defers the job through the write-fence path.
 
+Per-user [deletion requests](DELETION-REQUESTS.md) use a separate bounded bot
+task. It runs only for guilds with a core `user_erasure:<guild>` marker, holds
+the same per-guild lock, and redacts one account inside the active membership
+without closing it.
+
 ## Fresh installation
 
 Public installation is documented in [INSTALL.md](INSTALL.md). Owner-selected

@@ -1547,6 +1547,7 @@ async fn record_ban_reason_history(
     let data = CaseHistoryData {
         actor_id: history.actor_id,
         recorded_at_ms: history.recorded_at_ms,
+        actor_removed: false,
         body: CaseHistoryBody::Correction {
             outcome: None,
             reason: Some(CaseReasonCorrection::Set(history.reason)),

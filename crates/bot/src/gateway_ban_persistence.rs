@@ -6,6 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 fn gateway_case(id: &str, user: i64, at: i64, action: CaseAction) -> CaseData {
     CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::GatewayObservation {
             observation_id: CaseId::try_from(id.to_owned()).expect("generated delivery id"),
@@ -263,6 +264,7 @@ pub(crate) fn receive_audit(
             None => capture(&app, guild, observed, joined).await?,
         };
         let case = CaseData {
+            redacted: Default::default(),
             ban_attempt_tag: None,
             source: CaseSource::DiscordAudit { entry_id },
             action: CaseAction::Ban,
@@ -1223,6 +1225,7 @@ mod tests {
         let at = chrono::Utc::now().timestamp_millis() - 20_000;
         let entry_id = ((at - 1_420_070_400_000) << 22) + 1;
         let existing = CaseData {
+            redacted: Default::default(),
             ban_attempt_tag: None,
             source: CaseSource::DiscordAudit { entry_id },
             action: CaseAction::Ban,

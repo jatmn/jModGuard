@@ -291,6 +291,14 @@ impl RecentMessages {
         }
     }
 
+    fn clear_author(&mut self, guild: u64, author: i64) {
+        self.entries
+            .retain(|(g, _, _), entry| *g != guild || entry.row.fields.author_id != Some(author));
+        let entries = &self.entries;
+        self.order.retain(|key| entries.contains_key(key));
+        self.bytes = self.entries.values().map(|entry| entry.size).sum();
+    }
+
     fn clear_guild(&mut self, guild: u64) {
         self.entries.retain(|(g, _, _), _| *g != guild);
         self.order.retain(|(g, _, _)| *g != guild);
@@ -971,6 +979,13 @@ impl SnapshotIngress {
 
     pub fn gap(&self) {
         self.epoch.mark_gap();
+    }
+
+    /// Drop one author's messages from the process-only copy, for a deletion request.
+    pub fn forget_author(&self, guild: i64, author: i64) {
+        if let Ok(guild) = u64::try_from(guild) {
+            self.recent.lock().clear_author(guild, author);
+        }
     }
 
     fn gap_scope(&self, scope: &GuildDataScope) {

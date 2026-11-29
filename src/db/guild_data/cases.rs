@@ -166,6 +166,33 @@ pub enum CaseEvidence {
     Unavailable,
     Text(Vec<TextEvidence>),
 }
+/// Parts of a case that a per-user deletion request removed. Absent on ordinary cases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseRedaction {
+    /// The subject ID is 0 because it identified the requester.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subject: bool,
+    /// The actor was the requester and is no longer recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor: bool,
+    /// The reason described the requester and was removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reason: bool,
+    /// Evidence from the requester was removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence: bool,
+    /// Mentions of the requester's ID were replaced in the remaining text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentions: bool,
+}
+
+impl CaseRedaction {
+    pub fn is_empty(&self) -> bool {
+        !(self.subject || self.actor || self.reason || self.evidence || self.mentions)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseData {
     /// Persisted only by record_case; never serialized into API responses.
@@ -187,6 +214,8 @@ pub struct CaseData {
     pub occurred_at_ms: i64,
     pub reason: Option<String>,
     pub evidence: CaseEvidence,
+    #[serde(default, skip_serializing_if = "CaseRedaction::is_empty")]
+    pub redacted: CaseRedaction,
 }
 
 /// Private list fields only; reason, source identifiers and evidence remain detail-only.
@@ -208,6 +237,12 @@ pub struct CaseSummary {
     /// Lets a list tell a bot-recorded case with no actor from an unknown moderator.
     pub source_kind: CaseSourceKind,
     pub occurred_at_ms: i64,
+    /// A deletion request removed the subject; `subject_id` is 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subject_redacted: bool,
+    /// A deletion request removed the actor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor_redacted: bool,
 }
 
 // The size check also bounds the work if a stored record no longer fits the
@@ -218,14 +253,16 @@ pub(super) const CASE_SUMMARY_SQL: &str = "CASE WHEN length(CAST(payload AS BLOB
                 'subject_id',json_extract(payload,'$.subject_id'),
                 'actor_id',json_extract(payload,'$.actor_id'),
                 'source_kind',(SELECT key FROM json_each(payload,'$.source')),
-                'occurred_at_ms',json_extract(payload,'$.occurred_at_ms'))
+                'occurred_at_ms',json_extract(payload,'$.occurred_at_ms'),
+                'subject_redacted',json(CASE WHEN json_extract(payload,'$.redacted.subject') THEN 'true' ELSE 'false' END),
+                'actor_redacted',json(CASE WHEN json_extract(payload,'$.redacted.actor') THEN 'true' ELSE 'false' END))
     ELSE NULL END";
 
 pub(super) fn parse_case_summary(payload: Option<String>) -> Result<CaseSummary> {
     let payload = payload.ok_or(CaseError::Limit)?;
     let summary: CaseSummary = serde_json::from_str(&payload)?;
     anyhow::ensure!(
-        summary.subject_id > 0
+        (summary.subject_id > 0 || (summary.subject_redacted && summary.subject_id == 0))
             && summary.actor_id.is_none_or(|id| id > 0)
             && summary.occurred_at_ms > 0,
         CaseError::Invalid
@@ -316,7 +353,9 @@ fn validate_data(data: &CaseData, limits: CaseLimits) -> Result<()> {
     limits.validate()?;
     data.source.key()?;
     anyhow::ensure!(
-        data.subject_id > 0 && data.actor_id.is_none_or(|id| id > 0) && data.occurred_at_ms > 0,
+        (data.subject_id > 0 || (data.redacted.subject && data.subject_id == 0))
+            && data.actor_id.is_none_or(|id| id > 0)
+            && data.occurred_at_ms > 0,
         CaseError::Invalid
     );
     anyhow::ensure!(
@@ -407,12 +446,18 @@ impl GuildDataStore {
             verify_scope(&tx, &expected, &scope, true)?;
             let matched = super::case_sources::source_match(&tx, &scope, &source)?;
             // Fetch only matching identities and a SQL equality bit, never another payload.
-            let mut stmt = tx.prepare("SELECT case_id,source_key,deleted,payload=?4 AND hide_from_member_history=?6
+            // A deletion request may have redacted the stored facts. A replay of
+            // the original record must not restore them.
+            let mut stmt = tx.prepare("SELECT case_id,source_key,deleted,payload=?4 AND hide_from_member_history=?6,
+                    json_type(payload,'$.redacted')='object'
                 FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND (case_id=?3 OR case_id=?5)")?;
-            let rows = stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),id.as_str(),payload.as_str(),matched.as_ref().map_or("", |m| m.id.as_str()),hide_from_member_history], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<bool>(2)?,r.get::<Option<bool>>(3)?)))?;
+            let rows = stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),id.as_str(),payload.as_str(),matched.as_ref().map_or("", |m| m.id.as_str()),hide_from_member_history], |r| Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<bool>(2)?,r.get::<Option<bool>>(3)?,r.get::<Option<bool>>(4)?)))?;
             let mut existing = None;
             for row in rows {
-                let (found, key, deleted, equal) = row?;
+                let (found, key, deleted, equal, redacted) = row?;
+                // A redacted case behaves like a removed one: its source is known,
+                // and no evidence may be attached to it again.
+                let deleted = deleted || redacted == Some(true);
                 anyhow::ensure!(existing.is_none() && matched.as_ref().is_some_and(|m| m.id.as_str()==found), CaseError::Conflict);
                 let found = CaseId::try_from(found)?;
                 existing = Some(match CasePayloadState::from_deleted(deleted) {
