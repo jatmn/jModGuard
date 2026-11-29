@@ -3,9 +3,9 @@
 [![CI](https://github.com/jatmn/jModGuard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jatmn/jModGuard/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/jatmn/jModGuard)](https://github.com/jatmn/jModGuard/releases/latest)
 
-jModGuard is a self-hosted Discord moderation bot for server admins and mod teams. Give moderators familiar commands in chat, catch spam automatically, and manage settings and review cases from one WebUI across your servers.
+jModGuard is a Discord moderation bot for server admins and mod teams, designed to run on Bunny.net. Give moderators familiar commands in chat, catch spam automatically, and manage settings and review cases from one WebUI across your servers.
 
-[Installation guide](docs/INSTALL.md) · [Command reference](docs/COMMANDS.md) · [What's new](CHANGELOG.md)
+[Deploy on Bunny.net](docs/DEPLOY-BUNNY.md) · [Command reference](docs/COMMANDS.md) · [What's new](CHANGELOG.md)
 
 ![jModGuard WebUI showing moderation activity and membership trends for an example Discord server](docs/screenshots/webui-analytics.png)
 
@@ -24,10 +24,19 @@ jModGuard is a self-hosted Discord moderation bot for server admins and mod team
 
 ## Getting started
 
-1. Choose a deployment from the [installation guide](docs/INSTALL.md). For a single Linux host, follow the [self-hosting walkthrough](docs/SETUP.md). For cloud hosting, see [Bunny.net](docs/DEPLOY-BUNNY.md) or [AWS EC2](docs/DEPLOY-AWS.md).
-2. [Create a Discord application](docs/SETUP.md#2-create-the-discord-application), invite the bot to your server, and configure Discord sign-in for the WebUI.
-3. Set up shared storage and [start the bot before the API](docs/SETUP.md#7-run) so the bot can initialize the database. A single host can use a local SQLite file. A compatible remote libSQL database is also supported.
-4. Sign in to the WebUI and [set up your rules, commands, and log channels](docs/SETUP.md#9-recommended-first-time-configuration).
+### Deploy on Bunny.net
+
+The standard deployment runs the bot and API in private Magic Containers, stores data in Bunny Database, and serves the WebUI from Bunny Storage through Bunny CDN.
+
+1. [Create a Discord application](docs/SETUP.md#2-create-the-discord-application), invite the bot to your server, and configure Discord sign-in for the WebUI.
+2. Follow the [Bunny.net deployment guide](docs/DEPLOY-BUNNY.md) to set up the database, containers, and CDN. The bot initializes the database so the API can start serving the WebUI.
+3. Sign in to the WebUI and [set up your rules, commands, and log channels](docs/SETUP.md#9-recommended-first-time-configuration).
+
+### Other deployments
+
+You can also [self-host on Linux](docs/SETUP.md) or [deploy on AWS EC2](docs/DEPLOY-AWS.md) with a local SQLite file or a compatible remote libSQL database. See the [installation guide](docs/INSTALL.md) for supported deployment options.
+
+Before starting either service with a remote libSQL core, configure a separate shared guild database and choose an evidence backend. [Remote database prerequisites](docs/CONFIGURATION.md#environment-only-tenant-stores)
 
 For an existing installation, check the [upgrade guide](docs/UPGRADE.md) and [database compatibility and recovery notes](docs/DATABASE-BASELINE.md) before updating.
 
