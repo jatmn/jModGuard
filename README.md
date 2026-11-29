@@ -5,7 +5,9 @@
 
 jModGuard is a Discord moderation bot for server admins and mod teams, designed to run on Bunny.net. Give moderators familiar commands in chat, catch spam automatically, and manage settings and review cases from one WebUI across your servers.
 
-[Deploy on Bunny.net](docs/DEPLOY-BUNNY.md) · [Command reference](docs/COMMANDS.md) · [What's new](CHANGELOG.md)
+[Deploy on Bunny.net](docs/DEPLOY-BUNNY.md) · [Sign up for Bunny.net (affiliate link)](https://bunny.net?ref=kmaemjuwiy) · [Command reference](docs/COMMANDS.md) · [What's new](CHANGELOG.md)
+
+*The maintainer may earn a commission if you sign up through the affiliate link.*
 
 ![jModGuard WebUI showing moderation activity and membership trends for an example Discord server](docs/screenshots/webui-analytics.png)
 
