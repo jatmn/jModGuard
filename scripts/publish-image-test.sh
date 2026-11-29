@@ -104,8 +104,11 @@ assert.deepEqual(Object.keys(config.packages), ["."]);
 assert.deepEqual(Object.keys(manifest), ["."]);
 assert.match(manifest["."], /^[0-9]+\.[0-9]+\.[0-9]+$/);
 // Release PRs must bump the workspace packages in Cargo.lock, or --locked CI fails.
-const lockFile = config.packages["."]["extra-files"].find((f) => f.path === "Cargo.lock");
-assert.equal(lockFile?.type, "toml");
+// Release Please runs every updater for a path, so allow exactly one.
+const lockFiles = config.packages["."]["extra-files"].filter((f) => f.path === "Cargo.lock");
+assert.equal(lockFiles.length, 1);
+const [lockFile] = lockFiles;
+assert.equal(lockFile.type, "toml");
 const names = [...lockFile.jsonpath.matchAll(/@\.name\.value === '([^']+)'/g)].map((m) => m[1]);
 assert.equal(
   lockFile.jsonpath,
