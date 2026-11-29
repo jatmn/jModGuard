@@ -104,16 +104,19 @@ assert.deepEqual(Object.keys(config.packages), ["."]);
 assert.deepEqual(Object.keys(manifest), ["."]);
 assert.match(manifest["."], /^[0-9]+\.[0-9]+\.[0-9]+$/);
 // Release PRs must bump every workspace package in Cargo.lock, or --locked CI fails.
-const members = JSON.parse(
-  fs.readFileSync("Cargo.toml", "utf8").match(/^members = (\[.*\])$/m)[1],
-);
+const stripComments = (toml) => toml.replace(/#.*$/gm, "");
+const membersArray = stripComments(fs.readFileSync("Cargo.toml", "utf8"))
+  .match(/^members\s*=\s*\[([^\]]*)\]/m)[1];
+const members = [...membersArray.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 const packageName = (dir) =>
-  fs.readFileSync(`${dir}/Cargo.toml`, "utf8").match(/^\[package\]\nname = "([^"]+)"$/m)[1];
+  stripComments(fs.readFileSync(`${dir}/Cargo.toml`, "utf8"))
+    .match(/^\[package\][^[]*?^name\s*=\s*"([^"]+)"/m)[1];
+const names = members.map(packageName).sort();
 const lockFile = config.packages["."]["extra-files"].find((f) => f.path === "Cargo.lock");
 assert.equal(lockFile?.type, "toml");
-assert.deepEqual(
-  [...lockFile.jsonpath.matchAll(/@\.name\.value === '([^']+)'/g)].map((m) => m[1]).sort(),
-  members.map(packageName).sort(),
+assert.equal(
+  lockFile.jsonpath,
+  `$.package[?(${names.map((n) => `@.name.value === '${n}'`).join(" || ")})].version`,
 );
 JS
 
