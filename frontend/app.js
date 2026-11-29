@@ -1790,7 +1790,7 @@ function BunnyCostHistory({ history, services }) {
       : h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
         h("table", { className: "table table-sm" },
           h("thead", null, h("tr", null,
-            ...["Month", "Estimated costs", ...services.map(([, label]) => label)].map((label) =>
+            ...["Month", "Subtotal of known estimates", ...services.map(([, label]) => label)].map((label) =>
               h("th", { key: label, scope: "col" }, label)),
           )),
           h("tbody", null, ...history.map((month) => {
@@ -1941,7 +1941,7 @@ function BunnyCostPanel({ provider }) {
       ),
     ),
     h("p", { className: "an-note muted" }, "Database uses Bunny’s free public-preview rate. Storage assumes one Standard region. Magic Containers egress uses Bunny’s regional rates. An unknown egress rate leaves the usage total unavailable. Volume estimates use the reported allocation because volume chart units are unverified. Estimates exclude Bunny’s $1 monthly account minimum."),
-    hasCdn && h("p", { className: "an-note muted" }, "CDN costs are lower-bound Standard Network estimates at $0.01 per GB. The projection assumes the current usage rate continues."),
+    hasCdn && h("p", { className: "an-note muted" }, "When Standard Network pricing is configured, CDN estimates use the lowest rate of $0.01 per GB. The projection assumes the current usage rate continues."),
     h(BunnyCostHistory, { history: provider.history ?? [], services }),
   ));
 }

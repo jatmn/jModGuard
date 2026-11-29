@@ -14502,7 +14502,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.match(textOf(panel), /Bunny’s monthly figure is the authoritative Magic Containers projection/);
   assert.match(textOf(panel), /Partial estimates cover CPU, RAM, egress, and allocated volumes when available/);
   assert.match(textOf(panel), /Projected month \(USD\)Month-to-date estimate \(USD\)/);
-  assert.match(textOf(panel), /Estimated costs/);
+  assert.equal(panel.querySelector('[aria-labelledby="resources-bunny-history"] thead th:nth-child(2)').textContent, 'Subtotal of known estimates');
   assert.match(textOf(detail()), /CPU cost\$0\.02Estimated hourly average CPU cores per pod0\.08–0\.1/);
   assert.match(textOf(panel), /volume chart units are unverified/);
   assert.match(textOf(detail()), /VolumesNot available/);
@@ -14609,7 +14609,7 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
   assertUsage();
   assert.match(textOf(cost().querySelector('tfoot')), /Total of available estimates\$4.25\$2.13/);
   assert.match(textOf(cost()), /CDN\$0.25\$0.13/);
-  assert.match(textOf(cost()), /lower-bound Standard Network estimates/);
+  assert.match(textOf(cost()), /When Standard Network pricing is configured, CDN estimates use the lowest rate/);
   const history = cost().querySelector('[aria-labelledby="resources-bunny-history"]');
   assert.match(textOf(history.querySelector('tbody')), /2026-10\$1.75.*\$0.50/);
   assert.match(history.querySelector('[role="img"]').getAttribute('aria-label'), /CDN \$0.50/);
@@ -14619,6 +14619,18 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
   assertUsage();
   assert.match(textOf(panel()), /Not available · last successful figures shown/);
   assert.match(textOf(cost()), /CDN\$0.25\$0.13.*last successful figures shown/);
+
+  provider.cdn = { status: 'available', configured_resources: 1,
+    month_to_date_usd: null, projected_usd: null, last_updated_secs: updated };
+  delete provider.history[0].cdn;
+  await reload();
+  assertUsage();
+  assert.doesNotMatch(textOf(panel()), /Not available · last successful/);
+  assert.match(textOf(cost().querySelector('tfoot')), /Total of available estimates\$4.00\$2.00/);
+  assert.match(textOf(cost()), /CDNNot availableNot available/);
+  const unpricedHistory = cost().querySelector('[aria-labelledby="resources-bunny-history"]');
+  assert.equal(unpricedHistory.querySelector('thead th:nth-child(2)').textContent, 'Subtotal of known estimates');
+  assert.match(textOf(unpricedHistory.querySelector('tbody')), /2026-10\$1.25.*Not available/);
 });
 
 test('Bot Resources rounds combined memory up from bytes, including zero and block boundaries', async () => {

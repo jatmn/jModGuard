@@ -368,7 +368,6 @@ pub(super) async fn store_bunny_cost_snapshot(
             && row.data.cdn.as_ref().is_none_or(|cdn| {
                 let next = row.month + Months::new(1);
                 row.data.days.is_empty()
-                    && row.data.month_to_date.is_some()
                     && row.month <= cdn.from
                     && cdn.from <= cdn.through
                     && cdn.through <= next.min(observed.date_naive())

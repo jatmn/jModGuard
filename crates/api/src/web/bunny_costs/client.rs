@@ -267,9 +267,6 @@ impl Client {
             )
             .await?;
         let usage = stats.usage(window)?;
-        // Geographic traffic describes edge locations, with no documented
-        // billable-region breakdown. Estimate at the lowest Standard rate.
-        data.month_to_date = Some(usage.bandwidth_bytes as f64 / GB * CDN_STANDARD_MIN_USD_PER_GB);
         data.cdn = Some(BunnyCdnMonth {
             from: window.from.date_naive(),
             through: window.to.date_naive(),
@@ -277,6 +274,12 @@ impl Client {
         });
         Ok(())
     }
+}
+
+pub(super) fn standard_cdn_cost(bandwidth_bytes: u64) -> f64 {
+    // Geographic traffic describes edge locations. Use the lowest Standard
+    // rate because the statistics have no documented billable-region split.
+    bandwidth_bytes as f64 / GB * CDN_STANDARD_MIN_USD_PER_GB
 }
 
 // Magic Containers list prices in USD/GB, also listed for Standard CDN:

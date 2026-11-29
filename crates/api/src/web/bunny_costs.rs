@@ -36,10 +36,11 @@ struct Source {
     // Neither this type nor the outbound client implements Debug.
     id: String,
     key: HeaderValue,
+    cdn_standard_pricing: bool,
 }
 
 impl Source {
-    fn new(service: Service, id: String, key: &str) -> Option<Self> {
+    fn new(service: Service, id: String, key: &str, cdn_standard_pricing: bool) -> Option<Self> {
         if id.is_empty()
             || id.len() > 128
             || !id
@@ -52,7 +53,12 @@ impl Source {
         }
         let mut key = HeaderValue::from_str(key).ok()?;
         key.set_sensitive(true);
-        Some(Self { service, id, key })
+        Some(Self {
+            service,
+            id,
+            key,
+            cdn_standard_pricing,
+        })
     }
 
     fn digest(&self) -> SourceDigest {
@@ -60,6 +66,27 @@ impl Source {
         let mut bytes = [0; 32];
         bytes.copy_from_slice(digest.as_ref());
         bytes
+    }
+
+    fn summarize(&self, data: &mut MonthData, month: NaiveDate, observed: DateTime<Utc>) {
+        if let Some(cdn) = &data.cdn {
+            data.month_to_date = self
+                .cdn_standard_pricing
+                .then(|| client::standard_cdn_cost(cdn.usage.bandwidth_bytes));
+        }
+        data.summarize(self.service, month, observed);
+    }
+
+    fn apply_stored_cdn_pricing(&self, row: &mut BunnyCostSnapshot) {
+        if self.service == Service::Cdn {
+            // A row saved before this startup can contain a different pricing
+            // assumption. Use its coverage and original observation time.
+            row.data.month_to_date = None;
+            row.data.projection = None;
+            if let Some(observed) = DateTime::from_timestamp(row.fetched_at, 0) {
+                self.summarize(&mut row.data, row.month, observed);
+            }
+        }
     }
 }
 
@@ -82,6 +109,8 @@ impl Config {
         let cdn = get("JMODGUARD_BUNNY_PULL_ZONE_ID").filter(|id| {
             id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
         });
+        let cdn_standard_pricing =
+            get("JMODGUARD_BUNNY_CDN_PRICING").as_deref() == Some("standard");
         let guild = guild.filter(|id| Some(id) != core.as_ref());
         let sources = [
             (Service::MagicContainers, mc, mc_key.as_deref()),
@@ -91,7 +120,14 @@ impl Config {
             (Service::Cdn, cdn, cdn_key.as_deref()),
         ]
         .into_iter()
-        .filter_map(|(service, id, key)| Source::new(service, id?, key?))
+        .filter_map(|(service, id, key)| {
+            Source::new(
+                service,
+                id?,
+                key?,
+                service == Service::Cdn && cdn_standard_pricing,
+            )
+        })
         .collect();
         Self { sources }
     }
@@ -236,7 +272,7 @@ async fn collect(
     for (date, day) in &mut data.days {
         day.complete = *date < complete_to.date_naive();
     }
-    data.summarize(source.service, window.month, window.to);
+    source.summarize(&mut data, window.month, window.to);
     Ok(data)
 }
 
@@ -406,7 +442,9 @@ fn current(feeds: &[&Feed], month: NaiveDate) -> Current {
     view.last_updated_secs = rows.iter().map(|row| row.fetched_at).min();
     view.partial = rows.iter().any(|row| row.data.partial);
     if !feeds.iter().any(|feed| feed.failed)
-        && (view.month_to_date_usd.is_some() || view.projected_usd.is_some())
+        && (view.month_to_date_usd.is_some()
+            || view.projected_usd.is_some()
+            || rows.iter().any(|row| row.data.cdn.is_some()))
     {
         view.status = "available";
     }
@@ -473,7 +511,8 @@ async fn save(
     let ControlReply::Saved { body } = reply else {
         return Err(Failure::Persistence);
     };
-    let stored = serde_json::from_value(body).map_err(|_| Failure::Persistence)?;
+    let mut stored = serde_json::from_value(body).map_err(|_| Failure::Persistence)?;
+    source.apply_stored_cdn_pricing(&mut stored);
     feed.months.insert(month, stored);
     app.bunny_costs.publish(source.service, feed);
     Ok(())
@@ -488,9 +527,13 @@ async fn refresh_current(
 ) -> Result<(), Failure> {
     let month = month_start(now.date_naive());
     let first = month - HISTORY_MONTHS;
-    let stored = db::bunny_cost_snapshots(&app.db, source.service, source.digest(), first, month)
-        .await
-        .map_err(|_| Failure::Persistence)?;
+    let mut stored =
+        db::bunny_cost_snapshots(&app.db, source.service, source.digest(), first, month)
+            .await
+            .map_err(|_| Failure::Persistence)?;
+    for row in &mut stored {
+        source.apply_stored_cdn_pricing(row);
+    }
     feed.months = stored.into_iter().map(|row| (row.month, row)).collect();
     app.bunny_costs.publish(source.service, feed);
 

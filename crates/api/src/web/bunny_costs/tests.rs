@@ -44,10 +44,11 @@ fn config() -> Config {
     })
 }
 
-fn cdn_config() -> Config {
+fn cdn_config(pricing: Option<&str>) -> Config {
     Config::load(|name| match name {
         "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(KEY.into()),
         "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(CDN_ZONE.into()),
+        "JMODGUARD_BUNNY_CDN_PRICING" => pricing.map(str::to_owned),
         _ => None,
     })
 }
@@ -239,7 +240,7 @@ fn unset_and_partial_config_only_enable_complete_pairs() {
 async fn cdn_statistics_use_the_exact_scoped_query_and_price_total_bandwidth() {
     let mock = Mock::start().await;
     let client = mock.client(Duration::from_secs(2));
-    let cfg = cdn_config();
+    let cfg = cdn_config(Some("standard"));
     let now = instant();
     let month = month_start(now.date_naive());
     let window = Window {
@@ -790,7 +791,7 @@ impl Drop for DbFile {
 }
 
 #[tokio::test]
-async fn cdn_refresh_persists_only_usage_and_keeps_last_good_values_on_failure() {
+async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure() {
     use super::super::resources::tests::owner_response_at;
 
     let file = DbFile(std::env::temp_dir().join(format!("bunny_cdn_{}.db", rand::random::<u64>())));
@@ -798,7 +799,7 @@ async fn cdn_refresh_persists_only_usage_and_keeps_last_good_values_on_failure()
     api_cfg.db.path = file.0.clone();
     api_cfg.bot.owner_id = 99;
     let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
-    let cfg = cdn_config();
+    let cfg = cdn_config(Some("standard"));
     let source = &cfg.sources[0];
     app.bunny_costs.enable(&cfg);
     let mock = Mock::start().await;
@@ -935,6 +936,52 @@ async fn cdn_refresh_persists_only_usage_and_keeps_last_good_values_on_failure()
     for failure in ["Http(403)", "Http(503)", "Timeout"] {
         assert!(logs.contains(failure));
     }
+
+    // A restart with missing or unsupported pricing reuses the saved usage
+    // and observation time, but suppresses the cached Standard estimates.
+    let client = mock.client(Duration::from_secs(2));
+    for pricing in [None, Some("volume")] {
+        let cfg = cdn_config(pricing);
+        let source = &cfg.sources[0];
+        app.bunny_costs.enable(&cfg);
+        let mut feed = Feed::default();
+        refresh(&app, &client, source, &mut feed, now)
+            .await
+            .unwrap();
+        let report = owner_response_at(&app, now).await;
+        let provider = &report["provider"];
+        assert_eq!(provider["cdn"]["status"], "available");
+        assert!(provider["cdn"]["month_to_date_usd"].is_null());
+        assert!(provider["cdn"]["projected_usd"].is_null());
+        assert_eq!(provider["cdn"]["last_updated_secs"], now.timestamp());
+        assert_eq!(provider["cdn_usage"]["requests"], 3200);
+        assert!(provider["history"].as_array().unwrap().is_empty());
+    }
+
+    // A successful refresh without pricing still commits usage through the
+    // bot writer, including when it replaces an earlier priced snapshot.
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.status = None;
+        state.delay = Duration::ZERO;
+    }
+    let cfg = cdn_config(None);
+    let source = &cfg.sources[0];
+    app.bunny_costs.enable(&cfg);
+    refresh(&app, &client, source, &mut Feed::default(), later)
+        .await
+        .unwrap();
+    let month = month_start(now.date_naive());
+    let stored = db::bunny_cost_snapshots(&app.db, source.service, source.digest(), month, month)
+        .await
+        .unwrap();
+    let [stored] = stored.as_slice() else {
+        panic!("expected one current CDN snapshot");
+    };
+    assert_eq!(stored.fetched_at, later.timestamp());
+    assert!(stored.data.month_to_date.is_none());
+    assert!(stored.data.projection.is_none());
+    assert_eq!(stored.data.cdn.as_ref().unwrap().usage.requests, 3200);
 }
 
 #[tokio::test]
