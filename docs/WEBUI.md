@@ -47,13 +47,23 @@ that the requester controls the Discord account the request is about and use
 that account’s Discord user ID. Review its live member-directory entries, saved
 message snapshots, moderation cases and case history across the hosted guild stores.
 Coordinate the manual removal with the operator responsible for the bot’s
-guild-store writes so queued work and member sync are accounted for. Remove matching
-directory entries and snapshots. Remove the requester’s Discord IDs, message excerpts
-and other identifying data from cases and their history, including notes and evidence.
-Keep any remaining case record only if the server still needs it for moderation.
-Confirm what was removed and what was
-retained to the requester privately. The policy gives the initial response
-target and explains that later Discord events can recreate entries.
+guild-store writes so queued work and member sync are accounted for. Remove
+matching directory entries and snapshots.
+
+Identify cases that contain the requester’s Discord IDs, message excerpts or
+other identifying data, including cases where the person appears only in a
+note or in evidence. Have the server owner or a Discord Administrator open
+each affected case in **Cases** and select **Remove case record**. This clears
+the case contents and all of its history together. Any Discord moderation
+action remains in effect.
+
+Check the removal result for pending evidence cleanup. If cleanup is pending,
+open **Removed records / retry cleanup** and select **Retry cleanup** for the
+case. Follow the [private evidence cleanup instructions](TENANT-RUNTIME.md#cases-history-and-evidence)
+if the storage backend is unavailable. Tell the requester privately what was
+removed and which steps are still pending. Confirm evidence deletion only
+after cleanup succeeds. The public policy explains the initial response
+target and how later Discord events can recreate entries.
 
 ### Privacy disclosure sources
 
