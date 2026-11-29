@@ -115,8 +115,9 @@ const lockEntries = fs.readFileSync("Cargo.lock", "utf8").split("\n[[package]]\n
 const names = lockEntries
   .filter((p) => p.local && p.version === manifest["."]).map((p) => p.name).sort();
 assert.ok(names.includes("jmodguard"));
-// The selector matches by name, so no registry or git package may share one.
-assert.deepEqual(lockEntries.filter((p) => !p.local && names.includes(p.name)), []);
+// The selector matches by name, so no other lock entry may share one.
+const shared = lockEntries.filter((p) => names.includes(p.name)).map((p) => p.name);
+assert.deepEqual(shared.sort(), [...new Set(names)]);
 const lockFile = config.packages["."]["extra-files"].find((f) => f.path === "Cargo.lock");
 assert.equal(lockFile?.type, "toml");
 assert.equal(
