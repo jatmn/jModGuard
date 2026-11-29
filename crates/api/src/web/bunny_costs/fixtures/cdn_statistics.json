@@ -1,0 +1,31 @@
+{
+  "TotalBandwidthUsed": 12500000000,
+  "TotalRequestsServed": 3200,
+  "CacheHitRate": 72.5,
+  "TotalOriginTraffic": 3400000000,
+  "AverageOriginResponseTime": 38,
+  "BandwidthUsedChart": {
+    "2026-10-31T00:00:00Z": 7000000000,
+    "2026-11-01T00:00:00Z": 4500000000,
+    "2026-11-17T00:00:00Z": 8000000000,
+    "2026-11-18T00:00:00Z": 9000000000
+  },
+  "RequestsServedChart": {"2026-11-01T00:00:00Z": 1000, "2026-11-17T00:00:00Z": 2200},
+  "CacheHitRateChart": {"2026-11-01T00:00:00Z": 70, "2026-11-17T00:00:00Z": 75},
+  "OriginTrafficChart": {"2026-11-17T00:00:00Z": 3400000000},
+  "OriginResponseTimeChart": {"2026-11-17T00:00:00Z": 38},
+  "Error3xxChart": {"2026-11-01T00:00:00Z": 2, "2026-11-17T00:00:00Z": 3, "2026-11-18T00:00:00Z": 99},
+  "Error4xxChart": {"2026-11-17T00:00:00Z": 7},
+  "Error5xxChart": {},
+  "GeoTrafficDistribution": {
+    "EU: Example City, SE": 1500000000,
+    "EU: Another Example, SE": 2000000000,
+    "US": 3000000000,
+    "JP": 1000000000,
+    "GB": 900000000,
+    "CA": 800000000,
+    "NZ": 700000000,
+    "unrecognized-location": 6000000000
+  },
+  "UserBalanceHistoryChart": {"2026-11-01T00:00:00Z": 87654.321}
+}

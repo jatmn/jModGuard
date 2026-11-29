@@ -21,6 +21,7 @@ pub enum BunnyService {
     CoreDatabase,
     GuildDatabase,
     Storage,
+    Cdn,
 }
 
 impl BunnyService {
@@ -30,6 +31,7 @@ impl BunnyService {
             Self::CoreDatabase => "core_database",
             Self::GuildDatabase => "guild_database",
             Self::Storage => "storage",
+            Self::Cdn => "cdn",
         }
     }
 }
@@ -69,6 +71,63 @@ pub struct BunnyCpuAverages {
     pub max: f64,
 }
 
+pub type BunnyCdnChart = BTreeMap<NaiveDate, f64>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BunnyCdnUsage {
+    pub bandwidth_bytes: u64,
+    pub requests: u64,
+    pub cache_hit_rate: f64,
+    pub origin_bytes: u64,
+    pub origin_response_ms: u32,
+    pub errors: [Option<f64>; 3],
+    pub top_countries: Vec<(String, u64)>,
+    pub bandwidth: BunnyCdnChart,
+    pub requests_served: BunnyCdnChart,
+    pub cache_hit: BunnyCdnChart,
+    pub origin_traffic: BunnyCdnChart,
+    pub origin_response: BunnyCdnChart,
+    pub error_charts: [BunnyCdnChart; 3],
+}
+
+impl BunnyCdnUsage {
+    fn valid(&self, from: NaiveDate, observed: NaiveDate) -> bool {
+        let valid_point = |value: f64| (0.0..=1e18).contains(&value);
+        self.top_countries.len() <= 5
+            && self.top_countries.iter().all(|(code, _)| {
+                code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase())
+            })
+            && (0.0..=100.0).contains(&self.cache_hit_rate)
+            && self
+                .errors
+                .iter()
+                .all(|count| count.is_none_or(valid_point))
+            && [
+                &self.bandwidth,
+                &self.requests_served,
+                &self.cache_hit,
+                &self.origin_traffic,
+                &self.origin_response,
+            ]
+            .into_iter()
+            .chain(&self.error_charts)
+            .all(|chart| {
+                chart.len() <= 31
+                    && chart.iter().all(|(date, value)| {
+                        (from..=observed).contains(date) && valid_point(*value)
+                    })
+            })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BunnyCdnMonth {
+    pub from: NaiveDate,
+    // Exclusive end of full UTC days in the query. Usage can include today.
+    pub through: NaiveDate,
+    pub usage: BunnyCdnUsage,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BunnyMonthData {
     pub days: CostDays,
@@ -80,6 +139,8 @@ pub struct BunnyMonthData {
     pub cpu_hourly_averages: Option<BunnyCpuAverages>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated_volume_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdn: Option<BunnyCdnMonth>,
     pub month_to_date: Option<f64>,
     pub projection: Option<f64>,
     pub closed: bool,
@@ -107,6 +168,9 @@ impl BunnyMonthData {
 
     /// Coverage is based on completed observations for each UTC day.
     pub fn covers(&self, from: NaiveDate, to: NaiveDate) -> bool {
+        if let Some(cdn) = &self.cdn {
+            return cdn.from <= from && cdn.through >= to;
+        }
         from.iter_days()
             .take_while(|day| *day < to)
             .all(|day| self.days.get(&day).is_some_and(|cost| cost.complete))
@@ -170,6 +234,7 @@ impl BunnyMonthData {
         self.closed = !self.partial && completed_to == next;
         self.month_to_date = match service {
             BunnyService::MagicContainers => self.magic_subtotal(),
+            BunnyService::Cdn => self.month_to_date,
             BunnyService::Storage if !self.days.is_empty() => {
                 Some(self.days.values().map(|day| day.storage).sum())
             }
@@ -299,6 +364,19 @@ pub(super) async fn store_bunny_cost_snapshot(
                     && cpu.max.is_finite()
                     && cpu.min <= cpu.max
             })
+            && (service == BunnyService::Cdn) == row.data.cdn.is_some()
+            && row.data.cdn.as_ref().is_none_or(|cdn| {
+                let next = row.month + Months::new(1);
+                row.data.days.is_empty()
+                    && row.data.month_to_date.is_some()
+                    && row.month <= cdn.from
+                    && cdn.from <= cdn.through
+                    && cdn.through <= next.min(observed.date_naive())
+                    && cdn.usage.valid(
+                        cdn.from,
+                        next.pred_opt().unwrap().min(observed.date_naive()),
+                    )
+            })
             && row.data.month_to_date.is_none_or(valid_amount)
             && row.data.projection.is_none_or(valid_amount),
         "invalid Bunny cost snapshot"
@@ -320,6 +398,15 @@ pub(super) async fn store_bunny_cost_snapshot(
             let mut previous: BunnyCostSnapshot = serde_json::from_str(&previous)?;
             previous.refresh_stored_total(service);
             if previous.fetched_at > row.fetched_at {
+                tx.finish_read()?;
+                return Ok(previous);
+            }
+            // CDN totals describe an entire query window. Do not overwrite
+            // an earlier portion of the month with a later retention cutoff.
+            if let (Some(saved), Some(incoming)) = (&previous.data.cdn, &row.data.cdn)
+                && saved.from < incoming.from
+                && saved.through >= incoming.through
+            {
                 tx.finish_read()?;
                 return Ok(previous);
             }

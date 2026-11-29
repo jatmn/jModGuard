@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use jmodguard::db::bunny_costs::MAGIC_CONTAINER_CPU_CORES_PER_PERCENT;
+use jmodguard::db::bunny_costs::{
+    BunnyCdnChart, BunnyCdnMonth, BunnyCdnUsage, MAGIC_CONTAINER_CPU_CORES_PER_PERCENT,
+};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -17,6 +19,9 @@ const RAM_BLOCK_HOUR: f64 = 0.0003125;
 const CPU_CORE_HOUR: f64 = 0.02;
 const VOLUME_GB_MONTH: f64 = 0.10;
 const STORAGE_GB_MONTH: f64 = 0.01;
+// Lowest Standard Network regional rate (Europe & North America).
+// https://bunny.net/pricing/cdn/ checked 2026-11-29.
+const CDN_STANDARD_MIN_USD_PER_GB: f64 = 0.01;
 
 pub(super) struct Client {
     http: reqwest::Client,
@@ -40,16 +45,13 @@ impl Client {
     async fn get<T: DeserializeOwned>(
         &self,
         source: &Source,
-        prefix: &[&str],
-        suffix: &[&str],
+        path: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, Failure> {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|_| Failure::Configuration)?
-            .extend(prefix)
-            .push(&source.id)
-            .extend(suffix);
+            .extend(path);
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
@@ -84,7 +86,9 @@ impl Client {
         window: Window,
         data: &mut MonthData,
     ) -> Result<(), Failure> {
-        let summary: McSummary = self.get(source, &["mc", "apps"], &["summary"], &[]).await?;
+        let summary: McSummary = self
+            .get(source, &["mc", "apps", &source.id, "summary"], &[])
+            .await?;
         data.projection = Some(nonnegative(summary.monthly_cost)?);
         let elapsed_days =
             (window.to - super::midnight(window.month)).num_seconds() as f64 / 86_400.0;
@@ -116,8 +120,7 @@ impl Client {
         let charts: McCharts = self
             .get(
                 source,
-                &["mc", "apps"],
-                &["statistics", "charts"],
+                &["mc", "apps", &source.id, "statistics", "charts"],
                 &[
                     ("fromDate", &from_date),
                     ("toDate", &to_date),
@@ -188,8 +191,8 @@ impl Client {
     ) -> Result<Days, Failure> {
         let (from, to) = window.query_dates();
         let query = [("from", from.as_str()), ("to", to.as_str())];
-        let prefix = ["database", "v2", "databases"];
-        let stats: DatabaseStats = self.get(source, &prefix, &["statistics"], &query).await?;
+        let mut path = ["database", "v2", "databases", &source.id, "statistics"];
+        let stats: DatabaseStats = self.get(source, &path, &query).await?;
         let mut days = Days::new();
         for (time, value) in stats.reads.data.into_iter().chain(stats.writes.data) {
             if let Some(day) = window.day(time) {
@@ -199,7 +202,8 @@ impl Client {
             }
         }
         if current {
-            let _: DatabaseUsage = self.get(source, &prefix, &["usage"], &query).await?;
+            path[4] = "usage";
+            let _: DatabaseUsage = self.get(source, &path, &query).await?;
         }
         Ok(days)
     }
@@ -213,8 +217,7 @@ impl Client {
         let stats: StorageStats = self
             .get(
                 source,
-                &["storagezone"],
-                &["statistics"],
+                &["storagezone", &source.id, "statistics"],
                 &[("dateFrom", &from), ("dateTo", &to)],
             )
             .await?;
@@ -235,6 +238,44 @@ impl Client {
             }
         }
         Ok(days)
+    }
+
+    pub(super) async fn cdn_month(
+        &self,
+        source: &Source,
+        window: Window,
+        data: &mut MonthData,
+    ) -> Result<(), Failure> {
+        let (from, to) = window.query_dates();
+        let stats: CdnStats = self
+            .get(
+                source,
+                &["statistics"],
+                &[
+                    ("pullZone", &source.id),
+                    ("dateFrom", &from),
+                    ("dateTo", &to),
+                    ("loadBandwidthUsed", "true"),
+                    ("loadUserBalanceHistory", "false"),
+                    ("loadOriginResponseTimes", "true"),
+                    ("loadOriginTraffic", "true"),
+                    ("loadRequestsServed", "true"),
+                    ("loadOriginShieldBandwidth", "true"),
+                    ("loadGeographicTrafficDistribution", "true"),
+                    ("loadErrors", "true"),
+                ],
+            )
+            .await?;
+        let usage = stats.usage(window)?;
+        // Geographic traffic describes edge locations, with no documented
+        // billable-region breakdown. Estimate at the lowest Standard rate.
+        data.month_to_date = Some(usage.bandwidth_bytes as f64 / GB * CDN_STANDARD_MIN_USD_PER_GB);
+        data.cdn = Some(BunnyCdnMonth {
+            from: window.from.date_naive(),
+            through: window.to.date_naive(),
+            usage,
+        });
+        Ok(())
     }
 }
 
@@ -371,4 +412,91 @@ struct DatabaseUsage {
 struct StorageStats {
     #[serde(rename = "StorageUsedChart")]
     used: BTreeMap<String, f64>,
+}
+
+type CdnSeries = Option<BTreeMap<DateTime<Utc>, f64>>;
+
+// Deserialize only the metrics we use. Balance history and any other
+// unrequested fields have no representation beyond the response parser.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CdnStats {
+    total_bandwidth_used: u64,
+    total_requests_served: u64,
+    cache_hit_rate: f64,
+    total_origin_traffic: u64,
+    average_origin_response_time: u32,
+    bandwidth_used_chart: CdnSeries,
+    requests_served_chart: CdnSeries,
+    cache_hit_rate_chart: CdnSeries,
+    origin_traffic_chart: CdnSeries,
+    origin_response_time_chart: CdnSeries,
+    error3xx_chart: CdnSeries,
+    error4xx_chart: CdnSeries,
+    error5xx_chart: CdnSeries,
+    geo_traffic_distribution: Option<BTreeMap<String, u64>>,
+}
+
+impl CdnStats {
+    fn usage(self, window: Window) -> Result<BunnyCdnUsage, Failure> {
+        let filtered = |series: CdnSeries| {
+            series
+                .into_iter()
+                .flatten()
+                .filter_map(|(time, value)| window.day(time).map(|day| (day, value)))
+                .map(|(day, value)| Ok((day, nonnegative(value)?)))
+                .collect::<Result<BunnyCdnChart, Failure>>()
+        };
+        let mut errors = [None; 3];
+        let mut error_charts = std::array::from_fn(|_| BunnyCdnChart::new());
+        for (index, series) in [
+            self.error3xx_chart,
+            self.error4xx_chart,
+            self.error5xx_chart,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reported = series.is_some();
+            let chart = filtered(series)?;
+            if reported {
+                errors[index] = Some(nonnegative(chart.values().sum())?);
+            }
+            error_charts[index] = chart;
+        }
+        let mut countries = BTreeMap::<String, u64>::new();
+        for (location, bytes) in self.geo_traffic_distribution.into_iter().flatten() {
+            // Location labels can be "region: city, CC". Keep only the
+            // country code and combine traffic from multiple edge locations.
+            let code = location.rsplit(',').next().unwrap_or_default().trim();
+            if bytes > 0 && code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                let total = countries.entry(code.to_ascii_uppercase()).or_default();
+                *total = total.checked_add(bytes).ok_or(Failure::Response)?;
+            }
+        }
+        let mut top_countries: Vec<_> = countries.into_iter().collect();
+        top_countries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_countries.truncate(5);
+        let cache_hit = filtered(self.cache_hit_rate_chart)?;
+        if !(0.0..=100.0).contains(&self.cache_hit_rate)
+            || cache_hit.values().any(|value| *value > 100.0)
+        {
+            return Err(Failure::Response);
+        }
+        Ok(BunnyCdnUsage {
+            bandwidth_bytes: self.total_bandwidth_used,
+            requests: self.total_requests_served,
+            cache_hit_rate: self.cache_hit_rate,
+            origin_bytes: self.total_origin_traffic,
+            origin_response_ms: self.average_origin_response_time,
+            errors,
+            top_countries,
+            bandwidth: filtered(self.bandwidth_used_chart)?,
+            requests_served: filtered(self.requests_served_chart)?,
+            cache_hit,
+            origin_traffic: filtered(self.origin_traffic_chart)?,
+            origin_response: filtered(self.origin_response_time_chart)?,
+            error_charts,
+        })
+    }
 }

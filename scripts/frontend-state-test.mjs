@@ -14487,11 +14487,11 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   const sampledAt = new Date(RESOURCE_NOW_MS - 5 * 24 * 3600e3).toISOString();
   snapshot = resourceSnapshot({ provider: {
     status: 'configured', month: '2026-11',
-    magic_containers: { status: 'available', month_to_date_usd: 2.25, projected_usd: 4.75, last_updated_secs: RESOURCE_NOW_MS / 1000 },
+    magic_containers: { status: 'available', configured_resources: 1, month_to_date_usd: 2.25, projected_usd: 4.75, last_updated_secs: RESOURCE_NOW_MS / 1000 },
     magic_breakdown: { cpu: 0.02, ram: 0.30, egress: 0.75, volume: null },
     magic_cpu_hourly_averages: { sampled_at: sampledAt, min: 1.04 * 0.08, max: 1.23 * 0.08 },
     database: { status: 'unavailable', configured_resources: 1 },
-    storage: { status: 'unavailable', month_to_date_usd: 0.005, projected_usd: 0.01, last_updated_secs: RESOURCE_NOW_MS / 1000, partial: true },
+    storage: { status: 'unavailable', configured_resources: 1, month_to_date_usd: 0.005, projected_usd: 0.01, last_updated_secs: RESOURCE_NOW_MS / 1000, partial: true },
     cdn: { status: 'unavailable' },
     history: [{ month: '2026-10', magic_containers: { usd: 3.25, partial: false }, database: { usd: 0 }, storage: null }],
   } });
@@ -14514,8 +14514,8 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.match(textOf(panel), /Magic Containers\$4.75\$2.25 \(partial\)/);
   assert.match(textOf(panel), /Database \(1 database\)Not available/);
   assert.match(textOf(panel), /Storage\$0.01<\$0.01 \(partial\).*last successful figures shown/);
-  assert.match(textOf(panel), /CDN.*Not available with scoped Bunny keys/);
-  assert.match(textOf(panel), /2026-10\$3.25 \(partial\)\$0.00Not available/);
+  assert.doesNotMatch(textOf(panel), /\bCDN\b/);
+  assert.match(textOf(panel), /2026-10\$3.25\$3.25 \(partial\)\$0.00Not available/);
   assert.ok(h.nodes.get('#content').querySelector('[aria-labelledby="resources-memory-billing"]'));
 
   snapshot.provider.magic_containers.month_to_date_usd = null;
@@ -14529,7 +14529,7 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.match(textOf(section()), /Magic Containers\$4.75Not available/);
   assert.match(textOf(section()), /EgressUnknown regional rate/);
   assert.match(textOf(detail()), /Volumes\$0\.00/);
-  assert.match(textOf(section()), /2026-10Unknown egress rate \(partial\)/);
+  assert.match(textOf(section()), /2026-10\$0.00Unknown egress rate \(partial\)/);
   assert.match(textOf(detail()), /0\.08 · Sample time unavailable/);
   assert.equal(detail().querySelector('time'), null);
 
@@ -14548,6 +14548,77 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   snapshot = resourceSnapshot();
   await fire(h.nodes.get('#refresh-resources'), 'click');
   assert.equal(section(), null);
+});
+
+test('Bot Resources renders scoped CDN usage and includes its estimates in current and historical totals', async () => {
+  const provider = {
+    status: 'configured', month: '2026-11',
+    magic_containers: { status: 'available', configured_resources: 1, month_to_date_usd: 2, projected_usd: 4 },
+    cdn: { status: 'unavailable', configured_resources: 0 },
+    history: [{ month: '2026-10', magic_containers: { usd: 1.25 } }],
+  };
+  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
+  h.app.navigate('resources');
+  await settle();
+  const root = h.nodes.get('#content');
+  const cost = () => root.querySelector('[aria-labelledby="resources-bunny-costs"]');
+  const panel = () => root.querySelector('[aria-labelledby="resources-bunny-cdn"]');
+  const reload = () => fire(h.nodes.get('#refresh-resources'), 'click');
+  assert.equal(panel(), null);
+  assert.doesNotMatch(textOf(cost()), /\bCDN\b/);
+
+  provider.cdn.configured_resources = 1;
+  await reload();
+  assert.match(textOf(panel()), /Not available/);
+  assert.doesNotMatch(textOf(panel()), /last successful|Top countries|CDN bandwidth/);
+
+  const stats = JSON.parse(fs.readFileSync(new URL(
+    '../crates/api/src/web/bunny_costs/fixtures/cdn_statistics.json', import.meta.url,
+  ), 'utf8'));
+  const day = '2026-11-17';
+  const updated = RESOURCE_NOW_MS / 1000;
+  provider.cdn = { status: 'available', configured_resources: 1,
+    month_to_date_usd: 0.125, projected_usd: 0.25, last_updated_secs: updated };
+  provider.cdn_usage = {
+    bandwidth_bytes: 12_500_000_000, requests: 3200, cache_hit_rate: 72.5,
+    origin_bytes: 3_400_000_000, origin_response_ms: 38, errors: [5, 7, 0],
+    top_countries: [['SE', 3_500_000_000], ['US', 3_000_000_000]],
+    bandwidth: { [day]: 8_000_000_000 }, requests_served: { [day]: 2200 },
+    cache_hit: { [day]: 75 }, origin_traffic: { [day]: 3_400_000_000 },
+    origin_response: { [day]: 38 }, error_charts: [{ [day]: 3 }, { [day]: 7 }, {}],
+    UserBalanceHistoryChart: stats.UserBalanceHistoryChart,
+  };
+  provider.history[0].cdn = { usd: 0.5 };
+  await reload();
+  const assertUsage = () => {
+    const text = textOf(panel());
+    assert.match(text, /CDN bandwidth12.5 GB/);
+    assert.match(text, /CDN requests3,200/);
+    assert.match(text, /Cache hit rate72.5%/);
+    assert.match(text, /Origin traffic3.4 GB/);
+    assert.match(text, /Origin response time38.0 ms/);
+    assert.match(text, /3xx responses5/);
+    assert.match(text, /4xx responses7/);
+    assert.match(text, /5xx responses0/);
+    assert.match(text, /Sweden3.5 GBUnited States3.0 GB/);
+    assert.ok(panel().querySelector('[role="img"][aria-label^="CDN bandwidth,"]'));
+    assert.ok(panel().querySelector('[role="img"][aria-label^="4xx responses,"]'));
+    assert.equal([...panel().querySelectorAll('time')][0]?.dateTime, new Date(updated * 1000).toISOString());
+    assert.doesNotMatch(root.innerHTML, /UserBalanceHistoryChart|87654\.321/);
+  };
+  assertUsage();
+  assert.match(textOf(cost().querySelector('tfoot')), /Total of available estimates\$4.25\$2.13/);
+  assert.match(textOf(cost()), /CDN\$0.25\$0.13/);
+  assert.match(textOf(cost()), /lower-bound Standard Network estimates/);
+  const history = cost().querySelector('[aria-labelledby="resources-bunny-history"]');
+  assert.match(textOf(history.querySelector('tbody')), /2026-10\$1.75.*\$0.50/);
+  assert.match(history.querySelector('[role="img"]').getAttribute('aria-label'), /CDN \$0.50/);
+
+  provider.cdn.status = 'unavailable';
+  await reload();
+  assertUsage();
+  assert.match(textOf(panel()), /Not available · last successful figures shown/);
+  assert.match(textOf(cost()), /CDN\$0.25\$0.13.*last successful figures shown/);
 });
 
 test('Bot Resources rounds combined memory up from bytes, including zero and block boundaries', async () => {

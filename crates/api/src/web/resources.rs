@@ -10,6 +10,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use jmodguard::cgroup::CgroupRelation;
 use jmodguard::config::HostingEstimateConfig;
 use jmodguard::db::{self, ResourceRecords};
@@ -173,11 +174,22 @@ pub async fn overview(
     headers: HeaderMap,
     Query(query): Query<ResourcesQuery>,
 ) -> Reply {
-    authorize(&app, &session, &headers).await?;
+    overview_with_clock(&app, session, headers, query, Utc::now).await
+}
+
+async fn overview_with_clock(
+    app: &Arc<ApiState>,
+    session: tower_sessions::Session,
+    headers: HeaderMap,
+    query: ResourcesQuery,
+    clock: impl FnOnce() -> DateTime<Utc>,
+) -> Reply {
+    authorize(app, &session, &headers).await?;
     let range = ResourceRange::parse(query.range.as_deref().unwrap_or("24h"))
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "range must be 1h, 24h, 7d or 30d"))?;
-    let now_ms = resources::unix_ms_now();
-    let (prepared, history_status) = history(&app, range, now_ms / 1000).await;
+    let now = clock();
+    let now_ms = now.timestamp_millis();
+    let (prepared, history_status) = history(app, range, now_ms / 1000).await;
     let api_status = ProcessStatus::current(api_interval_ms());
     Ok(build_response(
         range,
@@ -186,7 +198,7 @@ pub async fn overview(
         history_status,
         &api_status,
         &app.cfg.web.hosting_estimate,
-        app.bunny_costs.view(chrono::Utc::now()),
+        app.bunny_costs.view(now),
     ))
 }
 
@@ -644,4 +656,4 @@ pub async fn run_rollups(log_dir: Option<std::path::PathBuf>, poll_start: tokio:
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

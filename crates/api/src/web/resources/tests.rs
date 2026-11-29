@@ -92,6 +92,16 @@ async fn response_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+pub(in crate::web) async fn owner_response_at(app: &Arc<ApiState>, now: DateTime<Utc>) -> Value {
+    let owner = signed_in(app, app.cfg.bot.owner_id).await;
+    response_json(
+        overview_with_clock(app, owner, origin(app), range("1h").0, || now)
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
 fn minute(start_secs: i64, cpu: u32, requests: u64, started_ms: i64) -> Rollup {
     let mut rollup = Rollup::empty(start_secs, MINUTE_SECS);
     rollup.cpu_avg_tenths = Some(cpu);
@@ -602,6 +612,8 @@ async fn owner_response_reports_orphaned_bunny_settings_as_not_configured() {
     for (variable, value) in [
         ("JMODGUARD_BUNNY_MC_APP_ID", "placeholder-app"),
         ("JMODGUARD_BUNNY_MC_STATS_KEY", "placeholder-stats-key"),
+        ("JMODGUARD_BUNNY_CDN_STATS_KEY", "placeholder-cdn-key"),
+        ("JMODGUARD_BUNNY_PULL_ZONE_ID", "000042"),
     ] {
         f.app
             .bunny_costs
