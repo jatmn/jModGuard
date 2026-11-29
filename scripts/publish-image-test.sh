@@ -104,13 +104,13 @@ assert.deepEqual(Object.keys(config.packages), ["."]);
 assert.deepEqual(Object.keys(manifest), ["."]);
 assert.match(manifest["."], /^[0-9]+\.[0-9]+\.[0-9]+$/);
 // Release PRs must bump the workspace packages in Cargo.lock, or --locked CI fails.
-// Release Please runs every updater for a path (leading slashes stripped, globs
+// Release Please runs every updater for a path (slashes trimmed here, globs
 // expanded), so allow exactly one Cargo.lock updater and no globs.
 // String entries use the generic updater on that path.
 const extraFiles = config.packages["."]["extra-files"];
 assert.ok(extraFiles.every((f) => !f.glob));
 const lockFiles = extraFiles.filter(
-  (f) => (typeof f === "string" ? f : f.path).replace(/^\/+/, "") === "Cargo.lock",
+  (f) => (typeof f === "string" ? f : f.path).replace(/^\/+|\/+$/g, "") === "Cargo.lock",
 );
 assert.equal(lockFiles.length, 1);
 const [lockFile] = lockFiles;
