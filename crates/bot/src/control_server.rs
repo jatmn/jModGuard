@@ -1026,6 +1026,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn deletion_requests_are_rechecked_for_a_moderator_at_execution() {
+        use db::guild_data::{AccessLevel, AccessRole, DeletionOrigin};
+        let (bot, path) = writer_bot().await;
+        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        bot.tenant
+            .activate(enrollment.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let create = |id: char, origin| db::ControlOp::CreateDeletionRequest {
+            scope: scope(&enrollment),
+            origin,
+            request_id: id.to_string().repeat(32),
+            // One account per request; an unfinished request per account is unique.
+            subject_id: 4242 + i64::from(u32::from(id)),
+            actor_id: 7,
+            now: 1,
+            recorded_at: None,
+        };
+        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
+
+        let kicker = Arc::new(Cache::new());
+        remember_guild_with_permissions(
+            &kicker,
+            10,
+            Some(actor_member(10, true)),
+            Permissions::KICK_MEMBERS,
+        );
+        bot.install_discord_cache(Arc::clone(&kicker));
+        let reply = submit(bound, seal(&create('e', DeletionOrigin::Guild), 7));
+        assert_eq!(
+            failure_message(&reply),
+            "actor is not allowed to use this enrollment"
+        );
+        assert_eq!(
+            db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+                .await
+                .unwrap(),
+            enrollment
+        );
+
+        // A member with no moderation permission and no mapped role is refused.
+        let mut member = actor_member(10, false);
+        member.roles = vec![RoleId::new(30)];
+        let cache = Arc::new(Cache::new());
+        remember_guild(&cache, 10, Some(member.clone()));
+        bot.install_discord_cache(Arc::clone(&cache));
+        let reply = submit(bound, seal(&create('a', DeletionOrigin::Guild), 7));
+        assert_eq!(failure_message(&reply), "actor is not allowed");
+
+        // A role mapped to the moderator level is accepted from the bot's own member data.
+        let (store, live) = bot.tenant.live(enrollment.clone()).await.unwrap();
+        let revision = store.tenant_settings(live.clone()).await.unwrap().revision;
+        store
+            .set_access_roles(
+                live.clone(),
+                &revision,
+                vec![AccessRole {
+                    role_id: 30,
+                    level: AccessLevel::Moderator,
+                }],
+            )
+            .await
+            .unwrap();
+        let reply = submit(bound, seal(&create('b', DeletionOrigin::Guild), 7));
+        assert!(matches!(reply, ControlReply::Saved { .. }), "{reply:?}");
+        // The same role never reaches the operator's cross-server workflow.
+        let reply = submit(bound, seal(&create('c', DeletionOrigin::Operator), 7));
+        assert_eq!(failure_message(&reply), "owner is required");
+
+        // Kick Members alone qualifies; the role mapping is not needed.
+        let revision = store.tenant_settings(live.clone()).await.unwrap().revision;
+        store
+            .set_access_roles(live, &revision, Vec::new())
+            .await
+            .unwrap();
+        let reply = submit(bound, seal(&create('d', DeletionOrigin::Guild), 7));
+        assert_eq!(failure_message(&reply), "actor is not allowed");
+        bot.install_discord_cache(kicker);
+        let reply = submit(bound, seal(&create('d', DeletionOrigin::Guild), 7));
+        assert!(matches!(reply, ControlReply::Saved { .. }), "{reply:?}");
+        drop(bot);
+        cleanup(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn settings_access_role_may_edit_configuration_but_not_manage_server_work() {
         use db::guild_data::{AccessLevel, AccessRole};
         let (bot, path) = writer_bot().await;

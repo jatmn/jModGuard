@@ -994,3 +994,91 @@ async fn an_unsettled_ban_about_the_account_waits_for_settlement() {
         DirectoryErasure::ModerationInProgress
     );
 }
+
+#[tokio::test]
+async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
+    let (_f, store, scope) = ready().await;
+    let started = NOW - 1_000;
+    let row = store
+        .create_deletion_request_at(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            CaseId::new(),
+            SUBJECT,
+            MODERATOR,
+            NOW,
+            Some(started),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row.created_at_ms, started,
+        "the request's start, not this write"
+    );
+    assert_eq!(
+        row.expires_at_ms,
+        Some(started + UNCONFIRMED_RETENTION_MS),
+        "the request expires as one"
+    );
+    for (recorded_at, closed) in [
+        (NOW + 1, false),
+        (0, false),
+        (NOW - UNCONFIRMED_RETENTION_MS, true),
+    ] {
+        let error = store
+            .create_deletion_request_at(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                CaseId::new(),
+                OTHER,
+                MODERATOR,
+                NOW,
+                Some(recorded_at),
+            )
+            .await
+            .unwrap_err();
+        let code = error.downcast_ref::<DeletionError>();
+        assert!(
+            if closed {
+                matches!(code, Some(DeletionError::Conflict))
+            } else {
+                matches!(code, Some(DeletionError::Invalid))
+            },
+            "{recorded_at}: {error:#}"
+        );
+    }
+
+    // A confirmed row has no expiry, so replaying its create long after the
+    // unconfirmed window returns it instead of failing.
+    for step in [
+        DeletionStep::Verify(VerificationMethod::DiscordDm),
+        DeletionStep::Confirm,
+    ] {
+        store
+            .step_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                row.request_id.clone(),
+                step,
+                MODERATOR,
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let later = NOW + UNCONFIRMED_RETENTION_MS + 1;
+    let replayed = store
+        .create_deletion_request_at(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            row.request_id.clone(),
+            SUBJECT,
+            MODERATOR,
+            later,
+            Some(started),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.state, DeletionState::Queued);
+    assert_eq!(replayed.request_id, row.request_id);
+}

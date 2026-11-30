@@ -2555,7 +2555,7 @@ function trackDraft(event) {
     event.target.matches("input, textarea, select") &&
     !event.target.hasAttribute("data-search") &&
     !event.target.closest("[data-no-draft]") &&
-    !["events", "members", "bans"].includes(state.tab)
+    !["events", "members", "bans", "deletions", "owner-deletions"].includes(state.tab)
   )
     markDirty();
 }
@@ -2579,10 +2579,14 @@ function Content() {
   };
   // Owner sections cover every server the bot serves; they need no selected
   // guild or loaded configuration.
-  const ownerSections = { servers: TabOwnerServers, usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics, resources: TabBotResources };
+  const ownerSections = {
+    servers: TabOwnerServers, usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics,
+    resources: TabBotResources, "owner-deletions": TabOwnerDeletions,
+  };
   const tab = workspaceTab(state.tab);
   if (tab === "server-enrollment") return h(TabServerEnrollment);
   if (Object.hasOwn(ownerSections, tab)) return h(ownerSections[tab]);
+  if (tab === "deletions") return h(TabDeletions, { key: state.guildId });
   if (!tab)
     return emptyPanel(
       state.me?.role_discovery_incomplete ? "Server discovery incomplete" : "You don't have access to any servers using jModGuard",
@@ -2742,6 +2746,7 @@ const workspaceNavigation = [
   ["Moderation", [
     ["cases", "Cases", "dashboard"], ["bans", "Bans", "dashboard"], ["members", "Members", "dashboard"],
     ["actions", "Bot actions", "dashboard"], ["events", "Audit Log", "dashboard"],
+    ["deletions", "Deletions", "deletions"],
   ]],
   ["Automod", [
     ["rules", "Automod Rules", "settings"], ["badwords", "Badwords", "settings"],
@@ -2757,10 +2762,11 @@ const workspaceNavigation = [
   ["Owner", [
     ["servers", "Bot servers", "owner"], ["resources", "Bot Resources", "owner"],
     ["usage", "Database Usage", "owner"], ["platform-analytics", "Platform analytics", "owner"],
+    ["owner-deletions", "Deletions (all servers)", "owner"],
   ]],
 ];
 const tabAccess = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, , access]) => [tab, access])));
-const guildAccessRank = { none: 0, dashboard: 1, settings: 2, manage: 3 };
+const guildAccessRank = { none: 0, dashboard: 1, moderator: 2, settings: 3, manage: 4 };
 
 let pendingCase = null;
 
@@ -2893,25 +2899,39 @@ function workspaceStatus({ activity, edits }) {
   return "Changes saved with each action";
 }
 
+// Moderators of the selected server: a Discord moderation permission or a
+// moderator-level role. The API and the bot check again for every request.
+function canHandleDeletions() {
+  return selectedGuild()?.can_handle_deletions === true;
+}
+
 function tabAllowed(tab) {
   const access = tabAccess.get(tab);
   if (access === "owner") return isBotOwner();
   if (access === "enrollment") return canEnrollServer();
+  if (access === "deletions") return canHandleDeletions();
   return guildAccessRank[guildAccess()] >= guildAccessRank[access];
 }
 
 function workspaceTab(tab) {
   if (tabAllowed(tab)) return tab;
   if (tabAllowed("dashboard")) return "dashboard";
+  if (tabAllowed("deletions")) return "deletions";
   return canEnrollServer() ? "server-enrollment" : null;
 }
 
+// Deletions loads its own membership token; a moderator may have no dashboard access.
 function tabNeedsGuildConfig() {
   const access = tabAccess.get(state.tab);
-  return access !== undefined && access !== "owner" && access !== "enrollment";
+  return access !== undefined && access !== "owner" && access !== "enrollment" && access !== "deletions";
 }
 
 async function loadWorkspaceConfig() {
+  // Deletions reads its own membership token; show the selected server's requests.
+  if (state.tab === "deletions") {
+    renderTab();
+    return;
+  }
   // Navigation may show an owner panel while the selected guild's read is pending.
   if (tabNeedsGuildConfig() && await loadConfig() && tabNeedsGuildConfig()) renderTab();
 }
@@ -9050,7 +9070,21 @@ function leaveCaseView(next) {
   next();
 }
 
-function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterKey }) {
+function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterKey, redacted }) {
+  if (redacted) {
+    return h(
+      "div",
+      { className: "case-person-card" },
+      h("span", { className: "case-avatar case-avatar-lg", "aria-hidden": "true" }, h(Icon, { name: "trash" })),
+      h(
+        "div",
+        { className: "case-person-body" },
+        h("span", { className: "case-role" }, role),
+        h("strong", {}, "Removed on request"),
+        h("span", { className: "muted" }, "A deletion request removed this person from the case."),
+      ),
+    );
+  }
   if (!id) {
     return h(
       "div",
@@ -9124,7 +9158,9 @@ function caseTimeline(c, history, names) {
       title: `${action?.label || "Action"} recorded`,
       detail: c.actor_id
         ? `By ${casePersonText(c.actor_id, names)}`
-        : caseAutomatic(c.actor_id, source) ? "By jModGuard automod" : "Moderator not recorded",
+        : c.redacted?.actor
+          ? "Moderator removed on request"
+          : caseAutomatic(c.actor_id, source) ? "By jModGuard automod" : "Moderator not recorded",
       meta: CASE_SOURCES[source] || null,
       at: c.occurred_at_ms,
     },
@@ -9148,6 +9184,8 @@ function caseTimeline(c, history, names) {
       const reason = fix.reason === "clear" ? "Reason cleared." : fix.reason?.set != null ? `Reason changed to: ${fix.reason.set}` : null;
       const changed = fix.outcome ? `Outcome set to ${caseEntry(CASE_OUTCOMES, fix.outcome)?.label || fix.outcome}.` : null;
       items.push({ ...base, icon: "pencil", intent: "warning", title: `Record corrected${by}`, detail: [changed, reason].filter(Boolean).join(" ") || null, note: fix.explanation || null });
+    } else if (body.removed) {
+      items.push({ ...base, icon: "trash", intent: "neutral", title: "Entry removed on request", detail: "A deletion request removed this entry's text." });
     } else if (body.policy) {
       items.push({ ...base, icon: "shield", intent: "success", title: "Rule matched", detail: body.policy.description || null, meta: `Rule ${body.policy.rule_id} · revision ${body.policy.revision}` });
     } else {
@@ -9447,8 +9485,8 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
       h(
         "div",
         { className: "case-who" },
-        h(CasePersonCard, { role: "Subject", id: c.subject_id, names, guildId, onFilter, filterKey: "subject" }),
-        h(CasePersonCard, { role: "Moderator", id: c.actor_id, names, automatic, guildId, onFilter, filterKey: "actor" }),
+        h(CasePersonCard, { role: "Subject", id: c.subject_id, names, guildId, onFilter, filterKey: "subject", redacted: c.redacted?.subject }),
+        h(CasePersonCard, { role: "Moderator", id: c.actor_id, names, automatic, guildId, onFilter, filterKey: "actor", redacted: c.redacted?.actor }),
       ),
     ),
     h(
@@ -9718,8 +9756,8 @@ function tabCases() {
               ),
               h("td", {}, c ? h(CaseBadge, { kind: "action", value: c.action }) : "Summary unavailable"),
               h("td", {}, c?.outcome ? h(CaseBadge, { kind: "outcome", value: c.outcome }) : ""),
-              h("td", {}, c?.subject_id ? h(CasePersonCell, { id: String(c.subject_id), names }) : ""),
-              h("td", {}, c ? h(CasePersonCell, { id: c.actor_id ? String(c.actor_id) : null, names, empty: caseAutomatic(c.actor_id, c.source_kind) ? "jModGuard automod" : "Not recorded" }) : ""),
+              h("td", {}, c?.subject_redacted ? h("span", { className: "muted" }, "Removed on request") : c?.subject_id ? h(CasePersonCell, { id: String(c.subject_id), names }) : ""),
+              h("td", {}, c ? h(CasePersonCell, { id: c.actor_id ? String(c.actor_id) : null, names, empty: c.actor_redacted ? "Removed on request" : caseAutomatic(c.actor_id, c.source_kind) ? "jModGuard automod" : "Not recorded" }) : ""),
               h("td", { className: "muted" }, c?.occurred_at_ms ? h(CaseTime, { ms: c.occurred_at_ms }) : ""),
             );
           };
@@ -10271,7 +10309,8 @@ function tabSettings() {
 
 const ACCESS_LEVELS = [
   ["dashboard", "Dashboard"],
-  ["settings", "Dashboard and settings"],
+  ["moderator", "Dashboard and deletion requests"],
+  ["settings", "Dashboard, deletion requests and settings"],
 ];
 
 function accessRoleRows(roles) {
@@ -10317,7 +10356,8 @@ function AccessRolesCard({ settings, revisions }) {
       h(GoodToKnow, {
         items: [
           "Discord’s Ban Members permission allows ban actions at either access level.",
-          "Settings access can also edit rules, badwords, known spam and images, templates, log channels and bot settings.",
+          "Moderator access can also handle deletion requests for this server.",
+          "Settings access can also handle deletion requests and edit rules, badwords, known spam and images, templates, log channels and bot settings.",
           "Commands, copying configuration, member import controls, case notes and this list need Manage Server.",
           "Removing case records requires server ownership or both Manage Server and Administrator permissions.",
           `A removed role stops working as soon as the bot sees the change, and within ${ttl >= 120 ? `${Math.round(ttl / 60)} minutes` : `${ttl} seconds`} at most.`,
@@ -12072,6 +12112,502 @@ function tabBans() {
     }),
   );
 }
+const DELETION_METHODS = [
+  ["discord_dm", "A direct message from that account"],
+  ["server_message", "A message from that account in this server"],
+  ["signed_in_ticket", "A support ticket the account opened while signed in"],
+  ["other_channel", "Another reply from that account"],
+];
+
+const DELETION_STATES = {
+  verifying: { label: "Waiting for verification", badge: "badge-warning" },
+  verified: { label: "Verified, waiting for confirmation", badge: "badge-info" },
+  queued: { label: "In progress", badge: "badge-info" },
+  attention: { label: "Needs attention", badge: "badge-error" },
+  complete: { label: "Complete", badge: "badge-success" },
+};
+
+const DELETION_ATTENTION = {
+  moderation_in_progress: "A ban for this account is still being recorded. Retry in a few minutes.",
+  evidence_cleanup_pending: "Private evidence files could not be deleted yet. Check evidence storage, then retry.",
+  cases_remaining: "A moderation case still names this account. Retry, or remove the case.",
+  erasure_failed: "The erasure stopped before finishing. Retry. If it keeps stopping, contact the bot operator.",
+  servers_missing: "Some servers have no finished request yet. The result is shown once every server is complete.",
+};
+
+const DELETION_COUNTS = [
+  ["directory_entries", "member-directory entries"],
+  ["message_snapshots", "saved message snapshots"],
+  ["cases_redacted", "moderation cases edited"],
+  ["history_entries", "case history entries edited"],
+  ["evidence_items", "evidence items removed"],
+  ["audit_records", "unresolved audit records"],
+  ["core_records", "warnings, ban list and audit log records"],
+];
+
+function newDeletionRequestId() {
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+function deletionReference(id) {
+  return String(id || "").slice(0, 8).toUpperCase();
+}
+
+function deletionDate(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }) : "an unknown date";
+}
+
+// Private result for the handler to send the requester. It never contains the
+// requester's ID, names or message text.
+function deletionResultText(request, where) {
+  const result = request.result || {};
+  const removed = DELETION_COUNTS
+    .filter(([key]) => Number(result[key]) > 0)
+    .map(([key, label]) => `${result[key]} ${label}`);
+  const lines = [
+    `Your data deletion request (reference ${deletionReference(request.request_id)}) for ${where} was completed on ${deletionDate(request.completed_at_ms)}.`,
+    removed.length
+      ? `We removed or redacted: ${removed.join(", ")}.`
+      : Number(result.retained_active_bans) > 0
+        ? "Apart from the active ban described below, we found no stored data about your account to remove."
+        : "We found no stored data about your account.",
+    "Your Discord ID, message excerpts and other identifying details were removed from moderation cases and their history. Other members' information in those cases was kept.",
+    "Moderation actions already taken in Discord, such as bans, were not changed, and messages already posted to Discord are handled by Discord and the server.",
+  ];
+  if (Number(result.retained_active_bans) > 0) {
+    lines.push("An active ban keeps only your Discord ID, so the ban can still be lifted later. Ask us again after it ends if you want that removed too.");
+  }
+  lines.push("If you stay in or rejoin the server, new activity can create new records. Backups taken earlier expire under our hosting provider's retention period.");
+  return lines.join("\n\n");
+}
+
+function DeletionStatus({ request }) {
+  const info = DELETION_STATES[request.state] || { label: request.state, badge: "" };
+  return h(
+    React.Fragment,
+    null,
+    h("span", { className: `badge badge-soft ${info.badge}` }, info.label),
+    request.state === "attention" && h("p", { className: "err" }, DELETION_ATTENTION[request.attention] || "The erasure stopped before finishing. Retry."),
+  );
+}
+
+function DeletionPreview({ preview }) {
+  const guild = preview?.guild || {};
+  const core = preview?.core || {};
+  const rows = [
+    ["Member-directory entries", guild.directory_entries],
+    ["Saved message snapshots", guild.message_snapshots],
+    ["Cases filed against them", guild.cases_about],
+    ["Other cases that name them", guild.cases_mentioning],
+    ["Case history entries", guild.history_entries],
+    ["Evidence items", guild.evidence_items],
+    ["Unresolved audit records", guild.audit_records],
+    ["Warnings", core.warnings],
+    ["Ban list records", core.bans],
+    ["Audit log entries", core.audit_log_entries],
+  ];
+  return h(
+    "div",
+    { className: "deletion-preview" },
+    h("ul", null, ...rows.map(([label, count]) => h("li", { key: label }, `${label}: ${Number(count) || 0}`))),
+    guild.moderation_in_progress && h("p", { className: "err" }, "A ban for this account is still being recorded. The erasure waits until it finishes."),
+    Number(core.active_bans) > 0 && h("p", { className: "muted" }, "An active ban keeps only the Discord ID, so it can still be lifted."),
+    h("p", { className: "muted" }, "Cases filed against them keep the action, time and moderator. Names typed into notes are not detected; remove such a case with Remove case record."),
+  );
+}
+
+// One request's controls. `call` sends a step and returns the updated request.
+function DeletionRequestControls({ request, call, onPreview, preview, where }) {
+  const [method, setMethod] = useState(DELETION_METHODS[0][0]);
+  if (isPreview()) return h("span", { className: "muted" }, "Read-only preview");
+  const id = request.request_id;
+  const cancel = h(ActionButton, {
+    className: "btn btn-sm btn-ghost",
+    onClick: async () => {
+      if (!confirm("Cancel this request? It is deleted with the Discord ID it holds.")) return;
+      await call(id, "", "DELETE");
+      toast("Request cancelled", "success");
+    },
+  }, "Cancel request");
+  switch (request.state) {
+    case "verifying":
+      return h(
+        "div",
+        { className: "deletion-controls" },
+        field(
+          "How did they prove they control this account?",
+          h(Select, { className: "select", value: method, onChange: (event) => setMethod(event.target.value) },
+            DELETION_METHODS.map(([value, label]) => h("option", { key: value, value }, label))),
+        ),
+        h(ActionButton, {
+          className: "btn btn-sm btn-primary",
+          onClick: async () => {
+            await call(id, "/verify", "POST", { method });
+            toast("Request verified", "success");
+          },
+        }, "Mark verified"),
+        cancel,
+      );
+    case "verified":
+      return h(
+        "div",
+        { className: "deletion-controls" },
+        h(ActionButton, { className: "btn btn-sm", onClick: () => onPreview(id) }, "Preview what will be removed"),
+        preview && h(DeletionPreview, { preview }),
+        h(ActionButton, {
+          className: "btn btn-sm btn-error",
+          disabled: !preview,
+          onClick: async () => {
+            if (!confirm(`Erase this account's data in ${where}? Discord moderation actions are not changed. This cannot be undone.`)) return;
+            // An owner preview names the servers it covered; confirm only those.
+            await call(id, "/confirm", "POST", preview.guilds ? { guilds: preview.guilds, subject_id: preview.subject_id } : null);
+            toast("Erasure started", "success");
+          },
+        }, "Confirm erasure"),
+        cancel,
+      );
+    case "attention":
+      if (request.attention === "servers_missing") {
+        return h("span", { className: "muted" }, "Waiting for every server to finish.");
+      }
+      return h(ActionButton, {
+        className: "btn btn-sm btn-primary",
+        onClick: async () => {
+          await call(id, "/retry", "POST");
+          toast("Erasure resumed", "success");
+        },
+      }, "Retry");
+    case "complete": {
+      const text = deletionResultText(request, where);
+      return h(
+        "details",
+        { className: "deletion-result" },
+        h("summary", null, "Result for the requester"),
+        h("pre", { className: "deletion-result-text" }, text),
+        h(ActionButton, {
+          className: "btn btn-sm",
+          onClick: async () => {
+            await navigator.clipboard.writeText(text);
+            toast("Result copied", "success");
+          },
+        }, "Copy result"),
+      );
+    }
+    default:
+      return h("span", { className: "muted" }, "The bot is erasing this account's data.");
+  }
+}
+
+function DeletionIntro({ retention, operator }) {
+  return h(
+    React.Fragment,
+    null,
+    h("p", { className: "muted" }, operator
+      ? "Private requests that cover every server the bot hosts. Server moderators never see them."
+      : "Handle a request from someone who wants their data removed from this server."),
+    h(GoodToKnow, {
+      items: [
+        "Record the requester's Discord user ID, then confirm they control that account before anything is removed. An ID alone is not proof.",
+        "The preview shows counts only, and only after verification.",
+        "Erasure removes their member-directory entries and saved messages, and their IDs, excerpts and notes from moderation cases and history. Other members' information stays.",
+        "Discord moderation actions, such as bans, are not changed.",
+        `Unconfirmed requests are removed after ${retention?.unconfirmed_days ?? 30} days. Completed requests keep only counts for ${retention?.completed_days ?? 90} days.`,
+        operator
+          ? "Each server is erased separately; the status shows each server."
+          : "To cover other servers this bot runs in, ask the bot operator privately. They can run one request across every server.",
+      ],
+    }),
+  );
+}
+
+function TabDeletions() {
+  const guildId = state.guildId;
+  const where = selectedGuild()?.name || "this server";
+  const result = useApiRead(`/api/guilds/${guildId}/deletions`);
+  const [subject, setSubject] = useState("");
+  const [previews, setPreviews] = useState({});
+  const enrollment = result.data?.enrollment_id;
+  const send = (path, method, body = null) => {
+    if (!enrollment) throw new Error("Deletion requests are still loading.");
+    return apiRequest(path, method, body, undefined, { "x-jmodguard-enrollment": enrollment });
+  };
+  const call = async (id, step, method, body = null) => {
+    await send(`/api/guilds/${guildId}/deletions/${id}${step}`, method, body);
+    result.refresh();
+  };
+  const record = async () => {
+    const id = parseSnowflake(subject.trim());
+    if (!id) throw new Error("Enter the requester's numeric Discord user ID.");
+    try {
+      await send(`/api/guilds/${guildId}/deletions/${newDeletionRequestId()}`, "PUT", { subject_id: id });
+    } catch (error) {
+      if (error.code === "deletion_duplicate") throw new Error("This account already has an unfinished request below.");
+      throw error;
+    }
+    setSubject("");
+    toast("Request recorded. Verify the requester next.", "success");
+    result.refresh();
+  };
+  const onPreview = async (id) => {
+    const preview = await send(`/api/guilds/${guildId}/deletions/${id}/preview`, "POST");
+    setPreviews((current) => ({ ...current, [id]: preview }));
+  };
+  const requests = result.data?.requests || [];
+  return h(
+    "div",
+    null,
+    h("h2", null, "Deletions"),
+    h(DeletionIntro, { retention: result.data?.retention }),
+    !isPreview() && h(
+      "div",
+      { className: "card bg-base-100 card-border" },
+      h(
+        "div",
+        { className: "card-body" },
+        h("h3", { className: "card-title" }, "Record a request"),
+        h("div", { className: "row form-row", "data-no-draft": true },
+          field("Requester's Discord user ID", h(Input, {
+            type: "text", className: "input", inputMode: "numeric", value: subject,
+            placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
+          })),
+          h(ActionButton, { className: "btn btn-primary", disabled: !enrollment, onClick: record }, "Record request"),
+        ),
+      ),
+    ),
+    h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
+    h(
+      DataTable,
+      { headings: ["Recorded", "Request", "Status", "Next step"] },
+      result.loading || result.error || !requests.length
+        ? h("tr", null, h("td", { colSpan: 4 },
+          result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No deletion requests."))
+        : requests.map((request) => h(
+          "tr",
+          { key: request.request_id },
+          h("td", null, memberTime(request.created_at_ms)),
+          h("td", null,
+            h("div", null, `Reference ${deletionReference(request.request_id)}`),
+            request.subject_id ? h("small", { className: "mono" }, `Account ${request.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
+          h("td", null, h(DeletionStatus, { request })),
+          h("td", null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where })),
+        )),
+    ),
+  );
+}
+
+// The operator's private requests, grouped across every hosted server.
+function TabOwnerDeletions() {
+  const result = useApiRead(isBotOwner() ? "/api/owner/deletions" : null);
+  const [subject, setSubject] = useState("");
+  const [previews, setPreviews] = useState({});
+  const [pendingCreate, setPendingCreate] = useState(null);
+  if (!isBotOwner()) {
+    return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
+  }
+  // A step that some servers refused is a failure, so the shared controls never
+  // report success for it.
+  const failures = (response) => {
+    const failed = (response?.guilds || []).filter((guild) => guild.error);
+    if (!failed.length) return null;
+    const error = new Error(`${failed.length} server(s) did not accept this step: ${failed[0].error}`);
+    error.codes = failed.map((guild) => guild.code).filter(Boolean);
+    return error;
+  };
+  const call = async (id, step, method, body = null) => {
+    const response = await apiRequest(`/api/owner/deletions/${id}${step}`, method, body);
+    result.refresh();
+    const failed = failures(response);
+    if (failed) throw failed;
+  };
+  // Record `subject` under `requestId` in every hosted server. One request ID
+  // stays bound to one account: a retry after a partial or failed create
+  // reuses the same ID so the servers it missed join the same request.
+  const recordIn = async (requestId, subjectId) => {
+    const response = await apiRequest(`/api/owner/deletions/${requestId}`, "PUT", { subject_id: subjectId });
+    result.refresh();
+    const failed = failures(response);
+    if (failed) throw failed;
+  };
+  // A partial or uncertain create keeps its request ID for the next attempt.
+  // A conflict means the ID can no longer take servers for this account (it
+  // finished somewhere, or names another account), so the next attempt starts
+  // a new request instead of retrying a closed one forever.
+  const record = async () => {
+    const id = parseSnowflake(subject.trim());
+    if (!id) throw new Error("Enter the requester's numeric Discord user ID.");
+    const requestId = pendingCreate?.subject === id ? pendingCreate.id : newDeletionRequestId();
+    setPendingCreate({ subject: id, id: requestId });
+    try {
+      await recordIn(requestId, id);
+    } catch (error) {
+      const closed = error.code === "deletion_conflict" || (error.codes || []).includes("deletion_conflict");
+      if (closed) {
+        setPendingCreate(null);
+        error.message = `Request ${deletionReference(requestId)} can no longer take more servers for this account. Select Record request again to start a new request.`;
+      } else {
+        error.message = `${error.message} Select Record request again to finish request ${deletionReference(requestId)}.`;
+      }
+      throw error;
+    }
+    setPendingCreate(null);
+    setSubject("");
+    toast("Request recorded in every server. Verify the requester next.", "success");
+  };
+  const onPreview = async (id) => {
+    const response = await apiRequest(`/api/owner/deletions/${id}/preview`, "POST");
+    // Confirmation needs every waiting server's counts. A server whose request
+    // already finished, that never had it, or that has no guild store yet
+    // answers with a code and has nothing to confirm; any other error (an
+    // unavailable store that could hold the request) blocks.
+    const failed = failures({ guilds: (response?.guilds || []).filter((guild) => guild.error && !guild.code) });
+    if (failed) {
+      setPreviews((current) => ({ ...current, [id]: undefined }));
+      throw failed;
+    }
+    const covered = (response?.guilds || []).filter((guild) => guild.ok).map((guild) => guild.guild_id);
+    if (!covered.length) {
+      setPreviews((current) => ({ ...current, [id]: undefined }));
+      throw new Error("No server is waiting for confirmation. Refresh the list.");
+    }
+    // The counts must all be for one account; confirmation is bound to it.
+    const accounts = new Set((response?.guilds || []).filter((guild) => guild.ok).map((guild) => guild.ok.subject_id));
+    if (accounts.size !== 1) {
+      setPreviews((current) => ({ ...current, [id]: undefined }));
+      throw new Error("This request names more than one account. Cancel it and record a new one.");
+    }
+    const sum = { guild: {}, core: {}, guilds: covered, subject_id: [...accounts][0] };
+    for (const guild of response?.guilds || []) {
+      for (const part of ["guild", "core"]) {
+        for (const [key, value] of Object.entries(guild.ok?.[part] || {})) {
+          sum[part][key] = typeof value === "boolean" ? (sum[part][key] || value) : (sum[part][key] || 0) + (Number(value) || 0);
+        }
+      }
+    }
+    setPreviews((current) => ({ ...current, [id]: sum }));
+  };
+  const groups = result.data?.requests || [];
+  const hosted = result.data?.hosted_guilds || [];
+  const unavailable = result.data?.unavailable_guilds || [];
+  // Steps still owed by the handler come first: verify, then confirm, then retry.
+  const stateOrder = ["verifying", "verified", "attention", "queued", "complete"];
+  return h(
+    "div",
+    null,
+    h("h2", null, "Deletions (all servers)"),
+    h(DeletionIntro, { retention: result.data?.retention, operator: true }),
+    (result.data?.unavailable_guilds || []).length > 0 &&
+      h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${result.data.unavailable_guilds.join(", ")}`),
+    h(
+      "div",
+      { className: "card bg-base-100 card-border" },
+      h(
+        "div",
+        { className: "card-body" },
+        h("h3", { className: "card-title" }, "Record a request for every server"),
+        h("div", { className: "row form-row", "data-no-draft": true },
+          field("Requester's Discord user ID", h(Input, {
+            type: "text", className: "input", inputMode: "numeric", value: subject,
+            placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
+          })),
+          h(ActionButton, { className: "btn btn-primary", onClick: record }, "Record request"),
+        ),
+        pendingCreate && h(
+          "p",
+          { className: "muted" },
+          `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
+          h("button", { type: "button", className: "btn btn-xs btn-ghost", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
+        ),
+      ),
+    ),
+    h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
+    h(
+      DataTable,
+      { headings: ["Request", "Servers", "Next step"] },
+      result.loading || result.error || !groups.length
+        ? h("tr", null, h("td", { colSpan: 3 },
+          result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No operator deletion requests."))
+        : groups.map((group) => {
+          const rows = group.guilds.map((guild) => guild.request);
+          // A hosted server with no row, or one that could not be read, has not
+          // finished: the request is never reported complete until every server is.
+          const present = new Set(group.guilds.map((guild) => guild.guild_id));
+          // A request takes part only in servers that hosted the bot when it was
+          // first recorded; the API records it again only there. So join time
+          // decides participation even for a server that cannot be read.
+          const recordedAt = Math.min(...rows.map((row) => row.created_at_ms));
+          const joinedBefore = (guildId) => {
+            const joined = hosted.find((guild) => guild.guild_id === guildId)?.joined_at_ms;
+            return !Number.isFinite(joined) || joined <= recordedAt;
+          };
+          const missing = hosted
+            .filter((guild) => !present.has(guild.guild_id) && !unavailable.includes(guild.guild_id) && joinedBefore(guild.guild_id))
+            .map((guild) => guild.guild_id);
+          const unreadable = unavailable.filter(joinedBefore);
+          const incomplete = missing.length > 0 || unreadable.length > 0;
+          // The servers a request missed can join it while the API reports
+          // recovery open, decided by the server clock; the PUT stays the final
+          // authority if the window closes after the list loads.
+          const stillOpen = (row) => group.recovery_open === true && Boolean(row.subject_id);
+          // The least advanced server decides the next step for the whole request.
+          let lead = stateOrder.map((phase) => rows.find((row) => row.state === phase)).find(Boolean) || rows[0];
+          if (incomplete && lead.state === "complete") lead = { ...lead, state: "attention", attention: "servers_missing" };
+          // One line per state and stop reason, so each server's instructions show.
+          const counts = new Map();
+          for (const row of rows) {
+            const key = `${row.state}:${row.attention || ""}`;
+            const entry = counts.get(key) || { row, count: 0 };
+            entry.count += 1;
+            counts.set(key, entry);
+          }
+          // A preview covers only the servers it counted; a server that became
+          // ready afterwards needs a fresh preview before anything is confirmed.
+          const preview = previews[group.request_id];
+          const ready = group.guilds.filter((guild) => guild.request.state === "verified").map((guild) => guild.guild_id);
+          const stale = Boolean(preview) && ready.some((guild) => !preview.guilds.includes(guild));
+          // The whole request finished when its last server did.
+          const finished = rows.map((row) => row.completed_at_ms).filter(Number.isFinite);
+          const total = { ...lead, result: {}, completed_at_ms: finished.length ? Math.max(...finished) : lead.completed_at_ms };
+          for (const row of rows) {
+            for (const [key, value] of Object.entries(row.result || {})) total.result[key] = (total.result[key] || 0) + (Number(value) || 0);
+          }
+          return h(
+            "tr",
+            { key: group.request_id },
+            h("td", null,
+              h("div", null, `Reference ${deletionReference(group.request_id)}`),
+              lead.subject_id ? h("small", { className: "mono" }, `Account ${lead.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
+            h("td", null,
+              ...[...counts].map(([key, { row, count }]) =>
+                h("div", { key }, h(DeletionStatus, {
+                  request: { ...lead, state: row.state, attention: row.attention ?? null },
+                }), ` ${count} server${count === 1 ? "" : "s"}`)),
+              missing.length > 0 && h("p", { className: "err" }, `Not recorded in ${missing.length} server${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.${stillOpen(lead) ? "" : " Record a new request to cover them."}`),
+              missing.length > 0 && stillOpen(lead) && !isPreview() && h(ActionButton, {
+                className: "btn btn-sm",
+                onClick: async () => {
+                  try {
+                    await recordIn(group.request_id, lead.subject_id);
+                  } catch (error) {
+                    if (error.code === "deletion_conflict" || (error.codes || []).includes("deletion_conflict")) {
+                      error.message = "This request can no longer take more servers. Record a new request to cover them.";
+                    }
+                    throw error;
+                  }
+                  toast("Request recorded in the missing servers", "success");
+                },
+              }, "Record in the missing servers"),
+              unreadable.length > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
+            h("td", null,
+              stale && lead.state === "verified" && h("p", { className: "muted" }, "Another server is ready since the preview. Preview again before confirming."),
+              h(DeletionRequestControls, {
+                request: total, call, onPreview, preview: stale ? null : preview, where: "the servers we host",
+              })),
+          );
+        }),
+    ),
+  );
+}
+
 function tabActions() {
   const guildId = state.guildId;
   const result = useApiRead(`/api/guilds/${guildId}/actions`);

@@ -244,6 +244,8 @@ pub fn parse_private_bind(raw: &str) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+use crate::db::guild_data::DeletionError;
+
 /// Preserve only the admission errors the API already exposes as typed failures.
 pub fn failure_reply(error: &anyhow::Error) -> ControlReply {
     use crate::bot_actions::RequestKeyError;
@@ -257,6 +259,30 @@ pub fn failure_reply(error: &anyhow::Error) -> ControlReply {
         Some("enrollment_changed")
     } else if error.is::<crate::db::EnrollmentUnverified>() {
         Some("enrollment_unverified")
+    } else if let Some(error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DeletionError>())
+    {
+        let (code, message) = match error {
+            DeletionError::Invalid => ("deletion_invalid", error.to_string()),
+            DeletionError::NotFound => ("deletion_not_found", error.to_string()),
+            DeletionError::State => ("deletion_state", error.to_string()),
+            DeletionError::Conflict => ("deletion_conflict", error.to_string()),
+            // The message carries the existing request ID for the handler.
+            DeletionError::Duplicate(id) => ("deletion_duplicate", id.as_str().to_owned()),
+        };
+        return ControlReply::Failed {
+            message,
+            code: Some(code.into()),
+        };
+    } else if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref(),
+            Some(crate::tenant::TenantError::Unplaced)
+        )
+    }) {
+        // Owner deletion results name a server that has no guild store yet.
+        Some("guild_store_unplaced")
     } else {
         error
             .downcast_ref::<crate::db::ServerAdminError>()
@@ -277,6 +303,15 @@ pub fn failure_error(message: String, code: Option<&str>) -> anyhow::Error {
         Some("action_enrollment_changed") => RequestKeyError::EnrollmentChanged.into(),
         Some("enrollment_changed") => crate::db::EnrollmentChanged.into(),
         Some("enrollment_unverified") => crate::db::EnrollmentUnverified.into(),
+        Some("deletion_invalid") => DeletionError::Invalid.into(),
+        Some("deletion_not_found") => DeletionError::NotFound.into(),
+        Some("deletion_state") => DeletionError::State.into(),
+        Some("deletion_conflict") => DeletionError::Conflict.into(),
+        Some("guild_store_unplaced") => crate::tenant::TenantError::Unplaced.into(),
+        Some("deletion_duplicate") => match crate::db::guild_data::CaseId::try_from(message) {
+            Ok(id) => DeletionError::Duplicate(id).into(),
+            Err(_) => DeletionError::Conflict.into(),
+        },
         _ => match code.and_then(crate::db::ServerAdminError::from_code) {
             Some(error) => error.into(),
             None => anyhow::anyhow!(message),
@@ -704,6 +739,40 @@ mod tests {
 
     fn sample_op() -> crate::db::ControlOp {
         crate::db::ControlOp::AbortUpgrade { id: "1".into() }
+    }
+
+    #[test]
+    fn deletion_errors_keep_their_type_across_the_control_link() {
+        let id = crate::db::guild_data::CaseId::new();
+        for error in [
+            DeletionError::NotFound,
+            DeletionError::State,
+            DeletionError::Invalid,
+            DeletionError::Conflict,
+            DeletionError::Duplicate(id.clone()),
+        ] {
+            let expected = format!("{error:?}");
+            let wrapped = anyhow::Error::from(error).context("apply failed");
+            let ControlReply::Failed { message, code } = failure_reply(&wrapped) else {
+                panic!("expected a failure reply");
+            };
+            let restored = failure_error(message, code.as_deref());
+            let restored = restored
+                .downcast_ref::<DeletionError>()
+                .expect("typed deletion error");
+            assert_eq!(format!("{restored:?}"), expected);
+        }
+        let wrapped =
+            anyhow::Error::from(crate::tenant::TenantError::Unplaced).context("apply failed");
+        let ControlReply::Failed { message, code } = failure_reply(&wrapped) else {
+            panic!("expected a failure reply");
+        };
+        assert_eq!(code.as_deref(), Some("guild_store_unplaced"));
+        let restored = failure_error(message, code.as_deref());
+        assert!(matches!(
+            restored.downcast_ref(),
+            Some(crate::tenant::TenantError::Unplaced)
+        ));
     }
 
     #[test]

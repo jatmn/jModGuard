@@ -1390,6 +1390,7 @@ impl BotState {
                     .filter_map(|need| match need {
                         db::ControlActorNeed::ManageGuild(guild)
                         | db::ControlActorNeed::GuildAdmin(guild)
+                        | db::ControlActorNeed::Moderator(guild)
                         | db::ControlActorNeed::BanMembers(guild) => Some(guild),
                         _ => None,
                     })
@@ -1408,16 +1409,31 @@ impl BotState {
         let decision = self.authorize_control_permissions(op, actor_user_id).await;
         if decision.is_err()
             && let Some(scope) = db::settings_role_scope(op)
-            && self.holds_settings_role(scope, actor_user_id).await
+            && self
+                .holds_access_role(scope, actor_user_id, db::guild_data::AccessLevel::Settings)
+                .await
+        {
+            return Ok(());
+        }
+        if decision.is_err()
+            && let Some(scope) = db::moderator_role_scope(op)
+            && self
+                .holds_access_role(scope, actor_user_id, db::guild_data::AccessLevel::Moderator)
+                .await
         {
             return Ok(());
         }
         decision
     }
 
-    /// A configuration edit from a Web UI access role mapped to the settings
-    /// level. Uses this process's Discord member data, never the API's claim.
-    async fn holds_settings_role(&self, scope: &db::ScopeWire, actor_user_id: i64) -> bool {
+    /// An edit from a Web UI access role mapped to `level` or higher. Uses this
+    /// process's Discord member data, never the API's claim.
+    async fn holds_access_role(
+        &self,
+        scope: &db::ScopeWire,
+        actor_user_id: i64,
+        level: db::guild_data::AccessLevel,
+    ) -> bool {
         let (Ok(guild_id), Ok(actor)) =
             (u64::try_from(scope.guild_id), u64::try_from(actor_user_id))
         else {
@@ -1432,10 +1448,10 @@ impl BotState {
         if roles.is_empty() {
             return false;
         }
-        match db::settings_access_roles_for(&self.tenant, scope).await {
+        match db::access_roles_at_least(&self.tenant, scope, level).await {
             Ok(mapped) => roles.iter().any(|role| mapped.contains(role)),
             Err(error) => {
-                tracing::warn!(guild_id, "settings access roles unavailable: {error:#}");
+                tracing::warn!(guild_id, "access roles unavailable: {error:#}");
                 false
             }
         }
@@ -1490,7 +1506,8 @@ impl BotState {
             }
             db::ControlActorNeed::ManageGuild(id)
             | db::ControlActorNeed::GuildAdmin(id)
-            | db::ControlActorNeed::BanMembers(id) => id,
+            | db::ControlActorNeed::BanMembers(id)
+            | db::ControlActorNeed::Moderator(id) => id,
         };
         match self.cached_guild_actor(guild_id, actor_user_id) {
             GuildActorCache::Known(cached) => {
@@ -1598,6 +1615,7 @@ fn cached_actor_from_discord(
         db::ControlActorNeed::ManageGuild(id)
         | db::ControlActorNeed::GuildAdmin(id)
         | db::ControlActorNeed::BanMembers(id)
+        | db::ControlActorNeed::Moderator(id)
             if id > 0 =>
         {
             id as u64
@@ -1642,6 +1660,16 @@ fn permission_bits(permissions: serenity::model::permissions::Permissions) -> u6
     }
     if permissions.manage_guild() {
         bits |= 1 << 5;
+    }
+    // Moderation permissions for deletion requests (`db::MODERATOR_BITS`).
+    if permissions.kick_members() {
+        bits |= 1 << 1;
+    }
+    if permissions.manage_messages() {
+        bits |= 1 << 13;
+    }
+    if permissions.moderate_members() {
+        bits |= 1 << 40;
     }
     bits
 }

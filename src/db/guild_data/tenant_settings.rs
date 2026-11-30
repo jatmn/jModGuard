@@ -11,7 +11,9 @@ use super::*;
 pub enum AccessLevel {
     /// Read-only dashboard, cases, members, logs and configuration.
     Dashboard,
-    /// Dashboard plus guild configuration edits.
+    /// Dashboard plus handling deletion requests for this server.
+    Moderator,
+    /// Moderator plus guild configuration edits.
     Settings,
 }
 
