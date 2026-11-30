@@ -12737,3 +12737,82 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         "{list}"
     );
 }
+
+#[tokio::test]
+async fn a_finished_operator_request_id_cannot_be_reused() {
+    use crate::db::guild_data::{
+        DeletionOrigin, DeletionRequestId, DeletionStep, VerificationMethod,
+    };
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "f".repeat(32);
+    let now = chrono::Utc::now().timestamp_millis();
+    // The first create reached only server 10, which has since finished.
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let request = DeletionRequestId::try_from(id.clone()).unwrap();
+    store
+        .create_deletion_request(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            request.clone(),
+            4242,
+            1,
+            now,
+        )
+        .await
+        .unwrap();
+    for step in [
+        DeletionStep::Verify(VerificationMethod::SignedInTicket),
+        DeletionStep::Confirm,
+    ] {
+        store
+            .step_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                request.clone(),
+                step,
+                1,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .complete_deletion_request(scope, request, 4242, now)
+        .await
+        .unwrap();
+
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    for subject in ["5353", "4242"] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/owner/deletions/{id}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{subject}");
+    }
+    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no row is written for another account"
+    );
+}

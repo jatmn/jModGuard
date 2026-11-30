@@ -471,21 +471,21 @@ pub async fn owner_create(
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
     let hosted = hosted(&app).await?;
-    // One request ID names one account everywhere. Check every reachable server
-    // before writing, so a partial earlier create cannot pair the ID with another
-    // account in the servers it missed. A completed row no longer holds an ID to
-    // compare, so a retry can still reach the servers the first create missed;
-    // each server's own create also refuses a different account atomically.
+    // One request ID names one account everywhere. Read every server before
+    // writing; an unreadable server could hold the ID for another account, so
+    // nothing is written until all can be read. A completed row no longer holds
+    // the Discord ID, so its request ID is closed: retrying with the same account
+    // fills servers an unfinished create missed, and a server missed by a request
+    // that has finished somewhere needs a new request.
     for enrollment in &hosted {
-        if let Ok(Some(existing)) = read_request(
+        if let Some(existing) = read_request(
             &app,
             enrollment.clone(),
             DeletionOrigin::Operator,
             id.clone(),
         )
-        .await
-            && existing.state != DeletionState::Complete
-            && existing.subject_id != Some(subject)
+        .await?
+            && (existing.state == DeletionState::Complete || existing.subject_id != Some(subject))
         {
             return Err(ApiError(DeletionError::Conflict.into()));
         }
