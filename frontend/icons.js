@@ -119,6 +119,8 @@ export const NAV_ICONS = {
   bans: { icon: "hammer", intent: "danger" },
   actions: { icon: "bot", intent: "info" },
   cases: { icon: "briefcase", intent: "warning" },
+  deletions: { icon: "trash", intent: "danger" },
+  "owner-deletions": { icon: "trash", intent: "danger" },
   settings: { icon: "sliders", intent: "neutral" },
   servers: { icon: "server", intent: "members" },
   usage: { icon: "database", intent: "neutral" },

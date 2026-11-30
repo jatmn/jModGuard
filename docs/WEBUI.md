@@ -42,28 +42,38 @@ own HTML with HTTP 200 and that the stylesheet returns HTTP 200 with a
 `text/css` content type. Follow each page’s link to the other.
 
 Fill in the API’s [`[legal]` configuration](CONFIGURATION.md#public-legal-details)
-before publishing the policy URLs. Before acting on a deletion request, verify
-that the requester controls the Discord account the request is about and use
-that account’s Discord user ID. Review its live member-directory entries, saved
-message snapshots, moderation cases and case history across the hosted guild stores.
-Coordinate the manual removal with the operator responsible for the bot’s
-guild-store writes so queued work and member sync are accounted for. Remove
-matching directory entries and snapshots.
+before publishing the policy URLs.
 
-Identify cases that contain the requester’s Discord IDs, message excerpts or
-other identifying data, including cases where the person appears only in a
-note or in evidence. Have the server owner or a Discord Administrator open
-each affected case in **Cases** and select **Remove case record**. This clears
-the case contents and all of its history together. Any Discord moderation
-action remains in effect.
+### Handling a deletion request
 
-Check the removal result for pending evidence cleanup. If cleanup is pending,
-open **Removed records / retry cleanup** and select **Retry cleanup** for the
-case. Follow the [private evidence cleanup instructions](TENANT-RUNTIME.md#cases-history-and-evidence)
-if the storage backend is unavailable. Tell the requester privately what was
-removed and which steps are still pending. Confirm evidence deletion only
-after cleanup succeeds. The public policy explains the initial response
-target and how later Discord events can recreate entries.
+Moderators handle requests for their own server in **Deletions**; see
+[deletion requests](DELETION-REQUESTS.md) for exactly what changes.
+
+1. **Record request** with the requester's Discord user ID. The request waits
+   for verification and is removed with its ID after 30 days if never confirmed.
+2. Confirm that the requester controls that account, for example a direct
+   message from it, then choose how in **Mark verified**. An entered ID alone
+   is never enough.
+3. **Preview what will be removed** shows counts for this server: directory
+   entries, saved messages, cases about or naming them, history entries,
+   evidence, warnings, ban-list and audit-log records. Names typed into notes
+   are not detected; remove such a case with **Remove case record**.
+4. **Confirm erasure**. The bot erases the data in the background; the status
+   shows **In progress**, then **Complete** or **Needs attention** with the step
+   that stopped. **Retry** resumes a stopped request. Discord moderation
+   actions are not changed.
+5. Open **Result for the requester** on a complete request and send that
+   private text. It names counts and a reference, never the requester's ID or
+   messages.
+
+People who left a server or cannot sign in can still ask; the handler records
+their ID. To cover every hosted server, the bot owner records one request in
+**Deletions (all servers)**; server moderators never see it. Private evidence
+cleanup that cannot run stops a request with **Needs attention**; follow the
+[private evidence cleanup instructions](TENANT-RUNTIME.md#cases-history-and-evidence),
+then **Retry**. For a correction instead of a deletion, edit the ban reason or
+add a correction note to the case. The public policy explains the response
+target, backups and how later Discord events can recreate entries.
 
 ### Privacy disclosure sources
 
@@ -304,7 +314,8 @@ Discord permission of Administrator, Manage Server, Kick Members, Ban Members,
 Manage Messages or Timeout Members, or a role mapped to `moderator` or
 `settings`. A Discord moderation permission without a mapped role opens only
 the deletion requests for that server, not the rest of the dashboard. `/api/me`
-marks each listed server with `can_handle_deletions`. The deletion list returns
+marks each listed server with `can_handle_deletions` and lists such a server
+with `access: "none"`; the WebUI then opens it on **Deletions**. The deletion list returns
 the page's membership token, which its other reads and writes then present.
 The API checks this with the same fresh Discord data as other routes, and the
 bot checks it again from its own member data before it records, verifies,
@@ -337,7 +348,7 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 
 The sidebar keeps your server and all moderation sections within reach. It groups
 pages by purpose: **Overview** (Dashboard, Analytics), **Moderation** (Cases, Bans,
-Members, Bot actions, Audit Log), **Automod** (Automod Rules, Badwords, Known spam,
+Members, Bot actions, Audit Log, Deletions), **Automod** (Automod Rules, Badwords, Known spam,
 Known-bad images), **Configuration** (Settings, Log Channels, Commands, Templates)
 and, for the bot owner, **Owner**. A group whose pages your access hides has no
 heading. On small screens, navigation becomes a horizontally scrollable bar. Tables scroll
@@ -431,12 +442,13 @@ the workspace then refreshes current configuration. If that refresh fails, use
 | **Members** | search the saved directory and filter by status or join dates. Select **Member**, **User ID**, **Joined**, or **Status** to sort the whole list and select the same heading again to reverse the order. The default is newest join first, and the URL saves the sort and filters. Open a member’s history to see linked cases. Request Pause, Resume, Retry or **Reconcile from Discord** when permitted |
 | **Bans** | recorded bot and observed Discord bans. Each person shows a letter avatar, bold display name, muted `@username` and their ID as a small copyable chip; names the row lacks come from the member directory. An automod ban's moderator reads "jModGuard (automod: rule)"; a ban recorded with both a moderator and an automod rule shows the moderator with that label beneath, and a missing moderator reads "Unknown". The reason is clamped to two lines and expands on click, a missing reason is a muted placeholder, status is a Banned/Unbanned badge and the time is relative with the exact time on hover. **Ban user** opens a dialog (member search or a pasted ID, reason, message-deletion window of 0, 1, 3 or 7 days, optional minutes until an automatic unban) and queues a real Discord ban for the bot; the dialog follows its receipt for up to a minute and shows the result or refusal, which Bot actions keeps. An edit icon replaces the jModGuard reason inline: Discord keeps the reason it was given, the row keeps showing the original, and each edit is an Audit log `ban_reason_edit` event (who, when, previous and new reason). When the ban row is linked to a case (the operation ID saved on the row, as for bot, automod and Bans-page bans, or the Discord audit entry its ban event recorded, as for bans made in Discord), the edit is also added to that case's history as a reason correction with the same facts; the case keeps its original reason. Each committed linked edit retains its exact source, membership and audit-event identity until its history append is acknowledged. The bot retries pending appends in bounded maintenance batches after a transient store failure, even after another edit, without rewriting the current reason; a retry or lost acknowledgment adds no second entry. A ban with no such link, such as a `!ban` command row, or whose case was removed, keeps only the Audit log event. Unban is queued for the bot and its confirmation names the user |
 | **Cases** | filter by action, outcome, subject and moderator (names from the stored member directory); select a row to open its case file in a dialog: header badges, who (subject and moderator or automod, with links to their Members page and other cases), why, a readable timeline, evidence as message cards with image previews and downloads, and Add note / Remove case record (removal never undoes Discord) |
+| **Deletions** | moderators of the server record, verify, preview, confirm and retry [deletion requests](DELETION-REQUESTS.md), and copy a private result for the requester. Shown to the server owner, Discord moderators (Kick, Ban, Manage Messages, Timeout Members, Manage Server or Administrator) and `moderator` or `settings` roles; a moderation permission alone shows only this tab. **Deletions (all servers)** is the bot owner's private version across every hosted server |
 | **Bot actions** | latest queued ban/unban/log-channel receipts with readable ban results; cancel unstarted work; force-cancel a stuck log-channel request so a new save can run (does not undo Discord) |
 | **Settings** | prefix, bot nickname (persisted immediately, then asynchronously applied/cleared on Discord by the bot; transient failures use persisted bounded backoff and permanent failures are shown for operator action; empty / `!setname` with no args / `/setname` without `name` all clear); global prefix (owner only); **copy config from another server** |
 
 The **Owner** sidebar group appears only for the configured bot owner and needs no
 selected server: **Bot servers** (the server directory), **Bot Resources**,
-**Database Usage** and **Platform analytics**. Database Usage shows one card per physical database (core and
+**Database Usage**, **Platform analytics** and **Deletions (all servers)**. Database Usage shows one card per physical database (core and
 each guild store): a health badge from its operating state (OK, Pressure, Capture paused,
 Growth stopped, Writes paused, Stale or Unknown), allocated size, share of the 1,000 MB
 limit and distance to the next threshold, a 0–1,000 MB bar with the 700/800/900/1,000 MB

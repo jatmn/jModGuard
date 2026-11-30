@@ -12524,6 +12524,10 @@ async fn deletion_requests_need_a_current_moderator() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, denied) = f.request("POST", "/api/guilds/10/cases", "").await;
     assert!(status.is_client_error(), "{denied}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "none", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
     // The list hands the page its membership token, which writes then require.
     assert_eq!(
         body["enrollment_id"].as_str().map(str::len),

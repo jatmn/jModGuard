@@ -6,7 +6,7 @@ Discord itself is never changed: bans, timeouts, kicks and messages already sent
 to Discord stay as they are.
 
 This page describes storage, erasure and authorization. The dashboard
-workflow is added separately.
+workflow is in [WebUI: handling a deletion request](WEBUI.md#handling-a-deletion-request).
 
 ## Who can handle requests
 
