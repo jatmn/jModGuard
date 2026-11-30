@@ -95,13 +95,17 @@ impl TenantRuntime {
         Ok(())
     }
 
-    /// Remove expired requests in every active guild, including guilds that
-    /// record no further requests. Bounded per guild. Returns false when a guild
-    /// could not be swept, so the bot retries soon instead of waiting an hour.
-    pub async fn prune_user_erasure_requests(&self) -> Result<bool> {
-        let mut complete = true;
+    /// Remove expired requests in active guilds, including guilds that record no
+    /// further requests: every guild, or only `retry` when given. Bounded per
+    /// guild. Returns the guilds that could not be swept, so the bot retries
+    /// just those soon instead of waiting an hour.
+    pub async fn prune_user_erasure_requests(&self, retry: Option<&[i64]>) -> Result<Vec<i64>> {
+        let mut failed = Vec::new();
         for enrollment in db::list_active_guild_enrollments(&self.core).await? {
             let guild = enrollment.guild_id;
+            if retry.is_some_and(|retry| !retry.contains(&guild)) {
+                continue;
+            }
             let pruned = async {
                 let (store, scope) = self.live(enrollment).await?;
                 store.prune_deletion_requests(scope, now_ms()).await
@@ -111,7 +115,7 @@ impl TenantRuntime {
                 Ok(_) => {}
                 Err(error) if db::is_primary_outage(&error) => return Err(error),
                 Err(error) => {
-                    complete = false;
+                    failed.push(guild);
                     tracing::warn!(
                         guild_id = guild,
                         "expired deletion requests kept: {error:#}"
@@ -119,7 +123,7 @@ impl TenantRuntime {
                 }
             }
         }
-        Ok(complete)
+        Ok(failed)
     }
 
     /// Returns Ok when no queued request remains for this guild.

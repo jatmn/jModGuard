@@ -1407,17 +1407,21 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         self.db
             .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let any: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND expires_at_ms<=?3)",
+                let expired = "SELECT EXISTS(SELECT 1 FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND expires_at_ms<=?3)";
+                // Most sweeps find nothing; check on a snapshot before taking the writer lock.
+                let snapshot = conn.transaction_primary_snapshot()?;
+                verify_scope(&snapshot, &expected, &scope, true)?;
+                let any: bool = snapshot.query_row(
+                    expired,
                     params![scope.guild_id(), scope.enrollment.id.as_str(), now_ms],
                     |r| Ok(r.get(0)?),
                 )?;
+                snapshot.finish_read()?;
                 if !any {
-                    tx.finish_read()?;
                     return Ok(0);
                 }
+                let mut tx = conn.transaction_primary_write()?;
+                verify_scope(&tx, &expected, &scope, true)?;
                 tx.ensure_mutation_receipt()?;
                 let removed = prune_expired_tx(&tx, &scope, now_ms)?;
                 tx.commit()?;

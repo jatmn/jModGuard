@@ -3175,7 +3175,13 @@ mod user_erasure {
             )
             .await
             .unwrap();
-        assert!(f.tenant.prune_user_erasure_requests().await.unwrap());
+        assert!(
+            f.tenant
+                .prune_user_erasure_requests(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let left = store
             .deletion_requests(scope, DeletionOrigin::Guild, 0)
             .await
