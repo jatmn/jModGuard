@@ -1722,8 +1722,8 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
     let client = mock.client(Duration::from_secs(2));
     let now = instant();
     let previous = backfill_windows(Service::Cdn, now)[0];
-    let save_previous = async |app: &Arc<ApiState>, source: &Source| {
-        let data = collect(&client, source, previous, true).await.unwrap();
+    let save_month = async |app: &Arc<ApiState>, source: &Source, window: Window| {
+        let data = collect(&client, source, window, true).await.unwrap();
         save(
             app,
             source,
@@ -1743,8 +1743,8 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
         owner_response_at(app, now).await["provider"]["history"].clone()
     };
     let month = previous.month.format("%Y-%m").to_string();
-    let priced = |changed: bool| {
-        let mut cdn = json!({"usd": 0.125, "partial": false, "egress_rate_unknown": false});
+    let priced = |changed: bool, partial: bool| {
+        let mut cdn = json!({"usd": 0.125, "partial": partial, "egress_rate_unknown": false});
         if changed {
             cdn["resource_changed"] = json!(true);
         }
@@ -1754,21 +1754,45 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
 
     // A different zone keeps the estimate saved under its own pricing.
     for (old_pricing, new_pricing, expected) in [
-        (Some("standard"), None, priced(true)),
+        (Some("standard"), None, priced(true, false)),
         (None, Some("standard"), json!([])),
     ] {
         let (_file, app) = fresh_app();
-        save_previous(&app, &zone("000043", old_pricing).sources[0]).await;
+        save_month(&app, &zone("000043", old_pricing).sources[0], previous).await;
         assert_eq!(history(&app, &zone("000044", new_pricing)).await, expected);
+    }
+
+    // A retired zone's unpriced traffic leaves the new zone's estimate for
+    // the same month partial. A retired zone without traffic does not.
+    for (bandwidth, partial) in [(None, true), (Some(0), false)] {
+        let (_file, app) = fresh_app();
+        mock.state.lock().unwrap().cdn_stats = bandwidth.map(|bytes| {
+            let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
+            stats["TotalBandwidthUsed"] = json!(bytes);
+            stats
+        });
+        save_month(&app, &zone("000043", None).sources[0], previous).await;
+        mock.state.lock().unwrap().cdn_stats = None;
+        let priced_zone = zone("000044", Some("standard"));
+        save_month(&app, &priced_zone.sources[0], previous).await;
+        assert_eq!(history(&app, &priced_zone).await, priced(false, partial));
     }
 
     // Bunny reads the zone ID as an integer, so a new spelling is the same zone.
     let (_file, app) = fresh_app();
-    save_previous(&app, &zone(CDN_ZONE, Some("standard")).sources[0]).await;
+    save_month(&app, &zone(CDN_ZONE, Some("standard")).sources[0], previous).await;
     let canonical = zone("42", Some("standard"));
-    assert_eq!(history(&app, &canonical).await, priced(false));
-    save_previous(&app, &canonical.sources[0]).await;
-    assert_eq!(history(&app, &canonical).await, priced(false));
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
+    // A backfill clipped at the retention boundary saves a narrower window
+    // under the new spelling. The wider saved window still counts once.
+    let clipped = Window {
+        from: previous.from + CalendarDays::new(10),
+        ..previous
+    };
+    save_month(&app, &canonical.sources[0], clipped).await;
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
+    save_month(&app, &canonical.sources[0], previous).await;
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
 }
 
 #[tokio::test]

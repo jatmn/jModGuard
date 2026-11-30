@@ -603,17 +603,43 @@ fn reported(row: &BunnyCostSnapshot) -> bool {
     row.data.month_to_date.is_some() || row.data.egress_rate_unknown()
 }
 
+/// Unpriced CDN traffic still shows that a month's known cost is incomplete.
+fn unpriced_traffic(row: &BunnyCostSnapshot) -> bool {
+    row.data.month_to_date.is_none()
+        && row
+            .data
+            .cdn
+            .as_ref()
+            .is_some_and(|cdn| cdn.usage.bandwidth_bytes > 0)
+}
+
 /// A month's rows with each resource counted once: the configured resources'
-/// rows, then earlier rows with a cost. A database whose role was swapped
-/// keeps its earlier row when its current role has none. Also reports whether
-/// a resource that is no longer configured contributed.
+/// rows, then earlier rows with a cost or unpriced traffic. A database whose
+/// role was swapped keeps its earlier row when its current role has none.
+/// Also reports whether a cost from a resource that is no longer configured
+/// contributed.
 fn month_rows<'a>(feeds: &[&'a Feed], month: NaiveDate) -> (Vec<&'a BunnyCostSnapshot>, bool) {
     let mut seen = Vec::new();
     let mut rows = Vec::new();
     for feed in feeds {
         if let Some(row) = feed.months.get(&month) {
+            // Another spelling of the zone can have saved more of the month
+            // than a backfill clipped at the retention boundary.
+            let wider = feed
+                .earlier
+                .get(&month)
+                .into_iter()
+                .flatten()
+                .find(|alias| {
+                    alias.source == feed.source
+                        && matches!(
+                            (&alias.snapshot.data.cdn, &row.data.cdn),
+                            (Some(saved), Some(clipped))
+                                if saved.from < clipped.from && saved.through >= clipped.through
+                        )
+                });
             seen.push(feed.source.as_str());
-            rows.push(row);
+            rows.push(wider.map_or(row, |alias| &alias.snapshot));
         }
     }
     let mut retired = false;
@@ -622,10 +648,13 @@ fn month_rows<'a>(feeds: &[&'a Feed], month: NaiveDate) -> (Vec<&'a BunnyCostSna
         .filter_map(|feed| feed.earlier.get(&month))
         .flatten()
     {
-        if reported(&row.snapshot) && !seen.contains(&row.source.as_str()) {
+        let snapshot = &row.snapshot;
+        if (reported(snapshot) || unpriced_traffic(snapshot))
+            && !seen.contains(&row.source.as_str())
+        {
             seen.push(&row.source);
-            rows.push(&row.snapshot);
-            retired |= !feeds.iter().any(|feed| feed.source == row.source);
+            rows.push(snapshot);
+            retired |= reported(snapshot) && !feeds.iter().any(|feed| feed.source == row.source);
         }
     }
     (rows, retired)
