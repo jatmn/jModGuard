@@ -2958,3 +2958,7 @@ mod softban_tests;
 #[cfg(test)]
 #[path = "ban_expiry_tests.rs"]
 mod ban_expiry_tests;
+
+#[cfg(test)]
+#[path = "purge_tests.rs"]
+mod purge_tests;
