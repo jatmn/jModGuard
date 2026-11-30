@@ -745,13 +745,33 @@ function ownerAccessRequired() {
   return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
 }
 
+function parseEnrollmentLimit(value) {
+  if (!/^\d+$/.test(value)) return null;
+  const limit = Number(value);
+  return limit <= 4294967295 ? limit : null;
+}
+
 function TabServerAdmins() {
   const owner = isBotOwner();
   const result = useApiRead(owner ? "/api/server-admins" : null);
   const pending = useApiRead(owner ? "/api/server-enrollments/pending" : null);
   const [limitDrafts, setLimitDrafts] = useState(() => new Map());
+  const admins = result.data?.admins;
+  useEffect(() => {
+    if (!Array.isArray(admins)) return;
+    setLimitDrafts((current) => {
+      if (current.size === 0) return current;
+      const next = new Map();
+      for (const { grant_id, server_limit } of admins) {
+        const draft = current.get(grant_id);
+        if (draft !== undefined && parseEnrollmentLimit(draft) !== server_limit) {
+          next.set(grant_id, draft);
+        }
+      }
+      return next.size === current.size ? current : next;
+    });
+  }, [admins]);
   if (!owner) return ownerAccessRequired();
-  const admins = result.data?.admins ?? [];
   const refresh = () => { result.refresh(); pending.refresh(); };
   const updateLimitDraft = (grantId, value) => {
     setLimitDrafts((current) => {
@@ -767,7 +787,7 @@ function TabServerAdmins() {
     h(ServerAdminGrantForm, { onGrant: result.refresh }),
     result.loading ? h("p", { role: "status" }, "Loading server admins…")
       : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
-      : !admins.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
+      : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
       : h(PagedTable, {
         headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
         rows: admins,
@@ -784,8 +804,8 @@ function TabServerAdmins() {
 }
 
 function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
-  const limitValue = Number(limit);
-  const validLimit = /^\d+$/.test(limit) && limitValue >= 0 && limitValue <= 4294967295;
+  const limitValue = parseEnrollmentLimit(limit);
+  const validLimit = limitValue !== null;
   const path = `/api/server-admins/${admin.user_id}`;
   const change = async (suffix, method, body, message) => {
     try {
@@ -833,7 +853,7 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
         "aria-label": `Enrollment limit for ${admin.user_id}`, value: limit,
         onChange: (event) => {
           const value = event.target.value;
-          setLimitDraft(value === String(admin.server_limit) ? null : value);
+          setLimitDraft(parseEnrollmentLimit(value) === admin.server_limit ? null : value);
         },
       }),
       h(ActionButton, { className: "btn btn-sm", type: "submit",
@@ -2228,6 +2248,9 @@ function BotResources() {
   ), [apiPoints, from, to]);
   const gauge = (process, name) => (resourceFreshness(process?.current, snapshot?.generated_at_ms, nowMs) === "unavailable" ? null : process?.current?.gauges?.[name] ?? null);
   const rangeLabel = RESOURCE_RANGES.find(([value]) => value === range)?.[1].toLowerCase() ?? range;
+  const unavailableHistory = snapshot?.history_status === "preparation_failed"
+    ? `History could not be prepared. ${apiHistory ? "Trends are from the last successful read (stale)." : "Current API values are live."}`
+    : "History is unavailable: the database could not be read. Current API values are live.";
   const note = result.error
     ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot
         ? `Refresh failed: ${result.error.message}. Showing the last successful response (stale).`
@@ -2235,7 +2258,7 @@ function BotResources() {
     : snapshot && snapshot.history_status !== "available"
     ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot.history_status === "stale"
         ? "History could not be refreshed; trends are from the last successful read (stale)."
-        : "History is unavailable: the database could not be read. Current API values are live.")
+        : unavailableHistory)
     : null;
   // Latency percentiles are the upper bound of the histogram bucket they fall in.
   const latency = (ms) => (ms == null ? null : `${formatExact(ms)} ms`);

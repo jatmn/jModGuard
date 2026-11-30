@@ -10428,6 +10428,17 @@ test('the Server admins page uses the reviewed grant and request when updating a
   await fire(row().querySelector('form'), 'submit');
   assert.equal(row().querySelector('input').value, '3');
   assert.ok(row().querySelector('[type="submit"]').disabled, 'a successful save clears the draft');
+  const refresh = () => fire(Array.from(content().querySelectorAll('button')).find(node => node.textContent === 'Refresh'), 'click');
+  const editedLimit = row().querySelector('input');
+  editedLimit.value = '04';
+  await fire(editedLimit, 'input');
+  admin.server_limit = 4;
+  await refresh();
+  assert.ok(row().querySelector('[type="submit"]').disabled, 'the saved limit now agrees with the draft');
+  admin.server_limit = 5;
+  await refresh();
+  assert.equal(row().querySelector('input').value, '5', 'a confirmed draft no longer overrides a later saved limit');
+  assert.ok(row().querySelector('[type="submit"]').disabled, 'the later limit does not revive a draft');
   await fire(row().querySelector('[aria-label="Revoke access to Alpha"]'), 'click');
   assert.doesNotMatch(row().textContent, /Alpha/);
   await fire(Array.from(row().querySelectorAll('button')).find(node => node.textContent === 'Revoke grant'), 'click');
@@ -14600,6 +14611,25 @@ test('Bot Resources shows both processes against their limits with activity and 
   assert.equal(cpuChart.querySelectorAll('polyline.br-tone-avg').length, 1, 'the two samples before the gap');
   assert.equal(cpuChart.querySelectorAll('circle.br-tone-avg').length, 1, 'the lone sample after the gap');
   assert.equal(page.querySelector('.br-chart svg').getAttribute('aria-label').includes('CPU'), true);
+});
+
+test('Bot Resources distinguishes history preparation failure and labels reused history stale', async () => {
+  for (const cached of [false, true]) {
+    const snapshot = resourceSnapshot({
+      history_status: 'preparation_failed',
+      ...(!cached && {
+        bot: { current: resourceCurrent(), history: null },
+        api: { current: resourceCurrent(), history: null },
+      }),
+    });
+    const h = ownerHarness(async () => response(snapshot));
+    h.app.navigate('resources');
+    await settle();
+    assert.equal(h.nodes.get('#resources-status').textContent, cached
+      ? 'History could not be prepared. Trends are from the last successful read (stale).'
+      : 'History could not be prepared. Current API values are live.');
+    assert.notEqual(resourceMetricValue(resourceCards(h)[1], 'CPU'), 'Unavailable');
+  }
 });
 
 test('Bot Resources says Unavailable for unread values and never shows them as zero', async () => {
