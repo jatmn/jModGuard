@@ -217,9 +217,13 @@ impl BunnyMonthData {
                             ..saved
                         };
                     } else {
-                        // Keep any saved closed-hour prices when a later
-                        // daily rollup has no hourly coverage.
-                        day.hourly_cpu_cost = day.hourly_cpu_cost.or(saved.hourly_cpu_cost);
+                        // A supplemental day without daily coverage must keep
+                        // the writer's saved usage, even if the caller's copy is older.
+                        let hourly_cpu_cost = day.hourly_cpu_cost.or(saved.hourly_cpu_cost);
+                        if self.magic_hourly_history_fetched && !day.complete {
+                            *day = saved;
+                        }
+                        day.hourly_cpu_cost = hourly_cpu_cost;
                     }
                 })
                 .or_insert(saved);

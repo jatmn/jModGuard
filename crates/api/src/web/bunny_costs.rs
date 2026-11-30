@@ -603,18 +603,21 @@ async fn backfill(
         let fetch_hourly = source.service == Service::MagicContainers
             && hourly_from < window.to
             && historical.is_none_or(|row| !row.data.magic_hourly_history_fetched);
-        if !fetch_hourly
-            && (source.service != Service::MagicContainers || historical.is_some())
-            && saved.is_some_and(|row| {
-                row.data
+        let covered = saved.filter(|row| {
+            (source.service != Service::MagicContainers || historical.is_some())
+                && row
+                    .data
                     .covers(window.from.date_naive(), window.to.date_naive())
-            })
-        {
+        });
+        if !fetch_hourly && covered.is_some() {
             continue;
         }
         // Pace historical requests and prioritize the current cycle.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut data = collect(client, source, window, true).await?;
+        let mut data = match covered {
+            Some(row) => row.data.clone(),
+            None => collect(client, source, window, true).await?,
+        };
         if fetch_hourly {
             // A failed request or invalid CPU sample cannot alter daily usage.
             let mut hourly = MonthData::default();
@@ -634,20 +637,25 @@ async fn backfill(
                     data.magic_hourly_history_fetched = true;
                     for (date, cpu) in hourly.days {
                         let day = data.days.entry(date).or_insert_with(|| {
-                            // Reuse verified daily coverage if today's rollup
-                            // omits a date we already saved. Older writers
-                            // also preserve complete daily rows on merge.
-                            historical
+                            // Carry saved usage for older writers. An omitted date
+                            // can only inherit daily completion from history.
+                            let mut day = saved
                                 .and_then(|row| row.data.days.get(&date))
                                 .copied()
-                                .filter(|day| day.complete)
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            day.complete &= historical.is_some();
+                            day
                         });
                         day.hourly_cpu_cost = day.hourly_cpu_cost.or(cpu.hourly_cpu_cost);
                     }
                     source.summarize(&mut data, window.month, window.to);
                 }
-                Err(failure) => hourly_failure = Some(failure),
+                Err(failure) => {
+                    hourly_failure = Some(failure);
+                    if covered.is_some() {
+                        continue;
+                    }
+                }
             }
         }
         save(app, source, feed, window.month, now.timestamp(), data).await?;

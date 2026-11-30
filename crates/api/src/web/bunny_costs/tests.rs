@@ -61,6 +61,7 @@ struct MockData {
     charts: Option<Value>,
     hourly_charts: Option<Value>,
     hourly_status: Option<StatusCode>,
+    daily_status: Option<StatusCode>,
     monthly_cost: Option<f64>,
     allocated_volume_gb: Option<f64>,
     traffic: Option<Value>,
@@ -110,6 +111,9 @@ async fn mock_reply(
     let hourly = uri
         .query()
         .is_some_and(|query| query.ends_with("granularity=Hourly"));
+    let daily = uri
+        .query()
+        .is_some_and(|query| query.ends_with("granularity=Daily"));
     let (status, delay, charts, monthly_cost, allocated_volume_gb, traffic, storage, cdn_stats) = {
         let mut state = state.lock().unwrap();
         state.requests.push(uri.clone());
@@ -119,7 +123,10 @@ async fn mock_reply(
                 state.hourly_charts.as_ref().or(state.charts.as_ref()),
             )
         } else {
-            (state.status, state.charts.as_ref())
+            (
+                state.daily_status.filter(|_| daily).or(state.status),
+                state.charts.as_ref(),
+            )
         };
         (
             status,
@@ -1558,11 +1565,54 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     let month = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
     let gap = month.with_day(31).unwrap();
     let mut feed = settled_magic_windows(now, 1);
+    let no_saved_usage = month.with_day(29).unwrap();
+    let provisional = MonthData {
+        days: [(
+            gap,
+            Cost {
+                ram: 0.125,
+                egress: 0.0625,
+                egress_rate_unknown: true,
+                ..Cost::default()
+            },
+        )]
+        .into(),
+        magic_cpu_from_current_hours: true,
+        magic_cpu_percent_converted: true,
+        ..MonthData::default()
+    };
+    save(
+        &app,
+        source,
+        &mut feed,
+        month,
+        (midnight(gap) + chrono::TimeDelta::hours(12)).timestamp(),
+        provisional,
+    )
+    .await
+    .unwrap();
+    // The writer's saved usage takes precedence over the collector's older copy.
+    let cached = feed
+        .months
+        .get_mut(&month)
+        .unwrap()
+        .data
+        .days
+        .get_mut(&gap)
+        .unwrap();
+    cached.ram = 0.0625;
+    cached.egress_rate_unknown = false;
+
     let mock = Mock::start().await;
     let client = mock.client(Duration::from_secs(2));
     {
         let mut state = mock.state.lock().unwrap();
-        state.charts = Some(magic_daily_charts(month, gap.pred_opt().unwrap()));
+        let mut daily = magic_daily_charts(month, gap.pred_opt().unwrap());
+        daily["ramUsageSplitChart"]["daily-pod"]["chart"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&client::query_time(midnight(no_saved_usage)));
+        state.charts = Some(daily);
         state.hourly_charts = Some(magic_hourly_history_charts());
     }
 
@@ -1577,7 +1627,12 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     let day = row.data.days.get(&gap).expect("historical CPU is retained");
     assert_eq!(day.hourly_cpu_cost, Some(0.02));
     assert!(!day.complete, "hourly CPU alone is not daily coverage");
-    assert_eq!((day.ram, day.egress), (0.0, 0.0));
+    assert_eq!((day.ram, day.egress), (0.125, 0.0625));
+    assert!(day.egress_rate_unknown);
+    let cpu_only = &row.data.days[&no_saved_usage];
+    assert_eq!(cpu_only.hourly_cpu_cost, Some(0.04));
+    assert_eq!((cpu_only.ram, cpu_only.egress), (0.0, 0.0));
+    assert!(!cpu_only.complete);
     assert!(row.data.partial && !row.data.closed);
     assert_eq!(
         row.data.days[&month.with_day(15).unwrap()].hourly_cpu_cost,
@@ -1605,6 +1660,9 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     assert_eq!(day.hourly_cpu_cost, Some(0.02));
     assert_eq!(day.ram, 0.0075);
     assert!(day.complete);
+    assert!(!day.egress_rate_unknown);
+    assert_eq!(row.days[&no_saved_usage].hourly_cpu_cost, Some(0.04));
+    assert!(row.days[&no_saved_usage].complete);
     backfill(&app, &client, source, &mut feed, later)
         .await
         .unwrap();
@@ -1689,8 +1747,8 @@ async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit(
         assert_eq!(state.requests.len(), 3);
         state.hourly_status = None;
         state.hourly_charts = Some(magic_hourly_history_charts());
-        // Retain the earlier daily amount if this response omits that date.
-        state.charts = Some(magic_daily_charts(older, last.pred_opt().unwrap()));
+        // The previous daily request already persisted this entire window.
+        state.daily_status = Some(StatusCode::SERVICE_UNAVAILABLE);
     }
     feed.months
         .extend(persisted.into_iter().map(|row| (row.month, row)));
@@ -1707,7 +1765,19 @@ async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit(
         (saved.ram, saved.egress, saved.hourly_cpu_cost),
         (0.125, 0.0625, Some(0.03))
     );
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 5);
+    let persisted =
+        db::bunny_cost_snapshots(&app.db, source.service, source.digest(), month, month)
+            .await
+            .unwrap();
+    assert_eq!(persisted[0].data.days[&last].hourly_cpu_cost, Some(0.02));
+    let state = mock.state.lock().unwrap();
+    assert_eq!(state.requests.len(), 4);
+    assert!(
+        state.requests[3]
+            .query()
+            .unwrap()
+            .ends_with("granularity=Hourly")
+    );
 }
 
 #[tokio::test]
