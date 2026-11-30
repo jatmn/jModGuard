@@ -14463,9 +14463,11 @@ test('a system admin can grant and approve enrollment without an owner workspace
   const userId = '9007199254740997';
   const guildId = '9007199254740999';
   const requestId = 'a'.repeat(32);
+  const request = { guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId };
   let pending = false;
   let granted = false;
   let unavailable = false;
+  let delayedRead = null;
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST');
     if (url === '/api/me') return response({
@@ -14473,8 +14475,13 @@ test('a system admin can grant and approve enrollment without an owner workspace
     });
     if (url === '/api/server-enrollments/pending') {
       if (unavailable) return readFailure(503, 'Approval queue temporarily unavailable');
+      if (delayedRead) {
+        const read = delayedRead;
+        delayedRead = null;
+        return read.promise;
+      }
       return response({
-        requests: pending ? [{ guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId }] : [],
+        requests: pending ? [request] : [],
       });
     }
     if (url === '/api/server-admins/grant') {
@@ -14511,7 +14518,20 @@ test('a system admin can grant and approve enrollment without an owner workspace
   const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
   await fire(button('Grant access'), 'click');
   assert.equal(granted, true);
-  await fire(button('Approve'), 'click');
+  const approve = button('Approve');
+  approve.focus();
+  const revalidation = Promise.withResolvers();
+  delayedRead = revalidation;
+  visibility(h, 'hidden');
+  h.advanceTime(180000);
+  visibility(h, 'visible');
+  await settle();
+  assert.equal(delayedRead, null, 'the queue started its scheduled read');
+  assert.ok(h.document.activeElement === approve, 'a pending queue read preserves focus');
+  revalidation.resolve(response({ requests: [request] }));
+  await settle();
+  assert.ok(h.document.activeElement === approve, 'refreshing the same request preserves focus');
+  await fire(approve, 'click');
   assert.equal(pending, false);
   assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
   assert.equal(button('Approve'), undefined, 'a failed refresh leaves no stale approval action');
@@ -14525,6 +14545,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
   const grantId = 'a'.repeat(32);
   let admins = [];
   let unavailable = false;
+  let delayedRead = null;
   const h = harness(async (url, options) => {
     if (url === '/api/me') return response({
       user: { id: '99' }, guilds: [], is_bot_owner: true, is_system_admin: false,
@@ -14532,6 +14553,11 @@ test('the owner can add and remove a system admin from the roster', async () => 
     if (url === '/api/system-admins') {
       assert.equal(options.method, 'POST');
       if (unavailable) return readFailure(503, 'System admin roster temporarily unavailable');
+      if (delayedRead) {
+        const read = delayedRead;
+        delayedRead = null;
+        return read.promise;
+      }
       return response({ admins });
     }
     if (url === '/api/system-admins/grant') {
@@ -14560,20 +14586,27 @@ test('the owner can add and remove a system admin from the roster', async () => 
   const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
   await fire(button('Grant access'), 'click');
   assert.match(content.textContent, new RegExp(userId));
-  await fire(button('Revoke access'), 'click');
-  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
-  assert.equal(button('Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
-  unavailable = false;
-  await fire(button('Refresh'), 'click');
-  assert.match(content.textContent, /No system admins/);
-  admins = [{ user_id: userId, grant_id: grantId }];
+  const revoke = button('Revoke access');
+  revoke.focus();
+  const revalidation = Promise.withResolvers();
+  delayedRead = revalidation;
   const refresh = [...h.timers].find(([, timer]) => timer.delay === 180000);
   assert.ok(refresh, 'a visible roster schedules the next refresh');
   h.timers.delete(refresh[0]);
   h.advanceTime(refresh[1].delay);
   await refresh[1].fn();
   await settle();
-  assert.match(content.textContent, new RegExp(userId));
+  assert.equal(delayedRead, null, 'the roster started its scheduled read');
+  assert.ok(h.document.activeElement === revoke, 'a pending roster read preserves focus');
+  revalidation.resolve(response({ admins }));
+  await settle();
+  assert.ok(h.document.activeElement === revoke, 'refreshing the same grant preserves focus');
+  await fire(revoke, 'click');
+  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
+  assert.equal(button('Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
+  unavailable = false;
+  await fire(button('Refresh'), 'click');
+  assert.match(content.textContent, /No system admins/);
 });
 
 test('restored Bot Resources defers a slow guild configuration until Dashboard opens', async () => {

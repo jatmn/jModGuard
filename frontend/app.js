@@ -11127,7 +11127,7 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
         controller.abort();
       } };
       active = request;
-      const copy = cacheKey ? snapshot : null;
+      const copy = cacheKey || (!cache && background) ? snapshot : null;
       show({
         data: copy?.data, updatedAt: copy?.at, loading: !copy,
         revalidating: Boolean(copy), progress: listLoadProgress(listSize),
@@ -11214,7 +11214,7 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
     if (snapshot) schedule();
     else void start(false);
     return dispose;
-  }, [path, shape, listSize, enrollment, cacheKey, identity, poll]);
+  }, [path, shape, listSize, enrollment, cache, cacheKey, identity, poll]);
 
   return {
     ...shown,

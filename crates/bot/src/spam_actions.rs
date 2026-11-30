@@ -408,9 +408,6 @@ async fn proven_match_is_current(
     rule_def: &jmodguard::types::RuleDef,
     own_deletes: &OwnDeletes,
 ) -> bool {
-    if found.kind == Kind::Image && app.poll_config_version().await.is_err() {
-        return false;
-    }
     crate::automod::recheck_live_rule(app, found.guild, rule, rule_def, |cfg| {
         (found.kind != Kind::Image || (cfg.version, cfg.durable_version) == found.token)
             && found
@@ -586,13 +583,10 @@ async fn punish_proven_match(
         }
         MatchPolicy::Text(_) => None,
     };
-    let sweep_rule_is_current = || async {
-        // A save by another process may leave the cached rule looking current.
-        app.poll_config_version().await.is_ok()
-            && crate::automod::recheck_live_rule(app, found.guild, rule, rule_def, |cfg| {
-                known_bad_hashes.is_none_or(|hashes| hashes == &cfg.known_bad_hashes)
-            })
-            .await
+    let sweep_rule_is_current = || {
+        crate::automod::recheck_live_rule(app, found.guild, rule, rule_def, |cfg| {
+            known_bad_hashes.is_none_or(|hashes| hashes == &cfg.known_bad_hashes)
+        })
     };
     for (channel, message) in &found.messages {
         if proof_stale || !app.activation.may_record() {
@@ -1839,6 +1833,14 @@ pub(crate) mod tests {
             (
                 true,
                 false,
+                Some((first_match_delete, Unrelated)),
+                3600,
+                2,
+                3,
+            ),
+            (
+                true,
+                false,
                 Some((first_match_delete, InvalidateEvidence)),
                 3600,
                 0,
@@ -1936,8 +1938,12 @@ pub(crate) mod tests {
             app.recent_messages.remember(10, 99, 15, 45, now_ms);
             app.recent_messages.remember(10, 99, 16, 46, now_ms);
             // A separate opener models a save with no in-process version floor update.
-            let sweep_writer = edit_on
-                .filter(|(route, _)| *route == ban || *route == first_sweep)
+            let external_writer = edit_on
+                .filter(|(route, edit)| {
+                    *route == ban
+                        || *route == first_sweep
+                        || (*route == first_match_delete && matches!(edit, Disable | Unrelated))
+                })
                 .map(|_| crate::db::Db::open(&path, 2).unwrap());
             app.poll_config_version().await.unwrap();
             let cfg = app.configs.get(&app.db, 10).await.unwrap();
@@ -2076,7 +2082,7 @@ pub(crate) mod tests {
                             if let Some(edit) = edit {
                                 let saved = runtime
                                     .block_on(crate::db::apply_control(
-                                        sweep_writer.as_ref().unwrap_or(&writer.db),
+                                        external_writer.as_ref().unwrap_or(&writer.db),
                                         Some(&writer.tenant),
                                         edit,
                                         Some(writer.activation.instance()),

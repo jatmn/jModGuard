@@ -1574,6 +1574,9 @@ async fn recheck_message_rule(
                 let Some(kind) = custom_text_kind(checked_rule) else {
                     return custom_text_kind(matched).is_none();
                 };
+                if !same_rule_scope(matched, checked_rule) {
+                    return false;
+                }
                 let Some(channel) = scope.channel else {
                     return false;
                 };
@@ -1606,6 +1609,14 @@ async fn recheck_message_rule(
     .await
 }
 
+fn same_rule_scope(matched: &RuleDef, current: &RuleDef) -> bool {
+    matched.include_channels == current.include_channels
+        && matched.whitelist_channels == current.whitelist_channels
+        && matched.whitelist_users == current.whitelist_users
+        && matched.whitelist_roles == current.whitelist_roles
+        && matched.skip_moderators == current.skip_moderators
+}
+
 fn reply_match_is_current(pending: &PendingAction, checked_rule: &RuleDef) -> bool {
     let Some(matched) = pending.matched_rule.as_ref() else {
         return false;
@@ -1618,11 +1629,7 @@ fn reply_match_is_current(pending: &PendingAction, checked_rule: &RuleDef) -> bo
 
     // The pending match can justify updated reply settings only while the
     // trigger and scope that selected it still agree with the live rule.
-    matched.include_channels == checked_rule.include_channels
-        && matched.whitelist_channels == checked_rule.whitelist_channels
-        && matched.whitelist_users == checked_rule.whitelist_users
-        && matched.whitelist_roles == checked_rule.whitelist_roles
-        && matched.skip_moderators == checked_rule.skip_moderators
+    same_rule_scope(matched, checked_rule)
         && matched_params
             .keys()
             .chain(checked_params.keys())
@@ -1637,6 +1644,10 @@ pub(crate) async fn recheck_live_rule(
     checked_rule: &RuleDef,
     extra_admission: impl FnOnce(&CachedGuildConfig) -> bool,
 ) -> bool {
+    // A separate writer can commit while the replica still reports the old rule.
+    if app.poll_primary_config_version().await.is_err() {
+        return false;
+    }
     let write_generation = app.db.config_write_generation();
     let Ok(cfg) = app.configs.get(&app.db, guild).await else {
         return false;
@@ -5142,7 +5153,7 @@ mod tests {
                     &pending,
                 );
                 let edit = async {
-                    if let Some((_, edit)) = edit_on {
+                    if let Some((route, edit)) = edit_on {
                         let requests = requests.as_ref().unwrap();
                         let gate = requests.gate.as_ref().unwrap();
                         tokio::time::timeout(
@@ -5152,20 +5163,26 @@ mod tests {
                         .await
                         .unwrap();
                         let write_generation = app.db.config_write_generation();
+                        let writer =
+                            (route == first_sweep).then(|| crate::db::Db::open(&path, 2).unwrap());
+                        let db = writer.as_ref().unwrap_or(&app.db);
                         let saved = match edit {
                             Disable => {
                                 rule.enabled = false;
-                                crate::db::upsert_rule(&app.db, 10, id, &rule).await
+                                crate::db::upsert_rule(db, 10, id, &rule).await
                             }
                             Unrelated => {
                                 let mut unrelated = cfg.rules["velocity"].clone();
                                 unrelated.log_automod = !unrelated.log_automod;
-                                crate::db::upsert_rule(&app.db, 10, "velocity", &unrelated).await
+                                crate::db::upsert_rule(db, 10, "velocity", &unrelated).await
                             }
                         };
                         release.send(()).unwrap();
                         saved.unwrap();
-                        assert_ne!(app.db.config_write_generation(), write_generation);
+                        assert_eq!(
+                            app.db.config_write_generation() == write_generation,
+                            writer.is_some()
+                        );
                     }
                 };
                 tokio::join!(execute, edit);
@@ -5851,6 +5868,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let writer = crate::db::Db::open(&path, 2).unwrap();
         let guild = GuildId::new(10);
         let mut member = Member::default();
         member.guild_id = guild;
@@ -5904,39 +5922,54 @@ mod tests {
                     crate::db::list_warns(&app.db, 10, 99).await.unwrap().len(),
                     expected_warns
                 );
-                for (scope, edited) in [
+                for (scope, db, edited) in [
                     (
-                        "channel allowlist",
-                        RuleDef {
-                            include_channels: vec![71],
-                            ..rule.clone()
-                        },
-                    ),
-                    (
-                        "channel exemption",
-                        RuleDef {
-                            whitelist_channels: vec![70],
-                            ..rule.clone()
-                        },
-                    ),
-                    (
-                        "user exemption",
+                        "user exemption saved on a separate connection",
+                        &writer,
                         RuleDef {
                             whitelist_users: vec![99],
                             ..rule.clone()
                         },
                     ),
                     (
+                        "channel allowlist",
+                        &app.db,
+                        RuleDef {
+                            include_channels: vec![71],
+                            ..rule.clone()
+                        },
+                    ),
+                    (
+                        "changed channel allowlist still admitting this channel",
+                        &app.db,
+                        RuleDef {
+                            include_channels: vec![70, 71],
+                            ..rule.clone()
+                        },
+                    ),
+                    (
+                        "channel exemption",
+                        &app.db,
+                        RuleDef {
+                            whitelist_channels: vec![70],
+                            ..rule.clone()
+                        },
+                    ),
+                    (
                         "role exemption",
+                        &app.db,
                         RuleDef {
                             whitelist_roles: vec![7],
                             ..rule.clone()
                         },
                     ),
                 ] {
-                    crate::db::upsert_rule(&app.db, 10, RULE, &edited)
-                        .await
-                        .unwrap();
+                    let write_generation = app.db.config_write_generation();
+                    crate::db::upsert_rule(db, 10, RULE, &edited).await.unwrap();
+                    assert_eq!(
+                        app.db.config_write_generation() == write_generation,
+                        std::ptr::eq(db, &writer)
+                    );
                     execute().await;
                     assert_eq!(
                         stub.lines.lock().unwrap().as_slice(),
@@ -5966,6 +5999,7 @@ mod tests {
                 );
             }
         }
+        drop(writer);
         drop(app);
         let _ = std::fs::remove_file(&path);
         crate::tenant::remove_sidecars(&path);
