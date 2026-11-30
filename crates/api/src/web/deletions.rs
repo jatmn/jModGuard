@@ -400,7 +400,17 @@ pub async fn owner_list(
     let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
     let mut unavailable = Vec::new();
     let hosted = hosted(&app).await?;
-    let hosted_guilds: Vec<String> = hosted.iter().map(|e| e.guild_id.to_string()).collect();
+    // When each server joined, so a request is not reported as missing from a
+    // server that joined after it was recorded.
+    let hosted_guilds: Vec<Value> = hosted
+        .iter()
+        .map(|e| {
+            json!({
+                "guild_id": e.guild_id.to_string(),
+                "joined_at_ms": e.joined_at_ns / 1_000_000,
+            })
+        })
+        .collect();
     for enrollment in hosted {
         let rows = match app.tenant.live(enrollment.clone()).await {
             Ok((store, scope)) => {
@@ -456,7 +466,9 @@ pub async fn owner_create(
     let hosted = hosted(&app).await?;
     // One request ID names one account everywhere. Check every reachable server
     // before writing, so a partial earlier create cannot pair the ID with another
-    // account in the servers it missed.
+    // account in the servers it missed. A completed row no longer holds an ID to
+    // compare, so a retry can still reach the servers the first create missed;
+    // each server's own create also refuses a different account atomically.
     for enrollment in &hosted {
         if let Ok(Some(existing)) = read_request(
             &app,
@@ -465,6 +477,7 @@ pub async fn owner_create(
             id.clone(),
         )
         .await
+            && existing.state != DeletionState::Complete
             && existing.subject_id != Some(subject)
         {
             return Err(ApiError(DeletionError::Conflict.into()));

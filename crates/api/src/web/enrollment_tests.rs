@@ -12665,8 +12665,13 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
 
     assert_eq!(
-        list["hosted_guilds"],
-        serde_json::json!(["10", "20"]),
+        list["hosted_guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["guild_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["10", "20"],
         "{list}"
     );
     // The same request ID cannot be paired with another account.
