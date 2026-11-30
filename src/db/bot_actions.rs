@@ -468,7 +468,7 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
         #[cfg(test)]
         let after_due_read = db.after_advised_due_read.lock().unwrap().take();
         let result = db
-            .with_conn(move |conn| {
+            .with_conn_before(write_deadline, move |conn| {
                 claim_advised_bot_action_conn(
                     conn,
                     now,

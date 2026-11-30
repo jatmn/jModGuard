@@ -1590,6 +1590,51 @@ async fn assert_advised_fallback_checkout_timeout(
     assert_advised_action_pending(local, action).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn advised_claim_promote_permit_wait_uses_the_captured_write_deadline() {
+    let fixture = HranaFixture::start().await;
+    let write_limit = Duration::from_millis(100);
+    let remote = fixture.db_with_operation_timeout(write_limit);
+    let clock = install_clock(&remote);
+    let _held = Arc::clone(&remote.permits)
+        .try_acquire_many_owned(2)
+        .unwrap();
+    let claim = claim_advised_bot_action(&remote, 100);
+    tokio::pin!(claim);
+
+    // Poll with both permits held so the claim captures its deadline and queues.
+    tokio::select! {
+        biased;
+        result = &mut claim => panic!("claim returned before checkout queued: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    // Advance only the write clock. The separate pool timeout stays paused.
+    clock.advance(write_limit - Duration::from_millis(1));
+    tokio::select! {
+        biased;
+        result = &mut claim => panic!("checkout returned before the write deadline: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    clock.advance(Duration::from_millis(1));
+    let error = tokio::select! {
+        biased;
+        result = &mut claim => result.expect_err("promotion claimed work at the deadline"),
+        () = std::future::ready(()) => panic!("promotion still waiting at the captured write deadline"),
+    };
+
+    assert_eq!(
+        local_database_timeout_operation(&error),
+        Some(WAIT_FOR_CONNECTION),
+        "{error:#}"
+    );
+    assert_eq!(remote.connections.outage.failure_count(), 0);
+    assert!(
+        fixture.take_statements().is_empty(),
+        "promotion started SQL"
+    );
+    assert_eq!(remote.permits.available_permits(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_claim_expired_busy_fallback_skips_permit_wait() {
     let path = super::tmp_db_path("remote_action_claim_expired_before_checkout");
