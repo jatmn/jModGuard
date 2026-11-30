@@ -1489,6 +1489,8 @@ async fn recheck_preset(
     pending: &PendingAction,
     member: Option<&Member>,
 ) -> Option<ConfigDispatch> {
+    // A separate writer can commit while the replica still reports the old rule.
+    app.poll_primary_config_version().await.ok()?;
     let write_generation = app.db.config_write_generation();
     // The cache honors the bot writer's committed-version floor and falls
     // back to the primary when a replica is behind an acknowledged save.
@@ -1551,7 +1553,8 @@ async fn recheck_message_rule(
     scope: &MessageRuleScope<'_>,
 ) -> bool {
     if let Some(preset) = preset {
-        return preset.is_current(app);
+        // A primary change invalidates the cached snapshot this dispatch admitted.
+        return app.poll_primary_config_version().await.is_ok() && preset.is_current(app);
     }
     // The pending action came from the match. An edit before the first read
     // can otherwise make both config reads agree on a different action plan.
@@ -1951,7 +1954,8 @@ async fn execute_live<'a>(
             .is_some();
     // Ban and reply recheck at their own dispatch boundaries below.
     if ((rule.action == "delete" && msg_channel.zip(msg_id).is_some())
-        || (custom_text && matches!(rule.action.as_str(), "warn" | "kick" | "timeout")))
+        || ((custom_text || preset_dispatch.is_some())
+            && matches!(rule.action.as_str(), "warn" | "kick" | "timeout")))
         && (!message_rule_is_current().await || !app.activation.may_record())
     {
         return None;
@@ -6353,6 +6357,7 @@ mod tests {
 
     enum PresetEdit {
         Disable,
+        DisableOnSeparateConnection,
         RemoveChannel,
         DryRun,
         SkipRole,
@@ -6372,6 +6377,174 @@ mod tests {
     #[tokio::test]
     async fn pending_media_preset_stops_after_disable_during_member_lookup() {
         edit_preset_during_discord_wait(PresetEdit::Disable, DiscordWait::Member).await;
+    }
+
+    #[tokio::test]
+    async fn pending_media_preset_stops_after_separate_connection_disable() {
+        for wait in [DiscordWait::Member, DiscordWait::Delete] {
+            edit_preset_during_discord_wait(PresetEdit::DisableOnSeparateConnection, wait).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn media_preset_dispatch_recheck_reads_separate_connection_disable() {
+        use super::{ConfigDispatch, MessageRuleScope, recheck_message_rule};
+
+        let path =
+            std::env::temp_dir().join(format!("preset_recheck_{:032x}.db", rand::random::<u128>()));
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        let writer = crate::db::Db::open(&path, 2).unwrap();
+        let mut rule = media_rule();
+        rule.dry_run = false;
+        crate::db::upsert_rule(&app.db, 10, MEDIA_RULE_ID, &rule)
+            .await
+            .unwrap();
+        app.poll_config_version().await.unwrap();
+        let cfg = app.configs.get(&app.db, 10).await.unwrap();
+        let mut message = msg(70, "https://other.test", 0, false, false);
+        message.guild_id = 10;
+        message.author_id = 99;
+        let pending = app.automod.evaluate(&cfg, &message).unwrap();
+        assert_eq!(pending.rule_id, MEDIA_RULE_ID);
+        let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
+        let scope = MessageRuleScope {
+            user: 99,
+            channel: Some(70),
+            member: None,
+        };
+        let recheck = || {
+            recheck_message_rule(
+                &app,
+                10,
+                &pending,
+                &cfg.rules[MEDIA_RULE_ID],
+                false,
+                Some(&dispatch),
+                &scope,
+            )
+        };
+        assert!(recheck().await);
+
+        let write_generation = app.db.config_write_generation();
+        rule.enabled = false;
+        crate::db::upsert_rule(&writer, 10, MEDIA_RULE_ID, &rule)
+            .await
+            .unwrap();
+        // The separate writer leaves this process's cache and write generation unchanged.
+        assert_eq!(app.db.config_write_generation(), write_generation);
+        assert!(dispatch.is_current(&app));
+        assert!(!recheck().await);
+
+        drop((app, writer));
+        let _ = std::fs::remove_file(&path);
+        crate::tenant::remove_sidecars(&path);
+    }
+
+    #[tokio::test]
+    async fn media_preset_member_actions_recheck_separate_connection_disable_after_admission() {
+        for action in ["warn", "kick", "timeout"] {
+            for disable in [false, true] {
+                media_preset_member_action_after_admission(action, disable).await;
+            }
+        }
+    }
+
+    async fn media_preset_member_action_after_admission(action: &str, disable: bool) {
+        use super::{ConfigDispatch, execute_live};
+        use serenity::all::{GuildId, Member, User, UserId};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let path =
+            std::env::temp_dir().join(format!("preset_member_{:032x}.db", rand::random::<u128>()));
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        assert!(
+            crate::db::claim_active_bot(
+                &app.db,
+                app.activation.instance(),
+                jmodguard::control::now_ms(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap()
+        );
+        app.activation.mark_lock_held(true);
+        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rule = media_rule();
+        rule.dry_run = false;
+        rule.log_automod = false;
+        rule.open_case = false;
+        rule.actions[0].action = action.into();
+        rule.actions[0].duration_minutes = if action == "timeout" { 5 } else { 0 };
+        crate::db::upsert_rule(&app.db, 10, MEDIA_RULE_ID, &rule)
+            .await
+            .unwrap();
+        app.poll_config_version().await.unwrap();
+        let cfg = app.configs.get(&app.db, 10).await.unwrap();
+        let mut message = msg(70, "https://other.test", 0, false, false);
+        message.guild_id = 10;
+        message.author_id = 99;
+        let pending = app.automod.evaluate(&cfg, &message).unwrap();
+        assert_eq!(pending.rule_id, MEDIA_RULE_ID);
+        // The snapshot recheck_preset admitted before the write-fence read.
+        let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
+        if disable {
+            let writer = crate::db::Db::open(&path, 2).unwrap();
+            rule.enabled = false;
+            crate::db::upsert_rule(&writer, 10, MEDIA_RULE_ID, &rule)
+                .await
+                .unwrap();
+            assert!(dispatch.is_current(&app));
+        }
+
+        let mut user = User::default();
+        user.id = UserId::new(99);
+        user.name = "member".into();
+        let mut member = Member::default();
+        member.guild_id = GuildId::new(10);
+        member.user = user.clone();
+        let stub = DiscordStub::bind(None);
+        let settings = &cfg.rules[MEDIA_RULE_ID];
+        let outcome = execute_live(
+            &app,
+            &stub.http,
+            &stub.cache,
+            GuildId::new(10),
+            &user,
+            Some(&member),
+            Some(42),
+            Some(70),
+            &pending,
+            &settings.actions[0],
+            settings,
+            Some(enrollment),
+            Default::default(),
+            "r",
+            Some(&dispatch),
+            false,
+            false,
+            false,
+        )
+        .await;
+        let seen = stub.finish();
+        let warns = crate::db::list_warns(&app.db, 10, 99).await.unwrap();
+        assert_eq!(outcome.is_some(), !disable, "{action}: {seen:?}");
+        let expected: &[&str] = match (disable, action) {
+            (true, _) | (false, "warn") => &[],
+            (false, "kick") => &["DELETE /api/v10/guilds/10/members/99"],
+            (false, _) => &["PATCH /api/v10/guilds/10/members/99"],
+        };
+        assert_eq!(seen, expected, "{action}");
+        assert_eq!(warns.len(), usize::from(!disable && action == "warn"));
+
+        drop(app);
+        let _ = std::fs::remove_file(&path);
+        crate::tenant::remove_sidecars(&path);
     }
 
     #[tokio::test]
@@ -6572,8 +6745,11 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let separate = matches!(edit, PresetEdit::DisableOnSeparateConnection);
             match edit {
-                PresetEdit::Disable => rule.enabled = false,
+                PresetEdit::Disable | PresetEdit::DisableOnSeparateConnection => {
+                    rule.enabled = false
+                }
                 PresetEdit::RemoveChannel => {
                     rule.include_channels.remove(0);
                 }
@@ -6583,6 +6759,16 @@ mod tests {
                 PresetEdit::ReplyText => {
                     rule.params["channel_reply"]["template"] = "Updated text".into()
                 }
+            }
+            if separate {
+                // A separate opener models a save with no in-process version floor update.
+                let writer = crate::db::Db::open(&path, 2).unwrap();
+                let write_generation = app.db.config_write_generation();
+                let result = crate::db::upsert_rule(&writer, 10, MEDIA_RULE_ID, &rule).await;
+                release.send(()).unwrap();
+                result.unwrap();
+                assert_eq!(app.db.config_write_generation(), write_generation);
+                return;
             }
             let result = save(rule).await;
             if requests.gate.is_some() {
