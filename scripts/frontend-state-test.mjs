@@ -14463,7 +14463,7 @@ test('a system admin can grant and approve enrollment without an owner workspace
   const userId = '9007199254740997';
   const guildId = '9007199254740999';
   const requestId = 'a'.repeat(32);
-  let pending = true;
+  let pending = false;
   let granted = false;
   let unavailable = false;
   const h = harness(async (url, options) => {
@@ -14494,6 +14494,13 @@ test('a system admin can grant and approve enrollment without an owner workspace
   await settle();
   const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'Server approvals');
+  assert.match(content.textContent, /No requests awaiting approval/);
+  visibility(h, 'hidden');
+  pending = true;
+  h.advanceTime(180000);
+  visibility(h, 'visible');
+  await settle();
+  assert.match(content.textContent, /Enrolling server/, 'returning after the refresh interval reads new requests');
   for (const ownerTab of ['servers', 'server-admins', 'system-admins']) {
     assert.equal(h.nodes.get(`#tabs [data-tab="${ownerTab}"]`), null);
   }
@@ -14559,6 +14566,14 @@ test('the owner can add and remove a system admin from the roster', async () => 
   unavailable = false;
   await fire(button('Refresh'), 'click');
   assert.match(content.textContent, /No system admins/);
+  admins = [{ user_id: userId, grant_id: grantId }];
+  const refresh = [...h.timers].find(([, timer]) => timer.delay === 180000);
+  assert.ok(refresh, 'a visible roster schedules the next refresh');
+  h.timers.delete(refresh[0]);
+  h.advanceTime(refresh[1].delay);
+  await refresh[1].fn();
+  await settle();
+  assert.match(content.textContent, new RegExp(userId));
 });
 
 test('restored Bot Resources defers a slow guild configuration until Dashboard opens', async () => {

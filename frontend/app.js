@@ -672,7 +672,7 @@ function ServerEnrollmentApprovals({ result, onApprove }) {
 }
 
 function TabSystemAdmins() {
-  const grants = useApiRead("/api/system-admins");
+  const grants = useCachedApiRead("/api/system-admins", "admins", { cache: false });
   const admins = grants.data?.admins || [];
   return h("section", null,
     pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
@@ -705,7 +705,7 @@ function TabSystemAdmins() {
 }
 
 function TabServerApprovals() {
-  const pending = useApiRead("/api/server-enrollments/pending");
+  const pending = useCachedApiRead("/api/server-enrollments/pending", "requests", { cache: false });
   return h("section", null,
     pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
       h(ActionButton, { className: "btn btn-sm", onClick: pending.refresh }, "Refresh")),
@@ -11068,11 +11068,13 @@ function waitForReadVisibility(signal) {
   });
 }
 
-function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false } = {}) {
+function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false, cache = true } = {}) {
   const enrollment = pageEnrollment(path, "POST");
-  const cacheKey = readCacheKey(path, listSize, enrollment);
-  const identity = cacheKey ?? JSON.stringify([path, listSize, enrollment]);
-  const poll = Boolean(cacheKey) || isPreview();
+  const readKey = readCacheKey(path, listSize, enrollment);
+  // A view can require fresh rows while still using scheduled revalidation.
+  const cacheKey = cache ? readKey : null;
+  const identity = readKey ?? JSON.stringify([path, listSize, enrollment]);
+  const poll = Boolean(readKey) || isPreview();
   const [result, setResult] = useState(null);
   const controls = useRef(null);
   const holdResult = useRef(holdBackgroundResult);
