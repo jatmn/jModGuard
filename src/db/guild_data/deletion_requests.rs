@@ -13,6 +13,13 @@ pub type DeletionRequestId = CaseId;
 const DAY_MS: i64 = 86_400_000;
 /// A request that was never confirmed is removed with its Discord ID after this period.
 pub const UNCONFIRMED_RETENTION_MS: i64 = 30 * DAY_MS;
+
+/// Whether a request that began at `recorded_at_ms` can still be recorded in
+/// a server it missed. The store enforces this when it adds the row, and the
+/// owner list reports it from the same server clock.
+pub fn recovery_open(recorded_at_ms: i64, now_ms: i64) -> bool {
+    now_ms < recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS)
+}
 /// A completed request keeps only its status and counts for this period.
 pub const COMPLETED_RETENTION_MS: i64 = 90 * DAY_MS;
 /// Bounded work per transaction.
@@ -197,7 +204,8 @@ pub enum DeletionError {
 }
 
 /// One handler step on a request. The erasure itself runs in the bot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeletionStep {
     Verify(VerificationMethod),
     Confirm,
@@ -640,7 +648,6 @@ fn live_evidence_count(
 impl GuildDataStore {
     /// Record a new request in the `verifying` state. Retrying the same ID and
     /// subject returns the stored request.
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_deletion_request(
         &self,
         scope: GuildDataScope,
@@ -650,7 +657,28 @@ impl GuildDataStore {
         actor: i64,
         now_ms: i64,
     ) -> Result<DeletionRequest> {
+        self.create_deletion_request_at(scope, origin, id, subject, actor, now_ms, None)
+            .await
+    }
+
+    /// Like `create_deletion_request`, but the row records `recorded_at_ms` as
+    /// the time the request began. An operator request records every server's
+    /// row with the same start time, including rows added later to servers the
+    /// first attempt missed, so the request keeps one participation cutoff and
+    /// one unconfirmed-retention deadline whichever rows remain readable.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_deletion_request_at(
+        &self,
+        scope: GuildDataScope,
+        origin: DeletionOrigin,
+        id: DeletionRequestId,
+        subject: i64,
+        actor: i64,
+        now_ms: i64,
+        recorded_at_ms: Option<i64>,
+    ) -> Result<DeletionRequest> {
         self.check_target(&scope.placement)?;
+        let recorded_at_ms = recorded_at_ms.unwrap_or(now_ms);
         anyhow::ensure!(
             subject > 0 && actor > 0 && now_ms > 0,
             DeletionError::Invalid
@@ -679,6 +707,20 @@ impl GuildDataStore {
                     tx.finish_read()?;
                     return Ok(existing);
                 }
+                // The start time only shapes a new row. A live row is returned
+                // above whatever its age: confirmation clears its expiry, so a
+                // replay of a queued request past the unconfirmed window still
+                // succeeds. A new row must still fit in the request's window;
+                // once it has passed the request can take no more servers, and
+                // the owner records a new request instead.
+                if recorded_at_ms <= 0 || recorded_at_ms > now_ms {
+                    tx.finish_read()?;
+                    return Err(DeletionError::Invalid.into());
+                }
+                if !recovery_open(recorded_at_ms, now_ms) {
+                    tx.finish_read()?;
+                    return Err(DeletionError::Conflict.into());
+                }
                 let duplicate: Option<String> = tx
                     .query_row(
                         "SELECT request_id FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2
@@ -702,7 +744,7 @@ impl GuildDataStore {
                 prune_expired_tx(&tx, &scope, now_ms)?;
                 tx.execute_rows(
                     "INSERT INTO guild_deletion_requests(guild_id,enrollment_id,request_id,origin,state,subject_id,created_by,created_at_ms,updated_at_ms,expires_at_ms)
-                     VALUES(?1,?2,?3,?4,'verifying',?5,?6,?7,?7,?8)",
+                     VALUES(?1,?2,?3,?4,'verifying',?5,?6,?7,?9,?8)",
                     params![
                         scope.guild_id(),
                         scope.enrollment.id.as_str(),
@@ -710,8 +752,9 @@ impl GuildDataStore {
                         origin.as_sql(),
                         subject,
                         actor,
-                        now_ms,
-                        now_ms.saturating_add(UNCONFIRMED_RETENTION_MS)
+                        recorded_at_ms,
+                        recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS),
+                        now_ms
                     ],
                     1,
                 )?;
@@ -830,7 +873,9 @@ impl GuildDataStore {
             .await
     }
 
-    /// The newest requests of one origin, excluding expired rows.
+    /// Requests of one origin, excluding expired rows: every unfinished request
+    /// first, newest first, then completed ones, so work that needs a retry is
+    /// never pushed out by completed requests.
     pub async fn deletion_requests(
         &self,
         scope: GuildDataScope,
@@ -847,7 +892,7 @@ impl GuildDataStore {
                     "SELECT {REQUEST_COLUMNS} FROM guild_deletion_requests
                      WHERE guild_id=?1 AND enrollment_id=?2 AND origin=?3
                        AND (expires_at_ms IS NULL OR expires_at_ms>?4)
-                     ORDER BY created_at_ms DESC, request_id LIMIT ?5"
+                     ORDER BY state='complete', created_at_ms DESC, request_id LIMIT ?5"
                 ))?;
                 let rows = stmt.query_map(
                     params![

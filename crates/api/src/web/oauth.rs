@@ -435,6 +435,18 @@ impl DiscordGuild {
                 .unwrap_or(false)
     }
 
+    /// Server owner, Administrator, or any Discord moderation permission:
+    /// Kick, Ban, Manage Server, Manage Messages or Timeout Members.
+    pub fn moderation_permission(&self) -> bool {
+        const ADMINISTRATOR: u64 = 1 << 3;
+        self.owner
+            || self
+                .permissions
+                .as_ref()
+                .map(|p| p.as_u64() & (ADMINISTRATOR | crate::db::MODERATOR_BITS) != 0)
+                .unwrap_or(false)
+    }
+
     /// WebUI configuration rights do not imply authority to remove bans.
     pub fn ban_members_permission(&self) -> bool {
         const ADMINISTRATOR: u64 = 1 << 3;

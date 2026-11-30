@@ -6436,6 +6436,25 @@ async fn owner_routes_reject_a_discord_administrator() {
         ),
         ("GET", "/api/owner/resources", ""),
         ("POST", "/api/owner/resources", ""),
+        ("POST", "/api/owner/deletions", ""),
+        (
+            "PUT",
+            "/api/owner/deletions/{request_id}",
+            r#"{"subject_id":"4242"}"#,
+        ),
+        ("DELETE", "/api/owner/deletions/{request_id}", ""),
+        ("POST", "/api/owner/deletions/{request_id}/preview", ""),
+        (
+            "POST",
+            "/api/owner/deletions/{request_id}/verify",
+            r#"{"method":"discord_dm"}"#,
+        ),
+        (
+            "POST",
+            "/api/owner/deletions/{request_id}/confirm",
+            r#"{"guilds":["10"],"subject_id":"4242"}"#,
+        ),
+        ("POST", "/api/owner/deletions/{request_id}/retry", ""),
         ("POST", "/api/database-usage", ""),
         ("POST", "/api/database-usage/{id}", ""),
         ("POST", "/api/platform/analytics", ""),
@@ -6493,6 +6512,7 @@ async fn owner_routes_reject_a_discord_administrator() {
         let path = route
             .replace("{guild_id}", "10")
             .replace("{action_id}", "fixture")
+            .replace("{request_id}", &"a".repeat(32))
             .replace("{id}", "fixture");
         let (status, body) = f.request(method, &path, input).await;
         assert_eq!(status, expected, "{method} {path}: {body}");
@@ -11032,7 +11052,7 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         me["guilds"],
         serde_json::json!([{
             "id": "10", "name": "fixture", "icon": null, "manage": false, "access": "dashboard",
-            "can_ban_members": false, "can_delete_cases": false
+            "can_ban_members": false, "can_delete_cases": false, "can_handle_deletions": false
         }])
     );
     assert_eq!(me["role_scope_missing"], false);
@@ -12336,4 +12356,1010 @@ async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
     );
     assert_eq!(load.aggregates.available_permits(), 2);
     ANALYTICS_PROBE.with(|slot| *slot.borrow_mut() = None);
+}
+
+async fn activate_guilds(f: &Fixture, guilds: &[i64]) {
+    for guild in guilds {
+        f.enroll(*guild).await;
+        let enrollment = db::guild_enrollment(&f.app.db, *guild)
+            .await
+            .unwrap()
+            .unwrap();
+        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    }
+}
+
+fn use_guild_permissions(f: &Fixture, permissions: u64) {
+    let guilds: Vec<_> = [10, 20]
+        .into_iter()
+        .map(|id| oauth::DiscordGuild {
+            permissions: Some(oauth::PermissionsField::Number(permissions)),
+            ..managed_guild(id)
+        })
+        .collect();
+    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    tests::seed_auth_caches(&f.app, 42, guilds);
+}
+
+#[tokio::test]
+async fn deletion_requests_follow_verify_preview_confirm_and_stay_in_their_server() {
+    let f = Fixture::new(false).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "a".repeat(32);
+    let path = format!("/api/guilds/10/deletions/{id}");
+    let (status, created) = f.request("PUT", &path, r#"{"subject_id":"4242"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["request"]["state"], "verifying");
+    assert_eq!(created["request"]["subject_id"], "4242");
+    // An entered ID alone neither previews nor starts the erasure.
+    let (status, early) = f.request("POST", &format!("{path}/preview"), "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{early}");
+    let (status, early) = f.request("POST", &format!("{path}/confirm"), "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{early}");
+    assert_eq!(early["code"], "deletion_state");
+    let (status, duplicate) = f
+        .request(
+            "PUT",
+            &format!("/api/guilds/10/deletions/{}", "b".repeat(32)),
+            r#"{"subject_id":"4242"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["request_id"], id);
+
+    let (status, verified) = f
+        .request(
+            "POST",
+            &format!("{path}/verify"),
+            r#"{"method":"discord_dm"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["request"]["state"], "verified");
+    let (status, preview) = f.request("POST", &format!("{path}/preview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["guild"]["cases_about"], 0);
+    assert_eq!(preview["core"]["warnings"], 0);
+
+    // Another server never sees this request, its status or its preview.
+    let other = format!("/api/guilds/20/deletions/{id}");
+    for (method, route) in [
+        ("POST", other.clone()),
+        ("POST", format!("{other}/preview")),
+        ("POST", format!("{other}/confirm")),
+    ] {
+        let (status, body) = f.request(method, &route, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {route}: {body}");
+    }
+    let (status, list) = f.request("POST", "/api/guilds/20/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"], serde_json::json!([]));
+
+    let (status, queued) = f.request("POST", &format!("{path}/confirm"), "").await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued["request"]["state"], "queued");
+    assert_eq!(
+        db::pending_user_erasures(&f.app.db).await.unwrap().len(),
+        1,
+        "confirmation hands the request to the bot"
+    );
+    let (status, list) = f.request("POST", "/api/guilds/10/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"][0]["request_id"], id);
+    assert_eq!(list["retention"]["completed_days"], 90);
+    let (status, cancelled) = f.request("DELETE", &path, "").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "confirmed work cannot be cancelled: {cancelled}"
+    );
+}
+
+#[tokio::test]
+async fn deletion_requests_need_a_current_moderator() {
+    use db::guild_data::{AccessLevel, AccessRole};
+    let f = Fixture::new(false).await;
+    activate_guilds(&f, &[10]).await;
+    let list = "/api/guilds/10/deletions";
+
+    // A plain member and a read-only dashboard role are not moderators.
+    demote_to_member(&f).await;
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["code"], "moderator_required");
+    f.discord
+        .member_roles
+        .lock()
+        .unwrap()
+        .insert(10, vec!["555".into()]);
+    set_access_roles(
+        &f,
+        10,
+        vec![AccessRole {
+            role_id: 555,
+            level: AccessLevel::Dashboard,
+        }],
+    )
+    .await;
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "dashboard", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], false, "{me}");
+
+    // A moderator role opens Deletions; removing it revokes access.
+    set_access_roles(
+        &f,
+        10,
+        vec![AccessRole {
+            role_id: 555,
+            level: AccessLevel::Moderator,
+        }],
+    )
+    .await;
+    expire_member_roles(&f.app).await;
+    let (status, body) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "moderator", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
+    // The moderator level does not reach settings.
+    let (status, denied) = f
+        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    f.discord
+        .member_roles
+        .lock()
+        .unwrap()
+        .insert(10, Vec::new());
+    db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
+        .await
+        .unwrap();
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    // A Discord moderation permission alone opens Deletions and nothing else.
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    use_guild_permissions(&f, 1 << 1);
+    let (status, body) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, denied) = f.request("POST", "/api/guilds/10/cases", "").await;
+    assert!(status.is_client_error(), "{denied}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "none", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
+    // The list hands the page its membership token, which writes then require.
+    assert_eq!(
+        body["enrollment_id"].as_str().map(str::len),
+        Some(32),
+        "{body}"
+    );
+    let token = body["enrollment_id"].as_str().unwrap().to_owned();
+    let path = format!("/api/guilds/10/deletions/{}", "e".repeat(32));
+    let (status, missing) = f
+        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{missing}");
+    let (status, created) = f
+        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, Some(&token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    // Losing that permission revokes it on the next fresh check.
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    use_guild_permissions(&f, 0);
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+}
+
+#[tokio::test]
+async fn view_as_reads_deletions_but_cannot_change_them() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    let (status, launched) = f
+        .request(
+            "POST",
+            "/api/preview",
+            r#"{"guild_id":"10","profile":"administrator"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    let token = launched["token"].as_str().unwrap();
+    let (status, list) = f
+        .request_preview("POST", "/api/guilds/10/deletions", "", token)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let path = format!("/api/guilds/10/deletions/{}", "a".repeat(32));
+    for (method, route, body) in [
+        ("PUT", path.clone(), r#"{"subject_id":"4242"}"#),
+        (
+            "POST",
+            format!("{path}/verify"),
+            r#"{"method":"discord_dm"}"#,
+        ),
+        ("POST", format!("{path}/confirm"), ""),
+        ("POST", format!("{path}/retry"), ""),
+        ("DELETE", path.clone(), ""),
+    ] {
+        let (status, denied) = f.request_preview(method, &route, body, token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {route}: {denied}");
+        assert_eq!(denied["code"], "preview_read_only");
+    }
+}
+
+#[tokio::test]
+async fn operator_requests_cover_every_hosted_server_and_stay_private() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let owner_request = |method: &'static str, path: String, body: &'static str| {
+        let f = &f;
+        let origin = origin.clone();
+        async move {
+            let response = f
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("cookie", &f.cookie)
+                        .header("origin", origin)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let id = "c".repeat(32);
+    let (status, created) = owner_request(
+        "PUT",
+        format!("/api/owner/deletions/{id}"),
+        r#"{"subject_id":"4242"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["guilds"].as_array().unwrap().len(), 2, "{created}");
+    assert!(
+        created["guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["error"].is_null()),
+        "{created}"
+    );
+    let (status, verified) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/verify"),
+        r#"{"method":"signed_in_ticket"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    let (status, preview) =
+        owner_request("POST", format!("/api/owner/deletions/{id}/preview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview["guilds"][0]["ok"]["guild"]["cases_about"], 0,
+        "{preview}"
+    );
+    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"][0]["request_id"], id);
+    // Every row of one request records the same start time.
+    let starts: std::collections::BTreeSet<_> = list["requests"][0]["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["request"]["created_at_ms"].as_i64().unwrap())
+        .collect();
+    assert_eq!(starts.len(), 1, "{list}");
+    assert_eq!(list["requests"][0]["recovery_open"], true, "{list}");
+    assert_eq!(list["requests"][0]["guilds"].as_array().unwrap().len(), 2);
+
+    // A server's moderators never see the operator's request.
+    let (status, guild_list) = f.request("POST", "/api/guilds/10/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{guild_list}");
+    assert_eq!(guild_list["requests"], serde_json::json!([]));
+    let (status, hidden) = f
+        .request("POST", &format!("/api/guilds/10/deletions/{id}"), "")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+
+    assert_eq!(
+        list["hosted_guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["guild_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["10", "20"],
+        "{list}"
+    );
+    // The same request ID cannot be paired with another account.
+    let (status, conflict) = owner_request(
+        "PUT",
+        format!("/api/owner/deletions/{id}"),
+        r#"{"subject_id":"5353"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
+    let (status, cancelled) =
+        owner_request("DELETE", format!("/api/owner/deletions/{id}"), "").await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"], serde_json::json!([]));
+
+    // Confirmation reaches only the servers named from the preview.
+    let id = "e".repeat(32);
+    for (path, body) in [
+        (
+            format!("/api/owner/deletions/{id}"),
+            r#"{"subject_id":"4242"}"#,
+        ),
+        (
+            format!("/api/owner/deletions/{id}/verify"),
+            r#"{"method":"signed_in_ticket"}"#,
+        ),
+    ] {
+        let method = if body.contains("subject_id") {
+            "PUT"
+        } else {
+            "POST"
+        };
+        let (status, stepped) = owner_request(method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{stepped}");
+    }
+    // Confirmation must name the previewed servers.
+    let (status, unscoped) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":[],"subject_id":"4242"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unscoped}");
+    assert_eq!(unscoped["code"], "deletion_invalid", "{unscoped}");
+    // A selected server the bot has left reports a failure, alone or not.
+    let (status, gone) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["30"],"subject_id":"4242"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["guilds"][0]["guild_id"], "30", "{gone}");
+    assert!(gone["guilds"][0]["error"].is_string(), "{gone}");
+    // Confirmation for an account other than the request's queues nothing.
+    let (status, wrong) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["20"],"subject_id":"5353"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wrong}");
+    assert_eq!(wrong["guilds"][0]["code"], "deletion_conflict", "{wrong}");
+    let (status, confirmed) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["20","30"],"subject_id":"4242"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let guilds = confirmed["guilds"].as_array().unwrap();
+    assert_eq!(guilds.len(), 2, "{confirmed}");
+    assert_eq!(guilds[0]["guild_id"], "30", "{confirmed}");
+    assert!(guilds[0]["error"].is_string(), "{confirmed}");
+    assert_eq!(guilds[1]["guild_id"], "20", "{confirmed}");
+    assert_eq!(guilds[1]["ok"]["state"], "queued", "{confirmed}");
+    let (_, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    let states: Vec<_> = list["requests"][0]["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["guild_id"].clone(), g["request"]["state"].clone()))
+        .collect();
+    assert!(
+        states.contains(&(serde_json::json!("10"), serde_json::json!("verified"))),
+        "{list}"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_operator_request_id_cannot_be_reused() {
+    use crate::db::guild_data::{
+        DeletionOrigin, DeletionRequestId, DeletionStep, VerificationMethod,
+    };
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "f".repeat(32);
+    // A fixed time well ahead, so the finished row is still retained when read.
+    let now = 4_102_444_800_000;
+    // The first create reached only server 10, which has since finished.
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    let request = DeletionRequestId::try_from(id.clone()).unwrap();
+    store
+        .create_deletion_request(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            request.clone(),
+            4242,
+            1,
+            now,
+        )
+        .await
+        .unwrap();
+    for step in [
+        DeletionStep::Verify(VerificationMethod::SignedInTicket),
+        DeletionStep::Confirm,
+    ] {
+        store
+            .step_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                request.clone(),
+                step,
+                1,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .complete_deletion_request(scope, request, 4242, now)
+        .await
+        .unwrap();
+
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    for subject in ["5353", "4242"] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/owner/deletions/{id}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{subject}");
+    }
+    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no row is written for another account"
+    );
+
+    // Repeating the confirmation after the server finished is not a conflict.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/owner/deletions/{id}/confirm"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"guilds":["10"],"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let repeated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        repeated["guilds"][0]["ok"]["state"], "complete",
+        "{repeated}"
+    );
+}
+
+#[tokio::test]
+async fn an_unplaced_server_does_not_block_an_operator_request() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    // Server 20 is enrolled but has no guild store yet.
+    f.enroll(20).await;
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{}", "b".repeat(32)))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let guilds = created["guilds"].as_array().unwrap();
+    let ok: Vec<_> = guilds.iter().filter(|g| g["ok"].is_object()).collect();
+    assert_eq!(ok.len(), 1, "{created}");
+    assert_eq!(ok[0]["guild_id"], "10", "{created}");
+    let failed: Vec<_> = guilds.iter().filter(|g| g["error"].is_string()).collect();
+    assert_eq!(failed.len(), 1, "{created}");
+    assert_eq!(failed[0]["guild_id"], "20", "{created}");
+    assert_eq!(failed[0]["code"], "guild_store_unplaced", "{created}");
+
+    // The servers that recorded it can be verified, previewed and confirmed.
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{}/{step}", "b".repeat(32)))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{step}");
+        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for guild in result["guilds"].as_array().unwrap() {
+            match guild["guild_id"].as_str().unwrap() {
+                "10" => assert!(guild["ok"].is_object(), "{step}: {result}"),
+                _ => assert_eq!(guild["code"], "guild_store_unplaced", "{step}: {result}"),
+            }
+        }
+        if step == "confirm" {
+            assert_eq!(result["guilds"].as_array().unwrap().len(), 1, "{result}");
+            assert_eq!(result["guilds"][0]["ok"]["state"], "queued", "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_server_stops_an_operator_request_everywhere() {
+    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    // Server 20 is placed on a store this API cannot open.
+    f.enroll(20).await;
+    let store = StoreId::new();
+    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    assign_initial_placement(&f.app.db, 20, store)
+        .await
+        .unwrap();
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let id = "9".repeat(32);
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["code"], "deletion_unreadable", "{refused}");
+    assert_eq!(refused["written"], false, "{refused}");
+    assert_eq!(
+        refused["existing_guilds"],
+        serde_json::json!([]),
+        "{refused}"
+    );
+    assert_eq!(refused["guilds"][0]["guild_id"], "20", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("20"),
+        "{refused}"
+    );
+    assert!(
+        refused["error"].as_str().unwrap().contains("unknown"),
+        "an unreadable server may already hold the request: {refused}"
+    );
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, crate::db::guild_data::DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the readable server records nothing either"
+    );
+
+    // A same-ID retry after an earlier attempt reached server 10 says so.
+    let (store, scope) = f
+        .app
+        .tenant
+        .live(db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    store
+        .create_deletion_request(
+            scope,
+            crate::db::guild_data::DeletionOrigin::Operator,
+            crate::db::guild_data::DeletionRequestId::try_from(id.clone()).unwrap(),
+            4242,
+            1,
+            4_102_444_800_000,
+        )
+        .await
+        .unwrap();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let retried: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        retried["existing_guilds"],
+        serde_json::json!(["10"]),
+        "{retried}"
+    );
+    assert!(
+        retried["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists in servers 10"),
+        "{retried}"
+    );
+
+    // Owner steps act only where the request could be checked.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/owner/deletions/{id}/verify"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"method":"signed_in_ticket"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let verified: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for guild in verified["guilds"].as_array().unwrap() {
+        match guild["guild_id"].as_str().unwrap() {
+            "10" => assert_eq!(guild["ok"]["state"], "verified", "{verified}"),
+            _ => assert!(guild["error"].is_string(), "{verified}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
+    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "8".repeat(32);
+    // However it happened, the same ID names a different account per server.
+    for (guild, subject) in [(10, 4242), (20, 5353)] {
+        let enrollment = db::guild_enrollment(&f.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        store
+            .create_deletion_request(
+                scope,
+                DeletionOrigin::Operator,
+                DeletionRequestId::try_from(id.clone()).unwrap(),
+                subject,
+                1,
+                4_102_444_800_000,
+            )
+            .await
+            .unwrap();
+    }
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10","20"],"subject_id":"4242"}"#),
+        ("retry", ""),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{id}/{step}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{step}");
+    }
+    // Two concurrent creates for one fresh ID and different accounts: one wins.
+    let fresh = "7".repeat(32);
+    let put = |subject: &'static str| {
+        f.router.clone().oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{fresh}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(put("4242"), put("5353"));
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let mut subjects = std::collections::BTreeSet::new();
+    for guild in [10, 20] {
+        let enrollment = db::guild_enrollment(&f.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        for row in store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+        {
+            if row.request_id.as_str() == fresh {
+                subjects.insert(row.subject_id);
+            }
+        }
+    }
+    assert_eq!(
+        subjects.len(),
+        1,
+        "one account per request ID: {subjects:?}"
+    );
+
+    // Cancelling the mixed request still works.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn recording_an_operator_request_again_fills_only_its_original_servers() {
+    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
+    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    use db::SqlExecutor;
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    // Server 30 is placed on a store this API cannot open.
+    f.enroll(30).await;
+    let store = StoreId::new();
+    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    assign_initial_placement(&f.app.db, 30, store)
+        .await
+        .unwrap();
+    let recorded_at = 4_102_444_800_000_i64;
+    let id = "6".repeat(32);
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    store
+        .create_deletion_request(
+            scope,
+            DeletionOrigin::Operator,
+            DeletionRequestId::try_from(id.clone()).unwrap(),
+            4242,
+            1,
+            recorded_at,
+        )
+        .await
+        .unwrap();
+    // Servers 20 and 30 joined after the request was recorded.
+    let joined_20 = db::guild_enrollment(&f.app.db, 20)
+        .await
+        .unwrap()
+        .unwrap()
+        .joined_at_ns;
+    let later = (recorded_at + 1) * 1_000_000;
+    f.app
+        .db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE guild_enrollments SET joined_at_ns=?1 WHERE guild_id IN (20,30)",
+                db::params![later],
+                64 * 1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // The later server's outage does not block, and nothing is written there.
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let recorded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let guilds: Vec<_> = recorded["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["guild_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(guilds, ["10"], "{recorded}");
+    assert!(
+        recorded["guilds"][0]["ok"].is_object(),
+        "the replay returns the live row: {recorded}"
+    );
+
+    // Verify, preview and confirm reach the original server while the later
+    // server's store stays unavailable.
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{id}/{step}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{step}");
+        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let guilds = result["guilds"].as_array().unwrap();
+        assert_eq!(guilds.len(), 1, "{step}: {result}");
+        assert_eq!(guilds[0]["guild_id"], "10", "{step}: {result}");
+        assert!(guilds[0]["ok"].is_object(), "{step}: {result}");
+    }
+    // Restore the join time so the store opens again, then check it.
+    f.app
+        .db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE guild_enrollments SET joined_at_ns=?1 WHERE guild_id=20",
+                db::params![joined_20],
+                64 * 1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a server that joined later never takes part"
+    );
 }

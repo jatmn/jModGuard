@@ -344,6 +344,32 @@ pub enum ControlOp {
     CleanupEvidence {
         scope: ScopeWire,
     },
+    /// Record a deletion request in one guild. `actor_id` is the authorized handler.
+    CreateDeletionRequest {
+        scope: ScopeWire,
+        origin: crate::db::guild_data::DeletionOrigin,
+        request_id: String,
+        subject_id: i64,
+        actor_id: i64,
+        now: i64,
+        /// When the request began, for a row added to an existing operator
+        /// request; every row of one request shares it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recorded_at: Option<i64>,
+    },
+    /// Verify, confirm, retry or cancel a deletion request in one guild.
+    StepDeletionRequest {
+        scope: ScopeWire,
+        origin: crate::db::guild_data::DeletionOrigin,
+        request_id: String,
+        step: crate::db::guild_data::DeletionStep,
+        actor_id: i64,
+        now: i64,
+        /// Refuse the step when the request names another account. Checked
+        /// under the guild lock that serializes every step of this request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_subject: Option<i64>,
+    },
     AcquirePairCheck {
         now: i64,
     },
@@ -417,11 +443,17 @@ pub enum ControlActorNeed {
     GuildAdmin(i64),
     /// Discord Ban Members in this guild (owner and administrators qualify).
     BanMembers(i64),
+    /// A moderator in this guild: owner, Administrator, Manage Server, Kick,
+    /// Ban, Manage Messages or Timeout Members. A Web UI access role at the
+    /// moderator level or higher also qualifies; see [`moderator_role_scope`].
+    Moderator(i64),
 }
 
 const BAN_MEMBERS_BIT: u64 = 1 << 2;
 const MANAGE_GUILD_BIT: u64 = 1 << 5;
 const ADMINISTRATOR_BIT: u64 = 1 << 3;
+/// Kick, Ban, Manage Server, Manage Messages and Timeout (Moderate) Members.
+pub const MODERATOR_BITS: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 13) | (1 << 40);
 
 pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
     match op {
@@ -450,6 +482,13 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::SetCaseDeleteRoles { scope, .. }
         | ControlOp::CleanupEvidence { scope } => ControlActorNeed::GuildAdmin(scope.guild_id),
         ControlOp::EditBanReason { scope, .. } => ControlActorNeed::BanMembers(scope.guild_id),
+        ControlOp::CreateDeletionRequest { scope, origin, .. }
+        | ControlOp::StepDeletionRequest { scope, origin, .. } => match origin {
+            crate::db::guild_data::DeletionOrigin::Guild => {
+                ControlActorNeed::Moderator(scope.guild_id)
+            }
+            crate::db::guild_data::DeletionOrigin::Operator => ControlActorNeed::Owner,
+        },
         ControlOp::EnqueueBotAction { .. }
         | ControlOp::CancelBotAction { .. }
         | ControlOp::StoreRetryDeadlines { .. }
@@ -618,6 +657,45 @@ pub fn settings_role_scope(op: &ControlOp) -> Option<&ScopeWire> {
     (!request.global && !target.global && request.guild_id > 0 && same).then_some(target)
 }
 
+/// The guild scope of a server's own deletion-request op, which a Web UI access
+/// role at the moderator level or higher may also perform. Operator requests
+/// never qualify.
+pub fn moderator_role_scope(op: &ControlOp) -> Option<&ScopeWire> {
+    match op {
+        ControlOp::CreateDeletionRequest {
+            scope,
+            origin: crate::db::guild_data::DeletionOrigin::Guild,
+            ..
+        }
+        | ControlOp::StepDeletionRequest {
+            scope,
+            origin: crate::db::guild_data::DeletionOrigin::Guild,
+            ..
+        } if !scope.global && scope.guild_id > 0 => Some(scope),
+        _ => None,
+    }
+}
+
+/// Discord role IDs this captured guild membership maps to `level` or higher.
+pub async fn access_roles_at_least(
+    tenant: &TenantRuntime,
+    scope: &ScopeWire,
+    level: crate::db::guild_data::AccessLevel,
+) -> Result<Vec<i64>> {
+    let ConfigurationScope::Guild(enrollment) = scope_of(scope.clone())? else {
+        return Err(EnrollmentChanged.into());
+    };
+    let scope = tenant.scope(enrollment).await?;
+    let store = tenant.store(&scope).await?;
+    let settings = store.tenant_settings(scope).await?;
+    Ok(settings
+        .access_roles
+        .into_iter()
+        .filter(|role| role.level >= level)
+        .map(|role| role.role_id)
+        .collect())
+}
+
 /// Discord role IDs this captured guild membership maps to the settings level.
 pub async fn settings_access_roles(
     tenant: &TenantRuntime,
@@ -632,17 +710,6 @@ pub async fn settings_access_roles(
         .filter(|role| role.level >= crate::db::guild_data::AccessLevel::Settings)
         .map(|role| role.role_id)
         .collect())
-}
-
-/// [`settings_access_roles`] for the scope returned by [`settings_role_scope`].
-pub async fn settings_access_roles_for(
-    tenant: &TenantRuntime,
-    scope: &ScopeWire,
-) -> Result<Vec<i64>> {
-    let ConfigurationScope::Guild(enrollment) = scope_of(scope.clone())? else {
-        return Err(EnrollmentChanged.into());
-    };
-    settings_access_roles(tenant, enrollment).await
 }
 
 fn pair_needs(first: ControlActorNeed, second: ControlActorNeed) -> Vec<ControlActorNeed> {
@@ -679,6 +746,7 @@ pub fn decide_control_actor(
         ControlActorNeed::ManageGuild(_) => guild_actor(actor_user_id, cached, MANAGE_GUILD_BIT),
         ControlActorNeed::GuildAdmin(_) => guild_actor(actor_user_id, cached, 0),
         ControlActorNeed::BanMembers(_) => guild_actor(actor_user_id, cached, BAN_MEMBERS_BIT),
+        ControlActorNeed::Moderator(_) => guild_actor(actor_user_id, cached, MODERATOR_BITS),
     }
 }
 
@@ -1400,6 +1468,59 @@ async fn apply_control_inner(
                 .cleanup_owned_evidence(&store, &scope)
                 .await?;
             saved_null()
+        }
+        ControlOp::CreateDeletionRequest {
+            scope,
+            origin,
+            request_id,
+            subject_id,
+            actor_id,
+            now,
+            recorded_at,
+        } => {
+            let (store, scope) = captured_guild(tenant, scope).await.map_err(as_enrollment)?;
+            saved_value(
+                store
+                    .create_deletion_request_at(
+                        scope,
+                        origin,
+                        request_id.try_into()?,
+                        subject_id,
+                        actor_id,
+                        now,
+                        recorded_at,
+                    )
+                    .await
+                    .map_err(as_enrollment)?,
+            )
+        }
+        ControlOp::StepDeletionRequest {
+            scope,
+            origin,
+            request_id,
+            step,
+            actor_id,
+            now,
+            expect_subject,
+        } => {
+            let tenant = tenant.context("write failed")?;
+            let ConfigurationScope::Guild(enrollment) = scope_of(scope)? else {
+                return Err(EnrollmentChanged.into());
+            };
+            saved_value(
+                tenant
+                    .step_deletion_request(
+                        enrollment,
+                        origin,
+                        request_id.try_into()?,
+                        step,
+                        actor_id,
+                        now,
+                        expect_subject,
+                    )
+                    .await
+                    .map_err(as_enrollment)?,
+            )
         }
         ControlOp::AcquirePairCheck { now } => saved_value(
             UpdateControl::from_application(db)

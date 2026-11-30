@@ -5,8 +5,66 @@ store and from that server's core moderation records. The bot performs the work.
 Discord itself is never changed: bans, timeouts, kicks and messages already sent
 to Discord stay as they are.
 
-This page describes storage and erasure. The dashboard workflow and
-authorization are added separately.
+This page describes storage, erasure and authorization. The dashboard
+workflow is in [WebUI: handling a deletion request](WEBUI.md#handling-a-deletion-request).
+
+## Who can handle requests
+
+A server's own requests (`guild` origin) need a moderator of that server: the
+server owner, a Discord permission of Administrator, Manage Server, Kick
+Members, Ban Members, Manage Messages or Timeout Members, or a
+[Web UI access role](WEBUI.md#access-by-discord-role) mapped to `moderator` or
+`settings`. The API checks this with fresh Discord data for every request, and
+the bot checks the actor again from its own Discord member data before it
+records or changes a request. Losing the permission or role ends access on the
+next fresh check. A moderator can act only in a server they moderate, and only
+on that server's requests.
+
+The bot owner handles `operator` requests through `/api/owner/deletions`. One
+operator request is recorded in every hosted server under the same request ID,
+so the operator can cover people who left a server or cannot sign in to its
+dashboard. Server moderators never see operator requests, and the operator
+workflow never shows one server's requests to another server's moderators.
+The preview of what will change is available only after verification, so an
+entered ID alone never reveals whether an account has data. Operator
+confirmation names the servers whose preview the operator saw and the account
+those counts were for (`{"guilds": [...], "subject_id": "..."}`); only those
+servers' rows for that account are queued. The bot rechecks the account under
+the per-guild lock that serializes every step of the request, so a stale or
+concurrent API call cannot confirm a row for another account. A server whose request could not be
+checked is never previewed. Recording an
+operator request writes nothing until every hosted server can be read, and
+the refusal (HTTP 503, `deletion_unreadable`, `written: false`) names each
+unreadable server and any readable server that already holds the request from
+an earlier attempt. Whether an unreadable server holds it is unknown. Owner
+creates, steps and previews run one at a time. A step is never applied in a
+server whose request could not be read, since an unchecked row could name
+another account; that server is reported with its error. Verifying, previewing, confirming or retrying an
+operator request ID that names different accounts in different servers is
+refused with `deletion_conflict`; such a request can only be cancelled. A server not yet assigned a guild
+store holds no requests, so it never blocks the others. A
+request ID stays bound to one account: recording it again for the same account
+fills servers an unfinished create missed, and an ID that has finished in any
+server is closed, so a missed server needs a new request. An operator request
+takes part only in the servers that hosted the bot when it began. Every row of
+the request records that one start time as `created_at_ms`, including rows
+added later to servers the first attempt missed, so any readable row gives the
+same cutoff and the request expires as one. Replaying a create returns a live
+row whatever its age (confirmation clears its expiry). A missed server can be
+added only while the request's unconfirmed window, counted from that start, is
+open; after it closes the create answers `deletion_conflict` and the owner
+records a new request. The owner list reports `recovery_open` per request from
+the server clock with the same rule the write applies, so a skewed browser
+clock never hides or offers recovery wrongly. Recording it again, verifying,
+previewing, confirming and retrying all act only in those servers, so a server
+that joined later never receives the request and its outage never blocks the
+request or its result. With no readable row the start is unknown and every
+server counts. Cancel reaches every server. The
+dashboard keeps the entered account after a partial create and reuses the same
+request ID when Record request is selected again, offers Start a new request
+instead, and drops the saved ID by itself once the API reports it closed. An
+unfinished request that missed a server offers Record in the missing servers
+under its own ID.
 
 ## Request lifecycle
 

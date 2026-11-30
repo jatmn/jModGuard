@@ -1,7 +1,8 @@
 //! Bot-side driver for confirmed per-user deletion requests.
 use super::*;
 use crate::db::guild_data::{
-    DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionStep, DirectoryErasure,
+    DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState, DeletionStep,
+    DirectoryErasure,
 };
 
 /// After this many interrupted attempts a request asks for the handler instead
@@ -64,12 +65,31 @@ impl TenantRuntime {
         step: DeletionStep,
         actor: i64,
         now_ms: i64,
+        expect_subject: Option<i64>,
     ) -> Result<Option<DeletionRequest>> {
         let guild = enrollment.guild_id;
         let lock = self.lock(guild);
         let _guard = lock.lock().await;
         let (store, scope) = self.live(enrollment).await?;
-        if matches!(step, DeletionStep::Confirm | DeletionStep::Retry) {
+        let current = store
+            .deletion_request(scope.clone(), origin, id.clone(), now_ms)
+            .await?;
+        // Every step of this request runs under this lock, so a request cannot
+        // become verified for another account between this check and the step.
+        if let Some(expected) = expect_subject
+            && current
+                .as_ref()
+                .and_then(|request| request.subject_id)
+                .is_some_and(|subject| subject != expected)
+        {
+            return Err(crate::db::guild_data::DeletionError::Conflict.into());
+        }
+        let queues = matches!(
+            (step, current.as_ref().map(|request| request.state)),
+            (DeletionStep::Confirm, Some(DeletionState::Verified))
+                | (DeletionStep::Retry, Some(DeletionState::Attention))
+        );
+        if queues {
             db::mark_user_erasure_pending(&self.core, guild).await?;
         }
         store
