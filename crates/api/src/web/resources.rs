@@ -101,22 +101,53 @@ struct ResourceWindow {
 }
 
 struct CachedHistory {
-    /// Completion time of the last read attempt, including failures.
+    /// Completion time of the last refresh attempt, including failures.
     checked_at: Instant,
     /// The last attempt's window, which can differ from the prepared data.
     window: ResourceWindow,
     prepared: Option<Arc<PreparedHistory>>,
-    stale: bool,
+    status: &'static str,
+}
+
+enum HistoryRefresh {
+    ReadFailed,
+    Preparation(serde_json::Result<Arc<PreparedHistory>>),
 }
 
 impl CachedHistory {
-    fn result(&self) -> (Option<Arc<PreparedHistory>>, &'static str) {
-        let status = match (&self.prepared, self.stale) {
-            (None, _) => "unavailable",
-            (Some(_), true) => "stale",
-            (Some(_), false) => "available",
+    fn refreshed(window: ResourceWindow, previous: Option<Self>, refresh: HistoryRefresh) -> Self {
+        let last = || {
+            previous.and_then(|entry| entry.prepared).filter(|history| {
+                history.window.to_secs == window.to_secs
+                    && history.window.eligible_to_secs <= window.eligible_to_secs
+            })
         };
-        (self.prepared.clone(), status)
+        let (prepared, status) = match refresh {
+            HistoryRefresh::Preparation(Ok(history)) => (Some(history), "available"),
+            HistoryRefresh::Preparation(Err(error)) => {
+                tracing::warn!(%error, "Bot Resources history preparation failed");
+                (last(), "preparation_failed")
+            }
+            HistoryRefresh::ReadFailed => {
+                let prepared = last();
+                let status = if prepared.is_some() {
+                    "stale"
+                } else {
+                    "unavailable"
+                };
+                (prepared, status)
+            }
+        };
+        Self {
+            checked_at: Instant::now(),
+            window,
+            prepared,
+            status,
+        }
+    }
+
+    fn result(&self) -> (Option<Arc<PreparedHistory>>, &'static str) {
+        (self.prepared.clone(), self.status)
     }
 }
 
@@ -250,32 +281,18 @@ async fn history(
         db::resource_records(&app.db, window.span_secs, window.from_secs, window.to_secs),
     )
     .await;
-    let checked_at = Instant::now();
-    let prepared = match read {
-        Ok(Ok(records)) => PreparedHistory::new(records, &window).ok().map(Arc::new),
-        _ => None,
+    let refresh = match read {
+        Ok(Ok(records)) => {
+            HistoryRefresh::Preparation(PreparedHistory::new(records, &window).map(Arc::new))
+        }
+        _ => HistoryRefresh::ReadFailed,
     };
     let mut cache = app.resource_cache.entries.lock().await;
-    let (prepared, stale) = match prepared {
-        Some(prepared) => (Some(prepared), false),
-        None => {
-            let last = cache
-                .remove(&range)
-                .and_then(|entry| entry.prepared)
-                .filter(|history| {
-                    history.window.to_secs == window.to_secs
-                        && history.window.eligible_to_secs <= window.eligible_to_secs
-                });
-            (last, true)
-        }
-    };
-    let entry = cache.entry(range).insert_entry(CachedHistory {
-        checked_at,
-        window,
-        prepared,
-        stale,
-    });
-    entry.get().result()
+    let previous = cache.remove(&range);
+    let entry = CachedHistory::refreshed(window, previous, refresh);
+    let result = entry.result();
+    cache.insert(range, entry);
+    result
 }
 
 #[derive(Serialize)]

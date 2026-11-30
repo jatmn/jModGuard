@@ -2164,6 +2164,9 @@ function BotResources() {
   ), [apiPoints, from, to]);
   const gauge = (process, name) => (resourceFreshness(process?.current, snapshot?.generated_at_ms, nowMs) === "unavailable" ? null : process?.current?.gauges?.[name] ?? null);
   const rangeLabel = RESOURCE_RANGES.find(([value]) => value === range)?.[1].toLowerCase() ?? range;
+  const unavailableHistory = snapshot?.history_status === "preparation_failed"
+    ? `History could not be prepared. ${apiHistory ? "Trends are from the last successful read (stale)." : "Current API values are live."}`
+    : "History is unavailable: the database could not be read. Current API values are live.";
   const note = result.error
     ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot
         ? `Refresh failed: ${result.error.message}. Showing the last successful response (stale).`
@@ -2171,7 +2174,7 @@ function BotResources() {
     : snapshot && snapshot.history_status !== "available"
     ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot.history_status === "stale"
         ? "History could not be refreshed; trends are from the last successful read (stale)."
-        : "History is unavailable: the database could not be read. Current API values are live.")
+        : unavailableHistory)
     : null;
   // Latency percentiles are the upper bound of the histogram bucket they fall in.
   const latency = (ms) => (ms == null ? null : `${formatExact(ms)} ms`);

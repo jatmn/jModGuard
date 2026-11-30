@@ -583,6 +583,40 @@ fn freshness_marks_missing_status_unavailable_and_old_status_stale() {
 }
 
 #[tokio::test]
+async fn history_preparation_failure_has_a_distinct_owner_response() {
+    let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let range = ResourceRange::Hour;
+    let window = range.window(now.timestamp());
+    for reuse_history in [false, true] {
+        let f = fixture();
+        let previous_history = if reuse_history {
+            let before = owner_response_at(&f.app, now).await;
+            assert_eq!(before["history_status"], "available");
+            before["processes"]["api"]["history"].clone()
+        } else {
+            Value::Null
+        };
+        {
+            let mut cache = f.app.resource_cache.entries.lock().await;
+            let previous = cache.remove(&range);
+            // Stored rollups produce JSON with string keys. Use a real
+            // serializer error to exercise the failure boundary.
+            let error = to_raw_value(&BTreeMap::from([(vec![1], 1)])).unwrap_err();
+            let failed =
+                CachedHistory::refreshed(window, previous, HistoryRefresh::Preparation(Err(error)));
+            cache.insert(range, failed);
+        }
+        let response = owner_response_at(&f.app, now).await;
+        assert_eq!(response["history_status"], "preparation_failed");
+        assert_eq!(response["processes"]["api"]["history"], previous_history);
+        assert_eq!(
+            response["processes"]["api"]["current"]["interval_ms"],
+            api_interval_ms()
+        );
+    }
+}
+
+#[tokio::test]
 async fn unavailable_history_still_returns_live_api_values() {
     let api = ProcessStatus::current(api_interval_ms());
     let value = response_json(build_response(
