@@ -81,7 +81,7 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         ));
     }
     // Timeout, kick and ban steps follow the built-in commands' role
-    // hierarchy. Refuse before any step runs.
+    // hierarchy. Refuse before any step runs; each such step rechecks it.
     if let Some(target) = target
         && plan_requires_target(steps)
     {
@@ -245,6 +245,31 @@ async fn target_member(env: &CmdEnv<'_>, target: UserId) -> Result<serenity::mod
         .map_err(|e| anyhow!("target is not available in this server: {e}"))
 }
 
+/// Rechecks the role hierarchy right before a moderation step, since roles
+/// may change while earlier steps run. A refusal skips only this step, and the
+/// reply says so without implying earlier steps were undone.
+async fn recheck_rank(
+    env: &CmdEnv<'_>,
+    step: &str,
+    target: UserId,
+    responses: &mut Vec<String>,
+) -> Result<()> {
+    let result = super::behaviors::refuse_outranked_target(env, target).await;
+    if let Err(error) = &result
+        && let Some(refusal) = error.downcast_ref::<super::behaviors::HierarchyRefusal>()
+    {
+        responses.push(jmodguard::templates::render_bounded(
+            jmodguard::defaults::PLAN_STEP_SKIPPED_TEMPLATE,
+            &std::collections::BTreeMap::from([
+                ("step".into(), step.to_owned()),
+                ("reason".into(), refusal.to_string()),
+            ]),
+            2000,
+        ));
+    }
+    result
+}
+
 async fn require_plan_writer(activation: &crate::activation::Activation) -> Result<()> {
     #[cfg(test)]
     plan_effect_pause::checkpoint().await;
@@ -369,6 +394,7 @@ async fn run_step(
         }
         PlanStep::Timeout { minutes } => {
             let target = target.expect("target-required plan steps are validated before execution");
+            recheck_rank(env, "timeout", target, responses).await?;
             let mut member = target_member(env, target).await?;
             let until = serenity::model::Timestamp::from_unix_timestamp(
                 chrono::Utc::now().timestamp() + (*minutes as i64) * 60,
@@ -388,6 +414,7 @@ async fn run_step(
         PlanStep::Kick => {
             let target = target.expect("target-required plan steps are validated before execution");
             super::behaviors::refuse_bot_target(env, target)?;
+            recheck_rank(env, "kick", target, responses).await?;
             let member = target_member(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             run_guarded_case_step(
@@ -403,6 +430,7 @@ async fn run_step(
         PlanStep::Ban { delete_days } => {
             let target = target.expect("target-required plan steps are validated before execution");
             super::behaviors::refuse_bot_target(env, target)?;
+            recheck_rank(env, "ban", target, responses).await?;
             refuse_fenced_discord_mutation(env).await?;
             let decision = crate::member_directory::observe_ban_handoff(
                 env.app,

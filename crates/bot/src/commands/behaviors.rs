@@ -58,73 +58,84 @@ pub(crate) fn refuse_bot_target(
     Ok(())
 }
 
-fn command_refusal(env: &CmdEnv<'_>, template: &str) -> anyhow::Error {
-    anyhow!(jmodguard::templates::render_bounded(
+/// A ban, kick or timeout refused by the role hierarchy; the message is the
+/// rendered user-facing refusal.
+#[derive(Debug)]
+pub(crate) struct HierarchyRefusal(String);
+
+impl std::fmt::Display for HierarchyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HierarchyRefusal {}
+
+fn hierarchy_refusal(env: &CmdEnv<'_>, template: &str) -> anyhow::Error {
+    HierarchyRefusal(jmodguard::templates::render_bounded(
         template,
         &std::collections::BTreeMap::from([("command".into(), env.cmd.name.clone())]),
         2000,
     ))
+    .into()
 }
 
 /// Discord's role hierarchy for ban, kick and timeout, as for queued bans:
 /// never the server owner, and a member's top role must be below the
-/// invoker's unless the invoker owns the server. Someone who is not in the
-/// server has no rank. Unreadable guild or member data refuses the command.
+/// caller's unless the caller owns the server. The guild and both members are
+/// read from Discord at check time, so cached or invocation roles never
+/// decide. Someone who is not in the server has no rank. Any other failed
+/// read, or a role the guild read does not list, refuses the command.
 pub(crate) async fn refuse_outranked_target(
     env: &CmdEnv<'_>,
     target: serenity::model::id::UserId,
 ) -> Result<()> {
-    let cached = env
-        .ctx
-        .cache
-        .guild(env.guild_id)
-        .and_then(|guild| guild.members.get(&target).cloned());
-    let member = match cached {
-        Some(member) => member,
-        None => match env.ctx.http.get_member(env.guild_id, target).await {
-            Ok(member) => member,
-            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)))
-                if r.status_code.as_u16() == 404 && matches!(r.error.code, 10007 | 10013) =>
-            {
-                return Ok(());
-            }
-            Err(error) => {
-                tracing::warn!(
-                    guild_id = env.guild_id.get(),
-                    user_id = target.get(),
-                    "role hierarchy check could not read the target: {error}"
-                );
-                return Err(command_refusal(
-                    env,
-                    jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
-                ));
-            }
-        },
-    };
-    let Some((owner_id, outranks)) = env.ctx.cache.guild(env.guild_id).map(|guild| {
-        (
-            guild.owner_id,
-            crate::action_worker::actor_outranks(
-                &guild.roles,
-                guild.owner_id,
-                &env.actor_member,
-                &member,
-            ),
-        )
-    }) else {
-        return Err(command_refusal(
+    let unavailable = |read: &str, error: serenity::Error| {
+        tracing::warn!(
+            guild_id = env.guild_id.get(),
+            user_id = target.get(),
+            "role hierarchy check could not read the {read}: {error}"
+        );
+        hierarchy_refusal(
             env,
             jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
-        ));
+        )
     };
-    if member.user.id == owner_id {
-        return Err(command_refusal(
+    let http = &env.ctx.http;
+    let guild = http
+        .get_guild(env.guild_id)
+        .await
+        .map_err(|error| unavailable("guild", error))?;
+    if guild.owner_id == target {
+        return Err(hierarchy_refusal(
             env,
             jmodguard::defaults::CANNOT_MODERATE_OWNER_TEMPLATE,
         ));
     }
-    if !outranks {
-        return Err(command_refusal(
+    let member = match http.get_member(env.guild_id, target).await {
+        Ok(member) => member,
+        Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)))
+            if r.status_code.as_u16() == 404 && matches!(r.error.code, 10007 | 10013) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(unavailable("target", error)),
+    };
+    let actor = http
+        .get_member(env.guild_id, env.actor)
+        .await
+        .map_err(|error| unavailable("caller", error))?;
+    if [&actor, &member]
+        .iter()
+        .any(|m| m.roles.iter().any(|role| !guild.roles.contains_key(role)))
+    {
+        return Err(hierarchy_refusal(
+            env,
+            jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
+        ));
+    }
+    if !crate::action_worker::actor_outranks(&guild.roles, guild.owner_id, &actor, &member) {
+        return Err(hierarchy_refusal(
             env,
             jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
         ));

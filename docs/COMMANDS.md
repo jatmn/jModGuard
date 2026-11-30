@@ -108,9 +108,14 @@ Extra per-command restrictions: `roles` (must hold one of these role IDs) and
 to use the command. They refuse the server owner, and a member whose highest
 role is not below the caller's, unless the caller owns the server. Equal roles
 are refused; roles at the same position rank the lower role ID higher, as in
-Discord. Someone who is not in the server can still be banned by ID. When the
-bot cannot read the server or the target's membership, the command is refused
-and nothing is changed. A custom command is refused before any of its steps run.
+Discord. The check reads the server, the target and the caller from Discord
+when the command runs (up to three requests), so cached roles do not decide.
+Someone who is not in the server can still be banned by ID. When the bot cannot
+read that data, or a member holds a role the server read does not list, the
+command is refused and nothing is changed. A custom command is refused before
+any of its steps run, and checks again before each `timeout`, `kick` or `ban`
+step; a step refused then is skipped and reported in the reply, and earlier
+steps are not undone.
 
 ## Custom commands (action plans)
 

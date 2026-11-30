@@ -63,6 +63,11 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
                         }
                     }
                     let request = String::from_utf8(request).unwrap();
+                    if let Some(response) = mod_reason_dm::fixture_owned_guild_response(&request, 7)
+                    {
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let line = request.lines().next().unwrap_or_default().to_owned();
                     let (status, body) = if line.starts_with("GET /api/v10/guilds/10/bans/91 ") {
                         if matches!(scenario, "replaced" | "lifted") {
@@ -132,8 +137,6 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
         let cache = Arc::new(serenity::cache::Cache::new());
         let mut guild = Guild::default();
         guild.id = GuildId::new(10);
-        // The moderator owns the server, so the role hierarchy allows the target.
-        guild.owner_id = UserId::new(7);
         for (id, name) in [(7, "moderator"), (91, "target")] {
             let mut member = Member::default();
             member.guild_id = guild.id;

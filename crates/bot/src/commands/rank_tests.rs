@@ -1,19 +1,33 @@
 use super::*;
-use crate::types::PlanStep;
+use crate::types::{CommandDef, PlanStep};
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member, Role};
 use serenity::model::id::{ApplicationId, GuildId, RoleId, UserId};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OWNER: u64 = 11;
 const MODERATOR: u64 = 7;
+/// Holds the top role at the first read and no role afterwards.
+const DEMOTED: u64 = 8;
 const ABOVE: u64 = 91;
 const EQUAL: u64 = 92;
 const BELOW: u64 = 93;
 const NOT_MEMBER: u64 = 94;
 const UNREADABLE: u64 = 95;
 const UNCACHED_ABOVE: u64 = 96;
+/// Holds the bottom role at the first read and the top role afterwards.
+const PROMOTED: u64 = 97;
+/// Cached with the bottom role; Discord now reports the top role.
+const STALE: u64 = 98;
+/// Cached with the bottom role; Discord reports a role the guild read lacks.
+const UNKNOWN_ROLE: u64 = 99;
+
+const TOP: u64 = 300;
+const MIDDLE: u64 = 200;
+const BOTTOM: u64 = 100;
+const ROLES: [(u64, u16); 3] = [(TOP, 30), (MIDDLE, 20), (BOTTOM, 10)];
 
 fn member_json(id: u64, roles: &[u64]) -> String {
     serde_json::json!({
@@ -27,7 +41,63 @@ fn member_json(id: u64, roles: &[u64]) -> String {
     .to_string()
 }
 
-async fn fixture_server(listener: tokio::net::TcpListener, requests: Arc<Mutex<Vec<String>>>) {
+fn guild_json() -> String {
+    let roles: Vec<_> = ROLES
+        .iter()
+        .map(|(id, position)| {
+            serde_json::json!({
+                "id": id.to_string(), "name": "fixture", "color": 0,
+                "colors": {"primary_color": 0}, "hoist": false,
+                "position": position, "permissions": "0", "managed": false,
+                "mentionable": false
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "id": "10", "name": "fixture", "owner_id": OWNER.to_string(), "verification_level": 0,
+        "default_message_notifications": 0, "explicit_content_filter": 0, "roles": roles,
+        "emojis": [], "features": [], "mfa_level": 0, "system_channel_flags": 0,
+        "premium_tier": 0, "preferred_locale": "en-US", "nsfw_level": 0,
+        "stickers": [], "premium_progress_bar_enabled": false
+    })
+    .to_string()
+}
+
+/// Discord's current member data, by how often that member was already read.
+fn member_response(user: u64, earlier_reads: usize) -> (u16, String) {
+    let roles: &[u64] = match user {
+        OWNER => &[],
+        MODERATOR | EQUAL => &[MIDDLE],
+        ABOVE | UNCACHED_ABOVE | STALE => &[TOP],
+        BELOW => &[BOTTOM],
+        DEMOTED if earlier_reads == 0 => &[TOP],
+        DEMOTED => &[],
+        PROMOTED if earlier_reads == 0 => &[BOTTOM],
+        PROMOTED => &[TOP],
+        UNKNOWN_ROLE => &[400],
+        NOT_MEMBER => {
+            return (
+                404,
+                r#"{"code":10007,"message":"Unknown Member"}"#.to_owned(),
+            );
+        }
+        _ => {
+            return (
+                403,
+                r#"{"code":50001,"message":"Missing Access"}"#.to_owned(),
+            );
+        }
+    };
+    (200, member_json(user, roles))
+}
+
+#[derive(Default)]
+struct Discord {
+    requests: Vec<String>,
+    member_reads: HashMap<u64, usize>,
+}
+
+async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Discord>>) {
     while let Ok((mut stream, _)) = listener.accept().await {
         let mut request = Vec::new();
         loop {
@@ -60,28 +130,27 @@ async fn fixture_server(listener: tokio::net::TcpListener, requests: Arc<Mutex<V
             .next()
             .and_then(|id| id.parse::<u64>().ok())
             .unwrap_or(0);
-        let (status, body) = if line.starts_with("GET ") && path.contains("/bans/") {
-            (404, r#"{"code":10026,"message":"Unknown Ban"}"#.to_owned())
-        } else if line.starts_with("GET ") && path.contains("/members/") {
-            match user {
-                NOT_MEMBER => (
-                    404,
-                    r#"{"code":10007,"message":"Unknown Member"}"#.to_owned(),
-                ),
-                UNCACHED_ABOVE => (200, member_json(user, &[30])),
-                _ => (
-                    403,
-                    r#"{"code":50001,"message":"Missing Access"}"#.to_owned(),
-                ),
-            }
-        } else if line.starts_with("PATCH ") {
-            (200, member_json(user, &[]))
-        } else if line.starts_with("PUT ") || line.starts_with("DELETE ") {
-            (204, String::new())
-        } else {
-            (404, r#"{"code":0,"message":"Not Found"}"#.to_owned())
+        let (status, body) = {
+            let mut discord = discord.lock().unwrap();
+            let response = if line.starts_with("GET ") && path == "/api/v10/guilds/10" {
+                (200, guild_json())
+            } else if line.starts_with("GET ") && path.contains("/bans/") {
+                (404, r#"{"code":10026,"message":"Unknown Ban"}"#.to_owned())
+            } else if line.starts_with("GET ") && path.contains("/members/") {
+                let reads = discord.member_reads.entry(user).or_default();
+                let response = member_response(user, *reads);
+                *reads += 1;
+                response
+            } else if line.starts_with("PATCH ") {
+                (200, member_json(user, &[]))
+            } else if line.starts_with("PUT ") || line.starts_with("DELETE ") {
+                (204, String::new())
+            } else {
+                (404, r#"{"code":0,"message":"Not Found"}"#.to_owned())
+            };
+            discord.requests.push(line);
+            response
         };
-        requests.lock().unwrap().push(line);
         let response = format!(
             "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -90,18 +159,30 @@ async fn fixture_server(listener: tokio::net::TcpListener, requests: Arc<Mutex<V
     }
 }
 
-/// Ban, softban, kick, timeout and custom-command moderation steps refuse a
-/// member at or above the caller's highest role, and the server owner, before
-/// Discord is called, as queued WebUI bans do. The server owner outranks every
-/// role, and someone outside the server is banned by ID without a rank check.
-#[tokio::test]
-async fn moderation_commands_refuse_targets_not_below_the_caller() {
-    let requests = Arc::new(Mutex::new(Vec::new()));
+fn member(id: u64, roles: &[u64]) -> Member {
+    let mut member = Member::default();
+    member.guild_id = GuildId::new(10);
+    member.user.id = UserId::new(id);
+    member.user.name = format!("user{id}");
+    member.roles = roles.iter().map(|id| RoleId::new(*id)).collect();
+    member
+}
+
+struct Fixture {
+    discord: Arc<Mutex<Discord>>,
+    server: tokio::task::JoinHandle<()>,
+    ctx: serenity::client::Context,
+}
+
+/// A loopback Discord. With `cached`, the Gateway cache holds the guild and
+/// the members ban, kick and timeout look up, as the cache last saw them.
+async fn fixture(cached: bool) -> Fixture {
+    let discord = Arc::new(Mutex::new(Discord::default()));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(fixture_server(listener, Arc::clone(&requests)));
+    let server = tokio::spawn(fixture_server(listener, Arc::clone(&discord)));
     let http = Arc::new(
         serenity::http::HttpBuilder::new("fixture")
             .proxy(format!("http://{address}"))
@@ -110,140 +191,299 @@ async fn moderation_commands_refuse_targets_not_below_the_caller() {
             .build(),
     );
     let cache = Arc::new(serenity::cache::Cache::new());
-    let mut guild = Guild::default();
-    guild.id = GuildId::new(10);
-    guild.owner_id = UserId::new(OWNER);
-    for (id, position) in [(30, 30), (20, 20), (10, 10)] {
-        let mut role = Role::default();
-        role.id = RoleId::new(id);
-        role.guild_id = guild.id;
-        role.position = position;
-        guild.roles.insert(role.id, role);
+    if cached {
+        let mut guild = Guild::default();
+        guild.id = GuildId::new(10);
+        guild.owner_id = UserId::new(OWNER);
+        for (id, position) in ROLES {
+            let mut role = Role::default();
+            role.id = RoleId::new(id);
+            role.guild_id = guild.id;
+            role.position = position;
+            guild.roles.insert(role.id, role);
+        }
+        for (id, roles) in [
+            (OWNER, &[][..]),
+            (MODERATOR, &[MIDDLE][..]),
+            (ABOVE, &[TOP][..]),
+            (EQUAL, &[MIDDLE][..]),
+            (BELOW, &[BOTTOM][..]),
+            (STALE, &[BOTTOM][..]),
+            (UNKNOWN_ROLE, &[BOTTOM][..]),
+        ] {
+            guild.members.insert(UserId::new(id), member(id, roles));
+        }
+        let mut event: GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+        cache.update(&mut event);
     }
-    for (id, roles) in [
-        (OWNER, &[][..]),
-        (MODERATOR, &[20][..]),
-        (ABOVE, &[30][..]),
-        (EQUAL, &[20][..]),
-        (BELOW, &[10][..]),
-    ] {
-        let mut member = Member::default();
-        member.guild_id = guild.id;
-        member.user.id = UserId::new(id);
-        member.user.name = format!("user{id}");
-        member.roles = roles.iter().map(|id| RoleId::new(*id)).collect();
-        guild.members.insert(member.user.id, member);
-    }
-    let cached_members = guild.members.clone();
-    let mut event: GuildCreateEvent =
-        serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
-    cache.update(&mut event);
     let ctx = mod_reason_dm::fixture_context_for_dm_order_test(http, cache).await;
+    Fixture {
+        discord,
+        server,
+        ctx,
+    }
+}
 
-    // (command, mutation request prefix, can ban by ID)
-    let commands = [
-        ("ban", "PUT /api/v10/guilds/10/bans/", true),
-        ("softban", "PUT /api/v10/guilds/10/bans/", true),
-        ("kick", "DELETE /api/v10/guilds/10/members/", false),
-        ("timeout", "PATCH /api/v10/guilds/10/members/", false),
-        ("plan_ban", "PUT /api/v10/guilds/10/bans/", true),
-        ("plan_kick", "DELETE /api/v10/guilds/10/members/", false),
-        ("plan_timeout", "PATCH /api/v10/guilds/10/members/", false),
-    ];
-    for (name, mutation, by_id) in commands {
-        let path = std::env::temp_dir().join(format!("rank_{:032x}.db", rand::random::<u128>()));
-        let app = Arc::new(
-            crate::state::BotState::new(Default::default(), db::Db::open(&path, 2).unwrap())
-                .unwrap(),
+async fn app() -> (Arc<crate::state::BotState>, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("rank_{:032x}.db", rand::random::<u128>()));
+    let app =
+        crate::state::BotState::new(Default::default(), db::Db::open(&path, 2).unwrap()).unwrap();
+    app.activation.mark_lock_held(true);
+    let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+    app.tenant.activate(enrollment).await.unwrap();
+    (app, path)
+}
+
+fn remove_app(app: Arc<crate::state::BotState>, path: std::path::PathBuf) {
+    drop(app);
+    crate::tenant::remove_sidecars(&path);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+/// A shipped command, or a custom command whose plan ends with `plan_<step>`.
+async fn command(app: &crate::state::BotState, name: &str, steps: &[PlanStep]) -> CommandDef {
+    let config = app.configs.get(&app.db, 10).await.unwrap();
+    let Some(step) = name.strip_prefix("plan_") else {
+        return config.commands.get(name).expect("shipped").clone();
+    };
+    let mut command = config.commands.get("kick").expect("shipped").clone();
+    command.name = name.into();
+    let mut steps = steps.to_vec();
+    steps.push(match step {
+        "ban" => PlanStep::Ban { delete_days: 0 },
+        "kick" => PlanStep::Kick,
+        _ => PlanStep::Timeout { minutes: 5 },
+    });
+    command.behavior = Behavior::Plan { steps };
+    command
+}
+
+fn refusal(name: &str, template: &str) -> String {
+    jmodguard::templates::render_bounded(
+        template,
+        &BTreeMap::from([("command".into(), name.to_owned())]),
+        2000,
+    )
+}
+
+fn mutation(name: &str) -> &'static str {
+    match name.trim_start_matches("plan_") {
+        "ban" | "softban" => "PUT /api/v10/guilds/10/bans/",
+        "kick" => "DELETE /api/v10/guilds/10/members/",
+        _ => "PATCH /api/v10/guilds/10/members/",
+    }
+}
+
+/// Runs one invocation; returns its result and every Discord request it made.
+async fn invoke(
+    fixture: &Fixture,
+    app: &Arc<crate::state::BotState>,
+    command: &CommandDef,
+    actor: Member,
+    target: u64,
+    dm: bool,
+) -> (Result<BehaviorOutcome>, Vec<String>) {
+    *fixture.discord.lock().unwrap() = Discord::default();
+    let env = CmdEnv::new(
+        app,
+        &fixture.ctx,
+        command,
+        GuildId::new(10),
+        ChannelId::new(1),
+        actor.user.id,
+        actor,
+        Args::new(&format!("{target} 5 reason")),
+        dm,
+        None,
+    );
+    let outcome = run(&env).await;
+    let requests = std::mem::take(&mut fixture.discord.lock().unwrap().requests);
+    (outcome, requests)
+}
+
+/// Ban, softban, kick, timeout and custom-command moderation steps refuse a
+/// member at or above the caller's highest role, and the server owner, before
+/// Discord is called, as queued WebUI bans do. Rank comes from Discord's
+/// current guild and member data, not a stale cache. The server owner outranks
+/// every role, and someone outside the server is banned by ID.
+#[tokio::test]
+async fn moderation_commands_refuse_targets_not_below_the_caller() {
+    let fixture = fixture(true).await;
+    for name in [
+        "ban",
+        "softban",
+        "kick",
+        "timeout",
+        "plan_ban",
+        "plan_kick",
+        "plan_timeout",
+    ] {
+        let (app, path) = app().await;
+        let command = command(&app, name, &[]).await;
+        let by_id = matches!(name, "ban" | "softban" | "plan_ban");
+        let below = refusal(
+            name,
+            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
         );
-        app.activation.mark_lock_held(true);
-        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        app.tenant.activate(enrollment).await.unwrap();
-        let config = app.configs.get(&app.db, 10).await.unwrap();
-        let command = match name.strip_prefix("plan_") {
-            None => config.commands.get(name).expect("shipped").clone(),
-            Some(step) => {
-                let mut command = config.commands.get("kick").expect("shipped").clone();
-                command.name = name.into();
-                command.behavior = Behavior::Plan {
-                    steps: vec![match step {
-                        "ban" => PlanStep::Ban { delete_days: 0 },
-                        "kick" => PlanStep::Kick,
-                        _ => PlanStep::Timeout { minutes: 5 },
-                    }],
-                };
-                command
-            }
-        };
-        let refusal = |template: &str| {
-            jmodguard::templates::render_bounded(
-                template,
-                &std::collections::BTreeMap::from([("command".into(), name.to_owned())]),
-                2000,
-            )
-        };
-        let below = refusal(jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE);
-        let owner = refusal(jmodguard::defaults::CANNOT_MODERATE_OWNER_TEMPLATE);
-        let unavailable = refusal(jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE);
+        let owner = refusal(name, jmodguard::defaults::CANNOT_MODERATE_OWNER_TEMPLATE);
+        let unavailable = refusal(
+            name,
+            jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
+        );
         let mut cases = vec![
-            (MODERATOR, ABOVE, Some(below.clone())),
-            (MODERATOR, EQUAL, Some(below.clone())),
-            (MODERATOR, OWNER, Some(owner)),
-            (MODERATOR, BELOW, None),
-            (OWNER, ABOVE, None),
+            (MODERATOR, &[MIDDLE][..], ABOVE, Some(&below)),
+            (MODERATOR, &[MIDDLE][..], EQUAL, Some(&below)),
+            (MODERATOR, &[MIDDLE][..], OWNER, Some(&owner)),
+            (MODERATOR, &[MIDDLE][..], STALE, Some(&below)),
+            (MODERATOR, &[MIDDLE][..], UNKNOWN_ROLE, Some(&unavailable)),
+            // The invocation snapshot shows a role Discord no longer lists.
+            (MODERATOR, &[TOP][..], EQUAL, Some(&below)),
+            (MODERATOR, &[MIDDLE][..], BELOW, None),
+            (OWNER, &[][..], ABOVE, None),
         ];
         if by_id {
             cases.extend([
-                (MODERATOR, NOT_MEMBER, None),
-                (MODERATOR, UNCACHED_ABOVE, Some(below)),
-                (MODERATOR, UNREADABLE, Some(unavailable)),
+                (MODERATOR, &[MIDDLE][..], NOT_MEMBER, None),
+                (MODERATOR, &[MIDDLE][..], UNCACHED_ABOVE, Some(&below)),
+                (MODERATOR, &[MIDDLE][..], UNREADABLE, Some(&unavailable)),
             ]);
         }
-        for (actor, target, refused) in cases {
-            requests.lock().unwrap().clear();
-            let env = CmdEnv::new(
-                &app,
-                &ctx,
-                &command,
-                GuildId::new(10),
-                ChannelId::new(1),
-                UserId::new(actor),
-                cached_members[&UserId::new(actor)].clone(),
-                Args::new(&format!("{target} 5 reason")),
-                false,
-                None,
-            );
-            let outcome = run(&env).await;
-            let requests = requests.lock().unwrap().clone();
-            let mutated = requests
-                .iter()
-                .any(|line| line.starts_with(&format!("{mutation}{target}")));
+        for (actor, roles, target, refused) in cases {
+            // A refusal must also come before the requested reason DM.
+            let dm = refused.is_some() && matches!(name, "ban" | "kick");
+            let (outcome, requests) =
+                invoke(&fixture, &app, &command, member(actor, roles), target, dm).await;
             match refused {
                 Some(message) => {
                     let error = outcome.err().unwrap_or_else(|| {
                         panic!("{name}: {actor} -> {target} must be refused: {requests:?}")
                     });
-                    assert_eq!(error.to_string(), message, "{name}: {actor} -> {target}");
+                    assert_eq!(&error.to_string(), message, "{name}: {actor} -> {target}");
                     assert!(
-                        !requests.iter().any(|line| !line.starts_with("GET ")),
-                        "{name}: {actor} -> {target} must not reach Discord: {requests:?}"
+                        requests.iter().all(|line| line.starts_with("GET ")),
+                        "{name}: {actor} -> {target} must not change Discord: {requests:?}"
                     );
                 }
                 None => {
                     if let Err(error) = outcome {
                         panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}");
                     }
-                    assert!(mutated, "{name}: {actor} -> {target}: {requests:?}");
+                    let sent = format!("{}{target}", mutation(name));
+                    assert!(
+                        requests.iter().any(|line| line.starts_with(&sent)),
+                        "{name}: {actor} -> {target}: {requests:?}"
+                    );
                 }
             }
         }
-        drop(config);
-        drop(app);
-        crate::tenant::remove_sidecars(&path);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
+        remove_app(app, path);
     }
-    server.abort();
-    let _ = server.await;
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}
+
+/// A plan rechecks rank before each moderation step: a target promoted, or a
+/// caller demoted, after the plan started never reaches the moderation write.
+/// The reply reports the skipped step and keeps earlier steps' output.
+#[tokio::test]
+async fn plans_recheck_rank_before_each_moderation_step() {
+    let fixture = fixture(true).await;
+    for name in ["plan_ban", "plan_kick", "plan_timeout"] {
+        let (app, path) = app().await;
+        let command = command(
+            &app,
+            name,
+            &[
+                PlanStep::Reply {
+                    template: "first step".into(),
+                },
+                PlanStep::Wait { secs: 0 },
+            ],
+        )
+        .await;
+        let step = name.trim_start_matches("plan_");
+        let skipped = jmodguard::templates::render_bounded(
+            jmodguard::defaults::PLAN_STEP_SKIPPED_TEMPLATE,
+            &BTreeMap::from([
+                ("step".into(), step.to_owned()),
+                (
+                    "reason".into(),
+                    refusal(
+                        name,
+                        jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
+                    ),
+                ),
+            ]),
+            2000,
+        );
+        for (actor, roles, target) in [
+            (MODERATOR, &[MIDDLE][..], PROMOTED),
+            (DEMOTED, &[TOP][..], BELOW),
+        ] {
+            let (outcome, requests) = invoke(
+                &fixture,
+                &app,
+                &command,
+                member(actor, roles),
+                target,
+                false,
+            )
+            .await;
+            let outcome = outcome.unwrap_or_else(|error| {
+                panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}")
+            });
+            assert!(
+                requests.iter().all(|line| line.starts_with("GET ")),
+                "{name}: {actor} -> {target} must not change Discord: {requests:?}"
+            );
+            assert_eq!(
+                outcome.response.as_deref(),
+                Some(format!("first step\n{skipped}").as_str()),
+                "{name}: {actor} -> {target}"
+            );
+        }
+        remove_app(app, path);
+    }
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}
+
+/// Without the guild in the Gateway cache, rank comes from Discord's guild
+/// read, as command admission's own fallback does.
+#[tokio::test]
+async fn uncached_guild_uses_discord_guild_data() {
+    let fixture = fixture(false).await;
+    for name in ["ban", "softban", "plan_ban"] {
+        let (app, path) = app().await;
+        let command = command(&app, name, &[]).await;
+        let actor = || member(MODERATOR, &[MIDDLE]);
+        let (outcome, requests) = invoke(&fixture, &app, &command, actor(), BELOW, false).await;
+        if let Err(error) = outcome {
+            panic!("{name}: {error:#}; {requests:?}");
+        }
+        let sent = format!("{}{BELOW}", mutation(name));
+        assert!(
+            requests.iter().any(|line| line.starts_with(&sent)),
+            "{name}: {requests:?}"
+        );
+        let (outcome, requests) = invoke(&fixture, &app, &command, actor(), ABOVE, false).await;
+        assert_eq!(
+            outcome.err().map(|error| error.to_string()),
+            Some(refusal(
+                name,
+                jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE
+            )),
+            "{name}: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|line| line.starts_with("GET ")),
+            "{name}: {requests:?}"
+        );
+        remove_app(app, path);
+    }
+    fixture.server.abort();
+    let _ = fixture.server.await;
 }

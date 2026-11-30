@@ -1003,7 +1003,11 @@ pub const TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE: &str =
 
 /// User-facing error when the role hierarchy for `{command}` cannot be read.
 pub const ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE: &str =
-    "Could not check the role hierarchy for `{command}`; nothing was changed. Try again.";
+    "Could not check the role hierarchy for `{command}`. Try again.";
+
+/// Custom-command reply line when a moderation step fails the role hierarchy.
+pub const PLAN_STEP_SKIPPED_TEMPLATE: &str =
+    "Skipped the `{step}` step; earlier steps were not undone. {reason}";
 
 /// Code defaults for [`crate::types::ACTIVITY_LOG_EVENTS`].
 ///

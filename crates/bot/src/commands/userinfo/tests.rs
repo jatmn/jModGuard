@@ -450,6 +450,13 @@ async fn capturing_proxy_with(
             }
             let request = String::from_utf8_lossy(&request).into_owned();
             let route = request.lines().next().unwrap_or_default();
+            if success
+                && let Some(response) =
+                    crate::commands::mod_reason_dm::fixture_owned_guild_response(route, 7)
+            {
+                let _ = stream.write_all(response.as_bytes()).await;
+                continue;
+            }
             let (status, body) = if !success {
                 ("403 Forbidden", "{}".to_string())
             } else if reject_embeds && request.contains("\"embeds\":[{") {
@@ -2331,10 +2338,7 @@ async fn assert_command_reports(
             .unwrap();
     }
     let cache = Arc::new(Cache::new());
-    // The target holds no role, so it is below the moderator's.
-    let mut target = target_member(10, 91, None);
-    target.roles.clear();
-    remember_guild(&cache, 10, Some(target), None);
+    remember_guild(&cache, 10, Some(target_member(10, 91, None)), None);
     let (http, requests, server) = capturing_proxy_for_commands(true).await;
     let ctx = test_context(cache, Arc::new(http)).await;
     let mut actor = target_member(10, 7, Some("Moderator"));
@@ -2516,8 +2520,6 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
     guild
         .members
         .insert(UserId::new(7), target_member(10, 7, None));
-    // The moderator owns the server, so the role hierarchy allows the target.
-    guild.owner_id = UserId::new(7);
     let mut event: GuildCreateEvent =
         serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
     cache.update(&mut event);

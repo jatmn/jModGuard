@@ -289,6 +289,38 @@ mod command_context;
 #[cfg(test)]
 pub(crate) use command_context::fixture_context as fixture_context_for_dm_order_test;
 
+/// Answers a ban, kick or timeout command's role-hierarchy reads for a server
+/// that `owner` owns: the guild, and any member, without roles. `None` for
+/// any other request.
+#[cfg(test)]
+pub(crate) fn fixture_owned_guild_response(request_line: &str, owner: u64) -> Option<String> {
+    let path = request_line
+        .strip_prefix("GET /api/v10/guilds/")?
+        .split([' ', '?'])
+        .next()?;
+    let body = match path.split('/').collect::<Vec<_>>()[..] {
+        [guild] => serde_json::json!({
+            "id": guild, "name": "fixture", "owner_id": owner.to_string(),
+            "verification_level": 0, "default_message_notifications": 0,
+            "explicit_content_filter": 0, "roles": [], "emojis": [], "features": [],
+            "mfa_level": 0, "system_channel_flags": 0, "premium_tier": 0,
+            "preferred_locale": "en-US", "nsfw_level": 0, "stickers": [],
+            "premium_progress_bar_enabled": false
+        }),
+        [_, "members", user] => serde_json::json!({
+            "user": {"id": user, "username": "fixture", "discriminator": "0", "avatar": null},
+            "roles": [], "joined_at": "2020-01-01T00:00:00+00:00",
+            "deaf": false, "mute": false, "flags": 0
+        }),
+        _ => return None,
+    }
+    .to_string();
+    Some(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
 #[cfg(test)]
 const FIXTURE_PRIVATE_CHANNEL_JSON: &str =
     r#"{"id":"555","type":1,"recipients":[{"id":"91","username":"target","discriminator":0}]}"#;
@@ -607,6 +639,10 @@ mod tests {
                 }
                 let request_line = request.split(|&b| b == b'\n').next().unwrap_or(&[]);
                 let line = String::from_utf8_lossy(request_line);
+                if let Some(response) = fixture_owned_guild_response(&line, MOD) {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    continue;
+                }
                 let label = if line.contains("users/@me/channels") {
                     "dm_open"
                 } else if line.contains("/messages") {
@@ -652,8 +688,6 @@ mod tests {
         let mut guild = Guild::default();
         guild.id = GuildId::new(GUILD);
         guild.name = "Test Guild".into();
-        // The moderator owns the server, so the role hierarchy allows the target.
-        guild.owner_id = UserId::new(MOD);
         for (user_id, name) in [(MOD, "mod"), (TARGET, "target")] {
             let mut user = serenity::model::user::User::default();
             user.id = UserId::new(user_id);
@@ -756,6 +790,10 @@ mod tests {
                 }
                 let request_line = request.split(|&b| b == b'\n').next().unwrap_or(&[]);
                 let line = String::from_utf8_lossy(request_line);
+                if let Some(response) = fixture_owned_guild_response(&line, MOD) {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    continue;
+                }
                 let label = if line.contains("users/@me/channels") {
                     "dm_open"
                 } else if line.contains("/messages") {
@@ -811,8 +849,6 @@ mod tests {
         let mut guild = Guild::default();
         guild.id = GuildId::new(GUILD);
         guild.name = "Test Guild".into();
-        // The moderator owns the server, so the role hierarchy allows the target.
-        guild.owner_id = UserId::new(MOD);
         for (user_id, name) in [(MOD, "mod"), (TARGET, "target")] {
             let mut user = serenity::model::user::User::default();
             user.id = UserId::new(user_id);
