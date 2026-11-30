@@ -13,6 +13,13 @@ pub type DeletionRequestId = CaseId;
 const DAY_MS: i64 = 86_400_000;
 /// A request that was never confirmed is removed with its Discord ID after this period.
 pub const UNCONFIRMED_RETENTION_MS: i64 = 30 * DAY_MS;
+
+/// Whether a request that began at `recorded_at_ms` can still be recorded in
+/// a server it missed. The store enforces this when it adds the row, and the
+/// owner list reports it from the same server clock.
+pub fn recovery_open(recorded_at_ms: i64, now_ms: i64) -> bool {
+    now_ms < recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS)
+}
 /// A completed request keeps only its status and counts for this period.
 pub const COMPLETED_RETENTION_MS: i64 = 90 * DAY_MS;
 /// Bounded work per transaction.
@@ -710,7 +717,7 @@ impl GuildDataStore {
                     tx.finish_read()?;
                     return Err(DeletionError::Invalid.into());
                 }
-                if recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS) <= now_ms {
+                if !recovery_open(recorded_at_ms, now_ms) {
                     tx.finish_read()?;
                     return Err(DeletionError::Conflict.into());
                 }

@@ -12362,12 +12362,10 @@ function TabOwnerDeletions() {
             .map((guild) => guild.guild_id);
           const unreadable = unavailable.filter(joinedBefore);
           const incomplete = missing.length > 0 || unreadable.length > 0;
-          // A request no server has finished still holds its account, so the
-          // servers it missed can join the same request until its unconfirmed
-          // window, counted from the request's one start time, has passed.
-          const windowMs = Number(result.data?.retention?.unconfirmed_days) * 86_400_000;
-          const stillOpen = (row) => !rows.some((other) => other.state === "complete") && Boolean(row.subject_id)
-            && Number.isFinite(windowMs) && recordedAt + windowMs > Date.now();
+          // The servers a request missed can join it while the API reports
+          // recovery open, decided by the server clock; the PUT stays the final
+          // authority if the window closes after the list loads.
+          const stillOpen = (row) => group.recovery_open === true && Boolean(row.subject_id);
           // The least advanced server decides the next step for the whole request.
           let lead = stateOrder.map((phase) => rows.find((row) => row.state === phase)).find(Boolean) || rows[0];
           if (incomplete && lead.state === "complete") lead = { ...lead, state: "attention", attention: "servers_missing" };

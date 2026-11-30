@@ -15185,11 +15185,12 @@ test('an owner request recovers a partial create under the same ID and reports t
   let firstPut = true;
   const day = (d) => Date.UTC(2026, 0, d);
   let rows = [];
+  let recoveryOpen = false;
   const h = ownerHarness(async (url, options) => {
     const method = options.method || 'GET';
     if (url.endsWith('/api/owner/deletions') && method === 'POST') {
       return response({
-        requests: rows.length ? [{ request_id: id, guilds: rows }] : [],
+        requests: rows.length ? [{ request_id: id, guilds: rows, recovery_open: recoveryOpen }] : [],
         hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: day(20) }],
         unavailable_guilds: ['30'],
         retention: { unconfirmed_days: 30, completed_days: 90 },
@@ -15223,7 +15224,8 @@ test('an owner request recovers a partial create under the same ID and reports t
   assert.equal(input().value, '', 'a finished create clears the form');
 
   // An unfinished request missing a server offers to record it under the same ID.
-  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: fixtureClockEpoch() - 60_000, result: {} } }];
+  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: day(1), result: {} } }];
+  recoveryOpen = true;
   await fire(button('Refresh'), 'click');
   await settle();
   assert.match(content(), /Not recorded in 1 server: 20\./);
@@ -15231,8 +15233,9 @@ test('an owner request recovers a partial create under the same ID and reports t
   await settle();
   assert.deepEqual(puts[2], [id, { subject_id: '4242' }]);
 
-  // Once the request's unconfirmed window has passed it can take no more servers.
+  // Once the API reports the window closed it can take no more servers.
   rows = [{ guild_id: '10', request: { request_id: id, state: 'queued', subject_id: '4242', created_at_ms: day(1), result: {} } }];
+  recoveryOpen = false;
   await fire(button('Refresh'), 'click');
   await settle();
   assert.match(content(), /Not recorded in 1 server: 20\. Record a new request to cover them\./);

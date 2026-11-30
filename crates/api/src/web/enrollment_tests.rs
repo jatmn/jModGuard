@@ -12669,6 +12669,7 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         .map(|g| g["request"]["created_at_ms"].as_i64().unwrap())
         .collect();
     assert_eq!(starts.len(), 1, "{list}");
+    assert_eq!(list["requests"][0]["recovery_open"], true, "{list}");
     assert_eq!(list["requests"][0]["guilds"].as_array().unwrap().len(), 2);
 
     // A server's moderators never see the operator's request.

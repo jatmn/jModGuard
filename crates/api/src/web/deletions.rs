@@ -562,7 +562,20 @@ pub async fn owner_list(
     }
     let requests: Vec<Value> = grouped
         .into_iter()
-        .map(|(id, guilds)| json!({ "request_id": id, "guilds": guilds }))
+        .map(|(id, guilds)| {
+            // Whether recording the request again can still fill a server it
+            // missed, decided by the server clock the store's write check uses.
+            let unfinished = guilds
+                .iter()
+                .all(|guild| guild["request"]["state"] != json!(DeletionState::Complete));
+            let recorded_at = guilds
+                .iter()
+                .filter_map(|guild| guild["request"]["created_at_ms"].as_i64())
+                .min();
+            let recovery_open = unfinished
+                && recorded_at.is_some_and(|at| crate::db::guild_data::recovery_open(at, now));
+            json!({ "request_id": id, "guilds": guilds, "recovery_open": recovery_open })
+        })
         .collect();
     Ok(Json(json!({
         "requests": requests,

@@ -53,7 +53,9 @@ same cutoff and the request expires as one. Replaying a create returns a live
 row whatever its age (confirmation clears its expiry). A missed server can be
 added only while the request's unconfirmed window, counted from that start, is
 open; after it closes the create answers `deletion_conflict` and the owner
-records a new request. Recording it again, verifying,
+records a new request. The owner list reports `recovery_open` per request from
+the server clock with the same rule the write applies, so a skewed browser
+clock never hides or offers recovery wrongly. Recording it again, verifying,
 previewing, confirming and retrying all act only in those servers, so a server
 that joined later never receives the request and its outage never blocks the
 request or its result. With no readable row the start is unknown and every
