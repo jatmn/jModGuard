@@ -749,9 +749,18 @@ function TabServerAdmins() {
   const owner = isBotOwner();
   const result = useApiRead(owner ? "/api/server-admins" : null);
   const pending = useApiRead(owner ? "/api/server-enrollments/pending" : null);
+  const [limitDrafts, setLimitDrafts] = useState(() => new Map());
   if (!owner) return ownerAccessRequired();
   const admins = result.data?.admins ?? [];
   const refresh = () => { result.refresh(); pending.refresh(); };
+  const updateLimitDraft = (grantId, value) => {
+    setLimitDrafts((current) => {
+      const next = new Map(current);
+      if (value === null) next.delete(grantId);
+      else next.set(grantId, value);
+      return next;
+    });
+  };
   return h("div", null,
     pageHeader("Server admins", "Review server access and set enrollment limits.",
       h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh")),
@@ -762,14 +771,19 @@ function TabServerAdmins() {
       : h(PagedTable, {
         headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
         rows: admins,
-        renderRow: (admin) => h(ServerAdminRow, { key: admin.grant_id, admin, refresh }),
+        renderRow: (admin) => h(ServerAdminRow, {
+          key: admin.grant_id,
+          admin,
+          refresh,
+          limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
+          setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
+        }),
       }),
     h(ServerEnrollmentApprovals, { result: pending, onApprove: result.refresh }),
   );
 }
 
-function ServerAdminRow({ admin, refresh }) {
-  const [limit, setLimit] = useState(String(admin.server_limit));
+function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
   const limitValue = Number(limit);
   const validLimit = /^\d+$/.test(limit) && limitValue >= 0 && limitValue <= 4294967295;
   const path = `/api/server-admins/${admin.user_id}`;
@@ -780,6 +794,7 @@ function ServerAdminRow({ admin, refresh }) {
       if (error.status === 409) refresh();
       throw error;
     }
+    if (suffix === "") setLimitDraft(null);
     toast(message, "success");
     refresh();
   };
@@ -816,7 +831,10 @@ function ServerAdminRow({ admin, refresh }) {
       h(Input, {
         className: "input input-sm", type: "number", min: 0, max: 4294967295, step: 1, required: true,
         "aria-label": `Enrollment limit for ${admin.user_id}`, value: limit,
-        onChange: (event) => setLimit(event.target.value),
+        onChange: (event) => {
+          const value = event.target.value;
+          setLimitDraft(value === String(admin.server_limit) ? null : value);
+        },
       }),
       h(ActionButton, { className: "btn btn-sm", type: "submit",
         disabled: !Array.isArray(admin.guilds) || !validLimit || limitValue === admin.server_limit }, "Save limit")),

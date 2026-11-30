@@ -10387,13 +10387,18 @@ test('the Server admins page uses the reviewed grant and request when updating a
   const admin = { user_id: userId, grant_id: grantId, server_limit: 1, guilds: [first, second] };
   const unused = { user_id: '444444444444444444', grant_id: 'd'.repeat(32), server_limit: 1, guilds: [] };
   let admins = [admin, unused];
+  let pending = [{ ...second, user_id: userId }];
   const changes = [];
   const h = ownerHarness(async (url, options) => {
     if (url === '/api/server-admins') return response({ admins });
-    if (url === '/api/server-enrollments/pending') return response({ requests: [] });
+    if (url === '/api/server-enrollments/pending') return response({ requests: pending });
     const body = JSON.parse(options.body);
     changes.push([url, options.method, body]);
-    if (options.method === 'PUT') admin.server_limit = body.server_limit;
+    if (url.endsWith('/approve')) {
+      pending = [];
+      second.status = 'active';
+      unused.server_limit = 5;
+    } else if (options.method === 'PUT') admin.server_limit = body.server_limit;
     else if (url.includes('/servers/')) admin.guilds = [second];
     else admins = [unused];
     return response(null);
@@ -10416,14 +10421,20 @@ test('the Server admins page uses the reviewed grant and request when updating a
   limit.value = '3';
   await fire(limit, 'input');
   assert.ok(!submit.disabled);
+  await fire(Array.from(content().querySelectorAll('button')).find(node => node.textContent === 'Approve'), 'click');
+  assert.equal(row().querySelector('input').value, '3', 'approval refresh preserves the unsaved limit');
+  assert.equal(content().querySelector(`[aria-label="Enrollment limit for ${unused.user_id}"]`).value, '5',
+    'a clean row follows the latest saved limit');
   await fire(row().querySelector('form'), 'submit');
   assert.equal(row().querySelector('input').value, '3');
+  assert.ok(row().querySelector('[type="submit"]').disabled, 'a successful save clears the draft');
   await fire(row().querySelector('[aria-label="Revoke access to Alpha"]'), 'click');
   assert.doesNotMatch(row().textContent, /Alpha/);
   await fire(Array.from(row().querySelectorAll('button')).find(node => node.textContent === 'Revoke grant'), 'click');
   assert.equal(row(), undefined);
   assert.match(content().textContent, /444444444444444444/);
   assert.deepEqual(changes, [
+    [`/api/server-enrollments/${second.guild_id}/approve`, 'POST', { request_id: second.request_id }],
     [`/api/server-admins/${userId}`, 'PUT', { grant_id: grantId, server_limit: 3 }],
     [`/api/server-admins/${userId}/servers/${first.guild_id}`, 'DELETE', { grant_id: grantId, request_id: requestId }],
     [`/api/server-admins/${userId}`, 'DELETE', { grant_id: grantId }],
