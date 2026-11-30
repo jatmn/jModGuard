@@ -677,6 +677,16 @@ async fn execute_inner(
         if chrono::Utc::now().timestamp() >= job.expires_at {
             return Outcome::failed("expired_before_execution");
         }
+        if let Some(app) = app
+            && u64::try_from(job.actor_id) != Ok(app.cfg.bot.owner_id)
+        {
+            match db::dashboard_guild_enrollment(db, job.guild_id).await {
+                Ok(Some((_, access))) if access.permits(job.actor_id as u64) => {}
+                Ok(Some(_)) => return Outcome::failed("permission_revoked"),
+                Ok(None) => return Outcome::failed("enrollment_ended"),
+                Err(_) => return Outcome::failed("permission_check_unavailable"),
+            }
+        }
         match db::bot_action_dispatch(db, job).await {
             Ok(db::BotActionDispatch::Ready) => {}
             Ok(db::BotActionDispatch::EnrollmentEnded) => {
@@ -684,6 +694,9 @@ async fn execute_inner(
             }
             Ok(db::BotActionDispatch::GuildMoveFenced) => {
                 return Outcome::failed("guild_move_fenced");
+            }
+            Ok(db::BotActionDispatch::PermissionRevoked) => {
+                return Outcome::failed("permission_revoked");
             }
             Err(_) => return Outcome::failed("enrollment_check_unavailable"),
         }

@@ -56,6 +56,55 @@ fn channel(id: Option<i64>) -> Action {
 }
 
 #[tokio::test]
+async fn a_full_delegated_queue_does_not_prevent_revocation_at_the_growth_guard() {
+    let f = Fixture::new(&[10]).await;
+    let actor = 42;
+    grant_server_admin(&f.db, actor).await.unwrap();
+    let (grant, _) = server_admin_enrollments(&f.db, actor).await.unwrap();
+    request_server_enrollment(&f.db, actor, grant.grant_id.clone(), 10, "Delegated".into())
+        .await
+        .unwrap();
+    let requests = pending_server_enrollments(&f.db).await.unwrap();
+    let request_id = requests[0].request_id.clone();
+    approve_server_enrollment(&f.db, 10, request_id.clone(), 200)
+        .await
+        .unwrap();
+    finish_server_enrollment(&f.db, 10, actor, request_id)
+        .await
+        .unwrap();
+    for subject in 1..=i64::from(Limits::default().pending_per_guild) {
+        f.enqueue(10, &format!("capacity_{subject}"), unban(subject))
+            .await;
+    }
+
+    let allocated =
+        f.db.with_conn(|conn| crate::capacity::allocated_bytes(conn))
+            .await
+            .unwrap();
+    // A normal grant deletion fits, even with too little growth headroom
+    // for a conservative rewrite of every action row in a full queue.
+    let limited = crate::db_compat::with_test_default_capacity_limits(
+        allocated + 32 * 1024 * 1024,
+        crate::capacity::RECLAIM_STOP_BYTES,
+        || Db::open(&f.path, 2),
+    )
+    .unwrap();
+    assert!(
+        revoke_server_admin(&limited, actor, grant.grant_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        dashboard_guild_enrollment(&limited, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        GuildDashboardAccess::Restricted
+    );
+}
+
+#[tokio::test]
 async fn admission_deduplicates_scopes_and_bounds_pending_work() {
     let f = Fixture::new(&[10, 20]).await;
     let version = get_config_version(&f.db).await.unwrap();

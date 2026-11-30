@@ -385,6 +385,7 @@ function clearOwnerLeaveRequest(server) {
 function TabOwnerServers() {
   const result = useCachedApiRead("/api/owner-servers", "servers");
   const [receipts, setReceipts] = useState({});
+  const [showAdminAccess, setShowAdminAccess] = useState(false);
   const timers = useRef(new Set());
   const mounted = useRef(true);
   useEffect(() => () => {
@@ -527,9 +528,15 @@ function TabOwnerServers() {
           "aria-label": "Add server (opens Discord in a new tab)",
         }, "Add server"),
       h(ActionButton, { className: "btn", onClick: () => result.refresh() }, "Refresh"),
+      h(ActionButton, {
+        className: "btn",
+        "aria-expanded": showAdminAccess,
+        onClick: () => setShowAdminAccess(!showAdminAccess),
+      }, "Manage server access"),
       h(LastUpdated, { result }),
     ),
     installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
+    showAdminAccess && h(ServerAdminAccess),
     h(
       DataTable,
       { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", "Manage"] },
@@ -602,6 +609,172 @@ function TabOwnerServers() {
               ),
             );
           }),
+    ),
+  );
+}
+
+function ServerAdminGrantForm({ onGrant }) {
+  const [userId, setUserId] = useState("");
+  return h(
+    "div", { className: "row form-actions", "data-no-draft": true },
+    h("label", null, "Discord user ID",
+      h("input", {
+        className: "input",
+        inputMode: "numeric",
+        value: userId,
+        onChange: (event) => setUserId(event.target.value),
+      }),
+    ),
+    h(ActionButton, {
+      className: "btn btn-primary",
+      disabled: !/^[1-9]\d{0,18}$/.test(userId.trim()),
+      onClick: async () => {
+        const result = await api("/api/server-admins/grant", "POST", { user_id: userId.trim() });
+        setUserId("");
+        onGrant();
+        toast(result.changed ? "Server admin access granted." : "That server admin already has access.", "success");
+      },
+    }, "Grant access"),
+  );
+}
+
+function ServerEnrollmentApprovals({ result }) {
+  const requests = result.data?.requests || [];
+  return h(
+    "section", null,
+    h("h3", null, "Enrollment requests"),
+    result.error && h("p", { role: "alert" }, result.error.message),
+    result.loading && h("p", { role: "status" }, "Loading enrollment requests…"),
+    !result.loading && !result.error && !requests.length && h("p", null, "No requests awaiting approval."),
+    requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
+      h("li", { key: request.request_id, className: "list-row" },
+        h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
+        h(ActionButton, {
+          className: "btn btn-sm",
+          onClick: async () => {
+            await api(`/api/server-enrollments/${request.guild_id}/approve`, "POST", {
+              request_id: request.request_id,
+            });
+            result.refresh();
+            toast("Server enrollment approved.", "success");
+          },
+        }, "Approve"),
+      ),
+    )),
+  );
+}
+
+function ServerAdminAccess() {
+  const grants = useCachedApiRead("/api/server-admins", "admins");
+  const pending = useCachedApiRead("/api/server-enrollments/pending", "requests");
+  const admins = grants.data?.admins || [];
+  return h(
+    "section", { className: "card bg-base-100 card-border" },
+    h("div", { className: "card-body" },
+      h("h3", null, "Server admin access"),
+      h("p", null, "Grant a Discord server admin permission to request enrollment for a server they manage."),
+      h(ServerAdminGrantForm, { onGrant: grants.refresh }),
+      grants.error && h("p", { role: "alert" }, grants.error.message),
+      grants.loading && h("p", { role: "status" }, "Loading server admins…"),
+      admins.length > 0 && h("ul", { className: "list" }, ...admins.map((admin) =>
+        h("li", { key: admin.grant_id, className: "list-row" },
+          h("span", null, `Discord user ${admin.user_id}`),
+          h(ActionButton, {
+            className: "btn btn-sm",
+            onClick: async () => {
+              if (!confirm(`Revoke server admin access for Discord user ${admin.user_id}?`)) return;
+              await api(`/api/server-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
+              grants.refresh();
+              pending.refresh();
+              toast("Server admin access revoked.", "success");
+            },
+          }, "Revoke access"),
+        ),
+      )),
+      h(ServerEnrollmentApprovals, { result: pending }),
+      h(ActionButton, {
+        className: "btn btn-sm",
+        onClick: () => { grants.refresh(); pending.refresh(); },
+      }, "Refresh server access"),
+    ),
+  );
+}
+
+function canEnrollServer() {
+  return state.me?.can_enroll_server === true && !isPreview();
+}
+
+function TabServerEnrollment() {
+  const result = useCachedApiRead("/api/server-enrollments", "requests");
+  const [guildId, setGuildId] = useState("");
+  const grant = result.data?.grant;
+  const requests = result.data?.requests || [];
+  const assigned = new Set(requests.filter((request) => request.status !== "ended").map((request) => request.guild_id));
+  const guilds = (result.data?.guilds || []).filter((guild) => !assigned.has(guild.id));
+  const selected = guilds.find((guild) => guild.id === guildId);
+  const requestEnrollment = async (id) => {
+    await api(`/api/server-enrollments/${id}/request`, "POST", { grant_id: grant.grant_id });
+    setGuildId("");
+    result.refresh();
+    toast("Enrollment request sent.", "success");
+  };
+  const statuses = {
+    pending: "Awaiting approval",
+    approved: "Approved",
+    active: "Enrolled",
+    ended: "Membership changed. Request approval again.",
+  };
+
+  return h(
+    "section", { className: "card bg-base-100 card-border" },
+    h("div", { className: "card-body" },
+      h("h2", null, "Server enrollment"),
+      h("p", null, "Request enrollment for a server you manage in Discord."),
+      result.error && h("p", { role: "alert" }, result.error.message),
+      result.loading && h("p", { role: "status" }, "Loading server enrollment…"),
+      grant && guilds.length > 0 && h("div", { className: "row form-actions", "data-no-draft": true },
+        h("label", null, "Discord server",
+          h("select", {
+            className: "select",
+            value: selected?.id || "",
+            onChange: (event) => setGuildId(event.target.value),
+          },
+          h("option", { value: "" }, "Choose a server"),
+          ...guilds.map((guild) => h("option", { value: guild.id, key: guild.id }, guild.name))),
+        ),
+        h(ActionButton, {
+          className: "btn btn-primary",
+          disabled: !selected,
+          onClick: () => requestEnrollment(selected.id),
+        }, "Request enrollment"),
+      ),
+      grant && !guilds.length && !requests.length && h("p", null, "No eligible Discord servers were found."),
+      requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
+        h("li", { key: request.request_id, className: "list-row" },
+          h("div", null, h("strong", null, request.guild_name), h("p", null, statuses[request.status])),
+          request.status === "approved" && request.needs_install && h(ActionButton, {
+            className: "btn btn-sm",
+            onClick: async () => {
+              const { install_url } = await api(`/api/server-enrollments/${request.guild_id}/install`, "POST", {
+                request_id: request.request_id,
+              });
+              window.location.assign(install_url);
+            },
+          }, "Install in Discord"),
+          request.status === "approved" && h(ActionButton, {
+            className: "btn btn-sm",
+            onClick: async () => {
+              await api(`/api/server-enrollments/${request.guild_id}/finish`, "POST", {
+                request_id: request.request_id,
+              });
+              await init();
+              result.refresh();
+              toast("Server enrolled.", "success");
+            },
+          }, "Finish enrollment"),
+        ),
+      )),
+      h(ActionButton, { className: "btn btn-sm", onClick: () => result.refresh() }, "Refresh"),
     ),
   );
 }
@@ -2198,6 +2371,9 @@ function App() {
                 if (canLeave()) await init();
               } }, "Retry server discovery"),
             ),
+            display.me?.needs_server_approval && h("p", { className: "muted", role: "status" },
+              "A server needs dashboard approval. Ask the jModGuard instance owner for server admin access.",
+            ),
             navigation.length > 0 && h(
               "nav",
               { "aria-label": "Workspace navigation" },
@@ -2408,6 +2584,7 @@ function Content() {
     resources: TabBotResources, "owner-deletions": TabOwnerDeletions,
   };
   const tab = workspaceTab(state.tab);
+  if (tab === "server-enrollment") return h(TabServerEnrollment);
   if (Object.hasOwn(ownerSections, tab)) return h(ownerSections[tab]);
   if (tab === "deletions") return h(TabDeletions, { key: state.guildId });
   if (!tab)
@@ -2579,6 +2756,9 @@ const workspaceNavigation = [
     ["settings", "Settings", "settings"], ["logchannels", "Log Channels", "settings"],
     ["commands", "Commands", "settings"], ["templates", "Templates", "settings"],
   ]],
+  ["Server access", [
+    ["server-enrollment", "Server enrollment", "enrollment"],
+  ]],
   ["Owner", [
     ["servers", "Bot servers", "owner"], ["resources", "Bot Resources", "owner"],
     ["usage", "Database Usage", "owner"], ["platform-analytics", "Platform analytics", "owner"],
@@ -2728,6 +2908,7 @@ function canHandleDeletions() {
 function tabAllowed(tab) {
   const access = tabAccess.get(tab);
   if (access === "owner") return isBotOwner();
+  if (access === "enrollment") return canEnrollServer();
   if (access === "deletions") return canHandleDeletions();
   return guildAccessRank[guildAccess()] >= guildAccessRank[access];
 }
@@ -2735,13 +2916,14 @@ function tabAllowed(tab) {
 function workspaceTab(tab) {
   if (tabAllowed(tab)) return tab;
   if (tabAllowed("dashboard")) return "dashboard";
-  return tabAllowed("deletions") ? "deletions" : null;
+  if (tabAllowed("deletions")) return "deletions";
+  return canEnrollServer() ? "server-enrollment" : null;
 }
 
 // Deletions loads its own membership token; a moderator may have no dashboard access.
 function tabNeedsGuildConfig() {
   const access = tabAccess.get(state.tab);
-  return access !== undefined && access !== "owner" && access !== "deletions";
+  return access !== undefined && access !== "owner" && access !== "enrollment" && access !== "deletions";
 }
 
 async function loadWorkspaceConfig() {

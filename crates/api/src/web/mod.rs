@@ -17,6 +17,7 @@ pub mod preview;
 pub mod recovery;
 pub mod resources;
 mod save;
+mod server_admins;
 pub mod server_names;
 pub mod state;
 pub mod updates;
@@ -139,12 +140,34 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<server_admins::Forbidden>() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": server_admins::Forbidden.to_string()})),
+            )
+                .into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<crate::db::ServerAdminError>() {
+            let status = if *error == crate::db::ServerAdminError::GrantRequired {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::CONFLICT
+            };
+            return (
+                status,
+                Json(serde_json::json!({"error": error.to_string(), "code": error.code()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<GuildAccessError>() {
             let (status, code) = match error {
                 GuildAccessError::PermissionRequired => {
                     (StatusCode::BAD_REQUEST, "guild_access_denied")
                 }
                 GuildAccessError::Inactive => (StatusCode::CONFLICT, "guild_enrollment_inactive"),
+                GuildAccessError::DelegationDenied => {
+                    (StatusCode::FORBIDDEN, "server_admin_access_denied")
+                }
                 GuildAccessError::Unverified => {
                     (StatusCode::SERVICE_UNAVAILABLE, "guild_access_unverified")
                 }
@@ -1715,12 +1738,51 @@ async fn api_me(
     state: axum::extract::State<Arc<ApiState>>,
     session: Session,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let auth = require_auth(&state, &session).await?;
+    let mut auth = require_auth(&state, &session).await?;
     let owner = is_bot_owner(&state, &auth);
     let install_url = if owner {
         oauth::guild_install_url(&state.cfg.web.oauth_client_id)
     } else {
         None
+    };
+    let (can_enroll_server, needs_server_approval) = if owner || preview::current().is_some() {
+        (false, false)
+    } else {
+        let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
+        let candidates = auth
+            .guilds
+            .iter()
+            .filter_map(|guild| guild.id.parse().ok())
+            .collect();
+        let (granted, blocked) =
+            crate::db::dashboard_server_admin_access(&state.db, user, candidates)
+                .await
+                .map_err(|error| {
+                    tracing::warn!("server admin discovery unavailable: {error:#}");
+                    ApiError(GuildAccessError::Unverified.into())
+                })?;
+        let needs_approval = !granted
+            && auth.guilds.iter().any(|guild| {
+                guild.manage_permission()
+                    && guild
+                        .id
+                        .parse::<i64>()
+                        .is_ok_and(|id| blocked.contains(&id))
+            });
+        if !blocked.is_empty() {
+            auth.guilds = auth
+                .guilds
+                .iter()
+                .filter(|guild| {
+                    guild
+                        .id
+                        .parse::<i64>()
+                        .is_ok_and(|id| !blocked.contains(&id))
+                })
+                .cloned()
+                .collect();
+        }
+        (granted, needs_approval)
     };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
@@ -1768,6 +1830,8 @@ async fn api_me(
         "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
         "is_bot_owner": owner,
         "install_url": install_url,
+        "can_enroll_server": can_enroll_server,
+        "needs_server_approval": needs_server_approval,
         "preview": preview::current().map(|preview| serde_json::json!({
             "guild_id": preview.guild_id.to_string(),
             "profile": preview.profile,
@@ -2019,6 +2083,42 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route(
             "/api/owner-servers/{guild_id}/actions/{action_id}",
             axum::routing::post(directory::receipt),
+        )
+        .route(
+            "/api/server-admins",
+            axum::routing::post(server_admins::grants),
+        )
+        .route(
+            "/api/server-admins/grant",
+            axum::routing::post(server_admins::grant),
+        )
+        .route(
+            "/api/server-admins/{user_id}",
+            axum::routing::delete(server_admins::revoke),
+        )
+        .route(
+            "/api/server-enrollments",
+            axum::routing::post(server_admins::enrollments),
+        )
+        .route(
+            "/api/server-enrollments/pending",
+            axum::routing::post(server_admins::pending),
+        )
+        .route(
+            "/api/server-enrollments/{guild_id}/request",
+            axum::routing::post(server_admins::request),
+        )
+        .route(
+            "/api/server-enrollments/{guild_id}/approve",
+            axum::routing::post(server_admins::approve),
+        )
+        .route(
+            "/api/server-enrollments/{guild_id}/install",
+            axum::routing::post(server_admins::install),
+        )
+        .route(
+            "/api/server-enrollments/{guild_id}/finish",
+            axum::routing::post(server_admins::finish),
         )
         .route("/api/updates", get_post(updates::status))
         .route("/api/database-usage", axum::routing::post(usage::overview))
@@ -2318,6 +2418,7 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
 #[derive(Debug)]
 enum GuildAccessError {
     PermissionRequired,
+    DelegationDenied,
     Inactive,
     Unverified,
 }
@@ -2328,6 +2429,7 @@ impl std::fmt::Display for GuildAccessError {
                 "you cannot manage this server (needs MANAGE_GUILD permission)"
             }
             Self::Inactive => "The bot has no active enrollment in this server.",
+            Self::DelegationDenied => "This server requires an approved server admin enrollment.",
             Self::Unverified => "Server access could not be verified. Try again shortly.",
         })
     }
@@ -2339,12 +2441,12 @@ impl std::error::Error for GuildAccessError {}
 async fn require_active_enrollment(
     app: &ApiState,
     guild: u64,
-) -> ApiResult<crate::db::GuildEnrollment> {
+) -> ApiResult<(crate::db::GuildEnrollment, crate::db::GuildDashboardAccess)> {
     let guild = i64::try_from(guild)
         .ok()
         .filter(|id| *id > 0)
         .ok_or_else(|| ApiError(anyhow::anyhow!("invalid guild id")))?;
-    match crate::db::guild_enrollment(&app.db, guild).await {
+    match crate::db::dashboard_guild_enrollment(&app.db, guild).await {
         Ok(Some(enrollment)) => Ok(enrollment),
         Ok(None) => Err(ApiError(GuildAccessError::Inactive.into())),
         Err(error) => {
@@ -2354,6 +2456,21 @@ async fn require_active_enrollment(
             );
             Err(ApiError(GuildAccessError::Unverified.into()))
         }
+    }
+}
+
+fn admit_dashboard_enrollment(
+    app: &ApiState,
+    auth: &AuthCtx,
+    (enrollment, access): (crate::db::GuildEnrollment, crate::db::GuildDashboardAccess),
+) -> ApiResult<crate::db::GuildEnrollment> {
+    if access.permits(auth.discord_user_id())
+        || is_bot_owner(app, auth)
+        || preview::current().is_some()
+    {
+        Ok(enrollment)
+    } else {
+        Err(GuildAccessError::DelegationDenied.into())
     }
 }
 
@@ -2464,13 +2581,13 @@ pub async fn authorize_guild(
     );
     let mut auth = auth?;
     if auth.can_manage(guild_id) {
-        auth.enrollment = Some(enrollment?);
+        auth.enrollment = Some(admit_dashboard_enrollment(app, &auth, enrollment?)?);
         return Ok(auth);
     }
     if need == GuildAccess::Manage || !role_access_possible(&auth, guild_id) {
         return Err(GuildAccessError::PermissionRequired.into());
     }
-    let enrollment = enrollment?;
+    let enrollment = admit_dashboard_enrollment(app, &auth, enrollment?)?;
     let level = guild_role_level(app, session, &auth, &enrollment).await?;
     admit_role_level(auth, guild_id, enrollment, level, need)
 }
@@ -2493,13 +2610,13 @@ pub async fn authorize_moderator(
     );
     let mut auth = auth?;
     if auth.can_manage(guild_id) || auth.can_moderate(guild_id) {
-        auth.enrollment = Some(enrollment?);
+        auth.enrollment = Some(admit_dashboard_enrollment(app, &auth, enrollment?)?);
         return Ok(auth);
     }
     if !role_access_possible(&auth, guild_id) {
         return Err(ApiError(ModeratorRequired.into()));
     }
-    let enrollment = enrollment?;
+    let enrollment = admit_dashboard_enrollment(app, &auth, enrollment?)?;
     let level = guild_role_level(app, session, &auth, &enrollment).await?;
     match level {
         Some(level) if GuildAccess::from_level(level) >= GuildAccess::Moderator => {
@@ -2540,14 +2657,19 @@ pub(super) async fn authorize_actions(
         return Err(ApiError(anyhow::anyhow!(denied)));
     }
     if auth.can_manage(guild) {
-        auth.enrollment = Some(require_active_enrollment(app, guild).await?);
+        auth.enrollment = Some(admit_dashboard_enrollment(
+            app,
+            &auth,
+            require_active_enrollment(app, guild).await?,
+        )?);
         return Ok(auth);
     }
     let can_ban = auth.can_ban_members(guild);
     if !can_ban && !role_access_possible(&auth, guild) {
         return Err(ApiError(anyhow::anyhow!(denied)));
     }
-    let enrollment = require_active_enrollment(app, guild).await?;
+    let enrollment =
+        admit_dashboard_enrollment(app, &auth, require_active_enrollment(app, guild).await?)?;
     // Ban Members alone still opens its own unban receipts; a role level adds
     // log-channel receipts and must not take that away when it cannot be read.
     let level = if role_access_possible(&auth, guild) {
@@ -2803,7 +2925,11 @@ pub(super) async fn manage_guild_from_auth(
             "you cannot manage this server (needs MANAGE_GUILD permission)"
         )));
     }
-    auth.enrollment = Some(require_active_enrollment(app, guild_id).await?);
+    auth.enrollment = Some(admit_dashboard_enrollment(
+        app,
+        &auth,
+        require_active_enrollment(app, guild_id).await?,
+    )?);
     Ok(auth)
 }
 
@@ -2830,7 +2956,7 @@ pub async fn authorize_ban_members(
             "you cannot ban or unban members in this server (needs BAN_MEMBERS permission)"
         )));
     }
-    auth.enrollment = Some(enrollment?);
+    auth.enrollment = Some(admit_dashboard_enrollment(app, &auth, enrollment?)?);
     Ok(auth)
 }
 

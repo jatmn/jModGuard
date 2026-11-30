@@ -158,7 +158,9 @@ async fn api_paths_open_no_write_connection_and_save_through_the_bot() {
         &bot_cfg.evidence,
     )
     .unwrap();
-    let enrollment = db::enroll_guild(&bot_db, 55_555, 1).await.unwrap().unwrap();
+    let enrollment = db::enroll_test_dashboard_guild(&bot_db, 55_555, 1)
+        .await
+        .unwrap();
     let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
     bot.activation.mark_lock_held(true);
     assert!(
@@ -1447,7 +1449,9 @@ async fn linked_writer(
         &bot_cfg.evidence,
     )
     .unwrap();
-    let enrollment = db::enroll_guild(&bot_db, 55_555, 1).await.unwrap().unwrap();
+    let enrollment = db::enroll_test_dashboard_guild(&bot_db, 55_555, 1)
+        .await
+        .unwrap();
     let bot = jmodguard_bot::state::BotState::new(bot_cfg, bot_db).unwrap();
     bot.activation.mark_lock_held(true);
     assert!(

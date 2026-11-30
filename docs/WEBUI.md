@@ -285,14 +285,41 @@ Never put a database URL or token in these files.
 ## Access
 
 `http://localhost:8080` → **Login with Discord** → pick a server. Servers
-where your account has **Manage Server** permission (or owns the server) are
-shown, so one WebUI instance manages all your servers.
+with dashboard access appear when your Discord account has **Manage Server**
+permission or owns the server.
+
+### Enroll a server as a delegated admin
+
+New instances need a Discord account configured as `bot.owner_id` (or
+`JMODGUARD_OWNER_ID`) to approve dashboard access for new memberships.
+The configured instance owner can use **Bot servers → Manage server access** to
+grant a Discord account the ability to request enrollment. Enter the admin's
+Discord user ID. The admin signs in, opens **Server enrollment**, and requests
+a server where they have **Manage Server**. The owner reviews the server and
+account IDs and selects **Approve**.
+
+The admin starts the approved installation in Discord, then returns to
+**Server enrollment** and selects **Finish enrollment** after the bot joins.
+The delegated workspace opens for that server after confirmation. The Discord
+application must allow other people to install it through the **Public Bot**
+setting. Discord controls which guild permissions the admin can authorize.
+If the bot has already joined through a direct Discord invite, the admin can
+request approval for that existing installation and finish enrollment without
+reinstalling. New bot memberships require dashboard approval regardless of
+where the invite came from. Memberships active at upgrade retain their original
+Discord permission checks. The configured owner can continue enrolling and viewing
+servers without a grant or cap. [Discord bot authorization](https://docs.discord.com/developers/topics/oauth2#bot-authorization-flow)
+
+The owner can revoke a grant from **Manage server access**. Revocation removes
+the delegate's WebUI access. The owner can separately remove the bot from
+**Bot servers**. A new grant or a replacement installation needs new approval.
+Global configuration and Updates stay owner-only.
 
 ### Access by Discord role
 
-A Manage Server admin can let moderators use the WebUI without Manage Server:
-**Settings → Web UI access by role** maps Discord role IDs to a level for that
-server only. Every grant is per server; a role in one server never opens another.
+In an installation that retains Discord-based access, a Manage Server admin can
+let moderators use the WebUI without Manage Server. **Settings → Web UI access
+by role** maps Discord role IDs to a permission level in that server.
 
 | Level | Includes |
 |---|---|

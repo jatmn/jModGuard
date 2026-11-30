@@ -1380,6 +1380,32 @@ impl BotState {
         op: &db::ControlOp,
         actor_user_id: i64,
     ) -> Result<(), &'static str> {
+        if u64::try_from(actor_user_id) != Ok(self.cfg.bot.owner_id) || actor_user_id <= 0 {
+            let guilds = match op {
+                db::ControlOp::FinishServerEnrollment { .. } => Vec::new(),
+                db::ControlOp::EnqueueBotAction { enrollment, .. }
+                | db::ControlOp::CancelBotAction { enrollment, .. } => vec![enrollment.guild_id],
+                _ => db::control_actor_needs(op)
+                    .into_iter()
+                    .filter_map(|need| match need {
+                        db::ControlActorNeed::ManageGuild(guild)
+                        | db::ControlActorNeed::GuildAdmin(guild)
+                        | db::ControlActorNeed::Moderator(guild)
+                        | db::ControlActorNeed::BanMembers(guild) => Some(guild),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            if !guilds.is_empty() {
+                let (_, blocked) =
+                    db::dashboard_server_admin_access(&self.db, actor_user_id, guilds)
+                        .await
+                        .map_err(|_| "server enrollment cannot be verified")?;
+                if !blocked.is_empty() {
+                    return Err("actor is not allowed to use this enrollment");
+                }
+            }
+        }
         let decision = self.authorize_control_permissions(op, actor_user_id).await;
         if decision.is_err()
             && let Some(scope) = db::settings_role_scope(op)
@@ -1473,7 +1499,9 @@ impl BotState {
         actor_user_id: i64,
     ) -> Result<(), &'static str> {
         let guild_id = match need {
-            db::ControlActorNeed::Process | db::ControlActorNeed::Owner => {
+            db::ControlActorNeed::Process
+            | db::ControlActorNeed::Owner
+            | db::ControlActorNeed::Identity(_) => {
                 return db::decide_control_actor(need, actor_user_id, self.cfg.bot.owner_id, None);
             }
             db::ControlActorNeed::ManageGuild(id)

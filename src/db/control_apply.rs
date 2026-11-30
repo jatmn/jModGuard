@@ -45,6 +45,28 @@ pub struct CopyAck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlOp {
+    GrantServerAdmin {
+        user_id: i64,
+    },
+    RevokeServerAdmin {
+        user_id: i64,
+        grant_id: String,
+    },
+    RequestServerEnrollment {
+        user_id: i64,
+        grant_id: String,
+        guild_id: i64,
+        guild_name: String,
+    },
+    ApproveServerEnrollment {
+        guild_id: i64,
+        request_id: String,
+    },
+    FinishServerEnrollment {
+        user_id: i64,
+        guild_id: i64,
+        request_id: String,
+    },
     PatchSettings {
         scope: ScopeWire,
         prefix: FieldPatch<String>,
@@ -439,6 +461,7 @@ pub struct CachedGuildActor {
 pub enum ControlActorNeed {
     Process,
     Owner,
+    Identity(i64),
     ManageGuild(i64),
     GuildAdmin(i64),
     /// Discord Ban Members in this guild (owner and administrators qualify).
@@ -457,6 +480,13 @@ pub const MODERATOR_BITS: u64 = (1 << 1) | (1 << 2) | (1 << 5) | (1 << 13) | (1 
 
 pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
     match op {
+        ControlOp::GrantServerAdmin { .. }
+        | ControlOp::RevokeServerAdmin { .. }
+        | ControlOp::ApproveServerEnrollment { .. } => ControlActorNeed::Owner,
+        ControlOp::RequestServerEnrollment { user_id, .. } => ControlActorNeed::Identity(*user_id),
+        ControlOp::FinishServerEnrollment { guild_id, .. } => {
+            ControlActorNeed::ManageGuild(*guild_id)
+        }
         ControlOp::PatchSettings { scope, .. }
         | ControlOp::SaveOnboardingTrap { scope, .. }
         | ControlOp::AddKnownBadImage { scope, .. }
@@ -539,6 +569,12 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
 /// target, without repeating the same need.
 pub fn control_actor_needs(op: &ControlOp) -> Vec<ControlActorNeed> {
     match op {
+        ControlOp::FinishServerEnrollment {
+            user_id, guild_id, ..
+        } => vec![
+            ControlActorNeed::Identity(*user_id),
+            ControlActorNeed::ManageGuild(*guild_id),
+        ],
         ControlOp::CopyGuildConfig {
             source,
             destination,
@@ -743,6 +779,8 @@ pub fn decide_control_actor(
                 Err("owner is required")
             }
         }
+        ControlActorNeed::Identity(user_id) if user_id > 0 && actor_user_id == user_id => Ok(()),
+        ControlActorNeed::Identity(_) => Err("actor is not allowed"),
         ControlActorNeed::ManageGuild(_) => guild_actor(actor_user_id, cached, MANAGE_GUILD_BIT),
         ControlActorNeed::GuildAdmin(_) => guild_actor(actor_user_id, cached, 0),
         ControlActorNeed::BanMembers(_) => guild_actor(actor_user_id, cached, BAN_MEMBERS_BIT),
@@ -868,12 +906,56 @@ fn spam_list_config_patch<T>(
     })
 }
 
+fn server_admin_reply(changed: bool) -> ControlReply {
+    if changed {
+        ControlReply::Saved {
+            body: serde_json::Value::Null,
+        }
+    } else {
+        ControlReply::Unchanged {
+            body: serde_json::Value::Null,
+        }
+    }
+}
+
 async fn apply_control_inner(
     db: &Db,
     tenant: Option<&TenantRuntime>,
     op: ControlOp,
 ) -> Result<ControlReply> {
     match op {
+        ControlOp::GrantServerAdmin { user_id } => {
+            Ok(server_admin_reply(grant_server_admin(db, user_id).await?))
+        }
+        ControlOp::RevokeServerAdmin { user_id, grant_id } => Ok(server_admin_reply(
+            revoke_server_admin(db, user_id, grant_id).await?,
+        )),
+        ControlOp::RequestServerEnrollment {
+            user_id,
+            grant_id,
+            guild_id,
+            guild_name,
+        } => Ok(server_admin_reply(
+            request_server_enrollment(db, user_id, grant_id, guild_id, guild_name).await?,
+        )),
+        ControlOp::ApproveServerEnrollment {
+            guild_id,
+            request_id,
+        } => {
+            let now = chrono::Utc::now()
+                .timestamp_nanos_opt()
+                .context("approval time unavailable")?;
+            Ok(server_admin_reply(
+                approve_server_enrollment(db, guild_id, request_id, now).await?,
+            ))
+        }
+        ControlOp::FinishServerEnrollment {
+            user_id,
+            guild_id,
+            request_id,
+        } => Ok(server_admin_reply(
+            finish_server_enrollment(db, guild_id, user_id, request_id).await?,
+        )),
         ControlOp::PatchSettings {
             scope,
             prefix,

@@ -68,7 +68,13 @@ impl Fixture {
         format!("{}_{}", self.request_time, label)
     }
     async fn enqueue(&self, guild: i64, request: &str, action: Action) -> BotAction {
-        db::enroll_guild(&self.db, guild, 1).await.unwrap();
+        let joined_at_ns = db::guild_enrollment(&self.db, guild)
+            .await
+            .unwrap()
+            .map_or(1, |enrollment| enrollment.joined_at_ns);
+        db::enroll_test_dashboard_guild(&self.db, guild, joined_at_ns)
+            .await
+            .unwrap();
         db::enqueue_bot_action(
             &self.db,
             guild,
@@ -1785,6 +1791,132 @@ async fn rejected_completion_reports_outcome_without_overwriting_or_resending() 
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regrant() {
+    let f = Fixture::new();
+    let app = crate::state::BotState::new(Default::default(), f.db.clone()).unwrap();
+    app.activation.mark_lock_held(true);
+    let guild = 10;
+    let actor = 42;
+    let enrollment = db::enroll_guild(&f.db, guild, 1).await.unwrap().unwrap();
+    app.tenant.activate(enrollment).await.unwrap();
+    db::grant_server_admin(&f.db, actor).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.db, actor).await.unwrap();
+    db::request_server_enrollment(
+        &f.db,
+        actor,
+        grant.grant_id.clone(),
+        guild,
+        "Delegated".into(),
+    )
+    .await
+    .unwrap();
+    let requests = db::pending_server_enrollments(&f.db).await.unwrap();
+    let request_id = requests[0].request_id.clone();
+    db::approve_server_enrollment(&f.db, guild, request_id.clone(), 2)
+        .await
+        .unwrap();
+    db::finish_server_enrollment(&f.db, guild, actor, request_id)
+        .await
+        .unwrap();
+    let enqueue = async |key, subject| {
+        db::enqueue_bot_action(
+            &f.db,
+            guild,
+            actor,
+            &f.request_key(key),
+            unban(subject),
+            now(),
+            Limits::default(),
+        )
+        .await
+        .unwrap()
+    };
+    let request = enqueue("running-delegated", 97).await;
+    let running = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
+    assert_eq!(running.id, request.id);
+    assert!(db::begin_bot_action(&f.db, &running, now()).await.unwrap());
+    let request = enqueue("claimed-delegated", 98).await;
+    let claimed = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
+    assert_eq!(claimed.id, request.id);
+    let pending = enqueue("pending-delegated", 99).await;
+
+    db::revoke_server_admin(&f.db, actor, grant.grant_id)
+        .await
+        .unwrap();
+    let began_after_revocation = db::begin_bot_action(&f.db, &claimed, now()).await.unwrap();
+    db::grant_server_admin(&f.db, actor).await.unwrap();
+    let (replacement, _) = db::server_admin_enrollments(&f.db, actor).await.unwrap();
+    db::request_server_enrollment(
+        &f.db,
+        actor,
+        replacement.grant_id,
+        guild,
+        "Delegated".into(),
+    )
+    .await
+    .unwrap();
+    let requests = db::pending_server_enrollments(&f.db).await.unwrap();
+    let request_id = requests[0].request_id.clone();
+    db::approve_server_enrollment(&f.db, guild, request_id.clone(), 3)
+        .await
+        .unwrap();
+    db::finish_server_enrollment(&f.db, guild, actor, request_id)
+        .await
+        .unwrap();
+    assert!(
+        db::dashboard_guild_enrollment(&f.db, guild)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .permits(actor as u64)
+    );
+
+    let discord = MockDiscord::default();
+    drain_with_state(&app, &discord, &WorkerLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        db::bot_action_dispatch(&f.db, &running).await.unwrap(),
+        db::BotActionDispatch::PermissionRevoked
+    );
+
+    // Simulate a restart before the worker performs the final dispatch check.
+    let reopened = Db::open(&f.path, 2).unwrap();
+    let expired_at = claimed.expires_at;
+    assert!(
+        db::claim_bot_action(&reopened, expired_at)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::enqueue_bot_action(
+        &reopened,
+        guild,
+        actor,
+        &format!("{expired_at}_replacement-delegated"),
+        unban(98),
+        expired_at,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!began_after_revocation);
+    for job in [&claimed, &pending] {
+        assert_eq!(
+            f.persisted_status(job).await,
+            ("failed".into(), Some("permission_revoked".into()))
+        );
+    }
+    assert!(!db::begin_bot_action(&f.db, &claimed, now()).await.unwrap());
+    assert_eq!(
+        f.persisted_status(&running).await,
+        ("uncertain".into(), Some("worker_outcome_unknown".into()))
+    );
+    assert_eq!(discord.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

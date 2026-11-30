@@ -284,7 +284,9 @@ pub fn failure_reply(error: &anyhow::Error) -> ControlReply {
         // Owner deletion results name a server that has no guild store yet.
         Some("guild_store_unplaced")
     } else {
-        None
+        error
+            .downcast_ref::<crate::db::ServerAdminError>()
+            .map(crate::db::ServerAdminError::code)
     };
     ControlReply::Failed {
         message: public_error(error),
@@ -310,7 +312,10 @@ pub fn failure_error(message: String, code: Option<&str>) -> anyhow::Error {
             Ok(id) => DeletionError::Duplicate(id).into(),
             Err(_) => DeletionError::Conflict.into(),
         },
-        _ => anyhow::anyhow!(message),
+        _ => match code.and_then(crate::db::ServerAdminError::from_code) {
+            Some(error) => error.into(),
+            None => anyhow::anyhow!(message),
+        },
     }
 }
 

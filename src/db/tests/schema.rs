@@ -273,6 +273,42 @@ fn replay_released_core(conn: &Connection, version: i64) {
     apply_core_steps(conn, &MIGRATIONS[1..end]);
 }
 
+#[tokio::test]
+async fn dashboard_approval_migration_preserves_only_previous_active_memberships() {
+    let fixture = CoreMigrationFile::new("dashboard_approval_upgrade");
+    let conn = Connection::open(fixture.path()).unwrap();
+    replay_released_core(&conn, 31);
+    write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, "31").unwrap();
+    let tx = conn.transaction_primary_write().unwrap();
+    tx.execute_batch_bounded(
+        "INSERT INTO guild_enrollments (guild_id, id, joined_at_ns, active)
+         VALUES (10, 'legacy-active', 100, 1), (20, 'legacy-retired', 100, 0);",
+        16 * 1024,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    drop(conn);
+
+    let db = Db::open(fixture.path(), 2).unwrap();
+    let (_, access) = dashboard_guild_enrollment(&db, 10).await.unwrap().unwrap();
+    assert_eq!(access, GuildDashboardAccess::DiscordOnly);
+    assert!(dashboard_guild_enrollment(&db, 20).await.unwrap().is_none());
+
+    enroll_guild(&db, 20, 200).await.unwrap();
+    enroll_guild(&db, 30, 200).await.unwrap();
+    for guild in [20, 30] {
+        let (_, access) = dashboard_guild_enrollment(&db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(access, GuildDashboardAccess::Restricted);
+    }
+    retire_guild_enrollment(&db, 10, 100).await.unwrap();
+    enroll_guild(&db, 10, 200).await.unwrap();
+    let (_, access) = dashboard_guild_enrollment(&db, 10).await.unwrap().unwrap();
+    assert_eq!(access, GuildDashboardAccess::Restricted);
+}
+
 #[test]
 fn fresh_core_matches_the_v0_2_1_replay_and_later_steps() {
     let fresh = tmp_db_path("core_baseline_fresh");

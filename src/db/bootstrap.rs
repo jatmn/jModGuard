@@ -205,6 +205,19 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                 u64::try_from(events)?
                     .saturating_mul(128)
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
+            } else if target == 32 {
+                // The only copied data is the active membership key and ID.
+                // Reserve schema pages, row headers, and B-tree/overflow slack.
+                let (memberships, id_bytes): (i64, i64) = tx.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(length(CAST(id AS BLOB))), 0)
+                     FROM guild_enrollments WHERE active=1",
+                    (),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                u64::try_from(memberships)?
+                    .saturating_mul(512)
+                    .saturating_add(u64::try_from(id_bytes)?.saturating_mul(8))
+                    .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
             } else if matches!(target, 28 | 29 | 31) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH

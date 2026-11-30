@@ -123,7 +123,7 @@ pub async fn leave(
         .filter(|id| *id > 0)
         .ok_or_else(|| error(StatusCode::FORBIDDEN, "bot owner required"))?;
     let (_, job_body) = app
-        .commit_json(db::ControlOp::EnqueueBotAction {
+        .commit_json_actor(actor, db::ControlOp::EnqueueBotAction {
             enrollment,
             actor,
             request: body.request_id.clone(),

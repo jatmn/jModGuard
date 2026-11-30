@@ -1943,14 +1943,17 @@ pub(super) async fn enqueue_action(
     let actor = i64::try_from(auth.discord_user_id())
         .map_err(|_| ApiError(anyhow::anyhow!("invalid actor id")))?;
     let (_, job_body) = app
-        .commit_json(db::ControlOp::EnqueueBotAction {
-            enrollment,
+        .commit_json_actor(
             actor,
-            request: request.to_owned(),
-            action,
-            now: chrono::Utc::now().timestamp(),
-            limits: app.cfg.actions.clone(),
-        })
+            db::ControlOp::EnqueueBotAction {
+                enrollment,
+                actor,
+                request: request.to_owned(),
+                action,
+                now: chrono::Utc::now().timestamp(),
+                limits: app.cfg.actions.clone(),
+            },
+        )
         .await
         .map_err(|error| {
             if error.is::<db::EnrollmentChanged>() {
@@ -2013,11 +2016,16 @@ pub async fn cancel_action(
     if !can_access_action(&auth, guild, &job.action, GuildAccess::Settings) {
         return Err(ApiError(anyhow::anyhow!("action not available")));
     }
+    let actor = i64::try_from(auth.discord_user_id())
+        .map_err(|_| ApiError(anyhow::anyhow!("invalid actor id")))?;
     let (_, cancelled) = app
-        .commit_json(db::ControlOp::CancelBotAction {
-            enrollment,
-            id: id.clone(),
-        })
+        .commit_json_actor(
+            actor,
+            db::ControlOp::CancelBotAction {
+                enrollment,
+                id: id.clone(),
+            },
+        )
         .await?;
     if !serde_json::from_value::<bool>(cancelled)? {
         return Err(ApiError(anyhow::anyhow!(

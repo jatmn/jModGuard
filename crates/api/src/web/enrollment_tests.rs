@@ -289,7 +289,7 @@ impl Fixture {
                             .unwrap()
                             .take();
                         if let Some(db) = db {
-                            db::enroll_guild(&db, 20, 101).await.unwrap();
+                            db::enroll_test_dashboard_guild(&db, 20, 101).await.unwrap();
                         }
                     }
                     let retire = handler.retire_during_lookup.lock().unwrap().take();
@@ -614,7 +614,9 @@ impl Fixture {
         )
     }
     async fn enroll(&self, guild: i64) {
-        db::enroll_guild(&self.app.db, guild, 100).await.unwrap();
+        db::enroll_test_dashboard_guild(&self.app.db, guild, 100)
+            .await
+            .unwrap();
     }
 }
 impl Drop for Fixture {
@@ -1594,7 +1596,9 @@ async fn configuration_edits_reject_missing_and_replaced_page_memberships() {
     let (status, loaded) = f.request("GET", "/api/guilds/10/config", "").await;
     assert_eq!(status, StatusCode::OK);
     let old = loaded["enrollment_id"].as_str().unwrap();
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let rule = crate::defaults::default_rules().remove(0);
     let command = crate::defaults::custom_command_fixture("fixture");
     let version = db::get_config_version(&f.app.db).await.unwrap();
@@ -1715,7 +1719,9 @@ async fn copy_preserves_the_source_selected_by_the_browser() {
     f.enroll(20).await;
     let (_, source) = f.request("GET", "/api/guilds/10/config", "").await;
     let (_, dest) = f.request("GET", "/api/guilds/20/config", "").await;
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let version = db::get_config_version(&f.app.db).await.unwrap();
     for guild in [0, 20] {
         for token in [serde_json::Value::Null, source["enrollment_id"].clone()] {
@@ -1751,7 +1757,9 @@ async fn configuration_snapshot_checks_its_captured_membership() {
     let f = Fixture::new(false).await;
     f.enroll(10).await;
     let old = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let result =
         db::load_enrolled_web_config_snapshot(&f.app.db, db::ConfigurationScope::Guild(old)).await;
     assert!(result.err().unwrap().is::<db::EnrollmentChanged>());
@@ -2214,7 +2222,9 @@ async fn actions_require_page_membership_and_reject_rebinding_saved_requests() {
     let old = config["enrollment_id"].as_str();
     let body = serde_json::json!({"request_id":action_key("unban"),"user_id":"99"}).to_string();
     let (_, queued) = f.request("POST", "/api/guilds/10/unban", &body).await;
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     for token in [None, old] {
         for (method, path, body) in [
             ("POST", "/api/guilds/10/unban".to_owned(), body.clone()),
@@ -3914,7 +3924,9 @@ async fn moderation_pages_require_loaded_membership_and_current_permissions() {
             StatusCode::OK
         );
     }
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     for route in ["events", "bans", "stats"] {
         let path = format!("/api/guilds/10/{route}");
         let (status, body) = f.request_token("GET", &path, "", Some(&old.id)).await;
@@ -4060,7 +4072,9 @@ async fn audit_log_event_pages_sort_seek_and_preserve_filters() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(ids(&page), [14]);
 
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let (status, body) = request(format!("{filter}&after={cursor}")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body["error"].as_str().unwrap().contains("list cursor"));
@@ -4281,7 +4295,9 @@ async fn individual_configuration_reads_require_page_membership_and_fresh_guild_
             StatusCode::OK
         );
     }
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     for suffix in configuration_read_routes() {
         let path = format!("/api/guilds/10/{suffix}");
         let (status, body) = f.request_token("GET", &path, "", Some(&original.id)).await;
@@ -8240,7 +8256,9 @@ async fn known_bad_image_routes_require_current_page_and_live_permission() {
     db::retire_guild_enrollment(&f.app.db, 10, 100)
         .await
         .unwrap();
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let (status, error) = f
         .request_token(
             "POST",
@@ -8820,7 +8838,9 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
     db::retire_guild_enrollment(&f.app.db, 10, 100)
         .await
         .unwrap();
-    let replacement = db::enroll_guild(&f.app.db, 10, 101).await.unwrap().unwrap();
+    let replacement = db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     assert_ne!(replacement.id, enrollment.id);
     let before = statement_count();
     let (status, body) = f
@@ -10432,6 +10452,269 @@ async fn owner_router_request_for(
     )
 }
 
+#[tokio::test]
+async fn server_admin_enrollment_is_reviewed_and_revocable_on_the_dashboard_routes() {
+    let f = Fixture::new(false).await;
+    f.enroll(20).await;
+    let owner_session = Session::new(None, Arc::new(f.store.clone()), None);
+    owner_session.insert(SESSION_USER, 99u64).await.unwrap();
+    owner_session
+        .insert(SESSION_TOKEN, "other-user-token")
+        .await
+        .unwrap();
+    owner_session.save().await.unwrap();
+    let owner = format!("{SESSION_COOKIE_NAME}={}", owner_session.id().unwrap());
+    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
+
+    let (status, _) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &f.cookie).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = f
+        .request("POST", "/api/server-admins/grant", r#"{"user_id":"42"}"#)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "trusted origin required");
+    let (status, granted) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    assert_eq!(granted["changed"], true);
+
+    let (_, delegate) = post("/api/server-enrollments", "", &f.cookie).await;
+    let grant_id = delegate["grant"]["grant_id"].as_str().unwrap();
+    assert_eq!(delegate["guilds"][0]["id"], "10");
+    assert_eq!(delegate["guilds"].as_array().unwrap().len(), 1);
+    let grant_body = serde_json::json!({"grant_id": grant_id}).to_string();
+    let (status, legacy) = post("/api/server-enrollments/20/request", &grant_body, &f.cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{legacy}");
+    assert_eq!(legacy["code"], "server_admin_guild_in_use");
+    let (status, unrelated) =
+        post("/api/server-enrollments/30/request", &grant_body, &f.cookie).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{unrelated}");
+    let (status, request) =
+        post("/api/server-enrollments/10/request", &grant_body, &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{request}");
+    let (_, pending) = post("/api/server-enrollments/pending", "", &owner).await;
+    assert_eq!(pending["requests"][0]["user_id"], "42");
+    let review_body =
+        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+
+    let (status, _) = post(
+        "/api/server-enrollments/10/install",
+        &review_body,
+        &f.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post(
+        "/api/server-enrollments/10/approve",
+        &review_body,
+        &f.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, approved) = post("/api/server-enrollments/10/approve", &review_body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (status, install) = post(
+        "/api/server-enrollments/10/install",
+        &review_body,
+        &f.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{install}");
+    let url = reqwest::Url::parse(install["install_url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.origin().ascii_serialization(), "https://discord.com");
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "guild_id" && value == "10")
+    );
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "disable_guild_select" && value == "true")
+    );
+
+    let (status, waiting) =
+        post("/api/server-enrollments/10/finish", &review_body, &f.cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{waiting}");
+    assert_eq!(waiting["code"], "server_admin_awaiting_membership");
+    // The Gateway can report an earlier join after the approval transaction.
+    let joined = 100;
+    db::enroll_guild(&f.app.db, 10, joined).await.unwrap();
+    let (status, premature) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{premature}");
+    let (status, finished) =
+        post("/api/server-enrollments/10/finish", &review_body, &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert!(config["enrollment_id"].is_string());
+    let (status, saved) = f
+        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let (status, revoked) =
+        owner_router_request(&f, "DELETE", "/api/server-admins/42", &grant_body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let (status, stale) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{stale}");
+    assert_eq!(stale["code"], "server_admin_access_denied");
+    let (status, denied) = f
+        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"$"}"#)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(db::get_settings(&f.app.db, 10).await.unwrap().prefix, "?");
+    let (status, legacy) = f.request("POST", "/api/guilds/20/config", "").await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    let (_, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(me["can_enroll_server"], false);
+    assert_eq!(me["guilds"][0]["id"], "20");
+    assert_eq!(me["guilds"].as_array().unwrap().len(), 1);
+
+    let (status, _) = post("/api/server-admins/grant", r#"{"user_id":"42"}"#, &owner).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) =
+        owner_router_request(&f, "DELETE", "/api/server-admins/42", &grant_body, &owner).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "old grant ID cannot revoke new grant"
+    );
+    let (_, delegate) = post("/api/server-enrollments", "", &f.cookie).await;
+    assert_eq!(
+        delegate["guilds"][0]["id"], "10",
+        "a fenced server can be re-requested"
+    );
+    let new_grant = serde_json::json!({"grant_id": delegate["grant"]["grant_id"]}).to_string();
+    let (status, _) = post("/api/server-enrollments/10/request", &new_grant, &f.cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post("/api/server-enrollments/10/approve", &review_body, &owner).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "stale approval cannot unlock a new request"
+    );
+    let (_, pending) = post("/api/server-enrollments/pending", "", &owner).await;
+    let new_review =
+        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    let (status, _) = post("/api/server-enrollments/10/approve", &new_review, &owner).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post("/api/server-enrollments/10/finish", &new_review, &f.cookie).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "regrant can bind the explicitly reviewed live installation"
+    );
+
+    db::retire_guild_enrollment(&f.app.db, 10, joined)
+        .await
+        .unwrap();
+    db::enroll_guild(&f.app.db, 10, joined + 1).await.unwrap();
+    let (status, _) = post("/api/server-enrollments/10/finish", &new_review, &f.cookie).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "rejoin requires a new approval"
+    );
+    let (status, _) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn server_admin_enrollment_approves_direct_joins_without_reinstalling() {
+    let f = Fixture::new(false).await;
+    let post = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    let observed = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
+    let (status, denied) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let (status, denied) = post("/api/guilds/10/deletions", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["code"], "server_admin_access_denied");
+    let (_, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(me["needs_server_approval"], true);
+    assert!(
+        !me["guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|guild| guild["id"] == "10")
+    );
+
+    db::grant_server_admin(&f.app.db, 42).await.unwrap();
+    let (_, available) = post("/api/server-enrollments", "").await;
+    assert!(
+        available["guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|guild| guild["id"] == "10")
+    );
+    let grant = serde_json::json!({"grant_id": available["grant"]["grant_id"]}).to_string();
+    let (status, body) = post("/api/server-enrollments/10/request", &grant).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post("/api/server-enrollments/20/request", &grant).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "server_admin_limit");
+
+    let requests = db::pending_server_enrollments(&f.app.db).await.unwrap();
+    let request_id = requests[0].request_id.clone();
+    db::approve_server_enrollment(&f.app.db, 10, request_id.clone(), 200)
+        .await
+        .unwrap();
+    let (_, approved) = post("/api/server-enrollments", "").await;
+    assert_eq!(approved["requests"][0]["status"], "approved");
+    assert_eq!(approved["requests"][0]["needs_install"], false);
+
+    db::retire_guild_enrollment(&f.app.db, 10, observed.joined_at_ns)
+        .await
+        .unwrap();
+    let replacement = db::enroll_guild(&f.app.db, 10, 101).await.unwrap().unwrap();
+    let review = serde_json::json!({"request_id": request_id}).to_string();
+    let (status, old_finish) = post("/api/server-enrollments/10/finish", &review).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{old_finish}");
+    assert_eq!(old_finish["code"], "server_admin_changed");
+    let (_, ended) = post("/api/server-enrollments", "").await;
+    assert_eq!(ended["requests"][0]["status"], "ended");
+    let (status, new_request) = post("/api/server-enrollments/10/request", &grant).await;
+    assert_eq!(status, StatusCode::OK, "{new_request}");
+    assert_eq!(
+        new_request["changed"], true,
+        "replace the existing reservation despite the one-server cap"
+    );
+
+    let requests = db::pending_server_enrollments(&f.app.db).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_ne!(requests[0].request_id, request_id);
+    let request_id = requests[0].request_id.clone();
+    db::approve_server_enrollment(&f.app.db, 10, request_id.clone(), 201)
+        .await
+        .unwrap();
+    let (_, approved) = post("/api/server-enrollments", "").await;
+    assert_eq!(approved["requests"][0]["needs_install"], false);
+    let review = serde_json::json!({"request_id": request_id}).to_string();
+    let (status, finished) = post("/api/server-enrollments/10/finish", &review).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["enrollment_id"], replacement.id);
+}
+
+#[tokio::test]
+async fn server_admin_enrollment_quota_serializes_competing_requests() {
+    let f = Fixture::new(false).await;
+    db::enroll_guild(&f.app.db, 10, 100).await.unwrap();
+    db::grant_server_admin(&f.app.db, 42).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.app.db, 42).await.unwrap();
+    let (a, b) = tokio::join!(
+        db::request_server_enrollment(&f.app.db, 42, grant.grant_id.clone(), 10, "First".into()),
+        db::request_server_enrollment(&f.app.db, 42, grant.grant_id, 20, "Second".into())
+    );
+    let (success, refused) = if a.is_ok() { (a, b) } else { (b, a) };
+    assert!(success.unwrap());
+    assert_eq!(
+        refused.unwrap_err().downcast_ref::<db::ServerAdminError>(),
+        Some(&db::ServerAdminError::Limit)
+    );
+    let (_, requests) = db::server_admin_enrollments(&f.app.db, 42).await.unwrap();
+    assert_eq!(requests.len(), 1);
+}
+
 fn fresh_request_key(label: &str) -> String {
     format!("{}_{}", chrono::Utc::now().timestamp(), label)
 }
@@ -10652,7 +10935,9 @@ async fn owner_leave_is_bound_to_the_membership_the_directory_showed() {
     db::retire_guild_enrollment(&f.app.db, 55, 100)
         .await
         .unwrap();
-    db::enroll_guild(&f.app.db, 55, 200).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 55, 200)
+        .await
+        .unwrap();
     let current = db::guild_enrollment(&f.app.db, 55).await.unwrap().unwrap();
     assert_ne!(current.id, shown);
     let (status, stale) =
@@ -12146,7 +12431,9 @@ async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membersh
     db::retire_guild_enrollment(&f.app.db, 10, 100)
         .await
         .unwrap();
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let (status, fresh) = f
         .request("POST", "/api/guilds/10/analytics?days=7", "")
         .await;
@@ -12354,7 +12641,9 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
     db::retire_guild_enrollment(&f.app.db, 10, 100)
         .await
         .unwrap();
-    db::enroll_guild(&f.app.db, 10, 101).await.unwrap();
+    db::enroll_test_dashboard_guild(&f.app.db, 10, 101)
+        .await
+        .unwrap();
     let replacement = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
     let (status, current) = tokio::time::timeout(
         std::time::Duration::from_secs(5),

@@ -14318,6 +14318,38 @@ const resourceTileValue = (h, label) => [...h.nodes.get('#content').querySelecto
 const ownerResourcePath = '/api/owner/resources?range=24h';
 const workspaceConfigPath = guild => `/api/guilds/${guild.id}/config`;
 const workspaceStatsPath = guild => `/api/guilds/${guild.id}/stats`;
+test('a granted admin can request enrollment before they have a workspace', async () => {
+  const guild = { id: '9007199254740995', name: 'Delegate community' };
+  let pending = false;
+  const h = harness(async (url, options) => {
+    assert.equal(options.method, 'POST');
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_enroll_server: true, is_bot_owner: false,
+    });
+    if (url === '/api/server-enrollments') return response({
+      grant: { grant_id: 'captured-grant' }, guilds: [guild],
+      requests: pending ? [{ guild_id: guild.id, guild_name: guild.name, status: 'pending', request_id: 'first' }] : [],
+    });
+    if (url === `/api/server-enrollments/${guild.id}/request`) {
+      assert.deepEqual(JSON.parse(options.body), { grant_id: 'captured-grant' });
+      pending = true;
+      return response({ changed: true });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Server enrollment');
+  assert.equal(h.nodes.get('#tabs [data-tab="servers"]'), null);
+  const select = content.querySelector('select');
+  select.value = guild.id;
+  await fire(select, 'change');
+  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
+  assert.match(content.textContent, /Delegate community.*Awaiting approval/);
+  assert.doesNotMatch(content.textContent, /Install in Discord/);
+});
+
 function restoreResourcesFixture(guilds, configRead, preview = false, identity = {}) {
   const calls = [];
   const user = { id: '123456789012345678' };

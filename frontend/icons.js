@@ -122,6 +122,7 @@ export const NAV_ICONS = {
   deletions: { icon: "trash", intent: "danger" },
   "owner-deletions": { icon: "trash", intent: "danger" },
   settings: { icon: "sliders", intent: "neutral" },
+  "server-enrollment": { icon: "server", intent: "info" },
   servers: { icon: "server", intent: "members" },
   usage: { icon: "database", intent: "neutral" },
   "platform-analytics": { icon: "bar-chart", intent: "analytics" },
