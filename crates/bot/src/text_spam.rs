@@ -1315,10 +1315,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn three_channels_match_and_same_channel_does_not() {
+    #[tokio::test(start_paused = true)]
+    async fn three_channels_match_and_same_channel_does_not() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         assert_eq!(
             d.admit(1, 2, post(1, 10, now, "spam"), (0, 0), &p, now, false),
@@ -1344,10 +1344,10 @@ mod tests {
             AdmitOutcome::Admitted
         );
     }
-    #[test]
-    fn unchanged_edit_does_not_refresh_and_changed_text_replaces() {
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_edit_does_not_refresh_and_changed_text_replaces() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
@@ -1491,10 +1491,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apply_admit_outcome_preserves_unchanged_and_rejects_stale() {
+    #[tokio::test(start_paused = true)]
+    async fn apply_admit_outcome_preserves_unchanged_and_rejects_stale() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
@@ -1529,9 +1529,9 @@ mod tests {
             .expect("matching report window")
     }
 
-    #[test]
-    fn only_retryable_report_outcomes_release_the_exact_window() {
-        let now = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn only_retryable_report_outcomes_release_the_exact_window() {
+        let now = tokio::time::Instant::now().into_std();
 
         let consumed = Detector::default();
         let consumed_window = reserve_report_window(&consumed, now);
@@ -1566,9 +1566,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stale_report_completion_cannot_release_a_newer_window() {
-        let now = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn stale_report_completion_cannot_release_a_newer_window() {
+        let now = tokio::time::Instant::now().into_std();
         let d = Detector::default();
         let stale = reserve_report_window(&d, now);
         let newer_until = now + Duration::from_secs(120);
@@ -1597,10 +1597,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn match_still_proving_rejects_invalidated_or_stale_messages() {
+    #[tokio::test(start_paused = true)]
+    async fn match_still_proving_rejects_invalidated_or_stale_messages() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         let token = (1, 2);
         for (id, channel) in [(10, 1), (11, 2)] {
@@ -1735,10 +1735,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extra_unrelated_text_does_not_block_an_exact_match() {
+    #[tokio::test(start_paused = true)]
+    async fn extra_unrelated_text_does_not_block_an_exact_match() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         assert_eq!(
             d.admit(1, 2, post(1, 10, now, "spam"), (0, 0), &p, now, false),
@@ -1756,10 +1756,10 @@ mod tests {
         assert_eq!(hit.unwrap().len(), 3);
     }
 
-    #[test]
-    fn expired_ids_cannot_reenter_after_retirement() {
+    #[tokio::test(start_paused = true)]
+    async fn expired_ids_cannot_reenter_after_retirement() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut p = policy();
         p.window_secs = 1;
         let early = now - Duration::from_secs(2);
@@ -1803,10 +1803,10 @@ mod tests {
         assert!(!may_admit(&rule, 1, 12, Some(&[]), false));
     }
 
-    #[test]
-    fn rejected_update_drops_indexed_post() {
+    #[tokio::test(start_paused = true)]
+    async fn rejected_update_drops_indexed_post() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
@@ -1821,10 +1821,10 @@ mod tests {
         assert!(!d.state.lock().index.contains_key(&(1, 10, 1)));
     }
 
-    #[test]
-    fn match_excerpts_cover_every_matched_post() {
+    #[tokio::test(start_paused = true)]
+    async fn match_excerpts_cover_every_matched_post() {
         let d = Detector::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let p = policy();
         assert_eq!(
             d.admit(1, 2, post(1, 10, now, "spam"), (0, 0), &p, now, false),
