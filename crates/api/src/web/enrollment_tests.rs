@@ -12758,7 +12758,8 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
     let f = Fixture::new(true).await;
     activate_guilds(&f, &[10, 20]).await;
     let id = "f".repeat(32);
-    let now = chrono::Utc::now().timestamp_millis();
+    // A fixed time well ahead, so the finished row is still retained when read.
+    let now = 4_102_444_800_000;
     // The first create reached only server 10, which has since finished.
     let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
