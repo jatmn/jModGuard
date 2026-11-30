@@ -7813,6 +7813,33 @@ test('allowed roles are picked per server, summarized, and kept by other edits',
   assert.equal(labelled(global, 'Only these roles') !== undefined, true);
 });
 
+test('allowed roles follow the Applies to scope chosen on a server page', async () => {
+  const { h, writes } = commandEditorHarness({ owner: true });
+  const greet = commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'hi' }] } }, { grant_roles: ['9007199254740993'] });
+  const record = { name: 'greet', scope: 'guild', effective: greet, guild_override: greet, global: null };
+  const chips = (root) => [...root.querySelectorAll('ul.picker-chips[aria-label="Also allow these roles"] .picker-chip-text')].map(textOf);
+
+  // Switching to Global hides the picker; switching back keeps the draft's roles.
+  let modal = await h.app.editCommand(record);
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  await chooseOption(labelled(modal, 'Applies to'), 'Global (all servers)');
+  assert.equal(labelled(modal, 'Also allow these roles'), undefined);
+  assert.doesNotMatch(commandSummary(modal), /allowed role/);
+  await chooseOption(labelled(modal, 'Applies to'), 'This server only');
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  assert.match(commandSummary(modal), /Mods and up or 1 allowed role/);
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes[0].body.scope, 'guild');
+  assert.deepEqual(writes[0].body.data.grant_roles, ['9007199254740993']);
+
+  // A global save sends no roles.
+  modal = await h.app.editCommand(record);
+  await chooseOption(labelled(modal, 'Applies to'), 'Global (all servers)');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes[1].body.scope, 'global');
+  assert.equal('grant_roles' in writes[1].body.data, false);
+});
+
 test('the command summary reads the form live in plain words', async () => {
   const { h } = commandEditorHarness();
   const modal = await h.app.editCommand({ name: 'ban', scope: 'global', effective: commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 1 } }, { usage: '!ban @user reason', response: 'Banned {target}', cooldown_secs: 5 }) });

@@ -7034,7 +7034,11 @@ function CommandEditor({ record: c }) {
   // shipped, and their permission never drops below the shipped level.
   const builtin = Boolean(c?.builtin);
   const fixed = builtin && state.guildId === "0";
-  const scopeSel = scopeSelect(scopeSelRef, undefined, undefined, !builtin);
+  // Granted roles belong to one server: a global destination saves none, and
+  // switching back to this server keeps the draft's roles.
+  const [scope, setScope] = useState("guild");
+  const globalTarget = state.guildId === "0" || scope === "global";
+  const scopeSel = scopeSelect(scopeSelRef, undefined, undefined, !builtin, undefined, (e) => setScope(e.target.value));
   const kind = data.behavior.kind;
   const isPlan = kind === "plan";
   const spec = COMMAND_BEHAVIORS[kind];
@@ -7125,7 +7129,7 @@ function CommandEditor({ record: c }) {
         ),
       ),
     ),
-    h(RuleSummary, { text: commandSummaryText(data, names) }),
+    h(RuleSummary, { text: commandSummaryText(globalTarget ? { ...data, grant_roles: [] } : data, names) }),
     fixed ? h("p", { className: "field-help" }, "Built-ins are changed one server at a time. Pick a server to edit this one.") : null,
     h(
       EditorSection,
@@ -7217,8 +7221,7 @@ function CommandEditor({ record: c }) {
             },
           }),
         ),
-        // Granted roles belong to one server; the global scope takes none.
-        state.guildId === "0"
+        globalTarget
           ? null
           : h(IdPicker, {
               kind: "role",
@@ -7284,7 +7287,7 @@ function CommandEditor({ record: c }) {
               .filter(Boolean);
             // The server omits empty allowed roles; an untouched save sends the same shape.
             const { grant_roles: grants, ...ungranted } = data;
-            const saved = grants.length ? data : ungranted;
+            const saved = grants.length && scopeSelRef.current.value !== "global" && state.guildId !== "0" ? data : ungranted;
             await reloadAfter(
               () =>
                 isNew
@@ -10656,10 +10659,11 @@ function scopeSelect(
   globalLabel = "Global (all servers)",
   allowGlobal = true,
   draftKey,
+  onChange,
 ) {
   return h(
     Select,
-    { ref, className: "select", draftKey, defaultValue: "guild" },
+    { ref, className: "select", draftKey, defaultValue: "guild", onChange },
     h("option", { value: "guild" }, guildLabel),
     allowGlobal && isBotOwner() && h("option", { value: "global" }, globalLabel),
   );
