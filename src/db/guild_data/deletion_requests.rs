@@ -831,7 +831,9 @@ impl GuildDataStore {
             .await
     }
 
-    /// The newest requests of one origin, excluding expired rows.
+    /// Requests of one origin, excluding expired rows: every unfinished request
+    /// first, newest first, then completed ones, so work that needs a retry is
+    /// never pushed out by completed requests.
     pub async fn deletion_requests(
         &self,
         scope: GuildDataScope,
@@ -848,7 +850,7 @@ impl GuildDataStore {
                     "SELECT {REQUEST_COLUMNS} FROM guild_deletion_requests
                      WHERE guild_id=?1 AND enrollment_id=?2 AND origin=?3
                        AND (expires_at_ms IS NULL OR expires_at_ms>?4)
-                     ORDER BY created_at_ms DESC, request_id LIMIT ?5"
+                     ORDER BY state='complete', created_at_ms DESC, request_id LIMIT ?5"
                 ))?;
                 let rows = stmt.query_map(
                     params![

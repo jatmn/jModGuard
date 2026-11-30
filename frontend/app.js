@@ -10088,7 +10088,8 @@ function tabSettings() {
 
 const ACCESS_LEVELS = [
   ["dashboard", "Dashboard"],
-  ["settings", "Dashboard and settings"],
+  ["moderator", "Dashboard and deletion requests"],
+  ["settings", "Dashboard, deletion requests and settings"],
 ];
 
 function accessRoleRows(roles) {

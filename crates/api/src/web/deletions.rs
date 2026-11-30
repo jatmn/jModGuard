@@ -367,12 +367,25 @@ async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
 
 /// The outcome for one hosted server. Errors name the step, never the requester.
 fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
+    let guild_id = enrollment.guild_id.to_string();
     match outcome {
-        Ok(value) => json!({ "guild_id": enrollment.guild_id.to_string(), "ok": value }),
-        Err(error) => json!({
-            "guild_id": enrollment.guild_id.to_string(),
-            "error": format!("{:#}", error.0),
-        }),
+        Ok(value) => json!({ "guild_id": guild_id, "ok": value }),
+        Err(error) => {
+            let mut body = json!({ "guild_id": guild_id, "error": format!("{:#}", error.0) });
+            if let Some(deletion) = error.0.downcast_ref::<DeletionError>() {
+                body["code"] = json!(match deletion {
+                    DeletionError::Invalid => "deletion_invalid",
+                    DeletionError::NotFound => "deletion_not_found",
+                    DeletionError::State => "deletion_state",
+                    DeletionError::Conflict => "deletion_conflict",
+                    DeletionError::Duplicate(_) => "deletion_duplicate",
+                });
+                if let DeletionError::Duplicate(existing) = deletion {
+                    body["request_id"] = json!(existing.as_str());
+                }
+            }
+            body
+        }
     }
 }
 
@@ -386,7 +399,9 @@ pub async fn owner_list(
     let now = now_ms();
     let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
     let mut unavailable = Vec::new();
-    for enrollment in hosted(&app).await? {
+    let hosted = hosted(&app).await?;
+    let hosted_guilds: Vec<String> = hosted.iter().map(|e| e.guild_id.to_string()).collect();
+    for enrollment in hosted {
         let rows = match app.tenant.live(enrollment.clone()).await {
             Ok((store, scope)) => {
                 store
@@ -421,6 +436,7 @@ pub async fn owner_list(
         .collect();
     Ok(Json(json!({
         "requests": requests,
+        "hosted_guilds": hosted_guilds,
         "unavailable_guilds": unavailable,
         "retention": retention(),
     })))
@@ -437,8 +453,25 @@ pub async fn owner_create(
     let actor = owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
+    let hosted = hosted(&app).await?;
+    // One request ID names one account everywhere. Check every reachable server
+    // before writing, so a partial earlier create cannot pair the ID with another
+    // account in the servers it missed.
+    for enrollment in &hosted {
+        if let Ok(Some(existing)) = read_request(
+            &app,
+            enrollment.clone(),
+            DeletionOrigin::Operator,
+            id.clone(),
+        )
+        .await
+            && existing.subject_id != Some(subject)
+        {
+            return Err(ApiError(DeletionError::Conflict.into()));
+        }
+    }
     let mut results = Vec::new();
-    for enrollment in hosted(&app).await? {
+    for enrollment in hosted {
         let outcome = create_in(
             &app,
             enrollment.clone(),

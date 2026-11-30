@@ -12664,6 +12664,20 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
 
+    assert_eq!(
+        list["hosted_guilds"],
+        serde_json::json!(["10", "20"]),
+        "{list}"
+    );
+    // The same request ID cannot be paired with another account.
+    let (status, conflict) = owner_request(
+        "PUT",
+        format!("/api/owner/deletions/{id}"),
+        r#"{"subject_id":"5353"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+
     let (status, cancelled) =
         owner_request("DELETE", format!("/api/owner/deletions/{id}"), "").await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
