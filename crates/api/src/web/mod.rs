@@ -4362,21 +4362,6 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_secure_follows_base_url() {
-        // Mirror router() policy: https base_url → Secure cookies.
-        assert!(
-            !"http://localhost:8080"
-                .to_ascii_lowercase()
-                .starts_with("https://")
-        );
-        assert!(
-            "https://bot.example.com"
-                .to_ascii_lowercase()
-                .starts_with("https://")
-        );
-    }
-
-    #[test]
     fn cors_same_site_none_requires_https_and_origins() {
         // Exercises the real helper used by router().
         assert_eq!(

@@ -119,6 +119,15 @@ impl Fixture {
         oauth_client_id: &str,
         token_transport: TokenTransport,
     ) -> Self {
+        let mut cfg = crate::config::ApiProcessConfig::default();
+        cfg.bot.owner_id = if operator { 42 } else { 99 };
+        cfg.web.oauth_client_id = oauth_client_id.into();
+        Self::with_api_config(cfg, token_transport).await
+    }
+    async fn with_api_config(
+        cfg: crate::config::ApiProcessConfig,
+        token_transport: TokenTransport,
+    ) -> Self {
         let discord = Arc::new(DiscordStub {
             guilds: std::sync::Mutex::new(vec![managed_guild(10), managed_guild(20)]),
             guild_responses: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -356,9 +365,6 @@ impl Fixture {
             rand::random::<u128>()
         ));
         let db = db::Db::open(&path, 2).unwrap();
-        let mut cfg = crate::config::ApiProcessConfig::default();
-        cfg.bot.owner_id = if operator { 42 } else { 99 };
-        cfg.web.oauth_client_id = oauth_client_id.into();
         let mut app = ApiState::new(cfg, db).unwrap();
         Arc::get_mut(&mut Arc::get_mut(&mut app).unwrap().oauth)
             .unwrap()
@@ -7611,6 +7617,75 @@ async fn oauth_callback_request(f: &Fixture, cookie: &str) -> Response {
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn login_and_callback_cookies_follow_the_public_cookie_policy() {
+    for (base_url, origins, secure, same_site) in [
+        ("http://localhost:8080", &[][..], None, SameSite::Lax),
+        (
+            "https://bot.example.com",
+            &[][..],
+            Some(true),
+            SameSite::Lax,
+        ),
+        (
+            "https://bot.example.com",
+            &["https://admin.example.com"][..],
+            Some(true),
+            SameSite::None,
+        ),
+        (
+            "https://bot.example.com",
+            &["*"][..],
+            Some(true),
+            SameSite::Lax,
+        ),
+    ] {
+        let mut cfg = crate::config::ApiProcessConfig::default();
+        cfg.web.oauth_client_id = "42".into();
+        cfg.web.base_url = base_url.into();
+        cfg.web.cors_origins = origins.iter().map(|origin| (*origin).into()).collect();
+        let f = Fixture::with_api_config(cfg, TokenTransport::Normal).await;
+        let login = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/login")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let callback = oauth_callback_request(&f, "").await;
+        for (response, names) in [
+            (&login, &[COOKIE_OAUTH_STATE, COOKIE_OAUTH_RETURN_TO][..]),
+            (&callback, &[SESSION_COOKIE_NAME][..]),
+        ] {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            for name in names {
+                let cookie = response
+                    .headers()
+                    .get_all(SET_COOKIE)
+                    .iter()
+                    .map(|header| Cookie::parse(header.to_str().unwrap()).unwrap())
+                    .find(|cookie| cookie.name() == *name)
+                    .unwrap_or_else(|| panic!("missing {name} cookie for {base_url}, {origins:?}"));
+                assert_eq!(cookie.secure(), secure, "{name}: {base_url}, {origins:?}");
+                assert_eq!(
+                    cookie.same_site(),
+                    Some(same_site),
+                    "{name}: {base_url}, {origins:?}"
+                );
+                assert_eq!(
+                    cookie.http_only(),
+                    Some(true),
+                    "{name}: {base_url}, {origins:?}"
+                );
+            }
+        }
+    }
 }
 
 async fn login_without_cached_discord_data(f: &mut Fixture) {
