@@ -652,6 +652,8 @@ mod tests {
         let mut guild = Guild::default();
         guild.id = GuildId::new(GUILD);
         guild.name = "Test Guild".into();
+        // The moderator owns the server, so the role hierarchy allows the target.
+        guild.owner_id = UserId::new(MOD);
         for (user_id, name) in [(MOD, "mod"), (TARGET, "target")] {
             let mut user = serenity::model::user::User::default();
             user.id = UserId::new(user_id);
@@ -809,6 +811,8 @@ mod tests {
         let mut guild = Guild::default();
         guild.id = GuildId::new(GUILD);
         guild.name = "Test Guild".into();
+        // The moderator owns the server, so the role hierarchy allows the target.
+        guild.owner_id = UserId::new(MOD);
         for (user_id, name) in [(MOD, "mod"), (TARGET, "target")] {
             let mut user = serenity::model::user::User::default();
             user.id = UserId::new(user_id);

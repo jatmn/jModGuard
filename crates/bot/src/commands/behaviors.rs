@@ -58,6 +58,80 @@ pub(crate) fn refuse_bot_target(
     Ok(())
 }
 
+fn command_refusal(env: &CmdEnv<'_>, template: &str) -> anyhow::Error {
+    anyhow!(jmodguard::templates::render_bounded(
+        template,
+        &std::collections::BTreeMap::from([("command".into(), env.cmd.name.clone())]),
+        2000,
+    ))
+}
+
+/// Discord's role hierarchy for ban, kick and timeout, as for queued bans:
+/// never the server owner, and a member's top role must be below the
+/// invoker's unless the invoker owns the server. Someone who is not in the
+/// server has no rank. Unreadable guild or member data refuses the command.
+pub(crate) async fn refuse_outranked_target(
+    env: &CmdEnv<'_>,
+    target: serenity::model::id::UserId,
+) -> Result<()> {
+    let cached = env
+        .ctx
+        .cache
+        .guild(env.guild_id)
+        .and_then(|guild| guild.members.get(&target).cloned());
+    let member = match cached {
+        Some(member) => member,
+        None => match env.ctx.http.get_member(env.guild_id, target).await {
+            Ok(member) => member,
+            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(r)))
+                if r.status_code.as_u16() == 404 && matches!(r.error.code, 10007 | 10013) =>
+            {
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    guild_id = env.guild_id.get(),
+                    user_id = target.get(),
+                    "role hierarchy check could not read the target: {error}"
+                );
+                return Err(command_refusal(
+                    env,
+                    jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
+                ));
+            }
+        },
+    };
+    let Some((owner_id, outranks)) = env.ctx.cache.guild(env.guild_id).map(|guild| {
+        (
+            guild.owner_id,
+            crate::action_worker::actor_outranks(
+                &guild.roles,
+                guild.owner_id,
+                &env.actor_member,
+                &member,
+            ),
+        )
+    }) else {
+        return Err(command_refusal(
+            env,
+            jmodguard::defaults::ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE,
+        ));
+    };
+    if member.user.id == owner_id {
+        return Err(command_refusal(
+            env,
+            jmodguard::defaults::CANNOT_MODERATE_OWNER_TEMPLATE,
+        ));
+    }
+    if !outranks {
+        return Err(command_refusal(
+            env,
+            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
+        ));
+    }
+    Ok(())
+}
+
 /// Sends the optional reason DM while the target can still receive guild DMs.
 async fn mod_reason_dm_if_requested(
     env: &CmdEnv<'_>,
@@ -147,6 +221,7 @@ pub(super) async fn run_with_userinfo_identity(
                 .guild(env.guild_id)
                 .and_then(|g| g.members.get(&target).cloned());
             refuse_bot_target(env, target)?;
+            refuse_outranked_target(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             let _ban_in_progress = crate::member_directory::begin_command_ban_in_progress(
                 env.app,
@@ -418,6 +493,7 @@ pub(super) async fn run_with_userinfo_identity(
             let (target, reason) = target_and_reason(env, default_reason).await?;
             let target_user = user_lookup(env, target).await?;
             refuse_bot_target(env, target)?;
+            refuse_outranked_target(env, target).await?;
             for step in [SoftbanStep::Ban, SoftbanStep::Unban] {
                 let (action, gateway_action) = step.actions();
                 refuse_fenced_discord_mutation(env).await?;
@@ -591,6 +667,7 @@ pub(super) async fn run_with_userinfo_identity(
                 .and_then(|g| g.members.get(&target).cloned())
                 .ok_or_else(|| anyhow!("target is not in this server"))?;
             refuse_bot_target(env, target)?;
+            refuse_outranked_target(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             lease_held(env)?;
             let dm_outcome = mod_reason_dm_if_requested(env, target, "kicked", &reason).await;
@@ -686,6 +763,7 @@ pub(super) async fn run_with_userinfo_identity(
                     .map_err(|_| ArgumentError::invalid("minutes", TIMEOUT_RANGE))?,
                 )
             };
+            refuse_outranked_target(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             lease_held(env)?;
             let raced = if let Some(until) = until {
@@ -2958,3 +3036,7 @@ mod softban_tests;
 #[cfg(test)]
 #[path = "ban_expiry_tests.rs"]
 mod ban_expiry_tests;
+
+#[cfg(test)]
+#[path = "rank_tests.rs"]
+mod rank_tests;

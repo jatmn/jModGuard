@@ -132,6 +132,8 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
         let cache = Arc::new(serenity::cache::Cache::new());
         let mut guild = Guild::default();
         guild.id = GuildId::new(10);
+        // The moderator owns the server, so the role hierarchy allows the target.
+        guild.owner_id = UserId::new(7);
         for (id, name) in [(7, "moderator"), (91, "target")] {
             let mut member = Member::default();
             member.guild_id = guild.id;

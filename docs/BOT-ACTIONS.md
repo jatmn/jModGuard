@@ -250,7 +250,9 @@ Members like an unban, then applies the ban command's refusals and Discord's rol
 hierarchy: never the server owner (`cannot_ban_owner`) or the bot (`cannot_ban_bot`), the
 bot must hold Ban Members (`bot_missing_ban_permission`), and a member whose highest role is
 not below the bot's (`target_role_not_below_bot`) or the requester's, unless the requester
-owns the server (`target_role_not_below_moderator`), is refused. Someone who is not in the
+owns the server (`target_role_not_below_moderator`), is refused. Ban, kick and timeout
+commands apply the same owner and moderator checks; see
+[Role hierarchy](COMMANDS.md#role-hierarchy). Someone who is not in the
 server is banned by ID; Discord's Unknown User is `unknown_user`, and an unreadable check is
 `ban_check_unavailable`. Like a ban command, a queued ban holds the user's ban slot from
 before these checks until its completion commits. It is refused (`ban_in_progress`) while

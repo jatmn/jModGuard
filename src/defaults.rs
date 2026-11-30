@@ -993,6 +993,18 @@ pub const MOD_REASON_DM_STATUS_UNCERTAIN: &str = "Reason DM delivery uncertain."
 /// User-facing error when kick/ban targets the bot itself.
 pub const CANNOT_MODERATE_BOT_TEMPLATE: &str = "Cannot moderate the bot with `{command}`.";
 
+/// User-facing error when ban, kick or timeout targets the server owner.
+pub const CANNOT_MODERATE_OWNER_TEMPLATE: &str =
+    "Cannot moderate the server owner with `{command}`.";
+
+/// User-facing error when the target's highest role is not below the caller's.
+pub const TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE: &str =
+    "Cannot use `{command}` on a member whose highest role is not below yours.";
+
+/// User-facing error when the role hierarchy for `{command}` cannot be read.
+pub const ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE: &str =
+    "Could not check the role hierarchy for `{command}`; nothing was changed. Try again.";
+
 /// Code defaults for [`crate::types::ACTIVITY_LOG_EVENTS`].
 ///
 /// These stay out of [`default_templates`] so startup does not insert new

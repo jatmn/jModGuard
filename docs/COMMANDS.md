@@ -100,6 +100,18 @@ Checked before a command runs; the *caller's* level decides access:
 Extra per-command restrictions: `roles` (must hold one of these role IDs) and
 `channels` (command only works in these channel IDs).
 
+### Role hierarchy
+
+`ban`, `softban`, `kick` and `timeout` (prefix and slash), and custom-command
+`timeout`, `kick` and `ban` steps, apply the same role hierarchy as
+[queued WebUI bans](BOT-ACTIONS.md#queued-bans), however the caller was allowed
+to use the command. They refuse the server owner, and a member whose highest
+role is not below the caller's, unless the caller owns the server. Equal roles
+are refused; roles at the same position rank the lower role ID higher, as in
+Discord. Someone who is not in the server can still be banned by ID. When the
+bot cannot read the server or the target's membership, the command is refused
+and nothing is changed. A custom command is refused before any of its steps run.
+
 ## Custom commands (action plans)
 
 The WebUI **Commands → New custom command** editor builds a command whose
@@ -116,7 +128,7 @@ be at least `mod`. Without a target, self-service steps use the caller.
 | `log` | emit a log event to its configured channel |
 | `add_role` / `remove_role` | grant/revoke a role on the target (or caller when omitted) |
 | `timeout` | timeout the required target |
-| `kick` / `ban` | kick/ban the required target (gated by the command's permission) |
+| `kick` / `ban` | kick/ban the required target (gated by the command's permission and the [role hierarchy](#role-hierarchy)) |
 | `delete_command_message` | delete the message that invoked the command |
 | `react` | add an emoji reaction to the invoking message |
 | `wait` | sleep N seconds before the next step |

@@ -80,6 +80,13 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
             "targeted action plans require the command permission to be mod or higher"
         ));
     }
+    // Timeout, kick and ban steps follow the built-in commands' role
+    // hierarchy. Refuse before any step runs.
+    if let Some(target) = target
+        && plan_requires_target(steps)
+    {
+        super::behaviors::refuse_outranked_target(env, target).await?;
+    }
     if let Some(target) = target {
         vars.insert("target_id".into(), target.to_string());
         vars.insert(
