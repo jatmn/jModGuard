@@ -372,6 +372,36 @@ async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
     Ok(db::list_active_guild_enrollments(&app.db).await?)
 }
 
+static OWNER_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Refuse to act on an operator request ID that names different accounts in
+/// different servers, however that came about, so verification, preview and
+/// confirmation never reach a mixed group.
+async fn refuse_mixed_accounts(
+    app: &ApiState,
+    hosted: &[GuildEnrollment],
+    id: &DeletionRequestId,
+) -> ApiResult<()> {
+    let mut seen = None;
+    for enrollment in hosted {
+        if let Ok(Some(request)) = read_request(
+            app,
+            enrollment.clone(),
+            DeletionOrigin::Operator,
+            id.clone(),
+        )
+        .await
+            && let Some(subject) = request.subject_id
+        {
+            if seen.is_some_and(|seen| seen != subject) {
+                return Err(ApiError(DeletionError::Conflict.into()));
+            }
+            seen = Some(subject);
+        }
+    }
+    Ok(())
+}
+
 /// The outcome for one hosted server. Errors name the step, never the requester.
 fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
     let guild_id = enrollment.guild_id.to_string();
@@ -478,6 +508,9 @@ pub async fn owner_create(
     let actor = owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
+    // Owner creates run one at a time, so two creates for the same request ID
+    // cannot both pass the check below before either writes.
+    let _serial = OWNER_CREATE.lock().await;
     let hosted = hosted(&app).await?;
     // One request ID names one account everywhere. Read every server before
     // writing; an unreadable server could hold the ID for another account, so
@@ -647,6 +680,9 @@ async fn owner_step(
         }
     };
     let hosted = hosted(app).await?;
+    if !matches!(step, DeletionStep::Cancel) {
+        refuse_mixed_accounts(app, &hosted, &id).await?;
+    }
     let mut results = Vec::new();
     // A selected server the bot left after the preview still gets an outcome.
     for guild in only.iter().flatten() {
@@ -691,8 +727,10 @@ pub async fn owner_preview(
 ) -> ApiResult<Json<Value>> {
     owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
+    let hosted = hosted(&app).await?;
+    refuse_mixed_accounts(&app, &hosted, &id).await?;
     let mut results = Vec::new();
-    for enrollment in hosted(&app).await? {
+    for enrollment in hosted {
         let outcome = preview_in(
             &app,
             enrollment.clone(),

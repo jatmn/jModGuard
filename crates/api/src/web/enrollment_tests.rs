@@ -13025,3 +13025,114 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
         "{retried}"
     );
 }
+
+#[tokio::test]
+async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
+    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "8".repeat(32);
+    // However it happened, the same ID names a different account per server.
+    for (guild, subject) in [(10, 4242), (20, 5353)] {
+        let enrollment = db::guild_enrollment(&f.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        store
+            .create_deletion_request(
+                scope,
+                DeletionOrigin::Operator,
+                DeletionRequestId::try_from(id.clone()).unwrap(),
+                subject,
+                1,
+                4_102_444_800_000,
+            )
+            .await
+            .unwrap();
+    }
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10","20"]}"#),
+        ("retry", ""),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{id}/{step}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{step}");
+    }
+    // Two concurrent creates for one fresh ID and different accounts: one wins.
+    let fresh = "7".repeat(32);
+    let put = |subject: &'static str| {
+        f.router.clone().oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{fresh}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"subject_id":"{subject}"}}"#)))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(put("4242"), put("5353"));
+    let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let mut subjects = std::collections::BTreeSet::new();
+    for guild in [10, 20] {
+        let enrollment = db::guild_enrollment(&f.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+        for row in store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+        {
+            if row.request_id.as_str() == fresh {
+                subjects.insert(row.subject_id);
+            }
+        }
+    }
+    assert_eq!(
+        subjects.len(),
+        1,
+        "one account per request ID: {subjects:?}"
+    );
+
+    // Cancelling the mixed request still works.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

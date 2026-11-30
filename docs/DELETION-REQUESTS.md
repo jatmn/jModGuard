@@ -32,7 +32,10 @@ confirmation names the servers whose preview the operator saw
 operator request writes nothing until every hosted server can be read, and
 the refusal (HTTP 503, `deletion_unreadable`, `written: false`) names each
 unreadable server and any readable server that already holds the request from
-an earlier attempt. Whether an unreadable server holds it is unknown. A server not yet assigned a guild
+an earlier attempt. Whether an unreadable server holds it is unknown. Owner
+creates run one at a time, and verifying, previewing, confirming or retrying an
+operator request ID that names different accounts in different servers is
+refused with `deletion_conflict`; such a request can only be cancelled. A server not yet assigned a guild
 store holds no requests, so it never blocks the others. A
 request ID stays bound to one account: recording it again for the same account
 fills servers an unfinished create missed, and an ID that has finished in any
