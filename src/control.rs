@@ -275,6 +275,14 @@ pub fn failure_reply(error: &anyhow::Error) -> ControlReply {
             message,
             code: Some(code.into()),
         };
+    } else if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref(),
+            Some(crate::tenant::TenantError::Unplaced)
+        )
+    }) {
+        // Owner deletion results name a server that has no guild store yet.
+        Some("guild_store_unplaced")
     } else {
         None
     };
@@ -297,6 +305,7 @@ pub fn failure_error(message: String, code: Option<&str>) -> anyhow::Error {
         Some("deletion_not_found") => DeletionError::NotFound.into(),
         Some("deletion_state") => DeletionError::State.into(),
         Some("deletion_conflict") => DeletionError::Conflict.into(),
+        Some("guild_store_unplaced") => crate::tenant::TenantError::Unplaced.into(),
         Some("deletion_duplicate") => match crate::db::guild_data::CaseId::try_from(message) {
             Ok(id) => DeletionError::Duplicate(id).into(),
             Err(_) => DeletionError::Conflict.into(),
@@ -748,6 +757,17 @@ mod tests {
                 .expect("typed deletion error");
             assert_eq!(format!("{restored:?}"), expected);
         }
+        let wrapped =
+            anyhow::Error::from(crate::tenant::TenantError::Unplaced).context("apply failed");
+        let ControlReply::Failed { message, code } = failure_reply(&wrapped) else {
+            panic!("expected a failure reply");
+        };
+        assert_eq!(code.as_deref(), Some("guild_store_unplaced"));
+        let restored = failure_error(message, code.as_deref());
+        assert!(matches!(
+            restored.downcast_ref(),
+            Some(crate::tenant::TenantError::Unplaced)
+        ));
     }
 
     #[test]
