@@ -14489,6 +14489,25 @@ test('Bot Resources shows both processes against their limits with activity and 
   assert.equal(page.querySelector('.br-chart svg').getAttribute('aria-label').includes('CPU'), true);
 });
 
+test('Bot Resources distinguishes history preparation failure and labels reused history stale', async () => {
+  for (const cached of [false, true]) {
+    const snapshot = resourceSnapshot({
+      history_status: 'preparation_failed',
+      ...(!cached && {
+        bot: { current: resourceCurrent(), history: null },
+        api: { current: resourceCurrent(), history: null },
+      }),
+    });
+    const h = ownerHarness(async () => response(snapshot));
+    h.app.navigate('resources');
+    await settle();
+    assert.equal(h.nodes.get('#resources-status').textContent, cached
+      ? 'History could not be prepared. Trends are from the last successful read (stale).'
+      : 'History could not be prepared. Current API values are live.');
+    assert.notEqual(resourceMetricValue(resourceCards(h)[1], 'CPU'), 'Unavailable');
+  }
+});
+
 test('Bot Resources says Unavailable for unread values and never shows them as zero', async () => {
   const snapshot = resourceSnapshot({
     history_status: 'unavailable',
