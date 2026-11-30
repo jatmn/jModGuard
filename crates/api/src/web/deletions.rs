@@ -516,20 +516,20 @@ pub async fn owner_create(
     }
     if !unreadable.is_empty() {
         // This attempt wrote nothing. The response names each unreadable
-        // server and any server that already holds the request from an
-        // earlier attempt.
+        // server, whose earlier writes are unknown, and each readable server
+        // that already holds the request from an earlier attempt.
         let names: Vec<&str> = unreadable
             .iter()
             .filter_map(|guild| guild["guild_id"].as_str())
             .collect();
         let error = if existing_in.is_empty() {
             format!(
-                "nothing was recorded; these servers could not be read: {}",
+                "this attempt recorded nothing; these servers could not be read, so whether they already hold the request is unknown: {}",
                 names.join(", ")
             )
         } else {
             format!(
-                "nothing new was recorded; the request already exists in servers {} and these servers could not be read: {}",
+                "this attempt recorded nothing; the request already exists in servers {}, and these servers could not be read, so whether they hold it is unknown: {}",
                 existing_in.join(", "),
                 names.join(", ")
             )

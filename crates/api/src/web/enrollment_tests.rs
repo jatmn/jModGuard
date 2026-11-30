@@ -12959,6 +12959,10 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
         refused["error"].as_str().unwrap().contains("20"),
         "{refused}"
     );
+    assert!(
+        refused["error"].as_str().unwrap().contains("unknown"),
+        "an unreadable server may already hold the request: {refused}"
+    );
     let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     assert!(
