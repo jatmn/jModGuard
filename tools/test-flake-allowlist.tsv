@@ -217,17 +217,7 @@ clock	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observa
 sleep	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 clock	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666
 sleep	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::apply_admit_outcome_preserves_unchanged_and_rejects_stale	1	#666
 clock	crates/bot/src/text_spam.rs	text_spam::tests::enforce_drops_a_match_invalidated_during_member_lookup	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::expired_ids_cannot_reenter_after_retirement	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::extra_unrelated_text_does_not_block_an_exact_match	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::match_excerpts_cover_every_matched_post	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::match_still_proving_rejects_invalidated_or_stale_messages	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::only_retryable_report_outcomes_release_the_exact_window	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::rejected_update_drops_indexed_post	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::stale_report_completion_cannot_release_a_newer_window	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::three_channels_match_and_same_channel_does_not	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::unchanged_edit_does_not_refresh_and_changed_text_replaces	1	#666
 sleep	crates/bot/tests/launcher_revision.rs	guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart	1	#666
 clock	crates/bot/tests/launcher_revision.rs	revision_seven_launcher_child_starts_and_claims_the_lease	1	#666
 sleep	crates/bot/tests/launcher_revision.rs	revision_seven_launcher_child_starts_and_claims_the_lease	1	#666
