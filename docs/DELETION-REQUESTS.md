@@ -29,7 +29,9 @@ The preview of what will change is available only after verification, so an
 entered ID alone never reveals whether an account has data. Operator
 confirmation names the servers whose preview the operator saw
 (`{"guilds": [...]}`), and only those servers are queued. Recording an
-operator request writes nothing until every hosted server can be read. A
+operator request writes nothing until every hosted server can be read, and
+the response names each unreadable server. A server not yet assigned a guild
+store holds no requests, so it never blocks the others. A
 request ID stays bound to one account: recording it again for the same account
 fills servers an unfinished create missed, and an ID that has finished in any
 server is closed, so a missed server needs a new request.

@@ -473,22 +473,42 @@ pub async fn owner_create(
     let hosted = hosted(&app).await?;
     // One request ID names one account everywhere. Read every server before
     // writing; an unreadable server could hold the ID for another account, so
-    // nothing is written until all can be read. A completed row no longer holds
-    // the Discord ID, so its request ID is closed: retrying with the same account
-    // fills servers an unfinished create missed, and a server missed by a request
-    // that has finished somewhere needs a new request.
+    // nothing is written until all can be read. A server not yet assigned a
+    // store holds no requests, so it never blocks; its own create reports it.
+    // A completed row no longer holds the Discord ID, so its request ID is
+    // closed: retrying with the same account fills servers an unfinished create
+    // missed, and a server missed by a request that has finished somewhere needs
+    // a new request.
+    let mut unreadable = Vec::new();
     for enrollment in &hosted {
-        if let Some(existing) = read_request(
+        match read_request(
             &app,
             enrollment.clone(),
             DeletionOrigin::Operator,
             id.clone(),
         )
-        .await?
-            && (existing.state == DeletionState::Complete || existing.subject_id != Some(subject))
+        .await
         {
-            return Err(ApiError(DeletionError::Conflict.into()));
+            Ok(Some(existing))
+                if existing.state == DeletionState::Complete
+                    || existing.subject_id != Some(subject) =>
+            {
+                return Err(ApiError(DeletionError::Conflict.into()));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.0.downcast_ref::<crate::tenant::TenantError>(),
+                    Some(crate::tenant::TenantError::Unplaced)
+                ) => {}
+            Err(error) => unreadable.push(per_guild(enrollment, Err(error))),
         }
+    }
+    if !unreadable.is_empty() {
+        // Nothing was written; each unreadable server is named.
+        return Ok(Json(
+            json!({ "request_id": id.as_str(), "guilds": unreadable }),
+        ));
     }
     let mut results = Vec::new();
     for enrollment in hosted {

@@ -12829,3 +12829,42 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
         "no row is written for another account"
     );
 }
+
+#[tokio::test]
+async fn an_unplaced_server_does_not_block_an_operator_request() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    // Server 20 is enrolled but has no guild store yet.
+    f.enroll(20).await;
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{}", "b".repeat(32)))
+                .header("cookie", &f.cookie)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let guilds = created["guilds"].as_array().unwrap();
+    let ok: Vec<_> = guilds.iter().filter(|g| g["ok"].is_object()).collect();
+    assert_eq!(ok.len(), 1, "{created}");
+    assert_eq!(ok[0]["guild_id"], "10", "{created}");
+    let failed: Vec<_> = guilds.iter().filter(|g| g["error"].is_string()).collect();
+    assert_eq!(failed.len(), 1, "{created}");
+    assert_eq!(failed[0]["guild_id"], "20", "{created}");
+}
