@@ -15223,7 +15223,7 @@ test('an owner request recovers a partial create under the same ID and reports t
   assert.equal(input().value, '', 'a finished create clears the form');
 
   // An unfinished request missing a server offers to record it under the same ID.
-  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: Date.now() - 60_000, result: {} } }];
+  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: fixtureClockEpoch() - 60_000, result: {} } }];
   await fire(button('Refresh'), 'click');
   await settle();
   assert.match(content(), /Not recorded in 1 server: 20\./);
