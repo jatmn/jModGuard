@@ -77,6 +77,7 @@ impl Drop for CoreTemplate {
 #[derive(Default)]
 struct Sink {
     messages: std::sync::Mutex<Vec<(ChannelId, serde_json::Value)>>,
+    sent: tokio::sync::Notify,
 }
 
 #[serenity::async_trait]
@@ -86,6 +87,7 @@ impl LogDelivery for Sink {
             .lock()
             .unwrap()
             .push((channel, serde_json::to_value(message)?));
+        self.sent.notify_one();
         Ok(())
     }
 }
@@ -1866,6 +1868,10 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
         .await
         .unwrap();
     f.app.invalidate_configs();
+    // Load the real route before pausing so time cannot advance while the
+    // unrelated database runtime is still loading the initial configuration.
+    f.app.configs.get(&f.app.db, 789).await.unwrap();
+    tokio::time::pause();
     let held = Arc::clone(&f.app.log_delivery_slots)
         .try_acquire_many_owned(4)
         .unwrap();
@@ -1890,16 +1896,28 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
         2,
         "only reports beyond the 128 waiting-report budget should drop"
     );
+    // With paused time, the timeout elapses once the spawned workers are
+    // waiting on the held slots.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), sink.sent.notified())
+            .await
+            .is_err()
+    );
     drop(held);
     tokio::time::timeout(Duration::from_secs(5), async {
         while sink.messages.lock().unwrap().len() < 128 {
-            tokio::task::yield_now().await;
+            sink.sent.notified().await;
         }
     })
     .await
     .expect("queued reports should send when delivery slots free");
     let sent = sink.messages.lock().unwrap();
     assert_eq!(sent.len(), 128);
+    assert_eq!(
+        f.app.log_delivery_failures.load(Ordering::Relaxed),
+        2,
+        "releasing delivery slots should not drop any queued reports"
+    );
     assert!(
         sent.iter()
             .all(|(channel, body)| *channel == ChannelId::new(901)
