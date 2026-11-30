@@ -3476,15 +3476,49 @@ mod tests {
 
     #[tokio::test]
     async fn primary_dispatch_poll_refreshes_after_unchanged_replica_observation() {
+        let probe = Arc::new(db::StartupProbe::default());
+        let _probe = db::enter_startup_probe(Some(Arc::clone(&probe)));
         let (directory, db) = config_flight_database();
         let writer = Db::open(&directory.join("core.db"), 2).unwrap();
-        let app = BotState::new(BotProcessConfig::default(), db).unwrap();
         let guild = 42;
+        let mut rule = db::get_rule(&writer, 0, "invite").await.unwrap().unwrap();
+        rule.enabled = true;
+        rule.dry_run = false;
+        db::upsert_rule(&writer, guild as i64, "invite", &rule)
+            .await
+            .unwrap();
+
+        let app = BotState::new(BotProcessConfig::default(), db).unwrap();
         let admitted = app.configs.get(&app.db, guild).await.unwrap();
+        let recheck = || {
+            crate::automod::recheck_live_rule(
+                &app,
+                guild,
+                "invite",
+                &admitted.rules["invite"],
+                |_| true,
+            )
+        };
+        let primary_version_statements = || {
+            probe
+                .primary_labels()
+                .iter()
+                .filter(|label| label.starts_with("db/bootstrap:"))
+                .map(|label| probe.primary_statements(label))
+                .sum::<u64>()
+        };
+
+        // With unchanged metadata, a replica poll has no reason to fall back to the primary.
+        let before = primary_version_statements();
+        assert!(recheck().await);
+        assert!(
+            primary_version_statements() > before,
+            "dispatch must read the primary version even when the cached version is unchanged"
+        );
+
         let stale = db::get_version_state(&app.db).await.unwrap();
-        let mut edited = admitted.rules["invite"].clone();
-        edited.enabled = !edited.enabled;
-        db::upsert_rule(&writer, guild as i64, "invite", &edited)
+        rule.enabled = false;
+        db::upsert_rule(&writer, guild as i64, "invite", &rule)
             .await
             .unwrap();
 
@@ -3500,19 +3534,10 @@ mod tests {
             &app.configs.last_known(guild).unwrap()
         ));
 
-        assert!(
-            !crate::automod::recheck_live_rule(
-                &app,
-                guild,
-                "invite",
-                &admitted.rules["invite"],
-                |_| true
-            )
-            .await
-        );
+        assert!(!recheck().await);
         let current = app.configs.get(&app.db, guild).await.unwrap();
         assert!(current.durable_version > admitted.durable_version);
-        assert_eq!(current.rules["invite"].enabled, edited.enabled);
+        assert!(!current.rules["invite"].enabled);
 
         drop((app, writer));
         std::fs::remove_dir_all(directory).unwrap();
