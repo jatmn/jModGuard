@@ -1790,12 +1790,28 @@ function bunnyUsd(amount) {
   return `$${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function BunnyCostHistory({ history, services }) {
-  const max = Math.max(0, ...history.map((month) =>
-    services.reduce((total, [key]) => total + (month[key]?.usd ?? 0), 0)));
+function BunnyCostHistory({ history, services, configured }) {
+  const rows = history.map((month) => {
+    const parts = services.map(([key, label, tone]) => {
+      const cost = month[key];
+      const value = cost?.egress_rate_unknown ? null : cost?.usd;
+      return {
+        key, label, tone, value,
+        partial: cost?.partial || (key === "magic_containers" && Number.isFinite(value)),
+        display: cost?.egress_rate_unknown ? "Unknown egress rate" : bunnyUsd(value),
+      };
+    });
+    return {
+      month: month.month,
+      parts,
+      subtotal: sumBunnyEstimates(parts.map((part) => part.value)),
+      unknown: configured.some(([key]) => month[key]?.egress_rate_unknown || !Number.isFinite(month[key]?.usd)),
+    };
+  });
+  const max = Math.max(0, ...rows.map((row) => row.subtotal).filter(Number.isFinite)) || 1;
   return h("div", null,
     h("h4", { id: "resources-bunny-history", className: "du-metric-label" }, "Past months (UTC)"),
-    history.length === 0
+    rows.length === 0
       ? h("p", { className: "an-note muted" }, "No saved months yet.")
       : h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
         h("table", { className: "table table-sm" },
@@ -1803,29 +1819,21 @@ function BunnyCostHistory({ history, services }) {
             ...["Month", "Subtotal of known estimates", ...services.map(([, label]) => label)].map((label) =>
               h("th", { key: label, scope: "col" }, label)),
           )),
-          h("tbody", null, ...history.map((month) => {
-            const parts = services.map(([key, label, tone]) => {
-              const cost = month[key];
-              return {
-                key, label, tone, value: cost?.usd,
-                partial: cost?.partial || (key === "magic_containers" && Number.isFinite(cost?.usd)),
-                display: cost?.egress_rate_unknown ? "Unknown egress rate" : bunnyUsd(cost?.usd),
-              };
-            });
-            return h("tr", { key: month.month },
-              h("th", { scope: "row" }, month.month),
+          h("tbody", null, ...rows.map(({ month, parts, subtotal, unknown }) =>
+            h("tr", { key: month },
+              h("th", { scope: "row" }, month),
               h("td", null,
                 h(ShareBar, {
-                  parts, total: max || 1,
+                  parts, total: max, unknown,
                   summary: parts.map((part) => `${part.label} ${part.display}${part.partial ? " (partial)" : ""}`).join(", "),
                 }),
-                bunnyUsd(sumBunnyEstimates(parts.map((part) => part.value))),
+                bunnyUsd(subtotal),
               ),
               ...parts.map((part) => h("td", { key: part.key },
                 part.display, part.partial ? " (partial)" : "",
               )),
-            );
-          })),
+            ),
+          )),
         ),
       ),
   );
@@ -1838,6 +1846,7 @@ function sumBunnyEstimates(amounts) {
 
 function bunnyRefreshStatus(service) {
   if (service?.status === "available") return null;
+  if (service?.status === "partial") return "Some configured figures are unavailable";
   return service?.last_updated_secs ? "Not available · last successful figures shown" : "Not available";
 }
 
@@ -1888,6 +1897,14 @@ function BunnyCdnPanel({ provider }) {
 }
 
 function BunnyCostPanel({ provider }) {
+  if (provider.status === "unavailable") {
+    const messages = {
+      invalid_collector_configuration: "Check the scoped statistics keys and resource IDs, then restart the API.",
+      collector_start_failed: "The Bunny statistics collector could not start. Check the API logs.",
+    };
+    const message = messages[provider.reason] ?? "Bunny statistics could not be read. Check the API logs.";
+    return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("p", { className: "an-note muted" }, message));
+  }
   const breakdown = provider.magic_breakdown;
   const cpu = provider.magic_cpu_hourly_averages;
   const cpuSampleTime = formatInstant(Date.parse(cpu?.sampled_at ?? ""));
@@ -1952,7 +1969,7 @@ function BunnyCostPanel({ provider }) {
     ),
     h("p", { className: "an-note muted" }, "Database uses Bunny’s free public-preview rate. Storage assumes one Standard region. Magic Containers egress uses Bunny’s regional rates. An unknown egress rate leaves the usage total unavailable. Volume estimates use the reported allocation because volume chart units are unverified. Estimates exclude Bunny’s $1 monthly account minimum."),
     hasCdn && h("p", { className: "an-note muted" }, "When Standard Network pricing is configured, CDN estimates use the lowest rate of $0.01 per GB. The projection assumes the current usage rate continues."),
-    h(BunnyCostHistory, { history: provider.history ?? [], services }),
+    h(BunnyCostHistory, { history: provider.history ?? [], services, configured }),
   ));
 }
 
@@ -2019,7 +2036,7 @@ function BotResources() {
     note,
     !snapshot && !result.error && h("p", { className: "muted", role: "status", "aria-busy": "true" }, "Loading Bot Resources…"),
     snapshot && h(MemoryBillingPanel, { snapshot, nowMs }),
-    snapshot?.provider?.status === "configured" && h(BunnyCostPanel, { provider: snapshot.provider }),
+    ["configured", "unavailable"].includes(snapshot?.provider?.status) && h(BunnyCostPanel, { provider: snapshot.provider }),
     snapshot?.provider?.cdn?.configured_resources > 0 && h(BunnyCdnPanel, { provider: snapshot.provider }),
     snapshot &&
       h(

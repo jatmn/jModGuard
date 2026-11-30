@@ -281,7 +281,7 @@ async fn resources_compare_stored_and_live_scopes_without_exposing_identity() {
                 history_status,
                 &status(scopes),
                 &estimate,
-                None,
+                Provider::default(),
             ))
             .await;
             assert_eq!(
@@ -370,7 +370,7 @@ async fn paired_peak_at(f: &Fixture, range: ResourceRange, now_secs: i64) -> Val
         status,
         &ProcessStatus::default(),
         &HostingEstimateConfig::default(),
-        None,
+        Provider::default(),
     ))
     .await["combined_memory_peak"]
         .clone()
@@ -460,7 +460,7 @@ async fn failed_refresh_keeps_complete_paired_coverage_from_the_cached_snapshot(
             status,
             &ProcessStatus::default(),
             &HostingEstimateConfig::default(),
-            None,
+            Provider::default(),
         ))
         .await;
         assert_eq!(value["history_status"], "stale");
@@ -592,7 +592,7 @@ async fn unavailable_history_still_returns_live_api_values() {
         "unavailable",
         &api,
         &HostingEstimateConfig::default(),
-        None,
+        Provider::default(),
     ))
     .await;
     assert_eq!(value["history_status"], "unavailable");
@@ -607,13 +607,34 @@ async fn unavailable_history_still_returns_live_api_values() {
 }
 
 #[tokio::test]
-async fn owner_response_reports_orphaned_bunny_settings_as_not_configured() {
+async fn owner_response_reports_missing_keys_and_incomplete_bunny_configuration() {
     let f = fixture();
-    for (variable, value) in [
-        ("JMODGUARD_BUNNY_MC_APP_ID", "placeholder-app"),
-        ("JMODGUARD_BUNNY_MC_STATS_KEY", "placeholder-stats-key"),
-        ("JMODGUARD_BUNNY_CDN_STATS_KEY", "placeholder-cdn-key"),
-        ("JMODGUARD_BUNNY_PULL_ZONE_ID", "000042"),
+    for (variable, value, status, reason) in [
+        ("", "", "not_configured", "no_scoped_read_only_key"),
+        (
+            "JMODGUARD_BUNNY_MC_APP_ID",
+            "placeholder-app",
+            "not_configured",
+            "no_scoped_read_only_key",
+        ),
+        (
+            "JMODGUARD_BUNNY_MC_STATS_KEY",
+            "placeholder-stats-key",
+            "unavailable",
+            "invalid_collector_configuration",
+        ),
+        (
+            "JMODGUARD_BUNNY_CDN_STATS_KEY",
+            "placeholder-cdn-key",
+            "unavailable",
+            "invalid_collector_configuration",
+        ),
+        (
+            "JMODGUARD_BUNNY_PULL_ZONE_ID",
+            "000042",
+            "not_configured",
+            "no_scoped_read_only_key",
+        ),
     ] {
         f.app
             .bunny_costs
@@ -627,7 +648,7 @@ async fn owner_response_reports_orphaned_bunny_settings_as_not_configured() {
         .await;
         assert_eq!(
             body["provider"],
-            json!({"status": "not_configured", "reason": "no_scoped_read_only_key"}),
+            json!({"status": status, "reason": reason}),
             "{variable}"
         );
     }
@@ -695,7 +716,7 @@ async fn cached_history_reuses_payload_and_refreshes_on_expiry_or_bucket_change(
             status,
             &api,
             &HostingEstimateConfig::default(),
-            None,
+            Provider::default(),
         ))
         .await;
         assert_eq!(value["history_status"], "available");

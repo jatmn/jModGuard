@@ -14593,6 +14593,41 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.equal(section(), null);
 });
 
+test('Bot Resources marks unknown Bunny costs in history bars and explains collector failures', async () => {
+  let provider = {
+    status: 'configured', month: '2026-11',
+    magic_containers: { configured_resources: 1 },
+    database: { configured_resources: 1 },
+    history: [
+      { month: '2026-07', magic_containers: { usd: 2 }, database: { usd: 0 } },
+      { month: '2026-08', magic_containers: { usd: null, egress_rate_unknown: true }, database: { usd: 1 } },
+      { month: '2026-09', magic_containers: { usd: null, egress_rate_unknown: true }, database: null },
+      { month: '2026-10', magic_containers: { usd: 0 }, database: { usd: 0 } },
+    ],
+  };
+  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
+  h.app.navigate('resources');
+  await settle();
+  const section = () => h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
+  const bars = [...section().querySelectorAll('.du-share')];
+  assert.deepEqual(bars.map(bar => bar.classList.contains('du-share-unknown')), [false, true, true, false]);
+  assert.deepEqual(bars.map(bar => [...bar.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width))),
+    [[100], [50], [], []]);
+  assert.match(bars[1].getAttribute('aria-label'), /Magic Containers Unknown egress rate, Database \$1\.00/);
+  assert.match(textOf(bars[2].closest('td')), /Not available/);
+  assert.match(textOf(bars[3].closest('td')), /\$0\.00/);
+
+  for (const [reason, message] of [
+    ['invalid_collector_configuration', /Check the scoped statistics keys and resource IDs/],
+    ['collector_start_failed', /could not start. Check the API logs/],
+  ]) {
+    provider = { status: 'unavailable', reason };
+    await fire(h.nodes.get('#refresh-resources'), 'click');
+    assert.match(textOf(section()), message);
+    assert.equal(section().querySelector('table'), null);
+  }
+});
+
 test('Bot Resources renders scoped CDN usage and includes its estimates in current and historical totals', async () => {
   const provider = {
     status: 'configured', month: '2026-11',
