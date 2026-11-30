@@ -110,11 +110,9 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
             serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
         cache.update(&mut event);
         let ctx = mod_reason_dm::fixture_context_for_dm_order_test(http, cache).await;
-        let path = std::env::temp_dir().join(format!("purge_{:032x}.db", rand::random::<u128>()));
-        let app = Arc::new(
-            crate::state::BotState::new(Default::default(), db::Db::open(&path, 2).unwrap())
-                .unwrap(),
-        );
+        // Removes the core and guild-store files on success and on unwind.
+        let fixture = crate::commands::tests::CommandTestFixture::new();
+        let app = &fixture.app;
         app.activation.mark_lock_held(true);
         let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
         app.tenant.activate(enrollment).await.unwrap();
@@ -123,7 +121,7 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
         let command = config.commands.get("purge").expect("purge is shipped");
         let count = page.len().to_string();
         let env = CmdEnv::new(
-            &app,
+            app,
             &ctx,
             command,
             GuildId::new(10),
@@ -138,6 +136,12 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
         server.abort();
         let _ = server.await;
         let requests = requests.lock().unwrap().clone();
+        // Purge lists one page; it never fetches older messages to replace pinned ones.
+        assert_eq!(
+            requests.iter().filter(|r| r.starts_with("GET ")).count(),
+            1,
+            "one message listing for {page:?}"
+        );
         assert!(
             requests[0].starts_with("GET /api/v10/channels/1/messages?")
                 && requests[0]
@@ -170,9 +174,5 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
             None => assert!(deletes.is_empty(), "no delete for an all-pinned page"),
         }
         assert_eq!(outcome.vars["count"], unpinned.to_string());
-        drop(config);
-        drop(app);
-        crate::tenant::remove_sidecars(&path);
-        std::fs::remove_file(path).unwrap();
     }
 }
