@@ -1644,8 +1644,8 @@ pub(crate) async fn recheck_live_rule(
     checked_rule: &RuleDef,
     extra_admission: impl FnOnce(&CachedGuildConfig) -> bool,
 ) -> bool {
-    // A save on another connection does not advance this process's cache floor.
-    if app.poll_config_version().await.is_err() {
+    // A separate writer can commit while the replica still reports the old rule.
+    if app.poll_primary_config_version().await.is_err() {
         return false;
     }
     let write_generation = app.db.config_write_generation();

@@ -2151,6 +2151,22 @@ impl BotState {
         Ok(self.check_versions(false).await?.0)
     }
 
+    /// Checks the primary immediately before dispatch, even when the replica
+    /// could still report the last version this process observed.
+    pub(crate) async fn poll_primary_config_version(&self) -> Result<bool> {
+        let _version_reconcile = self.version_reconcile_lock.lock().await;
+        let write_generation = self.db.config_write_generation();
+        let previous_config = self.last_config_version.load(Ordering::SeqCst);
+        let floor = self.db.required_config_version();
+        let primary = db::get_primary_versions(&self.db).await?;
+        if !self.config_version_changed(&primary, previous_config, floor) {
+            return Ok(false);
+        }
+        Ok(self
+            .reconcile_primary_versions(primary, previous_config.max(floor), write_generation)
+            .0)
+    }
+
     /// Loads the pending slash version without acknowledging Discord sync.
     pub async fn pending_slash_registry_version(&self) -> Result<Option<u64>> {
         if self.slash_unauthorized.load(Ordering::SeqCst) {
@@ -2176,6 +2192,17 @@ impl BotState {
             .await
     }
 
+    fn config_version_changed(
+        &self,
+        observed: &db::VersionState,
+        previous_config: u64,
+        floor: u64,
+    ) -> bool {
+        observed.config_revision != *self.last_config_revision.lock()
+            || observed.config != previous_config
+            || observed.config < floor
+    }
+
     async fn reconcile_version_observation(
         &self,
         check_slash: bool,
@@ -2184,9 +2211,7 @@ impl BotState {
         let previous_config = self.last_config_version.load(Ordering::SeqCst);
         let floor = self.db.required_config_version();
         let check_slash = check_slash && !self.slash_unauthorized.load(Ordering::SeqCst);
-        let config_changed = remote.config_revision != *self.last_config_revision.lock()
-            || remote.config != previous_config
-            || remote.config < floor;
+        let config_changed = self.config_version_changed(&remote, previous_config, floor);
         let slash_changed = check_slash
             && (remote.slash != self.last_slash_registry_version.load(Ordering::SeqCst)
                 || remote.slash_revision != *self.last_slash_registry_revision.lock());
@@ -3446,6 +3471,50 @@ mod tests {
         assert!(Arc::ptr_eq(&previous_caller, &parallel));
         assert!(cache.loads.active.lock().is_empty());
         drop((db, separate_pool));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_dispatch_poll_refreshes_after_unchanged_replica_observation() {
+        let (directory, db) = config_flight_database();
+        let writer = Db::open(&directory.join("core.db"), 2).unwrap();
+        let app = BotState::new(BotProcessConfig::default(), db).unwrap();
+        let guild = 42;
+        let admitted = app.configs.get(&app.db, guild).await.unwrap();
+        let stale = db::get_version_state(&app.db).await.unwrap();
+        let mut edited = admitted.rules["invite"].clone();
+        edited.enabled = !edited.enabled;
+        db::upsert_rule(&writer, guild as i64, "invite", &edited)
+            .await
+            .unwrap();
+
+        // The replica returns exactly what the bot previously observed.
+        assert_eq!(
+            app.reconcile_version_observation(false, stale)
+                .await
+                .unwrap(),
+            (false, None)
+        );
+        assert!(Arc::ptr_eq(
+            &admitted,
+            &app.configs.last_known(guild).unwrap()
+        ));
+
+        assert!(
+            !crate::automod::recheck_live_rule(
+                &app,
+                guild,
+                "invite",
+                &admitted.rules["invite"],
+                |_| true
+            )
+            .await
+        );
+        let current = app.configs.get(&app.db, guild).await.unwrap();
+        assert!(current.durable_version > admitted.durable_version);
+        assert_eq!(current.rules["invite"].enabled, edited.enabled);
+
+        drop((app, writer));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
