@@ -1737,16 +1737,19 @@ async fn api_me(
             } else {
                 role
             };
-            let access = access?;
-            // Display only; every Deletions route admits again.
-            let moderator = access >= GuildAccess::Moderator
+            // Display only; every Deletions route admits again. A Discord
+            // moderation permission alone lists the server for Deletions only.
+            let moderator = access.is_some_and(|access| access >= GuildAccess::Moderator)
                 || (g.moderation_permission() && enrolled.contains(&g.id));
+            if access.is_none() && !moderator {
+                return None;
+            }
             Some(serde_json::json!({
                 "id": g.id,
                 "name": g.name,
                 "icon": g.icon,
                 "manage": g.manage_permission(),
-                "access": access.as_str(),
+                "access": access.map_or("none", GuildAccess::as_str),
                 "can_ban_members": g.ban_members_permission(),
                 "can_delete_cases": g.administrator_permission(),
                 "can_handle_deletions": moderator,
@@ -3252,7 +3255,7 @@ mod tests {
         let html = public_legal_html(test_app(), "/privacy").await;
         assert!(!html.contains(".rs"));
         assert!(html.contains(
-            r##"Follow <a href="#operator-details">the operator’s deletion instructions</a>."##
+            r##"follow <a href="#operator-details">the operator’s deletion instructions</a>."##
         ));
         assert_eq!(
             html.matches(r#"<li class="legal-retention-card">"#).count(),
@@ -3311,7 +3314,7 @@ mod tests {
             app.clone(),
             "/privacy",
             "Privacy Policy",
-            "Request deletion or ask a privacy question",
+            "Request deletion or correction, or ask a privacy question",
             r#"href="/terms""#,
         )
         .await;

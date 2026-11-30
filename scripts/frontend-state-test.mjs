@@ -145,7 +145,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
     confirm, crypto: {randomUUID}, navigator: win.navigator,
   });
-  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
+  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
   app.state.me = { user: { id: '123456789012345678' } };
   app.state.guilds = [{ id: '987654321098765432', name: 'First' }, { id: '987654321098765433', name: 'Second' }];
   for (const guild of app.state.guilds) Object.assign(guild, { access: 'manage', can_ban_members: true, can_delete_cases: true });
@@ -156,7 +156,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     createRoot(container).render(React.createElement(Component, props));
     return container;
   }
-  for (const name of ['tabActions','tabBans','tabKnownBadImages','tabKnownSpam','tabMembers','tabCases','tabTemplates','tabLogChannels','tabDashboard','tabAnalytics','tabSettings','TabOwnerServers']) {
+  for (const name of ['tabActions','tabBans','tabKnownBadImages','tabKnownSpam','tabMembers','tabCases','tabTemplates','tabLogChannels','tabDashboard','tabAnalytics','tabSettings','TabOwnerServers','TabDeletions','TabOwnerDeletions']) {
     const Component = app[name];
     app[name] = () => mount(Component);
   }
@@ -10676,7 +10676,7 @@ test('configured bot owner can open the fleet workspace without a server selecti
   await h.app.init();
   await settle();
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'resources', 'usage', 'platform-analytics']);
+    ['servers', 'resources', 'usage', 'platform-analytics', 'owner-deletions']);
   assert.equal(h.nodes.get('#guild-select'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
@@ -12353,12 +12353,14 @@ test('Bot servers removal is a red leave icon', async () => {
 test('every sidebar item shows its colored SVG icon beside its unchanged label', () => {
   const labels = {
     dashboard: 'Dashboard', analytics: 'Analytics', cases: 'Cases', bans: 'Bans', members: 'Members',
-    actions: 'Bot actions', events: 'Audit Log', rules: 'Automod Rules', badwords: 'Badwords',
+    actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
     'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
     logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates', servers: 'Bot servers',
     resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
+    'owner-deletions': 'Deletions (all servers)',
   };
   const h = ownerHarness(async () => response({ servers: [] }));
+  h.app.state.guilds[0].can_handle_deletions = true;
   h.app.navigate('bans');
   const items = [...h.document.querySelectorAll('#tabs [data-tab]')];
   assert.deepEqual(items.map(item => item.getAttribute('data-tab')), Object.keys(labels));
@@ -12391,13 +12393,14 @@ test('sidebar groups pages as Overview, Moderation, Automod, Configuration and O
     return result;
   };
   const owner = ownerHarness(async () => new Promise(() => {}));
+  owner.app.state.guilds[0].can_handle_deletions = true;
   owner.app.navigate('dashboard');
   assert.deepEqual(groups(owner), [
     ['Overview', 'dashboard', 'analytics'],
-    ['Moderation', 'cases', 'bans', 'members', 'actions', 'events'],
+    ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
     ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
     ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Owner', 'servers', 'resources', 'usage', 'platform-analytics'],
+    ['Owner', 'servers', 'resources', 'usage', 'platform-analytics', 'owner-deletions'],
   ]);
   // Dashboard is already selected. Click it last so every button must change the tab.
   for (const tab of groups(owner).flatMap(([, ...tabs]) => tabs).reverse()) {
@@ -13461,7 +13464,7 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.navigate('dashboard');
   const labels = navLabels(owner);
-  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Bot Resources', 'Database Usage', 'Platform analytics']);
+  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
   nonOwner.app.navigate('dashboard');
@@ -14991,4 +14994,176 @@ test('Bot Resources updates freshness and billing without rerendering history on
   assert.deepEqual(costs(), Array(4).fill('Unavailable'));
   assert.equal(renders() - mountedRenders, 1, 'the stale transition leaves history untouched');
   assert.equal(reads, 1, 'clock and layout changes make no requests');
+});
+
+// #1060: moderators handle deletion requests; an ID alone is never enough.
+test('a moderation-only server opens Deletions and walks a request through verify, preview and confirm', async () => {
+  const subject = '4242424242424242';
+  let request = null;
+  const calls = [];
+  const h = harness(async (url, options) => {
+    const method = options.method || 'GET';
+    calls.push([method, url, options.headers['x-jmodguard-enrollment'] || null, options.body ? JSON.parse(options.body) : null]);
+    if (url.endsWith('/deletions') && method === 'POST') {
+      return response({ enrollment_id: 'membership', requests: request ? [request] : [], retention: { unconfirmed_days: 30, completed_days: 90 } });
+    }
+    const match = url.match(/\/deletions\/([0-9a-f]{32})(\/[a-z]+)?$/);
+    if (match && method === 'PUT') {
+      request = { request_id: match[1], state: 'verifying', subject_id: subject, created_at_ms: 1, result: {} };
+      return response({ request });
+    }
+    if (match?.[2] === '/verify') { request = { ...request, state: 'verified', verification: 'discord_dm' }; return response({ request }); }
+    if (match?.[2] === '/preview') return response({ guild: { cases_about: 2, cases_mentioning: 1, message_snapshots: 3 }, core: { warnings: 1, active_bans: 1 } });
+    if (match?.[2] === '/confirm') { request = { ...request, state: 'queued' }; return response({ request }); }
+    return new Promise(() => {});
+  });
+  Object.assign(h.app.state.guilds[0], { access: 'none', manage: false, can_ban_members: false, can_delete_cases: false, can_handle_deletions: true });
+  h.app.state.config = null;
+  h.app.navigate('cases');
+  assert.equal(h.app.state.tab, 'deletions', 'a server opened only for deletions lands on Deletions');
+  assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map((n) => n.dataset.tab), ['deletions']);
+  await settle();
+  assert.ok(!calls.some(([, url]) => url.endsWith('/config')), 'Deletions needs no dashboard configuration read');
+
+  const input = [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  input.value = subject;
+  await fire(input, 'input');
+  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Record request'), 'click');
+  await settle();
+  const put = calls.find(([method]) => method === 'PUT');
+  assert.ok(put, 'the request is recorded');
+  assert.equal(put[2], 'membership', 'writes present the token the list returned');
+  assert.deepEqual(put[3], { subject_id: subject });
+  const buttons = () => [...h.document.querySelectorAll('#content button')].map((n) => n.textContent);
+  assert.ok(!buttons().includes('Confirm erasure'), 'nothing can be erased before verification');
+
+  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Mark verified'), 'click');
+  await settle();
+  assert.deepEqual(calls.find(([, url]) => url.endsWith('/verify'))[3], { method: 'discord_dm' });
+  const confirmButton = () => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Confirm erasure');
+  assert.ok(confirmButton().disabled, 'confirmation waits for the preview');
+  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Preview what will be removed'), 'click');
+  await settle();
+  assert.match(h.nodes.get('#content').textContent, /Cases filed against them: 2/);
+  assert.match(h.nodes.get('#content').textContent, /active ban keeps only the Discord ID/);
+  await fire(confirmButton(), 'click');
+  await settle();
+  assert.ok(calls.some(([method, url]) => method === 'POST' && url.endsWith('/confirm')));
+  assert.match(h.nodes.get('#content').textContent, /In progress/);
+});
+
+test('the private deletion result names counts but never the requester', () => {
+  const { app } = harness();
+  const text = app.deletionResultText({
+    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
+    result: { directory_entries: 1, message_snapshots: 4, cases_redacted: 2, retained_active_bans: 1 },
+  }, 'First');
+  assert.match(text, /reference ABCDEF01/);
+  assert.match(text, /1 member-directory entries, 4 saved message snapshots, 2 moderation cases edited/);
+  assert.match(text, /active ban keeps only your Discord ID/);
+  assert.match(text, /were not changed/);
+  assert.doesNotMatch(text, /\d{15,}/, 'no Discord ID in the result');
+});
+
+test('View as keeps Deletions read-only', async () => {
+  const h = harness(async (url) => url.endsWith('/deletions')
+    ? response({ enrollment_id: 'membership', requests: [{ request_id: 'a'.repeat(32), state: 'verifying', subject_id: '42', created_at_ms: 1, result: {} }] })
+    : new Promise(() => {}));
+  h.location.hash = '#preview=fixture-preview';
+  h.app.capturePreviewToken();
+  h.app.state.me.preview = { profile: 'administrator', guild_id: h.app.state.guilds[0].id };
+  h.app.state.guilds[0].can_handle_deletions = true;
+  const panel = h.app.TabDeletions();
+  await settle();
+  assert.equal(panel.querySelector('input'), null, 'no request form');
+  assert.match(panel.textContent, /Read-only preview/);
+  assert.ok(![...panel.querySelectorAll('button')].some((n) => /Mark verified|Cancel request|Record request/.test(n.textContent)));
+});
+
+test('fleet deletions never report completion or success for servers that did not take part', async () => {
+  const id = 'c'.repeat(32);
+  const complete = { request_id: id, state: 'complete', subject_id: null, completed_at_ms: 1, created_at_ms: 1, result: { message_snapshots: 2 } };
+  const h = ownerHarness(async (url, options) => {
+    const method = options.method || 'GET';
+    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
+      return response({ requests: [{ request_id: id, guilds: [{ guild_id: '10', request: complete }] }], hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: 5 }], unavailable_guilds: [] });
+    }
+    if (method === 'PUT') return response({ request_id: 'x', guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
+    return new Promise(() => {});
+  });
+  h.app.navigate('owner-deletions');
+  await settle();
+  const content = () => h.nodes.get('#content').textContent;
+  assert.match(content(), /Not recorded in 1 server: 20/, 'a server that joined after the request is not missing');
+  assert.match(content(), /Waiting for every server to finish/);
+  assert.doesNotMatch(content(), /Result for the requester/, 'no completion message while a server never ran');
+
+  const input = [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  input.value = '4242424242';
+  await fire(input, 'input');
+  await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Record request'), 'click');
+  await settle();
+  assert.match(h.nodes.get('#toast').textContent, /1 server\(s\) did not accept this step/);
+  assert.doesNotMatch(h.nodes.get('#toast').textContent, /Request recorded/);
+});
+
+test('a partly finished fleet request confirms only previewed servers and keeps each stop reason', async () => {
+  const id = 'd'.repeat(32);
+  const row = (state, extra = {}) => ({ request_id: id, state, subject_id: state === 'complete' ? null : '4242', created_at_ms: 10, result: {}, ...extra });
+  let late = false;
+  const confirms = [];
+  const h = ownerHarness(async (url, options) => {
+    const method = options.method || 'GET';
+    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
+      return response({
+        requests: [{ request_id: id, guilds: [
+          { guild_id: '10', request: row(late ? 'verified' : 'complete') },
+          { guild_id: '20', request: row('verified') },
+          { guild_id: '30', request: row('attention', { attention: 'evidence_cleanup_pending' }) },
+          { guild_id: '40', request: row('attention', { attention: 'moderation_in_progress' }) },
+        ] }],
+        hosted_guilds: ['10', '20', '30', '40'].map((guild_id) => ({ guild_id, joined_at_ms: 0 })),
+        unavailable_guilds: [],
+      });
+    }
+    if (url.endsWith('/preview')) {
+      const coded = { error: 'deletion request is not in a state that allows this step', code: 'deletion_state' };
+      return response({ guilds: [
+        { guild_id: '10', ...coded },
+        { guild_id: '20', ok: { subject_id: '4242', guild: { cases_about: 1 }, core: {} } },
+        { guild_id: '30', ...coded },
+        { guild_id: '40', ...coded },
+        { guild_id: '50', error: 'this server is not assigned a guild store', code: 'guild_store_unplaced' },
+      ] });
+    }
+    if (url.endsWith('/confirm')) {
+      confirms.push(JSON.parse(options.body));
+      return response({ guilds: [{ guild_id: '20', ok: row('queued') }] });
+    }
+    return new Promise(() => {});
+  });
+  const content = () => h.nodes.get('#content').textContent;
+  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
+  h.app.navigate('owner-deletions');
+  await settle();
+  assert.match(content(), /Private evidence files could not be deleted yet/, 'each stop reason survives');
+  assert.match(content(), /A ban for this account is still being recorded/, 'a second reason is not hidden');
+  await fire(button('Preview what will be removed'), 'click');
+  await settle();
+  assert.match(content(), /Cases filed against them: 1/);
+  assert.equal(button('Confirm erasure').disabled, false, 'finished servers do not block the waiting one');
+
+  // A server that becomes ready after the preview needs a fresh preview.
+  late = true;
+  await fire(button('Refresh'), 'click');
+  await settle();
+  assert.equal(button('Confirm erasure').disabled, true, 'the old preview does not cover the new server');
+  assert.match(content(), /Preview again before confirming/);
+
+  late = false;
+  await fire(button('Refresh'), 'click');
+  await settle();
+  await fire(button('Confirm erasure'), 'click');
+  await settle();
+  assert.deepEqual(confirms, [{ guilds: ['20'], subject_id: '4242' }], 'confirmation names only the previewed servers and account');
 });
