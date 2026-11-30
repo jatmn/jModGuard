@@ -11,6 +11,7 @@ use jmodguard::bot_actions::Action;
 use jmodguard::db::{self, GuildEnrollment};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -18,6 +19,24 @@ use tower_sessions::Session;
 /// to retained departed history, whose oldest rows drop first.
 const DIRECTORY_LIMIT: i64 = 1000;
 const ENROLLMENT_HEADER: &str = "x-jmodguard-enrollment";
+// The minimum bot permissions from docs/SETUP.md. Operators can grant
+// additional Discord permissions for optional features after installation.
+const GUILD_INSTALL_PERMISSIONS: u64 = (1 << 1) // Kick Members
+    | (1 << 2) // Ban Members
+    | (1 << 7) // View Audit Log
+    | (1 << 10) // View Channels
+    | (1 << 11) // Send Messages
+    | (1 << 13) // Manage Messages
+    | (1 << 16) // Read Message History
+    | (1 << 27) // Manage Nicknames
+    | (1 << 40); // Moderate Members
+
+pub(super) fn guild_install_url(client_id: &str) -> Option<String> {
+    let client_id = client_id.trim().parse::<NonZeroU64>().ok()?;
+    Some(format!(
+        "https://discord.com/oauth2/authorize?client_id={client_id}&scope=bot%20applications.commands&integration_type=0&permissions={GUILD_INSTALL_PERMISSIONS}"
+    ))
+}
 
 fn error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error": message})))
@@ -74,7 +93,10 @@ pub async fn overview(
             tracing::warn!("owner directory read failed: {failure:#}");
             error(StatusCode::SERVICE_UNAVAILABLE, "directory unavailable")
         })?;
-    Ok(Json(json!({ "servers": servers })))
+    let install_url = guild_install_url(&app.cfg.web.oauth_client_id);
+    Ok(Json(
+        json!({ "servers": servers, "install_url": install_url }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -318,6 +340,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body["servers"], json!([]));
+        assert_eq!(body["install_url"], Value::Null);
     }
 
     #[tokio::test]
