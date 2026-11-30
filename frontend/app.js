@@ -2103,12 +2103,14 @@ function BunnyCostHistory({ history, services, configured }) {
   const rows = history.map((month) => {
     const parts = services.map(([key, label, tone]) => {
       const cost = month[key];
-      const value = cost?.egress_rate_unknown ? null : cost?.usd;
+      // A month can combine a known estimate with another resource's unknown egress rate.
+      const value = cost?.usd;
       return {
         key, label, tone, value,
         partial: cost?.partial || (key === "magic_containers" && Number.isFinite(value)),
         changed: cost?.resource_changed === true,
-        display: cost?.egress_rate_unknown ? "Unknown egress rate" : bunnyUsd(value),
+        display: !cost?.egress_rate_unknown ? bunnyUsd(value)
+          : Number.isFinite(value) ? `${bunnyUsd(value)} + unknown egress rate` : "Unknown egress rate",
       };
     });
     return {

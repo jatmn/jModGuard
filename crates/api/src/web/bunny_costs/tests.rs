@@ -1575,70 +1575,200 @@ async fn changed_resource_id_keeps_earlier_months_and_marks_the_switch() {
     );
 }
 
+/// A closed month with an amount, or a saved month whose chart was empty.
+fn closed_month(month: NaiveDate, usd: Option<f64>) -> BunnyCostSnapshot {
+    let complete = Cost {
+        complete: true,
+        ..Cost::default()
+    };
+    let end = shift_month(month, 1);
+    BunnyCostSnapshot {
+        month,
+        fetched_at: midnight(end).timestamp(),
+        data: MonthData {
+            days: month
+                .iter_days()
+                .take_while(|day| usd.is_some() && *day < end)
+                .map(|day| (day, complete))
+                .collect(),
+            month_to_date: usd,
+            ..MonthData::default()
+        },
+    }
+}
+
+fn earlier_rows(
+    rows: &[(NaiveDate, &str, Option<f64>)],
+) -> BTreeMap<NaiveDate, Vec<EarlierBunnyCostSnapshot>> {
+    let mut earlier = BTreeMap::<_, Vec<_>>::new();
+    for (month, source, usd) in rows {
+        earlier
+            .entry(*month)
+            .or_default()
+            .push(EarlierBunnyCostSnapshot {
+                source: (*source).into(),
+                snapshot: closed_month(*month, *usd),
+            });
+    }
+    earlier
+}
+
 #[test]
-fn swapped_database_ids_count_each_earlier_resource_once() {
+fn swapped_database_ids_count_each_database_once_per_month() {
     let cfg = config();
     let cache = Cache::default();
     cache.enable(&cfg);
-    let month = month_start(instant().date_naive());
-    let prior = shift_month(month, -1);
-    let snapshot = || {
-        let complete = Cost {
-            complete: true,
-            ..Cost::default()
-        };
-        let mut data = MonthData {
-            days: prior
-                .iter_days()
-                .take_while(|day| *day < month)
-                .map(|day| (day, complete))
-                .collect(),
-            ..MonthData::default()
-        };
-        data.summarize(Service::CoreDatabase, prior, midnight(month));
-        BunnyCostSnapshot {
-            month: prior,
-            fetched_at: midnight(month).timestamp(),
-            data,
-        }
-    };
-    // Core and guild IDs were swapped. Each feed's earlier rows include the
-    // other feed's current resource and a retired resource seen by both.
-    let feed = |source: &str, other: &str| Feed {
-        months: [(prior, snapshot())].into(),
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let [older, prior] = [-2, -1].map(|offset| shift_month(month, offset));
+    // Core and guild IDs were swapped: A was core and B was guild. Only the
+    // original roles saved `older`. Both current roles saved `prior`, which
+    // a retired database also reported.
+    let feed = |source: &str, other: &str, usd: f64| Feed {
+        months: [(prior, closed_month(prior, Some(usd)))].into(),
         source: source.into(),
-        earlier: [(
-            prior,
-            [other, "RETIRED"]
-                .map(|source| EarlierBunnyCostSnapshot {
-                    source: source.into(),
-                    snapshot: snapshot(),
-                })
-                .into(),
-        )]
-        .into(),
+        earlier: earlier_rows(&[
+            (older, other, Some(usd * 10.0)),
+            (prior, other, Some(usd * 10.0)),
+            (prior, "RETIRED", Some(100.0)),
+        ]),
         ..Feed::default()
     };
-    cache.publish(Service::CoreDatabase, &feed("CORE", "GUILD"));
-    cache.publish(Service::GuildDatabase, &feed("GUILD", "CORE"));
-    let earlier_rows = {
-        let state = cache.0.read().unwrap();
-        let CacheState::Configured(feeds) = &*state else {
-            panic!("Database collectors did not start");
-        };
-        let databases = [
-            &feeds[&Service::CoreDatabase],
-            &feeds[&Service::GuildDatabase],
-        ];
-        earlier(&databases, prior).len()
-    };
-    assert_eq!(earlier_rows, 1);
-    let Provider::Configured(report) = cache.view(instant()) else {
+    cache.publish(Service::CoreDatabase, &feed("B", "A", 1.0));
+    cache.publish(Service::GuildDatabase, &feed("A", "B", 2.0));
+    let Provider::Configured(report) = cache.view(now) else {
         panic!("Database collectors did not start");
     };
-    let database = report.history[0].database.as_ref().unwrap();
-    assert!(database.resource_changed);
-    assert!(!database.partial);
+    let [older_cost, prior_cost] = [0, 1].map(|index| {
+        let month = &report.history[index];
+        let cost = month.database.as_ref().unwrap();
+        (
+            month.month.clone(),
+            cost.usd,
+            cost.partial,
+            cost.resource_changed,
+        )
+    });
+    // A and B count once each per month: their original-role rows in the
+    // older month, and their current-role rows plus the retired database later.
+    assert_eq!(older_cost, ("2026-09".into(), Some(30.0), false, false));
+    assert_eq!(prior_cost, ("2026-10".into(), Some(103.0), false, true));
+}
+
+#[test]
+fn resource_change_marker_skips_saved_months_without_a_cost() {
+    let cfg = config();
+    let cache = Cache::default();
+    cache.enable(&cfg);
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let [older, prior] = [-2, -1].map(|offset| shift_month(month, offset));
+    cache.publish(
+        Service::Storage,
+        &Feed {
+            months: [(prior, closed_month(prior, Some(1.0)))].into(),
+            source: "NEW".into(),
+            earlier: earlier_rows(&[(older, "OLD", Some(2.0)), (prior, "OLD", None)]),
+            ..Feed::default()
+        },
+    );
+    let Provider::Configured(report) = cache.view(now) else {
+        panic!("Storage collector did not start");
+    };
+    let storage: Vec<_> = report
+        .history
+        .iter()
+        .map(|month| {
+            let cost = month.storage.as_ref().unwrap();
+            (
+                month.month.as_str(),
+                cost.usd,
+                cost.partial,
+                cost.resource_changed,
+            )
+        })
+        .collect();
+    assert_eq!(
+        storage,
+        [
+            ("2026-09", Some(2.0), false, true),
+            ("2026-10", Some(1.0), false, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
+    use super::super::resources::tests::owner_response_at;
+
+    let zone = |id: &'static str, pricing: Option<&'static str>| {
+        Config::load(move |name| match name {
+            "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(KEY.into()),
+            "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(id.into()),
+            "JMODGUARD_BUNNY_CDN_PRICING" => pricing.map(str::to_owned),
+            _ => None,
+        })
+    };
+    let fresh_app = || {
+        let file =
+            DbFile(std::env::temp_dir().join(format!("bunny_zone_{}.db", rand::random::<u64>())));
+        let mut api_cfg = ApiProcessConfig::default();
+        api_cfg.db.path = file.0.clone();
+        api_cfg.bot.owner_id = 99;
+        let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+        (file, app)
+    };
+    let mock = Mock::start().await;
+    let client = mock.client(Duration::from_secs(2));
+    let now = instant();
+    let previous = backfill_windows(Service::Cdn, now)[0];
+    let save_previous = async |app: &Arc<ApiState>, source: &Source| {
+        let data = collect(&client, source, previous, true).await.unwrap();
+        save(
+            app,
+            source,
+            &mut Feed::default(),
+            previous.month,
+            now.timestamp(),
+            data,
+        )
+        .await
+        .unwrap();
+    };
+    let history = async |app: &Arc<ApiState>, cfg: &Config| {
+        app.bunny_costs.enable(cfg);
+        refresh(app, &client, &cfg.sources[0], &mut Feed::default(), now)
+            .await
+            .unwrap();
+        owner_response_at(app, now).await["provider"]["history"].clone()
+    };
+    let month = previous.month.format("%Y-%m").to_string();
+    let priced = |changed: bool| {
+        let mut cdn = json!({"usd": 0.125, "partial": false, "egress_rate_unknown": false});
+        if changed {
+            cdn["resource_changed"] = json!(true);
+        }
+        json!([{"month": month, "magic_containers": null, "database": null,
+                "storage": null, "cdn": cdn}])
+    };
+
+    // A different zone keeps the estimate saved under its own pricing.
+    for (old_pricing, new_pricing, expected) in [
+        (Some("standard"), None, priced(true)),
+        (None, Some("standard"), json!([])),
+    ] {
+        let (_file, app) = fresh_app();
+        save_previous(&app, &zone("000043", old_pricing).sources[0]).await;
+        assert_eq!(history(&app, &zone("000044", new_pricing)).await, expected);
+    }
+
+    // Bunny reads the zone ID as an integer, so a new spelling is the same zone.
+    let (_file, app) = fresh_app();
+    save_previous(&app, &zone(CDN_ZONE, Some("standard")).sources[0]).await;
+    let canonical = zone("42", Some("standard"));
+    assert_eq!(history(&app, &canonical).await, priced(false));
+    save_previous(&app, &canonical.sources[0]).await;
+    assert_eq!(history(&app, &canonical).await, priced(false));
 }
 
 #[tokio::test]
