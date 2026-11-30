@@ -7,6 +7,9 @@ use jmodguard_updater::http_client_builder;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tower::ServiceExt;
 
+#[path = "../../../bot/test_support/command_context.rs"]
+mod command_context;
+
 struct DiscordStub {
     guilds: std::sync::Mutex<Vec<oauth::DiscordGuild>>,
     guild_responses:
@@ -3239,99 +3242,202 @@ async fn rule_save_legacy_ack_omits_custom_patch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
     use db::SqlExecutor;
-    let mut f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let bot = f.attach_save_writer().await;
+    use jmodguard_bot::commands::{Args, CmdEnv, behaviors};
+    use serenity::all::{
+        ChannelId, Guild, GuildId, Member, PartialGuild, Permissions, Role, RoleId, UserId,
+    };
+
+    let guild_id = GuildId::new(10);
+    let actor = UserId::new(7);
+    let mut guild = Guild::default();
+    guild.id = guild_id;
+    guild.owner_id = UserId::new(1);
+    let mut everyone = Role::default();
+    everyone.id = RoleId::new(guild_id.get());
+    guild.roles.insert(everyone.id, everyone);
+    let mut manager = Role::default();
+    manager.id = RoleId::new(30);
+    manager.permissions = Permissions::MANAGE_GUILD;
+    let mut member = Member::default();
+    member.guild_id = guild_id;
+    member.user.id = actor;
+    member.roles.push(manager.id);
+    guild.roles.insert(manager.id, manager);
+
+    // With an empty cache, the command checks Manage Server after reading its
+    // draft and before saving. Hold that check to order the two writes.
+    let gate = Arc::new(GuildResponseGate::default());
+    let route = {
+        let gate = Arc::clone(&gate);
+        let guild = Arc::new(PartialGuild::from(guild));
+        Router::new().route(
+            "/api/v10/guilds/10",
+            get(move || {
+                let gate = Arc::clone(&gate);
+                let guild = Arc::clone(&guild);
+                async move {
+                    gate.captured.notify_one();
+                    gate.release.notified().await;
+                    Json(guild.as_ref().clone())
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let http = serenity::http::HttpBuilder::new("fixture")
+        .proxy(format!("http://{address}"))
+        .ratelimiter_disabled(true)
+        .build();
+    let ctx =
+        command_context::fixture_context(Arc::new(http), Arc::new(serenity::cache::Cache::new()))
+            .await;
+    let command = jmodguard::defaults::default_commands()
+        .into_iter()
+        .find(|command| matches!(command.behavior, crate::types::Behavior::Rule { .. }))
+        .unwrap();
     let id = jmodguard::onboarding_trap::RULE_ID;
+    let args = format!("{id} dryrun off");
     let path = format!("/api/guilds/10/rules/{id}");
-    let mut rule = db::get_rule(&bot.db, 0, id).await.unwrap().unwrap();
     let role = (1_u64 << 60) + 3;
-    rule.params["role_id"] = serde_json::json!(role);
-    let legacy = serde_json::to_string(&rule).unwrap();
-    bot.db
-        .with_conn(move |conn| {
-            conn.execute_bounded(
-                "INSERT INTO rules(guild_id,rule_id,data) VALUES(10,?1,?2)",
-                db::params![id, legacy],
-                65536,
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let conflict = "The onboarding trap changed. Reload the rule and try again.";
 
-    let (status, response) = f.request("GET", &path, "").await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    let before: crate::types::RuleDef =
-        serde_json::from_value(response["effective"].clone()).unwrap();
-    assert_eq!(
-        before.params["role_id"].as_str(),
-        Some(role.to_string().as_str())
-    );
-    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
-    assert_eq!(status, StatusCode::OK, "{config}");
-    let listed = config["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["rule_id"] == id)
-        .unwrap();
-    assert_eq!(
-        listed["effective"]["params"]["role_id"],
-        before.params["role_id"]
-    );
+    for dashboard_first in [true, false] {
+        let mut f = Fixture::new(true).await;
+        f.enroll(10).await;
+        let bot = f.attach_save_writer().await;
+        let mut rule = db::get_rule(&bot.db, 0, id).await.unwrap().unwrap();
+        rule.enabled = true;
+        rule.params["role_id"] = serde_json::json!(role);
+        rule.params["remove_role_ids"] = serde_json::json!(["22"]);
+        let legacy = serde_json::to_string(&rule).unwrap();
+        bot.db
+            .with_conn(move |conn| {
+                conn.execute_bounded(
+                    "INSERT INTO rules(guild_id,rule_id,data) VALUES(10,?1,?2)",
+                    db::params![id, legacy],
+                    65536,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
-    let mut slash = before.clone();
-    slash.dry_run = false;
-    let mut dashboard = before.clone();
-    dashboard.params["join_window_minutes"] = serde_json::json!(15);
-    dashboard.params["role_id"] = serde_json::json!(role);
-    let payload =
-        serde_json::json!({"scope":"guild","data":dashboard,"expected":before}).to_string();
-    let (bot_save, (api_status, api_save)) = tokio::join!(
-        db::compare_and_set_onboarding_trap(&bot.db, 10, None, &before, &slash),
-        f.request("PUT", &path, &payload),
-    );
-    assert_ne!(
-        bot_save.is_ok(),
-        api_status == StatusCode::OK,
-        "{bot_save:?} {api_save}"
-    );
-    let saved = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
-    assert_eq!(saved.params["role_id"], before.params["role_id"]);
-    if bot_save.is_ok() {
-        assert!(!saved.dry_run);
-        assert_eq!(saved.params["join_window_minutes"], 30);
-        assert!(
-            api_save.to_string().contains("Reload the rule"),
-            "{api_save}"
-        );
-    } else {
-        assert!(saved.dry_run);
-        assert_eq!(saved.params["join_window_minutes"], 15);
+        let (status, response) = f.request("GET", &path, "").await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let before: crate::types::RuleDef =
+            serde_json::from_value(response["effective"].clone()).unwrap();
         assert_eq!(
-            api_save["config_patch"]["value"]["params"]["role_id"],
+            before.params["role_id"].as_str(),
+            Some(role.to_string().as_str())
+        );
+        let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        let listed = config["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["rule_id"] == id)
+            .unwrap();
+        assert_eq!(
+            listed["effective"]["params"]["role_id"],
             before.params["role_id"]
+        );
+        assert_eq!(
+            bot.configs
+                .get(&bot.db, guild_id.get())
+                .await
+                .unwrap()
+                .rules[id],
+            before
+        );
+
+        let mut dashboard = before.clone();
+        dashboard.params["join_window_minutes"] = serde_json::json!(15);
+        dashboard.params["role_id"] = serde_json::json!(role);
+        let payload =
+            serde_json::json!({"scope":"guild","data":dashboard,"expected":before}).to_string();
+        dashboard.params["role_id"] = before.params["role_id"].clone();
+        let env = CmdEnv::new(
+            &bot,
+            &ctx,
+            &command,
+            guild_id,
+            ChannelId::new(2),
+            actor,
+            member.clone(),
+            Args::new(&args),
+            false,
+            None,
+        );
+        let command_save = behaviors::run(&env);
+        tokio::pin!(command_save);
+        let original_version = db::get_config_version(&bot.db).await.unwrap();
+        tokio::select! {
+            result = &mut command_save => {
+                panic!("command did not wait for its guild permission check: {:?}", result.err());
+            }
+            captured = tokio::time::timeout(std::time::Duration::from_secs(10), gate.captured.notified()) => {
+                captured.expect("command checks guild permissions");
+            }
+        }
+
+        let expected = if dashboard_first {
+            let (status, reply) = f.request("PUT", &path, &payload).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(reply["config_patch"]["value"], serde_json::json!(dashboard));
+            assert_eq!(
+                db::get_config_version(&bot.db).await.unwrap(),
+                original_version + 1
+            );
+            gate.release.notify_one();
+            let error = command_save.await.err().expect("stale command is rejected");
+            assert_eq!(error.to_string(), conflict);
+            dashboard
+        } else {
+            gate.release.notify_one();
+            command_save.await.unwrap();
+            assert_eq!(
+                db::get_config_version(&bot.db).await.unwrap(),
+                original_version + 1
+            );
+            let (status, reply) = f.request("PUT", &path, &payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+            assert_eq!(reply["error"], conflict);
+            let mut command_rule = before;
+            command_rule.dry_run = false;
+            command_rule
+        };
+
+        let saved = db::get_rule(&bot.db, 10, id).await.unwrap().unwrap();
+        assert_eq!(saved, expected);
+        assert_eq!(
+            db::get_config_version(&bot.db).await.unwrap(),
+            original_version + 1
+        );
+
+        // A fresh dashboard edit carries forward whichever change already won.
+        let mut replacement = saved.clone();
+        replacement.params["join_window_minutes"] = serde_json::json!(12);
+        replacement.params["role_id"] = serde_json::json!(role);
+        let payload =
+            serde_json::json!({"scope":"guild","data":replacement,"expected":saved}).to_string();
+        let (status, reply) = f.request("PUT", &path, &payload).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        replacement.params["role_id"] = saved.params["role_id"].clone();
+        assert_eq!(
+            reply["config_patch"]["value"],
+            serde_json::json!(replacement)
+        );
+        assert_eq!(
+            db::get_rule(&bot.db, 10, id).await.unwrap(),
+            Some(replacement)
         );
     }
 
-    // A fresh dashboard edit carries forward whichever change already won.
-    let mut replacement = saved.clone();
-    replacement.params["join_window_minutes"] = serde_json::json!(12);
-    replacement.params["role_id"] = serde_json::json!(role);
-    let payload =
-        serde_json::json!({"scope":"guild","data":replacement,"expected":saved}).to_string();
-    let (status, reply) = f.request("PUT", &path, &payload).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["config_patch"]["value"]["dry_run"], saved.dry_run);
-    assert_eq!(
-        reply["config_patch"]["value"]["params"]["role_id"],
-        before.params["role_id"]
-    );
-    assert_eq!(
-        db::get_rule(&bot.db, 10, id).await.unwrap().unwrap().params["role_id"],
-        before.params["role_id"]
-    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread")]

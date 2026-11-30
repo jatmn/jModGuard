@@ -35,6 +35,8 @@ jmodguard = { path = "../..", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 tower = "0.5.3"
 jmodguard-bot = { path = "../bot" } # HTTP-to-worker regression fixtures only
+serenity = { version = "0.12", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 libc = "0.2"
 tracing-subscriber = "0.3"
