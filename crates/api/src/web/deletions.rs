@@ -736,8 +736,13 @@ async fn owner_step(
             continue;
         }
         // Confirmation queues only rows for the account whose counts were shown.
+        // A checked row without an account (finished, or absent) can never be
+        // queued; its own step reports its state, so a retried confirmation
+        // after completion is not called a conflict.
         if let Some(approved) = approved
-            && subjects.get(&enrollment.guild_id) != Some(&approved)
+            && subjects
+                .get(&enrollment.guild_id)
+                .is_some_and(|subject| *subject != approved)
         {
             results.push(per_guild(
                 &enrollment,

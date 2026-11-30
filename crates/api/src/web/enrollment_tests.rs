@@ -12837,6 +12837,32 @@ async fn a_finished_operator_request_id_cannot_be_reused() {
             .is_empty(),
         "no row is written for another account"
     );
+
+    // Repeating the confirmation after the server finished is not a conflict.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/owner/deletions/{id}/confirm"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"guilds":["10"],"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let repeated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        repeated["guilds"][0]["ok"]["state"], "complete",
+        "{repeated}"
+    );
 }
 
 #[tokio::test]
