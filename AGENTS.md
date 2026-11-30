@@ -228,14 +228,22 @@ The timed step runs the compiled harness on four threads and streams panics,
 including test names, to the console and the log as they happen. Its 110-second
 deadline covers the harness and log streaming. Git ignores the files under `.tmp/`.
 
-For ordinary PRs, run the regression and checks relevant to the changed behavior
-locally: `bash scripts/ci-preflight.sh --affected` runs the groups CI selects for
-this checkout's changes, including uncommitted and untracked files; see
-`development.md` for narrower examples. Record commands, results,
-and simulated boundaries in the PR. GitHub Actions runs affected check groups and
-**CI passed** remains required before merge; a local focused pass is not a merge gate.
-Do not repeat full validation for each edit, commit, and push. After a follow-up
-edit, rerun affected checks and retain evidence for unchanged inputs.
+For ordinary PRs, the local gate before pushing is focused: the regression for the
+changed behavior, the tests of the code you edited (`cargo test -p <package> <filter>`
+or the relevant Node test file), `cargo fmt --check`, and Clippy `-D warnings` for
+each changed package. Then push and let **CI passed** run the complete affected
+plan; it is the merge gate. Record commands, results, and simulated boundaries in
+the PR. See `development.md` for examples.
+Do not run `bash scripts/ci-preflight.sh --affected` as a routine pre-push step.
+CI runs the selected groups as parallel jobs in about 10 minutes; the script runs
+the same groups one after another on one machine, which takes about 30 minutes
+or more when shared source or the bot changes. It always checks the whole diff
+since the base, so rerunning it after a follow-up commit repeats work for code
+that did not change. Use it only to reproduce a CI failure locally or when CI
+cannot run.
+After a follow-up edit (for example, a review repair), rerun only the tests and
+lints for the code that edit touched, push, and let CI recheck the PR. Do not
+repeat broad validation for each edit, commit, or push.
 Run the full Linux preflight (`bash scripts/ci-preflight.sh`, no `--only`) before
 submitting changes to CI orchestration, toolchains, workspace-wide dependency/build
 configuration, or when affected scope cannot be established; `--affected` selects
@@ -252,7 +260,7 @@ A new blocking alert can fail this check only when Socket compares a pull reques
 After enabling the key, let a scan run on `main` before relying on pull request comparisons; without a main baseline, Socket may treat existing dependencies as newly added.
 
 ```bash
-bash scripts/ci-preflight.sh --affected   # ordinary change: what CI will select
+bash scripts/ci-preflight.sh --affected   # reproduce CI's selected groups locally (serial, slow)
 bash scripts/ci-preflight.sh              # full suite
 # For a PR whose base is not main:
 # bash scripts/ci-preflight.sh --affected --base origin/<base-branch>

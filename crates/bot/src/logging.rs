@@ -205,6 +205,26 @@ impl MemberAuditState {
             .then_some((key, subject))
     }
 
+    fn claimable_subject(
+        &self,
+        observation: &MemberAuditObservation,
+    ) -> Option<(MemberAuditKey, &MemberAuditSubject)> {
+        let subject = self.unclaimed_subject(observation)?;
+        if self
+            .saturated_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return None;
+        }
+        // Expired receipts free capacity. Skip the scan while the table has room.
+        (self.claimed.len() < MEMBER_AUDIT_LIMIT
+            || self
+                .claimed
+                .values()
+                .any(|at| at.elapsed() >= MEMBER_AUDIT_KEEP))
+        .then_some(subject)
+    }
+
     fn prune(&mut self) {
         self.claimed
             .retain(|_, at| at.elapsed() < MEMBER_AUDIT_KEEP);
@@ -269,17 +289,18 @@ impl MemberAuditClaims {
         observation
     }
 
-    fn has_unclaimed_subject(&self, observation: &MemberAuditObservation) -> bool {
-        self.inner.lock().unclaimed_subject(observation).is_some()
+    fn can_claim(&self, observation: &MemberAuditObservation) -> bool {
+        self.inner.lock().claimable_subject(observation).is_some()
     }
 
-    pub(crate) fn window_is_fenced(&self, observation: &MemberAuditObservation) -> bool {
+    pub(crate) fn can_claim_eagerly(&self, observation: &MemberAuditObservation) -> bool {
         self.inner
             .lock()
-            .unclaimed_subject(observation)
-            .and_then(|(_, subject)| subject.uncertain_through)
-            .is_some_and(|through| {
-                through >= observation.observed_ms + MEMBER_AUDIT_LATEST_DELTA_MS
+            .claimable_subject(observation)
+            .is_some_and(|(_, subject)| {
+                subject.uncertain_through.is_none_or(|through| {
+                    through < observation.observed_ms + MEMBER_AUDIT_LATEST_DELTA_MS
+                })
             })
     }
 
@@ -325,7 +346,7 @@ impl MemberAuditClaims {
         let now = TokioInstant::now();
         let remaining = deadline.saturating_duration_since(now);
         let share_until = now + (remaining / 2).min(MEMBER_AUDIT_RETRY_DELAY);
-        while self.has_unclaimed_subject(observation) {
+        while self.can_claim(observation) {
             let now = TokioInstant::now();
             if now >= deadline {
                 return None;
@@ -370,13 +391,7 @@ impl MemberAuditClaims {
     ) -> Option<BTreeMap<String, String>> {
         let mut state = self.inner.lock();
         state.prune();
-        if state
-            .saturated_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            return None;
-        }
-        let (key, subject) = state.unclaimed_subject(observation)?;
+        let (key, subject) = state.claimable_subject(observation)?;
         let uncertain_through = subject.uncertain_through;
         let (entry, vars) = member_audit_vars(
             logs,

@@ -571,24 +571,30 @@ fn claim_bot_action_tx(tx: Transaction, now: i64) -> Result<Option<BotAction>> {
     Ok(Some(job))
 }
 
-/// Consume the claim before any dispatch. Reusing a copied job cannot send twice.
+/// Consume an authorized claim before dispatch, or close it if approval ended.
 pub async fn begin_bot_action(db: &Db, job: &BotAction, now: i64) -> Result<bool> {
     let job = job.clone();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
-        if !claimed_identity_matches(&tx, &job, None)? {
+        if !claimed_identity_matches(&tx, &job, Some(ActionState::Claimed))? {
             tx.finish_read()?;
             return Ok(false);
         }
+        let approved = server_admin_request_is_live(&tx, &job)?;
+        let transition = if approved {
+            "state='running'"
+        } else {
+            "state='failed',outcome='permission_revoked',finished_at=?3"
+        };
         let n = tx.execute_matching(
             &format!(
-                "UPDATE bot_actions SET state='running'
+                "UPDATE bot_actions SET {transition}
              WHERE id=?1 AND claim=?2 AND state='claimed' AND expires_at>?3 AND {ACTIVE}"
             ),
             params![job.id, job.claim, now],
         )?;
         tx.commit()?;
-        Ok(n == 1)
+        Ok(approved && n == 1)
     })
     .await
 }
@@ -1136,6 +1142,25 @@ fn claimed_identity_matches(
     }))
 }
 
+fn server_admin_request_is_live(conn: &impl SqlExecutor, job: &BotAction) -> Result<bool> {
+    let Some(request_id) = &job.server_admin_request_id else {
+        return Ok(true);
+    };
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS({LIVE_SERVER_ADMIN_REQUEST}
+             AND g.guild_id=?1 AND g.user_id=?2 AND g.enrollment_id=?3 AND g.request_id=?4)"
+        ),
+        params![
+            job.guild_id,
+            job.actor_id,
+            job.enrollment_id.as_deref(),
+            request_id.as_str()
+        ],
+        |row| Ok(row.get::<bool>(0)?),
+    )
+}
+
 /// Recheck membership, move fencing, and delegated approval before dispatch.
 pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDispatch> {
     let job = job.clone();
@@ -1145,21 +1170,7 @@ pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDi
             BotActionDispatch::EnrollmentEnded
         } else if super::guild_stores::guild_write_fenced(&tx, job.guild_id)? {
             BotActionDispatch::GuildMoveFenced
-        } else if let Some(request_id) = &job.server_admin_request_id
-            && !tx.query_row(
-                &format!(
-                    "SELECT EXISTS({LIVE_SERVER_ADMIN_REQUEST}
-                     AND g.guild_id=?1 AND g.user_id=?2 AND g.enrollment_id=?3 AND g.request_id=?4)"
-                ),
-                params![
-                    job.guild_id,
-                    job.actor_id,
-                    job.enrollment_id.as_deref(),
-                    request_id.as_str()
-                ],
-                |row| Ok(row.get::<bool>(0)?),
-            )?
-        {
+        } else if !server_admin_request_is_live(&tx, &job)? {
             BotActionDispatch::PermissionRevoked
         } else {
             BotActionDispatch::Ready

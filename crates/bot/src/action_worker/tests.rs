@@ -1846,6 +1846,7 @@ async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regr
     db::revoke_server_admin(&f.db, actor, grant.grant_id)
         .await
         .unwrap();
+    let began_after_revocation = db::begin_bot_action(&f.db, &claimed, now()).await.unwrap();
     db::grant_server_admin(&f.db, actor).await.unwrap();
     let (replacement, _) = db::server_admin_enrollments(&f.db, actor).await.unwrap();
     db::request_server_enrollment(
@@ -1875,19 +1876,35 @@ async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regr
     );
 
     let discord = MockDiscord::default();
-    execute_inner(
-        &f.db,
-        Some(&app.tenant),
-        Some(&app),
-        &discord,
-        &claimed,
-        &WorkerLimits::default(),
-    )
-    .await
-    .unwrap();
     drain_with_state(&app, &discord, &WorkerLimits::default())
         .await
         .unwrap();
+    assert_eq!(
+        db::bot_action_dispatch(&f.db, &running).await.unwrap(),
+        db::BotActionDispatch::PermissionRevoked
+    );
+
+    // Simulate a restart before the worker performs the final dispatch check.
+    let reopened = Db::open(&f.path, 2).unwrap();
+    let expired_at = claimed.expires_at;
+    assert!(
+        db::claim_bot_action(&reopened, expired_at)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::enqueue_bot_action(
+        &reopened,
+        guild,
+        actor,
+        &format!("{expired_at}_replacement-delegated"),
+        unban(98),
+        expired_at,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!began_after_revocation);
     for job in [&claimed, &pending] {
         assert_eq!(
             f.persisted_status(job).await,
@@ -1896,8 +1913,8 @@ async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regr
     }
     assert!(!db::begin_bot_action(&f.db, &claimed, now()).await.unwrap());
     assert_eq!(
-        db::bot_action_dispatch(&f.db, &running).await.unwrap(),
-        db::BotActionDispatch::PermissionRevoked
+        f.persisted_status(&running).await,
+        ("uncertain".into(), Some("worker_outcome_unknown".into()))
     );
     assert_eq!(discord.calls.load(Ordering::SeqCst), 0);
 }

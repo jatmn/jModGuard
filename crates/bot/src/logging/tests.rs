@@ -2547,6 +2547,97 @@ async fn gateway_ban_persists_ownership_before_first_audit_request() {
     assert_eq!(rows[0].reason.as_deref(), Some("spam"));
 }
 
+enum UnclaimableBanAudit {
+    Fenced,
+    Saturated,
+    FullReceipts,
+}
+
+async fn assert_gateway_ban_without_audit(condition: UnclaimableBanAudit) {
+    use serenity::client::EventHandler;
+
+    let f = Fixture::with_timeout(6);
+    f.app.activation.note_discord_connected();
+    let guild = GuildId::new(789);
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut user = serenity::model::user::User::default();
+    user.id = serenity::model::id::UserId::new(123);
+    user.name = "member".into();
+
+    let action = member_audit_action("member_ban").unwrap();
+    let claims = &f.app.member_audits;
+    claims.observe(guild.get(), action, user.id.get(), 1_790_086_832_000);
+    {
+        let mut state = claims.inner.lock();
+        let subject = state
+            .subjects
+            .get_mut(&(guild.get(), user.id.get(), action.num()))
+            .unwrap();
+        let observed_at = subject.at;
+        match condition {
+            UnclaimableBanAudit::Fenced => {
+                // Give the previous observation a cutoff beyond the handler's
+                // entire window without relying on two events arriving within 1 ms.
+                subject.uncertain_through = Some(i64::MAX);
+            }
+            UnclaimableBanAudit::Saturated => {
+                state.saturated_until = Some(observed_at + MEMBER_AUDIT_KEEP);
+            }
+            UnclaimableBanAudit::FullReceipts => {
+                state.claimed.extend(
+                    (1..=MEMBER_AUDIT_LIMIT as u64).map(|id| ((guild.get(), id), observed_at)),
+                );
+            }
+        }
+    }
+
+    let (http, mut requests, server) = held_audit_proxy().await;
+    let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+        Arc::new(http),
+        Arc::new(serenity::cache::Cache::new()),
+    )
+    .await;
+    let handler = crate::handlers::Handler {
+        app: Arc::clone(&f.app),
+    };
+    let request = tokio::select! {
+        biased;
+        request = requests.recv() => Some(request.expect("audit proxy stopped")),
+        () = handler.guild_ban_addition(ctx, guild, user) => requests.try_recv().ok(),
+    };
+    server.abort();
+    let _ = server.await;
+    assert!(
+        request.is_none(),
+        "unclaimable gateway ban fetched audit logs: {:?}",
+        request.map(|(uri, _)| uri)
+    );
+    let rows = db::list_enrolled_bans(&f.app.db, enrollment, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].active);
+    assert_eq!(rows[0].moderator_id, None);
+}
+
+#[tokio::test]
+async fn gateway_ban_handler_skips_fully_fenced_audit_lookup() {
+    assert_gateway_ban_without_audit(UnclaimableBanAudit::Fenced).await;
+}
+
+#[tokio::test]
+async fn gateway_ban_handler_skips_saturated_audit_lookup() {
+    assert_gateway_ban_without_audit(UnclaimableBanAudit::Saturated).await;
+}
+
+#[tokio::test]
+async fn gateway_ban_handler_skips_full_receipt_audit_lookup() {
+    assert_gateway_ban_without_audit(UnclaimableBanAudit::FullReceipts).await;
+}
+
 #[tokio::test]
 async fn gateway_ban_skips_eager_reads_when_ambiguity_covers_the_whole_window() {
     for reports in [false, true] {
@@ -3218,11 +3309,13 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
         assert_eq!(state.claimed.len(), MEMBER_AUDIT_LIMIT);
     }
     let full = claims.observe(4, action, 123, observed);
+    assert!(!claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_none());
     assert!(claims.claim(&first, &logs).is_none());
     for at in claims.inner.lock().claimed.values_mut() {
         *at = Instant::now() - MEMBER_AUDIT_KEEP;
     }
+    assert!(claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_some());
     assert_eq!(claims.inner.lock().claimed.len(), 1);
 }

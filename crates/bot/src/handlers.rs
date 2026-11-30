@@ -365,9 +365,8 @@ pub(crate) fn gateway_ban_audit_permit<'a>(
     observation: &logging::MemberAuditObservation,
 ) -> Option<tokio::sync::SemaphorePermit<'a>> {
     // Even without a writable row or report, a successful claim can disambiguate
-    // the next ban. Skip eager reads only when the inherited cutoff excludes
-    // every candidate, leaving this observation unresolved for later bans.
-    if app.member_audits.window_is_fenced(observation) {
+    // the next ban. Leave observations that cannot claim anything unresolved.
+    if !app.member_audits.can_claim_eagerly(observation) {
         return None;
     }
     app.log_delivery_slots.try_acquire().ok()
