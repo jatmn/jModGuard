@@ -12907,3 +12907,61 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_unreadable_server_stops_an_operator_request_everywhere() {
+    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    // Server 20 is placed on a store this API cannot open.
+    f.enroll(20).await;
+    let store = StoreId::new();
+    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    assign_initial_placement(&f.app.db, 20, store)
+        .await
+        .unwrap();
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let id = "9".repeat(32);
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["code"], "deletion_unreadable", "{refused}");
+    assert_eq!(refused["recorded"], false, "{refused}");
+    assert_eq!(refused["guilds"][0]["guild_id"], "20", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("20"),
+        "{refused}"
+    );
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, crate::db::guild_data::DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the readable server records nothing either"
+    );
+}

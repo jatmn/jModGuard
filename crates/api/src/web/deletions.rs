@@ -13,7 +13,7 @@ use crate::db::guild_data::{
 use crate::db::{self, ConfigurationScope, GuildEnrollment};
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -474,7 +474,7 @@ pub async fn owner_create(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<CreateBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let actor = owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
@@ -513,9 +513,24 @@ pub async fn owner_create(
         }
     }
     if !unreadable.is_empty() {
-        // Nothing was written; each unreadable server is named.
-        return Ok(Json(
-            json!({ "request_id": id.as_str(), "guilds": unreadable }),
+        // Nothing was written in any server; the response says so and names
+        // each unreadable server.
+        let names: Vec<&str> = unreadable
+            .iter()
+            .filter_map(|guild| guild["guild_id"].as_str())
+            .collect();
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!(
+                    "no server recorded the request; these servers could not be read: {}",
+                    names.join(", ")
+                ),
+                "code": "deletion_unreadable",
+                "request_id": id.as_str(),
+                "recorded": false,
+                "guilds": unreadable,
+            })),
         ));
     }
     let mut results = Vec::new();
@@ -531,8 +546,9 @@ pub async fn owner_create(
         .await;
         results.push(per_guild(&enrollment, outcome));
     }
-    Ok(Json(
-        json!({ "request_id": id.as_str(), "guilds": results }),
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "request_id": id.as_str(), "guilds": results })),
     ))
 }
 
