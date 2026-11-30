@@ -43,7 +43,7 @@ an example, and the help command. Public usage replies expire after 30 seconds.
 | `!warns <user>` | Moderation | mod | List a user's warnings |
 | `!warnclear <user>` | Moderation | mod | Clear a user's warnings |
 | `!userinfo [user]` | Moderation | mod | Cached profile, warnings, and recent cases (defaults to you). A cached voice channel is named only when the caller can view it; otherwise the voice field is `unavailable` and omits the name and id. Channel mentions in case reasons use that rule. A private thread, including an archived one, also needs Manage Threads on the parent or known thread membership; uncached membership is `unavailable` and omits the id. An archived public thread stays with parent visibility. A user, role, or channel mention whose id is zero or does not fit is `unavailable` |
-| `!purge [count]` | Moderation | mod | Delete recent messages. Supply a positive count (capped at 100), or omit it to use the configured default (`!clear`, `!p`) |
+| `!purge [count]` | Moderation | mod | Delete recent messages. Supply a positive count (capped at 100), or omit it to use the configured default; pinned messages count toward it but are never deleted (`!clear`, `!p`) |
 | `!say [#channel] <text>` | Moderation | mod | Post a message as the bot (`!echo`) |
 | `!slowmode [seconds]` | Moderation | mod | Set slowmode on this channel. Omit seconds to use the configured default |
 | `!banlist [limit]` | Moderation | mod | Recent bans tracked by the bot (`!bans`) |
