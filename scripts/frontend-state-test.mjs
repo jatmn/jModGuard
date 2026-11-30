@@ -10387,8 +10387,9 @@ test('Bot servers offers repeat enrollment and refresh discovers the joined serv
   const h = ownerHarness(async (url, options) => {
     assert.match(url, /\/api\/owner-servers$/);
     assert.equal(options.method, 'POST');
-    return response({ servers, install_url: installUrl });
+    return response({ servers });
   });
+  h.app.state.me.install_url = installUrl;
   const panel = h.app.TabOwnerServers();
   await settle();
   const addServer = () => findNode(panel, n => n.localName === 'a' && n.textContent === 'Add server');
@@ -10402,6 +10403,22 @@ test('Bot servers offers repeat enrollment and refresh discovers the joined serv
   assert.match(textOf(panel), /New Server/);
   assert.match(textOf(panel), /Alpha/);
   assert.equal(addServer()?.getAttribute('href'), installUrl);
+});
+
+test('Bot servers can start enrollment when the directory read fails on first load', async () => {
+  const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438';
+  const h = ownerHarness(async () => ({
+    ok: false,
+    status: 503,
+    headers: { get: () => null },
+    text: async () => JSON.stringify({ error: 'directory unavailable' }),
+  }));
+  h.app.state.me.install_url = installUrl;
+  const panel = h.app.TabOwnerServers();
+  await settle();
+  assert.match(textOf(panel), /Could not load the directory: directory unavailable/);
+  const addServer = findNode(panel, n => n.localName === 'a' && n.textContent === 'Add server');
+  assert.equal(addServer?.getAttribute('href'), installUrl);
 });
 
 test('Bot servers removal queues the leave action and follows its receipt to departure', async () => {

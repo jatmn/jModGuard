@@ -505,7 +505,7 @@ function TabOwnerServers() {
     pollRemoval(server, job, 0);
   };
   const servers = result.data?.servers || [];
-  const installUrl = result.data?.install_url;
+  const installUrl = state.me.install_url;
   return h(
     "div",
     null,

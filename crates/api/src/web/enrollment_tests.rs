@@ -10321,8 +10321,21 @@ fn fresh_request_key(label: &str) -> String {
 }
 
 #[tokio::test]
+async fn profile_offers_guild_install_to_only_the_configured_owner() {
+    let client_id = "123456789012345678";
+    let install_url = "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438";
+    for (owner, expected) in [(true, Some(install_url)), (false, None)] {
+        let f = Fixture::with_oauth_client_id(owner, client_id).await;
+        let (status, profile) = f.request("POST", "/api/me", "").await;
+        assert_eq!(status, StatusCode::OK, "{profile}");
+        assert_eq!(profile["is_bot_owner"], owner);
+        assert_eq!(profile["install_url"], serde_json::json!(expected));
+    }
+}
+
+#[tokio::test]
 async fn owner_directory_serves_string_snowflakes_for_every_server() {
-    let f = Fixture::with_oauth_client_id(true, "123456789012345678").await;
+    let f = Fixture::new(true).await;
     f.enroll(55).await;
     db::record_guild_join_info(&f.app.db, 55, "Alpha", Some("icon1"), Some(42), 5_000)
         .await
@@ -10338,8 +10351,6 @@ async fn owner_directory_serves_string_snowflakes_for_every_server() {
     let (status, body) =
         owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let install_url = "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438";
-    assert_eq!(body["install_url"], install_url);
     let servers = body["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 2);
     let active = servers.iter().find(|row| row["active"] == true).unwrap();
@@ -10360,7 +10371,6 @@ async fn owner_directory_serves_string_snowflakes_for_every_server() {
     let (status, refreshed) =
         owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
     assert_eq!(status, StatusCode::OK, "{refreshed}");
-    assert_eq!(refreshed["install_url"], install_url);
     let servers = refreshed["servers"].as_array().unwrap();
     assert_eq!(servers.len(), 3);
     assert!(
