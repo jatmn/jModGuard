@@ -994,3 +994,48 @@ async fn an_unsettled_ban_about_the_account_waits_for_settlement() {
         DirectoryErasure::ModerationInProgress
     );
 }
+
+#[tokio::test]
+async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
+    let (_f, store, scope) = ready().await;
+    let started = NOW - 1_000;
+    let row = store
+        .create_deletion_request_at(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            CaseId::new(),
+            SUBJECT,
+            MODERATOR,
+            NOW,
+            Some(started),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        row.created_at_ms, started,
+        "the request's start, not this write"
+    );
+    assert_eq!(
+        row.expires_at_ms,
+        Some(started + UNCONFIRMED_RETENTION_MS),
+        "the request expires as one"
+    );
+    for recorded_at in [NOW + 1, 0, NOW - UNCONFIRMED_RETENTION_MS] {
+        let error = store
+            .create_deletion_request_at(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                CaseId::new(),
+                OTHER,
+                MODERATOR,
+                NOW,
+                Some(recorded_at),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(DeletionError::Invalid)),
+            "{recorded_at}: {error:#}"
+        );
+    }
+}

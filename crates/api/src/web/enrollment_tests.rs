@@ -12661,6 +12661,14 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
     let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["requests"][0]["request_id"], id);
+    // Every row of one request records the same start time.
+    let starts: std::collections::BTreeSet<_> = list["requests"][0]["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["request"]["created_at_ms"].as_i64().unwrap())
+        .collect();
+    assert_eq!(starts.len(), 1, "{list}");
     assert_eq!(list["requests"][0]["guilds"].as_array().unwrap().len(), 2);
 
     // A server's moderators never see the operator's request.
@@ -13274,7 +13282,7 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
                 .method("PUT")
                 .uri(format!("/api/owner/deletions/{id}"))
                 .header("cookie", &f.cookie)
-                .header("origin", origin)
+                .header("origin", origin.as_str())
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"subject_id":"4242"}"#))
                 .unwrap(),
@@ -13294,6 +13302,39 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         .map(|g| g["guild_id"].as_str().unwrap())
         .collect();
     assert_eq!(guilds, ["10"], "{recorded}");
+
+    // Verify, preview and confirm reach the original server while the later
+    // server's store stays unavailable.
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{id}/{step}"))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{step}");
+        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let guilds = result["guilds"].as_array().unwrap();
+        assert_eq!(guilds.len(), 1, "{step}: {result}");
+        assert_eq!(guilds[0]["guild_id"], "10", "{step}: {result}");
+        assert!(guilds[0]["ok"].is_object(), "{step}: {result}");
+    }
     // Restore the join time so the store opens again, then check it.
     f.app
         .db

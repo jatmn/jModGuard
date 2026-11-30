@@ -111,6 +111,7 @@ async fn create_in(
     id: &DeletionRequestId,
     subject: i64,
     actor: i64,
+    recorded_at: Option<i64>,
 ) -> ApiResult<Value> {
     let (_, body) = app
         .commit_json_actor(
@@ -122,6 +123,7 @@ async fn create_in(
                 subject_id: subject,
                 actor_id: actor,
                 now: now_ms(),
+                recorded_at,
             },
         )
         .await
@@ -245,7 +247,16 @@ pub async fn create(
     let (enrollment, actor) = moderator(&app, &session, &headers, guild_id).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
-    let request = create_in(&app, enrollment, DeletionOrigin::Guild, &id, subject, actor).await?;
+    let request = create_in(
+        &app,
+        enrollment,
+        DeletionOrigin::Guild,
+        &id,
+        subject,
+        actor,
+        None,
+    )
+    .await?;
     Ok(Json(json!({ "request": request })))
 }
 
@@ -385,33 +396,49 @@ async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
     Ok(db::list_active_guild_enrollments(&app.db).await?)
 }
 
-/// Owner creates, steps and previews run one at a time, so a request's rows
-/// cannot change between the account check below and the writes that follow.
-/// When the bot joined this server, in the unit request timestamps use. The
-/// owner list and owner create both decide request participation with it.
+/// When the bot joined this server, in the unit request timestamps use.
 fn joined_at_ms(enrollment: &GuildEnrollment) -> i64 {
     enrollment.joined_at_ns / 1_000_000
 }
 
+/// An operator request takes part only in the servers that hosted the bot when
+/// it began. Every row of one request records that start as `created_at_ms`
+/// (see `create_deletion_request_at`), so any readable row gives the same
+/// cutoff. With no readable row the start is unknown and every server counts,
+/// so an unreadable server that could hold the request is never ignored.
+/// Recording, every owner step, preview and the dashboard (through
+/// `owner_list`'s `joined_at_ms`) all apply this one rule.
+fn takes_part(enrollment: &GuildEnrollment, recorded_at: Option<i64>) -> bool {
+    recorded_at.is_none_or(|at| joined_at_ms(enrollment) <= at)
+}
+
+/// Owner creates, steps and previews run one at a time, so a request's rows
+/// cannot change between the account check below and the writes that follow.
 static OWNER_DELETIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What the account check found for one operator request.
+struct Checked {
+    /// Servers taking part whose request could not be read. The caller must
+    /// not act there, because an unchecked row could name another account.
+    unchecked: std::collections::HashMap<i64, ApiError>,
+    /// The account each checked server's request names.
+    subjects: std::collections::HashMap<i64, i64>,
+    /// When the request began, if any row of it could be read.
+    recorded_at: Option<i64>,
+}
 
 /// Refuse to act on an operator request ID that names different accounts in
 /// different servers, however that came about, so verification, preview and
-/// confirmation never reach a mixed group. Returns the servers whose request
-/// could not be read; the caller must not act there, because an unchecked row
-/// could name another account. Also returns the account each checked server's
-/// request names.
+/// confirmation never reach a mixed group.
 async fn check_one_account(
     app: &ApiState,
     hosted: &[GuildEnrollment],
     id: &DeletionRequestId,
-) -> ApiResult<(
-    std::collections::HashMap<i64, ApiError>,
-    std::collections::HashMap<i64, i64>,
-)> {
+) -> ApiResult<Checked> {
     let mut seen = None;
-    let mut unchecked = std::collections::HashMap::new();
+    let mut unreadable = Vec::new();
     let mut subjects = std::collections::HashMap::new();
+    let mut recorded_at: Option<i64> = None;
     for enrollment in hosted {
         match read_request(
             app,
@@ -421,23 +448,33 @@ async fn check_one_account(
         )
         .await
         {
-            Ok(Some(DeletionRequest {
-                subject_id: Some(subject),
-                ..
-            })) => {
-                if seen.is_some_and(|seen| seen != subject) {
-                    return Err(ApiError(DeletionError::Conflict.into()));
+            Ok(Some(request)) => {
+                recorded_at = Some(
+                    recorded_at.map_or(request.created_at_ms, |at| at.min(request.created_at_ms)),
+                );
+                if let Some(subject) = request.subject_id {
+                    if seen.is_some_and(|seen| seen != subject) {
+                        return Err(ApiError(DeletionError::Conflict.into()));
+                    }
+                    seen = Some(subject);
+                    subjects.insert(enrollment.guild_id, subject);
                 }
-                seen = Some(subject);
-                subjects.insert(enrollment.guild_id, subject);
             }
-            Ok(_) => {}
-            Err(error) => {
-                unchecked.insert(enrollment.guild_id, error);
-            }
+            Ok(None) => {}
+            Err(error) => unreadable.push((enrollment, error)),
         }
     }
-    Ok((unchecked, subjects))
+    // A server that joined after the request began can never hold it.
+    let unchecked = unreadable
+        .into_iter()
+        .filter(|(enrollment, _)| takes_part(enrollment, recorded_at))
+        .map(|(enrollment, error)| (enrollment.guild_id, error))
+        .collect();
+    Ok(Checked {
+        unchecked,
+        subjects,
+        recorded_at,
+    })
 }
 
 /// The outcome for one hosted server. Errors name the step, never the requester.
@@ -559,11 +596,8 @@ pub async fn owner_create(
     // missed, and a server missed by a request that has finished somewhere needs
     // a new request.
     //
-    // A request covers the servers that hosted the bot when it was first
-    // recorded. Recording it again fills only those servers, never one that
-    // joined later, so the dashboard can tell which servers take part from the
-    // request's first `created_at_ms` and each server's join time, even when a
-    // server cannot be read. `owner_list` reports the same join times.
+    // Recording it again fills only the servers that take part (`takes_part`),
+    // and every row is written with the request's one start time.
     let mut unreadable = Vec::new();
     let mut existing_in = Vec::new();
     let mut recorded_at: Option<i64> = None;
@@ -597,17 +631,15 @@ pub async fn owner_create(
             Err(error) => unreadable.push((enrollment.guild_id, per_guild(enrollment, Err(error)))),
         }
     }
-    let takes_part =
-        |enrollment: &GuildEnrollment| recorded_at.is_none_or(|at| joined_at_ms(enrollment) <= at);
-    // A server that joined after the request was recorded can never hold it,
-    // so its outage does not block filling the servers that take part.
+    // A server that joined after the request began can never hold it, so its
+    // outage does not block filling the servers that take part.
     let unreadable: Vec<Value> = unreadable
         .into_iter()
         .filter(|(guild, _)| {
             hosted
                 .iter()
                 .find(|enrollment| enrollment.guild_id == *guild)
-                .is_some_and(&takes_part)
+                .is_some_and(|enrollment| takes_part(enrollment, recorded_at))
         })
         .map(|(_, failure)| failure)
         .collect();
@@ -643,10 +675,13 @@ pub async fn owner_create(
             })),
         ));
     }
+    // One start time for the whole request: a fresh request starts now, after
+    // every listed server joined, and rows added later keep the original start.
+    let started = recorded_at.unwrap_or_else(now_ms);
     let mut results = Vec::new();
     for enrollment in hosted
         .into_iter()
-        .filter(|enrollment| takes_part(enrollment))
+        .filter(|enrollment| takes_part(enrollment, recorded_at))
     {
         let outcome = create_in(
             &app,
@@ -655,6 +690,7 @@ pub async fn owner_create(
             &id,
             subject,
             actor,
+            Some(started),
         )
         .await;
         results.push(per_guild(&enrollment, outcome));
@@ -749,11 +785,18 @@ async fn owner_step(
     let only = only.map(|(guilds, _)| guilds);
     let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(app).await?;
-    let (mut unchecked, subjects) = if matches!(step, DeletionStep::Cancel) {
-        Default::default()
+    // Cancel reaches every server, so a mixed or partly unreadable request can
+    // always be withdrawn; every other step acts only where the request takes
+    // part and was checked.
+    let checked = if matches!(step, DeletionStep::Cancel) {
+        None
     } else {
-        check_one_account(app, &hosted, &id).await?
+        Some(check_one_account(app, &hosted, &id).await?)
     };
+    let recorded_at = checked.as_ref().and_then(|checked| checked.recorded_at);
+    let (mut unchecked, subjects) = checked
+        .map(|checked| (checked.unchecked, checked.subjects))
+        .unwrap_or_default();
     let mut results = Vec::new();
     // A selected server the bot left after the preview still gets an outcome.
     for guild in only.iter().flatten() {
@@ -768,10 +811,20 @@ async fn owner_step(
         }
     }
     for enrollment in hosted {
-        if only
+        let selected = only
             .as_ref()
-            .is_some_and(|only| !only.contains(&enrollment.guild_id))
-        {
+            .is_none_or(|only| only.contains(&enrollment.guild_id));
+        if !selected {
+            continue;
+        }
+        // A server that joined after the request began holds no row of it.
+        if !takes_part(&enrollment, recorded_at) {
+            if only.is_some() {
+                results.push(per_guild(
+                    &enrollment,
+                    Err(ApiError(DeletionError::NotFound.into())),
+                ));
+            }
             continue;
         }
         // A server whose request could not be checked is not acted on.
@@ -822,10 +875,18 @@ pub async fn owner_preview(
     let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(&app).await?;
     // A server whose request could not be checked is never previewed, even if
-    // a later read succeeds; its error blocks confirmation.
-    let (mut unchecked, _) = check_one_account(&app, &hosted, &id).await?;
+    // a later read succeeds; its error blocks confirmation. A server that
+    // joined after the request began holds no row and is left out.
+    let Checked {
+        mut unchecked,
+        recorded_at,
+        ..
+    } = check_one_account(&app, &hosted, &id).await?;
     let mut results = Vec::new();
     for enrollment in hosted {
+        if !takes_part(&enrollment, recorded_at) {
+            continue;
+        }
         if let Some(error) = unchecked.remove(&enrollment.guild_id) {
             results.push(per_guild(&enrollment, Err(error)));
             continue;

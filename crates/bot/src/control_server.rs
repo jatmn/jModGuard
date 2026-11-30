@@ -1031,6 +1031,7 @@ mod tests {
             subject_id: 4242 + i64::from(u32::from(id)),
             actor_id: 7,
             now: 1,
+            recorded_at: None,
         };
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
 

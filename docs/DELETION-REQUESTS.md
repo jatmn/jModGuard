@@ -46,9 +46,14 @@ store holds no requests, so it never blocks the others. A
 request ID stays bound to one account: recording it again for the same account
 fills servers an unfinished create missed, and an ID that has finished in any
 server is closed, so a missed server needs a new request. An operator request
-takes part only in the servers that hosted the bot when it was first recorded:
-recording it again fills only those servers, so a server that joined later
-never receives it and its outage never blocks the request or its result. The
+takes part only in the servers that hosted the bot when it began. Every row of
+the request records that one start time as `created_at_ms`, including rows
+added later to servers the first attempt missed, so any readable row gives the
+same cutoff and the request expires as one. Recording it again, verifying,
+previewing, confirming and retrying all act only in those servers, so a server
+that joined later never receives the request and its outage never blocks the
+request or its result. With no readable row the start is unknown and every
+server counts. Cancel reaches every server. The
 dashboard keeps the entered account after a partial create and reuses the same
 request ID when Record request is selected again, offers Start a new request
 instead, and drops the saved ID by itself once the API reports it closed. An

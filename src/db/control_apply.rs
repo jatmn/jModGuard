@@ -352,6 +352,10 @@ pub enum ControlOp {
         subject_id: i64,
         actor_id: i64,
         now: i64,
+        /// When the request began, for a row added to an existing operator
+        /// request; every row of one request shares it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recorded_at: Option<i64>,
     },
     /// Verify, confirm, retry or cancel a deletion request in one guild.
     StepDeletionRequest {
@@ -1472,17 +1476,19 @@ async fn apply_control_inner(
             subject_id,
             actor_id,
             now,
+            recorded_at,
         } => {
             let (store, scope) = captured_guild(tenant, scope).await.map_err(as_enrollment)?;
             saved_value(
                 store
-                    .create_deletion_request(
+                    .create_deletion_request_at(
                         scope,
                         origin,
                         request_id.try_into()?,
                         subject_id,
                         actor_id,
                         now,
+                        recorded_at,
                     )
                     .await
                     .map_err(as_enrollment)?,
