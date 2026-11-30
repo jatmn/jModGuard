@@ -292,8 +292,9 @@ pub async fn erase_user_core_records(
 }
 
 /// Replace the subject's ID in one page of other members' audit log rows after
-/// `after`, keeping each row so their history stays consistent. Returns the
-/// number changed and the cursor for the next page, if any.
+/// `after`, keeping each row so their history stays consistent. Run before
+/// [`erase_user_core_records`], which clears the subject as actor and counts
+/// those rows. Returns the number counted and the cursor for the next page.
 pub async fn redact_user_core_events(
     db: &Db,
     enrollment: GuildEnrollment,
@@ -313,12 +314,17 @@ pub async fn redact_user_core_events(
         }
         tx.ensure_mutation_receipt()?;
         let mut changed = 0;
-        for (id, _, data) in rows {
-            changed += tx.execute_rows(
+        for (id, actor, data) in rows {
+            let updated = tx.execute_rows(
                 "UPDATE events SET data=?3 WHERE guild_id=?1 AND id=?2",
                 params![guild, id, data],
                 1,
             )? as u64;
+            // A row where they were also the actor is counted once, when the
+            // actor is cleared; this runs before that step.
+            if actor != subject {
+                changed += updated;
+            }
         }
         tx.commit()?;
         Ok((changed, next))

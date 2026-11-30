@@ -32,7 +32,8 @@ Requests live in the guild store table `guild_deletion_requests` (guild schema
   the row.
 - One unfinished request per origin and account is allowed in a membership.
 - Expired rows are hidden immediately. The bot prunes them in bounded batches
-  every hour in every active server, and when a new request is recorded.
+  every hour in every active server, retrying within five minutes after a
+  database outage, and when a new request is recorded.
 - A completed request keeps the request ID, timestamps, the handlers' Discord
   IDs, the verification method, the attempt count and counts of what changed.
   It keeps no ID, name or excerpt of the requester. Logs name the request ID and

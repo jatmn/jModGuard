@@ -3185,4 +3185,30 @@ mod user_erasure {
             "the expired row and its Discord ID are gone"
         );
     }
+
+    #[tokio::test]
+    async fn an_audit_row_naming_the_requester_twice_counts_once() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        // The requester acted on another member and is named in the stored data.
+        f.db.with_conn(|conn| {
+            conn.execute_batch_bounded(
+                &format!(
+                    "INSERT INTO events(guild_id,event_type,user_id,actor_id,data,created_at) VALUES(10,'note',79,{SUBJECT},'{{\"by\":\"{SUBJECT}\"}}','now')"
+                ),
+                1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+        let id = confirm(&f, &ours).await;
+        f.tenant.drive_user_erasures(&|_, _| {}).await.unwrap();
+        let done = state(&f, &ours, &id).await;
+        assert_eq!(done.state, DeletionState::Complete);
+        assert_eq!(done.result.core_records, 1);
+        assert_eq!(
+            core_count(&f, "SELECT COUNT(*) FROM events WHERE actor_id IS NULL AND json_extract(data,'$.by')='[removed]'").await,
+            1
+        );
+    }
 }

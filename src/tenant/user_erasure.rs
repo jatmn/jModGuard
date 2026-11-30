@@ -256,15 +256,19 @@ impl TenantRuntime {
             );
             return Ok(Attempt::Attention(ErasureAttention::EvidenceCleanupPending));
         }
-        let mut core = db::erase_user_core_records(&self.core, enrollment.clone(), subject).await?;
+        // Other members' audit rows first, while the actor column still shows
+        // which rows the actor step will count.
+        let mut events = 0;
         let mut after = 0;
         loop {
             let (changed, next) =
                 db::redact_user_core_events(&self.core, enrollment.clone(), subject, after).await?;
-            core.core_records += changed;
+            events += changed;
             let Some(next) = next else { break };
             after = next;
         }
+        let mut core = db::erase_user_core_records(&self.core, enrollment.clone(), subject).await?;
+        core.core_records += events;
         if core != Default::default() {
             store
                 .add_deletion_counts(scope.clone(), id.clone(), subject, core, now_ms())
