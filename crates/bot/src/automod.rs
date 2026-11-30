@@ -1954,7 +1954,8 @@ async fn execute_live<'a>(
             .is_some();
     // Ban and reply recheck at their own dispatch boundaries below.
     if ((rule.action == "delete" && msg_channel.zip(msg_id).is_some())
-        || (custom_text && matches!(rule.action.as_str(), "warn" | "kick" | "timeout")))
+        || ((custom_text || preset_dispatch.is_some())
+            && matches!(rule.action.as_str(), "warn" | "kick" | "timeout")))
         && (!message_rule_is_current().await || !app.activation.may_record())
     {
         return None;
@@ -6436,6 +6437,112 @@ mod tests {
         assert!(!recheck().await);
 
         drop((app, writer));
+        let _ = std::fs::remove_file(&path);
+        crate::tenant::remove_sidecars(&path);
+    }
+
+    #[tokio::test]
+    async fn media_preset_member_actions_recheck_separate_connection_disable_after_admission() {
+        for action in ["warn", "kick", "timeout"] {
+            for disable in [false, true] {
+                media_preset_member_action_after_admission(action, disable).await;
+            }
+        }
+    }
+
+    async fn media_preset_member_action_after_admission(action: &str, disable: bool) {
+        use super::{ConfigDispatch, execute_live};
+        use serenity::all::{GuildId, Member, User, UserId};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let path =
+            std::env::temp_dir().join(format!("preset_member_{:032x}.db", rand::random::<u128>()));
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        assert!(
+            crate::db::claim_active_bot(
+                &app.db,
+                app.activation.instance(),
+                jmodguard::control::now_ms(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap()
+        );
+        app.activation.mark_lock_held(true);
+        let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rule = media_rule();
+        rule.dry_run = false;
+        rule.log_automod = false;
+        rule.open_case = false;
+        rule.actions[0].action = action.into();
+        rule.actions[0].duration_minutes = if action == "timeout" { 5 } else { 0 };
+        crate::db::upsert_rule(&app.db, 10, MEDIA_RULE_ID, &rule)
+            .await
+            .unwrap();
+        app.poll_config_version().await.unwrap();
+        let cfg = app.configs.get(&app.db, 10).await.unwrap();
+        let mut message = msg(70, "https://other.test", 0, false, false);
+        message.guild_id = 10;
+        message.author_id = 99;
+        let pending = app.automod.evaluate(&cfg, &message).unwrap();
+        assert_eq!(pending.rule_id, MEDIA_RULE_ID);
+        // The snapshot recheck_preset admitted before the write-fence read.
+        let dispatch = ConfigDispatch::new(10, &cfg, app.db.config_write_generation());
+        if disable {
+            let writer = crate::db::Db::open(&path, 2).unwrap();
+            rule.enabled = false;
+            crate::db::upsert_rule(&writer, 10, MEDIA_RULE_ID, &rule)
+                .await
+                .unwrap();
+            assert!(dispatch.is_current(&app));
+        }
+
+        let mut user = User::default();
+        user.id = UserId::new(99);
+        user.name = "member".into();
+        let mut member = Member::default();
+        member.guild_id = GuildId::new(10);
+        member.user = user.clone();
+        let stub = DiscordStub::bind(None);
+        let settings = &cfg.rules[MEDIA_RULE_ID];
+        let outcome = execute_live(
+            &app,
+            &stub.http,
+            &stub.cache,
+            GuildId::new(10),
+            &user,
+            Some(&member),
+            Some(42),
+            Some(70),
+            &pending,
+            &settings.actions[0],
+            settings,
+            Some(enrollment),
+            Default::default(),
+            "r",
+            Some(&dispatch),
+            false,
+            false,
+            false,
+        )
+        .await;
+        let seen = stub.finish();
+        let warns = crate::db::list_warns(&app.db, 10, 99).await.unwrap();
+        assert_eq!(outcome.is_some(), !disable, "{action}: {seen:?}");
+        let expected: &[&str] = match (disable, action) {
+            (true, _) | (false, "warn") => &[],
+            (false, "kick") => &["DELETE /api/v10/guilds/10/members/99"],
+            (false, _) => &["PATCH /api/v10/guilds/10/members/99"],
+        };
+        assert_eq!(seen, expected, "{action}");
+        assert_eq!(warns.len(), usize::from(!disable && action == "warn"));
+
+        drop(app);
         let _ = std::fs::remove_file(&path);
         crate::tenant::remove_sidecars(&path);
     }
