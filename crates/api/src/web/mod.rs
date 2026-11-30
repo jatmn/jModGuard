@@ -20,6 +20,7 @@ mod save;
 mod server_admins;
 pub mod server_names;
 pub mod state;
+mod system_admins;
 pub mod updates;
 pub mod usage;
 
@@ -416,9 +417,8 @@ async fn reject_retired_session(app: &ApiState, session: &Session) -> ApiResult<
     Ok(())
 }
 
-/// Session owner check that does not call Discord. Preview sessions never
-/// inherit owner authority. The returned context has no guild membership.
-pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthCtx> {
+/// Checks a session identity for instance-level authority without calling Discord.
+async fn session_user_id(app: &ApiState, session: &Session) -> ApiResult<u64> {
     reject_retired_session(app, session).await?;
     if preview::current().is_some() {
         return Err(ApiError(anyhow::anyhow!(
@@ -450,6 +450,13 @@ pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthC
         }
         auth.last_used = Some(std::time::Instant::now());
     }
+    Ok(user_id)
+}
+
+/// Session owner check that does not call Discord. Preview sessions never
+/// inherit owner authority. The returned context has no guild membership.
+pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthCtx> {
+    let user_id = session_user_id(app, session).await?;
     let owner = app.cfg.bot.owner_id;
     if owner == 0 || user_id != owner {
         return Err(ApiError(anyhow::anyhow!(
@@ -1745,45 +1752,49 @@ async fn api_me(
     } else {
         None
     };
-    let (can_enroll_server, needs_server_approval) = if owner || preview::current().is_some() {
-        (false, false)
-    } else {
-        let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
-        let candidates = auth
-            .guilds
-            .iter()
-            .filter_map(|guild| guild.id.parse().ok())
-            .collect();
-        let (granted, blocked) =
-            crate::db::dashboard_server_admin_access(&state.db, user, candidates)
+    let (is_system_admin, can_enroll_server, needs_server_approval) =
+        if owner || preview::current().is_some() {
+            (false, false, false)
+        } else {
+            let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
+            let candidates = auth
+                .guilds
+                .iter()
+                .filter_map(|guild| guild.id.parse().ok())
+                .collect();
+            let crate::db::DashboardProfileAccess {
+                is_system_admin,
+                can_enroll_server,
+                blocked_guilds: blocked,
+            } = crate::db::dashboard_profile_access(&state.db, user, candidates)
                 .await
                 .map_err(|error| {
                     tracing::warn!("server admin discovery unavailable: {error:#}");
                     ApiError(GuildAccessError::Unverified.into())
                 })?;
-        let needs_approval = !granted
-            && auth.guilds.iter().any(|guild| {
-                guild.manage_permission()
-                    && guild
-                        .id
-                        .parse::<i64>()
-                        .is_ok_and(|id| blocked.contains(&id))
-            });
-        if !blocked.is_empty() {
-            auth.guilds = auth
-                .guilds
-                .iter()
-                .filter(|guild| {
-                    guild
-                        .id
-                        .parse::<i64>()
-                        .is_ok_and(|id| !blocked.contains(&id))
-                })
-                .cloned()
-                .collect();
-        }
-        (granted, needs_approval)
-    };
+            let needs_approval = !can_enroll_server
+                && auth.guilds.iter().any(|guild| {
+                    guild.manage_permission()
+                        && guild
+                            .id
+                            .parse::<i64>()
+                            .is_ok_and(|id| blocked.contains(&id))
+                });
+            if !blocked.is_empty() {
+                auth.guilds = auth
+                    .guilds
+                    .iter()
+                    .filter(|guild| {
+                        guild
+                            .id
+                            .parse::<i64>()
+                            .is_ok_and(|id| !blocked.contains(&id))
+                    })
+                    .cloned()
+                    .collect();
+            }
+            (is_system_admin, can_enroll_server, needs_approval)
+        };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
     let guilds: Vec<serde_json::Value> = auth
@@ -1829,6 +1840,7 @@ async fn api_me(
         "role_scope_missing": role_scope_missing,
         "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
         "is_bot_owner": owner,
+        "is_system_admin": is_system_admin,
         "install_url": install_url,
         "can_enroll_server": can_enroll_server,
         "needs_server_approval": needs_server_approval,
@@ -2072,6 +2084,18 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route("/logout", axum::routing::post(logout))
         .route("/oauth/callback", get(callback))
         .route("/api/me", get_post(api_me))
+        .route(
+            "/api/system-admins",
+            axum::routing::post(system_admins::grants),
+        )
+        .route(
+            "/api/system-admins/grant",
+            axum::routing::post(system_admins::grant),
+        )
+        .route(
+            "/api/system-admins/{user_id}",
+            axum::routing::delete(system_admins::revoke),
+        )
         .route(
             "/api/owner-servers",
             axum::routing::post(directory::overview),

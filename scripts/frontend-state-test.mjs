@@ -10768,7 +10768,7 @@ test('configured bot owner can open the fleet workspace without a server selecti
   await h.app.init();
   await settle();
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions']);
+    ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins']);
   assert.equal(h.nodes.get('#guild-select'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
@@ -12450,6 +12450,7 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
     logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates', servers: 'Bot servers', 'server-admins': 'Server admins',
     resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
     'owner-deletions': 'Deletions (all servers)',
+    'system-admins': 'System admins',
   };
   const h = ownerHarness(async () => response({ servers: [] }));
   h.app.state.guilds[0].can_handle_deletions = true;
@@ -12492,7 +12493,7 @@ test('sidebar groups pages as Overview, Moderation, Automod, Configuration and O
     ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
     ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
     ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Owner', 'servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions'],
+    ['Owner', 'servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins'],
   ]);
   // Dashboard is already selected. Click it last so every button must change the tab.
   for (const tab of groups(owner).flatMap(([, ...tabs]) => tabs).reverse()) {
@@ -13556,7 +13557,7 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.navigate('dashboard');
   const labels = navLabels(owner);
-  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)']);
+  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)', 'System admins']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
   nonOwner.app.navigate('dashboard');
@@ -14457,6 +14458,156 @@ function restoreResourcesFixture(guilds, configRead, preview = false, identity =
   h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId: guilds[0]?.id, tab: 'resources' }));
   return { h, calls, urls: () => calls.map(({ url }) => url) };
 }
+
+test('a system admin can grant and approve enrollment without an owner workspace', async () => {
+  const userId = '9007199254740997';
+  const guildId = '9007199254740999';
+  const requestId = 'a'.repeat(32);
+  const request = { guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId };
+  let pending = false;
+  let granted = false;
+  let unavailable = false;
+  let delayedRead = null;
+  const h = harness(async (url, options) => {
+    assert.equal(options.method, 'POST');
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: true,
+    });
+    if (url === '/api/server-enrollments/pending') {
+      if (unavailable) return readFailure(503, 'Approval queue temporarily unavailable');
+      if (delayedRead) {
+        const read = delayedRead;
+        delayedRead = null;
+        return read.promise;
+      }
+      return response({
+        requests: pending ? [request] : [],
+      });
+    }
+    if (url === '/api/server-admins/grant') {
+      assert.deepEqual(JSON.parse(options.body), { user_id: userId });
+      granted = true;
+      return response({ changed: true });
+    }
+    if (url === `/api/server-enrollments/${guildId}/approve`) {
+      assert.deepEqual(JSON.parse(options.body), { request_id: requestId });
+      pending = false;
+      unavailable = true;
+      return response({ changed: true });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Server approvals');
+  assert.match(content.textContent, /No requests awaiting approval/);
+  visibility(h, 'hidden');
+  pending = true;
+  h.advanceTime(180000);
+  visibility(h, 'visible');
+  await settle();
+  assert.match(content.textContent, /Enrolling server/, 'returning after the refresh interval reads new requests');
+  for (const ownerTab of ['servers', 'server-admins', 'system-admins']) {
+    assert.equal(h.nodes.get(`#tabs [data-tab="${ownerTab}"]`), null);
+  }
+  assert.equal(h.document.querySelector('a[href="/administration/index.html"]'), null);
+  const input = content.querySelector('input');
+  input.value = userId;
+  await fire(input, 'input');
+  const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
+  await fire(button('Grant access'), 'click');
+  assert.equal(granted, true);
+  const approve = button('Approve');
+  approve.focus();
+  const revalidation = Promise.withResolvers();
+  delayedRead = revalidation;
+  visibility(h, 'hidden');
+  h.advanceTime(180000);
+  visibility(h, 'visible');
+  await settle();
+  assert.equal(delayedRead, null, 'the queue started its scheduled read');
+  assert.ok(h.document.activeElement === approve, 'a pending queue read preserves focus');
+  revalidation.resolve(response({ requests: [request] }));
+  await settle();
+  assert.ok(h.document.activeElement === approve, 'refreshing the same request preserves focus');
+  await fire(approve, 'click');
+  assert.equal(pending, false);
+  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
+  assert.equal(button('Approve'), undefined, 'a failed refresh leaves no stale approval action');
+  unavailable = false;
+  await fire(button('Refresh'), 'click');
+  assert.match(content.textContent, /No requests awaiting approval/);
+});
+
+test('the owner can add and remove a system admin from the roster', async () => {
+  const userId = '9007199254740997';
+  const grantId = 'a'.repeat(32);
+  let admins = [];
+  let unavailable = false;
+  let delayedRead = null;
+  const h = harness(async (url, options) => {
+    if (url === '/api/me') return response({
+      user: { id: '99' }, guilds: [], is_bot_owner: true, is_system_admin: false,
+    });
+    if (url === '/api/system-admins') {
+      assert.equal(options.method, 'POST');
+      if (unavailable) return readFailure(503, 'System admin roster temporarily unavailable');
+      if (delayedRead) {
+        const read = delayedRead;
+        delayedRead = null;
+        return read.promise;
+      }
+      return response({ admins });
+    }
+    if (url === '/api/system-admins/grant') {
+      assert.equal(options.method, 'POST');
+      assert.deepEqual(JSON.parse(options.body), { user_id: userId });
+      admins = [{ user_id: userId, grant_id: grantId }];
+      return response({ changed: true });
+    }
+    if (url === `/api/system-admins/${userId}`) {
+      assert.equal(options.method, 'DELETE');
+      assert.deepEqual(JSON.parse(options.body), { grant_id: grantId });
+      admins = [];
+      unavailable = true;
+      return response({ changed: true });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await fire(h.nodes.get('#tabs [data-tab="system-admins"]'), 'click');
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'System admins');
+  assert.match(content.textContent, /No system admins/);
+  const input = content.querySelector('input');
+  input.value = userId;
+  await fire(input, 'input');
+  const button = label => [...content.querySelectorAll('button')].find(node => node.textContent === label);
+  await fire(button('Grant access'), 'click');
+  assert.match(content.textContent, new RegExp(userId));
+  const revoke = button('Revoke access');
+  revoke.focus();
+  const revalidation = Promise.withResolvers();
+  delayedRead = revalidation;
+  const refresh = [...h.timers].find(([, timer]) => timer.delay === 180000);
+  assert.ok(refresh, 'a visible roster schedules the next refresh');
+  h.timers.delete(refresh[0]);
+  h.advanceTime(refresh[1].delay);
+  await refresh[1].fn();
+  await settle();
+  assert.equal(delayedRead, null, 'the roster started its scheduled read');
+  assert.ok(h.document.activeElement === revoke, 'a pending roster read preserves focus');
+  revalidation.resolve(response({ admins }));
+  await settle();
+  assert.ok(h.document.activeElement === revoke, 'refreshing the same grant preserves focus');
+  await fire(revoke, 'click');
+  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
+  assert.equal(button('Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
+  unavailable = false;
+  await fire(button('Refresh'), 'click');
+  assert.match(content.textContent, /No system admins/);
+});
 
 test('restored Bot Resources defers a slow guild configuration until Dashboard opens', async () => {
   const [guild] = switcherGuilds;

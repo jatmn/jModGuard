@@ -631,13 +631,43 @@ pub async fn dashboard_server_admin_access(
     user: i64,
     guilds: Vec<i64>,
 ) -> Result<(bool, std::collections::HashSet<i64>)> {
+    let access = dashboard_access_snapshot(db, user, guilds, false).await?;
+    Ok((access.can_enroll_server, access.blocked_guilds))
+}
+
+pub struct DashboardProfileAccess {
+    pub can_enroll_server: bool,
+    pub is_system_admin: bool,
+    pub blocked_guilds: std::collections::HashSet<i64>,
+}
+
+/// Profile discovery only. Protected operations check live authorization separately.
+pub async fn dashboard_profile_access(
+    db: &Db,
+    user: i64,
+    guilds: Vec<i64>,
+) -> Result<DashboardProfileAccess> {
+    dashboard_access_snapshot(db, user, guilds, true).await
+}
+
+async fn dashboard_access_snapshot(
+    db: &Db,
+    user: i64,
+    guilds: Vec<i64>,
+    include_system_admin: bool,
+) -> Result<DashboardProfileAccess> {
     let guilds = serde_json::to_string(&guilds)?;
+    let system_admin = if include_system_admin {
+        "EXISTS(SELECT 1 FROM system_admins WHERE user_id=?1)"
+    } else {
+        "0"
+    };
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let (granted, blocked): (bool, String) = tx.query_row(
+        let (can_enroll_server, is_system_admin, blocked): (bool, bool, String) = tx.query_row(
             &format!(
                 "WITH has_grant AS (SELECT EXISTS(SELECT 1 FROM server_admins WHERE user_id=?1) AS granted)
-                 SELECT granted,
+                 SELECT granted, {system_admin},
                         (SELECT json_group_array(candidate.value) FROM json_each(?2) candidate
                          LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
                          WHERE (e.guild_id IS NOT NULL AND NOT ({GRANDFATHERED_DASHBOARD})
@@ -646,10 +676,14 @@ pub async fn dashboard_server_admin_access(
                  FROM has_grant"
             ),
             params![user, guilds],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         tx.finish_read()?;
-        Ok((granted, serde_json::from_str(&blocked)?))
+        Ok(DashboardProfileAccess {
+            can_enroll_server,
+            is_system_admin,
+            blocked_guilds: serde_json::from_str(&blocked)?,
+        })
     })
     .await
 }

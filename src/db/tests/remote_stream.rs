@@ -1900,6 +1900,35 @@ async fn advised_claim_expiry_before_busy_fallback_leaves_primary_pool_available
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_profile_reads_both_admin_grants_in_one_snapshot() {
+    let path = super::tmp_db_path("remote_dashboard_profile");
+    let local = Db::open(&path, 2).unwrap();
+    enroll_guild(&local, 10, 1).await.unwrap();
+    grant_server_admin(&local, 42).await.unwrap();
+    system_admins::grant_system_admin(&local, 42).await.unwrap();
+    let (fixture, remote) = HranaFixture::modeled_latency_database(
+        &path,
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Arc::default(),
+    )
+    .await;
+    let reads = fixture.read_begins();
+    let access = dashboard_profile_access(&remote, 42, vec![10, 20])
+        .await
+        .unwrap();
+    assert!(access.is_system_admin);
+    assert!(access.can_enroll_server);
+    assert_eq!(access.blocked_guilds, HashSet::from([10, 20]));
+    assert_eq!(fixture.read_begins(), reads + 1);
+
+    drop(remote);
+    drop(fixture);
+    drop(local);
+    super::cleanup_db(&path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
     let path = super::tmp_db_path("remote_slow_action_due");
     let local = Db::open(&path, 2).unwrap();

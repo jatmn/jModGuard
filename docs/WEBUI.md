@@ -315,6 +315,18 @@ the delegate's WebUI access. The owner can separately remove the bot from
 **Bot servers**. A new grant or a replacement installation needs new approval.
 Global configuration and Updates stay owner-only.
 
+### Delegate enrollment approvals
+
+The configured owner can add and remove a **System admin** from the **System
+admins** page using a Discord user ID. A system admin opens **Server approvals**
+to grant a server admin account and approve pending server enrollments.
+Revoking system admin access removes those powers on the current login.
+Previously issued server grants and approvals keep their own lifecycle.
+
+The configured owner alone can manage system admin grants, revoke server
+admin grants, change their limits or assignments, or access Updates, recovery,
+and global configuration.
+
 ### Access by Discord role
 
 In an installation that retains Discord-based access, a Manage Server admin can

@@ -26,6 +26,44 @@ fn remote_options(migrate: bool) -> DbOpenOptions {
 
 #[tokio::test]
 #[ignore = "requires a disposable remote libSQL server"]
+async fn system_admin_revocation_is_visible_across_remote_connections() {
+    use jmodguard::db::{
+        ControlOp, ControlReply, apply_control, has_system_admin_grant, list_system_admins,
+    };
+    let writer = Db::open_with(remote_options(true)).unwrap();
+    let reader = Db::open_with(remote_options(false)).unwrap();
+    let user_id = 41_002;
+    assert!(!has_system_admin_grant(&reader, user_id).await.unwrap());
+    assert!(matches!(
+        apply_control(&writer, None, ControlOp::GrantSystemAdmin { user_id }, None)
+            .await
+            .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    assert!(has_system_admin_grant(&reader, user_id).await.unwrap());
+    let grant_id = list_system_admins(&reader)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|grant| grant.user_id == user_id)
+        .unwrap()
+        .grant_id;
+    assert!(matches!(
+        apply_control(
+            &writer,
+            None,
+            ControlOp::RevokeSystemAdmin { user_id, grant_id },
+            None
+        )
+        .await
+        .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    assert!(!has_system_admin_grant(&reader, user_id).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable remote libSQL server"]
 async fn server_approval_binds_an_unapproved_remote_membership() {
     use jmodguard::db::{
         GuildDashboardAccess, approve_server_enrollment, dashboard_guild_enrollment, enroll_guild,
