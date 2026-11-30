@@ -105,9 +105,10 @@ Allowed roles (`grant_roles`, **Also allow these roles** in the WebUI): a member
 holding one of these role IDs passes the `mod` or `admin` level check without the
 Discord permission. They never satisfy `owner`. They replace only the level check:
 the `roles` and `channels` restrictions still apply, and so do the checks a
-command makes when it runs (for example, the onboarding trap's Manage Server
-check). Built-in overrides and custom commands both take them. Only someone with
-Manage Server (or Administrator) can add, change or remove them, because command
+command makes when it runs (for example, the [role hierarchy](#role-hierarchy)
+for ban, kick and timeout, and the onboarding trap's Manage Server check).
+Built-in overrides and custom commands both take them. Only someone with Manage
+Server (or Administrator) can add, change or remove them, because command
 edits, resets and configuration copies need Manage Server in the API and in the
 bot's writer; a Web UI `settings` role cannot edit commands. Allowed roles are per
 server: a save at the global scope is refused, a copy into the global scope drops
@@ -116,6 +117,26 @@ them, and @everyone or role ID 0 is refused. Slash commands are registered witho
 the same check when one is used. An older bot ignores allowed roles and drops them
 when it saves a command, so nobody gains access through them until both services
 are updated; save them again afterwards if a rolling update removed them.
+
+### Role hierarchy
+
+`ban`, `softban`, `kick` and `timeout` (prefix and slash), and custom-command
+`timeout`, `kick` and `ban` steps, apply the same role hierarchy as
+[queued WebUI bans](BOT-ACTIONS.md#queued-bans), however the caller was allowed
+to use the command. They refuse the server owner, and a member whose highest
+role is not below the caller's, unless the caller owns the server. Equal roles
+are refused; roles at the same position rank the lower role ID higher, as in
+Discord. The check reads the server, the target and the caller from Discord
+when the command runs (up to three requests), so cached roles do not decide.
+Someone who is not in the server can still be banned by ID. When the bot cannot
+read that data, or a member holds a role the server read does not list, the
+command is refused and nothing is changed. A ban is checked before it holds
+the member's ban slot, and again after the bot's lookup of an existing Discord
+ban, right before it is recorded and sent. A custom command is refused before
+any of its steps run, and checks again before each `timeout`, `kick` or `ban`
+step; a step refused then is skipped, and the reply always ends with that
+notice, whatever the response template. After the first skipped step, later
+ones are counted on one summary line. Earlier steps are not undone.
 
 ## Custom commands (action plans)
 
@@ -133,7 +154,7 @@ be at least `mod`. Without a target, self-service steps use the caller.
 | `log` | emit a log event to its configured channel |
 | `add_role` / `remove_role` | grant/revoke a role on the target (or caller when omitted) |
 | `timeout` | timeout the required target |
-| `kick` / `ban` | kick/ban the required target (gated by the command's permission) |
+| `kick` / `ban` | kick/ban the required target (gated by the command's permission and the [role hierarchy](#role-hierarchy)) |
 | `delete_command_message` | delete the message that invoked the command |
 | `react` | add an emoji reaction to the invoking message |
 | `wait` | sleep N seconds before the next step |

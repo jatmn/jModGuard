@@ -80,6 +80,13 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
             "targeted action plans require the command permission to be mod or higher"
         ));
     }
+    // Timeout, kick and ban steps follow the built-in commands' role
+    // hierarchy. Refuse before any step runs; each such step rechecks it.
+    if let Some(target) = target
+        && plan_requires_target(steps)
+    {
+        super::behaviors::refuse_outranked_target(env, target).await?;
+    }
     if let Some(target) = target {
         vars.insert("target_id".into(), target.to_string());
         vars.insert(
@@ -92,6 +99,7 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         );
     }
     let mut execution = PlanExecution::new(steps);
+    let mut skipped = Vec::new();
 
     while let Some((idx, step)) = execution.current() {
         let res = run_step(
@@ -105,9 +113,15 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         )
         .await;
         if let Err(e) = res {
+            if let Some(refusal) = e.downcast_ref::<super::behaviors::HierarchyRefusal>() {
+                skipped.push((step, refusal.to_string()));
+            }
             tracing::warn!("plan step {idx} of `{}` failed: {e:#}", env.cmd.name);
         }
         execution.advance();
+    }
+    if let Some(notice) = skipped_steps_notice(&skipped) {
+        vars.insert(PLAN_STEP_SKIPPED_VAR.into(), notice);
     }
     let PlanExecution {
         responses,
@@ -238,6 +252,57 @@ async fn target_member(env: &CmdEnv<'_>, target: UserId) -> Result<serenity::mod
         .map_err(|e| anyhow!("target is not available in this server: {e}"))
 }
 
+/// Plan variable holding skipped-step notices. The reply renderer keeps it
+/// visible whatever the command's response template.
+pub(super) const PLAN_STEP_SKIPPED_VAR: &str = "plan_step_skipped";
+
+/// Rechecks the role hierarchy right before a moderation step, since roles
+/// may change while earlier steps run. A refusal skips only this step.
+async fn recheck_rank(env: &CmdEnv<'_>, target: UserId) -> Result<()> {
+    super::behaviors::refuse_outranked_target(env, target).await
+}
+
+/// The reply notice for steps the role hierarchy skipped, without implying
+/// earlier steps were undone: the first in full, then one bounded summary
+/// counting every later skipped step by type.
+fn skipped_steps_notice(skipped: &[(&PlanStep, String)]) -> Option<String> {
+    let name = |step: &PlanStep| match step {
+        PlanStep::Timeout { .. } => "timeout",
+        PlanStep::Kick => "kick",
+        _ => "ban",
+    };
+    let ((first, reason), rest) = skipped.split_first()?;
+    let mut notice = jmodguard::templates::render_bounded(
+        jmodguard::defaults::PLAN_STEP_SKIPPED_TEMPLATE,
+        &std::collections::BTreeMap::from([
+            ("step".into(), name(first).to_owned()),
+            ("reason".into(), reason.clone()),
+        ]),
+        2000,
+    );
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (step, _) in rest {
+        match counts.iter_mut().find(|(seen, _)| *seen == name(step)) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name(step), 1)),
+        }
+    }
+    if !counts.is_empty() {
+        let steps = counts
+            .iter()
+            .map(|(step, count)| format!("`{step}` ×{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        notice.push('\n');
+        notice.push_str(&jmodguard::templates::render_bounded(
+            jmodguard::defaults::PLAN_STEPS_ALSO_SKIPPED_TEMPLATE,
+            &std::collections::BTreeMap::from([("steps".into(), steps)]),
+            2000,
+        ));
+    }
+    Some(notice)
+}
+
 async fn require_plan_writer(activation: &crate::activation::Activation) -> Result<()> {
     #[cfg(test)]
     plan_effect_pause::checkpoint().await;
@@ -362,6 +427,7 @@ async fn run_step(
         }
         PlanStep::Timeout { minutes } => {
             let target = target.expect("target-required plan steps are validated before execution");
+            recheck_rank(env, target).await?;
             let mut member = target_member(env, target).await?;
             let until = serenity::model::Timestamp::from_unix_timestamp(
                 chrono::Utc::now().timestamp() + (*minutes as i64) * 60,
@@ -381,6 +447,7 @@ async fn run_step(
         PlanStep::Kick => {
             let target = target.expect("target-required plan steps are validated before execution");
             super::behaviors::refuse_bot_target(env, target)?;
+            recheck_rank(env, target).await?;
             let member = target_member(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             run_guarded_case_step(
@@ -444,6 +511,9 @@ async fn run_step(
                     }
                 }
                 crate::member_directory::BanContinuation::BanThenRecord => {
+                    // The ban lookup may wait on Discord; check rank after it
+                    // and before any attempt is recorded.
+                    recheck_rank(env, target).await?;
                     if !env.app.activation.may_record() {
                         anyhow::bail!("writer lease is not held");
                     }
