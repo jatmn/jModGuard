@@ -15167,3 +15167,78 @@ test('a partly finished fleet request confirms only previewed servers and keeps 
   await settle();
   assert.deepEqual(confirms, [{ guilds: ['20'], subject_id: '4242' }], 'confirmation names only the previewed servers and account');
 });
+
+test('a zero-removal result with a retained ban does not claim nothing was stored', () => {
+  const { app } = harness();
+  const text = app.deletionResultText({
+    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
+    result: { retained_active_bans: 1 },
+  }, 'First');
+  assert.doesNotMatch(text, /We found no stored data about your account\./);
+  assert.match(text, /Apart from the active ban described below/);
+  assert.match(text, /active ban keeps only your Discord ID/);
+});
+
+test('an owner request recovers a partial create under the same ID and reports the last completion', async () => {
+  const id = 'e'.repeat(32);
+  const puts = [];
+  let firstPut = true;
+  const day = (d) => Date.UTC(2026, 0, d);
+  let rows = [];
+  const h = ownerHarness(async (url, options) => {
+    const method = options.method || 'GET';
+    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
+      return response({
+        requests: rows.length ? [{ request_id: id, guilds: rows }] : [],
+        hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: day(20) }],
+        unavailable_guilds: ['30'],
+      });
+    }
+    const match = url.match(/\/api\/owner\/deletions\/([0-9a-f]{32})$/);
+    if (match && method === 'PUT') {
+      puts.push([match[1], JSON.parse(options.body)]);
+      if (firstPut) {
+        firstPut = false;
+        return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
+      }
+      return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', ok: {} }] });
+    }
+    return new Promise(() => {});
+  });
+  h.app.navigate('owner-deletions');
+  await settle();
+  const content = () => h.nodes.get('#content').textContent;
+  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
+  const input = () => [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  input().value = '4242';
+  await fire(input(), 'input');
+  await fire(button('Record request'), 'click');
+  await settle();
+  assert.equal(input().value, '4242', 'a partial create keeps the entered account');
+  await fire(button('Record request'), 'click');
+  await settle();
+  assert.equal(puts.length, 2);
+  assert.equal(puts[1][0], puts[0][0], 'the retry reuses the original request ID');
+  assert.equal(input().value, '', 'a finished create clears the form');
+
+  // An unfinished request missing a server offers to record it under the same ID.
+  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: day(1), result: {} } }];
+  await fire(button('Refresh'), 'click');
+  await settle();
+  assert.match(content(), /Not recorded in 1 server: 20\./);
+  await fire(button('Record in the missing servers'), 'click');
+  await settle();
+  assert.deepEqual(puts[2], [id, { subject_id: '4242' }]);
+
+  // Both servers finished on different days; server 30 joined later and is unreadable.
+  rows = [
+    { guild_id: '10', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(3), result: { warnings: 1 } } },
+    { guild_id: '20', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(9), result: {} } },
+  ];
+  await fire(button('Refresh'), 'click');
+  await settle();
+  assert.doesNotMatch(content(), /their status is unknown/, 'a later-joined unreadable server does not block');
+  assert.match(content(), /Result for the requester/);
+  const last = new Date(day(9)).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  assert.ok(content().includes(`completed on ${last}`), 'the receipt uses the last completion');
+});

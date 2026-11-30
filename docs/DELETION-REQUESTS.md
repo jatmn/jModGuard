@@ -45,7 +45,10 @@ refused with `deletion_conflict`; such a request can only be cancelled. A server
 store holds no requests, so it never blocks the others. A
 request ID stays bound to one account: recording it again for the same account
 fills servers an unfinished create missed, and an ID that has finished in any
-server is closed, so a missed server needs a new request.
+server is closed, so a missed server needs a new request. The dashboard keeps
+the entered account after a partial create and reuses the same request ID when
+Record request is selected again, and an unfinished request that missed a
+server offers Record in the missing servers under its own ID.
 
 ## Request lifecycle
 

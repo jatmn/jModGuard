@@ -11986,7 +11986,9 @@ function deletionResultText(request, where) {
     `Your data deletion request (reference ${deletionReference(request.request_id)}) for ${where} was completed on ${deletionDate(request.completed_at_ms)}.`,
     removed.length
       ? `We removed or redacted: ${removed.join(", ")}.`
-      : "We found no stored data about your account.",
+      : Number(result.retained_active_bans) > 0
+        ? "Apart from the active ban described below, we found no stored data about your account to remove."
+        : "We found no stored data about your account.",
     "Your Discord ID, message excerpts and other identifying details were removed from moderation cases and their history. Other members' information in those cases was kept.",
     "Moderation actions already taken in Discord, such as bans, were not changed, and messages already posted to Discord are handled by Discord and the server.",
   ];
@@ -12216,6 +12218,7 @@ function TabOwnerDeletions() {
   const result = useApiRead(isBotOwner() ? "/api/owner/deletions" : null);
   const [subject, setSubject] = useState("");
   const [previews, setPreviews] = useState({});
+  const [pendingCreate, setPendingCreate] = useState(null);
   if (!isBotOwner()) {
     return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
   }
@@ -12231,14 +12234,28 @@ function TabOwnerDeletions() {
     const failed = failures(response);
     if (failed) throw failed;
   };
-  const record = async () => {
-    const id = parseSnowflake(subject.trim());
-    if (!id) throw new Error("Enter the requester's numeric Discord user ID.");
-    const response = await apiRequest(`/api/owner/deletions/${newDeletionRequestId()}`, "PUT", { subject_id: id });
-    setSubject("");
+  // Record `subject` under `requestId` in every hosted server. One request ID
+  // stays bound to one account: a retry after a partial or failed create
+  // reuses the same ID so the servers it missed join the same request.
+  const recordIn = async (requestId, subjectId) => {
+    const response = await apiRequest(`/api/owner/deletions/${requestId}`, "PUT", { subject_id: subjectId });
     result.refresh();
     const failed = failures(response);
     if (failed) throw failed;
+  };
+  const record = async () => {
+    const id = parseSnowflake(subject.trim());
+    if (!id) throw new Error("Enter the requester's numeric Discord user ID.");
+    const requestId = pendingCreate?.subject === id ? pendingCreate.id : newDeletionRequestId();
+    setPendingCreate({ subject: id, id: requestId });
+    try {
+      await recordIn(requestId, id);
+    } catch (error) {
+      error.message = `${error.message} Select Record request again to finish this same request.`;
+      throw error;
+    }
+    setPendingCreate(null);
+    setSubject("");
     toast("Request recorded in every server. Verify the requester next.", "success");
   };
   const onPreview = async (id) => {
@@ -12315,10 +12332,18 @@ function TabOwnerDeletions() {
           const present = new Set(group.guilds.map((guild) => guild.guild_id));
           // Only servers that already hosted the bot when the request was recorded.
           const recordedAt = Math.min(...rows.map((row) => row.created_at_ms));
+          const joinedBefore = (guildId) => {
+            const joined = hosted.find((guild) => guild.guild_id === guildId)?.joined_at_ms;
+            return !Number.isFinite(joined) || joined <= recordedAt;
+          };
           const missing = hosted
-            .filter((guild) => !present.has(guild.guild_id) && !unavailable.includes(guild.guild_id) && guild.joined_at_ms <= recordedAt)
+            .filter((guild) => !present.has(guild.guild_id) && !unavailable.includes(guild.guild_id) && joinedBefore(guild.guild_id))
             .map((guild) => guild.guild_id);
-          const incomplete = missing.length > 0 || unavailable.length > 0;
+          const unreadable = unavailable.filter(joinedBefore);
+          const incomplete = missing.length > 0 || unreadable.length > 0;
+          // A request no server has finished still holds its account, so the
+          // servers it missed can join the same request.
+          const stillOpen = (row) => !rows.some((other) => other.state === "complete") && Boolean(row.subject_id);
           // The least advanced server decides the next step for the whole request.
           let lead = stateOrder.map((phase) => rows.find((row) => row.state === phase)).find(Boolean) || rows[0];
           if (incomplete && lead.state === "complete") lead = { ...lead, state: "attention", attention: "servers_missing" };
@@ -12335,7 +12360,9 @@ function TabOwnerDeletions() {
           const preview = previews[group.request_id];
           const ready = group.guilds.filter((guild) => guild.request.state === "verified").map((guild) => guild.guild_id);
           const stale = Boolean(preview) && ready.some((guild) => !preview.guilds.includes(guild));
-          const total = { ...lead, result: {} };
+          // The whole request finished when its last server did.
+          const finished = rows.map((row) => row.completed_at_ms).filter(Number.isFinite);
+          const total = { ...lead, result: {}, completed_at_ms: finished.length ? Math.max(...finished) : lead.completed_at_ms };
           for (const row of rows) {
             for (const [key, value] of Object.entries(row.result || {})) total.result[key] = (total.result[key] || 0) + (Number(value) || 0);
           }
@@ -12350,8 +12377,15 @@ function TabOwnerDeletions() {
                 h("div", { key }, h(DeletionStatus, {
                   request: { ...lead, state: row.state, attention: row.attention ?? null },
                 }), ` ${count} server${count === 1 ? "" : "s"}`)),
-              missing.length > 0 && h("p", { className: "err" }, `Not recorded in ${missing.length} server${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}. Record a new request to cover them.`),
-              unavailable.length > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
+              missing.length > 0 && h("p", { className: "err" }, `Not recorded in ${missing.length} server${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.${stillOpen(lead) ? "" : " Record a new request to cover them."}`),
+              missing.length > 0 && stillOpen(lead) && !isPreview() && h(ActionButton, {
+                className: "btn btn-sm",
+                onClick: async () => {
+                  await recordIn(group.request_id, lead.subject_id);
+                  toast("Request recorded in the missing servers", "success");
+                },
+              }, "Record in the missing servers"),
+              unreadable.length > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
             h("td", null,
               stale && lead.state === "verified" && h("p", { className: "muted" }, "Another server is ready since the preview. Preview again before confirming."),
               h(DeletionRequestControls, {
