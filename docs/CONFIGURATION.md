@@ -69,7 +69,8 @@ See [Bot Resources](WEBUI.md#tabs).
 ### Bunny provider cost estimates
 
 Set these optional variables in the **API process** environment. Use stats-only
-keys restricted to the listed resources. Example values are placeholders.
+keys restricted to the listed resources. Example values are placeholders. The API
+loads these settings at startup. Restart the API process after changing them.
 
 | Variable | Placeholder | Purpose |
 |---|---|---|
@@ -85,8 +86,10 @@ keys restricted to the listed resources. Example values are placeholders.
 
 Set a matching key and ID for each service you want to see. Either database
 ID can be used by itself. Copy uppercase database IDs as issued. The API
-does not trim or change ID case. The Bunny panel appears only when the API can
-start a collector for at least one valid key-and-ID pair. The CDN panel
+does not trim or change ID case. The Bunny panel shows estimates from collectors
+the API can start and explains when Bunny statistics are configured but
+unavailable. When two database feeds are configured, the panel shows known
+amounts as partial while figures from either feed are missing. The CDN panel
 requires both CDN settings and a bot build that supports CDN snapshots on the
 authenticated writer link. The CDN collector requests only the configured
 zone's statistics and discards account balance history when parsing.

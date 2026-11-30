@@ -185,7 +185,10 @@ async fn mock_reply(
 fn unset_and_partial_config_only_enable_complete_pairs() {
     let cache = Cache::default();
     cache.enable(&Config::load(|_| None));
-    assert!(cache.view(instant()).is_none());
+    assert!(matches!(
+        cache.view(instant()),
+        Provider::NotConfigured { .. }
+    ));
 
     for (variable, value) in [
         ("JMODGUARD_BUNNY_MC_APP_ID", MC),
@@ -196,8 +199,10 @@ fn unset_and_partial_config_only_enable_complete_pairs() {
         let cfg = Config::load(|name| (name == variable).then(|| value.to_owned()));
         assert!(cfg.sources.is_empty());
         cache.enable(&cfg);
-        assert!(cache.0.read().unwrap().is_none(), "{variable}");
-        assert!(cache.view(instant()).is_none(), "{variable}");
+        assert!(
+            !matches!(cache.view(instant()), Provider::Configured(_)),
+            "{variable}"
+        );
     }
 
     let cfg = Config::load(|name| match name {
@@ -209,7 +214,7 @@ fn unset_and_partial_config_only_enable_complete_pairs() {
     assert_eq!(cfg.sources.len(), 1);
     assert_eq!(cfg.sources[0].id, GUILD);
     cache.enable(&cfg);
-    let view = serde_json::to_value(cache.view(instant()).unwrap()).unwrap();
+    let view = serde_json::to_value(cache.view(instant())).unwrap();
     assert_eq!(view["database"]["configured_resources"], 1);
     for service in ["magic_containers", "database", "storage", "cdn"] {
         assert_eq!(view[service]["status"], "unavailable");
@@ -434,7 +439,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
         failed: false,
     };
     cache.publish(source.service, &feed);
-    let report = serde_json::to_value(cache.view(observed).unwrap()).unwrap();
+    let report = serde_json::to_value(cache.view(observed)).unwrap();
     let cpu_report = report["magic_breakdown"]["cpu"].as_f64().unwrap();
     assert!((cpu_report - cpu).abs() < 1e-12);
     let volume_report = report["magic_breakdown"]["volume"].as_f64().unwrap();
@@ -668,7 +673,7 @@ async fn magic_container_estimates_apply_regional_egress_rates() {
         failed: false,
     };
     cache.publish(source.service, &feed);
-    let value = serde_json::to_value(cache.view(historical.to).unwrap()).unwrap();
+    let value = serde_json::to_value(cache.view(historical.to)).unwrap();
     let history = &value["history"][0]["magic_containers"];
     assert_eq!(history["egress_rate_unknown"], true);
     assert!(history["usd"].is_null());
@@ -879,7 +884,10 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
 
         {
             let cache = app.bunny_costs.0.read().unwrap();
-            let cached = &cache.as_ref().unwrap()[&Service::Cdn].months;
+            let CacheState::Configured(feeds) = &*cache else {
+                panic!("CDN collector did not start");
+            };
+            let cached = &feeds[&Service::Cdn].months;
             assert_eq!(cached.len(), 2);
             assert_clean(&serde_json::to_string(cached).unwrap());
         }
@@ -1019,7 +1027,7 @@ async fn magic_container_volume_is_a_partial_subtotal_before_the_first_hour_clos
     assert!((volume - 0.000416666666666667).abs() < 1e-12);
     assert_eq!(data.month_to_date, Some(volume));
 
-    let report = serde_json::to_value(app.bunny_costs.view(now).unwrap()).unwrap();
+    let report = serde_json::to_value(app.bunny_costs.view(now)).unwrap();
     assert_eq!(report["magic_containers"]["partial"], true);
     assert_eq!(report["magic_containers"]["month_to_date_usd"], volume);
     assert_eq!(report["magic_breakdown"]["volume"], volume);
@@ -1089,7 +1097,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
         ..Feed::default()
     };
     app.bunny_costs.publish(source.service, &feed);
-    let report = serde_json::to_value(app.bunny_costs.view(now).unwrap()).unwrap();
+    let report = serde_json::to_value(app.bunny_costs.view(now)).unwrap();
     assert_eq!(report["magic_containers"]["month_to_date_usd"], 0.1875);
     assert_eq!(report["magic_containers"]["projected_usd"], 3.50);
     assert_eq!(report["magic_breakdown"]["cpu"], Value::Null);
@@ -1126,7 +1134,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
         .await
         .unwrap();
     assert_eq!(mock.state.lock().unwrap().requests.len(), 3);
-    let report = serde_json::to_value(app.bunny_costs.view(now).unwrap()).unwrap();
+    let report = serde_json::to_value(app.bunny_costs.view(now)).unwrap();
     assert_eq!(report["magic_cpu_hourly_averages"]["min"], 0.04);
     assert_eq!(report["magic_cpu_hourly_averages"]["max"], 0.04);
     assert_eq!(report["magic_containers"]["projected_usd"], 2.50);
@@ -1209,18 +1217,153 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
     }));
 }
 
+#[test]
+fn bunny_cache_failure_does_not_claim_missing_credentials() {
+    let cache = Cache::default();
+    let result = std::panic::catch_unwind(|| {
+        let _write = cache.0.write().unwrap();
+        panic!("fixture cache failure");
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        serde_json::to_value(cache.view(instant())).unwrap(),
+        json!({"status": "unavailable", "reason": "collector_cache_unavailable"})
+    );
+}
+
 #[tokio::test]
-async fn startup_leaves_bunny_costs_unconfigured_when_client_creation_fails() {
+async fn bunny_startup_failure_is_reported_to_the_owner() {
+    use super::super::resources::tests::owner_response_at;
+
     let file =
         DbFile(std::env::temp_dir().join(format!("bunny_costs_{}.db", rand::random::<u64>())));
     let mut api_cfg = ApiProcessConfig::default();
     api_cfg.db.path = file.0.clone();
+    api_cfg.bot.owner_id = 99;
     let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
 
     spawn_with_config(&app, config(), "invalid-url");
 
-    assert!(app.bunny_costs.0.read().unwrap().is_none());
-    assert!(app.bunny_costs.view(instant()).is_none());
+    let body = owner_response_at(&app, instant()).await;
+    assert_eq!(
+        body["provider"],
+        json!({"status": "unavailable", "reason": "collector_start_failed"})
+    );
+}
+
+#[test]
+fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
+    let cache = Cache::default();
+    cache.enable(&config());
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let previous = shift_month(month, -1);
+    let now_secs = now.timestamp();
+    let snapshot = |month: NaiveDate, fetched_at, month_to_date, projection| BunnyCostSnapshot {
+        month,
+        fetched_at,
+        data: MonthData {
+            days: month
+                .iter_days()
+                .take_while(|day| *day < shift_month(month, 1))
+                .map(|day| {
+                    (
+                        day,
+                        Cost {
+                            complete: true,
+                            ..Cost::default()
+                        },
+                    )
+                })
+                .collect(),
+            month_to_date,
+            projection,
+            ..MonthData::default()
+        },
+    };
+    let core = Feed {
+        months: [
+            (month, snapshot(month, now_secs, Some(0.0), Some(1.0))),
+            (previous, snapshot(previous, now_secs, Some(1.5), None)),
+        ]
+        .into(),
+        failed: false,
+    };
+    cache.publish(Service::CoreDatabase, &core);
+
+    for guild in [
+        Feed::default(),
+        Feed {
+            months: [
+                (month, snapshot(month, now_secs - 1, None, None)),
+                (previous, snapshot(previous, now_secs - 1, None, None)),
+            ]
+            .into(),
+            failed: false,
+        },
+    ] {
+        cache.publish(Service::GuildDatabase, &guild);
+        let value = serde_json::to_value(cache.view(now)).unwrap();
+        assert_eq!(
+            value["database"],
+            json!({
+                "configured_resources": 2,
+                "status": "partial",
+                "month_to_date_usd": 0.0,
+                "projected_usd": 1.0,
+                "projection_partial": true,
+                "last_updated_secs": now_secs,
+                "partial": true,
+            })
+        );
+        assert_eq!(
+            value["history"][0]["database"],
+            json!({"usd": 1.5, "partial": true, "egress_rate_unknown": false})
+        );
+    }
+
+    let mut guild = Feed {
+        months: [
+            (month, snapshot(month, now_secs - 2, Some(2.0), Some(3.0))),
+            (previous, snapshot(previous, now_secs - 3, Some(2.5), None)),
+        ]
+        .into(),
+        failed: false,
+    };
+    cache.publish(Service::GuildDatabase, &guild);
+    let value = serde_json::to_value(cache.view(now)).unwrap();
+    assert_eq!(
+        value["database"],
+        json!({
+            "configured_resources": 2,
+            "status": "available",
+            "month_to_date_usd": 2.0,
+            "projected_usd": 4.0,
+            "last_updated_secs": now_secs - 2,
+            "partial": false,
+        })
+    );
+    assert_eq!(
+        value["history"][0]["database"],
+        json!({"usd": 4.0, "partial": false, "egress_rate_unknown": false})
+    );
+
+    guild.failed = true;
+    cache.publish(Service::GuildDatabase, &guild);
+    let value = serde_json::to_value(cache.view(now)).unwrap();
+    assert_eq!(value["database"]["status"], "unavailable");
+    assert_eq!(value["database"]["last_updated_secs"], now_secs - 2);
+    assert_eq!(value["database"]["month_to_date_usd"], 2.0);
+
+    let guild_today = &mut guild.months.get_mut(&month).unwrap().data;
+    guild_today.month_to_date = None;
+    guild.failed = false;
+    cache.publish(Service::GuildDatabase, &guild);
+    let view = serde_json::to_value(cache.view(now)).unwrap();
+    let database = &view["database"];
+    assert_eq!(database["partial"], true);
+    assert_eq!(database["projected_usd"], 4.0);
+    assert!(database.get("projection_partial").is_none());
 }
 
 #[test]
@@ -1290,7 +1433,9 @@ fn history_stays_partial_until_each_resource_covers_the_final_day() {
                 ..Feed::default()
             },
         );
-        let report = cache.view(viewed_at).unwrap();
+        let Provider::Configured(report) = cache.view(viewed_at) else {
+            panic!("Database collectors did not start");
+        };
         let database = report.history[0].database.as_ref().unwrap();
         assert_eq!(database.usd, Some(0.0));
         assert_eq!(database.partial, !complete);
@@ -1565,7 +1710,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
     assert!(!partial.closed && partial.partial);
     assert!((partial.month_to_date.unwrap() - 0.385).abs() < 1e-10);
     assert!(!partial.days[&last_day].complete);
-    let expected = serde_json::to_value(app.bunny_costs.view(now).unwrap()).unwrap();
+    let expected = serde_json::to_value(app.bunny_costs.view(now)).unwrap();
     assert_eq!(
         expected["history"].as_array().unwrap().last().unwrap()["storage"]["partial"],
         true
@@ -1581,7 +1726,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
         .await
         .unwrap();
     assert_eq!(
-        serde_json::to_value(restarted.bunny_costs.view(now).unwrap()).unwrap(),
+        serde_json::to_value(restarted.bunny_costs.view(now)).unwrap(),
         expected
     );
     assert_eq!(mock.state.lock().unwrap().requests.len(), 2);
@@ -1610,7 +1755,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
         3,
         "completed and retention-truncated months are settled"
     );
-    let complete_view = serde_json::to_value(restarted.bunny_costs.view(now).unwrap()).unwrap();
+    let complete_view = serde_json::to_value(restarted.bunny_costs.view(now)).unwrap();
     assert_eq!(
         complete_view["history"].as_array().unwrap().last().unwrap()["storage"]["partial"],
         false
@@ -1624,7 +1769,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
     assert_eq!(error, Failure::Http(403));
     feed.failed = true;
     restarted.bunny_costs.publish(source.service, &feed);
-    let stale = serde_json::to_value(restarted.bunny_costs.view(later).unwrap()).unwrap();
+    let stale = serde_json::to_value(restarted.bunny_costs.view(later)).unwrap();
     assert_eq!(stale["storage"]["status"], "unavailable");
     assert_eq!(stale["storage"]["last_updated_secs"], now.timestamp());
     assert_eq!(stale["history"], complete_view["history"]);

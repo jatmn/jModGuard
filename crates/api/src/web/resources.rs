@@ -3,6 +3,7 @@
 //! process; the bot's come from the status row it saves each minute. History
 //! reads are cached briefly so refreshing the page cannot multiply database
 //! reads. The optional Bunny estimates come from the background collector.
+use super::bunny_costs::Provider;
 use super::state::ApiState;
 use super::usage::authorize;
 use axum::Json;
@@ -305,7 +306,7 @@ struct ResourcesOverview<'a> {
     history_status: &'static str,
     memory_billing: Value,
     processes: ResourceProcesses<'a>,
-    provider: Value,
+    provider: Provider,
     range: &'static str,
     rows_read: Value,
     span_secs: i64,
@@ -331,7 +332,7 @@ fn build_response(
     history_status: &'static str,
     api_status: &ProcessStatus,
     estimate: &HostingEstimateConfig,
-    provider: Option<super::bunny_costs::Report>,
+    provider: Provider,
 ) -> Response {
     let ResourceWindow {
         span_secs,
@@ -375,10 +376,7 @@ fn build_response(
                 history: prepared.map(|history| history.bot.as_ref()),
             },
         },
-        provider: provider.map_or_else(
-            || json!({"status": "not_configured", "reason": "no_scoped_read_only_key"}),
-            |report| json!(report),
-        ),
+        provider,
         range: range.label(),
         rows_read: json!({"status": "unavailable", "reason": "not_reported_by_database_client"}),
         span_secs,

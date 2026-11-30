@@ -92,14 +92,18 @@ impl Source {
 
 struct Config {
     sources: Vec<Source>,
+    has_scoped_key: bool,
 }
 
 impl Config {
     fn load(get: impl Fn(&str) -> Option<String>) -> Self {
         let mc_key = get("JMODGUARD_BUNNY_MC_STATS_KEY");
         let data_key = get("JMODGUARD_BUNNY_DATA_STATS_KEY");
-        let cdn_key = get("JMODGUARD_BUNNY_CDN_STATS_KEY")
-            .filter(|key| key.bytes().all(|byte| byte.is_ascii_graphic()));
+        let cdn_key = get("JMODGUARD_BUNNY_CDN_STATS_KEY");
+        let has_scoped_key = [&mc_key, &data_key, &cdn_key]
+            .iter()
+            .any(|key| key.as_deref().is_some_and(|key| !key.is_empty()));
+        let cdn_key = cdn_key.filter(|key| key.bytes().all(|byte| byte.is_ascii_graphic()));
         let mc = get("JMODGUARD_BUNNY_MC_APP_ID");
         let core = get("JMODGUARD_BUNNY_DB_CORE_ID");
         let guild = get("JMODGUARD_BUNNY_DB_GUILD_ID");
@@ -129,7 +133,10 @@ impl Config {
             )
         })
         .collect();
-        Self { sources }
+        Self {
+            sources,
+            has_scoped_key,
+        }
     }
 }
 
@@ -283,19 +290,38 @@ struct Feed {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(RwLock<Option<BTreeMap<Service, Feed>>>);
+enum CacheState {
+    #[default]
+    NotConfigured,
+    Unavailable(&'static str),
+    Configured(BTreeMap<Service, Feed>),
+}
+
+#[derive(Default)]
+pub(super) struct Cache(RwLock<CacheState>);
 
 impl Cache {
-    fn enable(&self, config: &Config) {
+    fn set_state(&self, new_state: CacheState) {
         if let Ok(mut state) = self.0.write() {
-            *state = (!config.sources.is_empty()).then(|| {
+            *state = new_state;
+        }
+    }
+
+    fn enable(&self, config: &Config) {
+        let state = if !config.sources.is_empty() {
+            CacheState::Configured(
                 config
                     .sources
                     .iter()
                     .map(|source| (source.service, Feed::default()))
-                    .collect()
-            });
-        }
+                    .collect(),
+            )
+        } else if config.has_scoped_key {
+            CacheState::Unavailable("invalid_collector_configuration")
+        } else {
+            CacheState::NotConfigured
+        };
+        self.set_state(state);
     }
 
     #[cfg(test)]
@@ -305,17 +331,24 @@ impl Cache {
 
     fn publish(&self, service: Service, feed: &Feed) {
         if let Ok(mut cache) = self.0.write()
-            && let Some(slot) = cache
-                .as_mut()
-                .and_then(|services| services.get_mut(&service))
+            && let CacheState::Configured(services) = &mut *cache
+            && let Some(slot) = services.get_mut(&service)
         {
             *slot = feed.clone();
         }
     }
 
-    pub(super) fn view(&self, now: DateTime<Utc>) -> Option<Report> {
-        let cache = self.0.read().ok()?;
-        let feeds = cache.as_ref()?;
+    pub(super) fn view(&self, now: DateTime<Utc>) -> Provider {
+        let Ok(cache) = self.0.read() else {
+            return Provider::Unavailable {
+                reason: "collector_cache_unavailable",
+            };
+        };
+        let feeds = match &*cache {
+            CacheState::NotConfigured => return Provider::default(),
+            CacheState::Unavailable(reason) => return Provider::Unavailable { reason },
+            CacheState::Configured(feeds) => feeds,
+        };
         let month = month_start(now.date_naive());
         let magic: Vec<_> = feeds.get(&Service::MagicContainers).into_iter().collect();
         let storage: Vec<_> = feeds.get(&Service::Storage).into_iter().collect();
@@ -361,8 +394,7 @@ impl Cache {
                 volume: row.data.allocated_volume_cost,
             }
         });
-        Some(Report {
-            status: "configured",
+        Provider::Configured(Box::new(Report {
             month: month.format("%Y-%m").to_string(),
             magic_containers: current(&magic, month),
             magic_breakdown: breakdown,
@@ -376,13 +408,28 @@ impl Cache {
                 .and_then(|row| row.data.cdn.as_ref())
                 .map(|cdn| cdn.usage.clone()),
             history,
-        })
+        }))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum Provider {
+    NotConfigured { reason: &'static str },
+    Unavailable { reason: &'static str },
+    Configured(Box<Report>),
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Self::NotConfigured {
+            reason: "no_scoped_read_only_key",
+        }
     }
 }
 
 #[derive(Serialize)]
 pub(super) struct Report {
-    status: &'static str,
     month: String,
     magic_containers: Current,
     magic_breakdown: Option<MagicBreakdown>,
@@ -410,6 +457,8 @@ struct Current {
     configured_resources: usize,
     month_to_date_usd: Option<f64>,
     projected_usd: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    projection_partial: bool,
     last_updated_secs: Option<i64>,
     partial: bool,
 }
@@ -421,6 +470,7 @@ impl Default for Current {
             configured_resources: 0,
             month_to_date_usd: None,
             projected_usd: None,
+            projection_partial: false,
             last_updated_secs: None,
             partial: false,
         }
@@ -432,21 +482,50 @@ fn current(feeds: &[&Feed], month: NaiveDate) -> Current {
         configured_resources: feeds.len(),
         ..Current::default()
     };
-    if feeds.is_empty() {
-        return view;
-    }
-    let rows: Option<Vec<_>> = feeds.iter().map(|feed| feed.months.get(&month)).collect();
-    let Some(rows) = rows else { return view };
-    view.month_to_date_usd = rows.iter().map(|row| row.data.month_to_date).sum();
-    view.projected_usd = rows.iter().map(|row| row.data.projection).sum();
-    view.last_updated_secs = rows.iter().map(|row| row.fetched_at).min();
-    view.partial = rows.iter().any(|row| row.data.partial);
-    if !feeds.iter().any(|feed| feed.failed)
-        && (view.month_to_date_usd.is_some()
-            || view.projected_usd.is_some()
-            || rows.iter().any(|row| row.data.cdn.is_some()))
-    {
-        view.status = "available";
+    let rows: Vec<_> = feeds
+        .iter()
+        .filter_map(|feed| feed.months.get(&month))
+        .collect();
+    view.month_to_date_usd = rows
+        .iter()
+        .filter_map(|row| row.data.month_to_date)
+        .reduce(|a, b| a + b);
+    view.projected_usd = rows
+        .iter()
+        .filter_map(|row| row.data.projection)
+        .reduce(|a, b| a + b);
+    view.projection_partial = view.projected_usd.is_some()
+        && rows
+            .iter()
+            .filter(|row| row.data.projection.is_some())
+            .count()
+            < feeds.len();
+    // A combined estimate is dated by its oldest contributing observation.
+    view.last_updated_secs = rows
+        .iter()
+        .filter(|row| {
+            feeds.len() == 1
+                || row.data.month_to_date.is_some()
+                || row.data.projection.is_some()
+                || row.data.cdn.is_some()
+        })
+        .map(|row| row.fetched_at)
+        .min();
+    let missing_feed_amounts = rows.len() != feeds.len()
+        || (feeds.len() > 1
+            && rows
+                .iter()
+                .any(|row| row.data.month_to_date.is_none() || row.data.projection.is_none()));
+    let has_values = view.month_to_date_usd.is_some()
+        || view.projected_usd.is_some()
+        || rows.iter().any(|row| row.data.cdn.is_some());
+    view.partial = rows.iter().any(|row| row.data.partial) || (has_values && missing_feed_amounts);
+    if has_values && !feeds.iter().any(|feed| feed.failed) {
+        view.status = if missing_feed_amounts {
+            "partial"
+        } else {
+            "available"
+        };
     }
     view
 }
@@ -469,20 +548,23 @@ struct HistoryMonth {
 }
 
 fn historic(feeds: &[&Feed], month: NaiveDate) -> Option<HistoricalCost> {
-    if feeds.is_empty() {
-        return None;
-    }
-    let rows: Option<Vec<_>> = feeds.iter().map(|feed| feed.months.get(&month)).collect();
-    let rows = rows?;
+    let rows: Vec<_> = feeds
+        .iter()
+        .filter_map(|feed| feed.months.get(&month))
+        .collect();
     let egress_rate_unknown = rows.iter().any(|row| row.data.egress_rate_unknown());
     let usd = rows
         .iter()
-        .map(|row| row.data.month_to_date)
-        .sum::<Option<f64>>();
+        .filter_map(|row| row.data.month_to_date)
+        .reduce(|a, b| a + b);
     let end = shift_month(month, 1);
     (usd.is_some() || egress_rate_unknown).then(|| HistoricalCost {
         usd,
-        partial: rows.iter().any(|row| !row.data.covers(month, end)),
+        partial: rows.len() != feeds.len()
+            || rows.iter().any(|row| {
+                !row.data.covers(month, end)
+                    || (feeds.len() > 1 && row.data.month_to_date.is_none())
+            }),
         egress_rate_unknown,
     })
 }
@@ -638,9 +720,12 @@ pub fn spawn(app: &Arc<ApiState>) {
 
 fn spawn_with_config(app: &Arc<ApiState>, config: Config, base: &str) {
     if config.sources.is_empty() {
+        app.bunny_costs.enable(&config);
         return;
     }
     let Ok(client) = Client::new(base, DEADLINE) else {
+        app.bunny_costs
+            .set_state(CacheState::Unavailable("collector_start_failed"));
         tracing::warn!("Bunny statistics client could not start");
         return;
     };
