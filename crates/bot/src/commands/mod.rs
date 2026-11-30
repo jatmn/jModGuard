@@ -4399,14 +4399,14 @@ mod tests {
         }
     }
 
-    struct CommandTestFixture {
+    pub(super) struct CommandTestFixture {
         // Fields drop in order, so the database closes before its directory is removed.
-        app: Arc<BotState>,
+        pub(super) app: Arc<BotState>,
         _directory: CommandTestDirectory,
     }
 
     impl CommandTestFixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path =
                 std::env::temp_dir().join(format!("cmd_test_{:032x}", rand::random::<u128>()));
             std::fs::create_dir(&path).unwrap();

@@ -294,7 +294,7 @@ and ordinary main pushes ignore reported CVE advisories but still fail when
 always fails the `frontend` group on a high or critical advisory and on an
 advisory-endpoint failure. There is no fail-open switch for cargo-audit; the only
 cargo-audit ignore is `RUSTSEC-2026-0258` in `.cargo/audit.toml` (see #349).
-Its UTC expiry is in `.cargo/audit-expiries` (2027-01-15); every ignored
+Its UTC expiry is in `.cargo/audit-expiries` (2027-04-15); every ignored
 advisory needs an expiry line there. Any other unfixable transitive advisory is
 handled by pinning or dropping that package. GitHub-hosted Dependabot Updates dynamic workflows
 are not CI; do not add `.github/workflows` for them. Keep **Dependabot on self-hosted runners** disabled. This repository has no GitHub Actions self-hosted

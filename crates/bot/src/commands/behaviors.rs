@@ -3051,3 +3051,7 @@ mod ban_expiry_tests;
 #[cfg(test)]
 #[path = "rank_tests.rs"]
 mod rank_tests;
+
+#[cfg(test)]
+#[path = "purge_tests.rs"]
+mod purge_tests;
