@@ -3061,6 +3061,7 @@ fn voice_command_persists_only_as_a_guild_override() {
         enabled: true,
         permission: "mod".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         response: String::new(),
@@ -3133,6 +3134,7 @@ fn voice_command_alias_cannot_replace_builtin_via_dashboard_writer() {
         enabled: true,
         permission: "mod".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior: crate::types::Behavior::Help,
@@ -3188,6 +3190,7 @@ async fn voice_command_cannot_be_replaced_via_api_control_dispatch() {
         enabled: true,
         permission: "mod".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior: crate::types::Behavior::Help,
@@ -3227,6 +3230,7 @@ fn custom_command_hijack(
         enabled: true,
         permission: "everyone".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior,
@@ -3568,18 +3572,22 @@ fn copying_commands_keeps_builtin_overrides_per_server() {
         .find(|cmd| cmd.name == "ban")
         .expect("ban");
     ban.description = "server ban".into();
+    ban.grant_roles = vec![555];
     tokio_test_block_on(upsert_command(&db, 10, "ban", &ban)).unwrap();
     let custom = crate::defaults::custom_command_fixture("hello");
     tokio_test_block_on(upsert_command(&db, 0, "hello", &custom)).unwrap();
+    let mut granted = crate::defaults::custom_command_fixture("greet");
+    granted.grant_roles = vec![555];
+    tokio_test_block_on(upsert_command(&db, 10, "greet", &granted)).unwrap();
     let sections = || vec!["commands".to_string()];
     // Server to server: the override travels with the server's commands.
     tokio_test_block_on(crate::db::copy_guild_config(&db, 10, 11, sections())).unwrap();
+    let copied = tokio_test_block_on(get_command_row(&db, 11, "ban"))
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        tokio_test_block_on(get_command_row(&db, 11, "ban"))
-            .unwrap()
-            .unwrap()
-            .description,
-        "server ban"
+        (copied.description.as_str(), copied.grant_roles),
+        ("server ban", vec![555])
     );
     // Global to server: global built-in rows are seeds, never overrides.
     tokio_test_block_on(crate::db::copy_guild_config(&db, 0, 12, sections())).unwrap();
@@ -3607,6 +3615,12 @@ fn copying_commands_keeps_builtin_overrides_per_server() {
             .description,
         "server ban"
     );
+    // Granted roles belong to one server; a global copy keeps the rest.
+    let global = tokio_test_block_on(get_command_row(&db, 0, "greet"))
+        .unwrap()
+        .unwrap();
+    assert!(global.grant_roles.is_empty());
+    assert_eq!(global.description, granted.description);
     cleanup_db(&tmp);
 }
 

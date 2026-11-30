@@ -1390,10 +1390,12 @@ mod tests {
         };
         let reply = submit(bound, seal(&mapping, 7));
         assert_eq!(failure_message(&reply), "actor is not allowed");
-        // Command plans can grant roles, so command edits stay Manage Server.
+        // Command plans can grant roles, and granted roles widen who can run a
+        // command, so command edits stay Manage Server.
         let command: jmodguard::types::CommandDef = serde_json::from_value(serde_json::json!({
             "name": "grant",
-            "permission": "everyone",
+            "permission": "mod",
+            "grant_roles": ["30"],
             "behavior": {"kind": "plan", "params": {"steps": [{"type": "add_role", "role_id": "20"}]}},
         }))
         .unwrap();
@@ -1405,6 +1407,40 @@ mod tests {
         };
         let reply = submit(bound, seal(&grant, 7));
         assert_eq!(failure_message(&reply), "actor is not allowed");
+        let mut ban = jmodguard::defaults::default_commands()
+            .into_iter()
+            .find(|cmd| cmd.name == "ban")
+            .unwrap();
+        ban.grant_roles = vec![31];
+        db::upsert_command(&bot.db, 10, "ban", &ban).await.unwrap();
+        let mut changed = ban.clone();
+        changed.grant_roles = vec![30];
+        let mut cleared = ban.clone();
+        cleared.grant_roles.clear();
+        for op in [
+            db::ControlOp::UpsertCommand {
+                request: scope(&enrollment),
+                target: scope(&enrollment),
+                name: "ban".into(),
+                command: changed,
+            },
+            db::ControlOp::UpsertCommand {
+                request: scope(&enrollment),
+                target: scope(&enrollment),
+                name: "ban".into(),
+                command: cleared,
+            },
+            db::ControlOp::DeleteCommand {
+                request: scope(&enrollment),
+                target: scope(&enrollment),
+                name: "ban".into(),
+            },
+        ] {
+            let reply = submit(bound, seal(&op, 7));
+            assert_eq!(failure_message(&reply), "actor is not allowed", "{op:?}");
+        }
+        let kept = db::get_command_row(&bot.db, 10, "ban").await.unwrap();
+        assert_eq!(kept.map(|cmd| cmd.grant_roles), Some(vec![31]));
 
         let id = jmodguard::onboarding_trap::RULE_ID;
         let mut staged = db::get_rule(&bot.db, 0, id).await.unwrap().unwrap();

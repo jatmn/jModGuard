@@ -179,6 +179,7 @@ pub fn custom_command_fixture(name: &str) -> CommandDef {
         enabled: true,
         permission: "everyone".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior: Behavior::Say,
@@ -755,11 +756,24 @@ pub fn command_row_for_storage(storage_name: &str, cmd: &CommandDef) -> CommandD
 /// only settings the bot can run (one-word aliases, nonzero role IDs, and
 /// delete-days, timeout and slowmode values within Discord's limits). Other
 /// rows must not claim a built-in name or alias, or a binary-overlay behavior.
+/// Granted roles belong to one server and must be real roles there.
 pub fn command_persist_error(
     storage_name: &str,
     cmd: &CommandDef,
     guild_id: i64,
 ) -> Option<String> {
+    if !cmd.grant_roles.is_empty() {
+        if guild_id == 0 {
+            return Some("granted roles can only be set for one server".into());
+        }
+        if cmd
+            .grant_roles
+            .iter()
+            .any(|id| *id == 0 || i64::try_from(*id) == Ok(guild_id))
+        {
+            return Some("granted roles must be server roles other than @everyone".into());
+        }
+    }
     if let Some(shipped) = shipped_command(storage_name) {
         let name = &shipped.name;
         if guild_id == 0 {
@@ -888,6 +902,7 @@ fn cmd(
         enabled: true,
         permission: permission.into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior,
@@ -1274,6 +1289,7 @@ pub fn sample_plan_command() -> CommandDef {
         enabled: false,
         permission: "everyone".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 30,
         behavior: Behavior::Plan {
@@ -1426,6 +1442,7 @@ mod rolling_upgrade_tests {
             enabled: true,
             permission: "everyone".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: Behavior::Say,
@@ -1483,6 +1500,7 @@ mod rolling_upgrade_tests {
                     enabled: true,
                     permission: "everyone".into(),
                     roles: vec![],
+                    grant_roles: vec![],
                     channels: vec![],
                     cooldown_secs: 0,
                     behavior: Behavior::Say,
@@ -1502,6 +1520,7 @@ mod rolling_upgrade_tests {
                     enabled: true,
                     permission: "everyone".into(),
                     roles: vec![],
+                    grant_roles: vec![],
                     channels: vec![],
                     cooldown_secs: 0,
                     behavior: Behavior::Help,
@@ -1535,6 +1554,7 @@ mod rolling_upgrade_tests {
                 usage: "!voice".into(),
                 permission: "owner".into(),
                 roles: vec![],
+                grant_roles: vec![],
                 channels: vec![],
                 cooldown_secs: 99,
                 response: "stale".into(),
@@ -1595,6 +1615,7 @@ mod rolling_upgrade_tests {
             enabled: true,
             permission: "mod".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: Behavior::Help,
@@ -1683,6 +1704,7 @@ mod rolling_upgrade_tests {
             enabled: true,
             permission: "mod".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: Behavior::Help,
@@ -1701,6 +1723,7 @@ mod rolling_upgrade_tests {
             enabled: true,
             permission: "mod".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: Behavior::Help,
@@ -1916,6 +1939,50 @@ mod rolling_upgrade_tests {
             ..shipped("voice")
         };
         assert!(command_persist_error("vc", &renamed, 10).is_some());
+    }
+
+    #[test]
+    fn granted_roles_are_server_only_string_ids_and_old_rows_have_none() {
+        let ban = default_commands()
+            .into_iter()
+            .find(|cmd| cmd.name == "ban")
+            .unwrap();
+        let stored = serde_json::to_value(&ban).unwrap();
+        assert!(stored.get("grant_roles").is_none(), "{stored}");
+        let old: CommandDef = serde_json::from_value(stored).unwrap();
+        assert!(old.grant_roles.is_empty());
+
+        let granted = CommandDef {
+            grant_roles: vec![9007199254740993],
+            ..ban.clone()
+        };
+        let stored = serde_json::to_value(&granted).unwrap();
+        assert_eq!(
+            stored["grant_roles"],
+            serde_json::json!(["9007199254740993"])
+        );
+        let read: CommandDef = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.grant_roles, vec![9007199254740993]);
+        assert_eq!(command_persist_error("ban", &granted, 10), None);
+        let custom = CommandDef {
+            grant_roles: vec![555],
+            ..custom_command_fixture("greet")
+        };
+        assert_eq!(command_persist_error("greet", &custom, 10), None);
+        assert_eq!(
+            command_persist_error("greet", &custom, 0).as_deref(),
+            Some("granted roles can only be set for one server")
+        );
+        for roles in [vec![0], vec![555, 10]] {
+            let bad = CommandDef {
+                grant_roles: roles,
+                ..granted.clone()
+            };
+            assert_eq!(
+                command_persist_error("ban", &bad, 10).as_deref(),
+                Some("granted roles must be server roles other than @everyone")
+            );
+        }
     }
 }
 

@@ -4740,13 +4740,16 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
     let mut custom = crate::defaults::custom_command_fixture("greet");
     custom.aliases = vec!["hello".into()];
     custom.roles = vec![3];
+    custom.grant_roles = vec![5];
     custom.channels = vec![4];
     custom.cooldown_secs = 7;
     custom.response = "A saved reply".into();
     let mut builtin = crate::defaults::effective_builtin_command("ban", None).unwrap();
     builtin.description = "A server description".into();
     builtin.aliases.push("hammer".into());
+    builtin.grant_roles = vec![6];
     let mut global = custom.clone();
+    global.grant_roles.clear();
     global.description = "A global description".into();
     let global_only = crate::defaults::custom_command_fixture("global-only");
     for (guild, command) in [
@@ -4778,6 +4781,8 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(saved, expected, "{name}");
     }
+    let (_, saved) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
+    assert_eq!(saved["effective"]["grant_roles"], serde_json::json!(["6"]));
     let (status, body) = f
         .request(
             "PUT",
@@ -4928,6 +4933,54 @@ async fn enabled_only_command_updates_require_manage_server() {
     );
     assert!(
         db::get_command_row(&f.app.db, 10, "ban")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn manage_server_saves_granted_roles_for_one_server_only() {
+    let f = Fixture::new(true).await;
+    f.enroll(10).await;
+    let mut ban = crate::defaults::effective_builtin_command("ban", None).unwrap();
+    ban.grant_roles = vec![9007199254740993];
+    let mut greet = crate::defaults::custom_command_fixture("greet");
+    greet.grant_roles = vec![555];
+    for (method, path, data) in [
+        ("PUT", "/api/guilds/10/commands/ban", &ban),
+        ("POST", "/api/guilds/10/commands", &greet),
+    ] {
+        let body = serde_json::json!({"scope": "guild", "data": data}).to_string();
+        let (status, reply) = f.request(method, path, &body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {reply}");
+    }
+    let (_, detail) = f.request("GET", "/api/guilds/10/commands/ban", "").await;
+    assert_eq!(
+        detail["guild_override"]["grant_roles"],
+        serde_json::json!(["9007199254740993"])
+    );
+    assert_eq!(
+        db::get_command_row(&f.app.db, 10, "greet")
+            .await
+            .unwrap()
+            .map(|cmd| cmd.grant_roles),
+        Some(vec![555])
+    );
+    let global = serde_json::json!({"scope": "global", "data": greet}).to_string();
+    for path in [
+        "/api/guilds/10/commands/greet",
+        "/api/guilds/0/commands/greet",
+    ] {
+        let (status, reply) = f.request("PUT", path, &global).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {reply}");
+        assert_eq!(
+            reply["error"],
+            "granted roles can only be set for one server"
+        );
+    }
+    assert!(
+        db::get_command_row(&f.app.db, 0, "greet")
             .await
             .unwrap()
             .is_none()
@@ -11910,10 +11963,21 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         "behavior": {"kind": "plan", "params": {"steps": [{"type": "add_role", "role_id": "777"}]}},
     }})
     .to_string();
+    // Granted roles widen who can run a command: adding, changing or clearing
+    // them through a save or a reset needs Manage Server.
+    let mut ban = crate::defaults::effective_builtin_command("ban", None).unwrap();
+    ban.grant_roles = vec![555];
+    let grant_ban = serde_json::json!({"scope": "guild", "data": ban}).to_string();
     let note = serde_json::json!({"entry_id": "a".repeat(32), "text": "note"}).to_string();
     for (method, path, body) in [
         ("PUT", "/api/guilds/10/access-roles", roles.as_str()),
         ("POST", "/api/guilds/10/commands", grant.as_str()),
+        ("PUT", "/api/guilds/10/commands/ban", grant_ban.as_str()),
+        (
+            "DELETE",
+            "/api/guilds/10/commands/ban",
+            r#"{"scope":"guild"}"#,
+        ),
         ("POST", "/api/guilds/10/cases/abc/history", note.as_str()),
         ("DELETE", "/api/guilds/10/cases/abc", ""),
         ("PUT", "/api/guilds/10/case-delete-roles", roles.as_str()),

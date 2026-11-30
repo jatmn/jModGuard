@@ -9,7 +9,8 @@ different invocation).
 - **Built-in commands** ship with the bot. Each server can override one: its
   aliases, description, usage, behavior settings (default reason, delete days,
   default minutes/count/seconds, default subcommand), reply, log event, enabled
-  state, cooldown and role/channel restrictions. The name and behavior kind stay
+  state, cooldown, role/channel restrictions and
+  [allowed roles](#permission-levels). The name and behavior kind stay
   fixed, and the permission can be raised but never set below the shipped level.
   A save is refused for an alias with spaces, a role ID of 0, or a delete-days,
   default timeout or default slowmode value outside the editor's limits.
@@ -99,6 +100,22 @@ Checked before a command runs; the *caller's* level decides access:
 
 Extra per-command restrictions: `roles` (must hold one of these role IDs) and
 `channels` (command only works in these channel IDs).
+
+Allowed roles (`grant_roles`, **Also allow these roles** in the WebUI): a member
+holding one of these role IDs passes the `mod` or `admin` level check without the
+Discord permission. They never satisfy `owner`. They replace only the level check:
+the `roles` and `channels` restrictions still apply, and so do the checks a
+command makes when it runs (for example, the onboarding trap's Manage Server
+check). Built-in overrides and custom commands both take them. Only someone with
+Manage Server (or Administrator) can add, change or remove them, because command
+edits, resets and configuration copies need Manage Server in the API and in the
+bot's writer; a Web UI `settings` role cannot edit commands. Allowed roles are per
+server: a save at the global scope is refused, a copy into the global scope drops
+them, and @everyone or role ID 0 is refused. Slash commands are registered without
+`default_member_permissions`, so every member already sees them and the bot applies
+the same check when one is used. An older bot ignores allowed roles and drops them
+when it saves a command, so nobody gains access through them until both services
+are updated; save them again afterwards if a rolling update removed them.
 
 ## Custom commands (action plans)
 

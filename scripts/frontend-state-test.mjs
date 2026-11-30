@@ -7782,6 +7782,37 @@ test('command restrictions use name pickers and the log event is a dropdown of r
   assert.equal(writes[2].body.data.log_event, '');
 });
 
+test('allowed roles are picked per server, summarized, and kept by other edits', async () => {
+  const { h, writes } = commandEditorHarness();
+  const kick = commandFixture('kick', { kind: 'kick', params: { default_reason: 'x' } });
+  const modal = await h.app.editCommand(builtinRecord(kick));
+  const chips = (root) => [...root.querySelectorAll('ul.picker-chips[aria-label="Also allow these roles"] .picker-chip-text')].map(textOf);
+  assert.match(textOf(modal), /Members with one of these roles can use it without the permission above\. Never for Bot owner only\./);
+  await chooseOption(labelled(modal, 'Also allow these roles'), '@Moderators');
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  assert.match(commandSummary(modal), /Mods and up or 1 allowed role\./);
+  await chooseOption(labelled(modal, 'Permission'), 'Bot owner only');
+  assert.doesNotMatch(commandSummary(modal), /allowed role/);
+  await chooseOption(labelled(modal, 'Permission'), 'Mods and up');
+  await fire(commandSave(modal), 'click');
+  assert.deepEqual(writes[0].body.data.grant_roles, ['9007199254740993']);
+
+  // Saved grants stay as exact strings when another field changes.
+  const saved = { ...kick, grant_roles: ['9007199254740993'] };
+  const again = await h.app.editCommand(builtinRecord(saved, { guild_override: saved }));
+  assert.deepEqual(chips(again), ['@Moderators']);
+  await typeValue(labelled(again, 'Cooldown'), '3');
+  await fire(commandSave(again), 'click');
+  assert.deepEqual(writes[1].body.data.grant_roles, ['9007199254740993']);
+  assert.equal(writes[1].body.data.cooldown_secs, 3);
+
+  // The global scope takes no grants, so its editor has no picker.
+  h.app.state.guildId = '0';
+  const global = await h.app.editCommand({ name: 'greet', scope: 'global', effective: commandFixture('greet', { kind: 'plan', params: { steps: [] } }) });
+  assert.equal(labelled(global, 'Also allow these roles'), undefined);
+  assert.equal(labelled(global, 'Only these roles') !== undefined, true);
+});
+
 test('the command summary reads the form live in plain words', async () => {
   const { h } = commandEditorHarness();
   const modal = await h.app.editCommand({ name: 'ban', scope: 'global', effective: commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 1 } }, { usage: '!ban @user reason', response: 'Banned {target}', cooldown_secs: 5 }) });
@@ -10866,7 +10897,7 @@ test('settings role access shows commands without edit controls', async () => {
   await settle();
   const text = h.document.querySelector('#content').textContent;
   assert.match(text, /ping/);
-  assert.match(text, /Editing commands needs Manage Server/);
+  assert.match(text, /Editing commands needs Manage Server: allowed roles change who can use a command/);
   const buttons = Array.from(h.document.querySelectorAll('#content button')).map((b) => b.getAttribute('aria-label') || b.textContent);
   assert.ok(!buttons.includes('Edit'), buttons.join(','));
   assert.ok(!buttons.includes('+ New custom command'), buttons.join(','));
