@@ -14954,6 +14954,28 @@ test('Bot Resources marks unknown Bunny costs in history bars and explains colle
   }
 });
 
+test('Bot Resources marks where a Bunny resource changed in the same history series', async () => {
+  const provider = {
+    status: 'configured', month: '2026-11',
+    storage: { configured_resources: 1 },
+    history: [
+      { month: '2026-09', storage: { usd: 7.5, partial: false } },
+      { month: '2026-10', storage: { usd: 10.25, partial: true, resource_changed: true } },
+    ],
+  };
+  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
+  h.app.navigate('resources');
+  await settle();
+  const history = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-history"]');
+  const [september, october] = history.querySelectorAll('tbody tr');
+  assert.match(textOf(september), /^2026-09\$7\.50/);
+  assert.doesNotMatch(textOf(september), /resource changed/);
+  assert.match(textOf(october), /\$10\.25 \(partial\) \(resource changed\)/);
+  assert.match(october.querySelector('[role="img"]').getAttribute('aria-label'), /Storage \$10\.25 \(partial\) \(resource changed\)/);
+  const section = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
+  assert.match(textOf(section), /“Resource changed” marks the last month with estimates for a previously configured resource/);
+});
+
 test('Bot Resources renders scoped CDN usage and includes its estimates in current and historical totals', async () => {
   const provider = {
     status: 'configured', month: '2026-11',

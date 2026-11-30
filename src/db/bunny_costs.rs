@@ -333,6 +333,48 @@ pub async fn bunny_cost_snapshots(
     .await
 }
 
+/// A snapshot saved for a previously configured resource of a service.
+#[derive(Clone, Debug, Deserialize)]
+pub struct EarlierBunnyCostSnapshot {
+    /// Uppercase hex of the earlier source digest.
+    pub source: String,
+    pub snapshot: BunnyCostSnapshot,
+}
+
+/// Months saved under other source digests of `service`, newest first and
+/// bounded to 48 rows, so a changed resource ID keeps its earlier history.
+pub async fn earlier_bunny_cost_snapshots(
+    db: &Db,
+    service: BunnyService,
+    current: SourceDigest,
+    first_month: NaiveDate,
+    last_month: NaiveDate,
+) -> Result<Vec<EarlierBunnyCostSnapshot>> {
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let rows: String = tx.query_row(
+            "SELECT json_group_array(json_object('source', hex(source_digest), 'snapshot', json(data))) FROM (\
+             SELECT source_digest, data FROM bunny_cost_snapshots \
+             WHERE service=?1 AND source_digest<>?2 AND month BETWEEN ?3 AND ?4 \
+             ORDER BY month DESC, fetched_at DESC LIMIT 48)",
+            params![
+                service.name(),
+                current.to_vec(),
+                midnight_secs(first_month),
+                midnight_secs(last_month)
+            ],
+            |row| Ok(row.get(0)?),
+        )?;
+        tx.finish_read()?;
+        let mut rows: Vec<EarlierBunnyCostSnapshot> = serde_json::from_str(&rows)?;
+        for row in &mut rows {
+            row.snapshot.refresh_stored_total(service);
+        }
+        Ok(rows)
+    })
+    .await
+}
+
 /// The bot writes a typed source/month snapshot on the fenced control link.
 /// Merge observed days under the write lock before computing completeness.
 pub(super) async fn store_bunny_cost_snapshot(

@@ -2107,6 +2107,7 @@ function BunnyCostHistory({ history, services, configured }) {
       return {
         key, label, tone, value,
         partial: cost?.partial || (key === "magic_containers" && Number.isFinite(value)),
+        changed: cost?.resource_changed === true,
         display: cost?.egress_rate_unknown ? "Unknown egress rate" : bunnyUsd(value),
       };
     });
@@ -2118,6 +2119,7 @@ function BunnyCostHistory({ history, services, configured }) {
     };
   });
   const max = Math.max(0, ...rows.map((row) => row.subtotal).filter(Number.isFinite)) || 1;
+  const marks = (part) => `${part.partial ? " (partial)" : ""}${part.changed ? " (resource changed)" : ""}`;
   return h("div", null,
     h("h4", { id: "resources-bunny-history", className: "du-metric-label" }, "Past months (UTC)"),
     rows.length === 0
@@ -2134,17 +2136,18 @@ function BunnyCostHistory({ history, services, configured }) {
               h("td", null,
                 h(ShareBar, {
                   parts, total: max, unknown,
-                  summary: parts.map((part) => `${part.label} ${part.display}${part.partial ? " (partial)" : ""}`).join(", "),
+                  summary: parts.map((part) => `${part.label} ${part.display}${marks(part)}`).join(", "),
                 }),
                 bunnyUsd(subtotal),
               ),
-              ...parts.map((part) => h("td", { key: part.key },
-                part.display, part.partial ? " (partial)" : "",
-              )),
+              ...parts.map((part) => h("td", { key: part.key }, part.display, marks(part))),
             ),
           )),
         ),
       ),
+    rows.some((row) => row.parts.some((part) => part.changed))
+      ? h("p", { className: "an-note muted" }, "“Resource changed” marks the last month with estimates for a previously configured resource. That month and earlier months include them.")
+      : null,
   );
 }
 

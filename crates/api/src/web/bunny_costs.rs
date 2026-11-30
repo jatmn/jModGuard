@@ -10,7 +10,8 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike as _, Days as CalendarDays, Months, NaiveDate, Utc};
 use jmodguard::db::bunny_costs::{
     self as db, BunnyCdnUsage, BunnyCostSnapshot, BunnyCpuAverages, BunnyDayCost as Cost,
-    BunnyMonthData as MonthData, BunnyService as Service, CostDays as Days, SourceDigest,
+    BunnyMonthData as MonthData, BunnyService as Service, CostDays as Days,
+    EarlierBunnyCostSnapshot, SourceDigest,
 };
 use jmodguard::db::{ControlOp, ControlReply};
 use reqwest::header::HeaderValue;
@@ -67,6 +68,13 @@ impl Source {
         let mut bytes = [0; 32];
         bytes.copy_from_slice(digest.as_ref());
         bytes
+    }
+
+    fn digest_hex(&self) -> String {
+        self.digest()
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect()
     }
 
     fn summarize(&self, data: &mut MonthData, month: NaiveDate, observed: DateTime<Utc>) {
@@ -290,6 +298,10 @@ async fn collect(
 struct Feed {
     months: BTreeMap<NaiveDate, BunnyCostSnapshot>,
     failed: bool,
+    /// Uppercase hex digest of the configured resource.
+    source: String,
+    /// Past months saved for previously configured resources.
+    earlier: BTreeMap<NaiveDate, Vec<EarlierBunnyCostSnapshot>>,
 }
 
 #[derive(Default)]
@@ -360,13 +372,32 @@ impl Cache {
             .iter()
             .filter_map(|service| feeds.get(service))
             .collect();
+        // The newest past month with an earlier resource's estimates marks
+        // where each service's configured resource changed.
+        let changed = |feeds: &[&Feed]| {
+            (1..=12)
+                .map(|offset| shift_month(month, -offset))
+                .find(|previous| !earlier(feeds, *previous).is_empty())
+        };
+        let changed = [
+            changed(&magic),
+            changed(&databases),
+            changed(&storage),
+            changed(&cdn),
+        ];
         let mut history = Vec::new();
         for offset in (1..=12).rev() {
             let previous = shift_month(month, -offset);
-            let magic_containers = historic(&magic, previous);
-            let database = historic(&databases, previous);
-            let storage = historic(&storage, previous);
-            let cdn = historic(&cdn, previous);
+            let [
+                magic_changed,
+                database_changed,
+                storage_changed,
+                cdn_changed,
+            ] = changed.map(|month| month == Some(previous));
+            let magic_containers = historic(&magic, previous, magic_changed);
+            let database = historic(&databases, previous, database_changed);
+            let storage = historic(&storage, previous, storage_changed);
+            let cdn = historic(&cdn, previous, cdn_changed);
             if magic_containers.is_some()
                 || database.is_some()
                 || storage.is_some()
@@ -538,6 +569,8 @@ struct HistoricalCost {
     usd: Option<f64>,
     partial: bool,
     egress_rate_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resource_changed: bool,
 }
 
 #[derive(Serialize)]
@@ -550,10 +583,32 @@ struct HistoryMonth {
     cdn: Option<HistoricalCost>,
 }
 
-fn historic(feeds: &[&Feed], month: NaiveDate) -> Option<HistoricalCost> {
+/// Earlier resources' rows for a month, once each. A resource that is
+/// configured again, such as after swapping database IDs, is not counted twice.
+fn earlier<'a>(feeds: &[&'a Feed], month: NaiveDate) -> Vec<&'a BunnyCostSnapshot> {
+    let mut seen: Vec<&str> = feeds.iter().map(|feed| feed.source.as_str()).collect();
+    let mut rows = Vec::new();
+    for row in feeds
+        .iter()
+        .filter_map(|feed| feed.earlier.get(&month))
+        .flatten()
+    {
+        if !seen.contains(&row.source.as_str()) {
+            seen.push(&row.source);
+            rows.push(&row.snapshot);
+        }
+    }
+    rows
+}
+
+fn historic(feeds: &[&Feed], month: NaiveDate, resource_changed: bool) -> Option<HistoricalCost> {
+    let missing = feeds
+        .iter()
+        .any(|feed| !feed.months.contains_key(&month) && !feed.earlier.contains_key(&month));
     let rows: Vec<_> = feeds
         .iter()
         .filter_map(|feed| feed.months.get(&month))
+        .chain(earlier(feeds, month))
         .collect();
     let egress_rate_unknown = rows.iter().any(|row| row.data.egress_rate_unknown());
     let usd = rows
@@ -563,12 +618,12 @@ fn historic(feeds: &[&Feed], month: NaiveDate) -> Option<HistoricalCost> {
     let end = shift_month(month, 1);
     (usd.is_some() || egress_rate_unknown).then(|| HistoricalCost {
         usd,
-        partial: rows.len() != feeds.len()
+        partial: missing
             || rows.iter().any(|row| {
-                !row.data.covers(month, end)
-                    || (feeds.len() > 1 && row.data.month_to_date.is_none())
+                !row.data.covers(month, end) || (rows.len() > 1 && row.data.month_to_date.is_none())
             }),
         egress_rate_unknown,
+        resource_changed,
     })
 }
 
@@ -620,6 +675,24 @@ async fn refresh_current(
         source.apply_stored_cdn_pricing(row);
     }
     feed.months = stored.into_iter().map(|row| (row.month, row)).collect();
+    let earlier = db::earlier_bunny_cost_snapshots(
+        &app.db,
+        source.service,
+        source.digest(),
+        first,
+        shift_month(month, -1),
+    )
+    .await
+    .map_err(|_| Failure::Persistence)?;
+    feed.source = source.digest_hex();
+    feed.earlier = BTreeMap::new();
+    for mut row in earlier {
+        source.apply_stored_cdn_pricing(&mut row.snapshot);
+        feed.earlier
+            .entry(row.snapshot.month)
+            .or_default()
+            .push(row);
+    }
     app.bunny_costs.publish(source.service, feed);
 
     let from = midnight(month);
