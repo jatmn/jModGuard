@@ -624,22 +624,25 @@ fn month_rows<'a>(feeds: &[&'a Feed], month: NaiveDate) -> (Vec<&'a BunnyCostSna
     for feed in feeds {
         if let Some(row) = feed.months.get(&month) {
             // Another spelling of the zone can have saved more of the month
-            // than a backfill clipped at the retention boundary.
-            let wider = feed
-                .earlier
-                .get(&month)
-                .into_iter()
-                .flatten()
-                .find(|alias| {
-                    alias.source == feed.source
-                        && matches!(
-                            (&alias.snapshot.data.cdn, &row.data.cdn),
-                            (Some(saved), Some(clipped))
-                                if saved.from < clipped.from && saved.through >= clipped.through
-                        )
-                });
+            // than a backfill clipped at the retention boundary. Use the
+            // widest saved window that contains the configured one.
+            let wider = row.data.cdn.as_ref().and_then(|clipped| {
+                feed.earlier
+                    .get(&month)
+                    .into_iter()
+                    .flatten()
+                    .filter(|alias| alias.source == feed.source)
+                    .filter_map(|alias| Some((alias, alias.snapshot.data.cdn.as_ref()?)))
+                    .filter(|(_, saved)| {
+                        saved.from <= clipped.from
+                            && saved.through >= clipped.through
+                            && (saved.from, saved.through) != (clipped.from, clipped.through)
+                    })
+                    .max_by_key(|(_, saved)| saved.through - saved.from)
+                    .map(|(alias, _)| &alias.snapshot)
+            });
             seen.push(feed.source.as_str());
-            rows.push(wider.map_or(row, |alias| &alias.snapshot));
+            rows.push(wider.unwrap_or(row));
         }
     }
     let mut retired = false;

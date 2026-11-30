@@ -1793,6 +1793,45 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
     assert_eq!(history(&app, &canonical).await, priced(false, false));
     save_month(&app, &canonical.sources[0], previous).await;
     assert_eq!(history(&app, &canonical).await, priced(false, false));
+
+    // The widest saved spelling wins regardless of fetch order or which end
+    // of the configured window is short.
+    let short_end = Window {
+        to: previous.to - CalendarDays::new(5),
+        ..previous
+    };
+    let saves: [&[(&'static str, Window)]; 2] = [
+        &[
+            (CDN_ZONE, previous),
+            ("0042", clipped),
+            (
+                "42",
+                Window {
+                    from: previous.from + CalendarDays::new(20),
+                    ..previous
+                },
+            ),
+        ],
+        &[(CDN_ZONE, previous), ("42", short_end)],
+    ];
+    for saves in saves {
+        let (_file, app) = fresh_app();
+        for (fetched, (id, window)) in (0..).zip(saves) {
+            let source = &zone(id, Some("standard")).sources[0];
+            let data = collect(&client, source, *window, true).await.unwrap();
+            save(
+                &app,
+                source,
+                &mut Feed::default(),
+                previous.month,
+                now.timestamp() - 10 + fetched,
+                data,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(history(&app, &canonical).await, priced(false, false));
+    }
 }
 
 #[tokio::test]
