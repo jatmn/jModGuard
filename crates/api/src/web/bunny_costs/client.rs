@@ -23,6 +23,13 @@ const STORAGE_GB_MONTH: f64 = 0.01;
 // https://bunny.net/pricing/cdn/ checked 2026-11-29.
 const CDN_STANDARD_MIN_USD_PER_GB: f64 = 0.01;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum McChart {
+    Daily,
+    Hourly,
+    HourlyCpu,
+}
+
 pub(super) struct Client {
     http: reqwest::Client,
     base: reqwest::Url,
@@ -103,9 +110,10 @@ impl Client {
         &self,
         source: &Source,
         window: Window,
-        hourly: bool,
+        chart: McChart,
         data: &mut MonthData,
     ) -> Result<(), Failure> {
+        let hourly = chart != McChart::Daily;
         let hours = if hourly { 1 } else { 24 };
         let seconds = 3600 * hours;
         // Bunny can return buckets past toDate, including the open bucket.
@@ -141,7 +149,9 @@ impl Client {
                     *day.hourly_cpu_cost.get_or_insert(0.0) += cores * CPU_CORE_HOUR;
                     latest = Some((time, cores));
                 }
-                if let Some((sampled_at, cores)) = latest {
+                if chart == McChart::Hourly
+                    && let Some((sampled_at, cores)) = latest
+                {
                     match &mut data.cpu_hourly_averages {
                         Some(cpu) if sampled_at < cpu.sampled_at => {}
                         Some(cpu) if sampled_at == cpu.sampled_at => {
@@ -158,6 +168,9 @@ impl Client {
                     }
                 }
             }
+        }
+        if chart == McChart::HourlyCpu {
+            return Ok(());
         }
         // RAM points are sample-weighted means. Traffic points sum bytes
         // for their bucket at either granularity.
