@@ -4,6 +4,7 @@ pub mod access_roles;
 pub mod api;
 pub mod bunny_costs;
 pub mod cases;
+pub mod deletions;
 mod directory;
 mod discord_retry;
 mod display_cache;
@@ -155,6 +156,47 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
 
+        if let Some(error) = self.0.downcast_ref::<deletions::OwnerRequired>() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+        if self.0.is::<ModeratorRequired>() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": ModeratorRequired.to_string(), "code": "moderator_required"
+                })),
+            )
+                .into_response();
+        }
+        if let Some(error) = self
+            .0
+            .downcast_ref::<crate::db::guild_data::DeletionError>()
+        {
+            let (status, code) = match error {
+                crate::db::guild_data::DeletionError::NotFound => {
+                    (StatusCode::NOT_FOUND, "deletion_not_found")
+                }
+                crate::db::guild_data::DeletionError::Duplicate(_) => {
+                    (StatusCode::CONFLICT, "deletion_duplicate")
+                }
+                crate::db::guild_data::DeletionError::State
+                | crate::db::guild_data::DeletionError::Conflict => {
+                    (StatusCode::CONFLICT, "deletion_state")
+                }
+                crate::db::guild_data::DeletionError::Invalid => {
+                    (StatusCode::BAD_REQUEST, "deletion_invalid")
+                }
+            };
+            let mut body = serde_json::json!({"error": error.to_string(), "code": code});
+            if let crate::db::guild_data::DeletionError::Duplicate(existing) = error {
+                body["request_id"] = serde_json::json!(existing.as_str());
+            }
+            return (status, Json(body)).into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<GuildAccessDenied>() {
             return (
                 StatusCode::FORBIDDEN,
@@ -251,6 +293,7 @@ pub type ApiResult<T> = std::result::Result<T, ApiError>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GuildAccess {
     Dashboard,
+    Moderator,
     Settings,
     Manage,
 }
@@ -259,6 +302,7 @@ impl GuildAccess {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dashboard => "dashboard",
+            Self::Moderator => "moderator",
             Self::Settings => "settings",
             Self::Manage => "manage",
         }
@@ -267,6 +311,7 @@ impl GuildAccess {
     fn from_level(level: AccessLevel) -> Self {
         match level {
             AccessLevel::Dashboard => Self::Dashboard,
+            AccessLevel::Moderator => Self::Moderator,
             AccessLevel::Settings => Self::Settings,
         }
     }
@@ -311,6 +356,14 @@ impl AuthCtx {
         self.manageable_guilds()
             .iter()
             .any(|g| g.id == guild_id.to_string())
+    }
+
+    /// Discord moderation permission in this guild from the checked snapshot.
+    /// Same freshness invariant as [`Self::can_manage`].
+    pub fn can_moderate(&self, guild_id: u64) -> bool {
+        self.guilds
+            .iter()
+            .any(|g| g.id == guild_id.to_string() && g.moderation_permission())
     }
 
     pub fn can_ban_members(&self, guild_id: u64) -> bool {
@@ -1669,18 +1722,25 @@ async fn api_me(
     } else {
         None
     };
-    let (role_guilds, role_scope_missing, role_discovery_incomplete) =
+    let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
     let guilds: Vec<serde_json::Value> = auth
         .guilds
         .iter()
         .filter_map(|g| {
+            let role = role_guilds
+                .iter()
+                .find(|(id, _)| *id == g.id)
+                .map(|(_, level)| GuildAccess::from_level(*level));
             let access = if g.manage_permission() {
-                GuildAccess::Manage
+                Some(GuildAccess::Manage)
             } else {
-                let (_, level) = role_guilds.iter().find(|(id, _)| *id == g.id)?;
-                GuildAccess::from_level(*level)
+                role
             };
+            let access = access?;
+            // Display only; every Deletions route admits again.
+            let moderator = access >= GuildAccess::Moderator
+                || (g.moderation_permission() && enrolled.contains(&g.id));
             Some(serde_json::json!({
                 "id": g.id,
                 "name": g.name,
@@ -1689,6 +1749,7 @@ async fn api_me(
                 "access": access.as_str(),
                 "can_ban_members": g.ban_members_permission(),
                 "can_delete_cases": g.administrator_permission(),
+                "can_handle_deletions": moderator,
             }))
         })
         .collect();
@@ -2137,6 +2198,56 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
             "/api/guilds/{guild_id}/access-roles",
             get_post(access_roles::get_access_roles).put(access_roles::put_access_roles),
         )
+        .route(
+            "/api/guilds/{guild_id}/deletions",
+            axum::routing::post(deletions::list),
+        )
+        .route(
+            "/api/guilds/{guild_id}/deletions/{request_id}",
+            axum::routing::post(deletions::get)
+                .put(deletions::create)
+                .delete(deletions::cancel),
+        )
+        .route(
+            "/api/guilds/{guild_id}/deletions/{request_id}/preview",
+            axum::routing::post(deletions::preview),
+        )
+        .route(
+            "/api/guilds/{guild_id}/deletions/{request_id}/verify",
+            axum::routing::post(deletions::verify),
+        )
+        .route(
+            "/api/guilds/{guild_id}/deletions/{request_id}/confirm",
+            axum::routing::post(deletions::confirm),
+        )
+        .route(
+            "/api/guilds/{guild_id}/deletions/{request_id}/retry",
+            axum::routing::post(deletions::retry),
+        )
+        .route(
+            "/api/owner/deletions",
+            axum::routing::post(deletions::owner_list),
+        )
+        .route(
+            "/api/owner/deletions/{request_id}",
+            axum::routing::put(deletions::owner_create).delete(deletions::owner_cancel),
+        )
+        .route(
+            "/api/owner/deletions/{request_id}/preview",
+            axum::routing::post(deletions::owner_preview),
+        )
+        .route(
+            "/api/owner/deletions/{request_id}/verify",
+            axum::routing::post(deletions::owner_verify),
+        )
+        .route(
+            "/api/owner/deletions/{request_id}/confirm",
+            axum::routing::post(deletions::owner_confirm),
+        )
+        .route(
+            "/api/owner/deletions/{request_id}/retry",
+            axum::routing::post(deletions::owner_retry),
+        )
         .merge(recovery::routes(Arc::new(recovery::RecoveryState {
             cfg: Arc::clone(&app.cfg),
             oauth: Arc::clone(&app.oauth),
@@ -2361,6 +2472,58 @@ pub async fn authorize_guild(
     admit_role_level(auth, guild_id, enrollment, level, need)
 }
 
+/// Deletion requests: Manage Server, a Discord moderation permission, or a role
+/// mapped to the moderator level or higher. A Discord moderation permission
+/// alone opens only this section, not the rest of the dashboard.
+pub async fn authorize_moderator(
+    app: &Arc<ApiState>,
+    session: &Session,
+    guild_id: u64,
+) -> ApiResult<AuthCtx> {
+    if guild_id == 0 {
+        return Err(GuildAccessError::PermissionRequired.into());
+    }
+    let checked = [guild_id];
+    let (auth, enrollment) = tokio::join!(
+        require_auth_for_guilds(app, session, &checked),
+        require_active_enrollment(app, guild_id)
+    );
+    let mut auth = auth?;
+    if auth.can_manage(guild_id) || auth.can_moderate(guild_id) {
+        auth.enrollment = Some(enrollment?);
+        return Ok(auth);
+    }
+    if !role_access_possible(&auth, guild_id) {
+        return Err(ApiError(ModeratorRequired.into()));
+    }
+    let enrollment = enrollment?;
+    let level = guild_role_level(app, session, &auth, &enrollment).await?;
+    match level {
+        Some(level) if GuildAccess::from_level(level) >= GuildAccess::Moderator => {
+            admit_role_level(
+                auth,
+                guild_id,
+                enrollment,
+                Some(level),
+                GuildAccess::Moderator,
+            )
+        }
+        _ => Err(ApiError(ModeratorRequired.into())),
+    }
+}
+
+/// The user is not a moderator of this server.
+#[derive(Debug)]
+pub struct ModeratorRequired;
+impl std::fmt::Display for ModeratorRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "deletion requests need a moderator of this server (Kick, Ban, Manage Messages, Timeout Members or Manage Server permission, or a moderator access role)",
+        )
+    }
+}
+impl std::error::Error for ModeratorRequired {}
+
 /// Bot-action receipts: Manage Server, Ban Members, or a role-mapped level.
 /// Callers still filter each job by its own action authority.
 pub(super) async fn authorize_actions(
@@ -2437,10 +2600,12 @@ impl std::fmt::Display for GuildAccessDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let have = match self.have {
             AccessLevel::Dashboard => "read-only",
+            AccessLevel::Moderator => "moderator",
             AccessLevel::Settings => "settings",
         };
         let need = match self.need {
             GuildAccess::Dashboard => "dashboard",
+            GuildAccess::Moderator => "moderator",
             GuildAccess::Settings => "settings",
             GuildAccess::Manage => "Manage Server",
         };
@@ -2573,16 +2738,17 @@ async fn role_access_guilds(
     app: &Arc<ApiState>,
     session: &Session,
     auth: &AuthCtx,
-) -> (Vec<(String, AccessLevel)>, bool, bool) {
+) -> (Vec<(String, AccessLevel)>, bool, bool, Vec<String>) {
     let mut scope_missing = false;
     let mut incomplete = false;
     let mut granted = Vec::new();
+    let mut enrolled = Vec::new();
     if preview::current().is_some() {
         granted.extend(
             auth.role_access
                 .map(|(guild, level)| (guild.to_string(), level)),
         );
-        return (granted, scope_missing, incomplete);
+        return (granted, scope_missing, incomplete, enrolled);
     }
     // One budget covers catalog reads, tenant reads and all Discord lookups.
     // Dropping an unfinished lookup releases its slot; no background work stays.
@@ -2603,6 +2769,7 @@ async fn role_access_guilds(
         };
         for enrollment in enrollments {
             let guild_id = enrollment.guild_id.to_string();
+            enrolled.push(guild_id.clone());
             match guild_role_level(app, session, auth, &enrollment).await {
                 Ok(Some(level)) => granted.push((guild_id, level)),
                 Ok(None) => {}
@@ -2620,7 +2787,7 @@ async fn role_access_guilds(
     {
         incomplete = true;
     }
-    (granted, scope_missing, incomplete)
+    (granted, scope_missing, incomplete, enrolled)
 }
 
 pub(super) async fn manage_guild_from_auth(

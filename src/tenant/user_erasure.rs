@@ -1,7 +1,8 @@
 //! Bot-side driver for confirmed per-user deletion requests.
 use super::*;
 use crate::db::guild_data::{
-    DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionStep, DirectoryErasure,
+    DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState, DeletionStep,
+    DirectoryErasure,
 };
 
 /// After this many interrupted attempts a request asks for the handler instead
@@ -69,7 +70,15 @@ impl TenantRuntime {
         let lock = self.lock(guild);
         let _guard = lock.lock().await;
         let (store, scope) = self.live(enrollment).await?;
-        if matches!(step, DeletionStep::Confirm | DeletionStep::Retry) {
+        let current = store
+            .deletion_request(scope.clone(), origin, id.clone(), now_ms)
+            .await?;
+        let queues = matches!(
+            (step, current.as_ref().map(|request| request.state)),
+            (DeletionStep::Confirm, Some(DeletionState::Verified))
+                | (DeletionStep::Retry, Some(DeletionState::Attention))
+        );
+        if queues {
             db::mark_user_erasure_pending(&self.core, guild).await?;
         }
         store

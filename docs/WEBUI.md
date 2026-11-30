@@ -287,7 +287,8 @@ server only. Every grant is per server; a role in one server never opens another
 | Level | Includes |
 |---|---|
 | `dashboard` | Read-only Dashboard, Analytics, Audit Log, Members, Bans, Bot actions and Cases (including evidence downloads). Settings tabs are hidden. |
-| `settings` | Everything in `dashboard`, plus edits to automod rules, badwords, known spam, known-bad images, templates, log channels and filters, and bot settings for that server. Commands are visible but read-only. |
+| `moderator` | Everything in `dashboard`, plus handling [deletion requests](DELETION-REQUESTS.md) for that server. |
+| `settings` | Everything in `moderator`, plus edits to automod rules, badwords, known spam, known-bad images, templates, log channels and filters, and bot settings for that server. Commands are visible but read-only. |
 
 Manage Server stays required for commands (a command plan can grant roles and run
 bans, kicks and timeouts through the bot), copying configuration, member import controls
@@ -297,6 +298,18 @@ Administrators and the server owner. Global configuration, Administration (Updat
 the Owner sections (Bot servers, Bot Resources, Database Usage, Platform analytics) and **View as…**
 stay with the configured bot owner. Ban, unban and ban-reason edits keep
 their own Discord **Ban Members** requirement.
+
+Deletion requests need a moderator of that server: the server owner, or a
+Discord permission of Administrator, Manage Server, Kick Members, Ban Members,
+Manage Messages or Timeout Members, or a role mapped to `moderator` or
+`settings`. A Discord moderation permission without a mapped role opens only
+the deletion requests for that server, not the rest of the dashboard. `/api/me`
+marks each listed server with `can_handle_deletions`. The deletion list returns
+the page's membership token, which its other reads and writes then present.
+The API checks this with the same fresh Discord data as other routes, and the
+bot checks it again from its own member data before it records, verifies,
+confirms, retries or cancels a request. **View as…** can read deletion requests
+but never change them.
 
 The API checks the user's current roles with Discord
 (`guilds.members.read`, `GET /users/@me/guilds/{id}/member` with the user's own
@@ -631,6 +644,16 @@ PUT    /api/guilds/{id}/case-delete-roles
 GET    /api/guilds/{id}/access-roles       # Manage Server only
 POST   /api/guilds/{id}/access-roles       # same options and body as GET
 PUT    /api/guilds/{id}/access-roles       # {roles:[{role_id,level}], revision}
+POST   /api/guilds/{id}/deletions          # moderator: this server's requests and retention
+POST   /api/guilds/{id}/deletions/{req}    # moderator: one request (read)
+PUT    /api/guilds/{id}/deletions/{req}    # moderator: record {subject_id}; req is a browser-chosen 32-hex ID
+DELETE /api/guilds/{id}/deletions/{req}    # moderator: cancel before confirmation
+POST   /api/guilds/{id}/deletions/{req}/verify   # {method: discord_dm|server_message|signed_in_ticket|other_channel}
+POST   /api/guilds/{id}/deletions/{req}/preview  # read; verified requests only
+POST   /api/guilds/{id}/deletions/{req}/confirm  # queue the erasure
+POST   /api/guilds/{id}/deletions/{req}/retry    # resume a request that needs attention
+POST   /api/owner/deletions                # owner-only: operator requests across hosted servers
+PUT    /api/owner/deletions/{req}          # owner-only: record in every hosted server; same steps below it
 ```
 
 Settings reads both role cards with `POST /api/guilds/{id}/access-roles?include_case_delete_roles=true`.

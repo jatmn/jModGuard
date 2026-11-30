@@ -2580,7 +2580,7 @@ const workspaceNavigation = [
   ]],
 ];
 const tabAccess = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, , access]) => [tab, access])));
-const guildAccessRank = { none: 0, dashboard: 1, settings: 2, manage: 3 };
+const guildAccessRank = { none: 0, dashboard: 1, moderator: 2, settings: 3, manage: 4 };
 
 let pendingCase = null;
 

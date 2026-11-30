@@ -399,7 +399,9 @@ authorize live provider calls or require a Codex skill to contribute.
   `authorize_manage_guild` / `require_auth_for_guilds` naming that guild — never `auth.can_manage`
   on that context.
 - WebUI access roles (`guild_tenant_settings.access_roles`) map Discord roles to
-  `dashboard` (read-only) or `settings` for one guild. `guild_scope` stays Manage
+  `dashboard` (read-only), `moderator` (dashboard plus deletion requests) or
+  `settings` for one guild. Deletion requests also admit Discord moderation
+  permissions (`MODERATOR_BITS`) for that section only; the bot rechecks. `guild_scope` stays Manage
   Server; a route opts a lower level in with `guild_scope_at` / `authorize_guild`.
   Command edits (plans can grant roles), copy, member-sync actions, case notes,
   case removal, role mappings, global and owner routes never accept a role level. Roles come from the user's OAuth token

@@ -197,7 +197,8 @@ pub enum DeletionError {
 }
 
 /// One handler step on a request. The erasure itself runs in the bot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeletionStep {
     Verify(VerificationMethod),
     Confirm,

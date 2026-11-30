@@ -6436,6 +6436,21 @@ async fn owner_routes_reject_a_discord_administrator() {
         ),
         ("GET", "/api/owner/resources", ""),
         ("POST", "/api/owner/resources", ""),
+        ("POST", "/api/owner/deletions", ""),
+        (
+            "PUT",
+            "/api/owner/deletions/{request_id}",
+            r#"{"subject_id":"4242"}"#,
+        ),
+        ("DELETE", "/api/owner/deletions/{request_id}", ""),
+        ("POST", "/api/owner/deletions/{request_id}/preview", ""),
+        (
+            "POST",
+            "/api/owner/deletions/{request_id}/verify",
+            r#"{"method":"discord_dm"}"#,
+        ),
+        ("POST", "/api/owner/deletions/{request_id}/confirm", ""),
+        ("POST", "/api/owner/deletions/{request_id}/retry", ""),
         ("POST", "/api/database-usage", ""),
         ("POST", "/api/database-usage/{id}", ""),
         ("POST", "/api/platform/analytics", ""),
@@ -6493,6 +6508,7 @@ async fn owner_routes_reject_a_discord_administrator() {
         let path = route
             .replace("{guild_id}", "10")
             .replace("{action_id}", "fixture")
+            .replace("{request_id}", &"a".repeat(32))
             .replace("{id}", "fixture");
         let (status, body) = f.request(method, &path, input).await;
         assert_eq!(status, expected, "{method} {path}: {body}");
@@ -11032,7 +11048,7 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         me["guilds"],
         serde_json::json!([{
             "id": "10", "name": "fixture", "icon": null, "manage": false, "access": "dashboard",
-            "can_ban_members": false, "can_delete_cases": false
+            "can_ban_members": false, "can_delete_cases": false, "can_handle_deletions": false
         }])
     );
     assert_eq!(me["role_scope_missing"], false);
@@ -12336,4 +12352,322 @@ async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
     );
     assert_eq!(load.aggregates.available_permits(), 2);
     ANALYTICS_PROBE.with(|slot| *slot.borrow_mut() = None);
+}
+
+async fn activate_guilds(f: &Fixture, guilds: &[i64]) {
+    for guild in guilds {
+        f.enroll(*guild).await;
+        let enrollment = db::guild_enrollment(&f.app.db, *guild)
+            .await
+            .unwrap()
+            .unwrap();
+        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    }
+}
+
+fn use_guild_permissions(f: &Fixture, permissions: u64) {
+    let guilds: Vec<_> = [10, 20]
+        .into_iter()
+        .map(|id| oauth::DiscordGuild {
+            permissions: Some(oauth::PermissionsField::Number(permissions)),
+            ..managed_guild(id)
+        })
+        .collect();
+    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    tests::seed_auth_caches(&f.app, 42, guilds);
+}
+
+#[tokio::test]
+async fn deletion_requests_follow_verify_preview_confirm_and_stay_in_their_server() {
+    let f = Fixture::new(false).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let id = "a".repeat(32);
+    let path = format!("/api/guilds/10/deletions/{id}");
+    let (status, created) = f.request("PUT", &path, r#"{"subject_id":"4242"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["request"]["state"], "verifying");
+    assert_eq!(created["request"]["subject_id"], "4242");
+    // An entered ID alone neither previews nor starts the erasure.
+    let (status, early) = f.request("POST", &format!("{path}/preview"), "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{early}");
+    let (status, early) = f.request("POST", &format!("{path}/confirm"), "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{early}");
+    assert_eq!(early["code"], "deletion_state");
+    let (status, duplicate) = f
+        .request(
+            "PUT",
+            &format!("/api/guilds/10/deletions/{}", "b".repeat(32)),
+            r#"{"subject_id":"4242"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["request_id"], id);
+
+    let (status, verified) = f
+        .request(
+            "POST",
+            &format!("{path}/verify"),
+            r#"{"method":"discord_dm"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["request"]["state"], "verified");
+    let (status, preview) = f.request("POST", &format!("{path}/preview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["guild"]["cases_about"], 0);
+    assert_eq!(preview["core"]["warnings"], 0);
+
+    // Another server never sees this request, its status or its preview.
+    let other = format!("/api/guilds/20/deletions/{id}");
+    for (method, route) in [
+        ("POST", other.clone()),
+        ("POST", format!("{other}/preview")),
+        ("POST", format!("{other}/confirm")),
+    ] {
+        let (status, body) = f.request(method, &route, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {route}: {body}");
+    }
+    let (status, list) = f.request("POST", "/api/guilds/20/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"], serde_json::json!([]));
+
+    let (status, queued) = f.request("POST", &format!("{path}/confirm"), "").await;
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(queued["request"]["state"], "queued");
+    assert_eq!(
+        db::pending_user_erasures(&f.app.db).await.unwrap().len(),
+        1,
+        "confirmation hands the request to the bot"
+    );
+    let (status, list) = f.request("POST", "/api/guilds/10/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"][0]["request_id"], id);
+    assert_eq!(list["retention"]["completed_days"], 90);
+    let (status, cancelled) = f.request("DELETE", &path, "").await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "confirmed work cannot be cancelled: {cancelled}"
+    );
+}
+
+#[tokio::test]
+async fn deletion_requests_need_a_current_moderator() {
+    use db::guild_data::{AccessLevel, AccessRole};
+    let f = Fixture::new(false).await;
+    activate_guilds(&f, &[10]).await;
+    let list = "/api/guilds/10/deletions";
+
+    // A plain member and a read-only dashboard role are not moderators.
+    demote_to_member(&f).await;
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["code"], "moderator_required");
+    f.discord
+        .member_roles
+        .lock()
+        .unwrap()
+        .insert(10, vec!["555".into()]);
+    set_access_roles(
+        &f,
+        10,
+        vec![AccessRole {
+            role_id: 555,
+            level: AccessLevel::Dashboard,
+        }],
+    )
+    .await;
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "dashboard", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], false, "{me}");
+
+    // A moderator role opens Deletions; removing it revokes access.
+    set_access_roles(
+        &f,
+        10,
+        vec![AccessRole {
+            role_id: 555,
+            level: AccessLevel::Moderator,
+        }],
+    )
+    .await;
+    expire_member_roles(&f.app).await;
+    let (status, body) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["access"], "moderator", "{me}");
+    assert_eq!(me["guilds"][0]["can_handle_deletions"], true, "{me}");
+    // The moderator level does not reach settings.
+    let (status, denied) = f
+        .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    f.discord
+        .member_roles
+        .lock()
+        .unwrap()
+        .insert(10, Vec::new());
+    db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
+        .await
+        .unwrap();
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    // A Discord moderation permission alone opens Deletions and nothing else.
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    use_guild_permissions(&f, 1 << 1);
+    let (status, body) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, denied) = f.request("POST", "/api/guilds/10/cases", "").await;
+    assert!(status.is_client_error(), "{denied}");
+    // The list hands the page its membership token, which writes then require.
+    assert_eq!(
+        body["enrollment_id"].as_str().map(str::len),
+        Some(32),
+        "{body}"
+    );
+    let token = body["enrollment_id"].as_str().unwrap().to_owned();
+    let path = format!("/api/guilds/10/deletions/{}", "e".repeat(32));
+    let (status, missing) = f
+        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{missing}");
+    let (status, created) = f
+        .request_token("PUT", &path, r#"{"subject_id":"4343"}"#, Some(&token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    // Losing that permission revokes it on the next fresh check.
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    use_guild_permissions(&f, 0);
+    let (status, denied) = f.request("POST", list, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+}
+
+#[tokio::test]
+async fn view_as_reads_deletions_but_cannot_change_them() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10]).await;
+    let (status, launched) = f
+        .request(
+            "POST",
+            "/api/preview",
+            r#"{"guild_id":"10","profile":"administrator"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{launched}");
+    let token = launched["token"].as_str().unwrap();
+    let (status, list) = f
+        .request_preview("POST", "/api/guilds/10/deletions", "", token)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let path = format!("/api/guilds/10/deletions/{}", "a".repeat(32));
+    for (method, route, body) in [
+        ("PUT", path.clone(), r#"{"subject_id":"4242"}"#),
+        (
+            "POST",
+            format!("{path}/verify"),
+            r#"{"method":"discord_dm"}"#,
+        ),
+        ("POST", format!("{path}/confirm"), ""),
+        ("POST", format!("{path}/retry"), ""),
+        ("DELETE", path.clone(), ""),
+    ] {
+        let (status, denied) = f.request_preview(method, &route, body, token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {route}: {denied}");
+        assert_eq!(denied["code"], "preview_read_only");
+    }
+}
+
+#[tokio::test]
+async fn operator_requests_cover_every_hosted_server_and_stay_private() {
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let owner_request = |method: &'static str, path: String, body: &'static str| {
+        let f = &f;
+        let origin = origin.clone();
+        async move {
+            let response = f
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("cookie", &f.cookie)
+                        .header("origin", origin)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let id = "c".repeat(32);
+    let (status, created) = owner_request(
+        "PUT",
+        format!("/api/owner/deletions/{id}"),
+        r#"{"subject_id":"4242"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["guilds"].as_array().unwrap().len(), 2, "{created}");
+    assert!(
+        created["guilds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["error"].is_null()),
+        "{created}"
+    );
+    let (status, verified) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/verify"),
+        r#"{"method":"signed_in_ticket"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    let (status, preview) =
+        owner_request("POST", format!("/api/owner/deletions/{id}/preview"), "").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview["guilds"][0]["ok"]["guild"]["cases_about"], 0,
+        "{preview}"
+    );
+    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"][0]["request_id"], id);
+    assert_eq!(list["requests"][0]["guilds"].as_array().unwrap().len(), 2);
+
+    // A server's moderators never see the operator's request.
+    let (status, guild_list) = f.request("POST", "/api/guilds/10/deletions", "").await;
+    assert_eq!(status, StatusCode::OK, "{guild_list}");
+    assert_eq!(guild_list["requests"], serde_json::json!([]));
+    let (status, hidden) = f
+        .request("POST", &format!("/api/guilds/10/deletions/{id}"), "")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden}");
+
+    let (status, cancelled) =
+        owner_request("DELETE", format!("/api/owner/deletions/{id}"), "").await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["requests"], serde_json::json!([]));
 }

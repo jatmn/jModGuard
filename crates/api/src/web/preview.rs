@@ -285,11 +285,14 @@ fn is_preview_post_read(path: &str) -> bool {
                     | "members"
                     | "member-sync"
                     | "server-names"
+                    | "deletions"
             ),
             None,
             None,
             None
         ) | (Some("cases"), Some(_), None, None)
+            | (Some("deletions"), Some(_), None, None)
+            | (Some("deletions"), Some(_), Some("preview"), None)
             | (Some("cases"), Some(_), Some("evidence"), None)
             | (Some("members"), Some(_), None, None)
             | (Some("members"), Some(_), Some("history"), None)

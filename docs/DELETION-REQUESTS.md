@@ -5,8 +5,28 @@ store and from that server's core moderation records. The bot performs the work.
 Discord itself is never changed: bans, timeouts, kicks and messages already sent
 to Discord stay as they are.
 
-This page describes storage and erasure. The dashboard workflow and
-authorization are added separately.
+This page describes storage, erasure and authorization. The dashboard
+workflow is added separately.
+
+## Who can handle requests
+
+A server's own requests (`guild` origin) need a moderator of that server: the
+server owner, a Discord permission of Administrator, Manage Server, Kick
+Members, Ban Members, Manage Messages or Timeout Members, or a
+[Web UI access role](WEBUI.md#access-by-discord-role) mapped to `moderator` or
+`settings`. The API checks this with fresh Discord data for every request, and
+the bot checks the actor again from its own Discord member data before it
+records or changes a request. Losing the permission or role ends access on the
+next fresh check. A moderator can act only in a server they moderate, and only
+on that server's requests.
+
+The bot owner handles `operator` requests through `/api/owner/deletions`. One
+operator request is recorded in every hosted server under the same request ID,
+so the operator can cover people who left a server or cannot sign in to its
+dashboard. Server moderators never see operator requests, and the operator
+workflow never shows one server's requests to another server's moderators.
+The preview of what will change is available only after verification, so an
+entered ID alone never reveals whether an account has data.
 
 ## Request lifecycle
 

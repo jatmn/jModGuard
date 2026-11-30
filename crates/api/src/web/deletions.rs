@@ -1,0 +1,551 @@
+//! Deletion requests. Moderators handle requests for their own server; the bot
+//! owner handles a private request across every hosted server. The bot performs
+//! every write and the erasure itself; see `docs/DELETION-REQUESTS.md`.
+use super::state::ApiState;
+use super::{
+    ApiError, ApiResult, AuthCtx, authorize_moderator, authorized_enrollment,
+    check_page_enrollment, session_owner, trusted_web_origin,
+};
+use crate::db::guild_data::{
+    COMPLETED_RETENTION_MS, DeletionError, DeletionOrigin, DeletionRequest, DeletionRequestId,
+    DeletionState, DeletionStep, UNCONFIRMED_RETENTION_MS, VerificationMethod,
+};
+use crate::db::{self, ConfigurationScope, GuildEnrollment};
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower_sessions::Session;
+
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    subject_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyBody {
+    method: VerificationMethod,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis().max(1)
+}
+
+fn retention() -> Value {
+    json!({
+        "unconfirmed_days": UNCONFIRMED_RETENTION_MS / DAY_MS,
+        "completed_days": COMPLETED_RETENTION_MS / DAY_MS,
+    })
+}
+
+fn parse_subject(raw: &str) -> ApiResult<i64> {
+    let raw = raw.trim();
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            ApiError(anyhow::anyhow!(
+                "enter the requester's numeric Discord user ID"
+            ))
+        })
+}
+
+fn parse_request_id(raw: String) -> ApiResult<DeletionRequestId> {
+    DeletionRequestId::try_from(raw).map_err(|_| ApiError(DeletionError::Invalid.into()))
+}
+
+fn actor_of(auth: &AuthCtx) -> ApiResult<i64> {
+    i64::try_from(auth.discord_user_id())
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError(anyhow::Error::new(super::NotAuthenticated)))
+}
+
+/// A moderator of this server, bound to the membership the page loaded.
+async fn moderator(
+    app: &Arc<ApiState>,
+    session: &Session,
+    headers: &HeaderMap,
+    guild_id: u64,
+) -> ApiResult<(GuildEnrollment, i64)> {
+    let auth = authorize_moderator(app, session, guild_id).await?;
+    check_page_enrollment(&auth, guild_id, headers)?;
+    let enrollment = authorized_enrollment(&auth, guild_id)?;
+    Ok((enrollment, actor_of(&auth)?))
+}
+
+/// Deletion errors keep their type across the control link; see `control::failure_reply`.
+fn writer_error(error: anyhow::Error) -> ApiError {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DeletionError>())
+    {
+        Some(DeletionError::Duplicate(id)) => ApiError(DeletionError::Duplicate(id.clone()).into()),
+        Some(DeletionError::Invalid) => ApiError(DeletionError::Invalid.into()),
+        Some(DeletionError::NotFound) => ApiError(DeletionError::NotFound.into()),
+        Some(DeletionError::State) => ApiError(DeletionError::State.into()),
+        Some(DeletionError::Conflict) => ApiError(DeletionError::Conflict.into()),
+        None => ApiError(error),
+    }
+}
+
+async fn create_in(
+    app: &ApiState,
+    enrollment: GuildEnrollment,
+    origin: DeletionOrigin,
+    id: &DeletionRequestId,
+    subject: i64,
+    actor: i64,
+) -> ApiResult<Value> {
+    let (_, body) = app
+        .commit_json_actor(
+            actor,
+            db::ControlOp::CreateDeletionRequest {
+                scope: ConfigurationScope::Guild(enrollment).to_wire(),
+                origin,
+                request_id: id.as_str().to_owned(),
+                subject_id: subject,
+                actor_id: actor,
+                now: now_ms(),
+            },
+        )
+        .await
+        .map_err(writer_error)?;
+    Ok(body)
+}
+
+async fn step_in(
+    app: &ApiState,
+    enrollment: GuildEnrollment,
+    origin: DeletionOrigin,
+    id: &DeletionRequestId,
+    step: DeletionStep,
+    actor: i64,
+) -> ApiResult<Value> {
+    let (_, body) = app
+        .commit_json_actor(
+            actor,
+            db::ControlOp::StepDeletionRequest {
+                scope: ConfigurationScope::Guild(enrollment).to_wire(),
+                origin,
+                request_id: id.as_str().to_owned(),
+                step,
+                actor_id: actor,
+                now: now_ms(),
+            },
+        )
+        .await
+        .map_err(writer_error)?;
+    Ok(body)
+}
+
+async fn read_request(
+    app: &ApiState,
+    enrollment: GuildEnrollment,
+    origin: DeletionOrigin,
+    id: DeletionRequestId,
+) -> ApiResult<Option<DeletionRequest>> {
+    let (store, scope) = app.tenant.live(enrollment).await?;
+    Ok(store.deletion_request(scope, origin, id, now_ms()).await?)
+}
+
+/// What erasure would change in one server. Only a verified request reveals this,
+/// so an entered ID alone never discloses whether the account has data.
+async fn preview_in(
+    app: &ApiState,
+    enrollment: GuildEnrollment,
+    origin: DeletionOrigin,
+    id: DeletionRequestId,
+) -> ApiResult<Value> {
+    let request = read_request(app, enrollment.clone(), origin, id)
+        .await?
+        .ok_or(DeletionError::NotFound)?;
+    let subject = match (request.state, request.subject_id) {
+        (DeletionState::Verifying, _) | (DeletionState::Complete, _) | (_, None) => {
+            return Err(ApiError(DeletionError::State.into()));
+        }
+        (_, Some(subject)) => subject,
+    };
+    let (store, scope) = app.tenant.live(enrollment.clone()).await?;
+    let guild = store.deletion_preview(scope, subject).await?;
+    let core = db::user_erasure_core_preview(&app.db, enrollment, subject).await?;
+    Ok(json!({ "guild": guild, "core": core }))
+}
+
+// ---------------------------------------------------------------------------
+// Server moderators
+// ---------------------------------------------------------------------------
+
+/// This server's requests, newest first. POST read so no cache retains it.
+/// Like the configuration read, it returns the membership token that the page's
+/// later reads and writes must present; a moderator without dashboard access
+/// has no other way to load it.
+pub async fn list(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    Path(guild_id): Path<u64>,
+) -> ApiResult<Json<Value>> {
+    let auth = authorize_moderator(&app, &session, guild_id).await?;
+    let enrollment = authorized_enrollment(&auth, guild_id)?;
+    let (store, scope) = app.tenant.live(enrollment.clone()).await?;
+    let requests = store
+        .deletion_requests(scope, DeletionOrigin::Guild, now_ms())
+        .await?;
+    Ok(Json(json!({
+        "enrollment_id": enrollment.id,
+        "requests": requests,
+        "retention": retention(),
+    })))
+}
+
+pub async fn get(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    let (enrollment, _) = moderator(&app, &session, &headers, guild_id).await?;
+    let request = read_request(
+        &app,
+        enrollment,
+        DeletionOrigin::Guild,
+        parse_request_id(id)?,
+    )
+    .await?
+    .ok_or(DeletionError::NotFound)?;
+    Ok(Json(json!({ "request": request })))
+}
+
+/// Record a request. The browser chooses the request ID so a retry after a lost
+/// response returns the same record.
+pub async fn create(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+    Json(body): Json<CreateBody>,
+) -> ApiResult<Json<Value>> {
+    let (enrollment, actor) = moderator(&app, &session, &headers, guild_id).await?;
+    let id = parse_request_id(id)?;
+    let subject = parse_subject(&body.subject_id)?;
+    let request = create_in(&app, enrollment, DeletionOrigin::Guild, &id, subject, actor).await?;
+    Ok(Json(json!({ "request": request })))
+}
+
+pub async fn verify(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+    Json(body): Json<VerifyBody>,
+) -> ApiResult<Json<Value>> {
+    guild_step(
+        &app,
+        &session,
+        &headers,
+        guild_id,
+        id,
+        DeletionStep::Verify(body.method),
+    )
+    .await
+}
+
+pub async fn confirm(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    guild_step(
+        &app,
+        &session,
+        &headers,
+        guild_id,
+        id,
+        DeletionStep::Confirm,
+    )
+    .await
+}
+
+pub async fn retry(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    guild_step(&app, &session, &headers, guild_id, id, DeletionStep::Retry).await
+}
+
+pub async fn cancel(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    guild_step(&app, &session, &headers, guild_id, id, DeletionStep::Cancel).await
+}
+
+async fn guild_step(
+    app: &Arc<ApiState>,
+    session: &Session,
+    headers: &HeaderMap,
+    guild_id: u64,
+    id: String,
+    step: DeletionStep,
+) -> ApiResult<Json<Value>> {
+    let (enrollment, actor) = moderator(app, session, headers, guild_id).await?;
+    let id = parse_request_id(id)?;
+    let request = step_in(app, enrollment, DeletionOrigin::Guild, &id, step, actor).await?;
+    Ok(Json(json!({ "request": request })))
+}
+
+pub async fn preview(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((guild_id, id)): Path<(u64, String)>,
+) -> ApiResult<Json<Value>> {
+    let (enrollment, _) = moderator(&app, &session, &headers, guild_id).await?;
+    Ok(Json(
+        preview_in(
+            &app,
+            enrollment,
+            DeletionOrigin::Guild,
+            parse_request_id(id)?,
+        )
+        .await?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Bot owner: one private request across every hosted server
+// ---------------------------------------------------------------------------
+
+/// Owner routes deny like the other owner-only families: 403, without guild data.
+#[derive(Debug)]
+pub enum OwnerRequired {
+    Owner,
+    Origin,
+}
+impl std::fmt::Display for OwnerRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Owner => "bot owner required",
+            Self::Origin => "untrusted request origin",
+        })
+    }
+}
+impl std::error::Error for OwnerRequired {}
+
+async fn owner(app: &Arc<ApiState>, session: &Session, headers: &HeaderMap) -> ApiResult<i64> {
+    let auth = match session_owner(app, session).await {
+        Ok(auth) => auth,
+        Err(failure)
+            if failure.0.is::<super::SessionStoreUnavailable>()
+                || failure.0.is::<super::AuthLost>()
+                || failure.0.is::<super::NotAuthenticated>() =>
+        {
+            return Err(failure);
+        }
+        Err(_) => return Err(ApiError(OwnerRequired::Owner.into())),
+    };
+    if !trusted_web_origin(&app.cfg, headers) {
+        return Err(ApiError(OwnerRequired::Origin.into()));
+    }
+    actor_of(&auth)
+}
+
+async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
+    Ok(db::list_active_guild_enrollments(&app.db).await?)
+}
+
+/// The outcome for one hosted server. Errors name the step, never the requester.
+fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
+    match outcome {
+        Ok(value) => json!({ "guild_id": enrollment.guild_id.to_string(), "ok": value }),
+        Err(error) => json!({
+            "guild_id": enrollment.guild_id.to_string(),
+            "error": format!("{:#}", error.0),
+        }),
+    }
+}
+
+/// Operator requests grouped by request ID across hosted servers.
+pub async fn owner_list(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    owner(&app, &session, &headers).await?;
+    let now = now_ms();
+    let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+    let mut unavailable = Vec::new();
+    for enrollment in hosted(&app).await? {
+        let rows = match app.tenant.live(enrollment.clone()).await {
+            Ok((store, scope)) => {
+                store
+                    .deletion_requests(scope, DeletionOrigin::Operator, now)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match rows {
+            Ok(rows) => {
+                for row in rows {
+                    grouped
+                        .entry(row.request_id.as_str().to_owned())
+                        .or_default()
+                        .push(
+                            json!({ "guild_id": enrollment.guild_id.to_string(), "request": row }),
+                        );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    guild_id = enrollment.guild_id,
+                    "operator deletion requests unavailable: {error:#}"
+                );
+                unavailable.push(enrollment.guild_id.to_string());
+            }
+        }
+    }
+    let requests: Vec<Value> = grouped
+        .into_iter()
+        .map(|(id, guilds)| json!({ "request_id": id, "guilds": guilds }))
+        .collect();
+    Ok(Json(json!({
+        "requests": requests,
+        "unavailable_guilds": unavailable,
+        "retention": retention(),
+    })))
+}
+
+/// Record one operator request in every hosted server.
+pub async fn owner_create(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CreateBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = owner(&app, &session, &headers).await?;
+    let id = parse_request_id(id)?;
+    let subject = parse_subject(&body.subject_id)?;
+    let mut results = Vec::new();
+    for enrollment in hosted(&app).await? {
+        let outcome = create_in(
+            &app,
+            enrollment.clone(),
+            DeletionOrigin::Operator,
+            &id,
+            subject,
+            actor,
+        )
+        .await;
+        results.push(per_guild(&enrollment, outcome));
+    }
+    Ok(Json(
+        json!({ "request_id": id.as_str(), "guilds": results }),
+    ))
+}
+
+pub async fn owner_verify(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<VerifyBody>,
+) -> ApiResult<Json<Value>> {
+    owner_step(
+        &app,
+        &session,
+        &headers,
+        id,
+        DeletionStep::Verify(body.method),
+    )
+    .await
+}
+
+pub async fn owner_confirm(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    owner_step(&app, &session, &headers, id, DeletionStep::Confirm).await
+}
+
+pub async fn owner_retry(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    owner_step(&app, &session, &headers, id, DeletionStep::Retry).await
+}
+
+pub async fn owner_cancel(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    owner_step(&app, &session, &headers, id, DeletionStep::Cancel).await
+}
+
+async fn owner_step(
+    app: &Arc<ApiState>,
+    session: &Session,
+    headers: &HeaderMap,
+    id: String,
+    step: DeletionStep,
+) -> ApiResult<Json<Value>> {
+    let actor = owner(app, session, headers).await?;
+    let id = parse_request_id(id)?;
+    let mut results = Vec::new();
+    for enrollment in hosted(app).await? {
+        let outcome = step_in(
+            app,
+            enrollment.clone(),
+            DeletionOrigin::Operator,
+            &id,
+            step,
+            actor,
+        )
+        .await;
+        results.push(per_guild(&enrollment, outcome));
+    }
+    Ok(Json(
+        json!({ "request_id": id.as_str(), "guilds": results }),
+    ))
+}
+
+pub async fn owner_preview(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    owner(&app, &session, &headers).await?;
+    let id = parse_request_id(id)?;
+    let mut results = Vec::new();
+    for enrollment in hosted(&app).await? {
+        let outcome = preview_in(
+            &app,
+            enrollment.clone(),
+            DeletionOrigin::Operator,
+            id.clone(),
+        )
+        .await;
+        results.push(per_guild(&enrollment, outcome));
+    }
+    Ok(Json(
+        json!({ "request_id": id.as_str(), "guilds": results }),
+    ))
+}
