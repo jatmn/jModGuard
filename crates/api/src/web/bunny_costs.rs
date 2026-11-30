@@ -646,7 +646,11 @@ async fn backfill(
                             day.complete &= historical.is_some();
                             day
                         });
-                        day.hourly_cpu_cost = day.hourly_cpu_cost.or(cpu.hourly_cpu_cost);
+                        day.hourly_cpu_cost = if day.complete {
+                            day.hourly_cpu_cost.or(cpu.hourly_cpu_cost)
+                        } else {
+                            cpu.hourly_cpu_cost.or(day.hourly_cpu_cost)
+                        };
                     }
                     source.summarize(&mut data, window.month, window.to);
                 }

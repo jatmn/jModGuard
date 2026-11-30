@@ -1570,6 +1570,7 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
         days: [(
             gap,
             Cost {
+                hourly_cpu_cost: Some(0.01),
                 ram: 0.125,
                 egress: 0.0625,
                 egress_rate_unknown: true,
