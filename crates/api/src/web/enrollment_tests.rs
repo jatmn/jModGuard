@@ -12935,7 +12935,7 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
                 .method("PUT")
                 .uri(format!("/api/owner/deletions/{id}"))
                 .header("cookie", &f.cookie)
-                .header("origin", origin)
+                .header("origin", origin.as_str())
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"subject_id":"4242"}"#))
                 .unwrap(),
@@ -12948,7 +12948,12 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
         .unwrap();
     let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(refused["code"], "deletion_unreadable", "{refused}");
-    assert_eq!(refused["recorded"], false, "{refused}");
+    assert_eq!(refused["written"], false, "{refused}");
+    assert_eq!(
+        refused["existing_guilds"],
+        serde_json::json!([]),
+        "{refused}"
+    );
     assert_eq!(refused["guilds"][0]["guild_id"], "20", "{refused}");
     assert!(
         refused["error"].as_str().unwrap().contains("20"),
@@ -12963,5 +12968,56 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
             .unwrap()
             .is_empty(),
         "the readable server records nothing either"
+    );
+
+    // A same-ID retry after an earlier attempt reached server 10 says so.
+    let (store, scope) = f
+        .app
+        .tenant
+        .live(db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap())
+        .await
+        .unwrap();
+    store
+        .create_deletion_request(
+            scope,
+            crate::db::guild_data::DeletionOrigin::Operator,
+            crate::db::guild_data::DeletionRequestId::try_from(id.clone()).unwrap(),
+            4242,
+            1,
+            4_102_444_800_000,
+        )
+        .await
+        .unwrap();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let retried: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        retried["existing_guilds"],
+        serde_json::json!(["10"]),
+        "{retried}"
+    );
+    assert!(
+        retried["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists in servers 10"),
+        "{retried}"
     );
 }

@@ -488,6 +488,7 @@ pub async fn owner_create(
     // missed, and a server missed by a request that has finished somewhere needs
     // a new request.
     let mut unreadable = Vec::new();
+    let mut existing_in = Vec::new();
     for enrollment in &hosted {
         match read_request(
             &app,
@@ -503,7 +504,8 @@ pub async fn owner_create(
             {
                 return Err(ApiError(DeletionError::Conflict.into()));
             }
-            Ok(_) => {}
+            Ok(Some(_)) => existing_in.push(enrollment.guild_id.to_string()),
+            Ok(None) => {}
             Err(error)
                 if matches!(
                     error.0.downcast_ref::<crate::tenant::TenantError>(),
@@ -513,22 +515,33 @@ pub async fn owner_create(
         }
     }
     if !unreadable.is_empty() {
-        // Nothing was written in any server; the response says so and names
-        // each unreadable server.
+        // This attempt wrote nothing. The response names each unreadable
+        // server and any server that already holds the request from an
+        // earlier attempt.
         let names: Vec<&str> = unreadable
             .iter()
             .filter_map(|guild| guild["guild_id"].as_str())
             .collect();
+        let error = if existing_in.is_empty() {
+            format!(
+                "nothing was recorded; these servers could not be read: {}",
+                names.join(", ")
+            )
+        } else {
+            format!(
+                "nothing new was recorded; the request already exists in servers {} and these servers could not be read: {}",
+                existing_in.join(", "),
+                names.join(", ")
+            )
+        };
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "error": format!(
-                    "no server recorded the request; these servers could not be read: {}",
-                    names.join(", ")
-                ),
+                "error": error,
                 "code": "deletion_unreadable",
                 "request_id": id.as_str(),
-                "recorded": false,
+                "written": false,
+                "existing_guilds": existing_in,
                 "guilds": unreadable,
             })),
         ));
