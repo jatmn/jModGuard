@@ -12848,7 +12848,7 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
                 .method("PUT")
                 .uri(format!("/api/owner/deletions/{}", "b".repeat(32)))
                 .header("cookie", &f.cookie)
-                .header("origin", origin)
+                .header("origin", origin.as_str())
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"subject_id":"4242"}"#))
                 .unwrap(),
@@ -12867,4 +12867,43 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
     let failed: Vec<_> = guilds.iter().filter(|g| g["error"].is_string()).collect();
     assert_eq!(failed.len(), 1, "{created}");
     assert_eq!(failed[0]["guild_id"], "20", "{created}");
+    assert_eq!(failed[0]["code"], "guild_store_unplaced", "{created}");
+
+    // The servers that recorded it can be verified, previewed and confirmed.
+    for (step, body) in [
+        ("verify", r#"{"method":"signed_in_ticket"}"#),
+        ("preview", ""),
+        ("confirm", r#"{"guilds":["10"]}"#),
+    ] {
+        let response = f
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/owner/deletions/{}/{step}", "b".repeat(32)))
+                    .header("cookie", &f.cookie)
+                    .header("origin", origin.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{step}");
+        let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for guild in result["guilds"].as_array().unwrap() {
+            match guild["guild_id"].as_str().unwrap() {
+                "10" => assert!(guild["ok"].is_object(), "{step}: {result}"),
+                _ => assert_eq!(guild["code"], "guild_store_unplaced", "{step}: {result}"),
+            }
+        }
+        if step == "confirm" {
+            assert_eq!(result["guilds"].as_array().unwrap().len(), 1, "{result}");
+            assert_eq!(result["guilds"][0]["ok"]["state"], "queued", "{result}");
+        }
+    }
 }

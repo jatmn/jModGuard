@@ -391,6 +391,14 @@ fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
                     body["request_id"] = json!(existing.as_str());
                 }
             }
+            // A server without a guild store holds no request; the coded error
+            // lets the owner act in the servers that hold one.
+            if matches!(
+                error.0.downcast_ref::<crate::tenant::TenantError>(),
+                Some(crate::tenant::TenantError::Unplaced)
+            ) {
+                body["code"] = json!("guild_store_unplaced");
+            }
             body
         }
     }
