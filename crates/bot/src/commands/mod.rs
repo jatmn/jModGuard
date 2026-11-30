@@ -3878,13 +3878,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn granted_roles_pass_only_the_mod_and_admin_level_check() {
+    // The paused clock keeps the unused cache timestamp off the real clock.
+    #[tokio::test(start_paused = true)]
+    async fn granted_roles_pass_only_the_mod_and_admin_level_check() {
         use crate::state::CachedGuildConfig;
         use crate::types::{CommandDef, GuildSettings};
         use serenity::model::guild::Role;
         use std::collections::HashMap;
-        use std::time::Instant;
 
         const GRANT: u64 = 60;
         const OTHER: u64 = 61;
@@ -3895,7 +3895,7 @@ mod tests {
         let cfg = CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: Instant::now(),
+            loaded_at: tokio::time::Instant::now().into_std(),
             settings: GuildSettings::default(),
             rules: HashMap::new(),
             commands: HashMap::new(),
