@@ -372,34 +372,47 @@ async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
     Ok(db::list_active_guild_enrollments(&app.db).await?)
 }
 
-static OWNER_CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Owner creates, steps and previews run one at a time, so a request's rows
+/// cannot change between the account check below and the writes that follow.
+static OWNER_DELETIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Refuse to act on an operator request ID that names different accounts in
 /// different servers, however that came about, so verification, preview and
-/// confirmation never reach a mixed group.
-async fn refuse_mixed_accounts(
+/// confirmation never reach a mixed group. Returns the servers whose request
+/// could not be read; the caller must not act there, because an unchecked row
+/// could name another account.
+async fn check_one_account(
     app: &ApiState,
     hosted: &[GuildEnrollment],
     id: &DeletionRequestId,
-) -> ApiResult<()> {
+) -> ApiResult<std::collections::HashMap<i64, ApiError>> {
     let mut seen = None;
+    let mut unchecked = std::collections::HashMap::new();
     for enrollment in hosted {
-        if let Ok(Some(request)) = read_request(
+        match read_request(
             app,
             enrollment.clone(),
             DeletionOrigin::Operator,
             id.clone(),
         )
         .await
-            && let Some(subject) = request.subject_id
         {
-            if seen.is_some_and(|seen| seen != subject) {
-                return Err(ApiError(DeletionError::Conflict.into()));
+            Ok(Some(DeletionRequest {
+                subject_id: Some(subject),
+                ..
+            })) => {
+                if seen.is_some_and(|seen| seen != subject) {
+                    return Err(ApiError(DeletionError::Conflict.into()));
+                }
+                seen = Some(subject);
             }
-            seen = Some(subject);
+            Ok(_) => {}
+            Err(error) => {
+                unchecked.insert(enrollment.guild_id, error);
+            }
         }
     }
-    Ok(())
+    Ok(unchecked)
 }
 
 /// The outcome for one hosted server. Errors name the step, never the requester.
@@ -510,7 +523,7 @@ pub async fn owner_create(
     let subject = parse_subject(&body.subject_id)?;
     // Owner creates run one at a time, so two creates for the same request ID
     // cannot both pass the check below before either writes.
-    let _serial = OWNER_CREATE.lock().await;
+    let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(&app).await?;
     // One request ID names one account everywhere. Read every server before
     // writing; an unreadable server could hold the ID for another account, so
@@ -679,10 +692,13 @@ async fn owner_step(
             Some(guilds)
         }
     };
+    let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(app).await?;
-    if !matches!(step, DeletionStep::Cancel) {
-        refuse_mixed_accounts(app, &hosted, &id).await?;
-    }
+    let mut unchecked = if matches!(step, DeletionStep::Cancel) {
+        Default::default()
+    } else {
+        check_one_account(app, &hosted, &id).await?
+    };
     let mut results = Vec::new();
     // A selected server the bot left after the preview still gets an outcome.
     for guild in only.iter().flatten() {
@@ -701,6 +717,11 @@ async fn owner_step(
             .as_ref()
             .is_some_and(|only| !only.contains(&enrollment.guild_id))
         {
+            continue;
+        }
+        // A server whose request could not be checked is not acted on.
+        if let Some(error) = unchecked.remove(&enrollment.guild_id) {
+            results.push(per_guild(&enrollment, Err(error)));
             continue;
         }
         let outcome = step_in(
@@ -727,8 +748,10 @@ pub async fn owner_preview(
 ) -> ApiResult<Json<Value>> {
     owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
+    let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(&app).await?;
-    refuse_mixed_accounts(&app, &hosted, &id).await?;
+    // Unreadable servers fail their own preview below, which blocks confirmation.
+    check_one_account(&app, &hosted, &id).await?;
     let mut results = Vec::new();
     for enrollment in hosted {
         let outcome = preview_in(

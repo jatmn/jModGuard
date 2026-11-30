@@ -13024,6 +13024,34 @@ async fn an_unreadable_server_stops_an_operator_request_everywhere() {
             .contains("already exists in servers 10"),
         "{retried}"
     );
+
+    // Owner steps act only where the request could be checked.
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/owner/deletions/{id}/verify"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"method":"signed_in_ticket"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let verified: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for guild in verified["guilds"].as_array().unwrap() {
+        match guild["guild_id"].as_str().unwrap() {
+            "10" => assert_eq!(guild["ok"]["state"], "verified", "{verified}"),
+            _ => assert!(guild["error"].is_string(), "{verified}"),
+        }
+    }
 }
 
 #[tokio::test]
