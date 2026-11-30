@@ -84,6 +84,8 @@ pub struct BotAction {
     pub expires_at: i64,
     #[serde(default, skip)]
     pub(crate) claim: Option<String>,
+    #[serde(skip)]
+    server_admin_request_id: Option<String>,
 }
 impl BotAction {
     /// Claim identity stays private to the data layer and is never serialized.
@@ -97,6 +99,7 @@ pub enum BotActionDispatch {
     Ready,
     EnrollmentEnded,
     GuildMoveFenced,
+    PermissionRevoked,
 }
 
 const ACTIVE: &str =
@@ -104,7 +107,10 @@ const ACTIVE: &str =
     AND e.id=bot_actions.enrollment_id AND e.joined_at_ns=bot_actions.joined_at_ns AND e.active=1)";
 const UNFENCED: &str =
     "NOT EXISTS(SELECT 1 FROM guild_write_fences f WHERE f.guild_id=bot_actions.guild_id)";
-const COLS: &str = "id,guild_id,actor_id,payload,state,outcome,created_at,expires_at,claim,enrollment_id,joined_at_ns";
+const COLS: &str = "id,guild_id,actor_id,payload,state,outcome,created_at,expires_at,claim,enrollment_id,joined_at_ns,server_admin_request_id";
+const LIVE_SERVER_ADMIN_REQUEST: &str = "SELECT g.request_id FROM server_admin_guilds g
+    JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
+    WHERE g.disabled=0";
 
 fn row_action(r: &Row) -> Result<BotAction> {
     Ok(BotAction {
@@ -119,6 +125,7 @@ fn row_action(r: &Row) -> Result<BotAction> {
         claim: r.get(8)?,
         enrollment_id: r.get(9)?,
         joined_at_ns: r.get(10)?,
+        server_admin_request_id: r.get(11)?,
     })
 }
 fn key() -> String {
@@ -215,7 +222,8 @@ async fn enqueue_bot_action_inner(
         scope.verify_conn(&tx)?;
         let enrollment = match scope.expected {
             Some(enrollment) => enrollment,
-            None => super::enrollments::active_enrollment_conn(&tx, guild)?.context("bot membership is not enrolled")?,
+            None => super::enrollments::active_enrollment_conn(&tx, guild)?
+                .context("bot membership is not enrolled")?,
         };
         let existing = tx
             .query_row(
@@ -230,14 +238,16 @@ async fn enqueue_bot_action_inner(
                 "request key conflicts with another action"
             );
             if existing.enrollment_id.as_deref() != Some(enrollment.id.as_str())
-                || existing.joined_at_ns != Some(enrollment.joined_at_ns) {
+                || existing.joined_at_ns != Some(enrollment.joined_at_ns)
+            {
                 return Err(crate::bot_actions::RequestKeyError::EnrollmentChanged.into());
             }
             tx.finish_read()?;
             return Ok(existing);
         }
         let request_time = crate::bot_actions::request_key_time(&request, now)?;
-        let floor = action_request_floor(&tx)?.max(now.saturating_sub(i64::from(limits.history_retention_secs)));
+        let floor = action_request_floor(&tx)?
+            .max(now.saturating_sub(i64::from(limits.history_retention_secs)));
         if request_time <= floor {
             return Err(crate::bot_actions::RequestKeyError::Expired.into());
         }
@@ -283,10 +293,17 @@ async fn enqueue_bot_action_inner(
         let expires = now
             .checked_add(i64::from(limits.max_age_secs))
             .context("action expiry overflow")?;
+        // Capture delegated approval under the same lock as admission. The
+        // request ID changes even when the same person regains the same guild.
         tx.execute_rows(
-            "INSERT INTO bot_actions
-             (id,guild_id,actor_id,request_key,resource,payload,state,created_at,expires_at,request_created_at,enrollment_id,joined_at_ns)
-             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10,?11)",
+            &format!(
+                "INSERT INTO bot_actions
+                 (id,guild_id,actor_id,request_key,resource,payload,state,created_at,expires_at,
+                  request_created_at,enrollment_id,joined_at_ns,server_admin_request_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?8,?9,?10,?11,
+                        ({LIVE_SERVER_ADMIN_REQUEST}
+                         AND g.guild_id=?2 AND g.user_id=?3 AND g.enrollment_id=?10))"
+            ),
             params![
                 id.as_str(),
                 guild,
@@ -299,7 +316,8 @@ async fn enqueue_bot_action_inner(
                 request_time,
                 enrollment.id,
                 enrollment.joined_at_ns
-            ], 1,
+            ],
+            1,
         )?;
         let result = tx.query_row(
             &format!("SELECT {COLS} FROM bot_actions WHERE id=?1"),
@@ -1110,6 +1128,7 @@ fn claimed_identity_matches(
         expected_state.is_none_or(|state| ActionState::from_saved(&stored.state) == state)
             && stored.guild_id == job.guild_id
             && stored.actor_id == job.actor_id
+            && stored.server_admin_request_id == job.server_admin_request_id
             && stored.enrollment_id == job.enrollment_id
             && stored.joined_at_ns == job.joined_at_ns
             && stored.action == job.action
@@ -1117,7 +1136,7 @@ fn claimed_identity_matches(
     }))
 }
 
-/// Recheck committed membership and move fencing immediately before dispatch.
+/// Recheck membership, move fencing, and delegated approval before dispatch.
 pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDispatch> {
     let job = job.clone();
     db.with_conn(move |conn| {
@@ -1126,6 +1145,22 @@ pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDi
             BotActionDispatch::EnrollmentEnded
         } else if super::guild_stores::guild_write_fenced(&tx, job.guild_id)? {
             BotActionDispatch::GuildMoveFenced
+        } else if let Some(request_id) = &job.server_admin_request_id
+            && !tx.query_row(
+                &format!(
+                    "SELECT EXISTS({LIVE_SERVER_ADMIN_REQUEST}
+                     AND g.guild_id=?1 AND g.user_id=?2 AND g.enrollment_id=?3 AND g.request_id=?4)"
+                ),
+                params![
+                    job.guild_id,
+                    job.actor_id,
+                    job.enrollment_id.as_deref(),
+                    request_id.as_str()
+                ],
+                |row| Ok(row.get::<bool>(0)?),
+            )?
+        {
+            BotActionDispatch::PermissionRevoked
         } else {
             BotActionDispatch::Ready
         };

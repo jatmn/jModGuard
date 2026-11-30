@@ -1875,21 +1875,30 @@ async fn revoked_server_admin_cannot_dispatch_an_old_dashboard_action_after_regr
     );
 
     let discord = MockDiscord::default();
+    execute_inner(
+        &f.db,
+        Some(&app.tenant),
+        Some(&app),
+        &discord,
+        &claimed,
+        &WorkerLimits::default(),
+    )
+    .await
+    .unwrap();
     drain_with_state(&app, &discord, &WorkerLimits::default())
         .await
         .unwrap();
     for job in [&claimed, &pending] {
         assert_eq!(
             f.persisted_status(job).await,
-            ("cancelled".into(), Some("permission_revoked".into()))
+            ("failed".into(), Some("permission_revoked".into()))
         );
     }
     assert!(!db::begin_bot_action(&f.db, &claimed, now()).await.unwrap());
     assert_eq!(
-        f.persisted_status(&running).await,
-        ("uncertain".into(), None)
+        db::bot_action_dispatch(&f.db, &running).await.unwrap(),
+        db::BotActionDispatch::PermissionRevoked
     );
-    assert!(!db::bot_action_can_dispatch(&f.db, &running).await.unwrap());
     assert_eq!(discord.calls.load(Ordering::SeqCst), 0);
 }
 

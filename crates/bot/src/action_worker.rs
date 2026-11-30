@@ -695,6 +695,9 @@ async fn execute_inner(
             Ok(db::BotActionDispatch::GuildMoveFenced) => {
                 return Outcome::failed("guild_move_fenced");
             }
+            Ok(db::BotActionDispatch::PermissionRevoked) => {
+                return Outcome::failed("permission_revoked");
+            }
             Err(_) => return Outcome::failed("enrollment_check_unavailable"),
         }
         match &job.action {

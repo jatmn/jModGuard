@@ -20,6 +20,9 @@ CREATE TABLE server_admin_guilds (
 CREATE INDEX server_admin_guilds_grant
     ON server_admin_guilds(user_id, grant_id) WHERE disabled = 0;
 
+-- Existing actions keep their original Discord/membership authorization.
+ALTER TABLE bot_actions ADD COLUMN server_admin_request_id TEXT;
+
 -- Preserve only the exact active memberships already known before this
 -- migration. An ordinary Discord join never inserts an approval.
 CREATE TABLE dashboard_discord_enrollments (
