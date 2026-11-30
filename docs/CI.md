@@ -93,7 +93,10 @@ bash scripts/ci-preflight.sh
 
 `bash scripts/ci-preflight.sh --affected` instead runs the groups this selector
 picks for the checkout's commits since the base plus its uncommitted and
-untracked files, and the full suite when every group is selected. Preflight
+untracked files, and the full suite when every group is selected. It runs those
+groups one after another, so it takes about as long as all the hosted jobs
+added together rather than the longest one. Use it to reproduce a CI failure,
+not as a routine pre-push step. Preflight
 builds without debug info unless the caller sets `CARGO_PROFILE_DEV_DEBUG` or
 `CARGO_PROFILE_TEST_DEBUG`, matching the hosted jobs.
 
@@ -118,7 +121,8 @@ preflight stops the whole session. `scripts/frontend-state-test.mjs` and
 `node:assert` comparison can inspect and diff a mounted node's entire React tree.
 
 CI passes selected groups as repeated `--only` arguments. Ordinary contributors
-run relevant local checks and rely on **CI passed** for complete affected validation;
+run focused local checks for the code they changed and rely on **CI passed** for
+complete affected validation, including after follow-up commits;
 see [Local validation](../development.md#local-validation). CI/build-control changes
 still require a full local preflight. Optional hooks check staged whitespace at
 commit and lightweight contracts at push, without repeating the full suite.
