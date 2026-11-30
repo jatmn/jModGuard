@@ -59,6 +59,8 @@ struct MockData {
     delay: Duration,
     requests: Vec<Uri>,
     charts: Option<Value>,
+    hourly_charts: Option<Value>,
+    hourly_status: Option<StatusCode>,
     monthly_cost: Option<f64>,
     allocated_volume_gb: Option<f64>,
     traffic: Option<Value>,
@@ -105,13 +107,24 @@ async fn mock_reply(
 ) -> Response {
     assert_eq!(method, Method::GET);
     assert_eq!(headers.get("accesskey").unwrap(), KEY);
+    let hourly = uri
+        .query()
+        .is_some_and(|query| query.ends_with("granularity=Hourly"));
     let (status, delay, charts, monthly_cost, allocated_volume_gb, traffic, storage, cdn_stats) = {
         let mut state = state.lock().unwrap();
         state.requests.push(uri.clone());
+        let (status, charts) = if hourly {
+            (
+                state.hourly_status.or(state.status),
+                state.hourly_charts.as_ref().or(state.charts.as_ref()),
+            )
+        } else {
+            (state.status, state.charts.as_ref())
+        };
         (
-            state.status,
+            status,
             state.delay,
-            state.charts.clone(),
+            charts.cloned(),
             state.monthly_cost.unwrap_or(2.50),
             state.allocated_volume_gb,
             state.traffic.clone(),
@@ -1457,6 +1470,244 @@ async fn magic_close_out_and_backfill_preserve_completed_usage_days() {
     };
     let expected = [(true, saved.ram, saved.egress, Some(0.0025)); 2];
     assert_eq!([usage(&closed), usage(&stored[0].data)], [expected; 2]);
+}
+
+fn settled_magic_windows(now: DateTime<Utc>, pending: usize) -> Feed {
+    let months = backfill_windows(Service::MagicContainers, now)
+        .into_iter()
+        .skip(pending)
+        .map(|window| {
+            let data = MonthData {
+                days: window
+                    .from
+                    .date_naive()
+                    .iter_days()
+                    .take_while(|day| *day < window.to.date_naive())
+                    .map(|day| {
+                        (
+                            day,
+                            Cost {
+                                complete: true,
+                                ..Cost::default()
+                            },
+                        )
+                    })
+                    .collect(),
+                magic_cpu_from_current_hours: true,
+                ..MonthData::default()
+            };
+            (
+                window.month,
+                BunnyCostSnapshot {
+                    month: window.month,
+                    fetched_at: now.timestamp(),
+                    data,
+                },
+            )
+        })
+        .collect();
+    Feed {
+        months,
+        ..Feed::default()
+    }
+}
+
+fn magic_daily_charts(from: NaiveDate, through: NaiveDate) -> Value {
+    let ram: BTreeMap<_, _> = from
+        .iter_days()
+        .take_while(|day| *day <= through)
+        .map(|day| (client::query_time(midnight(day)), 64 * 1024 * 1024))
+        .collect();
+    json!({
+        "ramUsageSplitChart": {"daily-pod": {"chart": ram}},
+        "trafficSplitChart": {"daily-pod": {
+            "region": "EU",
+            "chart": {"2026-10-30T00:00:00Z": 1_000_000_000},
+        }},
+    })
+}
+
+fn magic_hourly_history_charts() -> Value {
+    json!({
+        "cpuUsageSplitChart": {"hourly-pod": {"chart": {
+            "2026-10-15T00:00:00Z": 100.0,
+            "2026-10-29T15:00:00Z": 25.0,
+            "2026-10-31T15:00:00Z": 12.5,
+            "2026-11-01T00:00:00Z": 100.0,
+        }}},
+        "ramUsageSplitChart": {"hourly-pod": {"chart": {
+            "2026-10-31T15:00:00Z": 128 * 1024 * 1024,
+        }}},
+        "trafficSplitChart": {"hourly-pod": {"region": "EU", "chart": {
+            "2026-10-31T15:00:00Z": 800_000_000,
+        }}},
+    })
+}
+
+#[tokio::test]
+async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
+    let file =
+        DbFile(std::env::temp_dir().join(format!("bunny_costs_{}.db", rand::random::<u64>())));
+    let mut api_cfg = ApiProcessConfig::default();
+    api_cfg.db.path = file.0.clone();
+    let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+    let cfg = config();
+    app.bunny_costs.enable(&cfg);
+    let source = &cfg.sources[0];
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap();
+    let month = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let gap = month.with_day(31).unwrap();
+    let mut feed = settled_magic_windows(now, 1);
+    let mock = Mock::start().await;
+    let client = mock.client(Duration::from_secs(2));
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.charts = Some(magic_daily_charts(month, gap.pred_opt().unwrap()));
+        state.hourly_charts = Some(magic_hourly_history_charts());
+    }
+
+    backfill(&app, &client, source, &mut feed, now)
+        .await
+        .unwrap();
+    let mut persisted =
+        db::bunny_cost_snapshots(&app.db, source.service, source.digest(), month, month)
+            .await
+            .unwrap();
+    let row = persisted.pop().unwrap();
+    let day = row.data.days.get(&gap).expect("historical CPU is retained");
+    assert_eq!(day.hourly_cpu_cost, Some(0.02));
+    assert!(!day.complete, "hourly CPU alone is not daily coverage");
+    assert_eq!((day.ram, day.egress), (0.0, 0.0));
+    assert!(row.data.partial && !row.data.closed);
+    assert_eq!(
+        row.data.days[&month.with_day(15).unwrap()].hourly_cpu_cost,
+        None
+    );
+    assert_eq!(row.data.days.len(), 31);
+    assert!(row.data.cpu_hourly_averages.is_none());
+    {
+        let mut state = mock.state.lock().unwrap();
+        let hourly = state.requests[1].query().unwrap();
+        assert!(hourly.contains("fromDate=2026-10-27T00%3A00%3A00"));
+        assert!(hourly.ends_with("granularity=Hourly"));
+        assert_eq!(state.requests.len(), 2);
+        state.charts = Some(magic_daily_charts(month, gap));
+    }
+    // Start the next pass from the stored row, as after a collector restart.
+    feed.months.insert(month, row);
+    let later = now + chrono::TimeDelta::minutes(15);
+    backfill(&app, &client, source, &mut feed, later)
+        .await
+        .unwrap();
+    let row = &feed.months[&month].data;
+    assert!(row.closed && !row.partial);
+    let day = row.days[&gap];
+    assert_eq!(day.hourly_cpu_cost, Some(0.02));
+    assert_eq!(day.ram, 0.0075);
+    assert!(day.complete);
+    backfill(&app, &client, source, &mut feed, later)
+        .await
+        .unwrap();
+    assert_eq!(mock.state.lock().unwrap().requests.len(), 3);
+}
+
+#[tokio::test]
+async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit() {
+    let file =
+        DbFile(std::env::temp_dir().join(format!("bunny_costs_{}.db", rand::random::<u64>())));
+    let mut api_cfg = ApiProcessConfig::default();
+    api_cfg.db.path = file.0.clone();
+    let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+    let cfg = config();
+    app.bunny_costs.enable(&cfg);
+    let source = &cfg.sources[0];
+    let now = Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap();
+    let month = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let older = shift_month(month, -1);
+    let last = month.with_day(31).unwrap();
+    let mut feed = settled_magic_windows(now, 2);
+    let retained = month.with_day(29).unwrap();
+    let current = MonthData {
+        days: [(
+            retained,
+            Cost {
+                hourly_cpu_cost: Some(0.03),
+                ram: 0.125,
+                egress: 0.0625,
+                complete: true,
+                ..Cost::default()
+            },
+        )]
+        .into(),
+        magic_cpu_from_current_hours: true,
+        magic_cpu_percent_converted: true,
+        ..MonthData::default()
+    };
+    save(
+        &app,
+        source,
+        &mut feed,
+        month,
+        (midnight(last) + chrono::TimeDelta::hours(12)).timestamp(),
+        current,
+    )
+    .await
+    .unwrap();
+    let mock = Mock::start().await;
+    let client = mock.client(Duration::from_secs(2));
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.charts = Some(magic_daily_charts(older, last));
+        state.hourly_status = Some(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    assert_eq!(
+        backfill(&app, &client, source, &mut feed, now).await,
+        Err(Failure::Http(429))
+    );
+    let persisted =
+        db::bunny_cost_snapshots(&app.db, source.service, source.digest(), older, month)
+            .await
+            .unwrap();
+    assert_eq!(persisted.len(), 2, "the older window was also persisted");
+    assert!(
+        persisted
+            .iter()
+            .all(|row| row.data.closed && !row.data.partial)
+    );
+    let row = &persisted
+        .iter()
+        .find(|row| row.month == month)
+        .unwrap()
+        .data;
+    let day = row.days[&last];
+    assert!(day.complete);
+    assert_eq!((day.ram, day.hourly_cpu_cost), (0.0075, None));
+    assert_eq!(row.days[&month.with_day(30).unwrap()].egress, 0.01);
+    {
+        let mut state = mock.state.lock().unwrap();
+        assert_eq!(state.requests.len(), 3);
+        state.hourly_status = None;
+        state.hourly_charts = Some(magic_hourly_history_charts());
+        // Retain the earlier daily amount if this response omits that date.
+        state.charts = Some(magic_daily_charts(older, last.pred_opt().unwrap()));
+    }
+    feed.months
+        .extend(persisted.into_iter().map(|row| (row.month, row)));
+    let later = now + chrono::TimeDelta::minutes(15);
+    backfill(&app, &client, source, &mut feed, later)
+        .await
+        .unwrap();
+    let row = &feed.months[&month].data;
+    let day = row.days[&last];
+    assert!(day.complete && row.closed);
+    assert_eq!((day.ram, day.hourly_cpu_cost), (0.0075, Some(0.02)));
+    let saved = row.days[&retained];
+    assert_eq!(
+        (saved.ram, saved.egress, saved.hourly_cpu_cost),
+        (0.125, 0.0625, Some(0.03))
+    );
+    assert_eq!(mock.state.lock().unwrap().requests.len(), 5);
 }
 
 #[tokio::test]

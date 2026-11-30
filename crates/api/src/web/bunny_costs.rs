@@ -17,12 +17,13 @@ use reqwest::header::HeaderValue;
 use serde::Serialize;
 
 use super::state::ApiState;
-use client::Client;
+use client::{Client, McChart};
 
 const REFRESH: Duration = Duration::from_hours(6);
 const RETRY: Duration = Duration::from_mins(15);
 const DEADLINE: Duration = Duration::from_secs(5);
 const HISTORY_MONTHS: Months = Months::new(12);
+const MAGIC_HOURLY_FULL_DAYS: CalendarDays = CalendarDays::new(6);
 
 fn retention(service: Service) -> CalendarDays {
     CalendarDays::new(match service {
@@ -224,11 +225,13 @@ async fn collect(
     match source.service {
         Service::MagicContainers => {
             if historical {
-                client.mc_days(source, window, false, &mut data).await?;
+                client
+                    .mc_days(source, window, McChart::Daily, &mut data)
+                    .await?;
             } else {
                 client.mc_summary(source, window, &mut data).await?;
                 // Use the most recent six full days plus today's closed hours.
-                let recent = midnight(window.to.date_naive() - CalendarDays::new(6));
+                let recent = midnight(window.to.date_naive() - MAGIC_HOURLY_FULL_DAYS);
                 let hourly_from = window.from.max(recent);
                 client
                     .mc_days(
@@ -237,7 +240,7 @@ async fn collect(
                             to: hourly_from,
                             ..window
                         },
-                        false,
+                        McChart::Daily,
                         &mut data,
                     )
                     .await?;
@@ -248,7 +251,7 @@ async fn collect(
                             from: hourly_from,
                             ..window
                         },
-                        true,
+                        McChart::Hourly,
                         &mut data,
                     )
                     .await?;
@@ -588,23 +591,70 @@ async fn backfill(
     feed: &mut Feed,
     now: DateTime<Utc>,
 ) -> Result<(), Failure> {
+    let mut hourly_failure = None;
     for window in backfill_windows(source.service, now) {
-        if feed.months.get(&window.month).is_some_and(|row| {
-            (source.service != Service::MagicContainers
-                || (row.data.magic_cpu_from_current_hours
-                    && row.fetched_at >= window.to.timestamp()))
-                && row
-                    .data
+        let saved = feed.months.get(&window.month);
+        let historical = saved.filter(|row| {
+            row.data.magic_cpu_from_current_hours && row.fetched_at >= window.to.timestamp()
+        });
+        let hourly_from = window
+            .from
+            .max(midnight(now.date_naive() - MAGIC_HOURLY_FULL_DAYS));
+        let fetch_hourly = source.service == Service::MagicContainers
+            && hourly_from < window.to
+            && historical.is_none_or(|row| !row.data.magic_hourly_history_fetched);
+        if !fetch_hourly
+            && (source.service != Service::MagicContainers || historical.is_some())
+            && saved.is_some_and(|row| {
+                row.data
                     .covers(window.from.date_naive(), window.to.date_naive())
-        }) {
+            })
+        {
             continue;
         }
         // Pace historical requests and prioritize the current cycle.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let data = collect(client, source, window, true).await?;
+        let mut data = collect(client, source, window, true).await?;
+        if fetch_hourly {
+            // A failed request or invalid CPU sample cannot alter daily usage.
+            let mut hourly = MonthData::default();
+            let result = client
+                .mc_days(
+                    source,
+                    Window {
+                        from: hourly_from,
+                        ..window
+                    },
+                    McChart::HourlyCpu,
+                    &mut hourly,
+                )
+                .await;
+            match result {
+                Ok(()) => {
+                    data.magic_hourly_history_fetched = true;
+                    for (date, cpu) in hourly.days {
+                        let day = data.days.entry(date).or_insert_with(|| {
+                            // Reuse verified daily coverage if today's rollup
+                            // omits a date we already saved. Older writers
+                            // also preserve complete daily rows on merge.
+                            historical
+                                .and_then(|row| row.data.days.get(&date))
+                                .copied()
+                                .filter(|day| day.complete)
+                                .unwrap_or_default()
+                        });
+                        day.hourly_cpu_cost = day.hourly_cpu_cost.or(cpu.hourly_cpu_cost);
+                    }
+                    source.summarize(&mut data, window.month, window.to);
+                }
+                Err(failure) => hourly_failure = Some(failure),
+            }
+        }
         save(app, source, feed, window.month, now.timestamp(), data).await?;
     }
-    Ok(())
+    // Retry CPU while the lookback still reaches this month, after saving daily
+    // usage and letting older windows run.
+    hourly_failure.map_or(Ok(()), Err)
 }
 
 async fn run(app: Arc<ApiState>, client: Arc<Client>, source: Source) {

@@ -133,6 +133,9 @@ pub struct BunnyMonthData {
     pub days: CostDays,
     #[serde(default)]
     pub magic_cpu_from_current_hours: bool,
+    // A successful supplemental request, independent of daily coverage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub magic_hourly_history_fetched: bool,
     #[serde(default)]
     pub magic_cpu_percent_converted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +207,7 @@ impl BunnyMonthData {
                 .and_modify(|day| {
                     // Keep recorded rates and amounts from complete days.
                     if saved.complete {
-                        let hourly_cpu_cost = if day.complete {
+                        let hourly_cpu_cost = if day.complete || self.magic_hourly_history_fetched {
                             saved.hourly_cpu_cost.or(day.hourly_cpu_cost)
                         } else {
                             saved.hourly_cpu_cost
@@ -419,6 +422,7 @@ pub(super) async fn store_bunny_cost_snapshot(
                 && previous.fetched_at < month_end
                 && row.fetched_at >= month_end;
             row.data.merge_days(previous.data.days, close_out_current);
+            row.data.magic_hourly_history_fetched |= previous.data.magic_hourly_history_fetched;
         }
         row.data.summarize(service, row.month, observed);
         anyhow::ensure!(
