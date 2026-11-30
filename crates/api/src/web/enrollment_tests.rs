@@ -7624,6 +7624,12 @@ async fn login_and_callback_cookies_follow_the_public_cookie_policy() {
     for (base_url, origins, secure, same_site) in [
         ("http://localhost:8080", &[][..], None, SameSite::Lax),
         (
+            "http://localhost:8080",
+            &["http://localhost:5173"][..],
+            None,
+            SameSite::Lax,
+        ),
+        (
             "https://bot.example.com",
             &[][..],
             Some(true),
