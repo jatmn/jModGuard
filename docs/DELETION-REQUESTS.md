@@ -29,7 +29,9 @@ The preview of what will change is available only after verification, so an
 entered ID alone never reveals whether an account has data. Operator
 confirmation names the servers whose preview the operator saw and the account
 those counts were for (`{"guilds": [...], "subject_id": "..."}`); only those
-servers' rows for that account are queued. A server whose request could not be
+servers' rows for that account are queued. The bot rechecks the account under
+the per-guild lock that serializes every step of the request, so a stale or
+concurrent API call cannot confirm a row for another account. A server whose request could not be
 checked is never previewed. Recording an
 operator request writes nothing until every hosted server can be read, and
 the refusal (HTTP 503, `deletion_unreadable`, `written: false`) names each

@@ -361,6 +361,10 @@ pub enum ControlOp {
         step: crate::db::guild_data::DeletionStep,
         actor_id: i64,
         now: i64,
+        /// Refuse the step when the request names another account. Checked
+        /// under the guild lock that serializes every step of this request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_subject: Option<i64>,
     },
     AcquirePairCheck {
         now: i64,
@@ -1491,6 +1495,7 @@ async fn apply_control_inner(
             step,
             actor_id,
             now,
+            expect_subject,
         } => {
             let tenant = tenant.context("write failed")?;
             let ConfigurationScope::Guild(enrollment) = scope_of(scope)? else {
@@ -1505,6 +1510,7 @@ async fn apply_control_inner(
                         step,
                         actor_id,
                         now,
+                        expect_subject,
                     )
                     .await
                     .map_err(as_enrollment)?,

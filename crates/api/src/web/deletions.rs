@@ -136,6 +136,7 @@ async fn step_in(
     id: &DeletionRequestId,
     step: DeletionStep,
     actor: i64,
+    expect_subject: Option<i64>,
 ) -> ApiResult<Value> {
     let (_, body) = app
         .commit_json_actor(
@@ -147,6 +148,7 @@ async fn step_in(
                 step,
                 actor_id: actor,
                 now: now_ms(),
+                expect_subject,
             },
         )
         .await
@@ -310,7 +312,16 @@ async fn guild_step(
 ) -> ApiResult<Json<Value>> {
     let (enrollment, actor) = moderator(app, session, headers, guild_id).await?;
     let id = parse_request_id(id)?;
-    let request = step_in(app, enrollment, DeletionOrigin::Guild, &id, step, actor).await?;
+    let request = step_in(
+        app,
+        enrollment,
+        DeletionOrigin::Guild,
+        &id,
+        step,
+        actor,
+        None,
+    )
+    .await?;
     Ok(Json(json!({ "request": request })))
 }
 
@@ -757,6 +768,7 @@ async fn owner_step(
             &id,
             step,
             actor,
+            approved,
         )
         .await;
         results.push(per_guild(&enrollment, outcome));

@@ -2897,6 +2897,7 @@ mod user_erasure {
                     step,
                     MODERATOR,
                     1,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3134,6 +3135,7 @@ mod user_erasure {
                 DeletionStep::Retry,
                 MODERATOR,
                 2,
+                None,
             )
             .await
             .unwrap();
@@ -3190,6 +3192,73 @@ mod user_erasure {
             left.is_empty(),
             "the expired row and its Discord ID are gone"
         );
+    }
+
+    #[tokio::test]
+    async fn a_step_expecting_another_account_is_refused_under_the_lock() {
+        let f = Fixture::new();
+        let enrollment = enroll(&f, 10, 100).await;
+        let (store, scope) = f.tenant.live(enrollment.clone()).await.unwrap();
+        let id = CaseId::new();
+        store
+            .create_deletion_request(
+                scope,
+                DeletionOrigin::Operator,
+                id.clone(),
+                SUBJECT,
+                MODERATOR,
+                1,
+            )
+            .await
+            .unwrap();
+        f.tenant
+            .step_deletion_request(
+                enrollment.clone(),
+                DeletionOrigin::Operator,
+                id.clone(),
+                DeletionStep::Verify(VerificationMethod::DiscordDm),
+                MODERATOR,
+                1,
+                Some(SUBJECT),
+            )
+            .await
+            .unwrap();
+        let refused = f
+            .tenant
+            .step_deletion_request(
+                enrollment.clone(),
+                DeletionOrigin::Operator,
+                id.clone(),
+                DeletionStep::Confirm,
+                MODERATOR,
+                1,
+                Some(SUBJECT + 1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(crate::db::guild_data::DeletionError::Conflict)
+        ));
+        assert!(
+            db::pending_user_erasures(&f.db).await.unwrap().is_empty(),
+            "nothing is queued for another account"
+        );
+        let queued = f
+            .tenant
+            .step_deletion_request(
+                enrollment,
+                DeletionOrigin::Operator,
+                id,
+                DeletionStep::Confirm,
+                MODERATOR,
+                1,
+                Some(SUBJECT),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.state, crate::db::guild_data::DeletionState::Queued);
     }
 
     #[tokio::test]

@@ -65,6 +65,7 @@ impl TenantRuntime {
         step: DeletionStep,
         actor: i64,
         now_ms: i64,
+        expect_subject: Option<i64>,
     ) -> Result<Option<DeletionRequest>> {
         let guild = enrollment.guild_id;
         let lock = self.lock(guild);
@@ -73,6 +74,16 @@ impl TenantRuntime {
         let current = store
             .deletion_request(scope.clone(), origin, id.clone(), now_ms)
             .await?;
+        // Every step of this request runs under this lock, so a request cannot
+        // become verified for another account between this check and the step.
+        if let Some(expected) = expect_subject
+            && current
+                .as_ref()
+                .and_then(|request| request.subject_id)
+                .is_some_and(|subject| subject != expected)
+        {
+            return Err(crate::db::guild_data::DeletionError::Conflict.into());
+        }
         let queues = matches!(
             (step, current.as_ref().map(|request| request.state)),
             (DeletionStep::Confirm, Some(DeletionState::Verified))
