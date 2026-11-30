@@ -456,7 +456,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
             },
         )]
         .into(),
-        failed: false,
+        ..Feed::default()
     };
     cache.publish(source.service, &feed);
     let report = serde_json::to_value(cache.view(observed)).unwrap();
@@ -690,7 +690,7 @@ async fn magic_container_estimates_apply_regional_egress_rates() {
             },
         )]
         .into(),
-        failed: false,
+        ..Feed::default()
     };
     cache.publish(source.service, &feed);
     let value = serde_json::to_value(cache.view(historical.to)).unwrap();
@@ -1307,7 +1307,7 @@ fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
             (previous, snapshot(previous, now_secs, Some(1.5), None)),
         ]
         .into(),
-        failed: false,
+        ..Feed::default()
     };
     cache.publish(Service::CoreDatabase, &core);
 
@@ -1319,7 +1319,7 @@ fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
                 (previous, snapshot(previous, now_secs - 1, None, None)),
             ]
             .into(),
-            failed: false,
+            ..Feed::default()
         },
     ] {
         cache.publish(Service::GuildDatabase, &guild);
@@ -1348,7 +1348,7 @@ fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
             (previous, snapshot(previous, now_secs - 3, Some(2.5), None)),
         ]
         .into(),
-        failed: false,
+        ..Feed::default()
     };
     cache.publish(Service::GuildDatabase, &guild);
     let value = serde_json::to_value(cache.view(now)).unwrap();
@@ -1459,6 +1459,391 @@ fn history_stays_partial_until_each_resource_covers_the_final_day() {
         let database = report.history[0].database.as_ref().unwrap();
         assert_eq!(database.usd, Some(0.0));
         assert_eq!(database.partial, !complete);
+    }
+}
+
+#[tokio::test]
+async fn changed_resource_id_keeps_earlier_months_and_marks_the_switch() {
+    use super::super::resources::tests::owner_response_at;
+
+    let file =
+        DbFile(std::env::temp_dir().join(format!("bunny_switch_{}.db", rand::random::<u64>())));
+    let mut api_cfg = ApiProcessConfig::default();
+    api_cfg.db.path = file.0.clone();
+    api_cfg.bot.owner_id = 99;
+    let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+    let storage = |zone: &'static str| {
+        Config::load(move |name| match name {
+            "JMODGUARD_BUNNY_DATA_STATS_KEY" => Some(KEY.into()),
+            "JMODGUARD_BUNNY_STORAGE_ZONE_ID" => Some(zone.into()),
+            _ => None,
+        })
+    };
+    // Each complete day costs $0.25; `through` is the observation date.
+    let days = |month: NaiveDate, through: NaiveDate| MonthData {
+        days: month
+            .iter_days()
+            .take_while(|day| *day < through)
+            .map(|day| {
+                let cost = Cost {
+                    storage: 0.25,
+                    complete: true,
+                    ..Cost::default()
+                };
+                (day, cost)
+            })
+            .collect(),
+        ..MonthData::default()
+    };
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let [august, september, october] = [-3, -2, -1].map(|offset| shift_month(month, offset));
+    let switched = october + CalendarDays::new(10);
+
+    let old = storage(STORAGE);
+    let old = &old.sources[0];
+    let mut feed = Feed::default();
+    for (start, through) in [
+        (august, september),
+        (september, october),
+        (october, switched),
+    ] {
+        let fetched_at = midnight(through).timestamp();
+        save(
+            &app,
+            old,
+            &mut feed,
+            start,
+            fetched_at,
+            days(start, through),
+        )
+        .await
+        .unwrap();
+    }
+
+    let cfg = storage("0001");
+    let new = &cfg.sources[0];
+    app.bunny_costs.enable(&cfg);
+    let mut feed = Feed::default();
+    save(
+        &app,
+        new,
+        &mut feed,
+        october,
+        midnight(month).timestamp(),
+        days(october, month),
+    )
+    .await
+    .unwrap();
+    save(
+        &app,
+        new,
+        &mut feed,
+        month,
+        now.timestamp(),
+        days(month, now.date_naive()),
+    )
+    .await
+    .unwrap();
+    let mock = Mock::start().await;
+    refresh(
+        &app,
+        &mock.client(Duration::from_secs(2)),
+        new,
+        &mut Feed::default(),
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(mock.state.lock().unwrap().requests.is_empty());
+
+    let report = owner_response_at(&app, now).await;
+    let provider = &report["provider"];
+    assert_eq!(provider["storage"]["month_to_date_usd"], 4.0);
+    assert_eq!(
+        provider["history"],
+        json!([
+            {"month": "2026-08", "magic_containers": null, "database": null,
+             "storage": {"usd": 7.75, "partial": false, "egress_rate_unknown": false}},
+            {"month": "2026-09", "magic_containers": null, "database": null,
+             "storage": {"usd": 7.5, "partial": false, "egress_rate_unknown": false}},
+            // The earlier zone's final, partial observation adds to the new zone's month.
+            {"month": "2026-10", "magic_containers": null, "database": null,
+             "storage": {"usd": 10.25, "partial": true, "egress_rate_unknown": false,
+                         "resource_changed": true}},
+        ])
+    );
+}
+
+/// A closed month with an amount, or a saved month whose chart was empty.
+fn closed_month(month: NaiveDate, usd: Option<f64>) -> BunnyCostSnapshot {
+    let complete = Cost {
+        complete: true,
+        ..Cost::default()
+    };
+    let end = shift_month(month, 1);
+    BunnyCostSnapshot {
+        month,
+        fetched_at: midnight(end).timestamp(),
+        data: MonthData {
+            days: month
+                .iter_days()
+                .take_while(|day| usd.is_some() && *day < end)
+                .map(|day| (day, complete))
+                .collect(),
+            month_to_date: usd,
+            ..MonthData::default()
+        },
+    }
+}
+
+fn earlier_rows(
+    rows: &[(NaiveDate, &str, Option<f64>)],
+) -> BTreeMap<NaiveDate, Vec<EarlierBunnyCostSnapshot>> {
+    let mut earlier = BTreeMap::<_, Vec<_>>::new();
+    for (month, source, usd) in rows {
+        earlier
+            .entry(*month)
+            .or_default()
+            .push(EarlierBunnyCostSnapshot {
+                source: (*source).into(),
+                snapshot: closed_month(*month, *usd),
+            });
+    }
+    earlier
+}
+
+#[test]
+fn swapped_database_ids_count_each_database_once_per_month() {
+    let cfg = config();
+    let cache = Cache::default();
+    cache.enable(&cfg);
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let [older, prior] = [-2, -1].map(|offset| shift_month(month, offset));
+    // Core and guild IDs were swapped: A was core and B was guild. Only the
+    // original roles saved `older`. Both current roles saved `prior`, which
+    // a retired database also reported.
+    let feed = |source: &str, other: &str, usd: f64| Feed {
+        months: [(prior, closed_month(prior, Some(usd)))].into(),
+        source: source.into(),
+        earlier: earlier_rows(&[
+            (older, other, Some(usd * 10.0)),
+            (prior, other, Some(usd * 10.0)),
+            (prior, "RETIRED", Some(100.0)),
+        ]),
+        ..Feed::default()
+    };
+    cache.publish(Service::CoreDatabase, &feed("B", "A", 1.0));
+    cache.publish(Service::GuildDatabase, &feed("A", "B", 2.0));
+    let Provider::Configured(report) = cache.view(now) else {
+        panic!("Database collectors did not start");
+    };
+    let [older_cost, prior_cost] = [0, 1].map(|index| {
+        let month = &report.history[index];
+        let cost = month.database.as_ref().unwrap();
+        (
+            month.month.clone(),
+            cost.usd,
+            cost.partial,
+            cost.resource_changed,
+        )
+    });
+    // A and B count once each per month: their original-role rows in the
+    // older month, and their current-role rows plus the retired database later.
+    assert_eq!(older_cost, ("2026-09".into(), Some(30.0), false, false));
+    assert_eq!(prior_cost, ("2026-10".into(), Some(103.0), false, true));
+}
+
+#[test]
+fn resource_change_marker_skips_saved_months_without_a_cost() {
+    let cfg = config();
+    let cache = Cache::default();
+    cache.enable(&cfg);
+    let now = instant();
+    let month = month_start(now.date_naive());
+    let [older, prior] = [-2, -1].map(|offset| shift_month(month, offset));
+    cache.publish(
+        Service::Storage,
+        &Feed {
+            months: [(prior, closed_month(prior, Some(1.0)))].into(),
+            source: "NEW".into(),
+            earlier: earlier_rows(&[(older, "OLD", Some(2.0)), (prior, "OLD", None)]),
+            ..Feed::default()
+        },
+    );
+    let Provider::Configured(report) = cache.view(now) else {
+        panic!("Storage collector did not start");
+    };
+    let storage: Vec<_> = report
+        .history
+        .iter()
+        .map(|month| {
+            let cost = month.storage.as_ref().unwrap();
+            (
+                month.month.as_str(),
+                cost.usd,
+                cost.partial,
+                cost.resource_changed,
+            )
+        })
+        .collect();
+    assert_eq!(
+        storage,
+        [
+            ("2026-09", Some(2.0), false, true),
+            ("2026-10", Some(1.0), false, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
+    use super::super::resources::tests::owner_response_at;
+
+    let zone = |id: &'static str, pricing: Option<&'static str>| {
+        Config::load(move |name| match name {
+            "JMODGUARD_BUNNY_CDN_STATS_KEY" => Some(KEY.into()),
+            "JMODGUARD_BUNNY_PULL_ZONE_ID" => Some(id.into()),
+            "JMODGUARD_BUNNY_CDN_PRICING" => pricing.map(str::to_owned),
+            _ => None,
+        })
+    };
+    let fresh_app = || {
+        let file =
+            DbFile(std::env::temp_dir().join(format!("bunny_zone_{}.db", rand::random::<u64>())));
+        let mut api_cfg = ApiProcessConfig::default();
+        api_cfg.db.path = file.0.clone();
+        api_cfg.bot.owner_id = 99;
+        let app = ApiState::new(api_cfg, Db::open(&file.0, 2).unwrap()).unwrap();
+        (file, app)
+    };
+    let mock = Mock::start().await;
+    let client = mock.client(Duration::from_secs(2));
+    let now = instant();
+    let previous = backfill_windows(Service::Cdn, now)[0];
+    let save_month = async |app: &Arc<ApiState>, source: &Source, window: Window| {
+        let data = collect(&client, source, window, true).await.unwrap();
+        save(
+            app,
+            source,
+            &mut Feed::default(),
+            previous.month,
+            now.timestamp(),
+            data,
+        )
+        .await
+        .unwrap();
+    };
+    let history = async |app: &Arc<ApiState>, cfg: &Config| {
+        app.bunny_costs.enable(cfg);
+        refresh(app, &client, &cfg.sources[0], &mut Feed::default(), now)
+            .await
+            .unwrap();
+        owner_response_at(app, now).await["provider"]["history"].clone()
+    };
+    let month = previous.month.format("%Y-%m").to_string();
+    let priced = |changed: bool, partial: bool| {
+        let mut cdn = json!({"usd": 0.125, "partial": partial, "egress_rate_unknown": false});
+        if changed {
+            cdn["resource_changed"] = json!(true);
+        }
+        json!([{"month": month, "magic_containers": null, "database": null,
+                "storage": null, "cdn": cdn}])
+    };
+
+    // A different zone keeps the estimate saved under its own pricing.
+    for (old_pricing, new_pricing, expected) in [
+        (Some("standard"), None, priced(true, false)),
+        (None, Some("standard"), json!([])),
+    ] {
+        let (_file, app) = fresh_app();
+        save_month(&app, &zone("000043", old_pricing).sources[0], previous).await;
+        assert_eq!(history(&app, &zone("000044", new_pricing)).await, expected);
+    }
+
+    // A retired zone's unpriced traffic leaves the new zone's estimate for
+    // the same month partial. A retired zone without traffic does not.
+    for (bandwidth, partial) in [(None, true), (Some(0), false)] {
+        let (_file, app) = fresh_app();
+        mock.state.lock().unwrap().cdn_stats = bandwidth.map(|bytes| {
+            let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
+            stats["TotalBandwidthUsed"] = json!(bytes);
+            stats
+        });
+        save_month(&app, &zone("000043", None).sources[0], previous).await;
+        mock.state.lock().unwrap().cdn_stats = None;
+        let priced_zone = zone("000044", Some("standard"));
+        save_month(&app, &priced_zone.sources[0], previous).await;
+        assert_eq!(history(&app, &priced_zone).await, priced(false, partial));
+    }
+
+    // Bunny reads the zone ID as an integer, so a new spelling is the same zone.
+    let (_file, app) = fresh_app();
+    save_month(&app, &zone(CDN_ZONE, Some("standard")).sources[0], previous).await;
+    let canonical = zone("42", Some("standard"));
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
+    // A backfill clipped at the retention boundary saves a narrower window
+    // under the new spelling. The wider saved window still counts once.
+    let clipped = Window {
+        from: previous.from + CalendarDays::new(10),
+        ..previous
+    };
+    save_month(&app, &canonical.sources[0], clipped).await;
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
+    save_month(&app, &canonical.sources[0], previous).await;
+    assert_eq!(history(&app, &canonical).await, priced(false, false));
+
+    // The widest saved spelling wins regardless of fetch order or which end
+    // of the configured window is short.
+    let short_end = Window {
+        to: previous.to - CalendarDays::new(5),
+        ..previous
+    };
+    let saves: [&[(&'static str, Window)]; 3] = [
+        &[
+            (CDN_ZONE, previous),
+            ("0042", clipped),
+            (
+                "42",
+                Window {
+                    from: previous.from + CalendarDays::new(20),
+                    ..previous
+                },
+            ),
+        ],
+        &[(CDN_ZONE, previous), ("42", short_end)],
+        // Equal coverage keeps the newer estimate; the older one doubles traffic.
+        &[(CDN_ZONE, previous), ("0042", previous), ("42", clipped)],
+    ];
+    for (case, saves) in saves.into_iter().enumerate() {
+        let (_file, app) = fresh_app();
+        for (fetched, (id, window)) in (0..).zip(saves) {
+            let source = &zone(id, Some("standard")).sources[0];
+            mock.state.lock().unwrap().cdn_stats = (case == 2 && *id == CDN_ZONE).then(|| {
+                let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
+                stats["TotalBandwidthUsed"] =
+                    json!(stats["TotalBandwidthUsed"].as_u64().unwrap() * 2);
+                stats
+            });
+            let data = collect(&client, source, *window, true).await.unwrap();
+            mock.state.lock().unwrap().cdn_stats = None;
+            save(
+                &app,
+                source,
+                &mut Feed::default(),
+                previous.month,
+                now.timestamp() - 10 + fetched,
+                data,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            history(&app, &canonical).await,
+            priced(false, false),
+            "case {case}"
+        );
     }
 }
 

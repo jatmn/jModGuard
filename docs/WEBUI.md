@@ -558,7 +558,11 @@ Its partial estimates cover CPU, RAM, egress, and allocated volumes when
 available. The CPU detail shows estimated average cores per pod for the latest
 closed hour, converted from the reported percentage of the standard allocation.
 The history shows a subtotal of known estimates, marks partial service costs,
-and keeps missing values separate from $0. A configured CDN pull zone adds
+and keeps missing values separate from $0. After a configured resource ID
+changes, each service keeps one history series. Past months include the
+estimates saved for the earlier resource, and **resource changed** marks the
+last month that has them. The current month shows only the configured
+resource. A configured CDN pull zone adds
 month-to-date usage. Confirm Standard Network pricing to include its lower-bound
 cost estimate. The owner page reads snapshots and keeps the most recent
 same-month figures and timestamp during a provider outage.

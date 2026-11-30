@@ -10,7 +10,8 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike as _, Days as CalendarDays, Months, NaiveDate, Utc};
 use jmodguard::db::bunny_costs::{
     self as db, BunnyCdnUsage, BunnyCostSnapshot, BunnyCpuAverages, BunnyDayCost as Cost,
-    BunnyMonthData as MonthData, BunnyService as Service, CostDays as Days, SourceDigest,
+    BunnyMonthData as MonthData, BunnyService as Service, CostDays as Days,
+    EarlierBunnyCostSnapshot, SourceDigest,
 };
 use jmodguard::db::{ControlOp, ControlReply};
 use reqwest::header::HeaderValue;
@@ -63,10 +64,26 @@ impl Source {
     }
 
     fn digest(&self) -> SourceDigest {
-        let digest = ring::digest::digest(&ring::digest::SHA256, self.id.as_bytes());
-        let mut bytes = [0; 32];
-        bytes.copy_from_slice(digest.as_ref());
-        bytes
+        digest(&self.id)
+    }
+
+    /// Uppercase hex digests of every spelling of the configured resource,
+    /// canonical first. Bunny reads a pull zone ID as an integer, so
+    /// zero-padded spellings name the same zone.
+    fn spellings(&self) -> Vec<String> {
+        let hex = |id: &str| {
+            digest(id)
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect()
+        };
+        if self.service != Service::Cdn {
+            return vec![hex(&self.id)];
+        }
+        let id = self.id.trim_start_matches('0');
+        (0..=128 - id.len())
+            .map(|zeros| hex(&format!("{}{id}", "0".repeat(zeros))))
+            .collect()
     }
 
     fn summarize(&self, data: &mut MonthData, month: NaiveDate, observed: DateTime<Utc>) {
@@ -89,6 +106,13 @@ impl Source {
             }
         }
     }
+}
+
+fn digest(id: &str) -> SourceDigest {
+    let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(digest.as_ref());
+    bytes
 }
 
 struct Config {
@@ -290,6 +314,10 @@ async fn collect(
 struct Feed {
     months: BTreeMap<NaiveDate, BunnyCostSnapshot>,
     failed: bool,
+    /// Uppercase hex digest of the configured resource's canonical spelling.
+    source: String,
+    /// Past months saved for previously configured resources.
+    earlier: BTreeMap<NaiveDate, Vec<EarlierBunnyCostSnapshot>>,
 }
 
 #[derive(Default)]
@@ -360,13 +388,32 @@ impl Cache {
             .iter()
             .filter_map(|service| feeds.get(service))
             .collect();
+        // The newest past month with a cost from a resource that is no longer
+        // configured marks where the service's configured resource changed.
+        let changed = |feeds: &[&Feed]| {
+            (1..=12)
+                .map(|offset| shift_month(month, -offset))
+                .find(|previous| month_rows(feeds, *previous).1)
+        };
+        let changed = [
+            changed(&magic),
+            changed(&databases),
+            changed(&storage),
+            changed(&cdn),
+        ];
         let mut history = Vec::new();
         for offset in (1..=12).rev() {
             let previous = shift_month(month, -offset);
-            let magic_containers = historic(&magic, previous);
-            let database = historic(&databases, previous);
-            let storage = historic(&storage, previous);
-            let cdn = historic(&cdn, previous);
+            let [
+                magic_changed,
+                database_changed,
+                storage_changed,
+                cdn_changed,
+            ] = changed.map(|month| month == Some(previous));
+            let magic_containers = historic(&magic, previous, magic_changed);
+            let database = historic(&databases, previous, database_changed);
+            let storage = historic(&storage, previous, storage_changed);
+            let cdn = historic(&cdn, previous, cdn_changed);
             if magic_containers.is_some()
                 || database.is_some()
                 || storage.is_some()
@@ -538,6 +585,8 @@ struct HistoricalCost {
     usd: Option<f64>,
     partial: bool,
     egress_rate_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resource_changed: bool,
 }
 
 #[derive(Serialize)]
@@ -550,11 +599,77 @@ struct HistoryMonth {
     cdn: Option<HistoricalCost>,
 }
 
-fn historic(feeds: &[&Feed], month: NaiveDate) -> Option<HistoricalCost> {
-    let rows: Vec<_> = feeds
+fn reported(row: &BunnyCostSnapshot) -> bool {
+    row.data.month_to_date.is_some() || row.data.egress_rate_unknown()
+}
+
+/// Unpriced CDN traffic still shows that a month's known cost is incomplete.
+fn unpriced_traffic(row: &BunnyCostSnapshot) -> bool {
+    row.data.month_to_date.is_none()
+        && row
+            .data
+            .cdn
+            .as_ref()
+            .is_some_and(|cdn| cdn.usage.bandwidth_bytes > 0)
+}
+
+/// A month's rows with each resource counted once: the configured resources'
+/// rows, then earlier rows with a cost or unpriced traffic. A database whose
+/// role was swapped keeps its earlier row when its current role has none.
+/// Also reports whether a cost from a resource that is no longer configured
+/// contributed.
+fn month_rows<'a>(feeds: &[&'a Feed], month: NaiveDate) -> (Vec<&'a BunnyCostSnapshot>, bool) {
+    let mut seen = Vec::new();
+    let mut rows = Vec::new();
+    for feed in feeds {
+        if let Some(row) = feed.months.get(&month) {
+            // Another spelling of the zone can have saved more of the month
+            // than a backfill clipped at the retention boundary. Use the
+            // widest saved window that contains the configured one.
+            let wider = row.data.cdn.as_ref().and_then(|clipped| {
+                feed.earlier
+                    .get(&month)
+                    .into_iter()
+                    .flatten()
+                    .filter(|alias| alias.source == feed.source)
+                    .filter_map(|alias| Some((alias, alias.snapshot.data.cdn.as_ref()?)))
+                    .filter(|(_, saved)| {
+                        saved.from <= clipped.from
+                            && saved.through >= clipped.through
+                            && (saved.from, saved.through) != (clipped.from, clipped.through)
+                    })
+                    .max_by_key(|(alias, saved)| {
+                        (saved.through - saved.from, alias.snapshot.fetched_at)
+                    })
+                    .map(|(alias, _)| &alias.snapshot)
+            });
+            seen.push(feed.source.as_str());
+            rows.push(wider.unwrap_or(row));
+        }
+    }
+    let mut retired = false;
+    for row in feeds
         .iter()
-        .filter_map(|feed| feed.months.get(&month))
-        .collect();
+        .filter_map(|feed| feed.earlier.get(&month))
+        .flatten()
+    {
+        let snapshot = &row.snapshot;
+        if (reported(snapshot) || unpriced_traffic(snapshot))
+            && !seen.contains(&row.source.as_str())
+        {
+            seen.push(&row.source);
+            rows.push(snapshot);
+            retired |= reported(snapshot) && !feeds.iter().any(|feed| feed.source == row.source);
+        }
+    }
+    (rows, retired)
+}
+
+fn historic(feeds: &[&Feed], month: NaiveDate, resource_changed: bool) -> Option<HistoricalCost> {
+    let missing = feeds
+        .iter()
+        .any(|feed| !feed.months.contains_key(&month) && !feed.earlier.contains_key(&month));
+    let (rows, _) = month_rows(feeds, month);
     let egress_rate_unknown = rows.iter().any(|row| row.data.egress_rate_unknown());
     let usd = rows
         .iter()
@@ -563,12 +678,12 @@ fn historic(feeds: &[&Feed], month: NaiveDate) -> Option<HistoricalCost> {
     let end = shift_month(month, 1);
     (usd.is_some() || egress_rate_unknown).then(|| HistoricalCost {
         usd,
-        partial: rows.len() != feeds.len()
+        partial: missing
             || rows.iter().any(|row| {
-                !row.data.covers(month, end)
-                    || (feeds.len() > 1 && row.data.month_to_date.is_none())
+                !row.data.covers(month, end) || (rows.len() > 1 && row.data.month_to_date.is_none())
             }),
         egress_rate_unknown,
+        resource_changed,
     })
 }
 
@@ -620,6 +735,30 @@ async fn refresh_current(
         source.apply_stored_cdn_pricing(row);
     }
     feed.months = stored.into_iter().map(|row| (row.month, row)).collect();
+    let earlier = db::earlier_bunny_cost_snapshots(
+        &app.db,
+        source.service,
+        source.digest(),
+        first,
+        shift_month(month, -1),
+    )
+    .await
+    .map_err(|_| Failure::Persistence)?;
+    let spellings = source.spellings();
+    feed.source.clone_from(&spellings[0]);
+    feed.earlier = BTreeMap::new();
+    for mut row in earlier {
+        // Another spelling of the configured zone is the same resource and
+        // uses its pricing. A different resource keeps its saved estimate.
+        if spellings.contains(&row.source) {
+            row.source.clone_from(&feed.source);
+            source.apply_stored_cdn_pricing(&mut row.snapshot);
+        }
+        feed.earlier
+            .entry(row.snapshot.month)
+            .or_default()
+            .push(row);
+    }
     app.bunny_costs.publish(source.service, feed);
 
     let from = midnight(month);

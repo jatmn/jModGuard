@@ -14954,6 +14954,37 @@ test('Bot Resources marks unknown Bunny costs in history bars and explains colle
   }
 });
 
+test('Bot Resources marks where a Bunny resource changed in the same history series', async () => {
+  const provider = {
+    status: 'configured', month: '2026-11',
+    magic_containers: { configured_resources: 1 },
+    storage: { configured_resources: 1 },
+    history: [
+      { month: '2026-09', storage: { usd: 7.5, partial: false } },
+      {
+        month: '2026-10',
+        // One app's estimate is known and the other's egress rate is not.
+        magic_containers: { usd: 1.25, partial: false, egress_rate_unknown: true },
+        storage: { usd: 10.25, partial: true, resource_changed: true },
+      },
+    ],
+  };
+  const h = ownerHarness(async () => response(resourceSnapshot({ provider })));
+  h.app.navigate('resources');
+  await settle();
+  const history = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-history"]');
+  const [september, october] = history.querySelectorAll('tbody tr');
+  assert.match(textOf(september), /^2026-09\$7\.50/);
+  assert.doesNotMatch(textOf(september), /resource changed/);
+  assert.match(textOf(october), /^2026-10\$11\.50\$1\.25 \+ unknown egress rate \(partial\)Not available\$10\.25 \(partial\) \(resource changed\)$/);
+  const bar = october.querySelector('.du-share');
+  assert.ok(bar.classList.contains('du-share-unknown'));
+  assert.deepEqual([...bar.querySelectorAll('.du-share-part')].map(part => parseFloat(part.style.width).toFixed(2)), ['10.87', '89.13']);
+  assert.match(october.querySelector('[role="img"]').getAttribute('aria-label'), /Storage \$10\.25 \(partial\) \(resource changed\)/);
+  const section = h.nodes.get('#content').querySelector('[aria-labelledby="resources-bunny-costs"]');
+  assert.match(textOf(section), /“Resource changed” marks the last month with estimates for a previously configured resource/);
+});
+
 test('Bot Resources renders scoped CDN usage and includes its estimates in current and historical totals', async () => {
   const provider = {
     status: 'configured', month: '2026-11',

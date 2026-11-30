@@ -2103,11 +2103,14 @@ function BunnyCostHistory({ history, services, configured }) {
   const rows = history.map((month) => {
     const parts = services.map(([key, label, tone]) => {
       const cost = month[key];
-      const value = cost?.egress_rate_unknown ? null : cost?.usd;
+      // A month can combine a known estimate with another resource's unknown egress rate.
+      const value = cost?.usd;
       return {
         key, label, tone, value,
         partial: cost?.partial || (key === "magic_containers" && Number.isFinite(value)),
-        display: cost?.egress_rate_unknown ? "Unknown egress rate" : bunnyUsd(value),
+        changed: cost?.resource_changed === true,
+        display: !cost?.egress_rate_unknown ? bunnyUsd(value)
+          : Number.isFinite(value) ? `${bunnyUsd(value)} + unknown egress rate` : "Unknown egress rate",
       };
     });
     return {
@@ -2118,6 +2121,7 @@ function BunnyCostHistory({ history, services, configured }) {
     };
   });
   const max = Math.max(0, ...rows.map((row) => row.subtotal).filter(Number.isFinite)) || 1;
+  const marks = (part) => `${part.partial ? " (partial)" : ""}${part.changed ? " (resource changed)" : ""}`;
   return h("div", null,
     h("h4", { id: "resources-bunny-history", className: "du-metric-label" }, "Past months (UTC)"),
     rows.length === 0
@@ -2134,17 +2138,18 @@ function BunnyCostHistory({ history, services, configured }) {
               h("td", null,
                 h(ShareBar, {
                   parts, total: max, unknown,
-                  summary: parts.map((part) => `${part.label} ${part.display}${part.partial ? " (partial)" : ""}`).join(", "),
+                  summary: parts.map((part) => `${part.label} ${part.display}${marks(part)}`).join(", "),
                 }),
                 bunnyUsd(subtotal),
               ),
-              ...parts.map((part) => h("td", { key: part.key },
-                part.display, part.partial ? " (partial)" : "",
-              )),
+              ...parts.map((part) => h("td", { key: part.key }, part.display, marks(part))),
             ),
           )),
         ),
       ),
+    rows.some((row) => row.parts.some((part) => part.changed))
+      ? h("p", { className: "an-note muted" }, "“Resource changed” marks the last month with estimates for a previously configured resource. That month and earlier months include them.")
+      : null,
   );
 }
 
