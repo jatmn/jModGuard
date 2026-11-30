@@ -13302,6 +13302,10 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         .map(|g| g["guild_id"].as_str().unwrap())
         .collect();
     assert_eq!(guilds, ["10"], "{recorded}");
+    assert!(
+        recorded["guilds"][0]["ok"].is_object(),
+        "the replay returns the live row: {recorded}"
+    );
 
     // Verify, preview and confirm reach the original server while the later
     // server's store stays unavailable.

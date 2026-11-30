@@ -49,7 +49,11 @@ server is closed, so a missed server needs a new request. An operator request
 takes part only in the servers that hosted the bot when it began. Every row of
 the request records that one start time as `created_at_ms`, including rows
 added later to servers the first attempt missed, so any readable row gives the
-same cutoff and the request expires as one. Recording it again, verifying,
+same cutoff and the request expires as one. Replaying a create returns a live
+row whatever its age (confirmation clears its expiry). A missed server can be
+added only while the request's unconfirmed window, counted from that start, is
+open; after it closes the create answers `deletion_conflict` and the owner
+records a new request. Recording it again, verifying,
 previewing, confirming and retrying all act only in those servers, so a server
 that joined later never receives the request and its outage never blocks the
 request or its result. With no readable row the start is unknown and every

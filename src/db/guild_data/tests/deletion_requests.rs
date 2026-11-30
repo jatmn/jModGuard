@@ -1020,7 +1020,11 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
         Some(started + UNCONFIRMED_RETENTION_MS),
         "the request expires as one"
     );
-    for recorded_at in [NOW + 1, 0, NOW - UNCONFIRMED_RETENTION_MS] {
+    for (recorded_at, closed) in [
+        (NOW + 1, false),
+        (0, false),
+        (NOW - UNCONFIRMED_RETENTION_MS, true),
+    ] {
         let error = store
             .create_deletion_request_at(
                 scope.clone(),
@@ -1033,9 +1037,48 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
             )
             .await
             .unwrap_err();
+        let code = error.downcast_ref::<DeletionError>();
         assert!(
-            matches!(error.downcast_ref(), Some(DeletionError::Invalid)),
+            if closed {
+                matches!(code, Some(DeletionError::Conflict))
+            } else {
+                matches!(code, Some(DeletionError::Invalid))
+            },
             "{recorded_at}: {error:#}"
         );
     }
+
+    // A confirmed row has no expiry, so replaying its create long after the
+    // unconfirmed window returns it instead of failing.
+    for step in [
+        DeletionStep::Verify(VerificationMethod::DiscordDm),
+        DeletionStep::Confirm,
+    ] {
+        store
+            .step_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Operator,
+                row.request_id.clone(),
+                step,
+                MODERATOR,
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let later = NOW + UNCONFIRMED_RETENTION_MS + 1;
+    let replayed = store
+        .create_deletion_request_at(
+            scope.clone(),
+            DeletionOrigin::Operator,
+            row.request_id.clone(),
+            SUBJECT,
+            MODERATOR,
+            later,
+            Some(started),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.state, DeletionState::Queued);
+    assert_eq!(replayed.request_id, row.request_id);
 }

@@ -15192,6 +15192,7 @@ test('an owner request recovers a partial create under the same ID and reports t
         requests: rows.length ? [{ request_id: id, guilds: rows }] : [],
         hosted_guilds: [{ guild_id: '10', joined_at_ms: 0 }, { guild_id: '20', joined_at_ms: 0 }, { guild_id: '30', joined_at_ms: day(20) }],
         unavailable_guilds: ['30'],
+        retention: { unconfirmed_days: 30, completed_days: 90 },
       });
     }
     const match = url.match(/\/api\/owner\/deletions\/([0-9a-f]{32})$/);
@@ -15222,13 +15223,20 @@ test('an owner request recovers a partial create under the same ID and reports t
   assert.equal(input().value, '', 'a finished create clears the form');
 
   // An unfinished request missing a server offers to record it under the same ID.
-  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: day(1), result: {} } }];
+  rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: Date.now() - 60_000, result: {} } }];
   await fire(button('Refresh'), 'click');
   await settle();
   assert.match(content(), /Not recorded in 1 server: 20\./);
   await fire(button('Record in the missing servers'), 'click');
   await settle();
   assert.deepEqual(puts[2], [id, { subject_id: '4242' }]);
+
+  // Once the request's unconfirmed window has passed it can take no more servers.
+  rows = [{ guild_id: '10', request: { request_id: id, state: 'queued', subject_id: '4242', created_at_ms: day(1), result: {} } }];
+  await fire(button('Refresh'), 'click');
+  await settle();
+  assert.match(content(), /Not recorded in 1 server: 20\. Record a new request to cover them\./);
+  assert.equal(button('Record in the missing servers'), undefined);
 
   // Both servers finished on different days; server 30 joined later and is unreadable.
   rows = [

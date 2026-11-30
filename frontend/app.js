@@ -12363,8 +12363,11 @@ function TabOwnerDeletions() {
           const unreadable = unavailable.filter(joinedBefore);
           const incomplete = missing.length > 0 || unreadable.length > 0;
           // A request no server has finished still holds its account, so the
-          // servers it missed can join the same request.
-          const stillOpen = (row) => !rows.some((other) => other.state === "complete") && Boolean(row.subject_id);
+          // servers it missed can join the same request until its unconfirmed
+          // window, counted from the request's one start time, has passed.
+          const windowMs = Number(result.data?.retention?.unconfirmed_days) * 86_400_000;
+          const stillOpen = (row) => !rows.some((other) => other.state === "complete") && Boolean(row.subject_id)
+            && Number.isFinite(windowMs) && recordedAt + windowMs > Date.now();
           // The least advanced server decides the next step for the whole request.
           let lead = stateOrder.map((phase) => rows.find((row) => row.state === phase)).find(Boolean) || rows[0];
           if (incomplete && lead.state === "complete") lead = { ...lead, state: "attention", attention: "servers_missing" };
@@ -12402,7 +12405,14 @@ function TabOwnerDeletions() {
               missing.length > 0 && stillOpen(lead) && !isPreview() && h(ActionButton, {
                 className: "btn btn-sm",
                 onClick: async () => {
-                  await recordIn(group.request_id, lead.subject_id);
+                  try {
+                    await recordIn(group.request_id, lead.subject_id);
+                  } catch (error) {
+                    if (error.code === "deletion_conflict" || (error.codes || []).includes("deletion_conflict")) {
+                      error.message = "This request can no longer take more servers. Record a new request to cover them.";
+                    }
+                    throw error;
+                  }
                   toast("Request recorded in the missing servers", "success");
                 },
               }, "Record in the missing servers"),

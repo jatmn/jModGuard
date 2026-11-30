@@ -673,12 +673,7 @@ impl GuildDataStore {
         self.check_target(&scope.placement)?;
         let recorded_at_ms = recorded_at_ms.unwrap_or(now_ms);
         anyhow::ensure!(
-            subject > 0
-                && actor > 0
-                && now_ms > 0
-                && recorded_at_ms > 0
-                && recorded_at_ms <= now_ms
-                && recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS) > now_ms,
+            subject > 0 && actor > 0 && now_ms > 0,
             DeletionError::Invalid
         );
         self.refuse_fenced_guild_write(scope.guild_id()).await?;
@@ -704,6 +699,20 @@ impl GuildDataStore {
                     );
                     tx.finish_read()?;
                     return Ok(existing);
+                }
+                // The start time only shapes a new row. A live row is returned
+                // above whatever its age: confirmation clears its expiry, so a
+                // replay of a queued request past the unconfirmed window still
+                // succeeds. A new row must still fit in the request's window;
+                // once it has passed the request can take no more servers, and
+                // the owner records a new request instead.
+                if recorded_at_ms <= 0 || recorded_at_ms > now_ms {
+                    tx.finish_read()?;
+                    return Err(DeletionError::Invalid.into());
+                }
+                if recorded_at_ms.saturating_add(UNCONFIRMED_RETENTION_MS) <= now_ms {
+                    tx.finish_read()?;
+                    return Err(DeletionError::Conflict.into());
                 }
                 let duplicate: Option<String> = tx
                     .query_row(
