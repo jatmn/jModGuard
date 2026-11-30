@@ -111,11 +111,16 @@ impl TenantRuntime {
                 store.prune_deletion_requests(scope, now_ms()).await
             }
             .await;
+            // Any failure, including an outage of this guild's own store, is
+            // retried for that guild alone so the sweep still reaches the rest.
+            // A core outage fails every guild, so all of them are retried.
             match pruned {
                 Ok(_) => {}
-                Err(error) if db::is_primary_outage(&error) => return Err(error),
                 Err(error) => {
                     failed.push(guild);
+                    if db::is_primary_outage(&error) {
+                        continue;
+                    }
                     tracing::warn!(
                         guild_id = guild,
                         "expired deletion requests kept: {error:#}"

@@ -3193,6 +3193,40 @@ mod user_erasure {
     }
 
     #[tokio::test]
+    async fn one_failing_guild_does_not_stop_retention_in_the_others() {
+        let f = Fixture::new();
+        let mut scopes = Vec::new();
+        for guild in [10, 20] {
+            let enrollment = enroll(&f, guild, 100).await;
+            let (store, scope) = f.tenant.live(enrollment).await.unwrap();
+            store
+                .create_deletion_request(
+                    scope.clone(),
+                    DeletionOrigin::Guild,
+                    CaseId::new(),
+                    SUBJECT,
+                    MODERATOR,
+                    1,
+                )
+                .await
+                .unwrap();
+            scopes.push((store, scope));
+        }
+        // Guild 10 is swept first and refuses the write.
+        fence_guild_erasure(&f.db, 10).await;
+        assert_eq!(
+            f.tenant.prune_user_erasure_requests(None).await.unwrap(),
+            [10]
+        );
+        let (store, scope) = &scopes[1];
+        let left = store
+            .deletion_requests(scope.clone(), DeletionOrigin::Guild, 0)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "the later guild is still swept");
+    }
+
+    #[tokio::test]
     async fn an_audit_row_naming_the_requester_twice_counts_once() {
         let f = Fixture::new();
         let ours = enroll(&f, 10, 100).await;
