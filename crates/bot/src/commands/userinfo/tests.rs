@@ -450,6 +450,13 @@ async fn capturing_proxy_with(
             }
             let request = String::from_utf8_lossy(&request).into_owned();
             let route = request.lines().next().unwrap_or_default();
+            if success
+                && let Some(response) =
+                    crate::commands::mod_reason_dm::fixture_owned_guild_response(route, 7)
+            {
+                let _ = stream.write_all(response.as_bytes()).await;
+                continue;
+            }
             let (status, body) = if !success {
                 ("403 Forbidden", "{}".to_string())
             } else if reject_embeds && request.contains("\"embeds\":[{") {

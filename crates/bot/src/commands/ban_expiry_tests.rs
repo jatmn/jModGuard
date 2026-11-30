@@ -63,6 +63,11 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
                         }
                     }
                     let request = String::from_utf8(request).unwrap();
+                    if let Some(response) = mod_reason_dm::fixture_owned_guild_response(&request, 7)
+                    {
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let line = request.lines().next().unwrap_or_default().to_owned();
                     let (status, body) = if line.starts_with("GET /api/v10/guilds/10/bans/91 ") {
                         if matches!(scenario, "replaced" | "lifted") {

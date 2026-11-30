@@ -1871,12 +1871,35 @@ fn truncate_to_char_limit(text: &str, max_units: usize) -> String {
 
 fn render_outcome(cmd: &CommandDef, outcome: &BehaviorOutcome) -> String {
     const DISCORD_MESSAGE_LIMIT: usize = 2000;
+    // A skipped plan step stays visible whatever the response template, and
+    // the reply body gives up room for it.
+    let Some(notice) = outcome
+        .vars
+        .get(plans::PLAN_STEP_SKIPPED_VAR)
+        .filter(|notice| !notice.is_empty())
+    else {
+        return render_outcome_within(cmd, outcome, DISCORD_MESSAGE_LIMIT);
+    };
+    let notice = truncate_to_char_limit(notice, DISCORD_MESSAGE_LIMIT);
+    let limit = DISCORD_MESSAGE_LIMIT.saturating_sub(notice.chars().count() + 1);
+    if limit == 0 || (cmd.response.is_empty() && outcome.response.is_none()) {
+        return notice;
+    }
+    let body = render_outcome_within(cmd, outcome, limit);
+    if body.is_empty() {
+        notice
+    } else {
+        format!("{body}\n{notice}")
+    }
+}
+
+fn render_outcome_within(cmd: &CommandDef, outcome: &BehaviorOutcome, limit: usize) -> String {
     // Commands that publish behavior text leave `response` empty. That text is
     // already produced (warnings, ban reasons, regex samples, help, voice).
     // It is never a template, and kick/ban variables must not be applied to it.
     if cmd.response.is_empty() {
         return match outcome.response.as_deref() {
-            Some(text) => truncate_to_char_limit(text, DISCORD_MESSAGE_LIMIT),
+            Some(text) => truncate_to_char_limit(text, limit),
             None => "done".to_string(),
         };
     }
@@ -1886,7 +1909,7 @@ fn render_outcome(cmd: &CommandDef, outcome: &BehaviorOutcome) -> String {
         .map(|s| s.as_str())
         .unwrap_or("");
     let clause_units = clause.chars().count();
-    let body_limit = DISCORD_MESSAGE_LIMIT.saturating_sub(clause_units);
+    let body_limit = limit.saturating_sub(clause_units);
     let mut vars = outcome.vars.clone();
     vars.insert(
         "response".into(),
@@ -1927,7 +1950,7 @@ fn render_outcome(cmd: &CommandDef, outcome: &BehaviorOutcome) -> String {
     }
     let template = decorated.as_deref().unwrap_or(response);
     if response.contains("{mod_reason_dm_clause}") {
-        return templates::render_bounded(template, &vars, DISCORD_MESSAGE_LIMIT);
+        return templates::render_bounded(template, &vars, limit);
     }
     let mut render_vars = vars.clone();
     render_vars.remove("mod_reason_dm_clause");

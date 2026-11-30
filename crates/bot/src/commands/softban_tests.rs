@@ -36,6 +36,10 @@ async fn softban_deletes_recent_messages_then_unbans_and_reports_failures() {
                     }
                 }
                 let request = String::from_utf8(request).unwrap();
+                if let Some(response) = mod_reason_dm::fixture_owned_guild_response(&request, 7) {
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    continue;
+                }
                 let status = if request.starts_with("PUT ") {
                     ban_status
                 } else {

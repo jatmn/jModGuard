@@ -439,14 +439,22 @@ async fn settings_role_authorized(
 /// lower ID among roles sharing a position (Serenity's `Role` order). `None`
 /// (`@everyone`) when they have no role, which sorts below every role.
 fn top_role<'a>(
-    guild: &'a serenity::model::guild::PartialGuild,
+    roles: &'a std::collections::HashMap<serenity::model::id::RoleId, serenity::model::guild::Role>,
     member: &serenity::model::guild::Member,
 ) -> Option<&'a serenity::model::guild::Role> {
-    member
-        .roles
-        .iter()
-        .filter_map(|role| guild.roles.get(role))
-        .max()
+    member.roles.iter().filter_map(|role| roles.get(role)).max()
+}
+
+/// Whether `actor` may moderate `target`: the server owner always may; anyone
+/// else needs a top role strictly above the target's. Ban, kick and timeout
+/// commands share this rule with queued bans.
+pub(crate) fn actor_outranks(
+    roles: &std::collections::HashMap<serenity::model::id::RoleId, serenity::model::guild::Role>,
+    owner_id: UserId,
+    actor: &serenity::model::guild::Member,
+    target: &serenity::model::guild::Member,
+) -> bool {
+    owner_id == actor.user.id || top_role(roles, target) < top_role(roles, actor)
 }
 
 /// The same refusals as the ban command, plus Discord's role hierarchy: the
@@ -473,11 +481,10 @@ fn ban_refusal(
         return Some("bot_missing_ban_permission");
     }
     let target = target?;
-    let target_top = top_role(guild, target);
-    if target_top >= top_role(guild, bot) {
+    if top_role(&guild.roles, target) >= top_role(&guild.roles, bot) {
         return Some("target_role_not_below_bot");
     }
-    if guild.owner_id != actor.user.id && target_top >= top_role(guild, actor) {
+    if !actor_outranks(&guild.roles, guild.owner_id, actor, target) {
         return Some("target_role_not_below_moderator");
     }
     None

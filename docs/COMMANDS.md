@@ -100,6 +100,26 @@ Checked before a command runs; the *caller's* level decides access:
 Extra per-command restrictions: `roles` (must hold one of these role IDs) and
 `channels` (command only works in these channel IDs).
 
+### Role hierarchy
+
+`ban`, `softban`, `kick` and `timeout` (prefix and slash), and custom-command
+`timeout`, `kick` and `ban` steps, apply the same role hierarchy as
+[queued WebUI bans](BOT-ACTIONS.md#queued-bans), however the caller was allowed
+to use the command. They refuse the server owner, and a member whose highest
+role is not below the caller's, unless the caller owns the server. Equal roles
+are refused; roles at the same position rank the lower role ID higher, as in
+Discord. The check reads the server, the target and the caller from Discord
+when the command runs (up to three requests), so cached roles do not decide.
+Someone who is not in the server can still be banned by ID. When the bot cannot
+read that data, or a member holds a role the server read does not list, the
+command is refused and nothing is changed. A ban is checked before it holds
+the member's ban slot, and again after the bot's lookup of an existing Discord
+ban, right before it is recorded and sent. A custom command is refused before
+any of its steps run, and checks again before each `timeout`, `kick` or `ban`
+step; a step refused then is skipped, and the reply always ends with that
+notice, whatever the response template. After the first skipped step, later
+ones are counted on one summary line. Earlier steps are not undone.
+
 ## Custom commands (action plans)
 
 The WebUI **Commands → New custom command** editor builds a command whose
@@ -116,7 +136,7 @@ be at least `mod`. Without a target, self-service steps use the caller.
 | `log` | emit a log event to its configured channel |
 | `add_role` / `remove_role` | grant/revoke a role on the target (or caller when omitted) |
 | `timeout` | timeout the required target |
-| `kick` / `ban` | kick/ban the required target (gated by the command's permission) |
+| `kick` / `ban` | kick/ban the required target (gated by the command's permission and the [role hierarchy](#role-hierarchy)) |
 | `delete_command_message` | delete the message that invoked the command |
 | `react` | add an emoji reaction to the invoking message |
 | `wait` | sleep N seconds before the next step |
