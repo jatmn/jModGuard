@@ -12,16 +12,44 @@ Contributor / agent build commands and invariants: **[AGENTS.md](AGENTS.md)**.
 
 ## Local validation
 
-For ordinary PRs, reproduce the reported failure and run the smallest relevant
-regression plus the affected local checks. Record the commands and results in the
-PR. **CI passed** must succeed before merge; GitHub Actions selects all affected
-groups from the complete PR diff, including earlier code commits.
+For ordinary PRs, reproduce the reported failure and run focused local checks
+before pushing:
 
-`--affected` runs the groups GitHub Actions would select for this checkout:
-its commits since the base plus uncommitted and untracked files. It is the
-complete local plan for a change, and it runs the full suite by itself when the
-change needs one (CI orchestration or an unclassified path). It leaves out only
-the Docker-based remote-database job and says so when that job is affected.
+- the regression for the changed behavior and the tests of the code you edited;
+- `cargo fmt --check` and Clippy `-D warnings` for each changed Rust package;
+- for browser or documentation changes, the matching cheap group below.
+
+Record the commands and results in the PR. **CI passed** is the merge gate:
+GitHub Actions selects every affected group from the complete PR diff, including
+earlier code commits, and runs them as parallel jobs in about 10 minutes.
+
+```bash
+# Focused Rust feedback for the package you changed (replace the test-name
+# filter with your own):
+cargo test --locked -p jmodguard-bot dry_run_known_spam_does_not_displace_a_live_action
+cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
+cargo fmt --check
+# The API has two feature modes; lint both when you change it. The default
+# mode embeds the WebUI, so build it first (see AGENTS.md Commands):
+cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings
+cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings
+# Documentation or sample configuration:
+bash scripts/ci-preflight.sh --only contracts
+# Browser changes (includes dependency install/build, lint and frontend tests):
+bash scripts/ci-preflight.sh --only frontend
+# Inspect all groups CI will select for concrete paths:
+bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js
+```
+
+`--affected` runs the groups GitHub Actions would select for this checkout (its
+commits since the base plus uncommitted and untracked files), but one after
+another on one machine. A change to shared source or the bot selects nearly every
+Rust group, so a local run takes about as long as all CI jobs added together:
+about 30 minutes or more, compared with about 10 minutes on CI. It always checks
+the whole diff since the base, so a rerun after a small follow-up commit repeats
+all of that work. It is not a required pre-push step. Use it to reproduce a CI
+failure locally or when CI cannot run. It leaves out the Docker-based
+remote-database job and says so when that job is affected.
 
 ```bash
 bash scripts/ci-preflight.sh --affected
@@ -29,33 +57,17 @@ bash scripts/ci-preflight.sh --affected
 # bash scripts/ci-preflight.sh --affected --base origin/<base-branch>
 ```
 
-The examples below are narrower partial feedback, not complete affected-check
-plans. `--only` runs the named groups; it does not add their affected consumers
-or boundary checks. CI runs the complete affected plan before merge.
-
-```bash
-# Documentation or sample configuration:
-bash scripts/ci-preflight.sh --only contracts
-# Browser changes (includes dependency install/build, lint and frontend tests):
-bash scripts/ci-preflight.sh --only frontend
-# Bot-only Rust work (Clippy, package tests and binary build):
-bash scripts/ci-preflight.sh --only fmt --only bot
-# API work: both feature modes and builds:
-bash scripts/ci-preflight.sh --only fmt --only api
-# Inspect all groups selected for concrete paths; include every changed surface:
-bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js
-```
+`--only` runs the named groups; it does not add their affected consumers or
+boundary checks. CI runs the complete affected plan before merge.
 
 Shared data changes need their consumers; service-boundary changes need integration
-and boundary checks. Run `bash scripts/ci-remote-database.sh` when changing remote
-SQL/transaction behavior; it uses disposable local libSQL containers, not a live
-provider. Frontend embedding and other affected consumers are also checked by CI.
-A focused local run does not replace that hosted gate.
+and boundary checks. CI runs those consumers. Run `bash scripts/ci-remote-database.sh`
+when changing remote SQL/transaction behavior and you need local feedback; it uses
+disposable local libSQL containers, not a live provider, and CI runs it when affected.
 
 Run the full preflight before submitting changes to CI orchestration, toolchains,
 workspace-wide dependency/build configuration, or when affected scope is uncertain.
-Do not run it for an ordinary change: `--affected` already covers what CI will
-check, and selects the full suite by itself when the change needs it.
+Do not run it for an ordinary change.
 
 ```bash
 bash scripts/ci-preflight.sh
@@ -63,10 +75,10 @@ bash scripts/ci-preflight.sh
 # bash scripts/smoke-dual-process.sh
 ```
 
-Run broad validation once on the final candidate. After another edit, rerun checks
-whose inputs changed and reuse unaffected evidence; do not rerun the entire suite
-just because a commit or push occurred. Do not omit a distinct regression merely
-to lower the test count.
+After a follow-up edit, such as a review repair, rerun only the tests and lints for
+the code that edit touched, then push and let CI recheck the whole PR. Do not rerun
+`--affected` or the full suite because a commit or push occurred. Do not omit a
+distinct regression merely to lower the test count.
 
 Install cargo-nextest for local Rust runs (`cargo install cargo-nextest --locked
 --version 0.9.152`, the CI pin). Preflight uses it automatically. Without nextest,
