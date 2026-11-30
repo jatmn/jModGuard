@@ -128,6 +128,8 @@ export const NAV_ICONS = {
   usage: { icon: "database", intent: "neutral" },
   "platform-analytics": { icon: "bar-chart", intent: "analytics" },
   resources: { icon: "activity", intent: "info" },
+  "system-admins": { icon: "users", intent: "members" },
+  "server-approvals": { icon: "server", intent: "info" },
   // The sidebar's own buttons: owner tools, preview exit and the account footer.
   administration: { icon: "crown", intent: "info" },
   "view-as": { icon: "eye", intent: "info" },

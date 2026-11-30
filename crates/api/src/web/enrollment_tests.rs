@@ -12931,6 +12931,186 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
 }
 
 #[tokio::test]
+async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_updates() {
+    let f = Fixture::new(false).await;
+    let session = Session::new(None, Arc::new(f.store.clone()), None);
+    session.insert(SESSION_USER, 99u64).await.unwrap();
+    session.save().await.unwrap();
+    let owner = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
+    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
+
+    let grant = r#"{"user_id":"42"}"#;
+    for (path, body) in [
+        ("/api/system-admins", ""),
+        ("/api/system-admins/grant", grant),
+        ("/api/server-enrollments/pending", ""),
+    ] {
+        assert_eq!(post(path, body, &f.cookie).await.0, StatusCode::FORBIDDEN);
+    }
+    let (status, body) = post("/api/system-admins/grant", grant, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true);
+    assert_eq!(
+        post("/api/system-admins/grant", grant, &owner).await.1["changed"],
+        false
+    );
+    let (status, list) = post("/api/system-admins", "", &owner).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["admins"].as_array().unwrap().len(), 1);
+    assert_eq!(list["admins"][0]["user_id"], "42");
+    let revoke_body = serde_json::json!({"grant_id": list["admins"][0]["grant_id"]}).to_string();
+
+    let (status, me) = post("/api/me", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["is_bot_owner"], false);
+    assert_eq!(me["is_system_admin"], true);
+    assert!(me["install_url"].is_null());
+    assert_eq!(
+        f.request("POST", "/api/server-admins/grant", r#"{"user_id":"55"}"#)
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "the approval grant does not bypass the trusted origin requirement"
+    );
+    let (status, body) = post("/api/server-admins/grant", r#"{"user_id":"55"}"#, &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true);
+
+    // Set up a second account's pending application for a newly observed
+    // Discord installation. The approval itself must go through the router.
+    let observed = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
+    let (server_admin, _) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
+    db::request_server_enrollment(
+        &f.app.db,
+        55,
+        server_admin.grant_id.clone(),
+        10,
+        "Pending guild".into(),
+    )
+    .await
+    .unwrap();
+    let (status, pending) = post("/api/server-enrollments/pending", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["requests"][0]["guild_id"], "10");
+    assert_eq!(pending["requests"][0]["user_id"], "55");
+    let review_body =
+        serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    let (status, approved) = post(
+        "/api/server-enrollments/10/approve",
+        &review_body,
+        &f.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let (_, requests) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
+    db::finish_server_enrollment(&f.app.db, 10, 55, requests[0].request_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        db::dashboard_guild_enrollment(&f.app.db, 10).await.unwrap(),
+        Some((observed, db::GuildDashboardAccess::Delegated(55)))
+    );
+
+    let server_revoke_body = serde_json::json!({"grant_id": server_admin.grant_id}).to_string();
+    let limit_body =
+        serde_json::json!({"grant_id": server_admin.grant_id, "server_limit": 0}).to_string();
+    let assignment_revoke_body = serde_json::json!({
+        "grant_id": server_admin.grant_id,
+        "request_id": requests[0].request_id,
+    })
+    .to_string();
+    for (method, path, body) in [
+        ("POST", "/api/system-admins", ""),
+        ("POST", "/api/system-admins/grant", r#"{"user_id":"55"}"#),
+        ("DELETE", "/api/system-admins/42", revoke_body.as_str()),
+        ("POST", "/api/server-admins", ""),
+        (
+            "DELETE",
+            "/api/server-admins/55",
+            server_revoke_body.as_str(),
+        ),
+        ("PUT", "/api/server-admins/55", limit_body.as_str()),
+        (
+            "DELETE",
+            "/api/server-admins/55/servers/10",
+            assignment_revoke_body.as_str(),
+        ),
+        ("GET", "/api/updates", ""),
+        ("POST", "/api/updates", ""),
+        ("POST", "/api/updates/check", r#"{"component":"invalid"}"#),
+        (
+            "POST",
+            "/api/updates/install",
+            r#"{"component":"invalid","digest":"fixture"}"#,
+        ),
+        (
+            "POST",
+            "/api/updates/policy",
+            r#"{"component":"invalid","channel":"stable","cadence":"off"}"#,
+        ),
+        ("POST", "/api/updates/alert-channel", r#"{"channel_id":""}"#),
+        ("GET", "/api/service-upgrade", ""),
+        (
+            "POST",
+            "/api/service-upgrade",
+            r#"{"bot_digest":"","api_digest":"","confirmed":false}"#,
+        ),
+        (
+            "POST",
+            "/api/service-upgrade/check",
+            r#"{"channel":"invalid"}"#,
+        ),
+        ("POST", "/api/service-upgrade/cancel", r#"{"id":"fixture"}"#),
+    ] {
+        let (status, response) = owner_router_request(&f, method, path, body, &f.cookie).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {response}");
+    }
+    let (status, response) = owner_router_request(
+        &f,
+        "PUT",
+        "/api/guilds/0/settings",
+        r#"{"prefix":"~"}"#,
+        &f.cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(
+        response["error"],
+        "global config requires the configured bot owner (bot.owner_id)"
+    );
+
+    let (status, removed) =
+        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke_body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed["changed"], true);
+    assert_eq!(
+        post("/api/me", "", &f.cookie).await.1["is_system_admin"],
+        false
+    );
+    for (path, body) in [
+        ("/api/server-admins/grant", r#"{"user_id":"56"}"#),
+        ("/api/server-enrollments/pending", ""),
+        ("/api/server-enrollments/10/approve", review_body.as_str()),
+    ] {
+        let (status, response) = post(path, body, &f.cookie).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {response}");
+    }
+
+    assert_eq!(
+        post("/api/system-admins/grant", grant, &owner).await.1["changed"],
+        true
+    );
+    let (status, stale) =
+        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke_body, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert_eq!(stale["changed"], false);
+    assert_eq!(
+        post("/api/me", "", &f.cookie).await.1["is_system_admin"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn analytics_retries_after_a_cancelled_load_and_directory_outage() {
     let f = Fixture::new(false).await;
     f.enroll(10).await;

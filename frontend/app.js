@@ -610,7 +610,7 @@ function TabOwnerServers() {
   );
 }
 
-function ServerAdminGrantForm({ onGrant }) {
+function AccessGrantForm({ endpoint, grantedMessage, existingMessage, onGrant }) {
   const [userId, setUserId] = useState("");
   return h(
     "div", { className: "row form-actions", "data-no-draft": true },
@@ -626,13 +626,22 @@ function ServerAdminGrantForm({ onGrant }) {
       className: "btn btn-primary",
       disabled: !/^[1-9]\d{0,18}$/.test(userId.trim()),
       onClick: async () => {
-        const result = await api("/api/server-admins/grant", "POST", { user_id: userId.trim() });
+        const result = await api(endpoint, "POST", { user_id: userId.trim() });
         setUserId("");
-        onGrant();
-        toast(result.changed ? "Server admin access granted." : "That server admin already has access.", "success");
+        onGrant?.();
+        toast(result.changed ? grantedMessage : existingMessage, "success");
       },
     }, "Grant access"),
   );
+}
+
+function ServerAdminGrantForm({ onGrant } = {}) {
+  return h(AccessGrantForm, {
+    endpoint: "/api/server-admins/grant",
+    grantedMessage: "Server admin access granted.",
+    existingMessage: "That server admin already has access.",
+    onGrant,
+  });
 }
 
 function ServerEnrollmentApprovals({ result, onApprove }) {
@@ -659,6 +668,49 @@ function ServerEnrollmentApprovals({ result, onApprove }) {
         }, "Approve"),
       ),
     )),
+  );
+}
+
+function TabSystemAdmins() {
+  const grants = useCachedApiRead("/api/system-admins", "admins");
+  const admins = grants.data?.admins || [];
+  return h("section", null,
+    pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
+      h(ActionButton, { className: "btn btn-sm", onClick: grants.refresh }, "Refresh")),
+    h(AccessGrantForm, {
+      endpoint: "/api/system-admins/grant",
+      grantedMessage: "System admin access granted.",
+      existingMessage: "That system admin already has access.",
+      onGrant: grants.refresh,
+    }),
+    grants.loading && h("p", { role: "status" }, "Loading system admins…"),
+    grants.error && h("p", { role: "alert" }, grants.error.message),
+    !grants.loading && !grants.error && !admins.length && h("p", null, "No system admins."),
+    admins.length > 0 && h("ul", { className: "list" }, admins.map((admin) =>
+      h("li", { key: admin.grant_id, className: "list-row" },
+        h("span", null, `Discord user ${admin.user_id}`),
+        h(ActionButton, {
+          className: "btn btn-sm",
+          onClick: async () => {
+            if (!confirm(`Revoke system admin access for Discord user ${admin.user_id}?`)) return;
+            const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
+            grants.refresh();
+            if (result.changed) toast("System admin access revoked.", "success");
+            else toast("That grant changed. Review the refreshed list.");
+          },
+        }, "Revoke access"),
+      ),
+    )),
+  );
+}
+
+function TabServerApprovals() {
+  const pending = useCachedApiRead("/api/server-enrollments/pending", "requests");
+  return h("section", null,
+    pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
+      h(ActionButton, { className: "btn btn-sm", onClick: pending.refresh }, "Refresh")),
+    h(ServerAdminGrantForm),
+    h(ServerEnrollmentApprovals, { result: pending }),
   );
 }
 
@@ -2692,6 +2744,8 @@ function Content() {
   };
   const tab = workspaceTab(state.tab);
   if (tab === "server-enrollment") return h(TabServerEnrollment);
+  if (tab === "server-approvals") return h(TabServerApprovals);
+  if (tab === "system-admins") return h(TabSystemAdmins);
   if (Object.hasOwn(ownerSections, tab)) return h(ownerSections[tab]);
   if (tab === "deletions") return h(TabDeletions, { key: state.guildId });
   if (!tab)
@@ -2865,11 +2919,13 @@ const workspaceNavigation = [
   ]],
   ["Server access", [
     ["server-enrollment", "Server enrollment", "enrollment"],
+    ["server-approvals", "Server approvals", "approver"],
   ]],
   ["Owner", [
     ["servers", "Bot servers", "owner"], ["server-admins", "Server admins", "owner"], ["resources", "Bot Resources", "owner"],
     ["usage", "Database Usage", "owner"], ["platform-analytics", "Platform analytics", "owner"],
     ["owner-deletions", "Deletions (all servers)", "owner"],
+    ["system-admins", "System admins", "owner"],
   ]],
 ];
 const tabAccess = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, , access]) => [tab, access])));
@@ -2977,6 +3033,10 @@ function isBotOwner() {
   return state.me?.is_bot_owner === true && !isPreview();
 }
 
+function isSystemAdmin() {
+  return state.me?.is_system_admin === true && !isPreview();
+}
+
 // Web UI access in the selected server: "manage" (owner or Manage Server),
 // or a level a server admin mapped to one of the user's Discord roles. The API
 // enforces every level; hiding controls here is only presentation.
@@ -3017,6 +3077,7 @@ function tabAllowed(tab) {
   if (access === "owner") return isBotOwner();
   if (access === "enrollment") return canEnrollServer();
   if (access === "deletions") return canHandleDeletions();
+  if (access === "approver") return isSystemAdmin();
   return guildAccessRank[guildAccess()] >= guildAccessRank[access];
 }
 
@@ -3024,13 +3085,13 @@ function workspaceTab(tab) {
   if (tabAllowed(tab)) return tab;
   if (tabAllowed("dashboard")) return "dashboard";
   if (tabAllowed("deletions")) return "deletions";
-  return canEnrollServer() ? "server-enrollment" : null;
+  if (canEnrollServer()) return "server-enrollment";
+  return isSystemAdmin() ? "server-approvals" : null;
 }
 
 // Deletions loads its own membership token; a moderator may have no dashboard access.
 function tabNeedsGuildConfig() {
-  const access = tabAccess.get(state.tab);
-  return access !== undefined && access !== "owner" && access !== "enrollment" && access !== "deletions";
+  return Object.hasOwn(guildAccessRank, tabAccess.get(state.tab));
 }
 
 async function loadWorkspaceConfig() {

@@ -1,7 +1,7 @@
 //! Instance-owner grants and the approved server enrollment flow.
 use super::{
     ApiResult, AuthLost, NotAuthenticated, SessionStoreUnavailable, preview, require_auth,
-    require_auth_for_guilds, session_owner, trusted_web_origin,
+    require_auth_for_guilds, session_owner, session_user_id, system_admins, trusted_web_origin,
 };
 use crate::db::{self, ControlOp};
 use crate::web::state::ApiState;
@@ -56,10 +56,17 @@ pub(super) async fn enrollment_approver(
     session: &Session,
     headers: &HeaderMap,
 ) -> ApiResult<i64> {
-    owner_manage_grants(app, session, headers).await
+    check_origin(app, headers)?;
+    let user_id = session_user_id(app, session).await?;
+    let actor = id(user_id)?;
+    if user_id == app.cfg.bot.owner_id || system_admins::has_access(app, actor).await? {
+        Ok(actor)
+    } else {
+        Err(Forbidden.into())
+    }
 }
 
-fn id(raw: u64) -> ApiResult<i64> {
+pub(super) fn id(raw: u64) -> ApiResult<i64> {
     i64::try_from(raw)
         .ok()
         .filter(|id| *id > 0)

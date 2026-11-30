@@ -1480,15 +1480,18 @@ impl BotState {
         op: &db::ControlOp,
         actor_user_id: i64,
     ) -> Result<(), &'static str> {
-        if self.control_actor_lookup.lock().is_some() {
-            let cached = self.cached_control_actor(actor_user_id, op);
-            for need in db::control_actor_needs(op) {
-                db::decide_control_actor(need, actor_user_id, self.cfg.bot.owner_id, cached)?;
-            }
-            return Ok(());
-        }
+        let uses_cached_lookup = self.control_actor_lookup.lock().is_some();
+        let cached = if uses_cached_lookup {
+            self.cached_control_actor(actor_user_id, op)
+        } else {
+            None
+        };
         for need in db::control_actor_needs(op) {
-            self.authorize_control_need(need, actor_user_id).await?;
+            if uses_cached_lookup && need != db::ControlActorNeed::EnrollmentApprover {
+                db::decide_control_actor(need, actor_user_id, self.cfg.bot.owner_id, cached)?;
+            } else {
+                self.authorize_control_need(need, actor_user_id).await?;
+            }
         }
         Ok(())
     }
@@ -1499,6 +1502,22 @@ impl BotState {
         actor_user_id: i64,
     ) -> Result<(), &'static str> {
         let guild_id = match need {
+            db::ControlActorNeed::EnrollmentApprover => {
+                let owner = db::decide_control_actor(
+                    db::ControlActorNeed::Owner,
+                    actor_user_id,
+                    self.cfg.bot.owner_id,
+                    None,
+                );
+                if owner.is_ok()
+                    || db::has_system_admin_grant(&self.db, actor_user_id)
+                        .await
+                        .map_err(|_| "enrollment approval authority cannot be verified")?
+                {
+                    return Ok(());
+                }
+                return Err("enrollment approval authority is required");
+            }
             db::ControlActorNeed::Process
             | db::ControlActorNeed::Owner
             | db::ControlActorNeed::Identity(_) => {

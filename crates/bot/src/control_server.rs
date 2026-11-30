@@ -574,10 +574,15 @@ mod tests {
     }
 
     async fn writer_bot() -> (Arc<BotState>, std::path::PathBuf) {
+        writer_bot_with_owner(0).await
+    }
+
+    async fn writer_bot_with_owner(owner: u64) -> (Arc<BotState>, std::path::PathBuf) {
         let path =
             std::env::temp_dir().join(format!("control_actor_{:032x}.db", rand::random::<u128>()));
         let database = db::Db::open(&path, 2).unwrap();
         let mut cfg = BotProcessConfig::default();
+        cfg.bot.owner_id = owner;
         cfg.bot.control_bind = "127.0.0.1:0".into();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let bot = BotState::new(cfg, database).unwrap();
@@ -656,6 +661,111 @@ mod tests {
             ControlReply::Failed { message, .. } => message,
             other => panic!("expected a failure reply, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_admin_writer_authority_is_scoped_and_rechecked_after_removal() {
+        let owner = 99;
+        let approver = 7;
+        let delegate = 8;
+        let (bot, path) = writer_bot_with_owner(owner as u64).await;
+        allow_actor(&bot);
+        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
+        let request = |actor, op| submit(bound, seal(&op, actor));
+        let grant_server = db::ControlOp::GrantServerAdmin { user_id: delegate };
+        let grant_approver = db::ControlOp::GrantSystemAdmin { user_id: approver };
+        assert_eq!(
+            failure_message(&request(approver, grant_server.clone())),
+            "enrollment approval authority is required"
+        );
+        assert!(matches!(
+            request(owner, grant_approver.clone()),
+            ControlReply::Saved { .. }
+        ));
+        assert_eq!(
+            failure_message(&request(approver, grant_approver)),
+            "owner is required"
+        );
+        assert!(matches!(
+            request(approver, grant_server),
+            ControlReply::Saved { .. }
+        ));
+        let (grant, _) = db::server_admin_enrollments(&bot.db, delegate)
+            .await
+            .unwrap();
+        let guild_id = 10;
+        db::request_server_enrollment(
+            &bot.db,
+            delegate,
+            grant.grant_id.clone(),
+            guild_id,
+            "Pending guild".into(),
+        )
+        .await
+        .unwrap();
+        let pending = db::pending_server_enrollments(&bot.db).await.unwrap();
+        let approve = db::ControlOp::ApproveServerEnrollment {
+            guild_id,
+            request_id: pending[0].request_id.clone(),
+        };
+        assert!(matches!(
+            request(approver, approve.clone()),
+            ControlReply::Saved { .. }
+        ));
+        assert!(
+            db::pending_server_enrollments(&bot.db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for op in [
+            db::ControlOp::RevokeServerAdmin {
+                user_id: delegate,
+                grant_id: grant.grant_id.clone(),
+            },
+            db::ControlOp::SetServerAdminLimit {
+                user_id: delegate,
+                grant_id: grant.grant_id.clone(),
+                server_limit: 0,
+            },
+            db::ControlOp::RevokeServerAdminGuild {
+                user_id: delegate,
+                grant_id: grant.grant_id,
+                guild_id,
+                request_id: pending[0].request_id.clone(),
+            },
+        ] {
+            assert_eq!(failure_message(&request(approver, op)), "owner is required");
+        }
+        let grant_id = db::list_system_admins(&bot.db)
+            .await
+            .unwrap()
+            .remove(0)
+            .grant_id;
+        let revoke = db::ControlOp::RevokeSystemAdmin {
+            user_id: approver,
+            grant_id,
+        };
+        assert_eq!(
+            failure_message(&request(approver, revoke.clone())),
+            "owner is required"
+        );
+        assert!(matches!(request(owner, revoke), ControlReply::Saved { .. }));
+        assert_eq!(
+            failure_message(&request(approver, approve)),
+            "enrollment approval authority is required"
+        );
+        assert_eq!(
+            failure_message(&request(
+                approver,
+                db::ControlOp::GrantServerAdmin { user_id: 10 }
+            )),
+            "enrollment approval authority is required"
+        );
+        assert!(!db::has_system_admin_grant(&bot.db, approver).await.unwrap());
+        assert_eq!(db::list_server_admins(&bot.db).await.unwrap().len(), 1);
+        drop(bot);
+        cleanup(&path);
     }
 
     fn remember_guild(cache: &Cache, guild_id: u64, member: Option<Member>) {

@@ -46,6 +46,8 @@ mod enrollments;
 pub use enrollments::*;
 mod server_admins;
 pub use server_admins::*;
+mod system_admins;
+pub use system_admins::*;
 mod guild_join_info;
 pub use guild_join_info::*;
 mod configuration;
@@ -115,6 +117,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0031_bunny_cost_snapshots.sql"),
     ),
     (32, include_str!("../migrations/0032_server_admins.sql")),
+    (33, include_str!("../migrations/0033_system_admins.sql")),
 ];
 
 /// Completed core schema required by service startup and release observations.

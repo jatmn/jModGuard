@@ -20,6 +20,7 @@ mod save;
 mod server_admins;
 pub mod server_names;
 pub mod state;
+mod system_admins;
 pub mod updates;
 pub mod usage;
 
@@ -416,9 +417,8 @@ async fn reject_retired_session(app: &ApiState, session: &Session) -> ApiResult<
     Ok(())
 }
 
-/// Session owner check that does not call Discord. Preview sessions never
-/// inherit owner authority. The returned context has no guild membership.
-pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthCtx> {
+/// Checks a session identity for instance-level authority without calling Discord.
+async fn session_user_id(app: &ApiState, session: &Session) -> ApiResult<u64> {
     reject_retired_session(app, session).await?;
     if preview::current().is_some() {
         return Err(ApiError(anyhow::anyhow!(
@@ -450,6 +450,13 @@ pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthC
         }
         auth.last_used = Some(std::time::Instant::now());
     }
+    Ok(user_id)
+}
+
+/// Session owner check that does not call Discord. Preview sessions never
+/// inherit owner authority. The returned context has no guild membership.
+pub async fn session_owner(app: &ApiState, session: &Session) -> ApiResult<AuthCtx> {
+    let user_id = session_user_id(app, session).await?;
     let owner = app.cfg.bot.owner_id;
     if owner == 0 || user_id != owner {
         return Err(ApiError(anyhow::anyhow!(
@@ -1740,6 +1747,10 @@ async fn api_me(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut auth = require_auth(&state, &session).await?;
     let owner = is_bot_owner(&state, &auth);
+    let is_system_admin = !owner
+        && preview::current().is_none()
+        && system_admins::has_access(&state, i64::try_from(auth.discord_user_id()).unwrap_or(0))
+            .await?;
     let install_url = if owner {
         oauth::guild_install_url(&state.cfg.web.oauth_client_id)
     } else {
@@ -1829,6 +1840,7 @@ async fn api_me(
         "role_scope_missing": role_scope_missing,
         "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
         "is_bot_owner": owner,
+        "is_system_admin": is_system_admin,
         "install_url": install_url,
         "can_enroll_server": can_enroll_server,
         "needs_server_approval": needs_server_approval,
@@ -2072,6 +2084,18 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route("/logout", axum::routing::post(logout))
         .route("/oauth/callback", get(callback))
         .route("/api/me", get_post(api_me))
+        .route(
+            "/api/system-admins",
+            axum::routing::post(system_admins::grants),
+        )
+        .route(
+            "/api/system-admins/grant",
+            axum::routing::post(system_admins::grant),
+        )
+        .route(
+            "/api/system-admins/{user_id}",
+            axum::routing::delete(system_admins::revoke),
+        )
         .route(
             "/api/owner-servers",
             axum::routing::post(directory::overview),
