@@ -14,14 +14,34 @@ pub struct CoreErasurePreview {
     pub warnings: u64,
     pub bans: u64,
     pub audit_log_entries: u64,
-    /// Active temporary bans keep the Discord ID until their scheduled unban.
-    pub scheduled_unbans: u64,
+    /// Active bans keep the Discord ID so an unban, including a scheduled
+    /// one already being dispatched, still works.
+    pub active_bans: u64,
 }
 
-// Text written by the bot stores IDs as JSON strings, numbers or Discord mentions.
-const EVENT_MENTIONS: &str = "(instr(COALESCE(data,''),'\"'||?2||'\"')>0
-    OR instr(COALESCE(data,''),':'||?2||',')>0 OR instr(COALESCE(data,''),':'||?2||'}')>0
-    OR instr(COALESCE(data,''),'<@'||?2||'>')>0 OR instr(COALESCE(data,''),'<@!'||?2||'>')>0)";
+/// Audit log rows in this guild whose stored data names the subject's ID:
+/// as a JSON string or number, a mention, or a bare ID inside a reason. A longer
+/// ID that merely contains the digits does not match.
+fn event_mentions(conn: &impl SqlExecutor, guild: i64, subject: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,data FROM events WHERE guild_id=?1 AND user_id IS NOT ?2
+           AND instr(COALESCE(data,''),?3)>0",
+    )?;
+    let rows = stmt.query_map(params![guild, subject, subject.to_string()], |r| {
+        Ok((r.get::<i64>(0)?, r.get::<Option<String>>(1)?))
+    })?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, data) = row?;
+        if data
+            .as_deref()
+            .is_some_and(|data| super::guild_data::redact_mentions(data, subject).is_some())
+        {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
 
 /// Reasons on other members' warnings and bans that mention the subject, with
 /// their redacted text. Matching is by Discord ID, as for case text.
@@ -78,11 +98,11 @@ fn core_counts(conn: &impl SqlExecutor, guild: i64, subject: i64) -> Result<Core
         bans: count(
             "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND (user_id=?2 OR moderator_id=?2 OR list_reason_edited_by=?2)",
         )? + mentioned("bans"),
-        audit_log_entries: count(&format!(
-            "SELECT COUNT(*) FROM events WHERE guild_id=?1 AND (user_id=?2 OR actor_id=?2 OR {EVENT_MENTIONS})"
-        ))?,
-        scheduled_unbans: count(
-            "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1 AND expires_at IS NOT NULL",
+        audit_log_entries: count(
+            "SELECT COUNT(*) FROM events WHERE guild_id=?1 AND (user_id=?2 OR actor_id=?2)",
+        )? + event_mentions(conn, guild, subject)?.len() as u64,
+        active_bans: count(
+            "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1",
         )?,
     })
 }
@@ -105,9 +125,10 @@ pub async fn user_erasure_core_preview(
 }
 
 /// Remove `subject` from this guild's warnings, ban list and audit log, and
-/// replace mentions of their ID in other members' reasons. An active temporary
-/// ban keeps the Discord ID (without names or reason) so the scheduled unban
-/// still runs; every call reports those bans. Discord itself is not changed.
+/// replace mentions of their ID in other members' reasons. An active ban keeps
+/// the Discord ID (without names or reason) so an unban still works, including a
+/// scheduled unban already being dispatched; every call reports those bans.
+/// Discord itself is not changed.
 pub async fn erase_user_core_records(
     db: &Db,
     enrollment: GuildEnrollment,
@@ -121,21 +142,22 @@ pub async fn erase_user_core_records(
         let guild = enrollment.guild_id;
         let before = core_counts(&tx, guild, subject)?;
         let named: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1 AND expires_at IS NOT NULL
+            "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1
              AND (user_name IS NOT NULL OR user_display_name IS NOT NULL OR reason IS NOT NULL OR list_edited_reason IS NOT NULL)",
             params![guild, subject],
             |r| Ok(r.get(0)?),
         )?;
         let retained = ErasureCounts {
-            retained_scheduled_unbans: before.scheduled_unbans,
+            retained_active_bans: before.active_bans,
             ..ErasureCounts::default()
         };
         let changed = before.warnings + before.bans + before.audit_log_entries;
-        if changed == 0 || (changed == before.scheduled_unbans && named == 0) {
+        if changed == 0 || (changed == before.active_bans && named == 0) {
             tx.finish_read()?;
             return Ok(retained);
         }
         let mentions = reason_mentions(&tx, guild, subject)?;
+        let events = event_mentions(&tx, guild, subject)?;
         tx.ensure_mutation_receipt()?;
         let delete = |table: &str, predicate: &str| -> Result<usize> {
             let rows: i64 = tx.query_row(
@@ -153,21 +175,22 @@ pub async fn erase_user_core_records(
             )
         };
         let mut records = delete("warns", "guild_id=?1 AND user_id=?2")?;
-        records += delete(
-            "bans",
-            "guild_id=?1 AND user_id=?2 AND NOT (active=1 AND expires_at IS NOT NULL)",
-        )?;
-        records += delete(
-            "events",
-            &format!("guild_id=?1 AND (user_id=?2 OR {EVENT_MENTIONS})"),
-        )?;
+        records += delete("bans", "guild_id=?1 AND user_id=?2 AND active=0")?;
+        records += delete("events", "guild_id=?1 AND user_id=?2")?;
+        for id in events {
+            records += tx.execute_rows(
+                "DELETE FROM events WHERE guild_id=?1 AND id=?2",
+                params![guild, id],
+                1,
+            )?;
+        }
         records += tx.execute_matching(
             "UPDATE warns SET moderator_id=0 WHERE guild_id=?1 AND moderator_id=?2",
             params![guild, subject],
         )?;
         records += tx.execute_matching(
             "UPDATE bans SET user_name=NULL,user_display_name=NULL,reason=NULL,list_edited_reason=NULL
-             WHERE guild_id=?1 AND user_id=?2 AND active=1 AND expires_at IS NOT NULL
+             WHERE guild_id=?1 AND user_id=?2 AND active=1
                AND (user_name IS NOT NULL OR user_display_name IS NOT NULL OR reason IS NOT NULL OR list_edited_reason IS NOT NULL)",
             params![guild, subject],
         )?;

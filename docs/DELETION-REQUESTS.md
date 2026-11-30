@@ -31,7 +31,8 @@ Requests live in the guild store table `guild_deletion_requests` (guild schema
 - Only `verifying` and `verified` requests can be cancelled. Cancelling deletes
   the row.
 - One unfinished request per origin and account is allowed in a membership.
-- Expired rows are hidden immediately and pruned in bounded batches.
+- Expired rows are hidden immediately. The bot prunes them in bounded batches
+  every hour in every active server, and when a new request is recorded.
 - A completed request keeps the request ID, timestamps, the handlers' Discord
   IDs, the verification method, the attempt count and counts of what changed.
   It keeps no ID, name or excerpt of the requester. Logs name the request ID and
@@ -63,8 +64,11 @@ For the requester's Discord ID in one membership:
   audit log entries are deleted, and audit log entries that name their ID in
   stored data are deleted. Where they were the moderator, the moderator ID and
   name are cleared. Mentions of their ID in other members' warning and ban
-  reasons are replaced with `[removed]`. An active temporary ban keeps the Discord ID, without names
-  or reason, so the scheduled unban still runs; the result counts it.
+  reasons are replaced with `[removed]`. An active ban keeps the Discord ID,
+  without names or reason, so an unban from the dashboard or a scheduled unban,
+  including one already being dispatched, still works; the result counts these
+  bans. When such a ban later ends, the unban records a new case with the ID;
+  record another request after it if the person asks again.
 
 A later replay of the original case recording is treated like a replay of a
 removed case: it does not restore the facts or attach evidence.

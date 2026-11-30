@@ -120,8 +120,9 @@ pub struct ErasureCounts {
     pub evidence_items: u64,
     pub audit_records: u64,
     pub core_records: u64,
-    /// Active temporary bans keep the Discord ID until their scheduled unban runs.
-    pub retained_scheduled_unbans: u64,
+    /// Active bans keep the Discord ID so an unban, including a scheduled one
+    /// already being dispatched, still works.
+    pub retained_active_bans: u64,
 }
 
 impl ErasureCounts {
@@ -134,9 +135,7 @@ impl ErasureCounts {
         self.audit_records += other.audit_records;
         self.core_records += other.core_records;
         // Each attempt reports the bans it currently retains; repeating it must not add them again.
-        self.retained_scheduled_unbans = self
-            .retained_scheduled_unbans
-            .max(other.retained_scheduled_unbans);
+        self.retained_active_bans = self.retained_active_bans.max(other.retained_active_bans);
     }
 }
 
@@ -667,7 +666,12 @@ impl GuildDataStore {
                     return Err(error);
                 }
                 verify_scope(&tx, &expected, &scope, true)?;
-                if let Some(existing) = load_request(&tx, &scope, &id)? {
+                let existing = load_request(&tx, &scope, &id)?;
+                // An expired row is gone for every reader; a reused ID starts over.
+                let expired = existing
+                    .as_ref()
+                    .is_some_and(|row| row.expires_at_ms.is_some_and(|at| at <= now_ms));
+                if let Some(existing) = existing.filter(|_| !expired) {
                     anyhow::ensure!(
                         existing.origin == origin && existing.subject_id == Some(subject),
                         DeletionError::Conflict
@@ -688,6 +692,13 @@ impl GuildDataStore {
                     return Err(DeletionError::Duplicate(CaseId::try_from(duplicate)?).into());
                 }
                 tx.ensure_mutation_receipt()?;
+                if expired {
+                    tx.execute_rows(
+                        "DELETE FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND request_id=?3 AND expires_at_ms<=?4",
+                        params![scope.guild_id(), scope.enrollment.id.as_str(), id.as_str(), now_ms],
+                        1,
+                    )?;
+                }
                 prune_expired_tx(&tx, &scope, now_ms)?;
                 tx.execute_rows(
                     "INSERT INTO guild_deletion_requests(guild_id,enrollment_id,request_id,origin,state,subject_id,created_by,created_at_ms,updated_at_ms,expires_at_ms)

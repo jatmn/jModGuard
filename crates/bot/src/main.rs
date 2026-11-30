@@ -522,6 +522,7 @@ async fn main() -> Result<()> {
         let app = Arc::clone(&app);
         tokio::spawn(async move {
             let mut poll = IdlePoll::UserErasure.interval(poll_start, Duration::from_secs(5));
+            let mut pruned_at: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = shutdown_signal() => break,
@@ -535,6 +536,14 @@ async fn main() -> Result<()> {
                             && !db::is_primary_outage(&error)
                         {
                             tracing::warn!("deletion requests deferred: {error:#}");
+                        }
+                        // Retention also applies in guilds that record no new requests.
+                        if pruned_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
+                            match app.tenant.prune_user_erasure_requests().await {
+                                Ok(_) => pruned_at = Some(std::time::Instant::now()),
+                                Err(error) if db::is_primary_outage(&error) => {}
+                                Err(error) => tracing::warn!("deletion request retention deferred: {error:#}"),
+                            }
                         }
                     }
                 }

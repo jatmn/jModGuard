@@ -2948,7 +2948,7 @@ mod user_erasure {
                      INSERT INTO bans(guild_id,user_id,moderator_id,reason,created_at,active,user_name,expires_at) VALUES(10,{SUBJECT},{MODERATOR},'temp','now',1,'requester',4102444800);
                      INSERT INTO bans(guild_id,user_id,moderator_id,reason,created_at,active) VALUES(10,77,{MODERATOR},'alt of <@{SUBJECT}>','now',1);
                      INSERT INTO warns(guild_id,user_id,moderator_id,reason,created_at) VALUES(10,78,{MODERATOR},'reported by {SUBJECT}','now');
-                     INSERT INTO events(guild_id,event_type,user_id,actor_id,data,created_at) VALUES(10,'warn',{SUBJECT},{MODERATOR},'{{}}','now'),(10,'warn',77,{SUBJECT},'{{}}','now'),(10,'note',77,{MODERATOR},'{{\"target\":\"{SUBJECT}\"}}','now');"
+                     INSERT INTO events(guild_id,event_type,user_id,actor_id,data,created_at) VALUES(10,'warn',{SUBJECT},{MODERATOR},'{{}}','now'),(10,'warn',77,{SUBJECT},'{{}}','now'),(10,'note',77,{MODERATOR},'{{\"target\":\"{SUBJECT}\"}}','now'),(10,'ban_reason_edit',77,{MODERATOR},'{{\"ban_id\":1,\"previous_reason\":null,\"reason\":\"alt of {SUBJECT}\"}}','now'),(10,'ban_reason_edit',78,{MODERATOR},'{{\"ban_id\":2,\"previous_reason\":null,\"reason\":\"alt of 1{SUBJECT}0\"}}','now');"
                 ),
                 8 * 1024 * 1024,
             )
@@ -2964,7 +2964,7 @@ mod user_erasure {
         assert_eq!(done.state, DeletionState::Complete, "{done:?}");
         assert_eq!(done.subject_id, None);
         assert_eq!(done.result.cases_redacted, 1);
-        assert_eq!(done.result.retained_scheduled_unbans, 1);
+        assert_eq!(done.result.retained_active_bans, 1);
         assert_eq!(*forgotten.lock().unwrap(), vec![(10, SUBJECT)]);
         assert!(db::pending_user_erasures(&f.db).await.unwrap().is_empty());
 
@@ -3025,13 +3025,14 @@ mod user_erasure {
             ),
             (
                 format!(
-                    "SELECT COUNT(*) FROM events WHERE guild_id=10 AND (user_id={SUBJECT} OR actor_id={SUBJECT} OR instr(data,'{SUBJECT}')>0)"
+                    "SELECT COUNT(*) FROM events WHERE guild_id=10 AND (user_id={SUBJECT} OR actor_id={SUBJECT} OR (instr(data,'{SUBJECT}')>0 AND instr(data,'1{SUBJECT}0')=0))"
                 ),
                 0,
             ),
             (
+                // A longer ID that only contains the digits is someone else.
                 "SELECT COUNT(*) FROM events WHERE guild_id=10".to_owned(),
-                1,
+                2,
             ),
         ] {
             assert_eq!(core_count(&f, &sql).await, expected, "{sql}");
@@ -3084,11 +3085,12 @@ mod user_erasure {
             )
             .await
             .unwrap();
-        // A temporary ban with no name or reason still keeps the Discord ID.
+        // A ban whose scheduled unban was already claimed (deadline consumed, still
+        // active) keeps the row the unban dispatch rechecks.
         f.db.with_conn(|conn| {
             conn.execute_batch_bounded(
                 &format!(
-                    "INSERT INTO bans(guild_id,user_id,moderator_id,created_at,active,expires_at) VALUES(10,{SUBJECT},{MODERATOR},'now',1,4102444800)"
+                    "INSERT INTO bans(guild_id,user_id,moderator_id,created_at,active,expires_at) VALUES(10,{SUBJECT},{MODERATOR},'now',1,NULL)"
                 ),
                 1024 * 1024,
             )
@@ -3134,6 +3136,44 @@ mod user_erasure {
             done.result.cases_redacted, 1,
             "the retry does not count redactions twice"
         );
-        assert_eq!(done.result.retained_scheduled_unbans, 1);
+        assert_eq!(done.result.retained_active_bans, 1);
+        assert_eq!(
+            core_count(
+                &f,
+                &format!(
+                    "SELECT COUNT(*) FROM bans WHERE guild_id=10 AND user_id={SUBJECT} AND active=1"
+                )
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_requests_are_pruned_in_a_guild_with_no_new_requests() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        let (store, scope) = f.tenant.live(ours.clone()).await.unwrap();
+        // Recorded long ago and never confirmed.
+        store
+            .create_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Guild,
+                CaseId::new(),
+                SUBJECT,
+                MODERATOR,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.tenant.prune_user_erasure_requests().await.unwrap(), 1);
+        let left = store
+            .deletion_requests(scope, DeletionOrigin::Guild, 0)
+            .await
+            .unwrap();
+        assert!(
+            left.is_empty(),
+            "the expired row and its Discord ID are gone"
+        );
     }
 }
