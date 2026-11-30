@@ -37,6 +37,11 @@ enum Attempt {
     Attention(ErasureAttention),
 }
 
+/// A guild whose retention sweep fails with a primary outage after `live()`.
+#[cfg(test)]
+pub(crate) static PRUNE_OUTAGE_GUILD: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis().max(1)
 }
@@ -108,6 +113,10 @@ impl TenantRuntime {
             }
             let pruned = async {
                 let (store, scope) = self.live(enrollment).await?;
+                #[cfg(test)]
+                if PRUNE_OUTAGE_GUILD.load(std::sync::atomic::Ordering::Relaxed) == guild {
+                    return Err(db::primary_outage_for_test());
+                }
                 store.prune_deletion_requests(scope, now_ms()).await
             }
             .await;

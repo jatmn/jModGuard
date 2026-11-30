@@ -250,6 +250,11 @@ pub fn is_primary_outage(error: &anyhow::Error) -> bool {
     error.is::<PrimaryBackoff>() || error.is::<PrimaryOutageReported>()
 }
 
+#[cfg(test)]
+pub(crate) fn primary_outage_for_test() -> anyhow::Error {
+    PrimaryBackoff.into()
+}
+
 pub fn is_database_commit_indeterminate(err: &anyhow::Error) -> bool {
     crate::db_compat::is_database_commit_indeterminate(err)
 }

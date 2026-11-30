@@ -3196,7 +3196,7 @@ mod user_erasure {
     async fn one_failing_guild_does_not_stop_retention_in_the_others() {
         let f = Fixture::new();
         let mut scopes = Vec::new();
-        for guild in [10, 20] {
+        for guild in [61, 62] {
             let enrollment = enroll(&f, guild, 100).await;
             let (store, scope) = f.tenant.live(enrollment).await.unwrap();
             store
@@ -3212,12 +3212,14 @@ mod user_erasure {
                 .unwrap();
             scopes.push((store, scope));
         }
-        // Guild 10 is swept first and refuses the write.
-        fence_guild_erasure(&f.db, 10).await;
-        assert_eq!(
-            f.tenant.prune_user_erasure_requests(None).await.unwrap(),
-            [10]
-        );
+        // Guild 61 is swept first; its store reports a primary outage after
+        // the membership check succeeds.
+        super::super::user_erasure::PRUNE_OUTAGE_GUILD
+            .store(61, std::sync::atomic::Ordering::Relaxed);
+        let failed = f.tenant.prune_user_erasure_requests(None).await;
+        super::super::user_erasure::PRUNE_OUTAGE_GUILD
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(failed.unwrap(), [61]);
         let (store, scope) = &scopes[1];
         let left = store
             .deletion_requests(scope.clone(), DeletionOrigin::Guild, 0)
