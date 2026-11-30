@@ -10336,6 +10336,19 @@ fn fresh_request_key(label: &str) -> String {
 }
 
 #[tokio::test]
+async fn profile_offers_guild_install_to_only_the_configured_owner() {
+    let client_id = "123456789012345678";
+    let install_url = "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438";
+    for (owner, expected) in [(true, Some(install_url)), (false, None)] {
+        let f = Fixture::with_oauth_client_id(owner, client_id).await;
+        let (status, profile) = f.request("POST", "/api/me", "").await;
+        assert_eq!(status, StatusCode::OK, "{profile}");
+        assert_eq!(profile["is_bot_owner"], owner);
+        assert_eq!(profile["install_url"], serde_json::json!(expected));
+    }
+}
+
+#[tokio::test]
 async fn owner_directory_serves_string_snowflakes_for_every_server() {
     let f = Fixture::new(true).await;
     f.enroll(55).await;
@@ -10368,6 +10381,18 @@ async fn owner_directory_serves_string_snowflakes_for_every_server() {
     let departed = servers.iter().find(|row| row["active"] == false).unwrap();
     assert_eq!(departed["guild_id"], serde_json::json!("56"));
     assert_eq!(departed["name"], serde_json::Value::Null);
+
+    f.enroll(57).await;
+    let (status, refreshed) =
+        owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    let servers = refreshed["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 3);
+    assert!(
+        servers
+            .iter()
+            .any(|row| row["guild_id"] == "57" && row["active"] == true)
+    );
 }
 
 #[tokio::test]

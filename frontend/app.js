@@ -505,6 +505,7 @@ function TabOwnerServers() {
     pollRemoval(server, job, 0);
   };
   const servers = result.data?.servers || [];
+  const installUrl = state.me.install_url;
   return h(
     "div",
     null,
@@ -517,9 +518,18 @@ function TabOwnerServers() {
     h(
       "div",
       { className: "row", style: { marginBottom: "12px" } },
+      installUrl &&
+        h("a", {
+          className: "btn btn-primary",
+          href: installUrl,
+          target: "_blank",
+          rel: "noreferrer noopener",
+          "aria-label": "Add server (opens Discord in a new tab)",
+        }, "Add server"),
       h(ActionButton, { className: "btn", onClick: () => result.refresh() }, "Refresh"),
       h(LastUpdated, { result }),
     ),
+    installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
     h(
       DataTable,
       { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", "Manage"] },

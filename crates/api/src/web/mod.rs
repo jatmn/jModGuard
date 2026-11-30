@@ -1663,6 +1663,12 @@ async fn api_me(
     session: Session,
 ) -> ApiResult<Json<serde_json::Value>> {
     let auth = require_auth(&state, &session).await?;
+    let owner = is_bot_owner(&state, &auth);
+    let install_url = if owner {
+        oauth::guild_install_url(&state.cfg.web.oauth_client_id)
+    } else {
+        None
+    };
     let (role_guilds, role_scope_missing, role_discovery_incomplete) =
         role_access_guilds(&state, &session, &auth).await;
     let guilds: Vec<serde_json::Value> = auth
@@ -1696,7 +1702,8 @@ async fn api_me(
         "guilds": guilds,
         "role_scope_missing": role_scope_missing,
         "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
-        "is_bot_owner": is_bot_owner(&state, &auth),
+        "is_bot_owner": owner,
+        "install_url": install_url,
         "preview": preview::current().map(|preview| serde_json::json!({
             "guild_id": preview.guild_id.to_string(),
             "profile": preview.profile,

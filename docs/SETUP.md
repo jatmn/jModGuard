@@ -67,6 +67,10 @@ Use the **URL Generator** (OAuth2 → URL Generator):
 
 Open the generated URL in a browser, pick your server, authorize.
 
+Once the WebUI is running, the configured bot owner can also open **Bot servers**
+and select **Add server** to install the same Discord application on another
+server. Return to **Bot servers** and refresh after Discord finishes.
+
 > **Note:** Once the bot is in **100+ servers** Discord requires
 > [verification](https://support.discord.com/hc/en-us/articles/360040720412)
 > to keep using the privileged intents. For a handful of your own servers you
