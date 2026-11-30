@@ -258,7 +258,9 @@ pub fn failure_reply(error: &anyhow::Error) -> ControlReply {
     } else if error.is::<crate::db::EnrollmentUnverified>() {
         Some("enrollment_unverified")
     } else {
-        None
+        error
+            .downcast_ref::<crate::db::ServerAdminError>()
+            .map(crate::db::ServerAdminError::code)
     };
     ControlReply::Failed {
         message: public_error(error),
@@ -275,7 +277,10 @@ pub fn failure_error(message: String, code: Option<&str>) -> anyhow::Error {
         Some("action_enrollment_changed") => RequestKeyError::EnrollmentChanged.into(),
         Some("enrollment_changed") => crate::db::EnrollmentChanged.into(),
         Some("enrollment_unverified") => crate::db::EnrollmentUnverified.into(),
-        _ => anyhow::anyhow!(message),
+        _ => match code.and_then(crate::db::ServerAdminError::from_code) {
+            Some(error) => error.into(),
+            None => anyhow::anyhow!(message),
+        },
     }
 }
 

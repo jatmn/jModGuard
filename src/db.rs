@@ -44,6 +44,8 @@ pub use bootstrap::*;
 pub use bootstrap::{meta_string_conn, write_meta_string_conn};
 mod enrollments;
 pub use enrollments::*;
+mod server_admins;
+pub use server_admins::*;
 mod guild_join_info;
 pub use guild_join_info::*;
 mod configuration;
@@ -112,6 +114,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         31,
         include_str!("../migrations/0031_bunny_cost_snapshots.sql"),
     ),
+    (32, include_str!("../migrations/0032_server_admins.sql")),
 ];
 
 /// Completed core schema required by service startup and release observations.

@@ -120,6 +120,7 @@ export const NAV_ICONS = {
   actions: { icon: "bot", intent: "info" },
   cases: { icon: "briefcase", intent: "warning" },
   settings: { icon: "sliders", intent: "neutral" },
+  "server-enrollment": { icon: "server", intent: "info" },
   servers: { icon: "server", intent: "members" },
   usage: { icon: "database", intent: "neutral" },
   "platform-analytics": { icon: "bar-chart", intent: "analytics" },

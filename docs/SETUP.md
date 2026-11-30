@@ -149,9 +149,11 @@ owner_id = 123456789012345678               # your Discord user ID
 
 - **Find your user ID**: Discord → Settings → Advanced → enable **Developer
   Mode**, then right-click your avatar → **Copy User ID**.
-- **`owner_id` is required for global config.** Leaving it at `0` blocks every
-  WebUI “Global” edit (global prefix, global rules/commands/templates/badwords).
-  The API logs a startup warning when `owner_id` is unset.
+- **Set `owner_id` for dashboard approval and global configuration.** This
+  account can use the dashboard for new servers and approve other admins'
+  enrollment requests. Without an owner, the bot can still run in Discord.
+  Existing enrolled memberships retain their Discord-based dashboard access
+  when upgrading. See [server enrollment](WEBUI.md#enroll-a-server-as-a-delegated-admin).
 - Only the bot needs the bot token (`JMODGUARD_DISCORD_TOKEN`); the API uses OAuth.
   Deploy matching bot/API/frontend builds. Administrative changes are queued; use the
   Actions tab to refresh their status and to cancel unstarted or stuck log-channel work.

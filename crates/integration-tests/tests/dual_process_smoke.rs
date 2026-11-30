@@ -164,9 +164,8 @@ async fn smoke_dual_process_config_sync() {
         assert_eq!(before.settings.prefix, "!");
 
         // --- check 2: API save goes through the bot; the API connection cannot write
-        let enrollment = db::enroll_guild(&bot.db, guild_id as i64, 1)
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, guild_id as i64, 1)
             .await
-            .unwrap()
             .unwrap();
         let reply = api
             .commit_actor(
@@ -331,7 +330,7 @@ async fn smoke_bot_and_api_executables_share_sqlite() {
     std::fs::write(
         &config,
         format!(
-            "[db]\npath={:?}\npool_size=2\n[bot]\nconfig_poll_secs=1\ndefault_prefix='!'\ncontrol_bind='127.0.0.1:0'\n[web]\nbind='127.0.0.1:9'\nbase_url='http://127.0.0.1:9'\noauth_client_id='fixture'\noauth_client_secret='fixture'\n[log]\ndirectory=''\n",
+            "[db]\npath={:?}\npool_size=2\n[bot]\nowner_id=1\nconfig_poll_secs=1\ndefault_prefix='!'\ncontrol_bind='127.0.0.1:0'\n[web]\nbind='127.0.0.1:9'\nbase_url='http://127.0.0.1:9'\noauth_client_id='fixture'\noauth_client_secret='fixture'\n[log]\ndirectory=''\n",
             database.to_string_lossy()
         ),
     )

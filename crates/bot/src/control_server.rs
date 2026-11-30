@@ -710,7 +710,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn cached_admin_is_allowed_without_a_member_lookup() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild(&cache, 10, Some(actor_member(10, true)));
         bot.install_discord_cache(cache);
@@ -735,7 +737,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn ban_members_can_edit_ban_reason_but_cannot_edit_guild_settings() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild_with_permissions(
             &cache,
@@ -780,7 +784,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn case_delete_roles_require_administrator_for_a_non_owner() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         bot.tenant
             .activate(enrollment.clone())
             .await
@@ -831,7 +837,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn uncached_admin_found_by_lookup_is_allowed() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild(&cache, 10, None);
         bot.install_discord_cache(cache);
@@ -862,7 +870,9 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         bot.tenant
             .activate(enrollment.clone())
             .await
@@ -970,7 +980,9 @@ mod tests {
         use db::guild_data::{AccessLevel, AccessRole};
 
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         bot.tenant
             .activate(enrollment.clone())
             .await
@@ -1017,7 +1029,9 @@ mod tests {
     async fn settings_access_role_may_edit_configuration_but_not_manage_server_work() {
         use db::guild_data::{AccessLevel, AccessRole};
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         bot.tenant
             .activate(enrollment.clone())
             .await
@@ -1138,7 +1152,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn revoked_uncached_actor_is_denied_and_not_applied() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild(&cache, 10, None);
         bot.install_discord_cache(cache);
@@ -1159,7 +1175,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn member_lookup_timeout_is_not_applied() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild(&cache, 10, None);
         bot.install_discord_cache(cache);
@@ -1185,8 +1203,12 @@ mod tests {
     #[tokio::test]
     async fn copy_does_not_apply_when_the_source_permission_is_revoked() {
         let (bot, path) = writer_bot().await;
-        let source = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
-        let destination = db::enroll_guild(&bot.db, 11, 100).await.unwrap().unwrap();
+        let source = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
+        let destination = db::enroll_test_dashboard_guild(&bot.db, 11, 100)
+            .await
+            .unwrap();
         db::patch_settings(&bot.db, 10, Some(Some("!from".into())), None, None)
             .await
             .unwrap();
@@ -1240,7 +1262,9 @@ mod tests {
             .await
             .unwrap()
         );
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let cache = Arc::new(Cache::new());
         remember_guild(&cache, 10, None);
         bot.install_discord_cache(cache);
@@ -1291,7 +1315,9 @@ mod tests {
     #[tokio::test]
     async fn queued_control_expires_before_apply() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         bot.install_control_actor_lookup(|actor, _| {
             (actor == 7).then_some(db::CachedGuildActor {
                 guild_owner_id: 0,
@@ -1329,7 +1355,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn bot_without_the_lease_refuses_a_control_job() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         bot.activation.note_lease_lost();
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
@@ -1346,7 +1374,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_control_job_is_not_applied_after_the_lease_is_lost() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let hold = bot.activation.hold_rule();
         let pending = submit_during_moderation(&bot, seal(&patch(&enrollment, "!queued"), 7)).await;
@@ -1365,7 +1395,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn late_control_result_is_retrievable_and_replay_does_not_apply_twice() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let (completion, completed) = tokio::sync::oneshot::channel();
         let bound = spawn_listener(Arc::clone(&bot), Some(completion), None)
@@ -1441,7 +1473,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn maximal_badword_batch_ack_survives_writer_link_lookup_and_replay() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let words = (0..32)
@@ -1504,7 +1538,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn two_identical_requests_both_apply() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let scope = scope(&enrollment);
@@ -1532,7 +1568,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_in_progress_refuses_a_control_job() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         bot.activation.set_recovery_in_progress(true);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
@@ -1587,7 +1625,9 @@ mod tests {
             .await
             .unwrap()
         );
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         let id = db::record_enrolled_ban_if_absent(
             &bot.db,
             Some(enrollment),
@@ -1642,7 +1682,9 @@ mod tests {
         )
         .await
         .expect("recovery did not reach its first read");
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let scope = scope(&enrollment);
@@ -1683,7 +1725,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn lookup_never_applies_and_returns_only_the_same_actors_result() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let hold = bot.activation.hold_rule();
@@ -1765,7 +1809,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unknown_lookup_after_expiry_is_outcome_unknown() {
         let (bot, path) = writer_bot().await;
-        let enrollment = db::enroll_guild(&bot.db, 10, 100).await.unwrap().unwrap();
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
         allow_actor(&bot);
         bot.activation.set_recovery_in_progress(true);
         bot.activation.note_lease_lost();

@@ -24,6 +24,60 @@ fn remote_options(migrate: bool) -> DbOpenOptions {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable remote libSQL server"]
+async fn server_approval_binds_an_unapproved_remote_membership() {
+    use jmodguard::db::{
+        GuildDashboardAccess, approve_server_enrollment, dashboard_guild_enrollment, enroll_guild,
+        finish_server_enrollment, grant_server_admin, request_server_enrollment,
+        revoke_server_admin, server_admin_enrollments,
+    };
+    let db = Db::open_with(remote_options(true)).unwrap();
+    let guild = 88_441;
+    let user = 41_001;
+    let observed = enroll_guild(&db, guild, 100).await.unwrap().unwrap();
+    let (_, status) = dashboard_guild_enrollment(&db, guild)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, GuildDashboardAccess::Restricted);
+
+    grant_server_admin(&db, user).await.unwrap();
+    let (grant, _) = server_admin_enrollments(&db, user).await.unwrap();
+    request_server_enrollment(
+        &db,
+        user,
+        grant.grant_id.clone(),
+        guild,
+        "Direct invite".into(),
+    )
+    .await
+    .unwrap();
+    let (_, requests) = server_admin_enrollments(&db, user).await.unwrap();
+    let request_id = requests[0].request_id.clone();
+    approve_server_enrollment(&db, guild, request_id.clone(), 200)
+        .await
+        .unwrap();
+    finish_server_enrollment(&db, guild, user, request_id)
+        .await
+        .unwrap();
+    let (bound, status) = dashboard_guild_enrollment(&db, guild)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, GuildDashboardAccess::Delegated(user));
+    assert_eq!(bound, observed);
+
+    revoke_server_admin(&db, user, grant.grant_id)
+        .await
+        .unwrap();
+    let (_, status) = dashboard_guild_enrollment(&db, guild)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, GuildDashboardAccess::Restricted);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable remote libSQL server"]
 async fn bot_bootstrap_and_api_share_remote_database() {
