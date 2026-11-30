@@ -232,7 +232,6 @@ pub(super) async fn run_with_userinfo_identity(
                 .guild(env.guild_id)
                 .and_then(|g| g.members.get(&target).cloned());
             refuse_bot_target(env, target)?;
-            refuse_outranked_target(env, target).await?;
             refuse_fenced_discord_mutation(env).await?;
             let _ban_in_progress = crate::member_directory::begin_command_ban_in_progress(
                 env.app,
@@ -328,6 +327,9 @@ pub(super) async fn run_with_userinfo_identity(
                     log_ban = recorded.published.is_some();
                 }
                 crate::member_directory::BanContinuation::BanThenRecord => {
+                    // The ban lookup may wait on Discord; check rank after it
+                    // and before any attempt is recorded or reason DM sent.
+                    refuse_outranked_target(env, target).await?;
                     // Discord had no ban; only the row recorded below is this ban.
                     expiry_ban = None;
                     if !env.app.activation.may_record() {

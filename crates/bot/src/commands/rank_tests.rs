@@ -3,11 +3,13 @@ use crate::types::{CommandDef, PlanStep};
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member, Role};
 use serenity::model::id::{ApplicationId, GuildId, RoleId, UserId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OWNER: u64 = 11;
+/// Holds the bottom role until a ban lookup for them, then the top role.
+const PROMOTED_AT_HANDOFF: u64 = 90;
 const MODERATOR: u64 = 7;
 /// Holds the top role at the first read and no role afterwards.
 const DEMOTED: u64 = 8;
@@ -64,8 +66,10 @@ fn guild_json() -> String {
 }
 
 /// Discord's current member data, by how often that member was already read.
-fn member_response(user: u64, earlier_reads: usize) -> (u16, String) {
+fn member_response(user: u64, earlier_reads: usize, ban_looked_up: bool) -> (u16, String) {
     let roles: &[u64] = match user {
+        PROMOTED_AT_HANDOFF if ban_looked_up => &[TOP],
+        PROMOTED_AT_HANDOFF => &[BOTTOM],
         OWNER => &[],
         MODERATOR | EQUAL => &[MIDDLE],
         ABOVE | UNCACHED_ABOVE | STALE => &[TOP],
@@ -95,6 +99,7 @@ fn member_response(user: u64, earlier_reads: usize) -> (u16, String) {
 struct Discord {
     requests: Vec<String>,
     member_reads: HashMap<u64, usize>,
+    ban_lookups: HashSet<u64>,
 }
 
 async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Discord>>) {
@@ -135,10 +140,12 @@ async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Di
             let response = if line.starts_with("GET ") && path == "/api/v10/guilds/10" {
                 (200, guild_json())
             } else if line.starts_with("GET ") && path.contains("/bans/") {
+                discord.ban_lookups.insert(user);
                 (404, r#"{"code":10026,"message":"Unknown Ban"}"#.to_owned())
             } else if line.starts_with("GET ") && path.contains("/members/") {
+                let ban_looked_up = discord.ban_lookups.contains(&user);
                 let reads = discord.member_reads.entry(user).or_default();
-                let response = member_response(user, *reads);
+                let response = member_response(user, *reads, ban_looked_up);
                 *reads += 1;
                 response
             } else if line.starts_with("PATCH ") {
@@ -385,66 +392,146 @@ async fn moderation_commands_refuse_targets_not_below_the_caller() {
     let _ = fixture.server.await;
 }
 
+fn skipped_notice(name: &str) -> String {
+    jmodguard::templates::render_bounded(
+        jmodguard::defaults::PLAN_STEP_SKIPPED_TEMPLATE,
+        &BTreeMap::from([
+            ("step".into(), name.trim_start_matches("plan_").to_owned()),
+            (
+                "reason".into(),
+                refusal(
+                    name,
+                    jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
+                ),
+            ),
+        ]),
+        2000,
+    )
+}
+
 /// A plan rechecks rank before each moderation step: a target promoted, or a
 /// caller demoted, after the plan started never reaches the moderation write.
-/// The reply reports the skipped step and keeps earlier steps' output.
+/// The rendered reply reports the skipped step whatever the success template,
+/// even when earlier steps' text fills Discord's message limit.
 #[tokio::test]
 async fn plans_recheck_rank_before_each_moderation_step() {
     let fixture = fixture(true).await;
+    let long = "x".repeat(2000);
     for name in ["plan_ban", "plan_kick", "plan_timeout"] {
         let (app, path) = app().await;
-        let command = command(
-            &app,
-            name,
-            &[
-                PlanStep::Reply {
-                    template: "first step".into(),
-                },
-                PlanStep::Wait { secs: 0 },
-            ],
-        )
-        .await;
-        let step = name.trim_start_matches("plan_");
-        let skipped = jmodguard::templates::render_bounded(
-            jmodguard::defaults::PLAN_STEP_SKIPPED_TEMPLATE,
-            &BTreeMap::from([
-                ("step".into(), step.to_owned()),
-                (
-                    "reason".into(),
-                    refusal(
-                        name,
-                        jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
-                    ),
-                ),
-            ]),
-            2000,
-        );
-        for (actor, roles, target) in [
-            (MODERATOR, &[MIDDLE][..], PROMOTED),
-            (DEMOTED, &[TOP][..], BELOW),
+        let skipped = skipped_notice(name);
+        // The reply ends with the notice; a full-length body is cut to make room.
+        for (template, earlier, expected) in [
+            (
+                "{response}",
+                "first step",
+                Some(format!("first step\n{skipped}")),
+            ),
+            ("Done!", "first step", Some(format!("Done!\n{skipped}"))),
+            ("{response}", long.as_str(), None),
         ] {
-            let (outcome, requests) = invoke(
-                &fixture,
+            let mut command = command(
                 &app,
-                &command,
-                member(actor, roles),
-                target,
-                false,
+                name,
+                &[
+                    PlanStep::Reply {
+                        template: earlier.into(),
+                    },
+                    PlanStep::Wait { secs: 0 },
+                ],
             )
             .await;
-            let outcome = outcome.unwrap_or_else(|error| {
-                panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}")
-            });
-            assert!(
-                requests.iter().all(|line| line.starts_with("GET ")),
-                "{name}: {actor} -> {target} must not change Discord: {requests:?}"
-            );
-            assert_eq!(
-                outcome.response.as_deref(),
-                Some(format!("first step\n{skipped}").as_str()),
-                "{name}: {actor} -> {target}"
-            );
+            command.response = template.into();
+            for (actor, roles, target) in [
+                (MODERATOR, &[MIDDLE][..], PROMOTED),
+                (DEMOTED, &[TOP][..], BELOW),
+            ] {
+                let (outcome, requests) = invoke(
+                    &fixture,
+                    &app,
+                    &command,
+                    member(actor, roles),
+                    target,
+                    false,
+                )
+                .await;
+                let outcome = outcome.unwrap_or_else(|error| {
+                    panic!("{name}: {actor} -> {target} failed: {error:#}; {requests:?}")
+                });
+                assert!(
+                    requests.iter().all(|line| line.starts_with("GET ")),
+                    "{name}: {actor} -> {target} must not change Discord: {requests:?}"
+                );
+                let reply = crate::commands::render_outcome(&command, &outcome);
+                if let Some(expected) = &expected {
+                    assert_eq!(&reply, expected, "{name} {template}: {actor} -> {target}");
+                }
+                assert!(
+                    reply.ends_with(&format!("\n{skipped}")) && reply.chars().count() <= 2000,
+                    "{name} {template}: {actor} -> {target}: {reply}"
+                );
+            }
         }
+        remove_app(app, path);
+    }
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}
+
+/// Ban and plan ban steps check rank after the ban lookup that may wait on
+/// Discord, right before bookkeeping and the ban: a target promoted during
+/// that lookup is not banned, and leaves no pending ban attempt behind.
+#[tokio::test]
+async fn ban_rechecks_rank_after_the_ban_lookup() {
+    let fixture = fixture(true).await;
+    for name in ["ban", "plan_ban"] {
+        let (app, path) = app().await;
+        let mut command = command(&app, name, &[]).await;
+        command.response = "{response}".into();
+        let (outcome, requests) = invoke(
+            &fixture,
+            &app,
+            &command,
+            member(MODERATOR, &[MIDDLE]),
+            PROMOTED_AT_HANDOFF,
+            false,
+        )
+        .await;
+        assert!(
+            requests.iter().all(|line| line.starts_with("GET ")),
+            "{name} must not ban: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /api/v10/guilds/10/bans/")),
+            "{name} must reach the ban lookup: {requests:?}"
+        );
+        let below = refusal(
+            name,
+            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
+        );
+        match name {
+            "ban" => assert_eq!(outcome.err().map(|error| error.to_string()), Some(below)),
+            _ => {
+                let outcome = outcome.expect("a skipped step does not fail the plan");
+                assert_eq!(
+                    crate::commands::render_outcome(&command, &outcome),
+                    skipped_notice(name)
+                );
+            }
+        }
+        let enrollment = crate::cases::capture(&app, 10).await.unwrap();
+        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
+        assert_eq!(
+            store
+                .case_count(scope, crate::tenant::case_limits())
+                .await
+                .unwrap(),
+            0,
+            "{name} must not leave a ban attempt"
+        );
+        drop(store);
         remove_app(app, path);
     }
     fixture.server.abort();
