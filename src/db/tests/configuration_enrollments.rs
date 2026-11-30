@@ -12,6 +12,7 @@ fn writable_command_fixture(name: &str) -> CommandDef {
         enabled: true,
         permission: "everyone".into(),
         roles: vec![],
+        grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
         behavior: Behavior::Say,

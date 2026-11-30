@@ -572,7 +572,14 @@ fn check_enforcement(
         return Err("that command is disabled".into());
     }
     let level = perm_level(app, guild_roles, member);
-    if level < PermLevel::parse(&cmd.permission) {
+    let required = PermLevel::parse(&cmd.permission);
+    // A granted role replaces only this level check, and never for `owner`.
+    let granted = required < PermLevel::Owner
+        && cmd
+            .grant_roles
+            .iter()
+            .any(|r| member.roles.contains(&RoleId::new(*r)));
+    if level < required && !granted {
         return Err("you don't have permission to use that command".into());
     }
     if !cmd.roles.is_empty()
@@ -2896,6 +2903,7 @@ mod tests {
             enabled: true,
             permission: "mod".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: Behavior::Say,
@@ -3876,6 +3884,7 @@ mod tests {
             enabled: true,
             permission: "mod".into(),
             roles: vec![],
+            grant_roles: vec![],
             channels: vec![],
             cooldown_secs: 0,
             behavior: ban_behavior,
@@ -3890,6 +3899,75 @@ mod tests {
             denied.contains("permission"),
             "expected permission denial, got {denied}"
         );
+    }
+
+    // The paused clock keeps the unused cache timestamp off the real clock.
+    #[tokio::test(start_paused = true)]
+    async fn granted_roles_pass_only_the_mod_and_admin_level_check() {
+        use crate::state::CachedGuildConfig;
+        use crate::types::{CommandDef, GuildSettings};
+        use serenity::model::guild::Role;
+        use std::collections::HashMap;
+
+        const GRANT: u64 = 60;
+        const OTHER: u64 = 61;
+        let guild_roles =
+            StdHashMap::from([GRANT, OTHER].map(|id| (RoleId::new(id), Role::default())));
+        let fixture = CommandTestFixture::new();
+        let app = &fixture.app;
+        let cfg = CachedGuildConfig {
+            version: 1,
+            durable_version: 1,
+            loaded_at: tokio::time::Instant::now().into_std(),
+            settings: GuildSettings::default(),
+            rules: HashMap::new(),
+            commands: HashMap::new(),
+            templates: HashMap::new(),
+            log_channels: HashMap::new(),
+            log_filters: HashMap::new(),
+            known_bad_hashes: None,
+            known_spam: Default::default(),
+            regexes: Vec::new(),
+            custom_words: Default::default(),
+            custom_patterns: HashMap::new(),
+        };
+        let mut cmd = jmodguard::defaults::default_commands()
+            .into_iter()
+            .find(|cmd| cmd.name == "ban")
+            .expect("ban");
+        cmd.grant_roles = vec![GRANT];
+        let granted = test_guild_member(7, &[GRANT]);
+        let plain = test_guild_member(7, &[OTHER]);
+        let check = |cmd: &CommandDef, member, channel| {
+            super::check_enforcement(
+                app,
+                &cfg,
+                cmd,
+                &guild_roles,
+                member,
+                ChannelId::new(channel),
+            )
+        };
+
+        assert_eq!(check(&cmd, &granted, 1), Ok(()));
+        let denied = check(&cmd, &plain, 1).expect_err("no grant role");
+        assert!(denied.contains("permission"), "{denied}");
+        cmd.permission = "admin".into();
+        assert_eq!(check(&cmd, &granted, 1), Ok(()));
+        cmd.permission = "owner".into();
+        let denied = check(&cmd, &granted, 1).expect_err("owner is never granted");
+        assert!(denied.contains("permission"), "{denied}");
+
+        // The role and channel restrictions still apply to a granted member.
+        cmd.permission = "mod".into();
+        cmd.roles = vec![OTHER];
+        let denied = check(&cmd, &granted, 1).expect_err("role restriction");
+        assert!(denied.contains("specific roles"), "{denied}");
+        cmd.roles = vec![GRANT];
+        cmd.channels = vec![2];
+        let denied = check(&cmd, &granted, 1).expect_err("channel restriction");
+        assert!(denied.contains("specific channels"), "{denied}");
+        assert_eq!(check(&cmd, &granted, 2), Ok(()));
     }
 
     #[test]

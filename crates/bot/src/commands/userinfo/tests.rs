@@ -3299,6 +3299,7 @@ async fn prefix_enforces_command_enabled_role_and_channel_settings() {
             enabled,
             permission: "mod".into(),
             roles: roles.to_vec(),
+            grant_roles: vec![],
             channels: channels.to_vec(),
             cooldown_secs: 0,
             behavior: Behavior::Plan {
@@ -3328,6 +3329,69 @@ async fn prefix_enforces_command_enabled_role_and_channel_settings() {
         }
     }
     fx.finish();
+}
+
+#[tokio::test]
+async fn granted_roles_admit_prefix_and_slash_callers_without_the_level() {
+    use crate::types::{Behavior, CommandDef, PlanStep};
+    use serenity::model::permissions::Permissions;
+
+    const PLAN_REPLY: &str = "custom plan ran";
+    const DENIED: &str = "you don't have permission to use that command";
+    let cases = [
+        ("granted", "mod", vec![StatsDispatch::ROLE], None),
+        ("granted-admin", "admin", vec![StatsDispatch::ROLE], None),
+        ("ungranted", "mod", vec![60], Some(DENIED)),
+        (
+            "owner-only",
+            "owner",
+            vec![StatsDispatch::ROLE],
+            Some(DENIED),
+        ),
+    ];
+    for slash in [false, true] {
+        let commands = cases
+            .iter()
+            .map(|(name, permission, grant_roles, _)| CommandDef {
+                name: (*name).into(),
+                permission: (*permission).into(),
+                grant_roles: grant_roles.clone(),
+                behavior: Behavior::Plan {
+                    steps: vec![PlanStep::Reply {
+                        template: PLAN_REPLY.into(),
+                    }],
+                },
+                ..jmodguard::defaults::custom_command_fixture(name)
+            })
+            .collect();
+        let fx = StatsDispatch::new(false, commands).await;
+        // The caller's only role carries no moderation permission.
+        fx.install(Permissions::empty());
+        for (name, _, _, denial) in &cases {
+            if slash {
+                fx.slash(name).await;
+            } else {
+                fx.prefix(&format!("!{name}")).await;
+            }
+            let replies: Vec<String> = fx
+                .replies()
+                .into_iter()
+                .filter_map(|(_, payload)| payload["content"].as_str().map(str::to_owned))
+                .collect();
+            match denial {
+                Some(reason) => assert!(
+                    replies.iter().any(|text| text.contains(reason))
+                        && !replies.iter().any(|text| text == PLAN_REPLY),
+                    "{name} slash={slash}: {replies:?}"
+                ),
+                None => assert!(
+                    replies.iter().any(|text| text == PLAN_REPLY),
+                    "{name} slash={slash}: {replies:?}"
+                ),
+            }
+        }
+        fx.finish();
+    }
 }
 
 #[tokio::test]

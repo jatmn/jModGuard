@@ -1387,10 +1387,16 @@ async fn copy_guild_config_inner(
                 } else {
                     String::new()
                 };
+                // Granted roles belong to one server; the global scope takes none.
+                let data = if dst == GLOBAL_SCOPE {
+                    "CASE WHEN json_valid(data) THEN json_remove(data, '$.grant_roles') ELSE data END"
+                } else {
+                    "data"
+                };
                 tx.execute_copy(
                     &format!(
                         "INSERT INTO commands (guild_id, name, data)
-                     SELECT ?1, name, data FROM commands WHERE guild_id = ?2{builtin_filter}"
+                     SELECT ?1, name, {data} FROM commands WHERE guild_id = ?2{builtin_filter}"
                     ),
                     dst,
                     src,

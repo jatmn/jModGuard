@@ -666,3 +666,75 @@ async fn uncached_guild_uses_discord_guild_data() {
     fixture.server.abort();
     let _ = fixture.server.await;
 }
+
+/// A caller admitted only through a command's granted role still meets the
+/// role hierarchy: refused before any Discord write or reason DM when the
+/// target is not below them, and allowed against a lower-ranked target.
+#[tokio::test]
+async fn granted_callers_still_meet_the_role_hierarchy() {
+    let fixture = fixture(true).await;
+    // No role in this server carries a moderation permission.
+    let guild_roles = fixture
+        .ctx
+        .cache
+        .guild(GuildId::new(10))
+        .expect("cached guild")
+        .roles
+        .clone();
+    for name in ["ban", "kick", "timeout"] {
+        let (app, path) = app().await;
+        let cfg = app.configs.get(&app.db, 10).await.unwrap();
+        let mut command = command(&app, name, &[]).await;
+        let caller = member(MODERATOR, &[MIDDLE]);
+        let admit = |command: &CommandDef| {
+            crate::commands::check_enforcement(
+                &app,
+                &cfg,
+                command,
+                &guild_roles,
+                &caller,
+                ChannelId::new(1),
+            )
+        };
+        assert_eq!(
+            admit(&command),
+            Err("you don't have permission to use that command".to_owned()),
+            "{name}"
+        );
+        command.grant_roles = vec![MIDDLE];
+        assert_eq!(admit(&command), Ok(()), "{name}");
+
+        let below = refusal(
+            name,
+            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE,
+        );
+        for target in [ABOVE, EQUAL] {
+            // The refusal must also come before the requested reason DM.
+            let dm = name != "timeout";
+            let (outcome, requests) =
+                invoke(&fixture, &app, &command, caller.clone(), target, dm).await;
+            assert_eq!(
+                outcome.err().map(|error| error.to_string()),
+                Some(below.clone()),
+                "{name} -> {target}: {requests:?}"
+            );
+            assert!(
+                requests.iter().all(|line| line.starts_with("GET ")),
+                "{name} -> {target} must not change Discord: {requests:?}"
+            );
+        }
+        let (outcome, requests) =
+            invoke(&fixture, &app, &command, caller.clone(), BELOW, false).await;
+        if let Err(error) = outcome {
+            panic!("{name} -> {BELOW} failed: {error:#}; {requests:?}");
+        }
+        let sent = format!("{}{BELOW}", mutation(name));
+        assert!(
+            requests.iter().any(|line| line.starts_with(&sent)),
+            "{name} -> {BELOW}: {requests:?}"
+        );
+        remove_app(app, path);
+    }
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}

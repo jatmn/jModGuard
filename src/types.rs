@@ -330,6 +330,16 @@ pub struct CommandDef {
         serialize_with = "crate::ids::ser_u64_vec_str"
     )]
     pub roles: Vec<u64>,
+    /// Server roles whose members pass the `mod` or `admin` permission check
+    /// without that Discord permission. Never satisfies `owner`. Omitted when
+    /// empty, so rows without grants keep their stored form.
+    #[serde(
+        default,
+        deserialize_with = "crate::ids::de_u64_vec",
+        serialize_with = "crate::ids::ser_u64_vec_str",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub grant_roles: Vec<u64>,
     #[serde(
         default,
         deserialize_with = "crate::ids::de_u64_vec",

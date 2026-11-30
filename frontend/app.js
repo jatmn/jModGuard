@@ -6650,7 +6650,7 @@ function tabCommands() {
         ),
     ),
     !canManage &&
-      h("p", { className: "muted" }, "Editing commands needs Manage Server: command plans can grant roles and run moderation actions."),
+      h("p", { className: "muted" }, "Editing commands needs Manage Server: allowed roles change who can use a command, and plans can grant roles and run moderation actions."),
     h("p", { className: "muted" }, "Change any command's replies, who can use it, and its cooldown. Built-ins keep their name and behavior."),
     h(GoodToKnow, {
       items: [
@@ -6865,6 +6865,8 @@ function commandSummaryText(data, names) {
   const parts = commandDoesParts(data, names);
   if (String(data.response || "").trim()) parts.push(`replies ${quoted(data.response)}`);
   const who = [COMMAND_PERMISSIONS[data.permission] || data.permission || "Everyone"];
+  const grants = data.grant_roles.length;
+  if (grants && (data.permission === "mod" || data.permission === "admin")) who[0] += ` or ${grants === 1 ? "1 allowed role" : `one of ${grants} allowed roles`}`;
   if (data.roles.length) who.push(`with ${data.roles.length === 1 ? "1 chosen role" : `one of ${data.roles.length} roles`}`);
   if (data.channels.length) who.push(`in ${data.channels.length === 1 ? "1 channel" : `${data.channels.length} channels`}`);
   const cooldown = Number(data.cooldown_secs);
@@ -6997,6 +6999,7 @@ function CommandEditor({ record: c }) {
           enabled: true,
           permission: "everyone",
           roles: [],
+          grant_roles: [],
           channels: [],
           cooldown_secs: 0,
           behavior: { kind: "plan", params: { steps: [{ type: "reply", template: "Hello {user}!" }] } },
@@ -7005,6 +7008,7 @@ function CommandEditor({ record: c }) {
         }
       : JSON.parse(JSON.stringify(c.effective));
     draft.roles = Array.isArray(draft.roles) ? draft.roles.map(String) : [];
+    draft.grant_roles = Array.isArray(draft.grant_roles) ? draft.grant_roles.map(String) : [];
     draft.channels = Array.isArray(draft.channels) ? draft.channels.map(String) : [];
     draft.cooldown_secs = Number(draft.cooldown_secs) || 0;
     draft.behavior = draft.behavior && typeof draft.behavior === "object" ? draft.behavior : { kind: "plan", params: { steps: [] } };
@@ -7030,7 +7034,11 @@ function CommandEditor({ record: c }) {
   // shipped, and their permission never drops below the shipped level.
   const builtin = Boolean(c?.builtin);
   const fixed = builtin && state.guildId === "0";
-  const scopeSel = scopeSelect(scopeSelRef, undefined, undefined, !builtin);
+  // Granted roles belong to one server: a global destination saves none, and
+  // switching back to this server keeps the draft's roles.
+  const [scope, setScope] = useState("guild");
+  const globalTarget = state.guildId === "0" || scope === "global";
+  const scopeSel = scopeSelect(scopeSelRef, undefined, undefined, !builtin, undefined, (e) => setScope(e.target.value));
   const kind = data.behavior.kind;
   const isPlan = kind === "plan";
   const spec = COMMAND_BEHAVIORS[kind];
@@ -7121,7 +7129,7 @@ function CommandEditor({ record: c }) {
         ),
       ),
     ),
-    h(RuleSummary, { text: commandSummaryText(data, names) }),
+    h(RuleSummary, { text: commandSummaryText(globalTarget ? { ...data, grant_roles: [] } : data, names) }),
     fixed ? h("p", { className: "field-help" }, "Built-ins are changed one server at a time. Pick a server to edit this one.") : null,
     h(
       EditorSection,
@@ -7213,6 +7221,18 @@ function CommandEditor({ record: c }) {
             },
           }),
         ),
+        globalTarget
+          ? null
+          : h(IdPicker, {
+              kind: "role",
+              label: "Also allow these roles",
+              hint: "Members with one of these roles can use it without the permission above. Never for Bot owner only.",
+              ids: data.grant_roles,
+              names,
+              rememberUser,
+              onChange: refresh,
+              pending,
+            }),
         h(IdPicker, { kind: "role", label: "Only these roles", ids: data.roles, names, rememberUser, onChange: refresh, pending }),
         h(IdPicker, { kind: "channel", label: "Only in these channels", ids: data.channels, names, onChange: refresh, pending }),
       ),
@@ -7265,16 +7285,19 @@ function CommandEditor({ record: c }) {
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean);
+            // The server omits empty allowed roles; an untouched save sends the same shape.
+            const { grant_roles: grants, ...ungranted } = data;
+            const saved = grants.length && scopeSelRef.current.value !== "global" && state.guildId !== "0" ? data : ungranted;
             await reloadAfter(
               () =>
                 isNew
                   ? api(`/api/guilds/${state.guildId}/commands`, "POST", {
                       scope: scopeSelRef.current.value,
-                      data,
+                      data: saved,
                     })
                   : api(`/api/guilds/${state.guildId}/commands/${encodeURIComponent(c.name)}`, "PUT", {
                       scope: scopeSelRef.current.value,
-                      data,
+                      data: saved,
                     }),
               () => {
                 toast("Command saved", "success");
@@ -10636,10 +10659,11 @@ function scopeSelect(
   globalLabel = "Global (all servers)",
   allowGlobal = true,
   draftKey,
+  onChange,
 ) {
   return h(
     Select,
-    { ref, className: "select", draftKey, defaultValue: "guild" },
+    { ref, className: "select", draftKey, defaultValue: "guild", onChange },
     h("option", { value: "guild" }, guildLabel),
     allowGlobal && isBotOwner() && h("option", { value: "global" }, globalLabel),
   );
