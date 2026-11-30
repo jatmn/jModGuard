@@ -638,7 +638,9 @@ fn month_rows<'a>(feeds: &[&'a Feed], month: NaiveDate) -> (Vec<&'a BunnyCostSna
                             && saved.through >= clipped.through
                             && (saved.from, saved.through) != (clipped.from, clipped.through)
                     })
-                    .max_by_key(|(_, saved)| saved.through - saved.from)
+                    .max_by_key(|(alias, saved)| {
+                        (saved.through - saved.from, alias.snapshot.fetched_at)
+                    })
                     .map(|(alias, _)| &alias.snapshot)
             });
             seen.push(feed.source.as_str());

@@ -1800,7 +1800,7 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
         to: previous.to - CalendarDays::new(5),
         ..previous
     };
-    let saves: [&[(&'static str, Window)]; 2] = [
+    let saves: [&[(&'static str, Window)]; 3] = [
         &[
             (CDN_ZONE, previous),
             ("0042", clipped),
@@ -1813,12 +1813,21 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
             ),
         ],
         &[(CDN_ZONE, previous), ("42", short_end)],
+        // Equal coverage keeps the newer estimate; the older one doubles traffic.
+        &[(CDN_ZONE, previous), ("0042", previous), ("42", clipped)],
     ];
-    for saves in saves {
+    for (case, saves) in saves.into_iter().enumerate() {
         let (_file, app) = fresh_app();
         for (fetched, (id, window)) in (0..).zip(saves) {
             let source = &zone(id, Some("standard")).sources[0];
+            mock.state.lock().unwrap().cdn_stats = (case == 2 && *id == CDN_ZONE).then(|| {
+                let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
+                stats["TotalBandwidthUsed"] =
+                    json!(stats["TotalBandwidthUsed"].as_u64().unwrap() * 2);
+                stats
+            });
             let data = collect(&client, source, *window, true).await.unwrap();
+            mock.state.lock().unwrap().cdn_stats = None;
             save(
                 &app,
                 source,
@@ -1830,7 +1839,11 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
             .await
             .unwrap();
         }
-        assert_eq!(history(&app, &canonical).await, priced(false, false));
+        assert_eq!(
+            history(&app, &canonical).await,
+            priced(false, false),
+            "case {case}"
+        );
     }
 }
 
