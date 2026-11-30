@@ -547,21 +547,22 @@ async fn main() -> Result<()> {
         // separate task so the sweep never delays a confirmed erasure.
         let app = Arc::clone(&app);
         tokio::spawn(async move {
-            // Check every five minutes; sweep once an hour after a sweep that
-            // finished, so an outage only delays the sweep until recovery.
+            // Check every five minutes; sweep an hour after the tick of the
+            // last complete sweep, so an interrupted sweep retries soon after.
             let mut poll = IdlePoll::UserErasure.interval(poll_start, Duration::from_secs(300));
-            let mut swept_at: Option<std::time::Instant> = None;
+            let mut swept_at: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = shutdown_signal() => break,
-                    _ = poll.tick() => {
+                    tick = poll.tick() => {
                         if !app.activation.may_record()
-                            || swept_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3600))
+                            || swept_at.is_some_and(|at| tick.duration_since(at) < Duration::from_secs(3600))
                         {
                             continue;
                         }
                         match app.tenant.prune_user_erasure_requests().await {
-                            Ok(_) => swept_at = Some(std::time::Instant::now()),
+                            Ok(true) => swept_at = Some(tick),
+                            Ok(false) => {}
                             Err(error) if db::is_primary_outage(&error) => {}
                             Err(error) => tracing::warn!("deletion request retention deferred: {error:#}"),
                         }

@@ -96,9 +96,10 @@ impl TenantRuntime {
     }
 
     /// Remove expired requests in every active guild, including guilds that
-    /// record no further requests. Bounded per guild; the bot runs it hourly.
-    pub async fn prune_user_erasure_requests(&self) -> Result<u64> {
-        let mut removed = 0;
+    /// record no further requests. Bounded per guild. Returns false when a guild
+    /// could not be swept, so the bot retries soon instead of waiting an hour.
+    pub async fn prune_user_erasure_requests(&self) -> Result<bool> {
+        let mut complete = true;
         for enrollment in db::list_active_guild_enrollments(&self.core).await? {
             let guild = enrollment.guild_id;
             let pruned = async {
@@ -107,9 +108,10 @@ impl TenantRuntime {
             }
             .await;
             match pruned {
-                Ok(count) => removed += count,
+                Ok(_) => {}
                 Err(error) if db::is_primary_outage(&error) => return Err(error),
                 Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         guild_id = guild,
                         "expired deletion requests kept: {error:#}"
@@ -117,7 +119,7 @@ impl TenantRuntime {
                 }
             }
         }
-        Ok(removed)
+        Ok(complete)
     }
 
     /// Returns Ok when no queued request remains for this guild.
