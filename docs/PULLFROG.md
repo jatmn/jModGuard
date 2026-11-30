@@ -98,10 +98,10 @@ servers.
 ## Local checks
 
 ```bash
-node scripts/pullfrog-command-check.test.mjs
-bash scripts/dependabot-config-test.sh
 bash scripts/ci-preflight.sh --only pullfrog --only contracts
 ```
 
-These are the groups CI selects for the Pullfrog workflow and helper; the full
-suite is not needed for a Pullfrog-only change.
+These are the groups CI selects for the Pullfrog workflow and helper. They
+include `scripts/pullfrog-command-check.test.mjs` and
+`scripts/dependabot-config-test.sh`; the full suite is not needed for a
+Pullfrog-only change.

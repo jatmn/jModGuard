@@ -24,8 +24,9 @@ GitHub Actions selects every affected group from the complete PR diff, including
 earlier code commits, and runs them as parallel jobs in about 10 minutes.
 
 ```bash
-# Focused Rust feedback for the package you changed:
-cargo test --locked -p jmodguard-bot <test-name-filter>
+# Focused Rust feedback for the package you changed (replace the test-name
+# filter with your own):
+cargo test --locked -p jmodguard-bot dry_run_known_spam_does_not_displace_a_live_action
 cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
 cargo fmt --check
 # The API has two feature modes; lint both when you change it. The default
