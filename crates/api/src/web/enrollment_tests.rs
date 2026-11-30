@@ -12964,6 +12964,7 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     assert_eq!(status, StatusCode::OK, "{me}");
     assert_eq!(me["is_bot_owner"], false);
     assert_eq!(me["is_system_admin"], true);
+    assert_eq!(me["can_enroll_server"], false);
     assert!(me["install_url"].is_null());
     assert_eq!(
         f.request("POST", "/api/server-admins/grant", r#"{"user_id":"55"}"#)

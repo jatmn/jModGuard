@@ -1747,54 +1747,54 @@ async fn api_me(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut auth = require_auth(&state, &session).await?;
     let owner = is_bot_owner(&state, &auth);
-    let is_system_admin = !owner
-        && preview::current().is_none()
-        && system_admins::has_access(&state, i64::try_from(auth.discord_user_id()).unwrap_or(0))
-            .await?;
     let install_url = if owner {
         oauth::guild_install_url(&state.cfg.web.oauth_client_id)
     } else {
         None
     };
-    let (can_enroll_server, needs_server_approval) = if owner || preview::current().is_some() {
-        (false, false)
-    } else {
-        let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
-        let candidates = auth
-            .guilds
-            .iter()
-            .filter_map(|guild| guild.id.parse().ok())
-            .collect();
-        let (granted, blocked) =
-            crate::db::dashboard_server_admin_access(&state.db, user, candidates)
+    let (is_system_admin, can_enroll_server, needs_server_approval) =
+        if owner || preview::current().is_some() {
+            (false, false, false)
+        } else {
+            let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
+            let candidates = auth
+                .guilds
+                .iter()
+                .filter_map(|guild| guild.id.parse().ok())
+                .collect();
+            let crate::db::DashboardProfileAccess {
+                is_system_admin,
+                can_enroll_server,
+                blocked_guilds: blocked,
+            } = crate::db::dashboard_profile_access(&state.db, user, candidates)
                 .await
                 .map_err(|error| {
                     tracing::warn!("server admin discovery unavailable: {error:#}");
                     ApiError(GuildAccessError::Unverified.into())
                 })?;
-        let needs_approval = !granted
-            && auth.guilds.iter().any(|guild| {
-                guild.manage_permission()
-                    && guild
-                        .id
-                        .parse::<i64>()
-                        .is_ok_and(|id| blocked.contains(&id))
-            });
-        if !blocked.is_empty() {
-            auth.guilds = auth
-                .guilds
-                .iter()
-                .filter(|guild| {
-                    guild
-                        .id
-                        .parse::<i64>()
-                        .is_ok_and(|id| !blocked.contains(&id))
-                })
-                .cloned()
-                .collect();
-        }
-        (granted, needs_approval)
-    };
+            let needs_approval = !can_enroll_server
+                && auth.guilds.iter().any(|guild| {
+                    guild.manage_permission()
+                        && guild
+                            .id
+                            .parse::<i64>()
+                            .is_ok_and(|id| blocked.contains(&id))
+                });
+            if !blocked.is_empty() {
+                auth.guilds = auth
+                    .guilds
+                    .iter()
+                    .filter(|guild| {
+                        guild
+                            .id
+                            .parse::<i64>()
+                            .is_ok_and(|id| !blocked.contains(&id))
+                    })
+                    .cloned()
+                    .collect();
+            }
+            (is_system_admin, can_enroll_server, needs_approval)
+        };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
     let guilds: Vec<serde_json::Value> = auth

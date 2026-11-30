@@ -114,10 +114,12 @@ and the conversion is unverified for
 [one-CPU trial pods](https://bunny.net/docs/magic-containers/limits#trial-accounts).
 
 Daily CPU and RAM values are sample-weighted means of the underlying readings.
-Current CPU cost uses closed hourly observations. Historical backfill reads
-daily RAM and traffic, and history can retain CPU costs saved during the
-current period. Daily RAM uses the mean for block rounding and applies the
-resulting blocks over 24 hours.
+CPU cost uses closed hourly observations. Historical backfill reads daily RAM
+and traffic, preserves previously saved CPU costs, and supplements them with
+available hourly CPU samples from Bunny's seven-day hourly lookback. A CPU
+sample alone does not complete a day. If the hourly request fails, the
+collector saves daily usage and continues backfilling older periods. Daily RAM
+uses the mean for block rounding and applies the resulting blocks over 24 hours.
 
 Persistent volume cost uses the app summary's `totalVolumeSizeInGb` at
 $0.10/GB-month. The current allocated size is prorated over the elapsed UTC

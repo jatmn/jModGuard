@@ -672,7 +672,7 @@ function ServerEnrollmentApprovals({ result, onApprove }) {
 }
 
 function TabSystemAdmins() {
-  const grants = useCachedApiRead("/api/system-admins", "admins");
+  const grants = useApiRead("/api/system-admins");
   const admins = grants.data?.admins || [];
   return h("section", null,
     pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
@@ -705,7 +705,7 @@ function TabSystemAdmins() {
 }
 
 function TabServerApprovals() {
-  const pending = useCachedApiRead("/api/server-enrollments/pending", "requests");
+  const pending = useApiRead("/api/server-enrollments/pending");
   return h("section", null,
     pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
       h(ActionButton, { className: "btn btn-sm", onClick: pending.refresh }, "Refresh")),

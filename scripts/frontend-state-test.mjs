@@ -14465,14 +14465,18 @@ test('a system admin can grant and approve enrollment without an owner workspace
   const requestId = 'a'.repeat(32);
   let pending = true;
   let granted = false;
+  let unavailable = false;
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST');
     if (url === '/api/me') return response({
       user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: true,
     });
-    if (url === '/api/server-enrollments/pending') return response({
-      requests: pending ? [{ guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId }] : [],
-    });
+    if (url === '/api/server-enrollments/pending') {
+      if (unavailable) return readFailure(503, 'Approval queue temporarily unavailable');
+      return response({
+        requests: pending ? [{ guild_id: guildId, user_id: userId, guild_name: 'Enrolling server', request_id: requestId }] : [],
+      });
+    }
     if (url === '/api/server-admins/grant') {
       assert.deepEqual(JSON.parse(options.body), { user_id: userId });
       granted = true;
@@ -14481,6 +14485,7 @@ test('a system admin can grant and approve enrollment without an owner workspace
     if (url === `/api/server-enrollments/${guildId}/approve`) {
       assert.deepEqual(JSON.parse(options.body), { request_id: requestId });
       pending = false;
+      unavailable = true;
       return response({ changed: true });
     }
     assert.fail(`unexpected request ${url}`);
@@ -14501,6 +14506,10 @@ test('a system admin can grant and approve enrollment without an owner workspace
   assert.equal(granted, true);
   await fire(button('Approve'), 'click');
   assert.equal(pending, false);
+  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /Approval queue temporarily unavailable/);
+  assert.equal(button('Approve'), undefined, 'a failed refresh leaves no stale approval action');
+  unavailable = false;
+  await fire(button('Refresh'), 'click');
   assert.match(content.textContent, /No requests awaiting approval/);
 });
 
@@ -14508,12 +14517,14 @@ test('the owner can add and remove a system admin from the roster', async () => 
   const userId = '9007199254740997';
   const grantId = 'a'.repeat(32);
   let admins = [];
+  let unavailable = false;
   const h = harness(async (url, options) => {
     if (url === '/api/me') return response({
       user: { id: '99' }, guilds: [], is_bot_owner: true, is_system_admin: false,
     });
     if (url === '/api/system-admins') {
       assert.equal(options.method, 'POST');
+      if (unavailable) return readFailure(503, 'System admin roster temporarily unavailable');
       return response({ admins });
     }
     if (url === '/api/system-admins/grant') {
@@ -14526,6 +14537,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
       assert.equal(options.method, 'DELETE');
       assert.deepEqual(JSON.parse(options.body), { grant_id: grantId });
       admins = [];
+      unavailable = true;
       return response({ changed: true });
     }
     assert.fail(`unexpected request ${url}`);
@@ -14542,6 +14554,10 @@ test('the owner can add and remove a system admin from the roster', async () => 
   await fire(button('Grant access'), 'click');
   assert.match(content.textContent, new RegExp(userId));
   await fire(button('Revoke access'), 'click');
+  assert.match(content.querySelector('[role="alert"]')?.textContent ?? '', /System admin roster temporarily unavailable/);
+  assert.equal(button('Revoke access'), undefined, 'a failed refresh leaves no stale revoke action');
+  unavailable = false;
+  await fire(button('Refresh'), 'click');
   assert.match(content.textContent, /No system admins/);
 });
 
