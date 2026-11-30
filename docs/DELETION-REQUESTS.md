@@ -27,8 +27,10 @@ dashboard. Server moderators never see operator requests, and the operator
 workflow never shows one server's requests to another server's moderators.
 The preview of what will change is available only after verification, so an
 entered ID alone never reveals whether an account has data. Operator
-confirmation names the servers whose preview the operator saw
-(`{"guilds": [...]}`), and only those servers are queued. Recording an
+confirmation names the servers whose preview the operator saw and the account
+those counts were for (`{"guilds": [...], "subject_id": "..."}`); only those
+servers' rows for that account are queued. A server whose request could not be
+checked is never previewed. Recording an
 operator request writes nothing until every hosted server can be read, and
 the refusal (HTTP 503, `deletion_unreadable`, `written: false`) names each
 unreadable server and any readable server that already holds the request from

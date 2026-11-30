@@ -38,6 +38,8 @@ pub struct VerifyBody {
 #[serde(deny_unknown_fields)]
 struct OwnerConfirmBody {
     guilds: Vec<String>,
+    /// The account the previewed counts were for; only its rows are queued.
+    subject_id: String,
 }
 
 fn now_ms() -> i64 {
@@ -182,7 +184,7 @@ async fn preview_in(
     let (store, scope) = app.tenant.live(enrollment.clone()).await?;
     let guild = store.deletion_preview(scope, subject).await?;
     let core = db::user_erasure_core_preview(&app.db, enrollment, subject).await?;
-    Ok(json!({ "guild": guild, "core": core }))
+    Ok(json!({ "subject_id": subject.to_string(), "guild": guild, "core": core }))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,14 +382,19 @@ static OWNER_DELETIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 /// different servers, however that came about, so verification, preview and
 /// confirmation never reach a mixed group. Returns the servers whose request
 /// could not be read; the caller must not act there, because an unchecked row
-/// could name another account.
+/// could name another account. Also returns the account each checked server's
+/// request names.
 async fn check_one_account(
     app: &ApiState,
     hosted: &[GuildEnrollment],
     id: &DeletionRequestId,
-) -> ApiResult<std::collections::HashMap<i64, ApiError>> {
+) -> ApiResult<(
+    std::collections::HashMap<i64, ApiError>,
+    std::collections::HashMap<i64, i64>,
+)> {
     let mut seen = None;
     let mut unchecked = std::collections::HashMap::new();
+    let mut subjects = std::collections::HashMap::new();
     for enrollment in hosted {
         match read_request(
             app,
@@ -405,6 +412,7 @@ async fn check_one_account(
                     return Err(ApiError(DeletionError::Conflict.into()));
                 }
                 seen = Some(subject);
+                subjects.insert(enrollment.guild_id, subject);
             }
             Ok(_) => {}
             Err(error) => {
@@ -412,7 +420,7 @@ async fn check_one_account(
             }
         }
     }
-    Ok(unchecked)
+    Ok((unchecked, subjects))
 }
 
 /// The outcome for one hosted server. Errors name the step, never the requester.
@@ -689,12 +697,15 @@ async fn owner_step(
                 .collect::<Option<Vec<i64>>>()
                 .filter(|guilds| !guilds.is_empty())
                 .ok_or(ApiError(DeletionError::Invalid.into()))?;
-            Some(guilds)
+            let subject = parse_subject(&body.subject_id)?;
+            Some((guilds, subject))
         }
     };
+    let approved = only.as_ref().map(|(_, subject)| *subject);
+    let only = only.map(|(guilds, _)| guilds);
     let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(app).await?;
-    let mut unchecked = if matches!(step, DeletionStep::Cancel) {
+    let (mut unchecked, subjects) = if matches!(step, DeletionStep::Cancel) {
         Default::default()
     } else {
         check_one_account(app, &hosted, &id).await?
@@ -724,6 +735,16 @@ async fn owner_step(
             results.push(per_guild(&enrollment, Err(error)));
             continue;
         }
+        // Confirmation queues only rows for the account whose counts were shown.
+        if let Some(approved) = approved
+            && subjects.get(&enrollment.guild_id) != Some(&approved)
+        {
+            results.push(per_guild(
+                &enrollment,
+                Err(ApiError(DeletionError::Conflict.into())),
+            ));
+            continue;
+        }
         let outcome = step_in(
             app,
             enrollment.clone(),
@@ -750,10 +771,15 @@ pub async fn owner_preview(
     let id = parse_request_id(id)?;
     let _serial = OWNER_DELETIONS.lock().await;
     let hosted = hosted(&app).await?;
-    // Unreadable servers fail their own preview below, which blocks confirmation.
-    check_one_account(&app, &hosted, &id).await?;
+    // A server whose request could not be checked is never previewed, even if
+    // a later read succeeds; its error blocks confirmation.
+    let (mut unchecked, _) = check_one_account(&app, &hosted, &id).await?;
     let mut results = Vec::new();
     for enrollment in hosted {
+        if let Some(error) = unchecked.remove(&enrollment.guild_id) {
+            results.push(per_guild(&enrollment, Err(error)));
+            continue;
+        }
         let outcome = preview_in(
             &app,
             enrollment.clone(),

@@ -12718,16 +12718,25 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
     let (status, gone) = owner_request(
         "POST",
         format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["30"]}"#,
+        r#"{"guilds":["30"],"subject_id":"4242"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{gone}");
     assert_eq!(gone["guilds"][0]["guild_id"], "30", "{gone}");
     assert!(gone["guilds"][0]["error"].is_string(), "{gone}");
+    // Confirmation for an account other than the request's queues nothing.
+    let (status, wrong) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["20"],"subject_id":"5353"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wrong}");
+    assert_eq!(wrong["guilds"][0]["code"], "deletion_conflict", "{wrong}");
     let (status, confirmed) = owner_request(
         "POST",
         format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["20","30"]}"#,
+        r#"{"guilds":["20","30"],"subject_id":"4242"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
@@ -12873,7 +12882,7 @@ async fn an_unplaced_server_does_not_block_an_operator_request() {
     for (step, body) in [
         ("verify", r#"{"method":"signed_in_ticket"}"#),
         ("preview", ""),
-        ("confirm", r#"{"guilds":["10"]}"#),
+        ("confirm", r#"{"guilds":["10"],"subject_id":"4242"}"#),
     ] {
         let response = f
             .router
@@ -13086,7 +13095,7 @@ async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
     for (step, body) in [
         ("verify", r#"{"method":"signed_in_ticket"}"#),
         ("preview", ""),
-        ("confirm", r#"{"guilds":["10","20"]}"#),
+        ("confirm", r#"{"guilds":["10","20"],"subject_id":"4242"}"#),
         ("retry", ""),
     ] {
         let response = f
