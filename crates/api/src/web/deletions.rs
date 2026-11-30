@@ -589,8 +589,21 @@ async fn owner_step(
             Some(guilds)
         }
     };
+    let hosted = hosted(app).await?;
     let mut results = Vec::new();
-    for enrollment in hosted(app).await? {
+    // A selected server the bot left after the preview still gets an outcome.
+    for guild in only.iter().flatten() {
+        if !hosted
+            .iter()
+            .any(|enrollment| enrollment.guild_id == *guild)
+        {
+            results.push(json!({
+                "guild_id": guild.to_string(),
+                "error": "the bot no longer hosts this server",
+            }));
+        }
+    }
+    for enrollment in hosted {
         if only
             .as_ref()
             .is_some_and(|only| !only.contains(&enrollment.guild_id))

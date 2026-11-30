@@ -12714,17 +12714,29 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         owner_request("POST", format!("/api/owner/deletions/{id}/confirm"), "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unscoped}");
     assert_eq!(unscoped["code"], "deletion_invalid", "{unscoped}");
+    // A selected server the bot has left reports a failure, alone or not.
+    let (status, gone) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["30"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["guilds"][0]["guild_id"], "30", "{gone}");
+    assert!(gone["guilds"][0]["error"].is_string(), "{gone}");
     let (status, confirmed) = owner_request(
         "POST",
         format!("/api/owner/deletions/{id}/confirm"),
-        r#"{"guilds":["20"]}"#,
+        r#"{"guilds":["20","30"]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     let guilds = confirmed["guilds"].as_array().unwrap();
-    assert_eq!(guilds.len(), 1, "{confirmed}");
-    assert_eq!(guilds[0]["guild_id"], "20", "{confirmed}");
-    assert_eq!(guilds[0]["ok"]["state"], "queued", "{confirmed}");
+    assert_eq!(guilds.len(), 2, "{confirmed}");
+    assert_eq!(guilds[0]["guild_id"], "30", "{confirmed}");
+    assert!(guilds[0]["error"].is_string(), "{confirmed}");
+    assert_eq!(guilds[1]["guild_id"], "20", "{confirmed}");
+    assert_eq!(guilds[1]["ok"]["state"], "queued", "{confirmed}");
     let (_, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
     let states: Vec<_> = list["requests"][0]["guilds"]
         .as_array()
