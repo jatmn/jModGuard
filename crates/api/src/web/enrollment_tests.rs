@@ -6449,7 +6449,11 @@ async fn owner_routes_reject_a_discord_administrator() {
             "/api/owner/deletions/{request_id}/verify",
             r#"{"method":"discord_dm"}"#,
         ),
-        ("POST", "/api/owner/deletions/{request_id}/confirm", ""),
+        (
+            "POST",
+            "/api/owner/deletions/{request_id}/confirm",
+            r#"{"guilds":["10"],"subject_id":"4242"}"#,
+        ),
         ("POST", "/api/owner/deletions/{request_id}/retry", ""),
         ("POST", "/api/database-usage", ""),
         ("POST", "/api/database-usage/{id}", ""),
@@ -12714,8 +12718,13 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
         let (status, stepped) = owner_request(method, path, body).await;
         assert_eq!(status, StatusCode::OK, "{stepped}");
     }
-    let (status, unscoped) =
-        owner_request("POST", format!("/api/owner/deletions/{id}/confirm"), "").await;
+    // Confirmation must name the previewed servers.
+    let (status, unscoped) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":[],"subject_id":"4242"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unscoped}");
     assert_eq!(unscoped["code"], "deletion_invalid", "{unscoped}");
     // A selected server the bot has left reports a failure, alone or not.

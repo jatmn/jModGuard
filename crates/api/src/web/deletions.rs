@@ -36,7 +36,7 @@ pub struct VerifyBody {
 /// The servers whose preview the owner saw; confirmation never reaches others.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OwnerConfirmBody {
+pub struct OwnerConfirmBody {
     guilds: Vec<String>,
     /// The account the previewed counts were for; only its rows are queued.
     subject_id: String,
@@ -688,7 +688,7 @@ pub async fn owner_confirm(
     session: Session,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: axum::body::Bytes,
+    Json(body): Json<OwnerConfirmBody>,
 ) -> ApiResult<Json<Value>> {
     owner_step(
         &app,
@@ -725,7 +725,7 @@ async fn owner_step(
     headers: &HeaderMap,
     id: String,
     step: DeletionStep,
-    scope: Option<axum::body::Bytes>,
+    scope: Option<OwnerConfirmBody>,
 ) -> ApiResult<Json<Value>> {
     let actor = owner(app, session, headers).await?;
     let id = parse_request_id(id)?;
@@ -734,8 +734,6 @@ async fn owner_step(
     let only = match scope {
         None => None,
         Some(body) => {
-            let body: OwnerConfirmBody = serde_json::from_slice(&body)
-                .map_err(|_| ApiError(DeletionError::Invalid.into()))?;
             let guilds = body
                 .guilds
                 .iter()

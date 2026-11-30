@@ -666,6 +666,7 @@ POST   /api/guilds/{id}/deletions/{req}/confirm  # queue the erasure
 POST   /api/guilds/{id}/deletions/{req}/retry    # resume a request that needs attention
 POST   /api/owner/deletions                # owner-only: operator requests across hosted servers
 PUT    /api/owner/deletions/{req}          # owner-only: record in every hosted server; same steps below it
+                                       # owner confirm body: {guilds:[previewed ids], subject_id: previewed account}
 ```
 
 Settings reads both role cards with `POST /api/guilds/{id}/access-roles?include_case_delete_roles=true`.
