@@ -26,7 +26,9 @@ so the operator can cover people who left a server or cannot sign in to its
 dashboard. Server moderators never see operator requests, and the operator
 workflow never shows one server's requests to another server's moderators.
 The preview of what will change is available only after verification, so an
-entered ID alone never reveals whether an account has data.
+entered ID alone never reveals whether an account has data. Operator
+confirmation names the servers whose preview the operator saw
+(`{"guilds": [...]}`), and only those servers are queued.
 
 ## Request lifecycle
 

@@ -12689,4 +12689,51 @@ async fn operator_requests_cover_every_hosted_server_and_stay_private() {
     let (status, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["requests"], serde_json::json!([]));
+
+    // Confirmation reaches only the servers named from the preview.
+    let id = "e".repeat(32);
+    for (path, body) in [
+        (
+            format!("/api/owner/deletions/{id}"),
+            r#"{"subject_id":"4242"}"#,
+        ),
+        (
+            format!("/api/owner/deletions/{id}/verify"),
+            r#"{"method":"signed_in_ticket"}"#,
+        ),
+    ] {
+        let method = if body.contains("subject_id") {
+            "PUT"
+        } else {
+            "POST"
+        };
+        let (status, stepped) = owner_request(method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{stepped}");
+    }
+    let (status, unscoped) =
+        owner_request("POST", format!("/api/owner/deletions/{id}/confirm"), "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unscoped}");
+    assert_eq!(unscoped["code"], "deletion_invalid", "{unscoped}");
+    let (status, confirmed) = owner_request(
+        "POST",
+        format!("/api/owner/deletions/{id}/confirm"),
+        r#"{"guilds":["20"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let guilds = confirmed["guilds"].as_array().unwrap();
+    assert_eq!(guilds.len(), 1, "{confirmed}");
+    assert_eq!(guilds[0]["guild_id"], "20", "{confirmed}");
+    assert_eq!(guilds[0]["ok"]["state"], "queued", "{confirmed}");
+    let (_, list) = owner_request("POST", "/api/owner/deletions".into(), "").await;
+    let states: Vec<_> = list["requests"][0]["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["guild_id"].clone(), g["request"]["state"].clone()))
+        .collect();
+    assert!(
+        states.contains(&(serde_json::json!("10"), serde_json::json!("verified"))),
+        "{list}"
+    );
 }

@@ -33,6 +33,13 @@ pub struct VerifyBody {
     method: VerificationMethod,
 }
 
+/// The servers whose preview the owner saw; confirmation never reaches others.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerConfirmBody {
+    guilds: Vec<String>,
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis().max(1)
 }
@@ -514,6 +521,7 @@ pub async fn owner_verify(
         &headers,
         id,
         DeletionStep::Verify(body.method),
+        None,
     )
     .await
 }
@@ -523,8 +531,17 @@ pub async fn owner_confirm(
     session: Session,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    owner_step(&app, &session, &headers, id, DeletionStep::Confirm).await
+    owner_step(
+        &app,
+        &session,
+        &headers,
+        id,
+        DeletionStep::Confirm,
+        Some(body),
+    )
+    .await
 }
 
 pub async fn owner_retry(
@@ -533,7 +550,7 @@ pub async fn owner_retry(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    owner_step(&app, &session, &headers, id, DeletionStep::Retry).await
+    owner_step(&app, &session, &headers, id, DeletionStep::Retry, None).await
 }
 
 pub async fn owner_cancel(
@@ -542,7 +559,7 @@ pub async fn owner_cancel(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    owner_step(&app, &session, &headers, id, DeletionStep::Cancel).await
+    owner_step(&app, &session, &headers, id, DeletionStep::Cancel, None).await
 }
 
 async fn owner_step(
@@ -551,11 +568,35 @@ async fn owner_step(
     headers: &HeaderMap,
     id: String,
     step: DeletionStep,
+    scope: Option<axum::body::Bytes>,
 ) -> ApiResult<Json<Value>> {
     let actor = owner(app, session, headers).await?;
     let id = parse_request_id(id)?;
+    // Confirmation names the previewed servers, so a server that became ready
+    // after the preview is never queued with counts the owner did not see.
+    let only = match scope {
+        None => None,
+        Some(body) => {
+            let body: OwnerConfirmBody = serde_json::from_slice(&body)
+                .map_err(|_| ApiError(DeletionError::Invalid.into()))?;
+            let guilds = body
+                .guilds
+                .iter()
+                .map(|guild| guild.parse::<i64>().ok().filter(|guild| *guild > 0))
+                .collect::<Option<Vec<i64>>>()
+                .filter(|guilds| !guilds.is_empty())
+                .ok_or(ApiError(DeletionError::Invalid.into()))?;
+            Some(guilds)
+        }
+    };
     let mut results = Vec::new();
     for enrollment in hosted(app).await? {
+        if only
+            .as_ref()
+            .is_some_and(|only| !only.contains(&enrollment.guild_id))
+        {
+            continue;
+        }
         let outcome = step_in(
             app,
             enrollment.clone(),
