@@ -12226,7 +12226,10 @@ function TabOwnerDeletions() {
   // report success for it.
   const failures = (response) => {
     const failed = (response?.guilds || []).filter((guild) => guild.error);
-    return failed.length ? new Error(`${failed.length} server(s) did not accept this step: ${failed[0].error}`) : null;
+    if (!failed.length) return null;
+    const error = new Error(`${failed.length} server(s) did not accept this step: ${failed[0].error}`);
+    error.codes = failed.map((guild) => guild.code).filter(Boolean);
+    return error;
   };
   const call = async (id, step, method, body = null) => {
     const response = await apiRequest(`/api/owner/deletions/${id}${step}`, method, body);
@@ -12243,6 +12246,10 @@ function TabOwnerDeletions() {
     const failed = failures(response);
     if (failed) throw failed;
   };
+  // A partial or uncertain create keeps its request ID for the next attempt.
+  // A conflict means the ID can no longer take servers for this account (it
+  // finished somewhere, or names another account), so the next attempt starts
+  // a new request instead of retrying a closed one forever.
   const record = async () => {
     const id = parseSnowflake(subject.trim());
     if (!id) throw new Error("Enter the requester's numeric Discord user ID.");
@@ -12251,7 +12258,13 @@ function TabOwnerDeletions() {
     try {
       await recordIn(requestId, id);
     } catch (error) {
-      error.message = `${error.message} Select Record request again to finish this same request.`;
+      const closed = error.code === "deletion_conflict" || (error.codes || []).includes("deletion_conflict");
+      if (closed) {
+        setPendingCreate(null);
+        error.message = `Request ${deletionReference(requestId)} can no longer take more servers for this account. Select Record request again to start a new request.`;
+      } else {
+        error.message = `${error.message} Select Record request again to finish request ${deletionReference(requestId)}.`;
+      }
       throw error;
     }
     setPendingCreate(null);
@@ -12316,6 +12329,12 @@ function TabOwnerDeletions() {
           })),
           h(ActionButton, { className: "btn btn-primary", onClick: record }, "Record request"),
         ),
+        pendingCreate && h(
+          "p",
+          { className: "muted" },
+          `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
+          h("button", { type: "button", className: "btn btn-xs btn-ghost", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
+        ),
       ),
     ),
     h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
@@ -12330,7 +12349,9 @@ function TabOwnerDeletions() {
           // A hosted server with no row, or one that could not be read, has not
           // finished: the request is never reported complete until every server is.
           const present = new Set(group.guilds.map((guild) => guild.guild_id));
-          // Only servers that already hosted the bot when the request was recorded.
+          // A request takes part only in servers that hosted the bot when it was
+          // first recorded; the API records it again only there. So join time
+          // decides participation even for a server that cannot be read.
           const recordedAt = Math.min(...rows.map((row) => row.created_at_ms));
           const joinedBefore = (guildId) => {
             const joined = hosted.find((guild) => guild.guild_id === guildId)?.joined_at_ms;

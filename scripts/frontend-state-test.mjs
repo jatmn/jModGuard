@@ -15242,3 +15242,54 @@ test('an owner request recovers a partial create under the same ID and reports t
   const last = new Date(day(9)).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
   assert.ok(content().includes(`completed on ${last}`), 'the receipt uses the last completion');
 });
+
+test('an owner create whose saved request ID has closed starts a new request', async () => {
+  const puts = [];
+  const h = ownerHarness(async (url, options) => {
+    const method = options.method || 'GET';
+    if (url.endsWith('/api/owner/deletions') && method === 'POST') {
+      return response({ requests: [], hosted_guilds: [], unavailable_guilds: [] });
+    }
+    const match = url.match(/\/api\/owner\/deletions\/([0-9a-f]{32})$/);
+    if (match && method === 'PUT') {
+      puts.push(match[1]);
+      if (puts.length === 1) return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', error: 'guild store is unavailable' }] });
+      // The saved ID finished in server 10 before the retry, so it is closed.
+      if (puts.length === 2) {
+        return { ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'deletion request conflicts with an existing request', code: 'deletion_conflict' }) };
+      }
+      return response({ guilds: [{ guild_id: '10', ok: {} }, { guild_id: '20', ok: {} }] });
+    }
+    return new Promise(() => {});
+  });
+  h.app.navigate('owner-deletions');
+  await settle();
+  const content = () => h.nodes.get('#content').textContent;
+  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
+  const input = () => [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  input().value = '4242';
+  await fire(input(), 'input');
+  await fire(button('Record request'), 'click');
+  await settle();
+  assert.match(content(), /Record request finishes request [0-9A-F]{8} for account 4242/);
+  assert.ok(button('Start a new request instead'), 'the owner can leave the saved request explicitly');
+  await fire(button('Record request'), 'click');
+  await settle();
+  assert.equal(puts[1], puts[0], 'a recoverable create keeps its ID');
+  assert.doesNotMatch(content(), /Record request finishes request/, 'a closed ID is dropped');
+  assert.equal(input().value, '4242', 'the account stays entered');
+  await fire(button('Record request'), 'click');
+  await settle();
+  assert.notEqual(puts[2], puts[0], 'the next attempt starts a new request');
+  assert.equal(input().value, '');
+
+  // Leaving a saved request explicitly also starts a new one.
+  input().value = '5353';
+  await fire(input(), 'input');
+  puts.length = 0;
+  await fire(button('Record request'), 'click');
+  await settle();
+  await fire(button('Start a new request instead'), 'click');
+  await settle();
+  assert.doesNotMatch(content(), /Record request finishes request/);
+});

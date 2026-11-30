@@ -387,6 +387,12 @@ async fn hosted(app: &ApiState) -> ApiResult<Vec<GuildEnrollment>> {
 
 /// Owner creates, steps and previews run one at a time, so a request's rows
 /// cannot change between the account check below and the writes that follow.
+/// When the bot joined this server, in the unit request timestamps use. The
+/// owner list and owner create both decide request participation with it.
+fn joined_at_ms(enrollment: &GuildEnrollment) -> i64 {
+    enrollment.joined_at_ns / 1_000_000
+}
+
 static OWNER_DELETIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Refuse to act on an operator request ID that names different accounts in
@@ -484,7 +490,7 @@ pub async fn owner_list(
         .map(|e| {
             json!({
                 "guild_id": e.guild_id.to_string(),
-                "joined_at_ms": e.joined_at_ns / 1_000_000,
+                "joined_at_ms": joined_at_ms(e),
             })
         })
         .collect();
@@ -552,8 +558,15 @@ pub async fn owner_create(
     // closed: retrying with the same account fills servers an unfinished create
     // missed, and a server missed by a request that has finished somewhere needs
     // a new request.
+    //
+    // A request covers the servers that hosted the bot when it was first
+    // recorded. Recording it again fills only those servers, never one that
+    // joined later, so the dashboard can tell which servers take part from the
+    // request's first `created_at_ms` and each server's join time, even when a
+    // server cannot be read. `owner_list` reports the same join times.
     let mut unreadable = Vec::new();
     let mut existing_in = Vec::new();
+    let mut recorded_at: Option<i64> = None;
     for enrollment in &hosted {
         match read_request(
             &app,
@@ -569,16 +582,35 @@ pub async fn owner_create(
             {
                 return Err(ApiError(DeletionError::Conflict.into()));
             }
-            Ok(Some(_)) => existing_in.push(enrollment.guild_id.to_string()),
+            Ok(Some(existing)) => {
+                existing_in.push(enrollment.guild_id.to_string());
+                recorded_at = Some(
+                    recorded_at.map_or(existing.created_at_ms, |at| at.min(existing.created_at_ms)),
+                );
+            }
             Ok(None) => {}
             Err(error)
                 if matches!(
                     error.0.downcast_ref::<crate::tenant::TenantError>(),
                     Some(crate::tenant::TenantError::Unplaced)
                 ) => {}
-            Err(error) => unreadable.push(per_guild(enrollment, Err(error))),
+            Err(error) => unreadable.push((enrollment.guild_id, per_guild(enrollment, Err(error)))),
         }
     }
+    let takes_part =
+        |enrollment: &GuildEnrollment| recorded_at.is_none_or(|at| joined_at_ms(enrollment) <= at);
+    // A server that joined after the request was recorded can never hold it,
+    // so its outage does not block filling the servers that take part.
+    let unreadable: Vec<Value> = unreadable
+        .into_iter()
+        .filter(|(guild, _)| {
+            hosted
+                .iter()
+                .find(|enrollment| enrollment.guild_id == *guild)
+                .is_some_and(&takes_part)
+        })
+        .map(|(_, failure)| failure)
+        .collect();
     if !unreadable.is_empty() {
         // This attempt wrote nothing. The response names each unreadable
         // server, whose earlier writes are unknown, and each readable server
@@ -612,7 +644,10 @@ pub async fn owner_create(
         ));
     }
     let mut results = Vec::new();
-    for enrollment in hosted {
+    for enrollment in hosted
+        .into_iter()
+        .filter(|enrollment| takes_part(enrollment))
+    {
         let outcome = create_in(
             &app,
             enrollment.clone(),

@@ -13203,3 +13203,108 @@ async fn a_request_id_naming_two_accounts_cannot_be_acted_on() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn recording_an_operator_request_again_fills_only_its_original_servers() {
+    use crate::db::guild_data::{DeletionOrigin, DeletionRequestId};
+    use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
+    use db::SqlExecutor;
+    let f = Fixture::new(true).await;
+    activate_guilds(&f, &[10, 20]).await;
+    // Server 30 is placed on a store this API cannot open.
+    f.enroll(30).await;
+    let store = StoreId::new();
+    register_store(&f.app.db, store.clone(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    assign_initial_placement(&f.app.db, 30, store)
+        .await
+        .unwrap();
+    let recorded_at = 4_102_444_800_000_i64;
+    let id = "6".repeat(32);
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    store
+        .create_deletion_request(
+            scope,
+            DeletionOrigin::Operator,
+            DeletionRequestId::try_from(id.clone()).unwrap(),
+            4242,
+            1,
+            recorded_at,
+        )
+        .await
+        .unwrap();
+    // Servers 20 and 30 joined after the request was recorded.
+    let joined_20 = db::guild_enrollment(&f.app.db, 20)
+        .await
+        .unwrap()
+        .unwrap()
+        .joined_at_ns;
+    let later = (recorded_at + 1) * 1_000_000;
+    f.app
+        .db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE guild_enrollments SET joined_at_ns=?1 WHERE guild_id IN (20,30)",
+                db::params![later],
+                64 * 1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+    let origin = reqwest::Url::parse(&f.app.cfg.web.base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/owner/deletions/{id}"))
+                .header("cookie", &f.cookie)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"subject_id":"4242"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // The later server's outage does not block, and nothing is written there.
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let recorded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let guilds: Vec<_> = recorded["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["guild_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(guilds, ["10"], "{recorded}");
+    // Restore the join time so the store opens again, then check it.
+    f.app
+        .db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE guild_enrollments SET joined_at_ns=?1 WHERE guild_id=20",
+                db::params![joined_20],
+                64 * 1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+    let enrollment = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
+    let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
+    assert!(
+        store
+            .deletion_requests(scope, DeletionOrigin::Operator, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a server that joined later never takes part"
+    );
+}
