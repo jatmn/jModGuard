@@ -1009,6 +1009,9 @@ pub const ROLE_HIERARCHY_UNAVAILABLE_TEMPLATE: &str =
 pub const PLAN_STEP_SKIPPED_TEMPLATE: &str =
     "Skipped the `{step}` step; earlier steps were not undone. {reason}";
 
+/// Custom-command reply line counting later steps the role hierarchy skipped.
+pub const PLAN_STEPS_ALSO_SKIPPED_TEMPLATE: &str = "Also skipped by the role hierarchy: {steps}.";
+
 /// Code defaults for [`crate::types::ACTIVITY_LOG_EVENTS`].
 ///
 /// These stay out of [`default_templates`] so startup does not insert new

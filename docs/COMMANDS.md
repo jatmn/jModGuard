@@ -112,12 +112,13 @@ Discord. The check reads the server, the target and the caller from Discord
 when the command runs (up to three requests), so cached roles do not decide.
 Someone who is not in the server can still be banned by ID. When the bot cannot
 read that data, or a member holds a role the server read does not list, the
-command is refused and nothing is changed. A ban is checked after the bot's
-lookup of an existing Discord ban, right before it is recorded and sent. A
-custom command is refused before any of its steps run, and checks again before
-each `timeout`, `kick` or `ban` step; a step refused then is skipped, and the
-reply always ends with that notice, whatever the response template. Earlier
-steps are not undone.
+command is refused and nothing is changed. A ban is checked before it holds
+the member's ban slot, and again after the bot's lookup of an existing Discord
+ban, right before it is recorded and sent. A custom command is refused before
+any of its steps run, and checks again before each `timeout`, `kick` or `ban`
+step; a step refused then is skipped, and the reply always ends with that
+notice, whatever the response template. After the first skipped step, later
+ones are counted on one summary line. Earlier steps are not undone.
 
 ## Custom commands (action plans)
 

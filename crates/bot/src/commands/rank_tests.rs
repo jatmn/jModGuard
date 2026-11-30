@@ -100,6 +100,10 @@ struct Discord {
     requests: Vec<String>,
     member_reads: HashMap<u64, usize>,
     ban_lookups: HashSet<u64>,
+    /// While set, every request checks whether that user's shared ban slot
+    /// is held, as an authorized queued ban arriving then would.
+    slot_probe: Option<(Arc<crate::state::BotState>, u64)>,
+    slot_seen_held: bool,
 }
 
 async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Discord>>) {
@@ -137,6 +141,11 @@ async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Di
             .unwrap_or(0);
         let (status, body) = {
             let mut discord = discord.lock().unwrap();
+            if let Some((app, user)) = &discord.slot_probe {
+                let held =
+                    crate::member_directory::begin_command_ban_in_progress(app, 10, *user).is_err();
+                discord.slot_seen_held |= held;
+            }
             let response = if line.starts_with("GET ") && path == "/api/v10/guilds/10" {
                 (200, guild_json())
             } else if line.starts_with("GET ") && path.contains("/bans/") {
@@ -293,7 +302,14 @@ async fn invoke(
     target: u64,
     dm: bool,
 ) -> (Result<BehaviorOutcome>, Vec<String>) {
-    *fixture.discord.lock().unwrap() = Discord::default();
+    {
+        let mut discord = fixture.discord.lock().unwrap();
+        let slot_probe = discord.slot_probe.take();
+        *discord = Discord {
+            slot_probe,
+            ..Discord::default()
+        };
+    }
     let env = CmdEnv::new(
         app,
         &fixture.ctx,
@@ -474,6 +490,82 @@ async fn plans_recheck_rank_before_each_moderation_step() {
         }
         remove_app(app, path);
     }
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}
+
+/// A ban command already refused by rank never holds the target's shared ban
+/// slot, so an authorized queued ban for that member meanwhile can take it.
+#[tokio::test]
+async fn refused_ban_never_holds_the_shared_ban_slot() {
+    let fixture = fixture(true).await;
+    let (app, path) = app().await;
+    let command = command(&app, "ban", &[]).await;
+    fixture.discord.lock().unwrap().slot_probe = Some((Arc::clone(&app), ABOVE));
+    let (outcome, requests) = invoke(
+        &fixture,
+        &app,
+        &command,
+        member(MODERATOR, &[MIDDLE]),
+        ABOVE,
+        false,
+    )
+    .await;
+    let probe = {
+        let mut discord = fixture.discord.lock().unwrap();
+        discord.slot_probe = None;
+        discord.slot_seen_held
+    };
+    assert_eq!(
+        outcome.err().map(|error| error.to_string()),
+        Some(refusal(
+            "ban",
+            jmodguard::defaults::TARGET_ROLE_NOT_BELOW_MODERATOR_TEMPLATE
+        )),
+        "{requests:?}"
+    );
+    assert!(!probe, "the refused ban held the slot: {requests:?}");
+    remove_app(app, path);
+    fixture.server.abort();
+    let _ = fixture.server.await;
+}
+
+/// Notices for many skipped steps stay within one reply: the first in full,
+/// then one summary naming every later skipped step.
+#[tokio::test]
+async fn many_skipped_steps_stay_within_the_reply_limit() {
+    let fixture = fixture(true).await;
+    let (app, path) = app().await;
+    let mut command = command(
+        &app,
+        "plan_ban",
+        &vec![PlanStep::Timeout { minutes: 5 }; 15],
+    )
+    .await;
+    command.name = "moderation_review".into();
+    command.response = "{response}".into();
+    let (outcome, requests) = invoke(
+        &fixture,
+        &app,
+        &command,
+        member(MODERATOR, &[MIDDLE]),
+        PROMOTED,
+        false,
+    )
+    .await;
+    let outcome = outcome.unwrap_or_else(|error| panic!("{error:#}; {requests:?}"));
+    assert!(
+        requests.iter().all(|line| line.starts_with("GET ")),
+        "{requests:?}"
+    );
+    let reply = crate::commands::render_outcome(&command, &outcome);
+    assert!(reply.chars().count() <= 2000, "{reply}");
+    assert!(
+        reply.contains("`timeout`") && reply.contains("`ban`"),
+        "{reply}"
+    );
+    assert!(reply.ends_with("`timeout` ×14, `ban` ×1."), "{reply}");
+    remove_app(app, path);
     fixture.server.abort();
     let _ = fixture.server.await;
 }
