@@ -124,6 +124,7 @@ export const NAV_ICONS = {
   settings: { icon: "sliders", intent: "neutral" },
   "server-enrollment": { icon: "server", intent: "info" },
   servers: { icon: "server", intent: "members" },
+  "server-admins": { icon: "user-check", intent: "members" },
   usage: { icon: "database", intent: "neutral" },
   "platform-analytics": { icon: "bar-chart", intent: "analytics" },
   resources: { icon: "activity", intent: "info" },

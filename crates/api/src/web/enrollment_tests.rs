@@ -10671,6 +10671,11 @@ async fn server_admin_enrollment_approves_direct_joins_without_reinstalling() {
     assert_eq!(old_finish["code"], "server_admin_changed");
     let (_, ended) = post("/api/server-enrollments", "").await;
     assert_eq!(ended["requests"][0]["status"], "ended");
+    let grants = db::list_server_admins(&f.app.db).await.unwrap();
+    assert_eq!(
+        grants[0].guilds[0].status,
+        db::ServerEnrollmentStatus::Ended
+    );
     let (status, new_request) = post("/api/server-enrollments/10/request", &grant).await;
     assert_eq!(status, StatusCode::OK, "{new_request}");
     assert_eq!(
@@ -10730,6 +10735,266 @@ async fn profile_offers_guild_install_to_only_the_configured_owner() {
         assert_eq!(profile["is_bot_owner"], owner);
         assert_eq!(profile["install_url"], serde_json::json!(expected));
     }
+}
+
+#[tokio::test]
+async fn owner_admin_management_updates_admission_and_revokes_the_reviewed_assignment() {
+    let mut f = Fixture::new(true).await;
+    let actor = 3_333_333_333_333_333_i64;
+    db::grant_server_admin(&f.app.db, actor).await.unwrap();
+    db::grant_server_admin(&f.app.db, actor + 1).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.app.db, actor)
+        .await
+        .unwrap();
+    let revision = &grant.grant_id;
+    db::request_server_enrollment(
+        &f.app.db,
+        actor,
+        revision.clone(),
+        55,
+        "Requested name".into(),
+    )
+    .await
+    .unwrap();
+    let (_, requests) = db::server_admin_enrollments(&f.app.db, actor)
+        .await
+        .unwrap();
+    let request_id = &requests[0].request_id;
+    db::approve_server_enrollment(&f.app.db, 55, request_id.clone(), 99)
+        .await
+        .unwrap();
+    db::enroll_guild(&f.app.db, 55, 100).await.unwrap();
+    db::finish_server_enrollment(&f.app.db, 55, actor, request_id.clone())
+        .await
+        .unwrap();
+    db::record_guild_join_info(&f.app.db, 55, "Observed server", None, None, 100)
+        .await
+        .unwrap();
+
+    // This server joined directly after migration, without enrollment approval.
+    db::enroll_guild(&f.app.db, 56, 100).await.unwrap();
+    let (_, direct_access) = db::dashboard_guild_enrollment(&f.app.db, 56)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct_access, db::GuildDashboardAccess::Restricted);
+
+    // Exercise the read-only API with the actual signed bot writer. Guild
+    // enrollment fixtures are local database observations, without Discord.
+    let bot = f.attach_save_writer().await;
+    let actor_path = format!("/api/server-admins/{actor}");
+    let revoke_path = format!("{actor_path}/servers/55");
+    let manage = async |method: &str, path: &str, body: String| {
+        owner_router_request(&f, method, path, &body, &f.cookie).await
+    };
+    let (status, directory) = manage("POST", "/api/server-admins", String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{directory}");
+    let rows = directory["admins"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["user_id"], actor.to_string());
+    assert_eq!(rows[0]["grant_id"], revision.as_str());
+    assert_eq!(rows[0]["guilds"][0]["guild_id"], "55");
+    assert_eq!(rows[0]["guilds"][0]["guild_name"], "Observed server");
+    assert_eq!(rows[0]["guilds"][0]["status"], "active");
+    assert_eq!(rows[1]["guilds"], serde_json::json!([]));
+
+    let limit = |server_limit| {
+        serde_json::json!({ "grant_id": revision, "server_limit": server_limit }).to_string()
+    };
+    let (status, body) = manage("PUT", &actor_path, limit(0)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let limited = db::request_server_enrollment(
+        &bot.db,
+        actor,
+        revision.clone(),
+        56,
+        "Direct install".into(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        limited.downcast_ref::<db::ServerAdminError>(),
+        Some(&db::ServerAdminError::Limit),
+    );
+    let (_, access) = db::dashboard_guild_enrollment(&f.app.db, 55)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        access.permits(actor as u64),
+        "a zero cap keeps current access"
+    );
+
+    let (status, body) = manage("PUT", &actor_path, limit(2)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A directly installed server and an uninstalled server compete for the
+    // one free slot through the same production admission transaction.
+    let (left, right) = tokio::join!(
+        db::request_server_enrollment(
+            &bot.db,
+            actor,
+            revision.clone(),
+            56,
+            "Direct install".into()
+        ),
+        db::request_server_enrollment(&bot.db, actor, revision.clone(), 57, "New install".into()),
+    );
+    let (accepted, refused, free) = match (left, right) {
+        (Ok(true), Err(error)) => (56, error, 57),
+        (Err(error), Ok(true)) => (57, error, 56),
+        applications => panic!("expected one available slot: {applications:?}"),
+    };
+    assert_eq!(
+        refused.downcast_ref::<db::ServerAdminError>(),
+        Some(&db::ServerAdminError::Limit)
+    );
+
+    let (status, body) = manage("PUT", &actor_path, limit(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, directory) = manage("POST", "/api/server-admins", String::new()).await;
+    let guilds = directory["admins"][0]["guilds"].as_array().unwrap();
+    assert_eq!(
+        guilds.len(),
+        2,
+        "lowering the limit keeps existing assignments"
+    );
+    assert_eq!(guilds[1]["status"], "pending");
+    let admitted = guilds[1]["request_id"].as_str().unwrap();
+    assert!(
+        db::approve_server_enrollment(&bot.db, accepted, admitted.to_owned(), 101)
+            .await
+            .unwrap(),
+        "an existing reservation can be approved above the lowered limit"
+    );
+
+    let action = db::enqueue_bot_action(
+        &bot.db,
+        55,
+        actor,
+        "1000_scoped-revoke",
+        jmodguard::bot_actions::Action::Unban {
+            user_id: 99,
+            reason: "Test queued action".into(),
+        },
+        1_000,
+        jmodguard::bot_actions::Limits::default(),
+    )
+    .await
+    .unwrap();
+    let claim = db::claim_bot_action(&bot.db, 1_000).await.unwrap().unwrap();
+    assert_eq!(claim.id, action.id);
+    assert!(db::begin_bot_action(&bot.db, &claim, 1_000).await.unwrap());
+    let revoke_body = |request: &str| {
+        serde_json::json!({ "grant_id": revision, "request_id": request }).to_string()
+    };
+    let (status, _) = manage("DELETE", &revoke_path, revoke_body(&"0".repeat(32))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        db::bot_action_dispatch(&bot.db, &claim).await.unwrap(),
+        db::BotActionDispatch::Ready
+    );
+    assert!(
+        db::dashboard_guild_enrollment(&f.app.db, 55)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .permits(actor as u64)
+    );
+
+    let (status, body) = manage("DELETE", &revoke_path, revoke_body(request_id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (membership, access) = db::dashboard_guild_enrollment(&f.app.db, 55)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!access.permits(actor as u64));
+    assert_eq!(access, db::GuildDashboardAccess::Restricted);
+
+    let (status, body) = manage("PUT", &actor_path, limit(2)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Revocation frees the slot. The last allowed request after removal
+    // can deliberately restore access to the same live membership.
+    assert!(
+        db::request_server_enrollment(&bot.db, actor, revision.clone(), 55, "Restored".into())
+            .await
+            .unwrap()
+    );
+    let (_, second_requests) = db::server_admin_enrollments(&f.app.db, actor)
+        .await
+        .unwrap();
+    let restored_id = second_requests
+        .iter()
+        .find(|request| request.guild_id == 55)
+        .unwrap()
+        .request_id
+        .clone();
+    assert_ne!(restored_id, *request_id);
+    let (status, _) = manage("DELETE", &revoke_path, revoke_body(request_id)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    db::approve_server_enrollment(&bot.db, 55, restored_id.clone(), 101)
+        .await
+        .unwrap();
+    db::finish_server_enrollment(&bot.db, 55, actor, restored_id)
+        .await
+        .unwrap();
+    let (restored, access) = db::dashboard_guild_enrollment(&f.app.db, 55)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.id, membership.id);
+    assert!(access.permits(actor as u64));
+    assert_eq!(
+        db::bot_action_dispatch(&bot.db, &claim).await.unwrap(),
+        db::BotActionDispatch::PermissionRevoked
+    );
+    assert_eq!(second_requests.len(), 2);
+    assert!(
+        second_requests
+            .iter()
+            .any(|request| request.guild_id == accepted)
+    );
+    assert!(
+        !second_requests
+            .iter()
+            .any(|request| request.guild_id == free)
+    );
+}
+
+#[tokio::test]
+async fn server_admin_management_denies_non_owner_mutations() {
+    let f = Fixture::new(false).await;
+    let user_id = 78;
+    db::grant_server_admin(&f.app.db, user_id).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.app.db, user_id)
+        .await
+        .unwrap();
+    let revision = &grant.grant_id;
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/server-admins/78",
+            serde_json::json!({"grant_id": revision, "server_limit": 7}),
+        ),
+        (
+            "DELETE",
+            "/api/server-admins/78/servers/55",
+            serde_json::json!({"grant_id": revision, "request_id": "2".repeat(32)}),
+        ),
+    ] {
+        let (status, failure) =
+            owner_router_request(&f, method, path, &body.to_string(), &f.cookie).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{failure}");
+    }
+    assert_eq!(
+        db::server_admin_enrollments(&f.app.db, user_id)
+            .await
+            .unwrap()
+            .0
+            .server_limit,
+        1
+    );
 }
 
 #[tokio::test]

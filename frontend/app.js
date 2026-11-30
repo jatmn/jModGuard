@@ -385,7 +385,6 @@ function clearOwnerLeaveRequest(server) {
 function TabOwnerServers() {
   const result = useCachedApiRead("/api/owner-servers", "servers");
   const [receipts, setReceipts] = useState({});
-  const [showAdminAccess, setShowAdminAccess] = useState(false);
   const timers = useRef(new Set());
   const mounted = useRef(true);
   useEffect(() => () => {
@@ -530,13 +529,11 @@ function TabOwnerServers() {
       h(ActionButton, { className: "btn", onClick: () => result.refresh() }, "Refresh"),
       h(ActionButton, {
         className: "btn",
-        "aria-expanded": showAdminAccess,
-        onClick: () => setShowAdminAccess(!showAdminAccess),
+        onClick: () => navigate("server-admins"),
       }, "Manage server access"),
       h(LastUpdated, { result }),
     ),
     installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
-    showAdminAccess && h(ServerAdminAccess),
     h(
       DataTable,
       { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", "Manage"] },
@@ -638,7 +635,7 @@ function ServerAdminGrantForm({ onGrant }) {
   );
 }
 
-function ServerEnrollmentApprovals({ result }) {
+function ServerEnrollmentApprovals({ result, onApprove }) {
   const requests = result.data?.requests || [];
   return h(
     "section", null,
@@ -656,47 +653,12 @@ function ServerEnrollmentApprovals({ result }) {
               request_id: request.request_id,
             });
             result.refresh();
+            onApprove?.();
             toast("Server enrollment approved.", "success");
           },
         }, "Approve"),
       ),
     )),
-  );
-}
-
-function ServerAdminAccess() {
-  const grants = useCachedApiRead("/api/server-admins", "admins");
-  const pending = useCachedApiRead("/api/server-enrollments/pending", "requests");
-  const admins = grants.data?.admins || [];
-  return h(
-    "section", { className: "card bg-base-100 card-border" },
-    h("div", { className: "card-body" },
-      h("h3", null, "Server admin access"),
-      h("p", null, "Grant a Discord server admin permission to request enrollment for a server they manage."),
-      h(ServerAdminGrantForm, { onGrant: grants.refresh }),
-      grants.error && h("p", { role: "alert" }, grants.error.message),
-      grants.loading && h("p", { role: "status" }, "Loading server admins…"),
-      admins.length > 0 && h("ul", { className: "list" }, ...admins.map((admin) =>
-        h("li", { key: admin.grant_id, className: "list-row" },
-          h("span", null, `Discord user ${admin.user_id}`),
-          h(ActionButton, {
-            className: "btn btn-sm",
-            onClick: async () => {
-              if (!confirm(`Revoke server admin access for Discord user ${admin.user_id}?`)) return;
-              await api(`/api/server-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
-              grants.refresh();
-              pending.refresh();
-              toast("Server admin access revoked.", "success");
-            },
-          }, "Revoke access"),
-        ),
-      )),
-      h(ServerEnrollmentApprovals, { result: pending }),
-      h(ActionButton, {
-        className: "btn btn-sm",
-        onClick: () => { grants.refresh(); pending.refresh(); },
-      }, "Refresh server access"),
-    ),
   );
 }
 
@@ -781,6 +743,128 @@ function TabServerEnrollment() {
 
 function ownerAccessRequired() {
   return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
+}
+
+function parseEnrollmentLimit(value) {
+  if (!/^\d+$/.test(value)) return null;
+  const limit = Number(value);
+  return limit <= 4294967295 ? limit : null;
+}
+
+function TabServerAdmins() {
+  const owner = isBotOwner();
+  const result = useApiRead(owner ? "/api/server-admins" : null);
+  const pending = useApiRead(owner ? "/api/server-enrollments/pending" : null);
+  const [limitDrafts, setLimitDrafts] = useState(() => new Map());
+  const admins = result.data?.admins;
+  useEffect(() => {
+    if (!Array.isArray(admins)) return;
+    setLimitDrafts((current) => {
+      if (current.size === 0) return current;
+      const next = new Map();
+      for (const { grant_id, server_limit } of admins) {
+        const draft = current.get(grant_id);
+        if (draft !== undefined && parseEnrollmentLimit(draft) !== server_limit) {
+          next.set(grant_id, draft);
+        }
+      }
+      return next.size === current.size ? current : next;
+    });
+  }, [admins]);
+  if (!owner) return ownerAccessRequired();
+  const refresh = () => { result.refresh(); pending.refresh(); };
+  const updateLimitDraft = (grantId, value) => {
+    setLimitDrafts((current) => {
+      const next = new Map(current);
+      if (value === null) next.delete(grantId);
+      else next.set(grantId, value);
+      return next;
+    });
+  };
+  return h("div", null,
+    pageHeader("Server admins", "Review server access and set enrollment limits.",
+      h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh")),
+    h(ServerAdminGrantForm, { onGrant: result.refresh }),
+    result.loading ? h("p", { role: "status" }, "Loading server admins…")
+      : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
+      : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
+      : h(PagedTable, {
+        headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
+        rows: admins,
+        renderRow: (admin) => h(ServerAdminRow, {
+          key: admin.grant_id,
+          admin,
+          refresh,
+          limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
+          setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
+        }),
+      }),
+    h(ServerEnrollmentApprovals, { result: pending, onApprove: result.refresh }),
+  );
+}
+
+function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
+  const limitValue = parseEnrollmentLimit(limit);
+  const validLimit = limitValue !== null;
+  const path = `/api/server-admins/${admin.user_id}`;
+  const change = async (suffix, method, body, message) => {
+    try {
+      await api(path + suffix, method, { grant_id: admin.grant_id, ...body });
+    } catch (error) {
+      if (error.status === 409) refresh();
+      throw error;
+    }
+    if (suffix === "") setLimitDraft(null);
+    toast(message, "success");
+    refresh();
+  };
+  return h("tr", null,
+    h("th", { scope: "row", className: "mono" }, admin.user_id),
+    h("td", null, !Array.isArray(admin.guilds) ? "Server details unavailable"
+      : admin.guilds.length ? h("ul", null, admin.guilds.map((guild) => {
+      const name = guild.guild_name || `Server ${guild.guild_id}`;
+      const status = {
+        pending: "Pending approval", active: "Active", ended: "Membership ended",
+        approved: guild.needs_install ? "Approved, ready to install" : "Approved, awaiting completion",
+      }[guild.status];
+      const label = `Revoke access to ${name}`;
+      return h("li", { key: guild.guild_id, className: "row" },
+        h("span", null, name, guild.guild_name && h("small", { className: "muted" }, ` (${guild.guild_id})`), ` · ${status}`),
+        h(IconButton, {
+          action: "remove", label, type: "button",
+          onClick: () => confirm(`${label} for Discord user ${admin.user_id}?`) && change(
+            `/servers/${guild.guild_id}`, "DELETE", { request_id: guild.request_id }, "Server access revoked.",
+          ),
+        }),
+      );
+    })) : "No servers"),
+    h("td", null,
+      h("form", {
+        className: "row", "data-no-draft": true,
+        onSubmit: (event) => {
+          event.preventDefault();
+          if (Array.isArray(admin.guilds) && validLimit && limitValue !== admin.server_limit) {
+            void handleEvent(() => change("", "PUT", { server_limit: limitValue }, "Enrollment limit saved."), event);
+          }
+        },
+      },
+      h(Input, {
+        className: "input input-sm", type: "number", min: 0, max: 4294967295, step: 1, required: true,
+        "aria-label": `Enrollment limit for ${admin.user_id}`, value: limit,
+        onChange: (event) => {
+          const value = event.target.value;
+          setLimitDraft(parseEnrollmentLimit(value) === admin.server_limit ? null : value);
+        },
+      }),
+      h(ActionButton, { className: "btn btn-sm", type: "submit",
+        disabled: !Array.isArray(admin.guilds) || !validLimit || limitValue === admin.server_limit }, "Save limit")),
+    ),
+    h("td", null, h(ActionButton, {
+      className: "btn btn-sm btn-error btn-outline", type: "button",
+      onClick: () => confirm(`Revoke this server admin grant for Discord user ${admin.user_id}?`) &&
+        change("", "DELETE", {}, "Server admin access revoked."),
+    }, "Revoke grant")),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2602,7 +2686,8 @@ function Content() {
   // Owner sections cover every server the bot serves; they need no selected
   // guild or loaded configuration.
   const ownerSections = {
-    servers: TabOwnerServers, usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics,
+    servers: TabOwnerServers, "server-admins": TabServerAdmins,
+    usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics,
     resources: TabBotResources, "owner-deletions": TabOwnerDeletions,
   };
   const tab = workspaceTab(state.tab);
@@ -2782,7 +2867,7 @@ const workspaceNavigation = [
     ["server-enrollment", "Server enrollment", "enrollment"],
   ]],
   ["Owner", [
-    ["servers", "Bot servers", "owner"], ["resources", "Bot Resources", "owner"],
+    ["servers", "Bot servers", "owner"], ["server-admins", "Server admins", "owner"], ["resources", "Bot Resources", "owner"],
     ["usage", "Database Usage", "owner"], ["platform-analytics", "Platform analytics", "owner"],
     ["owner-deletions", "Deletions (all servers)", "owner"],
   ]],
