@@ -17,6 +17,7 @@ pub enum IdlePoll {
     Updater,
     BotResources,
     ApiResources,
+    UserErasure,
 }
 
 impl IdlePoll {
@@ -52,6 +53,7 @@ mod tests {
             IdlePoll::Updater,
             IdlePoll::BotResources,
             IdlePoll::ApiResources,
+            IdlePoll::UserErasure,
         ];
         let mut timers = phases.map(|phase| phase.interval(start, period));
         let mut prior = start;

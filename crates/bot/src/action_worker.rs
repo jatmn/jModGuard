@@ -907,6 +907,7 @@ async fn execute_inner(
         if let (Some(enrollment), Some(operation_id)) = (enrollment, operation_id) {
             let case_outcome = unban_case_outcome(&outcome);
             let data = crate::db::guild_data::CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: crate::db::guild_data::CaseSource::Application { operation_id },
                 action: crate::db::guild_data::CaseAction::Unban,
@@ -1039,6 +1040,7 @@ async fn record_confirmed_ban_case(
         joined_at_ns,
     };
     let data = crate::db::guild_data::CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: crate::db::guild_data::CaseSource::Application { operation_id },
         action: crate::db::guild_data::CaseAction::Ban,

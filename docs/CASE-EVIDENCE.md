@@ -38,7 +38,9 @@ match the reservation and SHA-256 must be lowercase hexadecimal. This layer chec
 equality; it never hashes/inspects files. Identical available completions are write-free;
 conflicting completions fail. Cleanup/erased completion retries cannot revive content.
 
-Case removal atomically clears origin/digest metadata and cancels capture. Available objects
+Case removal atomically clears origin/digest metadata and cancels capture. A
+[deletion request](DELETION-REQUESTS.md) cancels the evidence of one person's
+messages the same way under a transaction-scoped grant, without removing the case. Available objects
 become cleanup-pending. Capturing objects remain capturing/cancelled until settlement, then
 become cleanup-pending even after a late successful upload. This prevents early deletion
 acknowledgment followed by an orphaned late write. Failed evidence cancellation rolls back

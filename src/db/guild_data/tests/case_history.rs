@@ -13,6 +13,7 @@ fn note(text: &str) -> CaseHistoryData {
     CaseHistoryData {
         actor_id: Some(i64::MAX),
         recorded_at_ms: 100,
+        actor_removed: false,
         body: CaseHistoryBody::Note { text: text.into() },
     }
 }

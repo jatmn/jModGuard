@@ -95,7 +95,10 @@ eviction. Capacity monitoring, total tenant budgets and admission policy remain 
 
 Real mutations use existing remote receipt recovery. Reads, identical retries, removed-key
 replays and missing removals create no receipts. Cases do not change log/config/slash
-revisions. Original payloads are immutable. [Append-only history](CASE-HISTORY.md) now records notes,
+revisions. Original payloads are immutable, except that a
+[deletion request](DELETION-REQUESTS.md) can redact one person under a
+transaction-scoped grant while keeping the action, outcome, time and source.
+[Append-only history](CASE-HISTORY.md) now records notes,
 corrections and selected policy context without rewriting them. Explicit source association
 is described in [case sources](CASE-SOURCES.md). Bot-owned Ban/Unban/Kick now bind a Discord
 audit counterpart through in-process pending identity; presentation of both sources in the
@@ -108,7 +111,7 @@ The remaining row contains guild/enrollment, case ID, source key and a deleted f
 source mappings retain an explicitly linked counterpart. Retain these minimal markers while
 the membership is active so replay of either registered source cannot restore erased content. A newly invented source key is not the same replay; future trusted
 producers must preserve/correlate source identity. This is not global audit replay detection.
-SQL guards reject updates except payload removal, INSERT OR REPLACE identity bypass and
+SQL guards reject updates except payload removal, granted deletion-request redaction, INSERT OR REPLACE identity bypass and
 physical deletion of replay keys while membership is active, without relying on foreign-key
 or recursive-trigger settings. Database administrators can still replace schema definitions.
 

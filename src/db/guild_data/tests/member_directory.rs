@@ -83,6 +83,7 @@ async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
             other.clone(),
             ban.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::DiscordAudit { entry_id: 123 },
                 action: CaseAction::Ban,
@@ -3492,6 +3493,7 @@ async fn case_projection_keeps_noop_and_ambiguous_app_unban_in_history_without_r
         .await
         .unwrap();
     let data = |source, action, outcome, subject_id| CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source,
         action,
@@ -5035,6 +5037,7 @@ async fn legacy_case_backfill_retains_only_confirmed_bans() {
                 scope.clone(),
                 case_id.clone(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -5148,6 +5151,7 @@ async fn failed_historical_ban_does_not_hide_confirmed_undated_ban_state() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -5381,6 +5385,7 @@ async fn equal_millisecond_opposite_ban_events_need_persisted_target_check() {
                     scope.clone(),
                     CaseId::new(),
                     CaseData {
+                        redacted: Default::default(),
                         ban_attempt_tag: None,
                         source: CaseSource::DiscordAudit { entry_id },
                         action,
@@ -5953,6 +5958,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
             scope.clone(),
             app_case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: app_source.clone(),
                 action: CaseAction::Ban,
@@ -6202,6 +6208,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
             scope.clone(),
             second_case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: second_source.clone(),
                 action: CaseAction::Ban,
@@ -6258,6 +6265,7 @@ async fn removed_application_case_consumes_exact_staged_audit_as_tombstone() {
             scope.clone(),
             case_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: app_source.clone(),
                 action: CaseAction::Unban,
@@ -6621,6 +6629,7 @@ async fn audit_alias_before_recovery_retains_a_confirmed_unban() {
             scope.clone(),
             case_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: app_source.clone(),
                 action: CaseAction::Unban,
@@ -6722,6 +6731,7 @@ async fn recovery_before_alias_and_attempted_unban_keep_retention_rules() {
             scope.clone(),
             case_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: app_source.clone(),
                 action: CaseAction::Unban,
@@ -6764,6 +6774,7 @@ async fn recovery_before_alias_and_attempted_unban_keep_retention_rules() {
             scope.clone(),
             noop_case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: noop_source.clone(),
                 action: CaseAction::Unban,
@@ -6895,6 +6906,7 @@ async fn linking_an_audit_that_is_already_attached_still_retains_the_unban() {
             scope.clone(),
             case_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: app_source.clone(),
                 action: CaseAction::Unban,
@@ -9002,6 +9014,7 @@ async fn member_case_entries_skips_deleted_rows_before_limit() {
                 scope.clone(),
                 id,
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -9053,6 +9066,7 @@ async fn member_case_entries_lookup_is_index_bounded_before_payload_join() {
                 scope.clone(),
                 CaseId::new(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -9132,6 +9146,7 @@ async fn member_subject_case_entries_lookup_is_index_bounded_during_backfill() {
                 scope.clone(),
                 CaseId::new(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -9207,6 +9222,7 @@ async fn member_case_entries_reports_stale_while_index_backfill_pending() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -9266,6 +9282,7 @@ async fn member_case_entries_reports_stale_for_nonempty_partial_index_during_bac
                 scope.clone(),
                 CaseId::new(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -9351,6 +9368,7 @@ async fn member_case_entries_after_backfill_includes_newly_recorded_cases() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -9398,6 +9416,7 @@ async fn member_case_entries_honors_default_read_budget_after_large_policy_write
             scope.clone(),
             case_id.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -9448,6 +9467,7 @@ async fn member_case_entries_rejects_oversized_case_payload() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -9497,6 +9517,7 @@ async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
                 scope.clone(),
                 CaseId::new(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),
@@ -9616,6 +9637,7 @@ async fn record_case_commits_when_member_case_trigger_populates_index() {
                 scope.clone(),
                 case_id.clone(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::Application {
                         operation_id: CaseId::new(),

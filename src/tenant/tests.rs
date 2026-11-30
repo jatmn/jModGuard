@@ -74,6 +74,7 @@ async fn enroll(f: &Fixture, guild: i64, joined: i64) -> crate::db::GuildEnrollm
 
 fn case_data(subject: i64) -> CaseData {
     CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::Application {
             operation_id: CaseId::new(),
@@ -2858,4 +2859,398 @@ async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
         disconnected.load(Ordering::SeqCst),
         "abandoned cold-open HTTP work continued"
     );
+}
+
+mod user_erasure {
+    use super::*;
+    use crate::db::guild_data::{
+        DeletionOrigin, DeletionState, DeletionStep, EvidenceCapture, EvidenceOrigin,
+        EvidenceRequest, VerificationMethod,
+    };
+
+    const SUBJECT: i64 = 4_242_424_242;
+    const MODERATOR: i64 = 555_000_222;
+
+    async fn confirm(f: &Fixture, enrollment: &crate::db::GuildEnrollment) -> CaseId {
+        let (store, scope) = f.tenant.live(enrollment.clone()).await.unwrap();
+        let id = CaseId::new();
+        store
+            .create_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Guild,
+                id.clone(),
+                SUBJECT,
+                MODERATOR,
+                1,
+            )
+            .await
+            .unwrap();
+        for step in [
+            DeletionStep::Verify(VerificationMethod::DiscordDm),
+            DeletionStep::Confirm,
+        ] {
+            f.tenant
+                .step_deletion_request(
+                    enrollment.clone(),
+                    DeletionOrigin::Guild,
+                    id.clone(),
+                    step,
+                    MODERATOR,
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db::pending_user_erasures(&f.db).await.unwrap().len(),
+            1,
+            "confirmation marks the guild"
+        );
+        id
+    }
+
+    async fn state(
+        f: &Fixture,
+        enrollment: &crate::db::GuildEnrollment,
+        id: &CaseId,
+    ) -> crate::db::guild_data::DeletionRequest {
+        let (store, scope) = f.tenant.live(enrollment.clone()).await.unwrap();
+        store
+            .deletion_request(scope, DeletionOrigin::Guild, id.clone(), 1)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn core_count(f: &Fixture, sql: &str) -> i64 {
+        let sql = sql.to_owned();
+        f.db.with_conn(move |conn| conn.query_row(&sql, (), |r| Ok(r.get(0)?)))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn confirmed_request_erases_one_guild_and_its_core_mirrors_only() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        let theirs = enroll(&f, 11, 100).await;
+        for enrollment in [&ours, &theirs] {
+            f.tenant
+                .record_selected_case(enrollment.clone(), case_data(SUBJECT))
+                .await
+                .unwrap();
+        }
+        f.db.with_conn(|conn| {
+            conn.execute_batch_bounded(
+                &format!(
+                    "INSERT INTO warns(guild_id,user_id,moderator_id,reason,created_at) VALUES(10,{SUBJECT},{MODERATOR},'w','now'),(11,{SUBJECT},{MODERATOR},'w','now'),(10,77,{SUBJECT},'by requester','now');
+                     INSERT INTO bans(guild_id,user_id,moderator_id,reason,created_at,active,user_name) VALUES(10,{SUBJECT},{MODERATOR},'old','now',0,'requester');
+                     INSERT INTO bans(guild_id,user_id,moderator_id,reason,created_at,active,user_name,expires_at) VALUES(10,{SUBJECT},{MODERATOR},'temp','now',1,'requester',4102444800);
+                     INSERT INTO bans(guild_id,user_id,moderator_id,reason,created_at,active) VALUES(10,77,{MODERATOR},'alt of <@{SUBJECT}>','now',1);
+                     INSERT INTO warns(guild_id,user_id,moderator_id,reason,created_at) VALUES(10,78,{MODERATOR},'reported by {SUBJECT}','now');
+                     INSERT INTO events(guild_id,event_type,user_id,actor_id,data,created_at) VALUES(10,'warn',{SUBJECT},{MODERATOR},'{{}}','now'),(10,'warn',77,{SUBJECT},'{{}}','now'),(10,'note',77,{MODERATOR},'{{\"target\":\"{SUBJECT}\"}}','now'),(10,'ban_reason_edit',77,{MODERATOR},'{{\"ban_id\":1,\"previous_reason\":null,\"reason\":\"alt of {SUBJECT}\"}}','now'),(10,'ban_reason_edit',78,{MODERATOR},'{{\"ban_id\":2,\"previous_reason\":null,\"reason\":\"alt of 1{SUBJECT}0\"}}','now');"
+                ),
+                8 * 1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+        let id = confirm(&f, &ours).await;
+        let forgotten = std::sync::Mutex::new(Vec::new());
+        let forget = |guild: i64, subject: i64| forgotten.lock().unwrap().push((guild, subject));
+        f.tenant.drive_user_erasures(&forget).await.unwrap();
+
+        let done = state(&f, &ours, &id).await;
+        assert_eq!(done.state, DeletionState::Complete, "{done:?}");
+        assert_eq!(done.subject_id, None);
+        assert_eq!(done.result.cases_redacted, 1);
+        assert_eq!(done.result.retained_active_bans, 1);
+        assert_eq!(*forgotten.lock().unwrap(), vec![(10, SUBJECT)]);
+        assert!(db::pending_user_erasures(&f.db).await.unwrap().is_empty());
+
+        let (store, scope) = f.tenant.live(ours.clone()).await.unwrap();
+        let ids = store
+            .case_ids(scope.clone(), None, 10, case_limits())
+            .await
+            .unwrap();
+        let case = store
+            .case(scope, ids[0].clone(), case_limits())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(case.subject_id, 0);
+        // Another server's data for the same account is untouched.
+        let (store, scope) = f.tenant.live(theirs.clone()).await.unwrap();
+        let ids = store
+            .case_ids(scope.clone(), None, 10, case_limits())
+            .await
+            .unwrap();
+        let case = store
+            .case(scope, ids[0].clone(), case_limits())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(case.subject_id, SUBJECT);
+        for (sql, expected) in [
+            (
+                format!("SELECT COUNT(*) FROM warns WHERE guild_id=10 AND user_id={SUBJECT}"),
+                0,
+            ),
+            (
+                format!("SELECT COUNT(*) FROM warns WHERE guild_id=11 AND user_id={SUBJECT}"),
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM warns WHERE guild_id=10 AND user_id=77 AND moderator_id=0"
+                    .to_owned(),
+                1,
+            ),
+            (
+                format!("SELECT COUNT(*) FROM bans WHERE guild_id=10 AND user_id={SUBJECT}"),
+                1,
+            ),
+            (
+                format!(
+                    "SELECT COUNT(*) FROM bans WHERE guild_id=10 AND user_id={SUBJECT} AND active=1 AND user_name IS NULL AND reason IS NULL"
+                ),
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM bans WHERE guild_id=10 AND user_id=77 AND reason='alt of [removed]'".to_owned(),
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM warns WHERE guild_id=10 AND user_id=78 AND reason='reported by [removed]'".to_owned(),
+                1,
+            ),
+            (
+                format!(
+                    "SELECT COUNT(*) FROM events WHERE guild_id=10 AND (user_id={SUBJECT} OR actor_id={SUBJECT} OR (instr(data,'{SUBJECT}')>0 AND instr(data,'1{SUBJECT}0')=0))"
+                ),
+                0,
+            ),
+            (
+                // Other members' entries stay, with the ID replaced, and a longer
+                // ID that only contains the digits is someone else.
+                "SELECT COUNT(*) FROM events WHERE guild_id=10".to_owned(),
+                4,
+            ),
+            (
+                "SELECT COUNT(*) FROM events WHERE guild_id=10 AND user_id=77 AND json_extract(data,'$.reason')='alt of [removed]'".to_owned(),
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM events WHERE guild_id=10 AND user_id=77 AND json_extract(data,'$.target')='[removed]'".to_owned(),
+                1,
+            ),
+        ] {
+            assert_eq!(core_count(&f, &sql).await, expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_evidence_cleanup_needs_attention_and_a_retry_finishes() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        let (store, scope) = f.tenant.live(ours.clone()).await.unwrap();
+        let case = CaseId::new();
+        store
+            .record_case(
+                scope.clone(),
+                case.clone(),
+                case_data(SUBJECT),
+                case_limits(),
+            )
+            .await
+            .unwrap();
+        let evidence = CaseId::new();
+        store
+            .reserve_case_evidence(
+                scope.clone(),
+                case.clone(),
+                evidence.clone(),
+                EvidenceRequest {
+                    storage_id: CaseId::new(),
+                    bytes: 3,
+                    origin: EvidenceOrigin {
+                        channel_id: 1,
+                        message_id: 2,
+                        attachment_id: 3,
+                    },
+                },
+                evidence_limits(),
+            )
+            .await
+            .unwrap();
+        store
+            .settle_evidence_capture(
+                scope.clone(),
+                case.clone(),
+                evidence.clone(),
+                EvidenceCapture::Stored {
+                    bytes: 3,
+                    sha256: "a".repeat(64),
+                },
+            )
+            .await
+            .unwrap();
+        // A ban whose scheduled unban was already claimed (deadline consumed, still
+        // active) keeps the row the unban dispatch rechecks.
+        f.db.with_conn(|conn| {
+            conn.execute_batch_bounded(
+                &format!(
+                    "INSERT INTO bans(guild_id,user_id,moderator_id,created_at,active,expires_at) VALUES(10,{SUBJECT},{MODERATOR},'now',1,NULL)"
+                ),
+                1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+        let id = confirm(&f, &ours).await;
+        // The fixture has no evidence backend, so the stored file cannot be deleted yet.
+        f.tenant.drive_user_erasures(&|_, _| {}).await.unwrap();
+        let stopped = state(&f, &ours, &id).await;
+        assert_eq!(stopped.state, DeletionState::Attention);
+        assert_eq!(
+            stopped.attention.as_deref(),
+            Some("evidence_cleanup_pending")
+        );
+        assert_eq!(stopped.subject_id, Some(SUBJECT));
+        assert_eq!(stopped.result.cases_redacted, 1);
+
+        // The operator restores cleanup; the handler retries and the request completes.
+        assert!(
+            store
+                .confirm_evidence_deleted(scope.clone(), case.clone(), evidence)
+                .await
+                .unwrap()
+        );
+        assert!(db::pending_user_erasures(&f.db).await.unwrap().is_empty());
+        f.tenant
+            .step_deletion_request(
+                ours.clone(),
+                DeletionOrigin::Guild,
+                id.clone(),
+                DeletionStep::Retry,
+                MODERATOR,
+                2,
+            )
+            .await
+            .unwrap();
+        f.tenant.drive_user_erasures(&|_, _| {}).await.unwrap();
+        let done = state(&f, &ours, &id).await;
+        assert_eq!(done.state, DeletionState::Complete);
+        assert_eq!(done.attempts, 1, "a retry restarts the attempt count");
+        assert_eq!(
+            done.result.cases_redacted, 1,
+            "the retry does not count redactions twice"
+        );
+        assert_eq!(done.result.retained_active_bans, 1);
+        assert_eq!(
+            core_count(
+                &f,
+                &format!(
+                    "SELECT COUNT(*) FROM bans WHERE guild_id=10 AND user_id={SUBJECT} AND active=1"
+                )
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_requests_are_pruned_in_a_guild_with_no_new_requests() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        let (store, scope) = f.tenant.live(ours.clone()).await.unwrap();
+        // Recorded long ago and never confirmed.
+        store
+            .create_deletion_request(
+                scope.clone(),
+                DeletionOrigin::Guild,
+                CaseId::new(),
+                SUBJECT,
+                MODERATOR,
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(
+            f.tenant
+                .prune_user_erasure_requests(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let left = store
+            .deletion_requests(scope, DeletionOrigin::Guild, 0)
+            .await
+            .unwrap();
+        assert!(
+            left.is_empty(),
+            "the expired row and its Discord ID are gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_failing_guild_does_not_stop_retention_in_the_others() {
+        let f = Fixture::new();
+        let mut scopes = Vec::new();
+        for guild in [61, 62] {
+            let enrollment = enroll(&f, guild, 100).await;
+            let (store, scope) = f.tenant.live(enrollment).await.unwrap();
+            store
+                .create_deletion_request(
+                    scope.clone(),
+                    DeletionOrigin::Guild,
+                    CaseId::new(),
+                    SUBJECT,
+                    MODERATOR,
+                    1,
+                )
+                .await
+                .unwrap();
+            scopes.push((store, scope));
+        }
+        // Guild 61 is swept first; its store reports a primary outage after
+        // the membership check succeeds.
+        super::super::user_erasure::PRUNE_OUTAGE_GUILD
+            .store(61, std::sync::atomic::Ordering::Relaxed);
+        let failed = f.tenant.prune_user_erasure_requests(None).await;
+        super::super::user_erasure::PRUNE_OUTAGE_GUILD
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(failed.unwrap(), [61]);
+        let (store, scope) = &scopes[1];
+        let left = store
+            .deletion_requests(scope.clone(), DeletionOrigin::Guild, 0)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "the later guild is still swept");
+    }
+
+    #[tokio::test]
+    async fn an_audit_row_naming_the_requester_twice_counts_once() {
+        let f = Fixture::new();
+        let ours = enroll(&f, 10, 100).await;
+        // The requester acted on another member and is named in the stored data.
+        f.db.with_conn(|conn| {
+            conn.execute_batch_bounded(
+                &format!(
+                    "INSERT INTO events(guild_id,event_type,user_id,actor_id,data,created_at) VALUES(10,'note',79,{SUBJECT},'{{\"by\":\"{SUBJECT}\"}}','now')"
+                ),
+                1024 * 1024,
+            )
+        })
+        .await
+        .unwrap();
+        let id = confirm(&f, &ours).await;
+        f.tenant.drive_user_erasures(&|_, _| {}).await.unwrap();
+        let done = state(&f, &ours, &id).await;
+        assert_eq!(done.state, DeletionState::Complete);
+        assert_eq!(done.result.core_records, 1);
+        assert_eq!(
+            core_count(&f, "SELECT COUNT(*) FROM events WHERE actor_id IS NULL AND json_extract(data,'$.by')='[removed]'").await,
+            1
+        );
+    }
 }

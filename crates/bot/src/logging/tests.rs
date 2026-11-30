@@ -1369,6 +1369,7 @@ async fn member_rejoin_delivers_when_indexed_case_exceeds_read_budget() {
             scope.clone(),
             CaseId::new(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),

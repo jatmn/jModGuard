@@ -66,6 +66,8 @@ pub mod guild_data;
 pub mod guild_stores;
 mod tenant_lifecycle;
 pub use tenant_lifecycle::*;
+mod user_erasure;
+pub use user_erasure::*;
 mod settings;
 pub use settings::*;
 mod control_apply;
@@ -246,6 +248,11 @@ where
 /// True when the pool has already warned about this outage or deferred work during it.
 pub fn is_primary_outage(error: &anyhow::Error) -> bool {
     error.is::<PrimaryBackoff>() || error.is::<PrimaryOutageReported>()
+}
+
+#[cfg(test)]
+pub(crate) fn primary_outage_for_test() -> anyhow::Error {
+    PrimaryBackoff.into()
 }
 
 pub fn is_database_commit_indeterminate(err: &anyhow::Error) -> bool {

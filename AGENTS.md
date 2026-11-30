@@ -111,7 +111,7 @@ entire configuration bundle. Complete tenant isolation and replica coordination 
 The guild-store catalog and `TenantRuntime` now route live isolated tenant data for the
 bot and API; see `docs/TENANT-RUNTIME.md` and `docs/GUILD-STORES.md`. Catalog rows remain
 nonsecret. Credentials stay in process configuration. Never run core migrations/defaults on a guild
-store or adopt a foreign/unmarked schema. `jmodguard-guild-1` is at version 24. Ban recovery uses immutable opaque attempt tags,
+store or adopt a foreign/unmarked schema. `jmodguard-guild-1` is at version 25. Ban recovery uses immutable opaque attempt tags,
 never reason-text equality. Keep tags out of case API JSON and human reasons. Identity,
 placement and membership checks share the data transaction. A successful snapshot check
 never authorizes a later write.
@@ -135,7 +135,9 @@ evidence URLs, expire cases by age or expose removal without its backend permiss
 moderation outcomes now also write guild-store cases; core warn/ban mirrors remain.
 
 Version4 adds owned append-only case history; see `docs/CASE-HISTORY.md`. Preserve original
-facts, stable entry retries and per-case sequence order. Count/byte admission must share the
+facts, stable entry retries and per-case sequence order. Version 25 per-user deletion
+requests (`docs/DELETION-REQUESTS.md`) are the only redaction path: one transaction-scoped
+grant per case or user, keeping action/outcome/time/source, never a standing exception. Count/byte admission must share the
 append transaction; reads page IDs and bound single payloads. Parent removal/closed purge
 must remove owned history atomically without foreign-key PRAGMA reliance. Budgets are trusted
 explicit inputs; no new runtime defaults, permissions or automatic effective-outcome fold.

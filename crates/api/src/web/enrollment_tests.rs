@@ -5043,6 +5043,7 @@ async fn cases_are_isolated_and_deletion_requires_administrator() {
         .record_selected_case(
             left.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: Some(tag.clone()),
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -5133,6 +5134,7 @@ async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
         .record_selected_case(
             enrollment.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -5216,6 +5218,7 @@ async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
         .record_selected_case(
             enrollment.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -5327,6 +5330,7 @@ async fn case_delete_and_retry_ignore_retired_backup_queue() {
         .record_selected_case(
             e,
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::Application {
                     operation_id: CaseId::new(),
@@ -8392,6 +8396,7 @@ async fn case_list_summary_pages_preserve_cursor_and_private_fields() {
                 scope.clone(),
                 id.clone(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit { entry_id: n },
                     action: CaseAction::Ban,
@@ -8449,6 +8454,7 @@ async fn case_list_summary_pages_preserve_cursor_and_private_fields() {
                 scope.clone(),
                 CaseId::try_from(format!("{id:032x}")).unwrap(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit { entry_id: id },
                     action: CaseAction::Ban,
@@ -8501,6 +8507,7 @@ async fn case_history_pages_use_one_history_snapshot() {
             scope.clone(),
             case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::DiscordAudit { entry_id: 1 },
                 action: CaseAction::Ban,
@@ -8524,6 +8531,7 @@ async fn case_history_pages_use_one_history_snapshot() {
         let data = CaseHistoryData {
             actor_id: None,
             recorded_at_ms: stamp,
+            actor_removed: false,
             body: CaseHistoryBody::Note {
                 text: format!("Note {sequence}"),
             },
@@ -8595,6 +8603,7 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
             scope.clone(),
             case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::DiscordAudit { entry_id: 1 },
                 action: CaseAction::Ban,
@@ -8779,6 +8788,7 @@ async fn case_reads_filter_the_list_and_name_known_members() {
             .unwrap();
     }
     let case = |n: i64, action: CaseAction, outcome: CaseOutcome, actor: Option<i64>| CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::DiscordAudit { entry_id: n },
         action,
@@ -8896,6 +8906,7 @@ async fn case_reads_filter_the_list_and_name_known_members() {
             CaseHistoryData {
                 actor_id: Some(moderator),
                 recorded_at_ms: 1,
+                actor_removed: false,
                 body: CaseHistoryBody::Note {
                     text: "Confirmed".into(),
                 },
@@ -9063,6 +9074,7 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
                 scope.clone(),
                 CaseId::try_from(format!("{n:032x}")).unwrap(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit { entry_id: n },
                     action: CaseAction::Ban,
@@ -9489,6 +9501,7 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
                 scope.clone(),
                 CaseId::try_from(format!("{id:032x}")).unwrap(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit { entry_id: id },
                     action,
@@ -9676,6 +9689,7 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
                 scope.clone(),
                 CaseId::try_from(format!("{id:032x}")).unwrap(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit { entry_id: id },
                     action: CaseAction::Ban,
@@ -9805,6 +9819,7 @@ async fn removed_case_list_checks_for_a_row_past_the_maximum_page() {
                 scope.clone(),
                 id.clone(),
                 CaseData {
+                    redacted: Default::default(),
                     ban_attempt_tag: None,
                     source: CaseSource::DiscordAudit {
                         entry_id: i64::from(n),

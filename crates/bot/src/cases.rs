@@ -310,6 +310,7 @@ pub(crate) async fn begin_application_attempt(
         return None;
     }
     let data = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: (action == CaseAction::Ban)
             .then(jmodguard::ban_reason::BanAttemptTag::new),
         source: CaseSource::Application { operation_id },
@@ -475,6 +476,7 @@ pub async fn record(
         return None;
     }
     let data = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source,
         action,
@@ -507,6 +509,7 @@ pub(crate) async fn record_onboarding_kick(
 ) -> Option<CaseId> {
     let enrollment = enrollment?;
     let data = CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: application_source(),
         action: CaseAction::Kick,
@@ -848,6 +851,7 @@ mod tests {
         await_discord_audit(&app, 7, 7, CaseAction::Kick, 10, 99, 77).await;
         let operation_id = CaseId::new();
         let data = CaseData {
+            redacted: Default::default(),
             ban_attempt_tag: None,
             source: CaseSource::Application {
                 operation_id: operation_id.clone(),
@@ -961,6 +965,7 @@ mod tests {
         await_discord_audit(&app, 7, 7, CaseAction::Kick, 10, 99, 77).await;
         let operation_id = CaseId::new();
         let data = CaseData {
+            redacted: Default::default(),
             ban_attempt_tag: None,
             source: CaseSource::Application {
                 operation_id: operation_id.clone(),

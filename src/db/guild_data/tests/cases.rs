@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) fn data(source: i64) -> CaseData {
     CaseData {
+        redacted: Default::default(),
         ban_attempt_tag: None,
         source: CaseSource::DiscordAudit { entry_id: source },
         action: CaseAction::Ban,

@@ -521,6 +521,68 @@ async fn main() -> Result<()> {
     {
         let app = Arc::clone(&app);
         tokio::spawn(async move {
+            let mut poll = IdlePoll::UserErasure.interval(poll_start, Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = shutdown_signal() => break,
+                    _ = poll.tick() => {
+                        if !app.activation.may_record() {
+                            continue;
+                        }
+                        let snapshots = Arc::clone(&app);
+                        let forget = move |guild: i64, author: i64| snapshots.snapshots.forget_author(guild, author);
+                        if let Err(error) = app.tenant.drive_user_erasures(&forget).await
+                            && !db::is_primary_outage(&error)
+                        {
+                            tracing::warn!("deletion requests deferred: {error:#}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        // Retention also applies in guilds that record no new requests. A
+        // separate task so the sweep never delays a confirmed erasure.
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            // Check every five minutes. Sweep every guild an hour after the tick
+            // of the last full sweep; in between, retry only guilds that failed.
+            let mut poll = IdlePoll::UserErasure.interval(poll_start, Duration::from_secs(300));
+            let mut swept_at: Option<tokio::time::Instant> = None;
+            let mut failed: Vec<i64> = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = shutdown_signal() => break,
+                    tick = poll.tick() => {
+                        if !app.activation.may_record() {
+                            continue;
+                        }
+                        let due = swept_at.is_none_or(|at| tick.duration_since(at) >= Duration::from_secs(3600));
+                        if !due && failed.is_empty() {
+                            continue;
+                        }
+                        let retry = (!due).then_some(failed.as_slice());
+                        match app.tenant.prune_user_erasure_requests(retry).await {
+                            Ok(still_failed) => {
+                                if due {
+                                    swept_at = Some(tick);
+                                }
+                                failed = still_failed;
+                            }
+                            Err(error) if db::is_primary_outage(&error) => {}
+                            Err(error) => tracing::warn!("deletion request retention deferred: {error:#}"),
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
             let mut cursor = 0;
             let mut history_cursor = 0;
             let mut poll = IdlePoll::BanRecovery.interval(poll_start, Duration::from_secs(5));

@@ -94,8 +94,8 @@ async fn separate_store_initialization_reopen_and_no_core_tables() {
         let count: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'", (), |r| Ok(r.get(0)?))?;
         assert_eq!(
             count,
-            28,
-            "store contains tenant tables, transient snapshots, member-directory tables, the local write fence, the writer epoch, and server names"
+            30,
+            "store contains tenant tables, transient snapshots, member-directory tables, the local write fence, the writer epoch, server names, deletion requests and erasure grants"
         );
         Ok(())
     }).await.unwrap();
@@ -629,6 +629,8 @@ mod case_history;
 mod case_sources;
 
 mod case_evidence;
+
+mod deletion_requests;
 
 mod member_directory;
 

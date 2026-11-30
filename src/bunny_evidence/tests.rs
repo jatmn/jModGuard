@@ -76,6 +76,7 @@ impl Fixture {
             scope.clone(),
             case.clone(),
             CaseData {
+                redacted: Default::default(),
                 ban_attempt_tag: None,
                 source: CaseSource::DiscordAudit { entry_id: 1 },
                 action: CaseAction::Ban,
