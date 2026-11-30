@@ -945,6 +945,124 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn case_removal_and_evidence_cleanup_need_administrator_not_a_settings_role() {
+        use db::guild_data::{
+            AccessLevel, AccessRole, CaseAction, CaseData, CaseEvidence, CaseLimits, CaseOutcome,
+            CaseSource, RecordCase,
+        };
+        let (bot, path) = writer_bot().await;
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
+        bot.tenant
+            .activate(enrollment.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let recorded = bot
+            .tenant
+            .record_selected_case(
+                enrollment.clone(),
+                CaseData {
+                    redacted: Default::default(),
+                    ban_attempt_tag: None,
+                    source: CaseSource::Application {
+                        operation_id: db::guild_data::CaseId::new(),
+                    },
+                    action: CaseAction::Warning,
+                    outcome: CaseOutcome::Succeeded,
+                    subject_id: 55,
+                    actor_id: Some(7),
+                    occurred_at_ms: 1,
+                    reason: Some("kept".into()),
+                    evidence: CaseEvidence::Unavailable,
+                },
+            )
+            .await
+            .unwrap();
+        let Some(RecordCase::Created(case_id)) = recorded else {
+            panic!("expected a new case, got {recorded:?}");
+        };
+        let (store, live) = bot.tenant.live(enrollment.clone()).await.unwrap();
+        let revision = store.tenant_settings(live.clone()).await.unwrap().revision;
+        store
+            .set_access_roles(
+                live.clone(),
+                &revision,
+                vec![AccessRole {
+                    role_id: 30,
+                    level: AccessLevel::Settings,
+                }],
+            )
+            .await
+            .unwrap();
+        let case_is_live = || {
+            let store = store.clone();
+            let live = live.clone();
+            let case_id = case_id.clone();
+            async move {
+                store
+                    .case(live, case_id, CaseLimits::default())
+                    .await
+                    .unwrap()
+                    .is_some()
+            }
+        };
+        let remove = db::ControlOp::RemoveCase {
+            scope: scope(&enrollment),
+            case_id: case_id.as_str().to_owned(),
+        };
+        let clean = db::ControlOp::CleanupEvidence {
+            scope: scope(&enrollment),
+        };
+
+        // Only a role mapped to settings: configuration edits pass, case work does not.
+        let mut member = actor_member(10, false);
+        member.roles = vec![RoleId::new(30)];
+        let cache = Arc::new(Cache::new());
+        remember_guild(&cache, 10, Some(member));
+        bot.install_discord_cache(Arc::clone(&cache));
+        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
+        let refuses_case_work = || {
+            for op in [&remove, &clean] {
+                let reply = submit(bound, seal(op, 7));
+                assert!(
+                    matches!(&reply, ControlReply::Failed { message, .. } if message == "actor is not allowed"),
+                    "{op:?}: {reply:?}"
+                );
+            }
+        };
+        let reply = submit(bound, seal(&patch(&enrollment, "!settings"), 7));
+        assert!(matches!(reply, ControlReply::Saved { .. }), "{reply:?}");
+        refuses_case_work();
+        assert!(case_is_live().await);
+
+        // Manage Server passes its own gate but not the administrator one.
+        remember_guild(&cache, 10, Some(actor_member(10, true)));
+        let reply = submit(bound, seal(&patch(&enrollment, "!manage"), 7));
+        assert!(matches!(reply, ControlReply::Saved { .. }), "{reply:?}");
+        refuses_case_work();
+        assert!(case_is_live().await);
+
+        remember_guild_with_permissions(
+            &cache,
+            10,
+            Some(actor_member(10, true)),
+            Permissions::ADMINISTRATOR,
+        );
+        let reply = submit(bound, seal(&remove, 7));
+        assert!(
+            matches!(&reply, ControlReply::Saved { body } if body["removed"] == true),
+            "{reply:?}"
+        );
+        assert!(!case_is_live().await);
+        let reply = submit(bound, seal(&clean, 7));
+        assert!(matches!(reply, ControlReply::Saved { .. }), "{reply:?}");
+        drop(bot);
+        cleanup(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn uncached_admin_found_by_lookup_is_allowed() {
         let (bot, path) = writer_bot().await;
         let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
