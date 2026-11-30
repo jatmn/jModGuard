@@ -14593,6 +14593,38 @@ test('Bot Resources hides Bunny costs without config and renders partial provide
   assert.equal(section(), null);
 });
 
+test('Bot Resources labels only incomplete Bunny database projections as partial', async () => {
+  const database = {
+    status: 'partial', configured_resources: 2, partial: true, projection_partial: true,
+    month_to_date_usd: 0, projected_usd: 0, last_updated_secs: RESOURCE_NOW_MS / 1000,
+  };
+  const snapshot = resourceSnapshot({ provider: {
+    status: 'configured', month: '2026-11',
+    database,
+    magic_containers: { status: 'available', configured_resources: 1, projected_usd: 4.75 },
+  } });
+  const h = ownerHarness(async () => response(snapshot));
+  h.app.navigate('resources');
+  await settle();
+  const row = (label) => [...h.nodes.get('#content')
+    .querySelectorAll('[aria-label="Current Bunny costs"] tbody tr')]
+    .find((tr) => tr.querySelector('th').textContent === label);
+  const project = () => row('Database').querySelector('td').textContent;
+
+  assert.equal(project(), '$0.00 (partial)');
+  assert.equal(row('Magic Containers').querySelector('td strong').textContent, '$4.75');
+
+  database.status = 'unavailable';
+  await fire(h.nodes.get('#refresh-resources'), 'click');
+  assert.equal(project(), '$0.00 (partial)');
+  assert.match(textOf(row('Database')), /Not available · last successful figures shown/);
+
+  delete database.projection_partial;
+  database.status = 'partial';
+  await fire(h.nodes.get('#refresh-resources'), 'click');
+  assert.equal(project(), '$0.00');
+});
+
 test('Bot Resources marks unknown Bunny costs in history bars and explains collector failures', async () => {
   let provider = {
     status: 'configured', month: '2026-11',

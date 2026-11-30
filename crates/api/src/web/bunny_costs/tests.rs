@@ -1311,6 +1311,7 @@ fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
                 "status": "partial",
                 "month_to_date_usd": 0.0,
                 "projected_usd": 1.0,
+                "projection_partial": true,
                 "last_updated_secs": now_secs,
                 "partial": true,
             })
@@ -1353,6 +1354,16 @@ fn bunny_database_costs_keep_known_amounts_if_a_configured_feed_lacks_values() {
     assert_eq!(value["database"]["status"], "unavailable");
     assert_eq!(value["database"]["last_updated_secs"], now_secs - 2);
     assert_eq!(value["database"]["month_to_date_usd"], 2.0);
+
+    let guild_today = &mut guild.months.get_mut(&month).unwrap().data;
+    guild_today.month_to_date = None;
+    guild.failed = false;
+    cache.publish(Service::GuildDatabase, &guild);
+    let view = serde_json::to_value(cache.view(now)).unwrap();
+    let database = &view["database"];
+    assert_eq!(database["partial"], true);
+    assert_eq!(database["projected_usd"], 4.0);
+    assert!(database.get("projection_partial").is_none());
 }
 
 #[test]

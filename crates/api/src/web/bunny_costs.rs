@@ -457,6 +457,8 @@ struct Current {
     configured_resources: usize,
     month_to_date_usd: Option<f64>,
     projected_usd: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    projection_partial: bool,
     last_updated_secs: Option<i64>,
     partial: bool,
 }
@@ -468,6 +470,7 @@ impl Default for Current {
             configured_resources: 0,
             month_to_date_usd: None,
             projected_usd: None,
+            projection_partial: false,
             last_updated_secs: None,
             partial: false,
         }
@@ -491,6 +494,12 @@ fn current(feeds: &[&Feed], month: NaiveDate) -> Current {
         .iter()
         .filter_map(|row| row.data.projection)
         .reduce(|a, b| a + b);
+    view.projection_partial = view.projected_usd.is_some()
+        && rows
+            .iter()
+            .filter(|row| row.data.projection.is_some())
+            .count()
+            < feeds.len();
     // A combined estimate is dated by its oldest contributing observation.
     view.last_updated_secs = rows
         .iter()
