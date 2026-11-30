@@ -10360,6 +10360,76 @@ test('Bot servers is an owner-only navigation sub-section', () => {
   assert.equal(nonOwner.app.state.tab, 'dashboard');
 });
 
+test('the Server admins page is available only to the owner', async () => {
+  const calls = [];
+  const owner = ownerHarness(async (url, options) => {
+    calls.push([url, options.method]);
+    return url.endsWith('/pending') ? response({ requests: [] }) : response({ admins: [] });
+  });
+  owner.app.navigate('server-admins');
+  await settle();
+  assert.equal(owner.document.querySelector('#tabs [aria-current="page"]').textContent, 'Server admins');
+  assert.match(owner.document.querySelector('#content').textContent, /No server admins/);
+  assert.deepEqual(calls, [['/api/server-admins', 'POST'], ['/api/server-enrollments/pending', 'POST']]);
+
+  const regular = harness(async (url) => { throw new Error(`unexpected fetch ${url}`); });
+  regular.app.navigate('server-admins');
+  assert.equal(regular.app.state.tab, 'dashboard');
+  assert.equal(regular.document.querySelector('#tabs [data-tab="server-admins"]'), null);
+});
+
+test('the Server admins page uses the reviewed grant and request when updating access', async () => {
+  const userId = '222222222222222222';
+  const grantId = 'a'.repeat(32);
+  const requestId = 'b'.repeat(32);
+  const first = { guild_id: '111111111111111111', guild_name: 'Alpha', status: 'active', request_id: requestId };
+  const second = { guild_id: '333333333333333333', guild_name: 'Beta', status: 'pending', request_id: 'c'.repeat(32) };
+  const admin = { user_id: userId, grant_id: grantId, server_limit: 1, guilds: [first, second] };
+  const unused = { user_id: '444444444444444444', grant_id: 'd'.repeat(32), server_limit: 1, guilds: [] };
+  let admins = [admin, unused];
+  const changes = [];
+  const h = ownerHarness(async (url, options) => {
+    if (url === '/api/server-admins') return response({ admins });
+    if (url === '/api/server-enrollments/pending') return response({ requests: [] });
+    const body = JSON.parse(options.body);
+    changes.push([url, options.method, body]);
+    if (options.method === 'PUT') admin.server_limit = body.server_limit;
+    else if (url.includes('/servers/')) admin.guilds = [second];
+    else admins = [unused];
+    return response(null);
+  });
+  h.app.navigate('server-admins');
+  await settle();
+  const content = () => h.document.querySelector('#content');
+  const row = () => Array.from(content().querySelectorAll('tbody tr')).find(node => node.textContent.includes(userId));
+  assert.match(row().textContent, /Alpha.*Active.*Beta.*Pending approval/);
+  assert.match(content().textContent, /444444444444444444No servers/);
+  const limit = row().querySelector('input[type="number"]');
+  const submit = row().querySelector('[type="submit"]');
+  assert.ok(submit.disabled);
+  limit.value = '-1';
+  await fire(limit, 'input');
+  assert.ok(submit.disabled, 'negative limits cannot be submitted');
+  limit.value = '0';
+  await fire(limit, 'input');
+  assert.ok(!submit.disabled, 'the owner can pause new requests with a zero limit');
+  limit.value = '3';
+  await fire(limit, 'input');
+  assert.ok(!submit.disabled);
+  await fire(row().querySelector('form'), 'submit');
+  assert.equal(row().querySelector('input').value, '3');
+  await fire(row().querySelector('[aria-label="Revoke access to Alpha"]'), 'click');
+  assert.doesNotMatch(row().textContent, /Alpha/);
+  await fire(Array.from(row().querySelectorAll('button')).find(node => node.textContent === 'Revoke grant'), 'click');
+  assert.equal(row(), undefined);
+  assert.match(content().textContent, /444444444444444444/);
+  assert.deepEqual(changes, [
+    [`/api/server-admins/${userId}`, 'PUT', { grant_id: grantId, server_limit: 3 }],
+    [`/api/server-admins/${userId}/servers/${first.guild_id}`, 'DELETE', { grant_id: grantId, request_id: requestId }],
+    [`/api/server-admins/${userId}`, 'DELETE', { grant_id: grantId }],
+  ]);
+});
+
 test('Bot servers directory renders server facts without guild-scoped reads', async () => {
   const calls = [];
   const h = ownerHarness(async url => {
@@ -10656,7 +10726,7 @@ test('workspace access and preview profiles match navigation and available contr
     }
     assert.deepEqual(controls, expectedControls, label);
     if (label === 'Discord admin' || profile === 'administrator') {
-      for (const tab of ['servers', 'resources', 'usage', 'platform-analytics']) {
+      for (const tab of ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics']) {
         h.app.navigate(tab);
         assert.equal(h.app.state.tab, 'dashboard', label);
       }
@@ -10676,7 +10746,7 @@ test('configured bot owner can open the fleet workspace without a server selecti
   await h.app.init();
   await settle();
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'resources', 'usage', 'platform-analytics', 'owner-deletions']);
+    ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions']);
   assert.equal(h.nodes.get('#guild-select'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
@@ -12355,7 +12425,7 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
     dashboard: 'Dashboard', analytics: 'Analytics', cases: 'Cases', bans: 'Bans', members: 'Members',
     actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
     'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
-    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates', servers: 'Bot servers',
+    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates', servers: 'Bot servers', 'server-admins': 'Server admins',
     resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
     'owner-deletions': 'Deletions (all servers)',
   };
@@ -12400,7 +12470,7 @@ test('sidebar groups pages as Overview, Moderation, Automod, Configuration and O
     ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
     ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
     ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Owner', 'servers', 'resources', 'usage', 'platform-analytics', 'owner-deletions'],
+    ['Owner', 'servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions'],
   ]);
   // Dashboard is already selected. Click it last so every button must change the tab.
   for (const tab of groups(owner).flatMap(([, ...tabs]) => tabs).reverse()) {
@@ -13464,7 +13534,7 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.navigate('dashboard');
   const labels = navLabels(owner);
-  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)']);
+  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
   nonOwner.app.navigate('dashboard');

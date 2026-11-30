@@ -48,6 +48,17 @@ pub enum ControlOp {
     GrantServerAdmin {
         user_id: i64,
     },
+    SetServerAdminLimit {
+        user_id: i64,
+        grant_id: String,
+        server_limit: u32,
+    },
+    RevokeServerAdminGuild {
+        user_id: i64,
+        grant_id: String,
+        guild_id: i64,
+        request_id: String,
+    },
     RevokeServerAdmin {
         user_id: i64,
         grant_id: String,
@@ -482,6 +493,8 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
     match op {
         ControlOp::GrantServerAdmin { .. }
         | ControlOp::RevokeServerAdmin { .. }
+        | ControlOp::SetServerAdminLimit { .. }
+        | ControlOp::RevokeServerAdminGuild { .. }
         | ControlOp::ApproveServerEnrollment { .. } => ControlActorNeed::Owner,
         ControlOp::RequestServerEnrollment { user_id, .. } => ControlActorNeed::Identity(*user_id),
         ControlOp::FinishServerEnrollment { guild_id, .. } => {
@@ -926,6 +939,23 @@ async fn apply_control_inner(
     match op {
         ControlOp::GrantServerAdmin { user_id } => {
             Ok(server_admin_reply(grant_server_admin(db, user_id).await?))
+        }
+        ControlOp::SetServerAdminLimit {
+            user_id,
+            grant_id,
+            server_limit,
+        } => {
+            set_server_admin_limit(db, user_id, grant_id, server_limit).await?;
+            saved_null()
+        }
+        ControlOp::RevokeServerAdminGuild {
+            user_id,
+            grant_id,
+            guild_id,
+            request_id,
+        } => {
+            revoke_server_admin_guild(db, user_id, grant_id, guild_id, request_id).await?;
+            saved_null()
         }
         ControlOp::RevokeServerAdmin { user_id, grant_id } => Ok(server_admin_reply(
             revoke_server_admin(db, user_id, grant_id).await?,

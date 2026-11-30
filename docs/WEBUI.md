@@ -292,7 +292,7 @@ permission or owns the server.
 
 New instances need a Discord account configured as `bot.owner_id` (or
 `JMODGUARD_OWNER_ID`) to approve dashboard access for new memberships.
-The configured instance owner can use **Bot servers → Manage server access** to
+The configured instance owner can use **Owner → Server admins** to
 grant a Discord account the ability to request enrollment. Enter the admin's
 Discord user ID. The admin signs in, opens **Server enrollment**, and requests
 a server where they have **Manage Server**. The owner reviews the server and
@@ -310,7 +310,7 @@ where the invite came from. Memberships active at upgrade retain their original
 Discord permission checks. The configured owner can continue enrolling and viewing
 servers without a grant or cap. [Discord bot authorization](https://docs.discord.com/developers/topics/oauth2#bot-authorization-flow)
 
-The owner can revoke a grant from **Manage server access**. Revocation removes
+The owner can revoke a grant from **Server admins**. Revocation removes
 the delegate's WebUI access. The owner can separately remove the bot from
 **Bot servers**. A new grant or a replacement installation needs new approval.
 Global configuration and Updates stay owner-only.
@@ -474,8 +474,18 @@ the workspace then refreshes current configuration. If that refresh fails, use
 | **Settings** | prefix, bot nickname (persisted immediately, then asynchronously applied/cleared on Discord by the bot; transient failures use persisted bounded backoff and permanent failures are shown for operator action; empty / `!setname` with no args / `/setname` without `name` all clear); global prefix (owner only); **copy config from another server** |
 
 The **Owner** sidebar group appears only for the configured bot owner and needs no
-selected server: **Bot servers** (the server directory), **Bot Resources**,
-**Database Usage**, **Platform analytics** and **Deletions (all servers)**. Database Usage shows one card per physical database (core and
+selected server. **Bot servers** lists the bot's servers. **Server admins** shows
+each Discord account with a grant, its pending and approved servers, and its
+enrollment limit. Each assignment uses one slot until the owner revokes it.
+Set the limit to a nonnegative whole number. A limit of zero pauses new
+requests. Changing the limit keeps current assignments in place.
+The configured owner's own enrollment is unlimited. Revoke an individual
+server assignment to free a slot, or revoke the grant to remove all of the
+account's delegated access. Both actions leave the bot and its data in the
+server. A fresh approval can restore access to the current bot membership.
+**Bot Resources**, **Database Usage**, **Platform analytics** and
+**Deletions (all servers)** are also
+available in this group. Database Usage shows one card per physical database (core and
 each guild store): a health badge from its operating state (OK, Pressure, Capture paused,
 Growth stopped, Writes paused, Stale or Unknown), allocated size, share of the 1,000 MB
 limit and distance to the next threshold, a 0–1,000 MB bar with the 700/800/900/1,000 MB

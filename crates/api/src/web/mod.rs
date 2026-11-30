@@ -2094,7 +2094,11 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         )
         .route(
             "/api/server-admins/{user_id}",
-            axum::routing::delete(server_admins::revoke),
+            axum::routing::put(server_admins::set_limit).delete(server_admins::revoke),
+        )
+        .route(
+            "/api/server-admins/{user_id}/servers/{guild_id}",
+            axum::routing::delete(server_admins::revoke_guild),
         )
         .route(
             "/api/server-enrollments",

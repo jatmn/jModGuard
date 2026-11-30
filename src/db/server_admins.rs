@@ -104,24 +104,96 @@ pub async fn revoke_server_admin(db: &Db, user: i64, grant_id: String) -> Result
     .await
 }
 
-pub async fn list_server_admins(db: &Db) -> Result<Vec<ServerAdminGrant>> {
+#[derive(Debug, Serialize)]
+pub struct ManagedServerAdmin {
+    #[serde(flatten)]
+    pub grant: ServerAdminGrant,
+    pub guilds: Vec<ServerEnrollmentRequest>,
+}
+
+// Capture grants, requests, and their live memberships in one primary
+// snapshot, including admins who have no current assignments.
+pub async fn list_server_admins(db: &Db) -> Result<Vec<ManagedServerAdmin>> {
     db.with_conn(|conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let mut stmt = tx.prepare(
-            "SELECT user_id, grant_id, server_limit FROM server_admins ORDER BY user_id",
-        )?;
-        let rows = stmt
-            .query_map((), |row| {
-                Ok(ServerAdminGrant {
-                    user_id: row.get(0)?,
-                    grant_id: row.get(1)?,
-                    server_limit: row.get(2)?,
-                })
-            })?
-            .collect::<std::result::Result<_, _>>()?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT a.user_id, a.grant_id, a.server_limit,
+                        g.guild_id, g.user_id, g.request_id, COALESCE(j.name, g.guild_name),
+                        {ENROLLMENT_STATUS_COLUMNS}
+                 FROM server_admins a
+                 LEFT JOIN server_admin_guilds g
+                   ON a.user_id=g.user_id AND a.grant_id=g.grant_id AND g.disabled=0
+                 LEFT JOIN guild_join_info j ON g.guild_id=j.guild_id
+                 ORDER BY a.user_id, g.guild_id"
+        ))?;
+        let mut admins = std::collections::BTreeMap::new();
+        for result in stmt.query_map((), |row| {
+            let user_id = row.get(0)?;
+            let grant = ServerAdminGrant {
+                user_id,
+                grant_id: row.get(1)?,
+                server_limit: row.get(2)?,
+            };
+            let guild = match row.get::<Option<i64>>(3)? {
+                Some(_) => Some(enrollment_request(row, 3)?),
+                None => None,
+            };
+            Ok((grant, guild))
+        })? {
+            let (grant, guild) = result?;
+            let admin = admins.entry(grant.user_id).or_insert(ManagedServerAdmin {
+                grant,
+                guilds: Vec::new(),
+            });
+            admin.guilds.extend(guild);
+        }
         drop(stmt);
         tx.finish_read()?;
-        Ok(rows)
+        Ok(admins.into_values().collect())
+    })
+    .await
+}
+
+pub(super) async fn set_server_admin_limit(
+    db: &Db,
+    user_id: i64,
+    grant_id: String,
+    server_limit: u32,
+) -> Result<()> {
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        tx.ensure_mutation_receipt()?;
+        let changed = tx.execute_rows(
+            "UPDATE server_admins SET server_limit=?1 WHERE user_id=?2 AND grant_id=?3",
+            params![i64::from(server_limit), user_id, grant_id],
+            1,
+        )?;
+        anyhow::ensure!(changed == 1, ServerAdminError::Changed);
+        tx.commit()
+    })
+    .await
+}
+
+pub(super) async fn revoke_server_admin_guild(
+    db: &Db,
+    user_id: i64,
+    grant_id: String,
+    guild_id: i64,
+    request_id: String,
+) -> Result<()> {
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        tx.ensure_mutation_receipt()?;
+        // Retain the guild fence and match the exact request of the live grant.
+        let changed = tx.execute_rows(
+            "UPDATE server_admin_guilds SET disabled=1
+             WHERE user_id=?1 AND grant_id=?2 AND guild_id=?3 AND request_id=?4 AND disabled=0
+               AND EXISTS (SELECT 1 FROM server_admins WHERE user_id=?1 AND grant_id=?2)",
+            params![user_id, grant_id, guild_id, request_id],
+            1,
+        )?;
+        anyhow::ensure!(changed == 1, ServerAdminError::Changed);
+        tx.commit()
     })
     .await
 }
@@ -147,9 +219,8 @@ pub enum ServerEnrollmentStatus {
     Ended,
 }
 
-const ENROLLMENT_REQUESTS: &str = "
-    SELECT g.guild_id, g.user_id, g.request_id, g.guild_name,
-           g.approved_at_ns IS NOT NULL, g.enrollment_id IS NOT NULL,
+const ENROLLMENT_STATUS_COLUMNS: &str = "
+    g.approved_at_ns IS NOT NULL, g.enrollment_id IS NOT NULL,
            EXISTS(SELECT 1 FROM guild_enrollments e
                   WHERE e.guild_id=g.guild_id AND e.id=g.enrollment_id AND e.active=1),
            g.approved_enrollment_id IS NULL AND NOT EXISTS(
@@ -157,41 +228,47 @@ const ENROLLMENT_REQUESTS: &str = "
                WHERE e.guild_id=g.guild_id AND e.active=1),
            g.approved_enrollment_id IS NOT NULL AND NOT EXISTS(
                SELECT 1 FROM guild_enrollments e
-               WHERE e.guild_id=g.guild_id AND e.id=g.approved_enrollment_id AND e.active=1)
+               WHERE e.guild_id=g.guild_id AND e.id=g.approved_enrollment_id AND e.active=1)";
+
+const LIVE_ENROLLMENT_REQUESTS: &str = "
     FROM server_admin_guilds g
     JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
     WHERE g.disabled=0";
+
+fn enrollment_request(row: &Row, start: i32) -> Result<ServerEnrollmentRequest> {
+    let approved: bool = row.get(start + 4)?;
+    let bound: bool = row.get(start + 5)?;
+    let active: bool = row.get(start + 6)?;
+    let approval_ended: bool = row.get(start + 8)?;
+    let status = if active {
+        ServerEnrollmentStatus::Active
+    } else if bound || approval_ended {
+        ServerEnrollmentStatus::Ended
+    } else if approved {
+        ServerEnrollmentStatus::Approved
+    } else {
+        ServerEnrollmentStatus::Pending
+    };
+    Ok(ServerEnrollmentRequest {
+        guild_id: row.get(start)?,
+        user_id: row.get(start + 1)?,
+        request_id: row.get(start + 2)?,
+        guild_name: row.get(start + 3)?,
+        status,
+        needs_install: row.get(start + 7)?,
+    })
+}
 
 fn read_enrollment_requests(
     conn: &impl SqlExecutor,
     sql: &str,
     args: impl IntoParams + Send,
 ) -> Result<Vec<ServerEnrollmentRequest>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT g.guild_id, g.user_id, g.request_id, g.guild_name, {ENROLLMENT_STATUS_COLUMNS} {sql}"
+    ))?;
     let rows = stmt
-        .query_map(args, |row| {
-            let approved: bool = row.get(4)?;
-            let bound: bool = row.get(5)?;
-            let active: bool = row.get(6)?;
-            let approval_ended: bool = row.get(8)?;
-            let status = if active {
-                ServerEnrollmentStatus::Active
-            } else if bound || approval_ended {
-                ServerEnrollmentStatus::Ended
-            } else if approved {
-                ServerEnrollmentStatus::Approved
-            } else {
-                ServerEnrollmentStatus::Pending
-            };
-            Ok(ServerEnrollmentRequest {
-                guild_id: row.get(0)?,
-                user_id: row.get(1)?,
-                request_id: row.get(2)?,
-                guild_name: row.get(3)?,
-                status,
-                needs_install: row.get(7)?,
-            })
-        })?
+        .query_map(args, |row| enrollment_request(row, 0))?
         .collect::<std::result::Result<_, _>>()?;
     Ok(rows)
 }
@@ -201,7 +278,7 @@ pub async fn pending_server_enrollments(db: &Db) -> Result<Vec<ServerEnrollmentR
         let tx = conn.transaction_primary_snapshot()?;
         let rows = read_enrollment_requests(
             &tx,
-            &format!("{ENROLLMENT_REQUESTS} AND g.approved_at_ns IS NULL ORDER BY g.guild_id"),
+            &format!("{LIVE_ENROLLMENT_REQUESTS} AND g.approved_at_ns IS NULL ORDER BY g.guild_id"),
             (),
         )?;
         tx.finish_read()?;
@@ -232,7 +309,7 @@ pub async fn server_admin_enrollments(
             .ok_or(ServerAdminError::GrantRequired)?;
         let requests = read_enrollment_requests(
             &tx,
-            &format!("{ENROLLMENT_REQUESTS} AND g.user_id=?1 ORDER BY g.guild_id"),
+            &format!("{LIVE_ENROLLMENT_REQUESTS} AND g.user_id=?1 ORDER BY g.guild_id"),
             params![user],
         )?;
         tx.finish_read()?;

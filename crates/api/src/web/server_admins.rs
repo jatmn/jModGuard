@@ -285,3 +285,58 @@ pub async fn finish(
     )
     .await
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLimitBody {
+    grant_id: String,
+    server_limit: u32,
+}
+
+pub(super) async fn set_limit(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(user_id): Path<u64>,
+    Json(body): Json<SetLimitBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = owner_manage_grants(&app, &session, &headers).await?;
+    commit(
+        &app,
+        actor,
+        ControlOp::SetServerAdminLimit {
+            user_id: id(user_id)?,
+            grant_id: revision(body.grant_id)?,
+            server_limit: body.server_limit,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeGuildBody {
+    grant_id: String,
+    request_id: String,
+}
+
+pub(super) async fn revoke_guild(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((user_id, guild_id)): Path<(u64, u64)>,
+    Json(body): Json<RevokeGuildBody>,
+) -> ApiResult<Json<Value>> {
+    let actor = owner_manage_grants(&app, &session, &headers).await?;
+    commit(
+        &app,
+        actor,
+        ControlOp::RevokeServerAdminGuild {
+            user_id: id(user_id)?,
+            grant_id: revision(body.grant_id)?,
+            guild_id: id(guild_id)?,
+            request_id: revision(body.request_id)?,
+        },
+    )
+    .await
+}
