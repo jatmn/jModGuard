@@ -4,6 +4,37 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.3](https://github.com/jatmn/jModGuard/compare/v0.2.2...v0.2.3) (2026-11-30)
+
+
+### Features
+
+* **api:** let moderators and the bot owner handle deletion requests ([#1072](https://github.com/jatmn/jModGuard/issues/1072)) ([0649251](https://github.com/jatmn/jModGuard/commit/06492513d459dbc61477ebc3174e7845e52e1e7a)), closes [#1060](https://github.com/jatmn/jModGuard/issues/1060)
+* **commands:** let server admins allow roles to use a command ([#1095](https://github.com/jatmn/jModGuard/issues/1095)) ([f5727ed](https://github.com/jatmn/jModGuard/commit/f5727ededc1a78f8290c778c195697161bf4811d))
+* **db:** store deletion requests and redact one account's data in a server ([#1067](https://github.com/jatmn/jModGuard/issues/1067)) ([9f0c16b](https://github.com/jatmn/jModGuard/commit/9f0c16b21af0ec42e9f481d7d8eb7ccbe52f4da0))
+* **webui:** backfill historical Bunny CPU without losing daily usage ([#1082](https://github.com/jatmn/jModGuard/issues/1082)) ([789587b](https://github.com/jatmn/jModGuard/commit/789587b83732b0253ca78902c72b9f0e07d91395))
+* **webui:** delegate enrollment approvals to system admins ([#1086](https://github.com/jatmn/jModGuard/issues/1086)) ([a07dfa7](https://github.com/jatmn/jModGuard/commit/a07dfa7ea90599bd7d16c061c021febd2bd0bf50))
+* **webui:** grant scoped server enrollment access ([#1075](https://github.com/jatmn/jModGuard/issues/1075)) ([af9f184](https://github.com/jatmn/jModGuard/commit/af9f18452d8fd6323609a3557c739bf7a1197976))
+* **webui:** let the owner enroll additional servers ([#1074](https://github.com/jatmn/jModGuard/issues/1074)) ([e23b31c](https://github.com/jatmn/jModGuard/commit/e23b31c7b1a608c61d0a79c6177e630e4ae2dd17))
+* **webui:** manage server admin access and enrollment limits ([#1083](https://github.com/jatmn/jModGuard/issues/1083)) ([0407989](https://github.com/jatmn/jModGuard/commit/040798924ade77e52f078fa1884c750415b30704))
+* **webui:** show CDN pull zone usage and cost on Bot Resources ([#1064](https://github.com/jatmn/jModGuard/issues/1064)) ([9e8b24d](https://github.com/jatmn/jModGuard/commit/9e8b24d28ce1a814e7f7158f08a637aa7a144d9a))
+
+
+### Bug Fixes
+
+* **automod:** poll the primary config version before media-preset dispatch ([#1091](https://github.com/jatmn/jModGuard/issues/1091)) ([2e53d56](https://github.com/jatmn/jModGuard/commit/2e53d561acce8b11a2911cae31ff11f3f6436c82)), closes [#1054](https://github.com/jatmn/jModGuard/issues/1054)
+* **automod:** refresh rule scope and version before stale actions ([#1084](https://github.com/jatmn/jModGuard/issues/1084)) ([8931562](https://github.com/jatmn/jModGuard/commit/8931562e72359212b9979e7db8201713b44f6c65))
+* **bot:** apply the moderator role hierarchy to ban, kick and timeout commands ([#1094](https://github.com/jatmn/jModGuard/issues/1094)) ([da6aee6](https://github.com/jatmn/jModGuard/commit/da6aee6fe60ab87b6139f800e98ec5da68cff153)), closes [#741](https://github.com/jatmn/jModGuard/issues/741)
+* **db:** bound advised promotion checkout by its write deadline ([#1085](https://github.com/jatmn/jModGuard/issues/1085)) ([4e5863c](https://github.com/jatmn/jModGuard/commit/4e5863c2678c5b9c26e7d88bcdf509eb7f6a2cfc))
+* **webui:** distinguish Bot Resources history preparation failures ([#1080](https://github.com/jatmn/jModGuard/issues/1080)) ([a35786f](https://github.com/jatmn/jModGuard/commit/a35786f3a3ab5680dd9362b1a6ffcece33a1f08a))
+* **webui:** keep Bunny cost history across resource ID changes ([#1090](https://github.com/jatmn/jModGuard/issues/1090)) ([b8f42b7](https://github.com/jatmn/jModGuard/commit/b8f42b752a44784e88d5f88cca8cc44efb366bb3)), closes [#1045](https://github.com/jatmn/jModGuard/issues/1045)
+* **webui:** report partial Bunny costs and collector availability ([#1081](https://github.com/jatmn/jModGuard/issues/1081)) ([8e37d07](https://github.com/jatmn/jModGuard/commit/8e37d0710d78447c6348b2feaab1d513e290d1de))
+
+
+### Performance Improvements
+
+* **bot:** skip gateway audit reads when attribution cannot claim ([#1077](https://github.com/jatmn/jModGuard/issues/1077)) ([add915b](https://github.com/jatmn/jModGuard/commit/add915b387bda6cf1c564c21ee8e127a6b67e914))
+
 ## [0.2.2](https://github.com/jatmn/jModGuard/compare/v0.2.1...v0.2.2) (2026-11-28)
 
 
