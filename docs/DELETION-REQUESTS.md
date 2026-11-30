@@ -60,9 +60,11 @@ For the requester's Discord ID in one membership:
   with private attachments from those messages. Mentions of their ID (`<@ID>`,
   `<@!ID>` or the bare ID) in reasons, excerpts and history are replaced with
   `[removed]`. A history entry they wrote keeps its text and loses its actor.
-- **Core moderation records** for the server: their warnings, ban list rows and
-  audit log entries are deleted, and audit log entries that name their ID in
-  stored data are deleted. Where they were the moderator, the moderator ID and
+- **Core moderation records** for the server: their warnings, inactive ban list
+  rows and audit log entries are deleted. Audit log entries about other members
+  that name their ID keep the entry with the ID replaced by `[removed]`, so the
+  other member's ban-reason history stays consistent; these are handled 200 per
+  transaction. Where they were the moderator, the moderator ID and
   name are cleared. Mentions of their ID in other members' warning and ban
   reasons are replaced with `[removed]`. An active ban keeps the Discord ID,
   without names or reason, so an unban from the dashboard or a scheduled unban,

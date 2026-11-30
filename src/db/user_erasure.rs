@@ -19,28 +19,93 @@ pub struct CoreErasurePreview {
     pub active_bans: u64,
 }
 
-/// Audit log rows in this guild whose stored data names the subject's ID:
-/// as a JSON string or number, a mention, or a bare ID inside a reason. A longer
-/// ID that merely contains the digits does not match.
-fn event_mentions(conn: &impl SqlExecutor, guild: i64, subject: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT id,data FROM events WHERE guild_id=?1 AND user_id IS NOT ?2
-           AND instr(COALESCE(data,''),?3)>0",
-    )?;
-    let rows = stmt.query_map(params![guild, subject, subject.to_string()], |r| {
-        Ok((r.get::<i64>(0)?, r.get::<Option<String>>(1)?))
-    })?;
-    let mut ids = Vec::new();
-    for row in rows {
-        let (id, data) = row?;
-        if data
-            .as_deref()
-            .is_some_and(|data| super::guild_data::redact_mentions(data, subject).is_some())
-        {
-            ids.push(id);
+/// Audit log rows about other members handled per transaction.
+pub const EVENT_REDACTION_BATCH: i64 = 200;
+
+/// Replace the subject's ID in stored audit data: JSON strings by digit
+/// boundary, and a JSON number equal to the ID. Other fields are unchanged.
+fn redact_event_data(data: &str, subject: i64) -> Option<String> {
+    fn walk(value: &mut serde_json::Value, subject: i64) -> bool {
+        match value {
+            serde_json::Value::String(text) => {
+                match super::guild_data::redact_mentions(text, subject) {
+                    Some(redacted) => {
+                        *text = redacted;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            serde_json::Value::Number(number) if number.as_i64() == Some(subject) => {
+                *value = serde_json::Value::String("[removed]".into());
+                true
+            }
+            // Visit every field; a short-circuiting `any` would skip some.
+            serde_json::Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= walk(item, subject);
+                }
+                changed
+            }
+            serde_json::Value::Object(fields) => {
+                let mut changed = false;
+                for item in fields.values_mut() {
+                    changed |= walk(item, subject);
+                }
+                changed
+            }
+            _ => false,
         }
     }
-    Ok(ids)
+    match serde_json::from_str::<serde_json::Value>(data) {
+        Ok(mut value) => walk(&mut value, subject).then(|| value.to_string()),
+        Err(_) => super::guild_data::redact_mentions(data, subject),
+    }
+}
+
+/// An audit row ID, its actor and its redacted data.
+type EventRedaction = (i64, i64, String);
+
+/// Audit log rows about other members, after `after`, whose stored data names
+/// the subject, with their redacted data. Returns the page and the cursor of
+/// its last scanned row. A longer ID that merely contains the digits does not match.
+fn event_mentions(
+    conn: &impl SqlExecutor,
+    guild: i64,
+    subject: i64,
+    after: i64,
+    limit: i64,
+) -> Result<(Vec<EventRedaction>, Option<i64>)> {
+    let mut stmt = conn.prepare(
+        "SELECT id,actor_id,data FROM events WHERE guild_id=?1 AND user_id IS NOT ?2 AND id>?4
+           AND instr(COALESCE(data,''),?3)>0 ORDER BY id LIMIT ?5",
+    )?;
+    let rows = stmt.query_map(
+        params![guild, subject, subject.to_string(), after, limit],
+        |r| {
+            Ok((
+                r.get::<i64>(0)?,
+                r.get::<Option<i64>>(1)?,
+                r.get::<Option<String>>(2)?,
+            ))
+        },
+    )?;
+    let mut matches = Vec::new();
+    let mut scanned = 0;
+    let mut last = None;
+    for row in rows {
+        let (id, actor, data) = row?;
+        scanned += 1;
+        last = Some(id);
+        if let Some(redacted) = data
+            .as_deref()
+            .and_then(|data| redact_event_data(data, subject))
+        {
+            matches.push((id, actor.unwrap_or(0), redacted));
+        }
+    }
+    Ok((matches, last.filter(|_| scanned == limit)))
 }
 
 /// Reasons on other members' warnings and bans that mention the subject, with
@@ -100,7 +165,12 @@ fn core_counts(conn: &impl SqlExecutor, guild: i64, subject: i64) -> Result<Core
         )? + mentioned("bans"),
         audit_log_entries: count(
             "SELECT COUNT(*) FROM events WHERE guild_id=?1 AND (user_id=?2 OR actor_id=?2)",
-        )? + event_mentions(conn, guild, subject)?.len() as u64,
+        )? + event_mentions(conn, guild, subject, 0, i64::MAX)?
+            .0
+            .iter()
+            // A row the actor count already includes is one row, not two.
+            .filter(|(_, actor, _)| *actor != subject)
+            .count() as u64,
         active_bans: count(
             "SELECT COUNT(*) FROM bans WHERE guild_id=?1 AND user_id=?2 AND active=1",
         )?,
@@ -157,7 +227,6 @@ pub async fn erase_user_core_records(
             return Ok(retained);
         }
         let mentions = reason_mentions(&tx, guild, subject)?;
-        let events = event_mentions(&tx, guild, subject)?;
         tx.ensure_mutation_receipt()?;
         let delete = |table: &str, predicate: &str| -> Result<usize> {
             let rows: i64 = tx.query_row(
@@ -177,13 +246,6 @@ pub async fn erase_user_core_records(
         let mut records = delete("warns", "guild_id=?1 AND user_id=?2")?;
         records += delete("bans", "guild_id=?1 AND user_id=?2 AND active=0")?;
         records += delete("events", "guild_id=?1 AND user_id=?2")?;
-        for id in events {
-            records += tx.execute_rows(
-                "DELETE FROM events WHERE guild_id=?1 AND id=?2",
-                params![guild, id],
-                1,
-            )?;
-        }
         records += tx.execute_matching(
             "UPDATE warns SET moderator_id=0 WHERE guild_id=?1 AND moderator_id=?2",
             params![guild, subject],
@@ -225,6 +287,41 @@ pub async fn erase_user_core_records(
             core_records: records as u64,
             ..retained
         })
+    })
+    .await
+}
+
+/// Replace the subject's ID in one page of other members' audit log rows after
+/// `after`, keeping each row so their history stays consistent. Returns the
+/// number changed and the cursor for the next page, if any.
+pub async fn redact_user_core_events(
+    db: &Db,
+    enrollment: GuildEnrollment,
+    subject: i64,
+    after: i64,
+) -> Result<(u64, Option<i64>)> {
+    anyhow::ensure!(subject > 0, "invalid deletion subject");
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        refuse_fenced_write(&tx, enrollment.guild_id)?;
+        super::enrollments::verify_enrollment_conn(&tx, &enrollment)?;
+        let guild = enrollment.guild_id;
+        let (rows, next) = event_mentions(&tx, guild, subject, after, EVENT_REDACTION_BATCH)?;
+        if rows.is_empty() {
+            tx.finish_read()?;
+            return Ok((0, next));
+        }
+        tx.ensure_mutation_receipt()?;
+        let mut changed = 0;
+        for (id, _, data) in rows {
+            changed += tx.execute_rows(
+                "UPDATE events SET data=?3 WHERE guild_id=?1 AND id=?2",
+                params![guild, id, data],
+                1,
+            )? as u64;
+        }
+        tx.commit()?;
+        Ok((changed, next))
     })
     .await
 }

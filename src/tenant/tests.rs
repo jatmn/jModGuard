@@ -3030,9 +3030,18 @@ mod user_erasure {
                 0,
             ),
             (
-                // A longer ID that only contains the digits is someone else.
+                // Other members' entries stay, with the ID replaced, and a longer
+                // ID that only contains the digits is someone else.
                 "SELECT COUNT(*) FROM events WHERE guild_id=10".to_owned(),
-                2,
+                4,
+            ),
+            (
+                "SELECT COUNT(*) FROM events WHERE guild_id=10 AND user_id=77 AND json_extract(data,'$.reason')='alt of [removed]'".to_owned(),
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM events WHERE guild_id=10 AND user_id=77 AND json_extract(data,'$.target')='[removed]'".to_owned(),
+                1,
             ),
         ] {
             assert_eq!(core_count(&f, &sql).await, expected, "{sql}");

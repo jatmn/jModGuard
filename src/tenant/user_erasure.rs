@@ -256,7 +256,15 @@ impl TenantRuntime {
             );
             return Ok(Attempt::Attention(ErasureAttention::EvidenceCleanupPending));
         }
-        let core = db::erase_user_core_records(&self.core, enrollment.clone(), subject).await?;
+        let mut core = db::erase_user_core_records(&self.core, enrollment.clone(), subject).await?;
+        let mut after = 0;
+        loop {
+            let (changed, next) =
+                db::redact_user_core_events(&self.core, enrollment.clone(), subject, after).await?;
+            core.core_records += changed;
+            let Some(next) = next else { break };
+            after = next;
+        }
         if core != Default::default() {
             store
                 .add_deletion_counts(scope.clone(), id.clone(), subject, core, now_ms())
