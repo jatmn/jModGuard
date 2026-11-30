@@ -93,6 +93,7 @@ pub async fn revoke_server_admin(db: &Db, user: i64, grant_id: String) -> Result
         };
         anyhow::ensure!(current == grant_id, ServerAdminError::Changed);
         tx.ensure_mutation_receipt()?;
+        revoke_server_admin_actions(&tx, user, &grant_id)?;
         tx.execute_rows(
             "DELETE FROM server_admins WHERE user_id=?1 AND grant_id=?2",
             params![user, grant_id],
@@ -102,6 +103,25 @@ pub async fn revoke_server_admin(db: &Db, user: i64, grant_id: String) -> Result
         Ok(true)
     })
     .await
+}
+
+fn revoke_server_admin_actions(tx: &impl BoundedWrites, user: i64, grant_id: &str) -> Result<()> {
+    // Retire undispatched work with the grant. A running action may already
+    // have reached Discord; its final dispatch fence requires running, while
+    // its existing completion path can still record a late known result.
+    tx.execute_matching(
+        "UPDATE bot_actions
+         SET state=CASE WHEN state='running' THEN 'uncertain' ELSE 'cancelled' END,
+             outcome=CASE WHEN state='running' THEN NULL ELSE 'permission_revoked' END,
+             finished_at=CASE WHEN state='running' THEN finished_at ELSE unixepoch() END
+         WHERE actor_id=?1 AND state IN ('pending','claimed','running')
+           AND (guild_id, enrollment_id) IN (
+               SELECT guild_id, enrollment_id FROM server_admin_guilds
+               WHERE user_id=?1 AND grant_id=?2 AND disabled=0 AND enrollment_id IS NOT NULL
+           )",
+        params![user, grant_id],
+    )?;
+    Ok(())
 }
 
 pub async fn list_server_admins(db: &Db) -> Result<Vec<ServerAdminGrant>> {
