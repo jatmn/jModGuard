@@ -5926,6 +5926,7 @@ for (const [name, input, selector, expected] of [
   ['heading 2', '## Two', 'h2', 'Two'],
   ['heading 3', '### Three', 'h3', 'Three'],
   ['subtext', '-# Small **note**', 'small strong', 'note'],
+  ['subtext links', '-# [Docs](https://example.test)', 'small a[href="https://example.test"]', 'Docs'],
   ['single-line quotes', '> **quoted**\n> second\nafter', 'blockquote strong', 'quoted'],
   ['multiline quotes', '>>> first\nsecond\n**third**', 'blockquote strong', 'third'],
   ['bullet lists', '- first\n* **second**', 'ul > li strong', 'second'],

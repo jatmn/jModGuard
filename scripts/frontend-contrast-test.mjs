@@ -249,6 +249,10 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     };
     const tip = rule(".info-tip-text");
     const trigger = rule(".info-tip-trigger");
+    const preview = rule(".template-preview .discord-markdown");
+    const subtext = rule(".template-preview .discord-markdown small");
+    assert.equal(Number(declaration(subtext, "opacity") ?? 1), 1,
+      "template subtext must not fade the links inside it");
     const pairs = [
       ["tooltip text", color(tip, "color"), color(tip, "background")],
       ["tooltip trigger", color(trigger, "color"), colors["--panel"]],
@@ -260,8 +264,8 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       ["setup note", color(rule(".setup-note"), "color"), colors["--panel"]],
       ["field help", color(rule(".field-help"), "color"), colors["--panel"]],
       ["analytics note", color(rule(".dashboard-note p"), "color"), color(rule(".dashboard-note"), "background")],
-      ["template preview link", color(rule(".template-preview .discord-markdown a"), "color"),
-        color(rule(".template-preview .discord-markdown"), "background")],
+      ["template preview link", color(rule(".template-preview .discord-markdown a"), "color"), color(preview, "background")],
+      ["template preview subtext", color(subtext, "color"), color(preview, "background")],
       ["sidebar labels", colors["--side-muted"], colors["--sidebar"]],
       ["active navigation", colors["--selected-text"], colors["--selected"]],
     ];
