@@ -793,7 +793,7 @@ function TabServerEnrollment() {
       state.me?.role_scope_missing && h("p", { role: "status" },
         "Sign out and sign in again so jModGuard can check your server roles."),
       hiddenReservations > 0 && h("p", { role: "status" },
-        "A request for a server you can no longer manage still uses an enrollment slot. Ask a system admin to release it."),
+        "A reservation for a server you can no longer manage still uses an enrollment slot. Ask the instance owner to release it."),
       application && h("p", { role: "status" }, application.denied
         ? "Your server admin request was denied."
         : "Your server admin request is awaiting approval."),
