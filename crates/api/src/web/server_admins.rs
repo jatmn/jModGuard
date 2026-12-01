@@ -159,11 +159,9 @@ pub async fn pending(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<db::ServerEnrollmentReviewQueue>> {
     enrollment_approver(&app, &session, &headers).await?;
-    Ok(Json(
-        json!({"requests": db::pending_server_enrollments(&app.db).await?}),
-    ))
+    Ok(Json(db::server_enrollment_review_queue(&app.db).await?))
 }
 
 pub async fn approve(
@@ -185,6 +183,55 @@ pub async fn approve(
     .await
 }
 
+pub async fn deny(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(guild_id): Path<u64>,
+    Json(body): Json<RequestRevision>,
+) -> ApiResult<Json<Value>> {
+    let actor = enrollment_approver(&app, &session, &headers).await?;
+    commit(
+        &app,
+        actor,
+        ControlOp::DenyServerEnrollment {
+            guild_id: id(guild_id)?,
+            request_id: revision(body.request_id)?,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminReview {
+    Approve,
+    Deny,
+}
+
+pub async fn review_admin_request(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path((user, decision)): Path<(u64, AdminReview)>,
+    Json(body): Json<RequestRevision>,
+) -> ApiResult<Json<Value>> {
+    let actor = enrollment_approver(&app, &session, &headers).await?;
+    let user_id = id(user)?;
+    let request_id = revision(body.request_id)?;
+    let op = match decision {
+        AdminReview::Approve => ControlOp::ApproveServerAdminRequest {
+            user_id,
+            request_id,
+        },
+        AdminReview::Deny => ControlOp::DenyServerAdminRequest {
+            user_id,
+            request_id,
+        },
+    };
+    commit(&app, actor, op).await
+}
+
 pub async fn enrollments(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -193,17 +240,46 @@ pub async fn enrollments(
     check_origin(&app, &headers)?;
     let auth = require_auth(&app, &session).await?;
     let user = id(auth.discord_user_id())?;
-    let (grant, requests) = db::server_admin_enrollments(&app.db, user).await?;
+    let db::ServerEnrollmentProfile {
+        grant,
+        admin_request,
+        mut requests,
+        denied_requests,
+    } = db::server_enrollment_profile(&app.db, user).await?;
     let managed = auth.manageable_guilds();
-    let available = db::server_enrollment_candidates(
-        &app.db,
-        user,
-        managed
-            .iter()
-            .filter_map(|guild| guild.id.parse::<i64>().ok().filter(|id| *id > 0))
-            .collect(),
-    )
-    .await?;
+    let managed_by_id: std::collections::HashMap<i64, _> = managed
+        .iter()
+        .filter_map(|guild| {
+            guild
+                .id
+                .parse()
+                .ok()
+                .filter(|id| *id > 0)
+                .map(|id| (id, *guild))
+        })
+        .collect();
+    let total_reservations = requests.len();
+    requests.retain(|request| managed_by_id.contains_key(&request.guild_id));
+    let unavailable_reservations = total_reservations - requests.len();
+    requests.extend(
+        denied_requests
+            .into_iter()
+            .filter_map(|(guild_id, request_id)| {
+                let guild = managed_by_id.get(&guild_id)?;
+                Some(db::ServerEnrollmentRequest {
+                    guild_id,
+                    user_id: user,
+                    request_id,
+                    guild_name: guild.name.clone(),
+                    status: db::ServerEnrollmentStatus::Denied,
+                    needs_install: false,
+                    needs_admin_approval: false,
+                })
+            }),
+    );
+    let available =
+        db::server_enrollment_candidates(&app.db, user, managed_by_id.keys().copied().collect())
+            .await?;
     let guilds = managed
         .into_iter()
         .filter(|guild| {
@@ -214,9 +290,13 @@ pub async fn enrollments(
         })
         .map(|guild| json!({"id": guild.id, "name": guild.name}))
         .collect::<Vec<_>>();
-    Ok(Json(
-        json!({"grant": grant, "requests": requests, "guilds": guilds}),
-    ))
+    Ok(Json(json!({
+        "grant": grant,
+        "admin_request": admin_request.map(|request| json!({"denied": request.denied})),
+        "requests": requests,
+        "unavailable_reservations": unavailable_reservations,
+        "guilds": guilds,
+    })))
 }
 
 async fn guild_actor(
@@ -236,25 +316,35 @@ async fn guild_actor(
     Ok((id(auth.discord_user_id())?, selected.name.clone()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentSubmission {
+    grant_id: Option<String>,
+}
+
 pub async fn request(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
-    Json(body): Json<GrantRevision>,
+    Json(body): Json<EnrollmentSubmission>,
 ) -> ApiResult<Json<Value>> {
     let (user_id, guild_name) = guild_actor(&app, &session, &headers, guild_id).await?;
-    commit(
-        &app,
-        user_id,
-        ControlOp::RequestServerEnrollment {
+    let guild_id = id(guild_id)?;
+    let op = match body.grant_id {
+        Some(grant_id) => ControlOp::RequestServerEnrollment {
             user_id,
-            guild_id: id(guild_id)?,
-            grant_id: revision(body.grant_id)?,
+            guild_id,
+            grant_id: revision(grant_id)?,
             guild_name,
         },
-    )
-    .await
+        None => ControlOp::ApplyForServerEnrollment {
+            user_id,
+            guild_id,
+            guild_name,
+        },
+    };
+    commit(&app, user_id, op).await
 }
 
 pub async fn install(

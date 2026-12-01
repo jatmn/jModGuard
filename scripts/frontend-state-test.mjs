@@ -11793,7 +11793,11 @@ test('Audit Log restores list links and resets the cursor when filters, size, se
   const latest = () => requests.at(-1);
   assert.equal(root.querySelector('[aria-label="Filter the audit log"]') !== null, true, 'shared list controls');
   assert.deepEqual([...size().options].map(option => option.textContent), ['50', '100', '250', '500', '1000', 'All']);
-  assert.deepEqual([...type.options].map(option => option.value), ['', 'member_ban', 'member_kick', 'ban_reason_edit', 'command_enabled']);
+  assert.deepEqual([...type.options].map(option => option.value), [
+    '', 'member_ban', 'member_kick', 'ban_reason_edit', 'command_enabled',
+    'server_admin_requested', 'server_admin_approved', 'server_admin_denied',
+    'server_enrollment_requested', 'server_enrollment_approved', 'server_enrollment_denied',
+  ]);
   assert.equal(user.placeholder, 'Name or ID');
   assert.equal(actor.placeholder, 'Name or ID');
   assert.equal(root.querySelectorAll('input[type="date"]').length, 2);
@@ -11943,6 +11947,12 @@ const AUDIT_SAMPLES = {
   system: [{ message: 'Bot restarted' }, /^System event · Bot restarted$/],
   ban_reason_edit: [{ previous_reason: null, reason: 'Spam' }, /^Ban reason changed from “No reason given” to “Spam”$/],
   command_enabled: [{ command: 'ban', scope: 'guild', previous_enabled: true, enabled: false }, /^Command ban turned off · for this server$/],
+  server_admin_requested: [{}, /^Requested server admin access$/],
+  server_admin_approved: [{}, /^Server admin request approved$/],
+  server_admin_denied: [{}, /^Server admin request denied$/],
+  server_enrollment_requested: [{}, /^Requested server enrollment$/],
+  server_enrollment_approved: [{}, /^Server enrollment request approved$/],
+  server_enrollment_denied: [{}, /^Server enrollment request denied$/],
 };
 
 async function auditDetailsView(rows, { owner = false, names = {} } = {}) {
@@ -11968,7 +11978,7 @@ const auditRow = (id, eventType, data, extra = {}) => ({
 
 test('Audit Log Details summarize every event type without internal fields', async () => {
   assert.ok(SERVER_EVENT_TYPES.length >= 14, 'read the server event types');
-  const types = [...new Set([...SERVER_EVENT_TYPES, 'ban_reason_edit', 'command_enabled'])];
+  const types = [...new Set([...SERVER_EVENT_TYPES, ...Object.keys(AUDIT_SAMPLES)])];
   for (const type of types) assert.ok(Object.hasOwn(AUDIT_SAMPLES, type), `sample for ${type}`);
   const rows = types.map((type, i) => auditRow(i + 1, type, { ...AUDIT_INTERNAL, ...AUDIT_SAMPLES[type][0] }));
   const { details } = await auditDetailsView(rows);
@@ -14584,7 +14594,7 @@ test('a granted admin can request enrollment before they have a workspace', asyn
   await h.app.init();
   await settle();
   const content = h.nodes.get('#content');
-  assert.equal(content.querySelector('h2').textContent, 'Server enrollment');
+  assert.equal(content.querySelector('h2').textContent, 'Your servers');
   assert.equal(h.nodes.get('#tabs [data-tab="servers"]'), null);
   const select = content.querySelector('select');
   select.value = guild.id;
@@ -14592,6 +14602,108 @@ test('a granted admin can request enrollment before they have a workspace', asyn
   await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
   assert.match(content.textContent, /Delegate community.*Awaiting approval/);
   assert.doesNotMatch(content.textContent, /Install in Discord/);
+});
+
+test('Your servers asks for both approvals only after a new applicant submits', async () => {
+  const guild = { id: '9007199254740995', name: 'Starting community', access: 'manage', enrolled: false };
+  const mutations = [];
+  let submitted = false;
+  const h = harness(async (url, options) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [guild], can_request_server_enrollment: true,
+    });
+    if (url === '/api/server-enrollments') return response({
+      grant: null, guilds: [guild], admin_request: submitted ? { denied: false } : null,
+      requests: submitted ? [{
+        guild_id: guild.id, guild_name: guild.name, request_id: 'server-request', status: 'pending',
+        needs_admin_approval: true,
+      }] : [],
+    });
+    if (url === `/api/server-enrollments/${guild.id}/request`) {
+      mutations.push(JSON.parse(options.body));
+      submitted = true;
+      return response({ changed: true });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Your servers');
+  assert.equal(h.document.querySelector('#tabs [data-tab="dashboard"]'), null);
+  assert.deepEqual(mutations, []);
+  const select = content.querySelector('select');
+  select.value = guild.id;
+  await fire(select, 'change');
+  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Request enrollment'), 'click');
+  assert.deepEqual(mutations, [{}]);
+  assert.match(content.textContent, /Your server admin request is awaiting approval/);
+  assert.match(content.textContent, /Starting community.*Awaiting server admin approval/);
+});
+
+test('Your servers explains a hidden reservation and missing Discord role scope', async () => {
+  const guild = { id: '9007199254740995', name: 'Available community' };
+  let grant = null;
+  const h = harness(async (url) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_request_server_enrollment: true, role_scope_missing: true,
+    });
+    assert.equal(url, '/api/server-enrollments');
+    return response({
+      grant, guilds: [guild], admin_request: grant ? null : { denied: false },
+      requests: [], unavailable_reservations: 1,
+    });
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Your servers');
+  assert.match(content.textContent, /Sign out and sign in again so jModGuard can check your server roles/);
+  assert.match(content.textContent, /still uses an enrollment slot.*Ask the instance owner to release it/);
+  assert.doesNotMatch(content.textContent, /Available community/);
+  assert.ok(![...content.querySelectorAll('button')].some(button => button.textContent === 'Request enrollment'));
+
+  grant = { grant_id: 'approved-grant', server_limit: 1 };
+  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
+  assert.match(content.textContent, /Your server admin access is approved/);
+  assert.match(content.textContent, /still uses an enrollment slot.*Ask the instance owner to release it/);
+});
+
+test('Server approvals disables server approval until the matching admin request is approved', async () => {
+  const user = '42', guild = '9007199254740995';
+  const application = { user_id: user, request_id: 'admin-request' };
+  const server = { user_id: user, guild_id: guild, guild_name: 'Starting community', request_id: 'server-request' };
+  let adminApproved = false;
+  const reviews = [];
+  const h = harness(async (url, options) => {
+    if (url === '/api/me') return response({
+      user: { id: '99' }, guilds: [], is_system_admin: true, can_request_server_enrollment: true,
+    });
+    if (url === '/api/server-enrollments/pending') return response({
+      admin_requests: adminApproved ? [] : [application],
+      requests: [{ ...server, needs_admin_approval: !adminApproved }],
+    });
+    reviews.push([url, JSON.parse(options.body)]);
+    if (url.endsWith('/approve')) adminApproved = true;
+    return response({ changed: true });
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  const approvals = () => [...content.querySelectorAll('button')].filter(btn => btn.textContent === 'Approve');
+  assert.equal(approvals().length, 2);
+  assert.equal(approvals()[0].disabled, false);
+  assert.equal(approvals()[1].disabled, true);
+  assert.match(content.textContent, /Approve the server admin request first/);
+  await fire(approvals()[0], 'click');
+  await settle();
+  assert.equal(approvals().length, 1);
+  assert.equal(approvals()[0].disabled, false);
+  await fire([...content.querySelectorAll('button')].find(btn => btn.textContent === 'Deny'), 'click');
+  assert.deepEqual(reviews, [
+    [`/api/server-admin-requests/${user}/approve`, { request_id: application.request_id }],
+    [`/api/server-enrollments/${guild}/deny`, { request_id: server.request_id }],
+  ]);
 });
 
 function restoreResourcesFixture(guilds, configRead, preview = false, identity = {}) {

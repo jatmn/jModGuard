@@ -524,7 +524,7 @@ impl ApiState {
             if super::save::current().is_some_and(|save| save.lookup) {
                 return Err(super::save::SaveError::Unknown.into());
             }
-            db::apply_control(&self.db, Some(&self.tenant), op, None).await
+            db::apply_control_as(&self.db, Some(&self.tenant), op, None, actor_user_id).await
         }
     }
 

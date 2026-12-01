@@ -650,8 +650,41 @@ function ServerAdminGrantForm({ onGrant } = {}) {
   });
 }
 
+function EnrollmentReviewButtons({ requestId, path, blocked, refresh, label }) {
+  const review = async (decision) => {
+    await api(path + "/" + decision, "POST", { request_id: requestId });
+    refresh();
+    toast(decision === "approve" ? label + " approved." : label + " denied.", "success");
+  };
+  return h("div", { className: "row form-actions" },
+    h(ActionButton, {
+      className: "btn btn-sm", disabled: blocked, onClick: () => review("approve"),
+    }, "Approve"),
+    h(ActionButton, { className: "btn btn-sm", onClick: () => review("deny") }, "Deny"),
+  );
+}
+
+function ServerAdminApplications({ result, onReview }) {
+  const applications = result.error ? [] : result.data?.admin_requests || [];
+  if (!applications.length) return null;
+  return h("section", null,
+    h("h3", null, "Server admin requests"),
+    h("ul", { className: "list" }, ...applications.map((application) =>
+      h("li", { key: application.request_id, className: "list-row" },
+        h("span", null, `Discord user ${application.user_id}`),
+        h(EnrollmentReviewButtons, {
+          requestId: application.request_id,
+          path: `/api/server-admin-requests/${application.user_id}`,
+          refresh: () => { result.refresh(); onReview?.(); },
+          label: "Server admin request",
+        }),
+      ),
+    )),
+  );
+}
+
 function ServerEnrollmentApprovals({ result, onApprove }) {
-  const requests = result.data?.requests || [];
+  const requests = result.error ? [] : result.data?.requests || [];
   return h(
     "section", null,
     h("h3", null, "Enrollment requests"),
@@ -660,18 +693,17 @@ function ServerEnrollmentApprovals({ result, onApprove }) {
     !result.loading && !result.error && !requests.length && h("p", null, "No requests awaiting approval."),
     requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
       h("li", { key: request.request_id, className: "list-row" },
-        h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
-        h(ActionButton, {
-          className: "btn btn-sm",
-          onClick: async () => {
-            await api(`/api/server-enrollments/${request.guild_id}/approve`, "POST", {
-              request_id: request.request_id,
-            });
-            result.refresh();
-            onApprove?.();
-            toast("Server enrollment approved.", "success");
-          },
-        }, "Approve"),
+        h("div", null,
+          h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
+          request.needs_admin_approval && h("p", { className: "muted" }, "Approve the server admin request first."),
+        ),
+        h(EnrollmentReviewButtons, {
+          requestId: request.request_id,
+          path: `/api/server-enrollments/${request.guild_id}`,
+          blocked: request.needs_admin_approval,
+          refresh: () => { result.refresh(); onApprove?.(); },
+          label: "Server enrollment",
+        }),
       ),
     )),
   );
@@ -715,25 +747,32 @@ function TabServerApprovals() {
   return h("section", null,
     pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
       h(ActionButton, { className: "btn btn-sm", onClick: pending.refresh }, "Refresh")),
-    h(ServerAdminGrantForm),
+    h(ServerAdminGrantForm, { onGrant: pending.refresh }),
+    h(ServerAdminApplications, { result: pending }),
     h(ServerEnrollmentApprovals, { result: pending }),
   );
 }
 
-function canEnrollServer() {
-  return state.me?.can_enroll_server === true && !isPreview();
+function canRequestServerEnrollment() {
+  return !isPreview() &&
+    (state.me?.can_request_server_enrollment === true || state.me?.can_enroll_server === true);
 }
 
 function TabServerEnrollment() {
-  const result = useCachedApiRead("/api/server-enrollments", "requests");
+  const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
   const [guildId, setGuildId] = useState("");
   const grant = result.data?.grant;
+  const application = result.data?.admin_request;
   const requests = result.data?.requests || [];
-  const assigned = new Set(requests.filter((request) => request.status !== "ended").map((request) => request.guild_id));
+  const hiddenReservations = result.data?.unavailable_reservations || 0;
+  const assigned = new Set(requests.filter((request) =>
+    request.status !== "ended" && request.status !== "denied").map((request) => request.guild_id));
+  const maySubmit = !result.error && Boolean(result.data) &&
+    (Boolean(grant) || (assigned.size === 0 && hiddenReservations === 0));
   const guilds = (result.data?.guilds || []).filter((guild) => !assigned.has(guild.id));
   const selected = guilds.find((guild) => guild.id === guildId);
   const requestEnrollment = async (id) => {
-    await api(`/api/server-enrollments/${id}/request`, "POST", { grant_id: grant.grant_id });
+    await api(`/api/server-enrollments/${id}/request`, "POST", grant ? { grant_id: grant.grant_id } : {});
     setGuildId("");
     result.refresh();
     toast("Enrollment request sent.", "success");
@@ -743,16 +782,25 @@ function TabServerEnrollment() {
     approved: "Approved",
     active: "Enrolled",
     ended: "Membership changed. Request approval again.",
+    denied: "Enrollment denied",
   };
 
   return h(
     Paper, { component: "section", className: "card bg-base-100 card-border" },
     h("div", { className: "card-body" },
-      h("h2", null, "Server enrollment"),
+      h("h2", null, "Your servers"),
       h("p", null, "Request enrollment for a server you manage in Discord."),
+      state.me?.role_scope_missing && h("p", { role: "status" },
+        "Sign out and sign in again so jModGuard can check your server roles."),
+      hiddenReservations > 0 && h("p", { role: "status" },
+        "A reservation for a server you can no longer manage still uses an enrollment slot. Ask the instance owner to release it."),
+      application && h("p", { role: "status" }, application.denied
+        ? "Your server admin request was denied."
+        : "Your server admin request is awaiting approval."),
+      grant && h("p", { role: "status" }, "Your server admin access is approved."),
       result.error && h("p", { role: "alert" }, result.error.message),
       result.loading && h("p", { role: "status" }, "Loading server enrollment…"),
-      grant && guilds.length > 0 && h("div", { className: "row form-actions", "data-no-draft": true },
+      maySubmit && guilds.length > 0 && h("div", { className: "row form-actions", "data-no-draft": true },
         h("label", null, "Discord server",
           h(Box, { component: "select",
             className: "select",
@@ -768,10 +816,11 @@ function TabServerEnrollment() {
           onClick: () => requestEnrollment(selected.id),
         }, "Request enrollment"),
       ),
-      grant && !guilds.length && !requests.length && h("p", null, "No eligible Discord servers were found."),
+      maySubmit && !guilds.length && !requests.length && h("p", null, "No eligible Discord servers were found."),
       requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
         h("li", { key: request.request_id, className: "list-row" },
-          h("div", null, h("strong", null, request.guild_name), h("p", null, statuses[request.status])),
+          h("div", null, h("strong", null, request.guild_name),
+            h("p", null, request.needs_admin_approval ? "Awaiting server admin approval" : statuses[request.status])),
           request.status === "approved" && request.needs_install && h(ActionButton, {
             className: "btn btn-sm",
             onClick: async () => {
@@ -842,7 +891,8 @@ function TabServerAdmins() {
   return h("div", null,
     pageHeader("Server admins", "Review server access and set enrollment limits.",
       h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh")),
-    h(ServerAdminGrantForm, { onGrant: result.refresh }),
+    h(ServerAdminGrantForm, { onGrant: refresh }),
+    h(ServerAdminApplications, { result: pending, onReview: result.refresh }),
     result.loading ? h("p", { role: "status" }, "Loading server admins…")
       : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
       : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
@@ -2510,7 +2560,8 @@ function Workspace({ appearance }) {
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, []);
   const navigation = workspaceNavigation
-    .map(([group, items]) => [group, items.filter(([tab]) => tabAllowed(tab))])
+    .map(([group, items]) => [group, items.filter(([tab]) =>
+      tabAllowed(tab) && !(enrollmentUnavailable() && isGuildTab(tab)))])
     .filter(([, items]) => items.length);
   return h(
     BusyContext.Provider,
@@ -2544,9 +2595,7 @@ function Workspace({ appearance }) {
                 if (canLeave()) await init();
               } }, "Retry server discovery"),
             ),
-            display.me?.needs_server_approval && h("p", { className: "muted", role: "status" },
-              "A server needs dashboard approval. Ask the jModGuard instance owner for server admin access.",
-            ),
+
             navigation.length > 0 && h(
               "nav",
               { "aria-label": "Workspace navigation" },
@@ -2787,9 +2836,11 @@ function Content() {
           ActionButton,
           {
             className: "btn btn-primary",
-            onClick: loadWorkspaceConfig,
+            onClick: enrollmentUnavailable() && canRequestServerEnrollment()
+              ? () => navigate("server-enrollment")
+              : loadWorkspaceConfig,
           },
-          "Retry",
+          enrollmentUnavailable() && canRequestServerEnrollment() ? "Your servers" : "Retry",
         ),
       { role: "status" },
     );
@@ -2939,7 +2990,7 @@ const workspaceNavigation = [
     ["commands", "Commands", "settings"], ["templates", "Templates", "settings"],
   ]],
   ["Server access", [
-    ["server-enrollment", "Server enrollment", "enrollment"],
+    ["server-enrollment", "Your servers", "enrollment"],
     ["server-approvals", "Server approvals", "approver"],
   ]],
   ["Owner", [
@@ -2965,10 +3016,11 @@ function restoreWorkspace() {
   } catch (_) {
     /* Storage may be unavailable. */
   }
-  const { list, guild, caseId } = restoreListLocation(WORKSPACE_LISTS, state.guilds);
+  const available = state.guilds.filter((guild) => guild.enrolled !== false);
+  const { list, guild, caseId } = restoreListLocation(WORKSPACE_LISTS, available);
   const linkedList = WORKSPACE_LISTS.has(list);
-  const linkedGuild = linkedList && state.guilds.find((g) => g.id === guild);
-  state.guildId = linkedGuild?.id || state.guilds.find((g) => g.id === saved.guildId)?.id || state.guilds[0]?.id || null;
+  const linkedGuild = linkedList && available.find((g) => g.id === guild);
+  state.guildId = linkedGuild?.id || available.find((g) => g.id === saved.guildId)?.id || available[0]?.id || null;
   state.tab = workspaceTab(linkedList ? linkedGuild ? list : null : saved.tab);
   if (linkedGuild && state.tab === "cases" && caseId) {
     pendingCase = { guildId: guild, caseId };
@@ -3093,10 +3145,21 @@ function canHandleDeletions() {
   return selectedGuild()?.can_handle_deletions === true;
 }
 
+function isGuildTab(tab) {
+  const access = tabAccess.get(tab);
+  return access === "deletions" || Object.hasOwn(guildAccessRank, access);
+}
+
+function enrollmentUnavailable() {
+  return ["guild_enrollment_inactive", "guild_enrollment_changed", "server_admin_access_denied"]
+    .includes(state.configRead.errorCode);
+}
+
 function tabAllowed(tab) {
   const access = tabAccess.get(tab);
+  if (isGuildTab(tab) && selectedGuild()?.enrolled === false) return false;
   if (access === "owner") return isBotOwner();
-  if (access === "enrollment") return canEnrollServer();
+  if (access === "enrollment") return canRequestServerEnrollment();
   if (access === "deletions") return canHandleDeletions();
   if (access === "approver") return isSystemAdmin();
   return guildAccessRank[guildAccess()] >= guildAccessRank[access];
@@ -3106,8 +3169,9 @@ function workspaceTab(tab) {
   if (tabAllowed(tab)) return tab;
   if (tabAllowed("dashboard")) return "dashboard";
   if (tabAllowed("deletions")) return "deletions";
-  if (canEnrollServer()) return "server-enrollment";
-  return isSystemAdmin() ? "server-approvals" : null;
+  if (isSystemAdmin() && !state.me?.can_enroll_server) return "server-approvals";
+  if (!isBotOwner() && canRequestServerEnrollment()) return "server-enrollment";
+  return null;
 }
 
 // Deletions loads its own membership token; a moderator may have no dashboard access.
@@ -3911,6 +3975,7 @@ async function loadConfig() {
   }
   state.configRead.activity = "loading";
   state.configRead.error = null;
+  state.configRead.errorCode = null;
   if (!state.config) renderTab();
   try {
     const config = await apiRead(`/api/guilds/${guildId}/config`);
@@ -3933,6 +3998,7 @@ async function loadConfig() {
     state.config = null;
     ui.set({ editor: null });
     state.configRead.error = e.message || String(e);
+    state.configRead.errorCode = e.code;
     if (tabNeedsGuildConfig()) toast("Could not refresh configuration: " + state.configRead.error, "error");
   } finally {
     if (request === configRequest) {
@@ -11411,7 +11477,11 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
   );
 }
 // Audit Log events written outside the log-channel routes in event_types.
-const AUDIT_EXTRA_EVENT_TYPES = ["ban_reason_edit", "command_enabled"];
+const AUDIT_EXTRA_EVENT_TYPES = [
+  "ban_reason_edit", "command_enabled",
+  "server_admin_requested", "server_admin_approved", "server_admin_denied",
+  "server_enrollment_requested", "server_enrollment_approved", "server_enrollment_denied",
+];
 // Command rows are written after the command succeeds, but `!timeout` stores
 // "timeout" both when it adds and when it removes a timeout.
 const AUDIT_MOD_ACTION_DONE = {
@@ -11475,6 +11545,12 @@ const AUDIT_EVENT_SUMMARIES = {
   ban_reason_edit: (data) => [
     `Ban reason changed from “${auditText(data.previous_reason) ?? "No reason given"}” to “${auditText(data.reason) ?? "No reason given"}”`,
   ],
+  server_admin_requested: () => ["Requested server admin access"],
+  server_admin_approved: () => ["Server admin request approved"],
+  server_admin_denied: () => ["Server admin request denied"],
+  server_enrollment_requested: () => ["Requested server enrollment"],
+  server_enrollment_approved: () => ["Server enrollment request approved"],
+  server_enrollment_denied: () => ["Server enrollment request denied"],
   command_enabled: (data) => [
     `Command ${auditText(data.command) ?? "unknown"} turned ${data.enabled ? "on" : "off"}`,
     data.scope === "global" ? "for every server" : "for this server",

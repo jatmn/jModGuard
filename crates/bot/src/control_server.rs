@@ -232,11 +232,12 @@ fn spawn_listener(
                 } else if let Some(rejected) = reject_unauthorized_control(decision) {
                     rejected
                 } else {
-                    match db::apply_control(
+                    match db::apply_control_as(
                         &worker.db,
                         Some(&worker.tenant),
                         job.op,
                         Some(worker.activation.instance()),
+                        job.actor_user_id,
                     )
                     .await
                     {
@@ -764,6 +765,83 @@ mod tests {
         );
         assert!(!db::has_system_admin_grant(&bot.db, approver).await.unwrap());
         assert_eq!(db::list_server_admins(&bot.db).await.unwrap().len(), 1);
+        drop(bot);
+        cleanup(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enrollment_application_writer_requires_identity_and_review_authority() {
+        let owner = 99;
+        let approver = 7;
+        let applicant = 8;
+        let guild_id = 10;
+        let (bot, path) = writer_bot_with_owner(owner as u64).await;
+        allow_actor(&bot);
+        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
+        let request = |actor, op| submit(bound, seal(&op, actor));
+        let apply = db::ControlOp::ApplyForServerEnrollment {
+            user_id: applicant,
+            guild_id,
+            guild_name: "New server".into(),
+        };
+        assert_eq!(
+            failure_message(&request(approver, apply.clone())),
+            "actor is not allowed"
+        );
+        assert!(matches!(
+            request(applicant, apply),
+            ControlReply::Saved { .. }
+        ));
+
+        let queue = db::server_enrollment_review_queue(&bot.db).await.unwrap();
+        let admin_request = db::ControlOp::ApproveServerAdminRequest {
+            user_id: applicant,
+            request_id: queue.admin_requests[0].request_id.clone(),
+        };
+        assert_eq!(
+            failure_message(&request(approver, admin_request.clone())),
+            "enrollment approval authority is required"
+        );
+        let grant = db::ControlOp::GrantSystemAdmin { user_id: approver };
+        assert!(matches!(request(owner, grant), ControlReply::Saved { .. }));
+
+        let guild_request = queue.requests[0].request_id.clone();
+        let approve = db::ControlOp::ApproveServerEnrollment {
+            guild_id,
+            request_id: guild_request.clone(),
+        };
+        assert!(matches!(
+            request(approver, approve),
+            ControlReply::Failed { code: Some(code), .. } if code == "server_admin_approval_required"
+        ));
+        assert!(matches!(
+            request(approver, admin_request),
+            ControlReply::Saved { .. }
+        ));
+        let deny = db::ControlOp::DenyServerEnrollment {
+            guild_id,
+            request_id: guild_request,
+        };
+        assert_eq!(
+            failure_message(&request(applicant, deny.clone())),
+            "enrollment approval authority is required"
+        );
+        assert!(matches!(
+            request(approver, deny),
+            ControlReply::Saved { .. }
+        ));
+        let audit = db::query_events(
+            &bot.db,
+            guild_id,
+            Some("server_enrollment_denied"),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].user_id, Some(applicant));
+        assert_eq!(audit[0].actor_id, Some(approver));
         drop(bot);
         cleanup(&path);
     }

@@ -55,6 +55,14 @@ pub enum ControlOp {
     GrantServerAdmin {
         user_id: i64,
     },
+    ApproveServerAdminRequest {
+        user_id: i64,
+        request_id: String,
+    },
+    DenyServerAdminRequest {
+        user_id: i64,
+        request_id: String,
+    },
     SetServerAdminLimit {
         user_id: i64,
         grant_id: String,
@@ -76,7 +84,16 @@ pub enum ControlOp {
         guild_id: i64,
         guild_name: String,
     },
+    ApplyForServerEnrollment {
+        user_id: i64,
+        guild_id: i64,
+        guild_name: String,
+    },
     ApproveServerEnrollment {
+        guild_id: i64,
+        request_id: String,
+    },
+    DenyServerEnrollment {
         guild_id: i64,
         request_id: String,
     },
@@ -504,10 +521,15 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::RevokeServerAdmin { .. }
         | ControlOp::SetServerAdminLimit { .. }
         | ControlOp::RevokeServerAdminGuild { .. } => ControlActorNeed::Owner,
-        ControlOp::GrantServerAdmin { .. } | ControlOp::ApproveServerEnrollment { .. } => {
-            ControlActorNeed::EnrollmentApprover
+        ControlOp::GrantServerAdmin { .. }
+        | ControlOp::ApproveServerAdminRequest { .. }
+        | ControlOp::DenyServerAdminRequest { .. }
+        | ControlOp::ApproveServerEnrollment { .. }
+        | ControlOp::DenyServerEnrollment { .. } => ControlActorNeed::EnrollmentApprover,
+        ControlOp::RequestServerEnrollment { user_id, .. }
+        | ControlOp::ApplyForServerEnrollment { user_id, .. } => {
+            ControlActorNeed::Identity(*user_id)
         }
-        ControlOp::RequestServerEnrollment { user_id, .. } => ControlActorNeed::Identity(*user_id),
         ControlOp::FinishServerEnrollment { guild_id, .. } => {
             ControlActorNeed::ManageGuild(*guild_id)
         }
@@ -855,12 +877,22 @@ pub async fn apply_control(
     op: ControlOp,
     instance: Option<&str>,
 ) -> Result<ControlReply> {
+    apply_control_as(db, tenant, op, instance, 0).await
+}
+
+pub async fn apply_control_as(
+    db: &Db,
+    tenant: Option<&TenantRuntime>,
+    op: ControlOp,
+    instance: Option<&str>,
+    actor: i64,
+) -> Result<ControlReply> {
     let _fence = instance.map(|owner| {
         let previous = db.leased_owner();
         db.arm_lease_owner(owner);
         LeaseFence { db, previous }
     });
-    match apply_control_inner(db, tenant, op).await {
+    match apply_control_inner(db, tenant, op, (actor > 0).then_some(actor)).await {
         Err(error) if lease_rejected(&error) => Ok(ControlReply::Waiting),
         other => other,
     }
@@ -947,6 +979,7 @@ async fn apply_control_inner(
     db: &Db,
     tenant: Option<&TenantRuntime>,
     op: ControlOp,
+    actor: Option<i64>,
 ) -> Result<ControlReply> {
     match op {
         ControlOp::GrantSystemAdmin { user_id } => {
@@ -955,9 +988,21 @@ async fn apply_control_inner(
         ControlOp::RevokeSystemAdmin { user_id, grant_id } => Ok(access_change_reply(
             revoke_system_admin(db, user_id, grant_id).await?,
         )),
-        ControlOp::GrantServerAdmin { user_id } => {
-            Ok(access_change_reply(grant_server_admin(db, user_id).await?))
-        }
+        ControlOp::GrantServerAdmin { user_id } => Ok(access_change_reply(
+            grant_server_admin_request(db, user_id, None, actor).await?,
+        )),
+        ControlOp::ApproveServerAdminRequest {
+            user_id,
+            request_id,
+        } => Ok(access_change_reply(
+            grant_server_admin_request(db, user_id, Some(request_id), actor).await?,
+        )),
+        ControlOp::DenyServerAdminRequest {
+            user_id,
+            request_id,
+        } => Ok(access_change_reply(
+            deny_server_admin_request(db, user_id, request_id, actor).await?,
+        )),
         ControlOp::SetServerAdminLimit {
             user_id,
             grant_id,
@@ -986,6 +1031,13 @@ async fn apply_control_inner(
         } => Ok(access_change_reply(
             request_server_enrollment(db, user_id, grant_id, guild_id, guild_name).await?,
         )),
+        ControlOp::ApplyForServerEnrollment {
+            user_id,
+            guild_id,
+            guild_name,
+        } => Ok(access_change_reply(
+            submit_server_enrollment(db, user_id, None, guild_id, guild_name).await?,
+        )),
         ControlOp::ApproveServerEnrollment {
             guild_id,
             request_id,
@@ -994,9 +1046,15 @@ async fn apply_control_inner(
                 .timestamp_nanos_opt()
                 .context("approval time unavailable")?;
             Ok(access_change_reply(
-                approve_server_enrollment(db, guild_id, request_id, now).await?,
+                approve_server_enrollment_as(db, guild_id, request_id, now, actor).await?,
             ))
         }
+        ControlOp::DenyServerEnrollment {
+            guild_id,
+            request_id,
+        } => Ok(access_change_reply(
+            deny_server_enrollment(db, guild_id, request_id, actor).await?,
+        )),
         ControlOp::FinishServerEnrollment {
             user_id,
             guild_id,
