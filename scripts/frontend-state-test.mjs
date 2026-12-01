@@ -4792,7 +4792,7 @@ async function serveBuiltApp(previewMode, guilds = [{ id: '200000000000000002', 
   return server;
 }
 
-async function launchFirefox(defaultFontSize) {
+async function launchFirefox(defaultFontSize, firstLaunchError) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jmodguard-firefox-'));
   if (defaultFontSize) fs.writeFileSync(path.join(profile, 'user.js'), `user_pref("font.size.variable.x-western", ${defaultFontSize});\n`);
   // Own process group: Firefox's content processes are stopped with it.
@@ -4805,17 +4805,34 @@ async function launchFirefox(defaultFontSize) {
     await exited; clearTimeout(timer);
     fs.rmSync(profile, { recursive: true, force: true });
   };
+  let endpoint;
   try {
-    const endpoint = await new Promise((resolve, reject) => {
+    endpoint = await new Promise((resolve, reject) => {
       let output = '';
-      const timer = setTimeout(() => reject(new Error(`Firefox did not start WebDriver BiDi:\n${output}`)), 30000);
+      // Keep the retry within the browser tests' existing timeout budgets.
+      const deadline = AbortSignal.timeout(firstLaunchError ? 10000 : 30000);
+      const timedOut = () => reject(new Error(`Firefox did not start WebDriver BiDi:\n${output}`));
+      deadline.addEventListener('abort', timedOut, { once: true });
       child.stderr.on('data', chunk => {
         output += chunk;
         const match = output.match(/WebDriver BiDi listening on (ws:\/\/\S+)/);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
+        if (match) { deadline.removeEventListener('abort', timedOut); resolve(match[1]); }
       });
-      exited.then(code => { clearTimeout(timer); reject(new Error(`Firefox exited (${code}):\n${output}`)); });
+      exited.then(code => {
+        deadline.removeEventListener('abort', timedOut);
+        reject(new Error(`Firefox exited (${code}):\n${output}`));
+      });
     });
+  } catch (error) {
+    await stop();
+    if (firstLaunchError) {
+      throw new Error(`Firefox failed to start WebDriver BiDi twice:\nFirst launch: ${firstLaunchError.message}\nSecond launch: ${error.message}`);
+    }
+    // Give Firefox one fresh profile and process after a failed startup.
+    return launchFirefox(defaultFontSize, error);
+  }
+
+  try {
     const socket = new NodeWebSocket(`${endpoint}/session`);
     await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
     let nextId = 0;
