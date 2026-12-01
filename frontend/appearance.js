@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { MantineProvider } from "../tools/webui/mantine.js";
+import { Box, MantineProvider } from "../tools/webui/mantine.js";
 
 const colorSchemeManager = {
   get: fallback => fallback,
@@ -81,7 +81,7 @@ export function useAppearance() {
 
 export function Appearance({ preference, setPreference }) {
   return React.createElement("label", { className: "theme-picker" }, "Appearance ",
-    React.createElement("select", {
+    React.createElement(Box, { component: "select",
       className: "select select-sm", "aria-label": "Appearance", value: preference,
       onChange: event => {
         const value = event.target.value;

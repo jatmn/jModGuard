@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Button, Progress } from "../tools/webui/mantine.js";
+import { Button, Progress, UnstyledButton } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 
@@ -193,7 +193,7 @@ export function TrendMetricPicker({ metric, onChange }) {
     { className: "trend-picker", role: "group", "aria-label": "Trend metric" },
     ...TREND_METRICS.map(([key, label]) =>
       h(
-        "button",
+        UnstyledButton,
         {
           key,
           type: "button",
@@ -895,7 +895,7 @@ export function ResourceRangeSelector({ value, onChange }) {
     { className: "an-range", role: "group", "aria-label": "Resource range" },
     ...RESOURCE_RANGES.map(([range, label]) =>
       h(
-        "button",
+        UnstyledButton,
         {
           key: range,
           type: "button",

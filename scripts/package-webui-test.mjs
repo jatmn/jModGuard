@@ -47,7 +47,6 @@ test("WebUI package has immutable references and both entry pages", () => {
     }
     const css = fs.readFileSync(path.join(assets, "style.css"), "utf8");
     assert.doesNotMatch(css, /@import\b/);
-    assert.match(css, /daisyUI/);
     const mantineLicense = fs.readFileSync(path.join(repo, "tools/webui/node_modules/@mantine/core/LICENSE"), "utf8");
     assert.ok(css.includes(mantineLicense));
     assert.ok(fs.readFileSync(path.join(assets, "webui-runtime.js"), "utf8").includes(mantineLicense));
@@ -85,23 +84,29 @@ test("both entries share React DOM without pulling workspace features into Admin
 });
 
 // Inspect emitted contributions, not just named imports in the source adapter.
-test("WebUI excludes unused Headless components and popup dependency families", () => {
-  const { js } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
-  const components = new Set();
+test("WebUI ships Mantine components without the retired UI libraries", () => {
+  const { js, css } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
+  const lock = JSON.parse(fs.readFileSync(path.join(repo, "tools/webui/package-lock.json"), "utf8"));
+  const retired = /node_modules\/(?:daisyui|@headlessui\/react|@tanstack)(?:\/|$)/;
+  for (const name of [...Object.keys(lock.packages), ...Object.keys(css.inputs)]) assert.doesNotMatch(name, retired);
+  for (const input of Object.keys(js.inputs)) assert.doesNotMatch(input, retired);
+  const emitted = new Set();
   for (const output of Object.values(js.outputs)) {
     for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
-      if (bytesInOutput > 0) assert.doesNotMatch(input, /node_modules\/(?:@tanstack|@floating-ui)\//);
-      const match = input.match(/@headlessui\/react\/dist\/components\/([^/]+)\//);
-      if (match && bytesInOutput > 0) components.add(match[1]);
+      if (!bytesInOutput) continue;
+      // Mantine ScrollArea retains a ref helper from @floating-ui/react.
+      assert.doesNotMatch(input, /node_modules\/@floating-ui\/(?:core|dom|react-dom)\//);
+      emitted.add(input);
     }
   }
-  // These are the controls used by the React UI plus their accessibility/lifecycle helpers.
-  assert.deepEqual([...components].sort(), ["description", "dialog", "field", "focus-trap", "input", "label", "portal", "select", "textarea", "transition"]);
+  for (const name of ["Badge", "Button", "Modal", "NativeSelect", "Paper", "Progress", "Table", "UnstyledButton"]) {
+    assert.ok([...emitted].some((file) => file.includes(`/@mantine/core/esm/components/${name}/`)), name);
+  }
 });
 
 test("WebUI CSS retains used widgets and excludes unused component families", () => {
   const css = fs.readFileSync(path.join(repo, "dist/frontend/style.css"), "utf8");
-  for (const name of ["alert", "badge", "btn", "card", "checkbox", "hero", "input", "menu", "modal", "navbar", "select", "stat", "table", "textarea", "toggle"]) {
+  for (const name of ["alert", "badge", "btn", "card", "checkbox", "hero", "input", "menu", "modal-overlay", "select", "stat", "table", "textarea", "toggle"]) {
     assert.ok(new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), "missing " + name);
   }
   for (const name of ["carousel", "chat", "countdown", "dock", "drawer", "rating", "timeline"]) {
@@ -110,10 +115,9 @@ test("WebUI CSS retains used widgets and excludes unused component families", ()
   for (const name of ["bg-base-100", "bg-base-200", "text-warning", "rounded-box"]) {
     assert.ok(css.includes("." + name + "{"), "missing theme utility " + name);
   }
-  // Optional utility sheets contain hundreds of unused colors/opacity/radius variants.
+  // Selective imports keep unused Mantine component styles out of the release.
   const { css: metadata } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
-  assert.ok(!Object.keys(metadata.inputs).some((name) => /daisyui\/(colors\/|utilities\/radius\.css)/.test(name)));
-  assert.ok(!Object.keys(metadata.inputs).some((name) => /@mantine\/core\/(?:styles\.css|styles\.layer\.css|styles\/baseline)/.test(name)));
+  assert.ok(!Object.keys(metadata.inputs).some((name) => /@mantine\/core\/styles(?:\.layer)?\.css$/.test(name)));
   for (const name of ["bg-base-300", "text-secondary", "rounded-t-box", "rounded-selector"]) {
     assert.ok(!css.includes("." + name), "unused theme utility " + name);
   }

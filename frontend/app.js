@@ -25,19 +25,10 @@ import {
 } from "./list-controls.js";
 import { ACTION_ICONS, DASHBOARD_ICONS, Icon, NAV_ICONS } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
-import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext, useId } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import {
-  Dialog,
-  DialogPanel,
-  Field,
-  Label,
-  HeadlessInput,
-  HeadlessSelect,
-  HeadlessTextarea,
-} from "../tools/webui/components.js";
-import { Badge, Button, NativeSelect, Paper } from "../tools/webui/mantine.js";
+import { Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
@@ -65,10 +56,18 @@ let toastTimer;
 
 // The shared busy policy belongs to the application; React owns the controls.
 const DraftGroup = createContext(null);
-function DraftCard({ group, children, ...props }) {
-  return h(DraftGroup.Provider, { value: group }, h("div", props, children));
+const FieldId = createContext(undefined);
+function Field({ children, ...props }) {
+  const id = useId();
+  return h(FieldId.Provider, { value: id }, h(Box, props, children));
 }
-function ActionButton({ onClick, savedFields, disabled, component = "button", ...props }) {
+function Label(props) {
+  return h("label", { htmlFor: useContext(FieldId), ...props });
+}
+function DraftCard({ group, children, ...props }) {
+  return h(DraftGroup.Provider, { value: group }, h(Paper, props, children));
+}
+function ActionButton({ onClick, savedFields, disabled, component = UnstyledButton, ...props }) {
   const working = useContext(BusyContext);
   const group = useContext(DraftGroup);
   return h(component, {
@@ -121,9 +120,15 @@ function useDraftControl({ draftKey, defaultValue, onChange, ...props }, multili
     },
   };
 }
-function Input(props) { return h(HeadlessInput, noAutofill(useDraftControl(props))); }
-function Textarea(props) { return h(HeadlessTextarea, noAutofill(useDraftControl(props, true))); }
-function Select(props) { return h(HeadlessSelect, useDraftControl(props)); }
+function Input(props) {
+  return h(Box, { component: "input", id: useContext(FieldId), ...noAutofill(useDraftControl(props)) });
+}
+function Textarea(props) {
+  return h(Box, { component: "textarea", id: useContext(FieldId), ...noAutofill(useDraftControl(props, true)) });
+}
+function Select(props) {
+  return h(Box, { component: "select", id: useContext(FieldId), ...useDraftControl(props) });
+}
 function OwnerTools() {
   const profile = useRef(null);
   if (isPreview())
@@ -150,7 +155,7 @@ function OwnerTools() {
   return h(
     "div",
     { id: "owner-tools", className: "owner-tools" },
-    h("a", { className: "btn btn-sm", href: "/administration/index.html" }, h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }), "Administration"),
+    h(UnstyledButton, { component: "a", className: "btn btn-sm", href: "/administration/index.html" }, h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }), "Administration"),
     canManageServer() && h(
       ActionButton,
       {
@@ -266,7 +271,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     { ref: pickerRef, className: "server-picker" },
     h("label", { id: "guild-select-label", htmlFor: "guild-select" }, "Your server"),
     h(
-      "button",
+      UnstyledButton,
       {
         ref: triggerRef,
         id: "guild-select",
@@ -520,7 +525,7 @@ function TabOwnerServers() {
       "div",
       { className: "row", style: { marginBottom: "12px" } },
       installUrl &&
-        h("a", {
+        h(UnstyledButton, { component: "a",
           className: "btn btn-primary",
           href: installUrl,
           target: "_blank",
@@ -592,7 +597,7 @@ function TabOwnerServers() {
               h(
                 "td",
                 null,
-                h("span", { className: `badge badge-soft badge-sm ${statusClass}` }, status),
+                h(Badge, { component: "span", className: `badge badge-soft badge-sm ${statusClass}` }, status),
               ),
               h(
                 "td",
@@ -616,7 +621,7 @@ function AccessGrantForm({ endpoint, grantedMessage, existingMessage, onGrant })
   return h(
     "div", { className: "row form-actions", "data-no-draft": true },
     h("label", null, "Discord user ID",
-      h("input", {
+      h(Box, { component: "input",
         className: "input",
         inputMode: "numeric",
         value: userId,
@@ -741,7 +746,7 @@ function TabServerEnrollment() {
   };
 
   return h(
-    "section", { className: "card bg-base-100 card-border" },
+    Paper, { component: "section", className: "card bg-base-100 card-border" },
     h("div", { className: "card-body" },
       h("h2", null, "Server enrollment"),
       h("p", null, "Request enrollment for a server you manage in Discord."),
@@ -749,7 +754,7 @@ function TabServerEnrollment() {
       result.loading && h("p", { role: "status" }, "Loading server enrollment…"),
       grant && guilds.length > 0 && h("div", { className: "row form-actions", "data-no-draft": true },
         h("label", null, "Discord server",
-          h("select", {
+          h(Box, { component: "select",
             className: "select",
             value: selected?.id || "",
             onChange: (event) => setGuildId(event.target.value),
@@ -1163,8 +1168,8 @@ function UsageCard({ database: initial, stale, revision }) {
     }
   };
   return h(
-    "section",
-    { className: "card bg-base-100 card-border du-card", "aria-labelledby": headingId, "data-usage-stale": oldSample ? "1" : undefined },
+    Paper,
+    { component: "section", className: "card bg-base-100 card-border du-card", "aria-labelledby": headingId, "data-usage-stale": oldSample ? "1" : undefined },
     h(
       "div",
       { className: "card-body" },
@@ -1172,7 +1177,7 @@ function UsageCard({ database: initial, stale, revision }) {
         "header",
         { className: "du-head" },
         h("h3", { id: headingId, className: "du-title" }, title),
-        h("span", { className: `badge badge-soft badge-sm badge-${health.tone} du-health`, title: health.state }, health.label),
+        h(Badge, { component: "span", className: `badge badge-soft badge-sm badge-${health.tone} du-health`, title: health.state }, health.label),
         h("span", { className: "du-chip", title: `Measured: ${stamp(measurement.sampled_at)}. Last successful sample: ${stamp(measurement.last_success_at)}.` }, freshness),
       ),
       oldSample && h("p", { className: "du-stale" }, "Stale: the latest usage refresh failed. These figures are not a current capacity sample."),
@@ -1264,8 +1269,8 @@ function DatabaseUsage() {
     ),
     view.error &&
       h(
-        "p",
-        { id: "usage-status", className: "alert alert-soft alert-warning", role: "status" },
+        Box,
+        { component: "p", id: "usage-status", className: "alert alert-soft alert-warning", role: "status" },
         snapshot
           ? `Usage refresh failed: ${view.error.message}. The figures below are from the last successful response.`
           : `Database usage unavailable: ${view.error.message}`,
@@ -1454,7 +1459,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
       "th",
       { key, scope: "col", "aria-sort": sort.key === key ? sort.direction : "none" },
       h(
-        "button",
+        UnstyledButton,
         {
           type: "button",
           className: "pa-sort",
@@ -1486,7 +1491,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
     h(
       "div",
       { className: "pa-controls" },
-      h("input", noAutofill({
+      h(Box, noAutofill({ component: "input",
         type: "search",
         className: "input input-sm",
         placeholder: "Filter by name or ID",
@@ -1495,8 +1500,8 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
         onChange: (event) => setQuery(event.target.value),
       })),
       h(
-        "select",
-        { className: "select select-sm", "aria-label": "Server status", value: filter, onChange: (event) => setFilter(event.target.value) },
+        Box,
+        { component: "select", className: "select select-sm", "aria-label": "Server status", value: filter, onChange: (event) => setFilter(event.target.value) },
         ...PLATFORM_SERVER_FILTERS.map(([value, label]) => h("option", { key: value, value }, label)),
       ),
       h("span", { className: "pa-count muted", role: "status" }, `${shown.length} of ${rows.length} servers`),
@@ -1505,7 +1510,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
       "div",
       { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Servers" },
       h(
-        "table",
+        Table,
         { className: "table table-sm pa-table" },
         h(
           "thead",
@@ -1537,7 +1542,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
                         h("span", { className: "pa-server-name" }, row.name || "Unknown server"),
                         h("span", { className: "pa-server-id mono" }, row.guild_id),
                       ),
-                      !row.active && h("span", { className: "badge badge-soft badge-sm badge-neutral" }, "Departed"),
+                      !row.active && h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral" }, "Departed"),
                     ),
                   ),
                   h(
@@ -1636,7 +1641,7 @@ function PlatformAnalytics() {
       } }, "Refresh"),
       h(InfoTip, { id: "platform-analytics-help", label: "About these figures" }, PLATFORM_HELP),
     ),
-    historyError && h("p", { id: "platform-analytics-status", className: "alert alert-soft alert-warning", role: "status" },
+    historyError && h(Box, { component: "p", id: "platform-analytics-status", className: "alert alert-soft alert-warning", role: "status" },
       snapshot
         ? `Platform analytics refresh failed: ${historyError.message}. Showing the last successful response (stale).`
         : `Platform analytics unavailable: ${historyError.message}`),
@@ -1916,7 +1921,7 @@ function MemoryBillingPanel({ snapshot, nowMs }) {
     rates
       ? h("div", null,
         h("h4", { id: "resources-hosting-estimate", className: "du-metric-label" }, "Hosting cost estimate (USD)"),
-        (combineMemory || combineCpu) && h("table", { className: "table table-sm", "aria-labelledby": "resources-hosting-estimate" },
+        (combineMemory || combineCpu) && h(Table, { className: "table table-sm", "aria-labelledby": "resources-hosting-estimate" },
           h("thead", null, h("tr", null, h("th", { scope: "col" }, "Resource"), h("th", { scope: "col" }, "Hourly"), h("th", { scope: "col" }, "30 days"))),
           h("tbody", null, combineMemory && estimateRow("Memory blocks", memoryHourly), combineCpu && estimateRow("CPU time", cpuHourly)),
         ),
@@ -1988,8 +1993,8 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
     ],
   }), [points, title, chartFrom, chartTo, memoryLimit]);
   return h(
-    "section",
-    { className: "card bg-base-100 card-border du-card br-card", "aria-labelledby": headingId, "data-freshness": freshness },
+    Paper,
+    { component: "section", className: "card bg-base-100 card-border du-card br-card", "aria-labelledby": headingId, "data-freshness": freshness },
     h(
       "div",
       { className: "card-body" },
@@ -1997,7 +2002,7 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
         "header",
         { className: "du-head" },
         h("h3", { id: headingId, className: "du-title" }, title),
-        h("span", { className: `badge badge-soft badge-sm badge-${badge.tone} du-health` }, badge.label),
+        h(Badge, { component: "span", className: `badge badge-soft badge-sm badge-${badge.tone} du-health` }, badge.label),
         h("span", { className: "du-chip", title: formatInstant(current?.sampled_at_ms) ?? "Not sampled" }, sampled),
       ),
       freshness === "stale" && h("p", { className: "du-stale" }, `Stale: older than ${formatDuration(current?.stale_after_ms) ?? "two sample intervals"}. These are not current values.`),
@@ -2023,7 +2028,7 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
         { className: "br-section" },
         h("h4", { className: "du-metric-label" }, "Disk"),
         ...resourceFacts(diskRows(current?.disk)),
-        h("p", { className: "du-metric-caption" }, "Database size: ", h("button", { type: "button", className: "btn btn-xs btn-link br-link", onClick: () => navigate("usage") }, "Database Usage")),
+        h("p", { className: "du-metric-caption" }, "Database size: ", h(UnstyledButton, { type: "button", className: "btn btn-xs btn-link br-link", onClick: () => navigate("usage") }, "Database Usage")),
       ),
       h(
         "div",
@@ -2128,7 +2133,7 @@ function BunnyCostHistory({ history, services, configured }) {
     rows.length === 0
       ? h("p", { className: "an-note muted" }, "No saved months yet.")
       : h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
-        h("table", { className: "table table-sm" },
+        h(Table, { className: "table table-sm" },
           h("thead", null, h("tr", null,
             ...["Month", "Subtotal of known estimates", ...services.map(([, label]) => label)].map((label) =>
               h("th", { key: label, scope: "col" }, label)),
@@ -2238,7 +2243,7 @@ function BunnyCostPanel({ provider }) {
       `${provider.month} (UTC). Bunny’s monthly figure is the authoritative Magic Containers projection. Partial estimates cover CPU, RAM, egress, and allocated volumes when available.`,
     ),
     h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Current Bunny costs" },
-      h("table", { className: "table table-sm" },
+      h(Table, { className: "table table-sm" },
         h("thead", null, h("tr", null,
           ...["Service", "Projected month (USD)", "Month-to-date estimate (USD)", "Last updated"].map((label) =>
             h("th", { key: label, scope: "col" }, label)),
@@ -2329,11 +2334,11 @@ function BotResources() {
     ? `History could not be prepared. ${apiHistory ? "Trends are from the last successful read (stale)." : "Current API values are live."}`
     : "History is unavailable: the database could not be read. Current API values are live.";
   const note = result.error
-    ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot
+    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot
         ? `Refresh failed: ${result.error.message}. Showing the last successful response (stale).`
         : `Bot Resources unavailable: ${result.error.message}`)
     : snapshot && snapshot.history_status !== "available"
-    ? h("p", { id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot.history_status === "stale"
+    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot.history_status === "stale"
         ? "History could not be refreshed; trends are from the last successful read (stale)."
         : unavailableHistory)
     : null;
@@ -2427,7 +2432,7 @@ function BotResources() {
             "div",
             { key: "table", className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Cost drivers per minute" },
             h(
-              "table",
+              Table,
               { className: "table table-sm br-costs" },
               h("thead", null, h("tr", null, h("th", { scope: "col" }, `Average per minute, ${rangeLabel}`), h("th", { scope: "col" }, "Bot"), h("th", { scope: "col" }, "API"))),
               h(
@@ -2512,8 +2517,8 @@ function Workspace({ appearance }) {
     { value: (display.activity === "busy") },
     isPreview() &&
       h(
-        "div",
-        { id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
+        Box,
+        { component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
         "Preview — changes disabled",
       ),
     display.view === "main-view"
@@ -2653,8 +2658,8 @@ function Workspace({ appearance }) {
                       "Manage your rules, people, and settings in one place.",
                     ),
                     h(
-                      "a",
-                      {
+                      UnstyledButton,
+                      { component: "a",
                         id: "login-link", className: "btn btn-primary", href: authUrl("/login"),
                         onClick: () => rememberListLocation(WORKSPACE_LISTS),
                       },
@@ -2671,8 +2676,8 @@ function Workspace({ appearance }) {
                     h("p", { id: "startup-status", role: "status" }, display.startupStatus),
                     display.previewAvailability === "unavailable" &&
                       h(
-                        "a",
-                        {
+                        UnstyledButton,
+                        { component: "a",
                           id: "preview-return-link",
                           className: "btn btn-primary",
                           href: "/",
@@ -2687,17 +2692,23 @@ function Workspace({ appearance }) {
     (!display.editor || display.view !== "main-view") && h(Notification),
     display.view === "main-view" &&
       h(
-        Dialog,
+        Modal.Root,
         {
-          open: !!display.editor,
+          opened: !!display.editor,
           onClose: () => {
             if (canLeave()) closeOverlay();
           },
-          className: "modal modal-open modal-overlay",
-          "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
+          centered: true,
+          size: "56rem",
+          yOffset: "var(--dialog-gutter)",
+          xOffset: "var(--dialog-gutter)",
+          transitionProps: { duration: 0 },
+          classNames: { content: "modal-overlay" },
         },
-        display.editor,
-        h(Notification),
+        h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
+        h(Modal.Content, {
+          "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
+        }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(Notification)),
       ),
   );
 }
@@ -2712,7 +2723,7 @@ function Notification() {
       className: `toast toast-end toast-bottom ${ui.getSnapshot().notification?.kind || ""}`,
       hidden: !ui.getSnapshot().notification,
     },
-    ui.getSnapshot().notification && h("div", {
+    ui.getSnapshot().notification && h(Box, { component: "div",
       className: `alert alert-soft ${ui.getSnapshot().notification.kind === "error" ? "alert-error" : ui.getSnapshot().notification.kind === "success" ? "alert-success" : ""}`,
     }, ui.getSnapshot().notification.message),
   );
@@ -4074,7 +4085,7 @@ async function reloadAfter(work, onSuccess, capturedGuild) {
 
 function emptyPanel(title, body, action, attrs) {
   return h(
-    "div",
+    Paper,
     { className: "hero bg-base-200 rounded-box", ...(attrs || {}) },
     h(
       "div",
@@ -4148,7 +4159,7 @@ function InfoTip({ id, label, children }) {
       onMouseLeave: () => setOpen(false),
     },
     h(
-      "button",
+      UnstyledButton,
       {
         type: "button",
         className: "info-tip-trigger",
@@ -4222,8 +4233,8 @@ function tabDashboard() {
     ),
     setupLinks.length > 0 && !setupComplete(cfg) &&
       h(
-        "section",
-        { className: "card bg-base-100 card-border getting-started" },
+        Paper,
+        { component: "section", className: "card bg-base-100 card-border getting-started" },
         h(
           "div",
           { className: "card-body" },
@@ -4261,7 +4272,7 @@ function tabDashboard() {
         h(ActionButton, { id: "refresh-dashboard", className: "btn btn-sm", onClick: () => result.refresh() }, "Refresh"),
       ),
       h(
-        "div",
+        Paper,
         { className: "stats bg-base-100 w-full dashboard-stats" },
         // One row each for protection, moderation activity and server configuration.
         stat("Rules enabled", `${rulesOn} / ${rules.length}`, "rules-enabled"),
@@ -5448,7 +5459,7 @@ function CustomRuleEditor({ record: r, creating }) {
     rule.dry_run,
   );
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box rule-editor", onInput: trackDraft },
     h(RuleEditorHeader, {
       title: creating ? (preset ? r.name : "Add custom rule") : `Edit custom rule: ${r.name || r.rule_id}`,
@@ -5787,7 +5798,7 @@ function OnboardingTrapEditor({ record }) {
     && Number(windowMinutes) === (expected.params?.join_window_minutes ?? 30);
   const lockLiveRemoval = managedRemoval && !matchesSavedLiveRemoval;
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box rule-editor", onInput: trackDraft },
     h(RuleEditorHeader, {
       key: hasRole,
@@ -5979,7 +5990,7 @@ function RuleEditor({ record: r }) {
         );
 
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box rule-editor", onInput: trackDraft },
     h(RuleEditorHeader, {
       title: `Edit rule: ${r.name}`,
@@ -6224,8 +6235,8 @@ function RuleStatusCard({ record, trigger }) {
       }
     }, null);
   return h(
-    "section",
-    { className: "card bg-base-100 card-border list-card list-status", "aria-label": "Rule status", "data-no-draft": true },
+    Paper,
+    { component: "section", className: "card bg-base-100 card-border list-card list-status", "aria-label": "Rule status", "data-no-draft": true },
     h(
       "div",
       { className: "card-body" },
@@ -6249,9 +6260,9 @@ function RuleStatusCard({ record, trigger }) {
         "div",
         { className: "list-status-actions" },
         record.guild_override
-          ? h("span", { className: "badge badge-soft badge-sm badge-neutral override-tag" }, "server override")
+          ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral override-tag" }, "server override")
           : record.global
-            ? h("span", { className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
+            ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
             : null,
         canEditSettings() && h(ActionButton, { className: "btn", onClick: () => editRule(record) }, "Edit actions & exemptions"),
       ),
@@ -6261,8 +6272,8 @@ function RuleStatusCard({ record, trigger }) {
 
 function ListCard({ title, children, className = "" }) {
   return h(
-    "section",
-    { className: `card bg-base-100 card-border list-card ${className}`.trim(), "aria-label": title },
+    Paper,
+    { component: "section", className: `card bg-base-100 card-border list-card ${className}`.trim(), "aria-label": title },
     h("div", { className: "card-body" }, h("h3", { className: "card-title" }, title), children),
   );
 }
@@ -6490,8 +6501,8 @@ function tabBadwords() {
             h("span", { className: "mono" }, w.word || w.pattern),
             w.valid === false
               ? h(
-                  "span",
-                  { className: "badge badge-soft badge-sm badge-error", title: w.error || "failed compile limits" },
+                  Badge,
+                  { component: "span", className: "badge badge-soft badge-sm badge-error", title: w.error || "failed compile limits" },
                   "not enforced",
                 )
               : null,
@@ -6593,7 +6604,7 @@ function BadwordTestResult({ result }) {
               "li",
               { key: index },
               h("span", { className: "mono" }, match.label),
-              h("span", { className: "badge badge-soft badge-sm badge-neutral" }, BADWORD_MATCH_SOURCES[match.source] || match.source),
+              h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral" }, BADWORD_MATCH_SOURCES[match.source] || match.source),
             ),
           ),
         )
@@ -6610,7 +6621,7 @@ function CommandEnabledCell({ record, canManage }) {
   const enabled = record.effective.enabled;
   if (!canManage) {
     return h("td", {},
-      h("span", { className: `badge badge-soft badge-sm ${enabled ? "badge-success" : "badge-error"}` },
+      h(Badge, { component: "span", className: `badge badge-soft badge-sm ${enabled ? "badge-success" : "badge-error"}` },
         enabled ? "enabled" : "disabled"),
     );
   }
@@ -6698,13 +6709,13 @@ function tabCommands() {
                 { className: "tag-group" },
                 c.guild_override
                   ? h(
-                      "span",
-                      { className: "badge badge-soft badge-sm badge-neutral override-tag" },
+                      Badge,
+                      { component: "span", className: "badge badge-soft badge-sm badge-neutral override-tag" },
                       "server override",
                     )
                   : null,
                 c.scope === "global"
-                  ? h("span", { className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
+                  ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
                   : null,
               ),
             ),
@@ -7119,7 +7130,7 @@ function CommandEditor({ record: c }) {
       : h("p", { className: "field-help" }, spec ? "This built-in has no settings." : "This behavior has no form fields. Its saved settings are kept.");
 
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box rule-editor command-editor", onInput: trackDraft },
     h(
       "div",
@@ -7579,7 +7590,7 @@ function tabTemplates() {
           { key: group, className: "template-variable-group" },
           h("h3", {}, label),
           h(
-            "table",
+            Table,
             { className: "table table-sm" },
             h("thead", {}, h("tr", {}, h("th", {}, "Variable"), h("th", {}, "What it is"), h("th", {}, "Example"))),
             h(
@@ -7635,7 +7646,7 @@ function TemplateVariableChips({ event, textRef, draftKey, group, defaultValue }
     h("span", { className: "muted" }, "Insert:"),
     ...templateEventVariables(event).map((v) =>
       h(
-        "button",
+        UnstyledButton,
         {
           key: v.name,
           type: "button",
@@ -7930,7 +7941,7 @@ function LogChannelCard({ lc }) {
   });
   const scopeSelRef = useRef(null);
   const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", false);
-  if (!canEditSettings()) return h("div", { className: "card bg-base-100 card-border log-channel-card" },
+  if (!canEditSettings()) return h(Paper, { className: "card bg-base-100 card-border log-channel-card" },
     h("div", { className: "card-body" },
       eventHeading(lc.event),
       h("p", null, `Destination channel: ${input.props.defaultValue || "Not set"}`),
@@ -7950,8 +7961,8 @@ function LogChannelCard({ lc }) {
         eventHeading(lc.event),
         lc.pending_action
           ? h(
-              "span",
-              { className: "badge badge-soft badge-sm badge-warning" },
+              Badge,
+              { component: "span", className: "badge badge-soft badge-sm badge-warning" },
               ["pending", "claimed", "running"].includes(lc.pending_action.state)
                 ? "queued"
                 : lc.pending_action.state,
@@ -8396,7 +8407,7 @@ function tabMembers() {
           h(
             "p",
             { role: "status", className: "row" },
-            h("span", { className: `badge badge-soft ${statusTone}` }, statusLabel),
+            h(Badge, { component: "span", className: `badge badge-soft ${statusTone}` }, statusLabel),
             h(
               "span",
               null,
@@ -8409,8 +8420,8 @@ function tabMembers() {
       if (noJob && sync.status === "needs_attention") {
         notes.push(
           h(
-            "p",
-            { className: "alert alert-soft alert-warning" },
+            Box,
+            { component: "p", className: "alert alert-soft alert-warning" },
             "Import metadata is unavailable. Controls are disabled until the saved job is restored or repaired.",
           ),
         );
@@ -9145,8 +9156,8 @@ function tabMembers() {
     ),
     h(MemberImportStatus, { store: syncView }),
     h(
-      "section",
-      { className: "card bg-base-100 card-border" },
+      Paper,
+      { component: "section", className: "card bg-base-100 card-border" },
       h(
         "div",
         { className: "card-body" },
@@ -9179,8 +9190,8 @@ function tabMembers() {
     ),
     detailParts.length
       ? h(
-          "section",
-          { className: "card bg-base-100 card-border", "aria-label": "Member history" },
+          Paper,
+          { component: "section", className: "card bg-base-100 card-border", "aria-label": "Member history" },
           h("div", { className: "card-body" }, ...detailParts),
         )
       : null,
@@ -9220,8 +9231,8 @@ function caseEntry(table, value) {
 function CaseBadge({ kind, value }) {
   const known = caseEntry(kind === "action" ? CASE_ACTIONS : CASE_OUTCOMES, value);
   return h(
-    "span",
-    { className: `badge badge-soft badge-sm case-badge${known ? ` ${known.badge}` : ""}` },
+    Badge,
+    { component: "span", className: `badge badge-soft badge-sm case-badge${known ? ` ${known.badge}` : ""}` },
     known ? h(Icon, { name: known.icon }) : null,
     known ? known.label : String(value || "Unknown").replaceAll("_", " "),
   );
@@ -9630,13 +9641,13 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
           h(CaseBadge, { kind: "action", value: view.c.action }),
           h(CaseBadge, { kind: "outcome", value: view.c.outcome }),
           h("span", { className: "muted" }, h(CaseTime, { ms: view.c.occurred_at_ms })),
-          h("span", { className: "badge badge-soft badge-sm" }, state.guilds.find((g) => g.id === guildId)?.name || "This server"),
+          h(Badge, { component: "span", className: "badge badge-soft badge-sm" }, state.guilds.find((g) => g.id === guildId)?.name || "This server"),
         )
       : null,
   );
   if (view.status !== "ready") {
     return h(
-      DialogPanel,
+      "div",
       { className: "modal-box case-view", "aria-busy": view.status === "loading" },
       header,
       view.status === "loading"
@@ -9691,7 +9702,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     onRemoved?.();
   };
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box case-view", onInput: trackDraft },
     header,
     h(
@@ -10080,7 +10091,7 @@ function tabCases() {
     ),
     progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
     rows === null ? h(
-      "div",
+      Paper,
       { className: "card bg-base-100 card-border", role: "status", "aria-live": "polite" },
       h("div", { className: "card-body" }, "Loading cases…"),
     ) : h(PagedTable, {
@@ -11359,7 +11370,7 @@ function DataTable({ headings, children, className = "table table-zebra", rowCou
       "aria-label": "Scrollable data table",
     },
     h(
-      "table",
+      Table,
       { className, "aria-rowcount": rowCount },
       h("thead", null, h("tr", { "aria-rowindex": rowCount ? 1 : undefined }, ...headings.map((heading) => typeof heading === "string" ? h("th", { key: heading, scope: "col" }, heading) : heading))),
       h("tbody", null, ...React.Children.toArray(children)),
@@ -11380,7 +11391,7 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
   const offset = Math.min(requestedOffset, lastOffset);
   const end = Math.min(offset + TABLE_WINDOW_SIZE, rows.length);
   // Keep the navigation buttons focusable at the ends of the table.
-  const move = (label, available, next) => h("button", {
+  const move = (label, available, next) => h(UnstyledButton, {
     type: "button", className: "btn btn-sm", "aria-disabled": !available,
     onClick: () => { if (available && canMove()) setOffset(next); },
   }, label);
@@ -11508,7 +11519,7 @@ function AuditEventDetails({ record, guildId }) {
     { className: "audit-details" },
     h("span", { className: summary ? null : "muted" }, summary ? summary.text : "No readable summary for this event."),
     summary?.banId != null && record.user_id
-      ? h("button", { type: "button", className: "btn btn-xs btn-link", onClick: openBan }, "View ban")
+      ? h(UnstyledButton, { type: "button", className: "btn btn-xs btn-link", onClick: openBan }, "View ban")
       : null,
     isBotOwner() && record.data ? h(AuditRawDetails, { data: record.data }) : null,
   );
@@ -11940,7 +11951,7 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
     return h(
       "div",
       { className: "ban-reason-editor" },
-      h("textarea", noAutofill({
+      h(Box, noAutofill({ component: "textarea",
         className: "textarea textarea-sm",
         "aria-label": "jModGuard reason",
         maxLength: 512,
@@ -12097,7 +12108,7 @@ function BanDialog({ guildId, onDone }) {
     else onDone();
   };
   return h(
-    DialogPanel,
+    "div",
     { className: "modal-box ban-dialog" },
     h(
       "header",
@@ -12239,8 +12250,8 @@ function tabBans() {
         "td",
         null,
         h(
-          "span",
-          { className: `badge badge-soft badge-sm ${record.active ? "badge-error" : "badge-success"}` },
+          Badge,
+          { component: "span", className: `badge badge-soft badge-sm ${record.active ? "badge-error" : "badge-success"}` },
           record.active ? "Banned" : "Unbanned",
         ),
       ),
@@ -12405,7 +12416,7 @@ function DeletionStatus({ request }) {
   return h(
     React.Fragment,
     null,
-    h("span", { className: `badge badge-soft ${info.badge}` }, info.label),
+    h(Badge, { component: "span", className: `badge badge-soft ${info.badge}` }, info.label),
     request.state === "attention" && h("p", { className: "err" }, DELETION_ATTENTION[request.attention] || "The erasure stopped before finishing. Retry."),
   );
 }
@@ -12578,7 +12589,7 @@ function TabDeletions() {
     h("h2", null, "Deletions"),
     h(DeletionIntro, { retention: result.data?.retention }),
     !isPreview() && h(
-      "div",
+      Paper,
       { className: "card bg-base-100 card-border" },
       h(
         "div",
@@ -12717,7 +12728,7 @@ function TabOwnerDeletions() {
     (result.data?.unavailable_guilds || []).length > 0 &&
       h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${result.data.unavailable_guilds.join(", ")}`),
     h(
-      "div",
+      Paper,
       { className: "card bg-base-100 card-border" },
       h(
         "div",
@@ -12734,7 +12745,7 @@ function TabOwnerDeletions() {
           "p",
           { className: "muted" },
           `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
-          h("button", { type: "button", className: "btn btn-xs btn-ghost", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
+          h(UnstyledButton, { type: "button", className: "btn btn-xs btn-ghost", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
         ),
       ),
     ),

@@ -567,7 +567,7 @@ crates/bot/src/automod.rs          rule engine + action executor
 crates/bot/src/handlers.rs         gateway events
 crates/bot/src/commands/           engine, behaviors, plans
 crates/api/src/web/                axum API + OAuth (API embed-ui serves built dist/frontend/ locally)
-frontend/               admin SPA (Bunny Storage/CDN from public artifacts; local: embedded in API; daisyUI/Headless bundled at build time, not git)
+frontend/               admin SPA (Bunny Storage/CDN from public artifacts; local: embedded in API; Mantine bundled at build time)
 migrations/             v0.2.0 schema and later migration steps
 Dockerfile.bot / Dockerfile.api
 docs/                   SETUP, INSTALL, DEPLOY-BUNNY, DEPLOY-AWS, COST, UPGRADE, ARCHITECTURE, …

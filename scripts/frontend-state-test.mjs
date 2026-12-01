@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
-import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext } from '../tools/webui/node_modules/react/index.js';
+import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId } from '../tools/webui/node_modules/react/index.js';
 import * as mantine from '../tools/webui/mantine.js';
 
 
@@ -22,7 +22,6 @@ const bootDom = new JSDOM('<html><body></body></html>', {pretendToBeVisual: true
 activate(bootDom.window);
 const { createRoot: reactRoot } = await import('../tools/webui/node_modules/react-dom/client.js');
 const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.js');
-const { Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea } = await import('../tools/webui/components.js');
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
@@ -42,7 +41,7 @@ const pages = [];
 after(() => bootDom.window.close());
 function activate(window) {
   globalThis.window = window; globalThis.document = window.document;
-  for (const name of ['HTMLElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
+  for (const name of ['HTMLElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   globalThis.getComputedStyle = window.getComputedStyle.bind(window);
   globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window);
@@ -139,8 +138,8 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
       const next = new URL(url, win.location.origin);
       Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
     } },
-    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, createRoot, flushSync,
-    Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea, ...mantine,
+    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId, createRoot, flushSync,
+    ...mantine,
     fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
     setTimeout: timerApi.setTimeout, clearTimeout: timerApi.clearTimeout,
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
@@ -1224,7 +1223,7 @@ test('no page renders the old multi-line hero card markup', () => {
   for (const page of ['app.js', 'administration.js']) {
     const js = fs.readFileSync(new URL(`../frontend/${page}`, import.meta.url), 'utf8');
     assert.doesNotMatch(js, /dashboard-hero|under your care|COMMUNITY AT A GLANCE|DAILY TRENDS/, page);
-    // The only daisyUI hero left is the empty/loading state panel, which carries no eyebrow.
+    // The only hero left is the empty/loading state panel, which carries no eyebrow.
     const heroes = [...js.matchAll(/className: "hero(?: [^"]*)?"/g)];
     assert.equal(heroes.length, page === 'app.js' ? 1 : 0, page);
   }
@@ -2880,7 +2879,7 @@ test('Members coverage banner wraps its Reconcile action inside the box', () => 
     assert.ok(block, `missing ${selector}`);
     return Object.fromEntries(block[1].split(';').map(d => d.split(':').map(v => v.trim())).filter(([k]) => k));
   };
-  // daisyUI lays a two-child alert out as auto-width grid columns; the banner opts into a wrapping flex row.
+  // The banner wraps its actions when horizontal space runs out.
   assert.equal(rule('.alert-wrap').display, 'flex');
   assert.equal(rule('.alert-wrap')['flex-wrap'], 'wrap');
   assert.equal(rule('.alert-wrap > *')['min-width'], '0');
@@ -3906,8 +3905,8 @@ for (const kind of ['rule', 'command']) {
       else await app.editCommand(null);
       assert.equal(app.isDirty(), false, 'opening the editor does not modify it');
       const panel = elements.find(n => n.classList.contains('modal-box'));
-      assert.equal(panel?.matches('.modal-open > .modal-box'), true,
-        'daisyUI only reveals editor panels that are direct children of the open modal');
+      assert.equal(Boolean(panel?.closest('.modal-overlay[role=dialog]')), true,
+        'the editor is placed inside the accessible dialog');
       const button = action === 'add'
         ? elements.find(n => n.localName === 'button' && (n.textContent === '+ add step' || n.textContent === '+ add action'))
         : elements.find(n => n.localName === 'button' && /^Remove (action|step) 1$/.test(n.getAttribute('aria-label')));
@@ -5225,7 +5224,7 @@ const analyticsLayoutProbe = `(async () => {
   });
 })()`;
 
-test('Mantine metric changes allow navigation and Automod actions keep their button styles', { timeout: 180000 }, async t => {
+test('Mantine metrics, Automod actions, and editor focus work in the built workspace', { timeout: 180000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
     : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
   if (missing) {
@@ -5269,7 +5268,14 @@ test('Mantine metric changes allow navigation and Automod actions keep their but
         filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
       };
     });
-    return JSON.stringify({ prompts, actions });
+    const add = await element('.automod-rules .page-header-actions button');
+    add.focus();
+    add.click();
+    const focused = await element('[role="dialog"] :focus');
+    const dialogLabel = focused.closest('[role="dialog"]').getAttribute('aria-label');
+    focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await element('.automod-rules .page-header-actions button:focus');
+    return JSON.stringify({ prompts, actions, dialogLabel, dialogClosed: !document.querySelector('[role="dialog"]') });
   })()`, target: { context: browser.context }, awaitPromise: true });
   const state = JSON.parse(result.value);
   assert.deepEqual(state.prompts, [], 'a metric change must not trigger a discard prompt');
@@ -5277,6 +5283,8 @@ test('Mantine metric changes allow navigation and Automod actions keep their but
     { text: 'Add custom rule', padding: true, filled: true, border: true },
     { text: 'No links or media', padding: true, filled: true, border: true },
   ]);
+  assert.equal(state.dialogLabel, 'Configuration editor');
+  assert.equal(state.dialogClosed, true, 'Escape closes the editor and returns focus to its opener');
 });
 
 test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
@@ -6583,8 +6591,6 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.match(css, /--accent:\s*#2266c2/);
   assert.match(css, /\[data-theme="dark"\][\s\S]*--bg:\s*#0d1727/);
   assert.match(css, /\[data-theme="dark"\][\s\S]*--accent:\s*#8bc1ff/);
-  assert.match(css, /--color-primary:\s*var\(--accent\)/);
-  assert.match(css, /--page-overflow:\s*visible/);
   assert.match(css, /#main-view\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.sidebar\s*\{[^}]*overflow:\s*visible/);
   assert.match(css, /#content\s*\{[^}]*max-width:\s*none/);
@@ -6593,7 +6599,7 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.doesNotMatch(css, /\.hero\s*\{[^}]*background:/);
   assert.doesNotMatch(css, /\.stat-grid/);
   assert.doesNotMatch(css, /\.btn\.primary/);
-  assert.match(css, /--color-base-100:\s*var\(--panel\)/);
+  assert.match(css, /\.bg-base-100\s*\{[^}]*background-color:\s*var\(--panel\)/);
   assert.match(js, /hero-content/);
   assert.match(js, /stat-title/);
   assert.match(js, /btn-primary/);
@@ -6986,7 +6992,7 @@ async function chooseOption(select, label) {
   await fire(select, 'change');
 }
 
-test('changing only a rule action through Headless UI marks unsaved edits', async () => {
+test('changing only a rule action in the configuration dialog marks unsaved edits', async () => {
   const h = harness();
   const modal = await h.app.editRule({name: 'Mentions', rule_id: 'mention_spam', effective: {enabled: true, dry_run: true, params: {}, actions: [{at: 1, action: 'warn'}]}});
   assert.equal(h.app.isDirty(), false);
@@ -7104,10 +7110,6 @@ test('server switcher name truncation keeps open rows inside the list and reuses
   assert.match(rule('.server-icon'), /width:\s*20px/);
   assert.match(rule('.server-icon'), /border-radius:\s*50%/);
   assert.match(rule('.server-picker > .select'), /width:\s*100%/);
-  // daisyUI menu items wrap, which sizes a row to its full text width; open rows must stay
-  // single-line and as wide as the list so the name ellipsis can apply.
-  const menu = fs.readFileSync(new URL('../tools/webui/node_modules/daisyui/components/menu.css', import.meta.url), 'utf8');
-  assert.match(menu, /& :where\(li\)\{flex-flow:column wrap/);
   assert.match(rule('.server-picker-list > li'), /flex-wrap:\s*nowrap/);
   assert.match(rule('.server-picker-list > li'), /(?:^|;)\s*min-width:\s*0/);
   for (const declaration of [/(?:^|;)\s*width:\s*100%/, /max-width:\s*100%/, /(?:^|;)\s*min-width:\s*0/, /display:\s*flex/])
@@ -7993,7 +7995,7 @@ test('field labels exclude control values and command steps have individual iden
   for (const label of h.nodes.get('#content').querySelectorAll('.field > label')) {
     assert.ok(['Message template', 'Save to'].includes(label.textContent));
     assert.ok(label.control);
-    assert.equal(label.control.getAttribute('aria-labelledby'), label.id);
+    assert.equal(label.control.labels[0], label);
   }
   const modal = await h.app.editCommand(null);
   await fire(findNode(modal, n => n.localName === 'button' && n.textContent === '+ add step'), 'click');
@@ -8005,7 +8007,7 @@ test('field labels exclude control values and command steps have individual iden
   const names = [];
   steps.forEach((step, i) => {
     for (const input of step.querySelectorAll('input, select')) {
-      const name = input.getAttribute('aria-labelledby').split(' ').map(id => h.document.getElementById(id)?.textContent || '').join(' ');
+      const name = [...input.labels].map(label => label.textContent).join(' ');
       assert.match(name, new RegExp(`[Ss]tep ${i + 1}\\b`));
       names.push(name);
     }

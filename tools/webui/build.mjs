@@ -30,8 +30,13 @@ if (jsFiles.length !== 3 || !["app.js", "administration.js", "webui-runtime.js"]
 // Preserve project and dependency license text inside the existing assets.
 function licenseText(directory) {
   const name = fs.readdirSync(directory).find((name) => /^licen[cs]e(?:\.(?:md|txt))?$/i.test(name));
-  if (!name) throw new Error("Missing dependency license: " + directory);
-  return fs.readFileSync(path.join(directory, name), "utf8").replaceAll("*/", "* /");
+  if (name) return fs.readFileSync(path.join(directory, name), "utf8").replaceAll("*/", "* /");
+  const pkg = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8"));
+  // This locked tarball omits LICENSE. Preserve the notice from the upstream source.
+  if (pkg.name === "react-remove-scroll-bar" && pkg.version === "2.3.8") {
+    return fs.readFileSync(new URL("./licenses/react-remove-scroll-bar-2.3.8.txt", import.meta.url), "utf8");
+  }
+  throw new Error("Missing dependency license: " + directory);
 }
 const projectNotice = "/*! jModGuard\n" + licenseText(root) + "\n*/";
 for (const [file, emitted] of Object.entries(bundle.metafile.outputs)) {
@@ -46,7 +51,6 @@ for (const [file, emitted] of Object.entries(bundle.metafile.outputs)) {
     "/*! " + path.relative(root, directory) + "\n" + licenseText(directory) + "\n*/").join("\n");
   fs.appendFileSync(path.join(root, file), "\n" + projectNotice + "\n" + notices + "\n");
 }
-const daisyui = fileURLToPath(import.meta.resolve("daisyui/daisyui.css"));
 const mantine = fileURLToPath(import.meta.resolve("@mantine/core/styles.css"));
 const css = buildSync({
   absWorkingDir: root,
@@ -56,11 +60,7 @@ const css = buildSync({
   minify: true,
   metafile: true,
   legalComments: "inline",
-  banner: { css: [
-    projectNotice,
-    "/*! daisyUI\n" + licenseText(path.dirname(daisyui)) + "\n*/",
-    "/*! @mantine/core\n" + licenseText(path.dirname(mantine)) + "\n*/",
-  ].join("\n") },
+  banner: { css: projectNotice + "\n/*! @mantine/core\n" + licenseText(path.dirname(mantine)) + "\n*/" },
 });
 // Build-only audit evidence: not included in published assets.
 fs.writeFileSync(path.join(root, "dist/webui-metafile.json"),

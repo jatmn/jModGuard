@@ -416,8 +416,7 @@ check, and never fetch the Discord guild list.
 Operators can install from this public repository without the private ops repo.
 See [INSTALL.md](INSTALL.md), [DEPLOY-AWS.md](DEPLOY-AWS.md) and [DEPLOY-BUNNY.md](DEPLOY-BUNNY.md).
 GitHub Actions publishes the WebUI package but does not upload it to Bunny Storage.
-The Guild WebUI loads daisyUI and Headless UI from a CDN at runtime; those libraries
-are not extra Storage objects. `scripts/public-install-acceptance-test.sh` checks
+The WebUI includes Mantine in its published CSS and JavaScript assets. `scripts/public-install-acceptance-test.sh` checks
 public-source documentation. Local tests do not prove live Bunny, Discord or AWS readiness.
 
 ## Implemented: Discord attachment capture

@@ -1,30 +1,5 @@
-/* Audited component families; see docs/WEBUI.md before adding a widget. */
-@import "daisyui/theme/light.css" layer(base);
-@import "daisyui/theme/dark.css" layer(base);
-@import "daisyui/base/scrollbar.css";
-@import "daisyui/base/reset.css";
-@import "daisyui/base/rootscrolllock.css";
-@import "daisyui/base/properties.css";
-@import "daisyui/base/rootscrollgutter.css";
-@import "daisyui/base/svg.css";
-@import "daisyui/base/rootcolor.css";
-@import "daisyui/components/checkbox.css";
-@import "daisyui/components/toggle.css";
-@import "daisyui/components/badge.css";
-@import "daisyui/components/input.css";
-@import "daisyui/components/alert.css";
-@import "daisyui/components/toast.css";
-@import "daisyui/components/fieldset.css";
-@import "daisyui/components/textarea.css";
-@import "daisyui/components/navbar.css";
-@import "daisyui/components/stat.css";
-@import "daisyui/components/table.css";
-@import "daisyui/components/modal.css";
-@import "daisyui/components/card.css";
-@import "daisyui/components/select.css";
-@import "daisyui/components/button.css";
-@import "daisyui/components/hero.css";
-@import "daisyui/components/menu.css";
+/* Core styles precede components that build on them. */
+@import "@mantine/core/styles/baseline.layer.css";
 @import "@mantine/core/styles/default-css-variables.layer.css";
 @import "@mantine/core/styles/global.layer.css";
 @import "@mantine/core/styles/UnstyledButton.layer.css";
@@ -34,4 +9,9 @@
 @import "@mantine/core/styles/Input.layer.css";
 @import "@mantine/core/styles/Paper.layer.css";
 @import "@mantine/core/styles/Progress.layer.css";
+@import "@mantine/core/styles/ModalBase.layer.css";
+@import "@mantine/core/styles/Modal.layer.css";
+@import "@mantine/core/styles/Overlay.layer.css";
+@import "@mantine/core/styles/Table.layer.css";
+@import "../../frontend/controls.css";
 @import "../../frontend/style.css";

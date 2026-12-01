@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 
+const controls = readFileSync(new URL("../frontend/controls.css", import.meta.url), "utf8");
 const css = readFileSync(new URL("../frontend/style.css", import.meta.url), "utf8");
 
 function tokens(selector, source = css) {
@@ -25,7 +26,7 @@ function contrast(first, second) {
   return (high + 0.05) / (low + 0.05);
 }
 
-// sRGB hex <-> OKLab, matching the color-mix(in oklab, ...) daisyUI uses for soft alerts.
+// sRGB hex <-> OKLab, matching color-mix(in oklab, ...) for soft alerts.
 const linear = (c) => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
 const gamma = (c) => c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
 function oklab(hex) {
@@ -48,11 +49,12 @@ function mixOklab(color, base, share) {
     .map((c) => Math.round(Math.min(1, Math.max(0, gamma(c))) * 255).toString(16).padStart(2, "0")).join("")}`;
 }
 
-// The daisyUI color variables are declared as var(--token) aliases in the theme blocks.
 function statusColor(name) {
-  const aliases = [...css.matchAll(new RegExp(`--color-${name}:\\s*var\\((--[\\w-]+)\\)`, "g"))].map((match) => match[1]);
-  assert.ok(aliases.length >= 2 && aliases.every((alias) => alias === aliases[0]), `--color-${name} must alias one token in both themes`);
-  return aliases[0];
+  const group = name === "info" ? ".badge-primary, .badge-info, .alert-info" : `.badge-${name}, .alert-${name}`;
+  const body = rule(group, controls);
+  const token = declaration(body, "--status-tone")?.match(/^var\((--[\w-]+)\)$/)?.[1];
+  assert.ok(token, `missing color token for ${name}`);
+  return token;
 }
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
@@ -72,7 +74,7 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
   test(`${theme} soft status alerts keep readable text`, () => {
     const colors = tokens(selector);
-    // daisyUI 5 alert-soft: the status color as text on 8% of it mixed into base-100 (--panel).
+    assert.match(rule(".alert", controls), /color-mix\(in oklab, var\(--status-tone\) 8%, var\(--panel\)\)/);
     for (const name of ["warning", "info", "error", "success"]) {
       const text = colors[statusColor(name)];
       const ratio = contrast(text, mixOklab(text, colors["--panel"], 0.08));
@@ -101,26 +103,14 @@ test("page notices use soft status alerts", () => {
 });
 
 test("component borders use the contrast-tested theme colors", () => {
-  // daisyUI 5 uses --border as a width in its border shorthand. Defining it as
-  // a theme color invalidates that shorthand and makes unchecked boxes invisible.
-  assert.doesNotMatch(css, /(?:^|[;{\s])--border\s*:/m);
   assert.match(css, /--shell-border:\s*#[\da-fA-F]{6}/);
   assert.match(css, /border:\s*1px solid var\(--shell-border\)/);
-  assert.match(css, /\.input, \.select, \.textarea\s*\{\s*--input-color:\s*var\(--input-border\)/);
-  const checkbox = css.match(/\.checkbox\s*\{([^}]*)\}/)?.[1];
-  assert.ok(checkbox, "missing checkbox theme rule");
-  assert.match(checkbox, /border-width:\s*2px/);
-  assert.match(checkbox, /border-color:\s*var\(--input-border\)/);
-  // daisyUI owns the checked fill inside a CSS layer; an unlayered fill here hides its check mark.
-  assert.doesNotMatch(checkbox, /background-color\s*:/);
-  assert.match(css, /\.btn:not\([^}]*\)\s*\{\s*border-color:\s*var\(--input-border\)/);
+  assert.equal(declaration(rule(".input, .select, .textarea", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".btn", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".toggle", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".checkbox, .toggle", controls), "accent-color"), "var(--accent)");
 });
 
-// #590 desktop density: the theme alias blocks carry the shared scale tokens.
-const THEME_BLOCKS = [
-  ["light", ':root, :root[data-theme="light"], [data-theme="light"]'],
-  ["dark", ':root[data-theme="dark"], [data-theme="dark"]'],
-];
 function rule(selector, source = css) {
   const at = source.split("\n").findIndex((line) => line.startsWith(`${selector} {`));
   assert.ok(at >= 0, `missing rule ${selector}`);
@@ -170,27 +160,18 @@ test("public policies use readable dashboard colors in both system themes", () =
   }
 });
 
-// daisyUI 5.7: btn/input/select height = --size-field x10 (sm x8, xs x6); checkbox/badge = --size-selector x6.
-const FIELD = { md: 10, sm: 8, xs: 6 };
-
-for (const [theme, selector] of THEME_BLOCKS) {
-  test(`${theme} theme tokens set the desktop admin-console scale`, () => {
-    const body = rule(selector);
-    const value = (name) => px(declaration(body, name));
-    const font = value("--ui-font-size");
-    assert.ok(font >= 13 && font <= 14, `${theme} body text ${font}px`);
-    assert.ok(value("--ui-font-size-sm") >= 12, `${theme} secondary text must stay readable`);
-    const field = value("--size-field");
-    assert.ok(field * FIELD.md >= 28 && field * FIELD.md <= 32, `${theme} control height ${field * FIELD.md}px`);
-    assert.ok(field * FIELD.sm >= 24, `${theme} small control ${field * FIELD.sm}px`);
-    assert.ok(value("--size-selector") * 6 >= 24, `${theme} checkbox ${value("--size-selector") * 6}px`);
-    assert.equal(value("--target-min"), 24, `${theme} target floor`);
-    assert.ok(value("--card-p") <= 16, `${theme} card padding`);
-    assert.ok(value("--ui-gap") <= 12, `${theme} section gap`);
-    const stat = value("--stat-value-size");
-    assert.ok(stat >= 16 && stat <= 22, `${theme} stat numeral ${stat}px`);
-  });
-}
+test("shared desktop scale keeps controls compact and readable in both themes", () => {
+  const shared = rule(":root", controls);
+  const value = (name) => px(declaration(shared, name));
+  assert.ok(value("--ui-font-size") >= 13 && value("--ui-font-size") <= 14);
+  assert.ok(value("--ui-font-size-sm") >= 12);
+  assert.ok(value("--control-height") >= 28 && value("--control-height") <= 32);
+  assert.ok(value("--compact-height") >= 24);
+  assert.equal(value("--target-min"), 24);
+  assert.ok(value("--card-p") <= 16);
+  assert.ok(value("--ui-gap") <= 12);
+  assert.ok(value("--stat-value-size") >= 16 && value("--stat-value-size") <= 22);
+});
 
 test("the page uses the scale tokens instead of the old touch-sized values", () => {
   assert.match(rule("body"), /font-size:\s*var\(--ui-font-size\)/);
@@ -222,17 +203,18 @@ test("compact controls keep a visible focus ring with 3:1 contrast on every surf
 });
 
 test("the smallest interactive controls keep 24px targets", () => {
-  // daisyUI btn-xs/btn-sm/btn-square and input/select heights come from --size-field; the
-  // floor covers any variant smaller than the target minimum.
-  assert.match(rule(".btn, .input, .select, .info-tip-trigger"), /min-height:\s*var\(--target-min\)/);
+  assert.equal(declaration(rule(".btn-xs", controls), "min-height"), "var(--target-min)");
+  assert.equal(declaration(rule(".btn-sm", controls), "min-height"), "var(--compact-height)");
+  assert.equal(declaration(rule(".input, .select, .textarea", controls), "min-height"), "var(--control-height)");
+  assert.match(rule(".info-tip-trigger"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".btn-square, .btn-circle, .info-tip-trigger"), /min-width:\s*var\(--target-min\)/);
   assert.match(rule("#tabs button"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".administration-badge"), /min-height:\s*var\(--target-min\)/);
   // No first-party rule pins a control below 24px.
-  for (const [, selectors, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+  for (const [, selectors, body] of (css + controls).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     // Only rules whose subject (the last compound selector) is the control itself.
     const subjects = selectors.split(",").map((part) => part.trim().split(/\s+|>/).filter(Boolean).at(-1) ?? "");
-    if (!subjects.some((subject) => /^(?:\.(?:btn|input|select|checkbox|info-tip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
+    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:btn|input|select|checkbox|info-tip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
     for (const [, property, value] of body.matchAll(/(?:^|;)\s*((?:min-)?(?:height|width)):\s*([\d.]+(?:px|rem))/g))
       assert.ok(px(value) >= 24, `${selectors.trim()} ${property}: ${value}`);
   }
@@ -245,18 +227,15 @@ test("the smallest interactive controls keep 24px targets", () => {
 });
 
 test("narrow and touch screens scale controls up, never below the 24px target", () => {
-  const narrow = mediaBlock("(max-width: 720px), (pointer: coarse)");
-  const desktop = px(declaration(rule(THEME_BLOCKS[0][1]), "--size-field"));
-  const field = narrow.match(/^\s*(:root[^{]*)\{\s*--size-field:\s*([\d.]+rem);\s*\}/m);
-  assert.ok(field, "narrow screens restate --size-field for both themes");
-  for (const [, selector] of THEME_BLOCKS)
-    for (const part of selector.split(/,\s*/)) assert.ok(field[1].includes(part), `narrow override covers ${part}`);
-  assert.ok(px(field[2]) >= desktop, "narrow screens never shrink controls");
-  assert.ok(px(field[2]) * FIELD.xs >= 24, `narrow xs control ${px(field[2]) * FIELD.xs}px`);
-  // No media query lowers the target floor or the shared scale.
-  for (const [, query] of css.matchAll(/@media ([^{]+)\{/g)) {
-    const body = mediaBlock(query.trim());
-    assert.doesNotMatch(body, /--target-min|--ui-font-size|--size-selector/, query);
+  const narrow = mediaBlock("(max-width: 720px), (pointer: coarse)", controls);
+  const desktop = rule(":root", controls);
+  for (const size of ["--control-height", "--compact-height"]) {
+    assert.ok(px(declaration(narrow, size)) >= px(declaration(desktop, size)), `${size} grows on narrow screens`);
+  }
+  for (const source of [controls, css]) {
+    for (const [, query] of source.matchAll(/@media ([^{]+)\{/g)) {
+      assert.doesNotMatch(mediaBlock(query.trim(), source), /--target-min|--ui-font-size/, query);
+    }
   }
 });
 
@@ -292,7 +271,7 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
 }
 
 // #588: fixed-meaning icon colors. Each --icon-* intent has one light and one dark shade,
-// separate from the daisyUI theme tokens, and every shade stays visible on each surface an
+// separate from the theme tokens, and every shade stays visible on each surface an
 // icon is drawn on in its theme.
 const iconIntents = JSON.parse(readFileSync(new URL("../frontend/icons.js", import.meta.url), "utf8")
   .match(/export const ICON_INTENTS = (\[[^\]]*\]);/)[1]);
@@ -305,11 +284,6 @@ function iconPalettes() {
   }
   for (const theme of ["light", "dark"]) assert.ok(palettes[theme], `missing ${theme} --icon-* palette`);
   return palettes;
-}
-// sRGB source-over: daisyUI menu hover paints base-content at 10% over the sidebar.
-function over(color, base, alpha) {
-  const [top, bottom] = [color, base].map((hex) => hex.slice(1).match(/../g).map((value) => parseInt(value, 16)));
-  return `#${top.map((value, index) => Math.round(value * alpha + bottom[index] * (1 - alpha)).toString(16).padStart(2, "0")).join("")}`;
 }
 function hue(hex) {
   const [r, g, b] = hex.slice(1).match(/../g).map((value) => parseInt(value, 16) / 255);
@@ -330,9 +304,9 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     const colors = tokens(selector);
     const icons = iconPalettes()[theme];
     const surfaces = {
-      panel: colors["--panel"], "panel2 (icon button hover)": colors["--panel2"], "hero (zebra rows)": colors["--hero"],
+      panel: colors["--panel"], "panel2 (icon button hover)": colors["--panel2"], "panel2 (zebra rows)": colors["--panel2"],
       bg: colors["--bg"], input: colors["--input"], sidebar: colors["--sidebar"], "side-hover": colors["--side-hover"],
-      "selected (sidebar active)": colors["--selected"], "sidebar menu hover": over(colors["--text"], colors["--sidebar"], 0.1),
+      "selected (sidebar active)": colors["--selected"],
       ...Object.fromEntries(["warning", "info", "error", "success"].map((name) =>
         [`badge-soft ${name}`, mixOklab(colors[statusColor(name)], colors["--panel"], 0.08)])),
     };
@@ -376,7 +350,7 @@ test("icon colors are their own palette, the same meanings in both themes", () =
       assert.ok(Math.min(drift, 360 - drift) <= 20, `--icon-${intent} keeps its hue across themes (${drift.toFixed(0)} degrees)`);
     }
   }
-  // Icons never take the daisyUI theme colors.
+  // Icon meanings have their own palette.
   for (const [, selector, body] of css.matchAll(/([^{}]*(?:svg\.icon|btn-icon|nav-icon)[^{}]*)\{([^{}]*)\}/g)) {
     assert.doesNotMatch(body, /--color-(?:primary|secondary|accent)|var\(--(?:focus|selected)\)|(?:^|[;\s])color:\s*var\(--accent\)/,
       `${selector.trim()} uses a theme color for an icon`);
@@ -386,14 +360,13 @@ test("icon colors are their own palette, the same meanings in both themes", () =
 test("icon buttons keep a 24px target and a visible focus ring", () => {
   const button = iconCssRule(".btn.btn-icon");
   const rem = (value) => Number(value.match(/([\d.]+)rem/)[1]);
-  assert.ok(rem(button.match(/--size:\s*([^;]+)/)[1]) >= 1.5, "icon buttons render at least 24px square");
+  assert.equal(declaration(button, "height"), "var(--target-min)");
   for (const property of ["min-width", "min-height"]) {
-    const value = button.match(new RegExp(`${property}:\\s*([^;]+)`))?.[1];
-    assert.ok(value, `icon buttons set ${property}`);
-    assert.ok(rem(value) >= 1.5, `${property} floor ${value} is at least 24px`);
+    const value = declaration(button, property)?.match(/^var\(--target-min, ([^)]+)\)$/)?.[1];
+    assert.ok(value && rem(value) >= 1.5, `${property} floor is at least 24px`);
   }
   assert.match(iconCssRule(".btn.btn-icon:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
-  assert.match(iconCssRule(".btn.btn-icon:hover:not(:disabled)"), /--btn-bg:\s*var\(--panel2\)/);
+  assert.match(iconCssRule(".btn.btn-icon:hover:not(:disabled)"), /background-color:\s*var\(--panel2\)/);
   assert.match(iconCssRule(".btn.btn-icon:hover:not(:disabled)"), /border-color:\s*var\(--text\)/);
   // Busy and disabled actions grey their icon with the control.
   assert.match(iconCssRule('.btn:is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
@@ -418,9 +391,8 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       return colors[name];
     };
     const tile = token(rule(".dashboard-section .stats"), "background");
-    const link = token(rule(".btn.setup-link"), "--btn-color");
-    // daisyUI 5 .btn:hover darkens --btn-color with 7% black in OKLab.
-    const surfaces = { "Overview tile": tile, "Getting started card": colors["--panel"], "setup link": link, "setup link hover": mixOklab("#000000", link, 0.07) };
+    const link = token(rule(".btn.setup-link"), "background-color");
+    const surfaces = { "Overview tile": tile, "Getting started card": colors["--panel"], "setup link": link, "setup link hover": token(rule(".btn:hover:not(:disabled)", controls), "background-color") };
     const tiles = Object.entries(iconMaps.DASHBOARD_ICONS);
     assert.equal(tiles.length, 11, "one icon per Overview tile");
     const checks = [

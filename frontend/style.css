@@ -31,73 +31,18 @@
   --overlay: #040b18cc;
   --welcome-glow: #244a76;
 }
-:root, :root[data-theme="light"], [data-theme="light"] {
-  --color-base-100: var(--panel); --color-base-200: var(--hero); --color-base-300: var(--panel2);
-  --color-base-content: var(--text); --color-primary: var(--accent); --color-primary-content: var(--accent-text);
-  --color-secondary: var(--selected); --color-secondary-content: var(--selected-text);
-  --color-accent: var(--focus); --color-accent-content: var(--accent-text);
-  --color-neutral: var(--text); --color-neutral-content: var(--panel);
-  --color-info: var(--accent); --color-info-content: var(--accent-text);
-  --color-success: var(--good); --color-success-content: var(--accent-text);
-  --color-warning: var(--warn); --color-warning-content: var(--text);
-  --color-error: var(--bad); --color-error-content: var(--accent-text);
-  --radius-field: 0.4375rem; --radius-box: 0.875rem; --radius-selector: 0.5rem;
-  --root-bg: var(--bg);
-  /* Desktop admin-console density (#590), shared by both themes. daisyUI sizes
-     btn/input/select from --size-field (default x10 = 30px, sm x8 = 24px) and
-     checkbox/badge from --size-selector (x6 = 24px). --target-min is the
-     WCAG 2.2 target-size floor every interactive control keeps. */
-  --ui-font-size: 0.875rem; --ui-font-size-sm: 0.8125rem;
-  --size-field: 0.1875rem; --size-selector: 0.25rem; --target-min: 1.5rem;
-  --card-p: 1rem; --ui-gap: 0.75rem; --stat-value-size: 1.25rem;
-}
-:root[data-theme="dark"], [data-theme="dark"] {
-  --color-base-100: var(--panel); --color-base-200: var(--hero); --color-base-300: var(--panel2);
-  --color-base-content: var(--text); --color-primary: var(--accent); --color-primary-content: var(--accent-text);
-  --color-secondary: var(--selected); --color-secondary-content: var(--selected-text);
-  --color-accent: var(--focus); --color-accent-content: var(--accent-text);
-  --color-neutral: var(--text); --color-neutral-content: var(--panel);
-  --color-info: var(--accent); --color-info-content: var(--accent-text);
-  --color-success: var(--good); --color-success-content: var(--accent-text);
-  --color-warning: var(--warn); --color-warning-content: var(--text);
-  --color-error: var(--bad); --color-error-content: var(--accent-text);
-  --root-bg: var(--bg);
-  --ui-font-size: 0.875rem; --ui-font-size-sm: 0.8125rem;
-  --size-field: 0.1875rem; --size-selector: 0.25rem; --target-min: 1.5rem;
-  --card-p: 1rem; --ui-gap: 0.75rem; --stat-value-size: 1.25rem;
-}
-/* Touch and narrow screens scale fields back up (btn 40px, sm 32px, xs 24px); the
-   --target-min floor below still applies. Same selectors so both themes follow. */
-@media (max-width: 720px), (pointer: coarse) {
-  :root, :root[data-theme="light"], [data-theme="light"], :root[data-theme="dark"], [data-theme="dark"] { --size-field: 0.25rem; }
-}
-:root {
-  --page-overflow: visible;
-  --page-has-scroll: auto;
-  --page-scroll-lock: ;
-  scrollbar-gutter: auto;
-}
-:root:not(span) {
-  overflow: visible;
-  scrollbar-gutter: auto;
-  animation: none;
-  background-image: none;
-}
-
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
 body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size); line-height: 1.5; }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
-.btn, .input, .select, .info-tip-trigger { min-height: var(--target-min); }
 .btn-square, .btn-circle, .info-tip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
-:is(.btn, .input, .select, .textarea, .checkbox, .menu button, .info-tip-trigger, a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.btn, .input, .select, .textarea, .checkbox, .toggle, .menu button, .info-tip-trigger, a, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hidden, [hidden] { display: none !important; }
 .w-full { width: 100%; }
-/* Only the theme utilities used by these pages; widgets remain daisyUI components. */
-.bg-base-100 { background-color: var(--color-base-100); }
-.bg-base-200 { background-color: var(--color-base-200); }
-.text-warning { color: var(--color-warning); }
+.bg-base-100 { background-color: var(--panel); }
+.bg-base-200 { background-color: var(--hero); }
+.text-warning { color: var(--warn); }
 @layer utilities { .rounded-box { border-radius: var(--radius-box); } }
 .skip-link { position: fixed; top: -80px; left: 16px; z-index: 100; padding: 12px; background: var(--panel); }
 .skip-link:focus { top: 12px; }
@@ -143,11 +88,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .form-actions > .field { margin-bottom: 0; }
 .checkbox-label { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 650; color: var(--text); }
 .checkbox-group { margin-bottom: 12px; }
-/* Keep daisyUI's --border width token; shell border colors use --shell-border. */
-.input, .select, .textarea { --input-color: var(--input-border); }
-.checkbox { --input-color: var(--accent); border-width: 2px; border-color: var(--input-border); color: var(--accent-text); }
-.btn:not(.btn-primary, .btn-secondary, .btn-accent, .btn-neutral, .btn-info, .btn-success, .btn-warning, .btn-error, .btn-ghost, .btn-link, .btn-outline) { border-color: var(--input-border); }
-/* Icon row actions: square daisyUI buttons rendering one stroke icon (see IconButton in app.js). */
+/* Icon row actions: square buttons rendering one stroke icon (see IconButton in app.js). */
 .btn-icon svg { width: 1rem; height: 1rem; display: block; }
 .standalone-action { margin-bottom: 10px; }
 .action-row > .select, .action-row > select { flex: 0 1 110px; }
@@ -159,8 +100,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 
 .server-picker > .select { width: 100%; margin-top: 6px; }
 .server-picker > label { text-transform: uppercase; }
-/* Sidebar server switcher (ServerPicker in app.js): a button styled by the daisyUI select (size and chevron)
-   opening a daisyUI menu as the listbox. 20px round server icons; long names end in an ellipsis. */
+/* The sidebar server switcher uses a select-sized trigger and a listbox with server icons. */
 .server-picker-trigger { cursor: pointer; text-align: start; }
 .server-picker-trigger:disabled { cursor: not-allowed; }
 .server-picker-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -168,8 +108,6 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .server-icon-letter { display: inline-flex; align-items: center; justify-content: center; background: var(--selected); color: var(--selected-text); font-size: 11px; font-weight: 700; line-height: 1; }
 .server-picker-list { position: absolute; z-index: 20; inset-inline: 8px; width: auto; flex-wrap: nowrap; max-height: min(20rem, 60dvh); overflow-y: auto; overflow-x: hidden; margin-top: 2px; padding: 4px; background: var(--panel); color: var(--text); border: 1px solid var(--shell-border); border-radius: var(--radius-box); box-shadow: 0 6px 18px #0000002e; }
 .server-picker-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* daisyUI menu items wrap (flex-flow: column wrap), which sizes each row to its full text width;
-   a single-line item stretched to the list width lets long names end in the ellipsis instead. */
 .server-picker-list > li { flex-wrap: nowrap; min-width: 0; max-width: 100%; }
 .server-picker-list [role=option] { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 100%; min-width: 0; min-height: var(--target-min); }
 /* The keyboard-active option keeps the shared focus ring while focus stays on the list. */
@@ -245,7 +183,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 #content p { line-height: 1.5; }
 #content .card { border: 1px solid var(--shell-border); }
 #content .card-body { gap: .75rem; }
-/* Compact tables and stats: daisyUI defaults are 12px/16px cells and 32px numerals. */
+/* Compact tables and stats. */
 .table :where(th, td) { padding-block: .375rem; padding-inline: .625rem; }
 .stats .stat { padding: .5rem .75rem; row-gap: 2px; }
 .stat-title { color: var(--muted); font-size: .75rem; }
@@ -257,7 +195,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .page-header-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
 /* Info tooltip: a focusable trigger whose text is its aria-description. */
 .info-tip { position: relative; display: inline-flex; vertical-align: middle; }
-.info-tip-trigger { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--accent); font-size: .8125rem; line-height: 1; cursor: help; }
+.info-tip-trigger { min-height: var(--target-min); display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--accent); font-size: .8125rem; line-height: 1; cursor: help; }
 .info-tip-trigger:hover { background: var(--panel2); }
 .info-tip-text { position: absolute; z-index: 40; top: calc(100% + 4px); inset-inline-start: 0; width: max-content; max-width: min(20rem, 80vw); padding: 8px 10px; border: 1px solid var(--shell-border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: var(--ui-font-size-sm); font-weight: 400; line-height: 1.45; white-space: normal; text-align: start; box-shadow: 0 6px 18px #0000002e; }
 /* Transparent bridge over the gap and border above the text: the pointer stays inside the hover area on its way to it. */
@@ -295,7 +233,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 
 .getting-started { border-left: 4px solid var(--accent) !important; }
 .setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.btn.setup-link { --btn-color: var(--input); --btn-fg: var(--text); --depth: 0; height: auto; align-items: flex-start; justify-content: flex-start; gap: 8px; padding: 8px 10px; border-color: var(--shell-border); border-radius: 8px; text-align: left; font-weight: inherit; }
+.btn.setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; gap: 8px; padding: 8px 10px; border-color: var(--shell-border); border-radius: 8px; text-align: left; font-weight: inherit; }
 .setup-link > span:nth-child(2) { flex: 1; min-width: 0; }
 .setup-link strong, .setup-link span span { display: block; }
 .setup-link span span { color: var(--muted); font-size: .8125rem; margin-top: 2px; line-height: 1.4; }
@@ -310,8 +248,11 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .dashboard-note strong { flex-shrink: 0; }
 .dashboard-note p { color: var(--muted); }
 
-.modal-overlay { padding: 24px; }
-.modal-box { width: min(56rem, 100%); max-width: 56rem; max-height: calc(100dvh - 48px); border: 1px solid var(--shell-border); }
+.modal-overlay { border: 1px solid var(--shell-border); overflow: hidden; }
+.modal-overlay:has(.case-view) { flex-basis: min(60rem, 100%); }
+.modal-overlay:has(.ban-dialog) { flex-basis: min(34rem, 100%); }
+.modal-box { padding: 24px; min-width: 0; max-height: calc(100dvh - 2 * var(--dialog-gutter) - 2px); overflow: auto; }
+.modal-action { display: flex; justify-content: flex-end; margin-top: 16px; }
 .editor-heading { margin-bottom: 16px; }
 .editor-heading h3 { margin: 4px 0 6px; }
 .rule-editor .textarea { min-height: 10rem; line-height: 1.65; }
@@ -321,8 +262,6 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .rule-editor-header h3 { margin: 2px 0 0; }
 .rule-toggles { display: flex; gap: 16px; flex-wrap: wrap; padding-top: 4px; }
 .toggle-label { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 650; color: var(--text); }
-.toggle { --input-color: var(--input-border); }
-.toggle:checked { --input-color: var(--accent); }
 .rule-summary { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--hero-border); border-left: 3px solid var(--accent); border-radius: 8px; background: var(--hero); font-weight: 600; line-height: 1.45; }
 .editor-section { padding: 10px 12px; margin-block: 8px; display: flex; flex-direction: column; gap: 8px; }
 .editor-section-title { margin: 0; font-size: var(--ui-font-size-sm); font-weight: 750; letter-spacing: .4px; text-transform: uppercase; color: var(--muted); }
@@ -345,7 +284,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .id-picker .select, .id-picker .input { width: 100%; }
 /* List pages (#622): Badwords, Known spam and Known-bad images share one column at the rule
    editor's width: status, add form, list, then a collapsible tester or preview. Every
-   control keeps daisyUI's default height, so inputs, selects and buttons line up. */
+   control uses the shared height so inputs, selects and buttons line up. */
 .list-page { max-width: 56rem; }
 .list-card > .card-body, .list-card > details > .card-body { padding: 14px 18px; gap: 10px; }
 .list-card .card-title { margin: 0; }
@@ -393,7 +332,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .command-step .id-picker { margin: 0; }
 .emoji-select { width: auto; }
 .raw-behavior { margin: 0; max-height: 14rem; overflow: auto; padding: 8px 10px; border: 1px solid var(--shell-border); border-radius: 8px; background: var(--panel2); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.rule-editor > .modal-action { position: sticky; bottom: 0; z-index: 1; margin-top: 4px; padding-bottom: 16px; background: var(--color-base-100); }
+.rule-editor > .modal-action { position: sticky; bottom: 0; z-index: 1; margin-top: 4px; padding-bottom: 16px; background: var(--panel); }
 .modal-action > .field { margin: 0 auto 0 0; flex: 1 1 220px; }
 .modal-action > .field > select { width: 100%; }
 
@@ -435,7 +374,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .template-preview .discord-markdown ul { list-style: disc; }
 .template-preview .discord-markdown ol { list-style: decimal; }
 .template-preview .discord-markdown pre { overflow-x: auto; white-space: pre-wrap; }
-.template-preview .discord-markdown code { background: var(--color-base-300); font-family: monospace; }
+.template-preview .discord-markdown code { background: var(--panel2); font-family: monospace; }
 .template-preview .discord-markdown a { color: var(--color-info); text-decoration: underline; }
 .preview-spoiler { display: inline-block; }
 .preview-spoiler summary { cursor: pointer; }
@@ -460,15 +399,14 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 }
 @media (max-width: 720px) {
   .dashboard-note { flex-direction: column; gap: 6px; }
-  .modal-overlay { padding: 12px; }
-  .modal-box { padding: 20px; max-height: calc(100dvh - 24px); }
+  .modal-box { padding: 20px; }
   .editor-columns { grid-template-columns: minmax(0, 1fr); }
   .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
   .editor-footer { align-items: stretch; }
   .editor-footer .row { flex-wrap: wrap; }
 }
 
-/* Owner Updates shares the workspace palette and daisyUI components. */
+/* Owner Updates shares the workspace palette and Mantine components. */
 .administration-page #content { max-width: 1440px; margin-inline: auto; padding: 20px 24px; gap: 16px; }
 .administration-header, .administration-tools, .administration-overview, .administration-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .administration-header { padding-bottom: 10px; border-bottom: 1px solid var(--shell-border); }
@@ -492,7 +430,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .administration-technical .administration-detail, .administration-browser .administration-detail { margin-top: 8px; }
 .administration-technical .administration-detail span, .administration-browser .administration-detail span { font-family: ui-monospace, monospace; font-size: 12px; }
 .administration-actions { justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
-.administration-actions .btn { height: auto; min-height: calc(var(--size-field) * 10); white-space: normal; }
+.administration-actions .btn { height: auto; min-height: var(--control-height); white-space: normal; }
 .administration-policy { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; padding: 10px 0 0; border: 0; border-top: 1px solid var(--shell-border); min-width: 0; }
 .administration-policy legend { padding-right: 8px; font-size: 12px; color: var(--muted); }
 .administration-policy .field { margin: 0; }
@@ -532,14 +470,14 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
   .platform-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-.log-embed { border-left: 4px solid; border-radius: 4px; padding: 8px 12px; background: var(--color-base-200); overflow-wrap: anywhere; }
+.log-embed { border-left: 4px solid; border-radius: 4px; padding: 8px 12px; background: var(--hero); overflow-wrap: anywhere; }
 .log-embed-title { display: block; margin-bottom: 8px; }
 .log-embed-field { margin-top: 8px; }
 .log-embed-field > strong { display: block; }
 .log-embed-field > div, .log-embed-description { white-space: pre-wrap; }
 
 /* #588 icon palette and colored icons. Every Web UI icon is an SVG from frontend/icons.js
-   drawn in one fixed color per meaning. The --icon-* palette is separate from the daisyUI
+   drawn in one fixed color per meaning. The --icon-* palette is separate from the
    theme tokens (never primary/secondary/accent), so switching themes changes only the shade.
    Each shade keeps at least 3:1 against the surfaces icons sit on in its theme
    (scripts/frontend-contrast-test.mjs). */
@@ -563,8 +501,8 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .btn:is(:disabled, [aria-disabled="true"]) svg.icon { color: inherit; }
 /* Compact icon row actions (#590 desktop scale): a 24px square on the card surface; hover
    tints the square and outlines it; keyboard focus keeps a 2px ring. */
-.btn.btn-icon { --size: 1.5rem; --btn-color: var(--panel); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
-.btn.btn-icon:hover:not(:disabled) { --btn-bg: var(--panel2); border-color: var(--text); }
+.btn.btn-icon { height: var(--target-min); background-color: var(--panel); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
+.btn.btn-icon:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--text); }
 .btn.btn-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Sidebar items and the sidebar's own buttons: the icon sits on its own --panel tile, so it keeps
    its meaning color and contrast on the default, hover, and inverted active rows, and in the
@@ -740,7 +678,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-avatar { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 1.5rem; height: 1.5rem; border-radius: 999px; background: var(--selected); color: var(--selected-text); font-size: .75rem; font-weight: 700; }
 .case-avatar-lg { width: 2.5rem; height: 2.5rem; font-size: 1rem; }
 .case-avatar .icon { width: 1.25rem; height: 1.25rem; }
-.modal-box.case-view { display: flex; flex-direction: column; gap: 16px; width: min(60rem, 100%); max-width: 60rem; padding-bottom: 0; }
+.modal-box.case-view { display: flex; flex-direction: column; gap: 16px; padding-bottom: 0; }
 .case-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--shell-border); }
 .case-title { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; min-width: 0; }
 .case-header h2 { margin: 0; font-size: 1.125rem; }
@@ -783,7 +721,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-file img, .case-file-placeholder { display: flex; align-items: center; justify-content: center; width: 100%; height: 7.5rem; border-radius: 6px; background: var(--panel2); object-fit: cover; }
 .case-file-placeholder .icon { width: 2rem; height: 2rem; }
 .case-file-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: var(--ui-font-size-sm); }
-.case-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; padding: 12px 0 16px; border-top: 1px solid var(--shell-border); background: var(--color-base-100); }
+.case-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; padding: 12px 0 16px; border-top: 1px solid var(--shell-border); background: var(--panel); }
 .case-note-form { display: flex; flex: 1 1 20rem; align-items: flex-end; gap: 8px; min-width: 0; }
 .case-note-form .textarea { flex: 1 1 auto; min-width: 0; min-height: 2.5rem; }
 .case-remove { margin-inline-start: auto; }
@@ -817,7 +755,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .ban-reason-editor { display: flex; flex-direction: column; gap: 6px; min-width: 14rem; }
 .ban-reason-editor .textarea { width: 100%; }
 .ban-reason-editor .field-help { margin: 0; }
-.modal-box.ban-dialog { display: flex; flex-direction: column; gap: 16px; width: min(34rem, 100%); }
+.modal-box.ban-dialog { display: flex; flex-direction: column; gap: 16px; }
 .ban-form { display: flex; flex-direction: column; gap: 4px; }
 .ban-form .input, .ban-form .select { width: 100%; }
 .ban-receipt p { margin: 0 0 8px; }
