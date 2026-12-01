@@ -1203,6 +1203,7 @@ fn total_changes(conn: &impl SqlExecutor) -> Result<i64> {
 /// presentation marker is set. The payloads must match the UPDATE literals.
 fn legacy_stats_payloads(shipped: &crate::types::CommandDef) -> Result<(String, String)> {
     let mut without_alias = shipped.clone();
+    without_alias.category = "Utility".into();
     without_alias.permission = "everyone".into();
     without_alias.description =
         "This server's retained moderation counts (records, warns, bans).".into();
@@ -1617,16 +1618,12 @@ fn seed_globals_sql(
             .into_iter()
             .find(|cmd| cmd.name == "stats")
             .context("shipped stats command")?;
-        let mut legacy = stats.clone();
-        legacy.aliases.clear();
-        legacy.permission = "everyone".into();
-        legacy.description =
-            "This server's retained moderation counts (records, warns, bans).".into();
+        let (legacy, _) = legacy_stats_payloads(&stats)?;
         if !status_taken {
             commands.push_str(&format!(
                 "UPDATE commands SET data = {} WHERE name = 'stats' AND data = {};\n",
                 sql_text(&serde_json::to_string(&stats)?),
-                sql_text(&serde_json::to_string(&legacy)?)
+                sql_text(&legacy)
             ));
         }
         markers.push("readable_log_defaults_v1");

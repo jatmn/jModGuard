@@ -939,11 +939,12 @@ pub async fn finish_server_enrollment(
 }
 
 // Only this exact membership was enrolled when the instance upgraded.
-const GRANDFATHERED_DASHBOARD: &str = "EXISTS(SELECT 1 FROM dashboard_discord_enrollments d
+pub(super) const GRANDFATHERED_DASHBOARD: &str =
+    "EXISTS(SELECT 1 FROM dashboard_discord_enrollments d
             WHERE d.guild_id=e.guild_id AND d.enrollment_id=e.id)";
 
 // A grant has no standing beyond the approved, currently bound membership.
-const LIVE_DELEGATE: &str = "
+pub(super) const LIVE_DELEGATE: &str = "
     SELECT g.user_id FROM server_admin_guilds g
     JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
     WHERE g.guild_id=e.guild_id AND g.enrollment_id=e.id AND g.disabled=0 AND e.active=1";

@@ -424,6 +424,12 @@ pub enum Behavior {
     },
 }
 
+impl Behavior {
+    pub fn is_system_admin_only(&self) -> bool {
+        matches!(self, Self::Stats)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlanStep {

@@ -4802,6 +4802,117 @@ async fn enabled_only_command_updates_preserve_saved_fields_and_scope() {
 }
 
 #[tokio::test]
+async fn system_admin_status_commands_are_listed_but_guild_admins_cannot_configure_them() {
+    use jmodguard::db::SqlExecutor;
+
+    let f = Fixture::new(false).await;
+    f.enroll(10).await;
+    let mut legacy = crate::defaults::custom_command_fixture("old-report");
+    legacy.behavior = crate::types::Behavior::Stats;
+    let data = serde_json::to_string(&legacy).unwrap();
+    f.app
+        .db
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "INSERT INTO commands(guild_id,name,data) VALUES (10,'old-report',?1)",
+                jmodguard::db::params![data],
+                64 * 1024 * 1024,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = db::get_slash_registry_version(&f.app.db).await.unwrap();
+    let (status, listed) = f.request("GET", "/api/guilds/10/commands", "").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let commands = listed["commands"].as_array().unwrap();
+    let stats = commands.iter().find(|row| row["name"] == "stats").unwrap();
+    assert_eq!(stats["system_admin_only"], true);
+    assert_eq!(stats["effective"]["aliases"], serde_json::json!(["status"]));
+    assert!(
+        commands
+            .iter()
+            .any(|row| row["name"] == "help" && row["system_admin_only"] == false)
+    );
+
+    assert!(
+        commands
+            .iter()
+            .any(|row| row["name"] == "old-report" && row["system_admin_only"] == true)
+    );
+    let mut changed = stats["effective"].clone();
+    changed["aliases"] = serde_json::json!(["renamed"]);
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/api/guilds/10/commands/stats",
+            r#"{"scope":"guild","enabled":false}"#.to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/guilds/10/commands/status",
+            r#"{"scope":"guild","enabled":false}"#.to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/guilds/10/commands/stats",
+            serde_json::json!({"scope": "guild", "data": changed}).to_string(),
+        ),
+        (
+            "DELETE",
+            "/api/guilds/10/commands/stats",
+            r#"{"scope":"guild"}"#.to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/guilds/10/commands/old-report",
+            r#"{"scope":"guild","enabled":false}"#.to_owned(),
+        ),
+        (
+            "PUT",
+            "/api/guilds/10/commands/old-report",
+            serde_json::json!({"scope": "guild", "data": crate::defaults::custom_command_fixture("old-report")}).to_string(),
+        ),
+        (
+            "DELETE",
+            "/api/guilds/10/commands/old-report",
+            r#"{"scope":"guild"}"#.to_owned(),
+        ),
+    ] {
+        let (status, response) = f.request(method, path, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {path}: {response}"
+        );
+        assert!(
+            response
+                .to_string()
+                .contains("system admin commands cannot be configured here"),
+            "{response}"
+        );
+    }
+    assert!(
+        db::get_command_row(&f.app.db, 10, "stats")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::get_command_row(&f.app.db, 10, "old-report")
+            .await
+            .unwrap()
+            .unwrap()
+            .behavior
+            .is_system_admin_only()
+    );
+    assert_eq!(
+        db::get_slash_registry_version(&f.app.db).await.unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn enabled_only_builtin_command_override_supports_fallback_and_updates_registry_and_audit() {
     use jmodguard::db::SqlExecutor;
 

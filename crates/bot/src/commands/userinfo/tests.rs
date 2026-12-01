@@ -2979,9 +2979,27 @@ impl StatsDispatch {
             .map(|cmd| (cmd.name.clone(), cmd))
             .collect::<std::collections::HashMap<_, _>>();
         for custom in custom {
-            crate::db::upsert_command(&app.db, Self::GUILD as i64, &custom.name, &custom)
-                .await
-                .unwrap();
+            if custom.behavior.is_system_admin_only() {
+                // A custom Stats row could have been saved by an older build.
+                use crate::db::SqlExecutor;
+                let name = custom.name.clone();
+                let data = serde_json::to_string(&custom).unwrap();
+                app.db
+                    .with_conn(move |conn| {
+                        conn.execute_bounded(
+                            "INSERT INTO commands (guild_id, name, data) VALUES (?1, ?2, ?3)",
+                            crate::db::params![Self::GUILD as i64, name, data],
+                            64 * 1024 * 1024,
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                crate::db::upsert_command(&app.db, Self::GUILD as i64, &custom.name, &custom)
+                    .await
+                    .unwrap();
+            }
             commands.insert(custom.name.clone(), custom);
         }
         let cache = Arc::new(Cache::new());
@@ -3020,6 +3038,45 @@ impl StatsDispatch {
             ctx,
             cfg,
         }
+    }
+
+    async fn approve_guild(&self) {
+        crate::db::enroll_test_dashboard_guild(&self.app.db, Self::GUILD as i64, 10)
+            .await
+            .unwrap();
+    }
+
+    async fn grant_system_admin(&self) {
+        crate::db::apply_control(
+            &self.app.db,
+            None,
+            crate::db::ControlOp::GrantSystemAdmin {
+                user_id: Self::ACTOR as i64,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn revoke_system_admin(&self) {
+        let grant = crate::db::list_system_admins(&self.app.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|grant| grant.user_id == Self::ACTOR as i64)
+            .unwrap();
+        crate::db::apply_control(
+            &self.app.db,
+            None,
+            crate::db::ControlOp::RevokeSystemAdmin {
+                user_id: grant.user_id,
+                grant_id: grant.grant_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     }
 
     fn install(&self, permissions: serenity::model::permissions::Permissions) {
@@ -3779,39 +3836,69 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
     );
 }
 
-/// `!status` (prefix alias) and `/stats` share one dispatch: the permission
-/// denial is unchanged text, and an allowed caller gets one log-style embed.
+/// Both prefix labels and the slash command require a current system grant
+/// and server approval. An admitted invocation sends one log-style embed.
 #[tokio::test]
-async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_check() {
+async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     use serenity::model::permissions::Permissions;
     const DENIED: &str = "you don't have permission to use that command";
     let fx = StatsDispatch::new(false, Vec::new()).await;
 
-    fx.install(Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL);
-    fx.prefix("!status").await;
-    let denied = fx.sent("denied prefix");
-    // Unchanged `{display name} — {reason}` text (the partial fixture member
-    // carries no user name).
-    let content = denied["content"].as_str().unwrap();
-    assert!(content.ends_with(&format!(" — {DENIED}")), "{content}");
-    assert!(
-        denied["embeds"].as_array().is_none_or(Vec::is_empty),
-        "{denied}"
-    );
-    fx.slash("stats").await;
-    let denied = fx.sent("denied slash");
-    assert_eq!(denied["content"], DENIED);
-    assert!(
-        denied["embeds"].as_array().is_none_or(Vec::is_empty),
-        "{denied}"
-    );
-
+    let assert_denied = |label| {
+        let denied = fx.sent(label);
+        assert_eq!(denied["content"], DENIED, "{label}: {denied}");
+        assert!(!has_embed(&denied), "{label}: {denied}");
+    };
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    crate::db::enroll_guild(&fx.app.db, StatsDispatch::GUILD as i64, 10)
+        .await
+        .unwrap();
+    fx.grant_system_admin().await;
+    for name in ["!stats", "!status"] {
+        fx.prefix(name).await;
+        assert_denied("prefix from system admin in unapproved server");
+    }
+    fx.slash("stats").await;
+    assert_denied("slash from system admin in unapproved server");
+
+    let db = &fx.app.db;
+    let actor = StatsDispatch::ACTOR as i64;
+    let guild = StatsDispatch::GUILD as i64;
+    crate::db::grant_server_admin(db, actor).await.unwrap();
+    let (grant, _) = crate::db::server_admin_enrollments(db, actor)
+        .await
+        .unwrap();
+    crate::db::request_server_enrollment(db, actor, grant.grant_id, guild, "Test guild".into())
+        .await
+        .unwrap();
+    let request = crate::db::pending_server_enrollments(db)
+        .await
+        .unwrap()
+        .remove(0);
+    crate::db::approve_server_enrollment(db, guild, request.request_id.clone(), 11)
+        .await
+        .unwrap();
+    crate::db::finish_server_enrollment(db, guild, actor, request.request_id)
+        .await
+        .unwrap();
+
+    fx.revoke_system_admin().await;
+    for name in ["!stats", "!status"] {
+        fx.prefix(name).await;
+        assert_denied("prefix from a server admin without a current system grant");
+    }
+    fx.slash("stats").await;
+    assert_denied("slash from a server admin without a current system grant");
+
+    fx.grant_system_admin().await;
+    fx.install(Permissions::VIEW_CHANNEL);
+    fx.prefix("!stats").await;
+    let prefix = fx.sent("allowed canonical prefix");
     fx.prefix("!status").await;
-    let prefix = fx.sent("allowed prefix");
+    let alias = fx.sent("allowed alias");
     fx.slash("stats").await;
     let slash = fx.sent("allowed slash");
-    for payload in [&prefix, &slash] {
+    for payload in [&prefix, &alias, &slash] {
         assert!(
             payload["content"].as_str().is_none_or(str::is_empty),
             "{payload}"
@@ -3900,6 +3987,7 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
         embed["fields"][0]["value"] = serde_json::Value::Null;
         embed
     };
+    assert_eq!(without_uptime(&prefix), without_uptime(&alias));
     assert_eq!(without_uptime(&prefix), without_uptime(&slash));
 
     // A non-deferred slash answer and an oversized embed use the same bounds.
@@ -4034,6 +4122,17 @@ async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() 
     )
     .await;
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
+    fx.prefix("!report").await;
+    let denied = fx.sent("legacy custom prefix is also protected");
+    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
+    assert!(!has_embed(&denied));
+    fx.slash("report").await;
+    let denied = fx.sent("legacy custom slash is also protected");
+    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
+    assert!(!has_embed(&denied));
+
+    fx.grant_system_admin().await;
     fx.prefix("!report").await;
     let prefix = fx.sent("prefix {response}");
     fx.slash("report").await;
@@ -4070,6 +4169,8 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
     use serenity::model::permissions::Permissions;
     let fx = StatsDispatch::new(true, Vec::new()).await;
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
     let assert_fallback = |label: &str, method: &str| {
         let replies = fx.replies();
         assert_eq!(replies.len(), 2, "{label}: {replies:?}");

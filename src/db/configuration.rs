@@ -144,6 +144,11 @@ fn load_rows_conn_with<T>(
     Ok(out)
 }
 
+// Legacy custom commands can contain the privileged status behavior.
+const EDITABLE_COMMAND_ROW: &str = "CASE WHEN json_valid(data)
+    THEN json_extract(data, '$.behavior.kind') IS NOT 'stats'
+    ELSE 1 END";
+
 async fn upsert_row<T: Serialize + Send + 'static>(
     db: &Db,
     table: &'static str,
@@ -170,23 +175,29 @@ async fn upsert_row<T: Serialize + Send + 'static>(
         verify_configuration_write(&tx, expected.as_ref(), guild_id)?;
         // Compare under the write lock so concurrent identical command saves
         // cannot publish redundant configuration/registry revisions.
-        if bump_slash_registry
-            && tx.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM {table}
-                     WHERE ({key_cols}) = ({keys}) AND data = ?{n})"
-                ),
-                params_from_iter(
-                    key_params
-                        .iter()
-                        .cloned()
-                        .chain(std::iter::once(json.clone().into())),
-                ),
-                |r| Ok(r.get::<bool>(0)?),
-            )?
-        {
-            tx.commit()?;
-            return Ok(());
+        if bump_slash_registry {
+            let stored = tx
+                .query_row(
+                    &format!(
+                        "SELECT {EDITABLE_COMMAND_ROW}, data = ?{n} FROM {table}
+                         WHERE ({key_cols}) = ({keys})"
+                    ),
+                    params_from_iter(
+                        key_params
+                            .iter()
+                            .cloned()
+                            .chain(std::iter::once(json.clone().into())),
+                    ),
+                    |r| Ok((r.get::<bool>(0)?, r.get::<bool>(1)?)),
+                )
+                .optional()?;
+            if let Some((editable, unchanged)) = stored {
+                anyhow::ensure!(editable, "system admin commands cannot be configured here");
+                if unchanged {
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
         }
         tx.execute_rows(
             &format!(
@@ -227,14 +238,23 @@ async fn delete_row(
             .join(", ");
         let mut tx = conn.transaction_primary_write()?;
         verify_configuration_write(&tx, expected.as_ref(), guild_id)?;
-        let exists: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE ({key_cols}) = ({keys}))"),
+        let editable = if bump_slash_registry {
+            EDITABLE_COMMAND_ROW
+        } else {
+            "1"
+        };
+        let all_rows_editable: Option<bool> = tx.query_row(
+            &format!("SELECT MIN({editable}) FROM {table} WHERE ({key_cols}) = ({keys})"),
             params_from_iter(key_params.clone()),
             |r| Ok(r.get(0)?),
         )?;
-        if !exists {
-            tx.finish_read()?;
-            return Ok(());
+        match all_rows_editable {
+            None => {
+                tx.finish_read()?;
+                return Ok(());
+            }
+            Some(false) => anyhow::bail!("system admin commands cannot be configured here"),
+            Some(true) => {}
         }
         tx.prepare_reclaim()?;
         let n = tx.execute_reclaim(
@@ -1370,7 +1390,12 @@ async fn copy_guild_config_inner(
 
         if wants("commands") {
             if src != dst {
-                tx.execute_reclaim("DELETE FROM commands WHERE guild_id = ?1", params![dst])?;
+                // Existing stats behavior may be present under a legacy custom name.
+                // Leave such a destination row in place and do not copy it elsewhere.
+                tx.execute_reclaim(
+                    &format!("DELETE FROM commands WHERE guild_id = ?1 AND {EDITABLE_COMMAND_ROW}"),
+                    params![dst],
+                )?;
                 // Built-in overrides are per server (#623): a global built-in row is a
                 // shipped seed, never a server override, and the global scope takes none.
                 let builtin_filter = if src == GLOBAL_SCOPE || dst == GLOBAL_SCOPE {
@@ -1396,7 +1421,10 @@ async fn copy_guild_config_inner(
                 tx.execute_copy(
                     &format!(
                         "INSERT INTO commands (guild_id, name, data)
-                     SELECT ?1, name, {data} FROM commands WHERE guild_id = ?2{builtin_filter}"
+                     SELECT ?1, name, {data} FROM commands AS source
+                     WHERE guild_id = ?2{builtin_filter} AND {EDITABLE_COMMAND_ROW}
+                       AND NOT EXISTS(SELECT 1 FROM commands AS kept
+                                      WHERE kept.guild_id = ?1 AND kept.name = source.name)"
                     ),
                     dst,
                     src,
@@ -2287,6 +2315,10 @@ pub async fn delete_enrolled_command(
     scope: ConfigurationWriteScope,
     name: &str,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !crate::defaults::is_system_admin_command_label(name),
+        "system admin commands cannot be configured here"
+    );
     delete_row(
         db,
         "commands",
@@ -2305,6 +2337,10 @@ pub(super) async fn set_enrolled_command_enabled(
     enabled: bool,
     actor_id: i64,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !crate::defaults::is_system_admin_command_label(&name),
+        "system admin commands cannot be configured here"
+    );
     let guild_id = scope.guild_id();
     let shipped = crate::defaults::effective_builtin_command(&name, None);
     if guild_id == GLOBAL_SCOPE && shipped.is_some() {
@@ -2338,6 +2374,10 @@ pub(super) async fn set_enrolled_command_enabled(
             .min_by_key(|(key, _)| (key != &name, key));
         let (key, raw, previous) = match (stored, shipped) {
             (Some((key, (command, raw))), _) => {
+                anyhow::ensure!(
+                    !command.behavior.is_system_admin_only(),
+                    "system admin commands cannot be configured here"
+                );
                 (key.as_str(), Cow::Borrowed(raw.as_str()), command.enabled)
             }
             (None, Some(command)) => {

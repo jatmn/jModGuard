@@ -168,7 +168,14 @@ pub(super) fn help_detail(command: &CommandDef, prefix: &str, is_prefix: bool) -
             ("category".into(), command.category.clone()),
             ("aliases".into(), aliases),
             ("usage".into(), code_span(&usage)),
-            ("permission".into(), command.permission.clone()),
+            (
+                "permission".into(),
+                if command.behavior.is_system_admin_only() {
+                    "system admin only".into()
+                } else {
+                    command.permission.clone()
+                },
+            ),
         ]),
     )
 }

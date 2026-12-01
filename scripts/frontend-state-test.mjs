@@ -7536,8 +7536,8 @@ test('every behavior kind and plan step in src/types.rs has form fields for exac
 
 test('built-in commands save per-server overrides within their permission floor and reset to default', async () => {
   const { h, writes } = commandEditorHarness({ owner: true });
-  const stats = commandFixture('stats', { kind: 'stats' }, { permission: 'admin' });
-  let modal = await h.app.editCommand(builtinRecord(stats));
+  const setname = commandFixture('setname', { kind: 'setname' }, { permission: 'admin' });
+  let modal = await h.app.editCommand(builtinRecord(setname));
   assert.match(textOf(modal), /BUILT-IN COMMAND/);
   assert.equal(labelled(modal, 'Name').readOnly, true, 'built-in names stay fixed');
   assert.deepEqual([...labelled(modal, 'Permission').options].map(textOf), ['Admins and up', 'Bot owner only'], 'no level below the shipped one');
@@ -7549,28 +7549,28 @@ test('built-in commands save per-server overrides within their permission floor 
   assert.equal(writes.at(-1).body.data.permission, 'owner');
   assert.equal(writes.at(-1).body.scope, 'guild');
 
-  modal = await h.app.editCommand(builtinRecord({ ...stats, permission: 'owner' }, { guild_override: { ...stats, permission: 'owner' } }));
+  modal = await h.app.editCommand(builtinRecord({ ...setname, permission: 'owner' }, { guild_override: { ...setname, permission: 'owner' } }));
   const reset = findNode(modal, n => n.localName === 'button' && n.textContent === 'Reset to default');
   assert.equal(reset.hidden, false);
   await fire(reset, 'click');
   const removal = writes.find(w => w.method === 'DELETE');
   assert.ok(removal, 'reset sends a delete');
-  assert.match(removal.url, /\/commands\/stats$/);
+  assert.match(removal.url, /\/commands\/setname$/);
   assert.equal(removal.body.scope, 'guild');
   assert.match(h.nodes.get('#toast').textContent, /Reset to default/);
 
   // The global view cannot change built-ins: they are per server.
   h.app.state.guildId = '0';
-  modal = await h.app.editCommand(builtinRecord(stats));
+  modal = await h.app.editCommand(builtinRecord(setname));
   assert.match(textOf(modal), /Built-ins are changed one server at a time/);
   assert.equal(commandSave(modal).hidden, true);
 });
 
 test('command deletion and reset send no request until confirmed', async () => {
-  const stats = commandFixture('stats', { kind: 'stats' }, { permission: 'admin' });
+  const setname = commandFixture('setname', { kind: 'setname' }, { permission: 'admin' });
   const greet = commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hello' }] } });
   const cases = [
-    [builtinRecord(stats, { guild_override: stats }), 'Reset to default', 'Reset stats to its default?'],
+    [builtinRecord(setname, { guild_override: setname }), 'Reset to default', 'Reset setname to its default?'],
     [{ name: 'greet', scope: 'guild', effective: greet, guild_override: greet }, 'Delete', 'Delete command greet?'],
   ];
   for (const [record, label, prompt] of cases) {
@@ -9867,7 +9867,7 @@ test('Workspace pages keep explanatory text short and move details into collapse
     badwords: /Block words and phrases/,
     'known-spam': /Ban members who post spam/,
     'known-bad-images': /Ban images you've already confirmed/,
-    commands: /Change any command's replies/,
+    commands: /Change command replies/,
   };
   for (const [tab, intro] of Object.entries(expected)) {
     const h = harness(async () => response({ events: 0, warns: 0, bans: 0, cases: 0 }));
@@ -12544,6 +12544,27 @@ test('Known-bad image removal is a red trash icon that keeps its confirmation an
   finish();
   await settle();
   assert.equal(h.app.isBusy(), false);
+});
+
+test('Commands lists the status aliases in a read-only system admin group', () => {
+  const h = harness();
+  h.app.state.config = {
+    settings: { prefix: "?" },
+    commands: [
+      { name: 'ping', effective: commandFixture('ping', { kind: 'help' }) },
+      builtinRecord(commandFixture('stats', { kind: 'stats' }, { aliases: ['status'] }), { system_admin_only: true }),
+    ],
+  };
+  h.app.navigate('commands');
+  const commands = h.nodes.get('#content');
+  const group = commands.querySelector('section[aria-labelledby="system-admin-commands"]');
+  assert.match(textOf(group), /System admin only/);
+  assert.match(textOf(group), /\?stats, \?status/);
+  assert.equal(group.querySelector('button, input, a'), null);
+  const table = commands.querySelector('.commands-table');
+  assert.match(textOf(table), /ping/);
+  assert.doesNotMatch(textOf(table), /stats|status/);
+  assertIconAction(iconAction(table, 'Edit'), 'edit', 'Edit');
 });
 
 test('Commands and Automod rules edit with blue pencils and remove steps with red trash icons', async () => {

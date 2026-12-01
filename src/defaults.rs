@@ -455,7 +455,7 @@ pub fn default_commands() -> Vec<CommandDef> {
     ));
     out.push(cmd(
         "stats",
-        "Utility",
+        "System admin only",
         "This server's moderation counts, release state, and container CPU and memory.",
         "!stats",
         "admin",
@@ -554,6 +554,13 @@ pub fn builtin_command_for_label(label: &str) -> Option<&'static str> {
         .map(|cmd| cmd.name.as_str())
 }
 
+pub fn is_system_admin_command_label(label: &str) -> bool {
+    let shipped = shipped_commands();
+    shipped
+        .find(&shipped.by_label, label)
+        .is_some_and(|command| command.behavior.is_system_admin_only())
+}
+
 pub fn command_persist_rejected_message(storage_name: &str) -> String {
     format!("built-in command `{storage_name}` cannot be written to the database")
 }
@@ -591,7 +598,9 @@ pub fn effective_builtin_command(
     guild_override: Option<&CommandDef>,
 ) -> Option<CommandDef> {
     let shipped = shipped_command(primary)?;
-    let Some(stored) = guild_override.filter(|row| row.builtin_override) else {
+    let Some(stored) = guild_override
+        .filter(|row| row.builtin_override && !shipped.behavior.is_system_admin_only())
+    else {
         return Some(shipped.clone());
     };
     let mut effective = stored.clone();
@@ -726,6 +735,9 @@ pub fn builtin_command_override<'a>(
     commands: &'a std::collections::HashMap<String, CommandDef>,
     primary: &str,
 ) -> Option<&'a CommandDef> {
+    if is_system_admin_command_label(primary) {
+        return None;
+    }
     commands
         .get(primary)
         .filter(|row| row.builtin_override)
@@ -762,6 +774,9 @@ pub fn command_persist_error(
     cmd: &CommandDef,
     guild_id: i64,
 ) -> Option<String> {
+    if is_system_admin_command_label(storage_name) || cmd.behavior.is_system_admin_only() {
+        return Some("system admin commands cannot be configured here".into());
+    }
     if !cmd.grant_roles.is_empty() {
         if guild_id == 0 {
             return Some("granted roles can only be set for one server".into());
@@ -1754,6 +1769,30 @@ mod rolling_upgrade_tests {
     }
 
     #[test]
+    fn system_admin_commands_ignore_old_overrides_and_reject_reconfiguration() {
+        let stats = shipped_command("stats").unwrap();
+        let old = CommandDef {
+            name: "stats".into(),
+            builtin_override: true,
+            enabled: false,
+            aliases: vec!["old-report".into()],
+            grant_roles: vec![55],
+            ..stats.clone()
+        };
+        let effective = effective_builtin_command("stats", Some(&old)).unwrap();
+        assert_eq!(effective.category, "System admin only");
+        assert!(effective.enabled);
+        assert!(effective.matches("STATUS"));
+        assert!(!effective.matches("old-report"));
+        assert!(effective.grant_roles.is_empty());
+        for label in ["stats", "STATUS", "old-report"] {
+            assert!(command_persist_error(label, &old, 10).is_some());
+        }
+        let renamed = custom_command_fixture("old-report");
+        assert!(command_persist_error("STATUS", &renamed, 10).is_some());
+    }
+
+    #[test]
     fn builtin_rows_persist_only_as_guild_overrides_within_their_floor() {
         let shipped = |name: &str| {
             default_commands()
@@ -1761,12 +1800,12 @@ mod rolling_upgrade_tests {
                 .find(|cmd| cmd.name == name)
                 .unwrap()
         };
-        let stats = shipped("stats");
+        let setname = shipped("setname");
         assert_eq!(
-            command_persist_error("stats", &stats, 0).as_deref(),
-            Some("built-in command `stats` can only be changed for one server")
+            command_persist_error("setname", &setname, 0).as_deref(),
+            Some("built-in command `setname` can only be changed for one server")
         );
-        assert_eq!(command_persist_error("stats", &stats, 10), None);
+        assert_eq!(command_persist_error("setname", &setname, 10), None);
         let edited = CommandDef {
             enabled: false,
             permission: "owner".into(),
@@ -1775,48 +1814,48 @@ mod rolling_upgrade_tests {
             cooldown_secs: 5,
             aliases: vec!["numbers".into()],
             description: "Counts".into(),
-            ..stats.clone()
+            ..setname.clone()
         };
-        assert_eq!(command_persist_error("stats", &edited, 10), None);
+        assert_eq!(command_persist_error("setname", &edited, 10), None);
         for (bad, message) in [
             (
                 CommandDef {
                     name: "numbers".into(),
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` cannot be renamed",
+                "built-in command `setname` cannot be renamed",
             ),
             (
                 CommandDef {
                     behavior: Behavior::Help,
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` keeps its behavior; only its settings can change",
+                "built-in command `setname` keeps its behavior; only its settings can change",
             ),
             (
                 CommandDef {
                     permission: "mod".into(),
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` needs at least `admin` permission",
+                "built-in command `setname` needs at least `admin` permission",
             ),
             (
                 CommandDef {
                     permission: "moderators".into(),
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` needs at least `admin` permission",
+                "built-in command `setname` needs at least `admin` permission",
             ),
             (
                 CommandDef {
                     aliases: vec!["B".into()],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
                 "alias `B` belongs to built-in command `ban`",
             ),
         ] {
             assert_eq!(
-                command_persist_error("stats", &bad, 10).as_deref(),
+                command_persist_error("setname", &bad, 10).as_deref(),
                 Some(message)
             );
         }
@@ -1829,34 +1868,34 @@ mod rolling_upgrade_tests {
         };
         for (storage, bad, message) in [
             (
-                "stats",
+                "setname",
                 CommandDef {
                     roles: vec![0],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` cannot be restricted to role ID 0",
+                "built-in command `setname` cannot be restricted to role ID 0",
             ),
             (
-                "stats",
+                "setname",
                 CommandDef {
                     roles: vec![0, 555],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
-                "built-in command `stats` cannot be restricted to role ID 0",
+                "built-in command `setname` cannot be restricted to role ID 0",
             ),
             (
-                "stats",
+                "setname",
                 CommandDef {
                     aliases: vec!["count me".into()],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
                 "alias `count me` must be one word with no spaces",
             ),
             (
-                "stats",
+                "setname",
                 CommandDef {
                     aliases: vec![String::new()],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
                 "aliases cannot be empty",
             ),
@@ -1928,11 +1967,11 @@ mod rolling_upgrade_tests {
                 ),
             ),
             (
-                "stats",
+                "setname",
                 CommandDef {
                     roles: vec![555],
                     aliases: vec!["Numbers".into()],
-                    ..stats.clone()
+                    ..setname.clone()
                 },
             ),
         ] {

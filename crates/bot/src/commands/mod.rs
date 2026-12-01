@@ -560,6 +560,26 @@ async fn guild_snapshot(
     }
 }
 
+const COMMAND_PERMISSION_DENIED: &str = "you don't have permission to use that command";
+
+async fn system_admin_command_allowed(app: &BotState, guild: GuildId, actor: UserId) -> bool {
+    let (Ok(guild_id), Ok(actor_id)) = (i64::try_from(guild.get()), i64::try_from(actor.get()))
+    else {
+        return false;
+    };
+    db::can_run_system_admin_command(
+        &app.db,
+        guild_id,
+        actor_id,
+        actor.get() == app.cfg.bot.owner_id,
+    )
+    .await
+    .inspect_err(|error| {
+        tracing::warn!("system admin command access cannot be verified: {error:#}")
+    })
+    .unwrap_or(false)
+}
+
 fn check_enforcement(
     app: &BotState,
     _cfg: &CachedGuildConfig,
@@ -579,8 +599,11 @@ fn check_enforcement(
             .grant_roles
             .iter()
             .any(|r| member.roles.contains(&RoleId::new(*r)));
-    if level < required && !granted {
-        return Err("you don't have permission to use that command".into());
+    // The fixed system commands check the separate, instance-level grant.
+    let fixed_system_command = cmd.behavior.is_system_admin_only()
+        && crate::defaults::is_system_admin_command_label(&cmd.name);
+    if level < required && !granted && !fixed_system_command {
+        return Err(COMMAND_PERMISSION_DENIED.into());
     }
     if !cmd.roles.is_empty()
         && !cmd
@@ -776,6 +799,19 @@ pub async fn handle_prefix(
         return Ok(false);
     };
     let cmd = cmd.clone();
+    if cmd.behavior.is_system_admin_only()
+        && !system_admin_command_allowed(app, guild_id, msg.author.id).await
+    {
+        raced_channel_say(
+            app,
+            msg.channel_id,
+            http,
+            guild_id.get(),
+            COMMAND_PERMISSION_DENIED.into(),
+        )
+        .await;
+        return Ok(true);
+    }
     let ctx =
         ctx.ok_or_else(|| anyhow::anyhow!("prefix command dispatch requires gateway context"))?;
 
@@ -1286,6 +1322,20 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
         return;
     };
     let cmd = cmd.clone();
+    if cmd.behavior.is_system_admin_only()
+        && !system_admin_command_allowed(app, guild_id, slash.actor).await
+    {
+        respond(
+            &app.activation,
+            &slash,
+            ctx,
+            deferred,
+            COMMAND_PERMISSION_DENIED,
+            false,
+        )
+        .await;
+        return;
+    }
 
     tracing::info!(
         "slash command `{}` invoked by {} in guild {}",
