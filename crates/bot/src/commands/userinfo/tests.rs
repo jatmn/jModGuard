@@ -408,6 +408,8 @@ struct StatusDmFixture {
     opened: tokio::sync::Notify,
     resume: tokio::sync::Notify,
     reject_messages: std::sync::atomic::AtomicBool,
+    slash_ack: tokio::sync::Notify,
+    leave_public_defer_loading: std::sync::atomic::AtomicBool,
 }
 
 /// `reject_embeds` answers any request carrying an embed with Discord's
@@ -463,6 +465,7 @@ async fn capturing_proxy_with(
             }
             let request = String::from_utf8_lossy(&request).into_owned();
             let route = request.lines().next().unwrap_or_default();
+            let is_callback = route.contains("/interactions/1/token/callback");
             if success
                 && let Some(response) =
                     crate::commands::mod_reason_dm::fixture_owned_guild_response(route, 7)
@@ -532,10 +535,29 @@ async fn capturing_proxy_with(
             } else if route.starts_with("POST ") && route.contains("/messages/bulk-delete") {
                 ("204 No Content", String::new())
             } else if (route.starts_with("POST ") && route.contains("/messages"))
-                || (route.starts_with("PATCH ") && route.contains("/webhooks/"))
+                || route.contains("/webhooks/")
+                    && (route.starts_with("PATCH ") || route.starts_with("POST "))
             {
+                use serenity::model::channel::MessageFlags;
+
                 let mut message = serenity::model::channel::Message::default();
                 message.id = serenity::model::id::MessageId::new(77);
+                if route.contains("/webhooks/") {
+                    let payload = request_json(&request);
+                    message.content = payload["content"].as_str().unwrap_or_default().to_owned();
+                    message.flags = payload["flags"]
+                        .as_u64()
+                        .map(MessageFlags::from_bits_retain);
+                    if message.content == super::super::PRIVATE_STATUS_NOTICE
+                        && status_dm.as_ref().is_some_and(|transport| {
+                            transport
+                                .leave_public_defer_loading
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        message.flags = Some(MessageFlags::LOADING);
+                    }
+                }
                 ("200 OK", serde_json::to_string(&message).unwrap())
             } else if route.starts_with("GET ") && route.contains("/messages") {
                 ("200 OK", serde_json::to_string(&messages).unwrap())
@@ -563,6 +585,9 @@ async fn capturing_proxy_with(
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
+            if is_callback && let Some(transport) = &status_dm {
+                transport.slash_ack.notify_one();
+            }
         }
     });
     let http = serenity::http::HttpBuilder::new("fixture")
@@ -3329,6 +3354,46 @@ impl StatsDispatch {
         payload
     }
 
+    async fn slash_after_cold_config(&self, name: &str) {
+        async fn hold(
+            db: &crate::db::Db,
+        ) -> (
+            std::sync::mpsc::Sender<()>,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+        ) {
+            let (ready, acquired) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let db = db.clone();
+            let task = tokio::spawn(async move {
+                db.with_conn(move |_| {
+                    let _ = ready.send(());
+                    released.recv_timeout(std::time::Duration::from_secs(10))?;
+                    Ok(())
+                })
+                .await
+            });
+            acquired.await.unwrap();
+            (release, task)
+        }
+
+        assert!(self.app.configs.last_known(Self::GUILD).is_none());
+        let held = [hold(&self.app.db).await, hold(&self.app.db).await];
+        let release_after_ack = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.status_dm.slash_ack.notified(),
+            )
+            .await
+            .expect("slash command must be acknowledged while the cold config read is blocked");
+            self.assert_slash_visibility(false);
+            for (release, task) in held {
+                release.send(()).unwrap();
+                task.await.unwrap().unwrap();
+            }
+        };
+        tokio::join!(self.slash(name), release_after_ack);
+    }
+
     async fn status_access(&self) -> super::super::StatusAccess<'_> {
         super::super::StatusAccess::capture(
             &self.app,
@@ -4008,6 +4073,15 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     let alias = fx.private_reply(false, "allowed alias");
     fx.slash("stats").await;
     let slash = fx.private_reply(true, "allowed slash");
+    assert_eq!(
+        prefix["embeds"][0]["description"],
+        "Server ID: `10`\n**Server stats**"
+    );
+    assert_eq!(
+        alias["embeds"][0]["description"],
+        "Server ID: `10`\n**Server stats**"
+    );
+    assert_eq!(slash["embeds"][0]["description"], "**Server stats**");
     for payload in [&prefix, &alias, &slash] {
         assert!(
             payload["content"].as_str().is_none_or(str::is_empty),
@@ -4021,7 +4095,6 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
             embed["title"],
             format!("{} Status", jmodguard::emoji::STATUS)
         );
-        assert_eq!(embed["description"], "**Server stats**");
         // A fresh database has no release observations: attention accent.
         assert_eq!(embed["color"], jmodguard::log_embeds::YELLOW);
         let fields = embed["fields"].as_array().unwrap();
@@ -4092,13 +4165,13 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         }
         assert!(!containers.contains("pid"), "{containers}");
     }
-    let without_uptime = |payload: &serde_json::Value| {
-        let mut embed = payload["embeds"][0].clone();
-        embed["fields"][0]["value"] = serde_json::Value::Null;
-        embed
+    let report_fields = |payload: &serde_json::Value| {
+        let mut fields = payload["embeds"][0]["fields"].clone();
+        fields[0]["value"] = serde_json::Value::Null;
+        fields
     };
-    assert_eq!(without_uptime(&prefix), without_uptime(&alias));
-    assert_eq!(without_uptime(&prefix), without_uptime(&slash));
+    assert_eq!(report_fields(&prefix), report_fields(&alias));
+    assert_eq!(report_fields(&prefix), report_fields(&slash));
 
     // A non-deferred slash answer and an oversized embed use the same bounds.
     let mut stats = jmodguard::defaults::default_commands()
@@ -4161,8 +4234,14 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         ephemeral,
         "initial status reply is private"
     );
-    assert_eq!(initial["embeds"], prefix["embeds"]);
     let embed = &prefix["embeds"][0];
+    assert!(
+        embed["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Server ID: `10`\n")
+    );
+    assert_eq!(initial["embeds"][0]["fields"], embed["fields"]);
     let units = |value: &serde_json::Value| value.as_str().unwrap().encode_utf16().count();
     let mut total = units(&embed["title"]) + units(&embed["description"]);
     for field in embed["fields"].as_array().unwrap() {
@@ -4286,6 +4365,84 @@ fn has_embed(payload: &serde_json::Value) -> bool {
     payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
 }
 
+#[tokio::test]
+async fn slow_custom_slash_command_completes_the_same_public_response() {
+    use serenity::model::permissions::Permissions;
+
+    let mut help = jmodguard::defaults::custom_command_fixture("delayed-help");
+    help.behavior = crate::types::Behavior::Help;
+    help.response.clear();
+    let fx = StatsDispatch::new(false, vec![help]).await;
+    fx.install(Permissions::MANAGE_GUILD);
+    fx.slash_after_cold_config("delayed-help").await;
+
+    let replies = fx.replies();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0].0.starts_with("PATCH ") && replies[0].0.contains("/messages/@original"),
+        "{replies:?}"
+    );
+    assert!(
+        replies[0].1["content"]
+            .as_str()
+            .unwrap()
+            .contains("`delayed-help`"),
+        "{replies:?}"
+    );
+    fx.finish();
+}
+
+#[tokio::test]
+async fn slow_legacy_slash_stats_follows_the_confirmed_public_notice_privately() {
+    use serenity::model::channel::MessageFlags;
+    use serenity::model::permissions::Permissions;
+    use std::sync::atomic::Ordering;
+
+    for edit_confirmed in [true, false] {
+        let fx = StatsDispatch::new(true, vec![custom_stats_command("late-report", "")]).await;
+        fx.install(Permissions::MANAGE_GUILD);
+        fx.approve_guild().await;
+        fx.grant_system_admin().await;
+        fx.status_dm
+            .leave_public_defer_loading
+            .store(!edit_confirmed, Ordering::SeqCst);
+        fx.slash_after_cold_config("late-report").await;
+
+        let replies = fx.replies();
+        assert_eq!(
+            replies.len(),
+            if edit_confirmed { 3 } else { 1 },
+            "{replies:?}"
+        );
+        let (route, notice) = &replies[0];
+        assert!(
+            route.starts_with("PATCH ") && route.contains("/messages/@original"),
+            "{route}"
+        );
+        assert_eq!(notice["content"], super::super::PRIVATE_STATUS_NOTICE);
+        assert!(!has_embed(notice), "{notice}");
+        if edit_confirmed {
+            for (route, reply) in &replies[1..] {
+                assert!(
+                    route.starts_with("POST ")
+                        && route.contains("/webhooks/1/token ")
+                        && !route.contains("/messages/"),
+                    "{route}"
+                );
+                assert_eq!(
+                    reply["flags"].as_u64().unwrap() & MessageFlags::EPHEMERAL.bits(),
+                    MessageFlags::EPHEMERAL.bits(),
+                    "{reply}"
+                );
+            }
+            assert!(has_embed(&replies[1].1));
+            assert!(!has_embed(&replies[2].1));
+            assert_plain_stats(replies[2].1["content"].as_str().unwrap());
+        }
+        fx.finish();
+    }
+}
+
 /// A customized Stats response using `{response}` gets the plain-text stats,
 /// as before the embed, and no embed; other custom text sits above the embed.
 #[tokio::test]
@@ -4314,10 +4471,12 @@ async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() 
     let prefix = fx.private_reply(false, "prefix alias {response}");
     fx.slash("report").await;
     let slash = fx.private_reply(true, "slash {response}");
-    for payload in [&prefix, &slash] {
+    for (payload, source) in [(&prefix, "Server ID: `10`\n"), (&slash, "")] {
         let content = payload["content"].as_str().unwrap();
         assert!(
-            content.starts_with("Server report:\n**📊 Stats (this server)**"),
+            content.starts_with(&format!(
+                "{source}Server report:\n**📊 Stats (this server)**"
+            )),
             "{content}"
         );
         assert_plain_stats(content);
@@ -4363,7 +4522,12 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
             );
         }
         assert!(!has_embed(text), "{label}: {text}");
-        let content = text["content"].as_str().unwrap();
+        let mut content = text["content"].as_str().unwrap();
+        if label.ends_with("prefix") {
+            content = content
+                .strip_prefix("Server ID: `10`\n")
+                .expect("DM fallback names the source");
+        }
         assert!(
             content.starts_with("**📊 Stats (this server)**"),
             "{content}"

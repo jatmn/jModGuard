@@ -1316,19 +1316,25 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
     }
     let guild_id = slash.guild_id;
 
-    // Shipped labels have a fixed behavior. A custom label must resolve
-    // before acknowledging the interaction because defer fixes visibility.
+    // Resolve custom labels before choosing a defer when the config is ready.
+    // On a slow read, keep the same future alive after a public defer.
     let shipped_privacy = crate::defaults::builtin_command_for_label(&slash.name)
         .map(|_| crate::defaults::is_system_admin_command_label(&slash.name));
     let load_config = app.configs.get(&app.db, guild_id.get());
-    let (mut deferred, config) = match shipped_privacy {
-        Some(private) => (defer_slash(ctx, &slash, private).await, load_config.await),
-        None => (
-            SlashResponseState::Initial,
-            tokio::time::timeout(Duration::from_millis(1500), load_config)
-                .await
-                .unwrap_or_else(|error| Err(error.into())),
+    tokio::pin!(load_config);
+    let (deferred, config) = match shipped_privacy {
+        Some(private) => (
+            Some(defer_slash(ctx, &slash, private).await),
+            load_config.await,
         ),
+        None => match tokio::time::timeout(Duration::from_millis(1500), load_config.as_mut()).await
+        {
+            Ok(config) => (None, config),
+            Err(_) => (
+                Some(defer_slash(ctx, &slash, false).await),
+                load_config.await,
+            ),
+        },
     };
 
     let cfg = match config {
@@ -1339,7 +1345,7 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
                 &app.activation,
                 &slash,
                 ctx,
-                deferred,
+                deferred.unwrap_or(SlashResponseState::Initial),
                 "internal error",
                 false,
             )
@@ -1357,7 +1363,7 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
             &app.activation,
             &slash,
             ctx,
-            deferred,
+            deferred.unwrap_or(SlashResponseState::Initial),
             "unknown command",
             false,
         )
@@ -1366,9 +1372,10 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
     };
     let cmd = cmd.clone();
     let private = cmd.behavior.is_system_admin_only();
-    if shipped_privacy.is_none() {
-        deferred = defer_slash(ctx, &slash, private).await;
-    }
+    let deferred = match deferred {
+        Some(state) => state,
+        None => defer_slash(ctx, &slash, private).await,
+    };
     let status = if private {
         let Some(access) = StatusAccess::capture(app, guild_id, slash.actor).await else {
             respond(
@@ -1930,6 +1937,69 @@ async fn raced_slash_create_response(
     }
 }
 
+const PRIVATE_STATUS_NOTICE: &str = "This command responds privately.";
+
+async fn deliver_private_status_followup(
+    http: &serenity::http::Http,
+    slash: &SlashCtx,
+    cmd: &CommandDef,
+    outcome: &BehaviorOutcome,
+    status: &StatusAccess<'_>,
+) -> RacedWrite {
+    use crate::discord::{DiscordCall, race_discord_call};
+    use serenity::builder::CreateInteractionResponseFollowup;
+    use serenity::model::channel::MessageFlags;
+
+    // Discord can treat a follow-up sent directly after a defer as an edit
+    // that ignores its ephemeral flag. Require confirmation the public
+    // loading response was already completed with the generic notice.
+    let activation = &status.app.activation;
+    let edit = EditInteractionResponse::new().content(PRIVATE_STATUS_NOTICE);
+    match race_discord_call(activation, edit.execute(http, &slash.token)).await {
+        DiscordCall::Finished(Ok(message))
+            if message.content == PRIVATE_STATUS_NOTICE
+                && message
+                    .flags
+                    .is_none_or(|flags| !flags.contains(MessageFlags::LOADING)) => {}
+        DiscordCall::Cancelled => return RacedWrite::Cutoff,
+        _ => {
+            tracing::warn!("could not verify completion of the public slash defer");
+            return RacedWrite::Finished;
+        }
+    }
+
+    let private = CreateInteractionResponseFollowup::new()
+        .ephemeral(true)
+        .allowed_mentions(no_mentions());
+    let text = private.clone().content(render_outcome(cmd, outcome));
+    let (reply, fallback) = if let Some(embed) = reply_embed(cmd, outcome) {
+        let mut reply = private.embed(embed);
+        if let Some(content) = embed_reply_content(cmd, outcome) {
+            reply = reply.content(content);
+        }
+        (reply, Some(text))
+    } else {
+        (text, None)
+    };
+    let has_fallback = fallback.is_some();
+    for (attempt, message) in Some(reply).into_iter().chain(fallback).enumerate() {
+        if !status.is_current().await {
+            return RacedWrite::Finished;
+        }
+        match race_discord_call(activation, message.execute(http, (None, &slash.token))).await {
+            DiscordCall::Finished(Ok(_)) => return RacedWrite::Finished,
+            DiscordCall::Cancelled => return RacedWrite::Cutoff,
+            DiscordCall::Finished(Err(error))
+                if attempt == 0 && has_fallback && embed_refused(&error) => {}
+            DiscordCall::Finished(Err(error)) => {
+                tracing::warn!("failed to follow up privately with slash status: {error}");
+                return RacedWrite::Finished;
+            }
+        }
+    }
+    RacedWrite::Finished
+}
+
 async fn deliver_slash_success(
     activation: &crate::activation::Activation,
     http: &serenity::http::Http,
@@ -1939,12 +2009,13 @@ async fn deliver_slash_success(
     outcome: &BehaviorOutcome,
     status: Option<&StatusAccess<'_>>,
 ) -> RacedWrite {
-    // Never edit a public defer with status data, even if a caller violates
-    // the dispatcher's requirement to select visibility before deferring.
-    if cmd.behavior.is_system_admin_only()
-        && (status.is_none() || deferred == SlashResponseState::DeferredPublic)
-    {
-        return RacedWrite::Finished;
+    if cmd.behavior.is_system_admin_only() {
+        let Some(access) = status else {
+            return RacedWrite::Finished;
+        };
+        if deferred == SlashResponseState::DeferredPublic {
+            return deliver_private_status_followup(http, slash, cmd, outcome, access).await;
+        }
     }
     let answer = slash_answer(cmd, outcome);
     let text = render_outcome(cmd, outcome);
@@ -2294,9 +2365,16 @@ async fn withdraw_deferred_slash_answer(
 fn prefix_messages(
     cmd: &CommandDef,
     outcome: &BehaviorOutcome,
+    source: Option<&str>,
 ) -> Option<(CreateMessage, Option<CreateMessage>)> {
     let suppress_mentions = suppress_untrusted_mentions(&cmd.behavior);
-    let text = prefix_response_text(cmd, outcome).map(|text| text_message(text, suppress_mentions));
+    let text = prefix_response_text(cmd, outcome).map(|text| {
+        let text = match source {
+            Some(source) => truncate_to_char_limit(&format!("{source}\n{text}"), 2000),
+            None => text,
+        };
+        text_message(text, suppress_mentions)
+    });
     if let Some(embed) = reply_embed(cmd, outcome) {
         let mut message = CreateMessage::new()
             .embed(embed)
@@ -2369,10 +2447,16 @@ async fn send_outcome(
     guild_id: GuildId,
     channel_id: serenity::model::id::ChannelId,
     actor_id: serenity::model::id::UserId,
-    outcome: BehaviorOutcome,
+    mut outcome: BehaviorOutcome,
     status: Option<&StatusAccess<'_>>,
 ) {
-    let write = match prefix_messages(cmd, &outcome) {
+    let source = status.map(|status| format!("Server ID: `{}`", status.enrollment.guild_id));
+    if let Some(source) = &source
+        && let Some(embed) = &mut outcome.embed
+    {
+        embed.description = format!("{source}\n{}", embed.description);
+    }
+    let write = match prefix_messages(cmd, &outcome, source.as_deref()) {
         Some((message, fallback)) if cmd.behavior.is_system_admin_only() => {
             let Some(access) = status else { return };
             raced_status_dm(http, access, message, fallback).await
