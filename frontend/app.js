@@ -2915,7 +2915,7 @@ let profileRequest = 0;
 async function init() {
   const request = ++profileRequest;
   try {
-    const profile = await waitForApiMe();
+    const profile = await waitForApiMe(request);
     if (request !== profileRequest) return;
     state.me = profile;
     readSessionEnding = false;
@@ -3946,12 +3946,12 @@ async function reconcileLogChannelEntry(original, jobs, current) {
   toast(`Log-channel action ${job.state}: ${job.outcome || "the saved mapping was not changed"}`, "error");
 }
 
-async function waitForApiMe() {
+async function waitForApiMe(request) {
   let warmup = { kind: "unused" };
   let reachability = { kind: "unused" };
   let delay = 500;
   let startupDisplay = "unshown";
-  while (true) {
+  while (request === profileRequest) {
     const attemptStarted = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ORIGIN_REACHABILITY_BUDGET_MS);
@@ -3959,6 +3959,7 @@ async function waitForApiMe() {
       const me = await apiRead("/api/me", controller.signal);
       return me;
     } catch (e) {
+      if (request !== profileRequest) return;
       if (!isOriginStarting(e)) throw e;
       const now = Date.now();
       if (isApiWarmup(e)) {

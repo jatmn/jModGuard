@@ -14802,6 +14802,40 @@ test('a system admin without a server admin grant can add a bot server', async (
   assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
 });
 
+test('a superseded profile refresh cannot replace the workspace with startup feedback', async () => {
+  let releaseEarlier;
+  const earlierResponse = new Promise(resolve => { releaseEarlier = resolve; });
+  const warmingUp = {
+    ok: false, status: 503, headers: { get: () => null },
+    text: async () => JSON.stringify({ error: 'not ready' }),
+  };
+  let reads = 0;
+  const h = harness(async (url) => {
+    assert.equal(url, '/api/me');
+    reads++;
+    if (reads === 1) return earlierResponse;
+    if (reads === 2) return warmingUp;
+    return response({ user: { id: '42' }, guilds: [] });
+  });
+
+  const earlier = h.app.init();
+  const current = h.app.init();
+  await settle();
+  assert.match(h.nodes.get('#startup-status').textContent, /Waiting for the API/);
+  const retry = [...h.timers.values()].find(timer => timer.delay === 500);
+  assert.ok(retry, 'the current profile request retries a transient error');
+  await retry.fn();
+  await current;
+  assert.equal(h.nodes.get('#main-view').classList.contains('hidden'), false);
+
+  releaseEarlier(warmingUp);
+  await settle();
+  assert.equal(h.nodes.get('#main-view')?.classList.contains('hidden'), false,
+    'a transient response for the obsolete profile must leave the workspace visible');
+  await earlier;
+  assert.equal(reads, 3);
+});
+
 function restoreResourcesFixture(guilds, configRead, preview = false, identity = {}) {
   const calls = [];
   const user = { id: '123456789012345678' };
