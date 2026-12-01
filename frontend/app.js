@@ -388,14 +388,18 @@ function clearOwnerLeaveRequest(server) {
   }
 }
 
+// A denied profile stays stale across directory retries and tab navigation.
+const deniedDirectoryProfiles = new WeakSet();
+
 function TabOwnerServers() {
   const owner = isBotOwner();
   const result = useCachedApiRead("/api/owner-servers", "servers", { cache: owner });
   const accessDenied = !owner && result.error?.status === 403;
-  const profileRefresh = useRef(null);
   useEffect(() => {
-    if (!accessDenied || profileRefresh.current) return;
-    profileRefresh.current = init().finally(() => { profileRefresh.current = null; });
+    const profile = state.me;
+    if (!accessDenied || !profile || deniedDirectoryProfiles.has(profile)) return;
+    deniedDirectoryProfiles.add(profile);
+    void init();
   }, [accessDenied]);
   const [receipts, setReceipts] = useState({});
   const timers = useRef(new Set());
@@ -518,8 +522,8 @@ function TabOwnerServers() {
     pollRemoval(server, job, 0);
   };
   const servers = result.data?.servers || [];
-  // A system admin needs a successful directory read before using installation.
-  const installUrl = owner || result.data ? state.me.install_url : null;
+  const canInstall = owner || (!accessDenied && !deniedDirectoryProfiles.has(state.me));
+  const installUrl = canInstall ? state.me.install_url : null;
   return h(
     "div",
     null,

@@ -14711,6 +14711,7 @@ test('a system admin without a server admin grant can add a bot server', async (
   const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678';
   let granted = true;
   let observed = false;
+  let directoryUnavailable = false;
   let revokedReads = 0;
   let releaseProfile;
   let releaseDirectory;
@@ -14728,6 +14729,10 @@ test('a system admin without a server admin grant can add a bot server', async (
     if (url === '/api/server-enrollments/pending') return response({ requests: [] });
     if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
     if (url === '/api/owner-servers') {
+      if (granted && directoryUnavailable) return {
+        ok: false, status: 503, headers: { get: () => null },
+        text: async () => JSON.stringify({ error: 'directory unavailable' }),
+      };
       if (granted) return response({ servers: observed ? [directoryServer] : [] });
       revokedReads++;
       return revokedReads === 1 ? denied : pendingDirectory;
@@ -14751,6 +14756,12 @@ test('a system admin without a server admin grant can add a bot server', async (
   assert.match(content.textContent, /Alpha/);
   assert.doesNotMatch(content.textContent, /Manage server access/);
   assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
+
+  directoryUnavailable = true;
+  await fire(refresh(), 'click');
+  assert.match(content.textContent, /directory unavailable/);
+  assert.equal(content.querySelector('a[aria-label^="Add server"]')?.getAttribute('href'), installUrl,
+    'directory data failure leaves the current system admin able to install');
 
   granted = false;
   try {
