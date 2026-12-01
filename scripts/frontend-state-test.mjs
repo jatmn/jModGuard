@@ -14724,7 +14724,7 @@ test('a system admin without a server admin grant can add a bot server', async (
   const pendingDirectory = new Promise(resolve => { releaseDirectory = resolve; });
   const profile = () => response({
     user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
-    can_enroll_server: !granted, install_url: granted ? installUrl : null,
+    can_enroll_server: !granted, can_request_server_enrollment: true, install_url: granted ? installUrl : null,
     role_discovery_incomplete: granted,
   });
   const previouslyGranted = profile();
@@ -14753,7 +14753,7 @@ test('a system admin without a server admin grant can add a bot server', async (
   await h.app.init();
   const botServersTab = () => h.nodes.get('#tabs [data-tab="servers"]');
   assert.ok(botServersTab());
-  assert.equal(h.nodes.get('#tabs [data-tab="server-enrollment"]'), null);
+  assert.equal(h.nodes.get('#tabs [data-tab="server-enrollment"]')?.textContent.trim(), 'Your servers');
   assert.equal(h.nodes.get('#tabs [data-tab="server-admins"]'), null);
   await fire(botServersTab(), 'click');
   const content = h.nodes.get('#content');
