@@ -14713,19 +14713,30 @@ test('a system admin without a server admin grant can add a bot server', async (
   let observed = false;
   let directoryUnavailable = false;
   let revokedReads = 0;
+  let overlappingProfileReads = 0;
+  let releaseEarlierProfile;
   let releaseProfile;
+  let releaseFirstDenial;
   let releaseDirectory;
+  const earlierProfile = new Promise(resolve => { releaseEarlierProfile = resolve; });
   const pendingProfile = new Promise(resolve => { releaseProfile = resolve; });
+  const firstDenial = new Promise(resolve => { releaseFirstDenial = resolve; });
   const pendingDirectory = new Promise(resolve => { releaseDirectory = resolve; });
   const profile = () => response({
     user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
     can_enroll_server: !granted, install_url: granted ? installUrl : null,
+    role_discovery_incomplete: granted,
   });
+  const previouslyGranted = profile();
   const denied = { ok: false, status: 403, headers: { get: () => null },
     text: async () => JSON.stringify({ error: 'bot owner or system admin required' }) };
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST');
-    if (url === '/api/me') return granted ? profile() : pendingProfile;
+    if (url === '/api/me') {
+      if (granted) return profile();
+      overlappingProfileReads++;
+      return overlappingProfileReads === 1 ? earlierProfile : pendingProfile;
+    }
     if (url === '/api/server-enrollments/pending') return response({ requests: [] });
     if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
     if (url === '/api/owner-servers') {
@@ -14735,7 +14746,7 @@ test('a system admin without a server admin grant can add a bot server', async (
       };
       if (granted) return response({ servers: observed ? [directoryServer] : [] });
       revokedReads++;
-      return revokedReads === 1 ? denied : pendingDirectory;
+      return revokedReads === 1 ? firstDenial : pendingDirectory;
     }
     assert.fail(`unexpected request ${url}`);
   });
@@ -14766,12 +14777,23 @@ test('a system admin without a server admin grant can add a bot server', async (
   granted = false;
   try {
     await fire(refresh(), 'click');
+    const retryDiscovery = [...h.document.querySelectorAll('button')]
+      .find(button => button.textContent === 'Retry server discovery');
+    await fire(retryDiscovery, 'click');
+    assert.equal(overlappingProfileReads, 1);
+    releaseFirstDenial(denied);
+    await settle();
+    assert.equal(overlappingProfileReads, 2);
     assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
+    releaseEarlierProfile(previouslyGranted);
+    await settle();
     await fire(refresh(), 'click');
     assert.equal(revokedReads, 2);
     assert.equal(content.querySelector('a[aria-label^="Add server"]'), null,
       'a pending directory read cannot restore the link before authorization is confirmed');
   } finally {
+    releaseFirstDenial(denied);
+    releaseEarlierProfile(previouslyGranted);
     releaseDirectory(denied);
     releaseProfile(profile());
     await settle();

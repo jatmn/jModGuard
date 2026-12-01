@@ -2911,9 +2911,13 @@ function editRule(record) {
 function editCommand(record) {
   ui.set({ editor: h(CommandEditor, { record }) });
 }
+let profileRequest = 0;
 async function init() {
+  const request = ++profileRequest;
   try {
-    state.me = await waitForApiMe();
+    const profile = await waitForApiMe();
+    if (request !== profileRequest) return;
+    state.me = profile;
     readSessionEnding = false;
     const previousGuild = state.guildId;
     const previousAccess = guildAccess();
@@ -2926,6 +2930,7 @@ async function init() {
     showView("main-view");
     await loadWorkspaceConfig();
   } catch (error) {
+    if (request !== profileRequest) return;
     if (!handleAuthLoss(error)) {
       showView("startup-view");
       setStartupStatus("Failed to load: " + (error.message || String(error)));
