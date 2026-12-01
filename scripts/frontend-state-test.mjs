@@ -14711,18 +14711,26 @@ test('a system admin without a server admin grant can add a bot server', async (
   const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678';
   let granted = true;
   let observed = false;
+  let revokedReads = 0;
+  let releaseProfile;
+  let releaseDirectory;
+  const pendingProfile = new Promise(resolve => { releaseProfile = resolve; });
+  const pendingDirectory = new Promise(resolve => { releaseDirectory = resolve; });
+  const profile = () => response({
+    user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
+    can_enroll_server: !granted, install_url: granted ? installUrl : null,
+  });
+  const denied = { ok: false, status: 403, headers: { get: () => null },
+    text: async () => JSON.stringify({ error: 'bot owner or system admin required' }) };
   const h = harness(async (url, options) => {
     assert.equal(options.method, 'POST');
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
-      can_enroll_server: !granted, install_url: granted ? installUrl : null,
-    });
+    if (url === '/api/me') return granted ? profile() : pendingProfile;
     if (url === '/api/server-enrollments/pending') return response({ requests: [] });
     if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
     if (url === '/api/owner-servers') {
       if (granted) return response({ servers: observed ? [directoryServer] : [] });
-      return { ok: false, status: 403, headers: { get: () => null },
-        text: async () => JSON.stringify({ error: 'bot owner or system admin required' }) };
+      revokedReads++;
+      return revokedReads === 1 ? denied : pendingDirectory;
     }
     assert.fail(`unexpected request ${url}`);
   });
@@ -14738,14 +14746,25 @@ test('a system admin without a server admin grant can add a bot server', async (
   assert.equal(install?.getAttribute('href'), installUrl);
   assert.equal(install?.getAttribute('target'), '_blank');
   observed = true;
-  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
+  const refresh = () => [...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh');
+  await fire(refresh(), 'click');
   assert.match(content.textContent, /Alpha/);
   assert.doesNotMatch(content.textContent, /Manage server access/);
   assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
 
   granted = false;
-  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
-  await settle();
+  try {
+    await fire(refresh(), 'click');
+    assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
+    await fire(refresh(), 'click');
+    assert.equal(revokedReads, 2);
+    assert.equal(content.querySelector('a[aria-label^="Add server"]'), null,
+      'a pending directory read cannot restore the link before authorization is confirmed');
+  } finally {
+    releaseDirectory(denied);
+    releaseProfile(profile());
+    await settle();
+  }
   assert.equal(botServersTab(), null);
   assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
 });

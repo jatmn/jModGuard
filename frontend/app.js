@@ -392,8 +392,10 @@ function TabOwnerServers() {
   const owner = isBotOwner();
   const result = useCachedApiRead("/api/owner-servers", "servers", { cache: owner });
   const accessDenied = !owner && result.error?.status === 403;
+  const profileRefresh = useRef(null);
   useEffect(() => {
-    if (accessDenied) void init();
+    if (!accessDenied || profileRefresh.current) return;
+    profileRefresh.current = init().finally(() => { profileRefresh.current = null; });
   }, [accessDenied]);
   const [receipts, setReceipts] = useState({});
   const timers = useRef(new Set());
@@ -516,7 +518,8 @@ function TabOwnerServers() {
     pollRemoval(server, job, 0);
   };
   const servers = result.data?.servers || [];
-  const installUrl = accessDenied ? null : state.me.install_url;
+  // A system admin needs a successful directory read before using installation.
+  const installUrl = owner || result.data ? state.me.install_url : null;
   return h(
     "div",
     null,
