@@ -12,7 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
-import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext } from '../tools/webui/node_modules/react/index.js';
+import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId } from '../tools/webui/node_modules/react/index.js';
+import * as mantine from '../tools/webui/mantine.js';
 
 
 // Node's WebSocket dispatches with the global Event; keep Node's before jsdom replaces it.
@@ -21,7 +22,6 @@ const bootDom = new JSDOM('<html><body></body></html>', {pretendToBeVisual: true
 activate(bootDom.window);
 const { createRoot: reactRoot } = await import('../tools/webui/node_modules/react-dom/client.js');
 const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.js');
-const { Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea } = await import('../tools/webui/components.js');
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
@@ -41,7 +41,7 @@ const pages = [];
 after(() => bootDom.window.close());
 function activate(window) {
   globalThis.window = window; globalThis.document = window.document;
-  for (const name of ['HTMLElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
+  for (const name of ['HTMLElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   globalThis.getComputedStyle = window.getComputedStyle.bind(window);
   globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window);
@@ -138,8 +138,8 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
       const next = new URL(url, win.location.origin);
       Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
     } },
-    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, createRoot, flushSync,
-    Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea,
+    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId, createRoot, flushSync,
+    ...mantine,
     fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
     setTimeout: timerApi.setTimeout, clearTimeout: timerApi.clearTimeout,
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
@@ -153,7 +153,9 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   const fixtureContent = document.querySelector('#content');
   function mount(Component, props) {
     const container = document.createElement('div'); container.className = 'test-panel'; fixtureContent.append(container);
-    createRoot(container).render(React.createElement(Component, props));
+    const Theme = vm.runInContext('WebuiTheme', context);
+    createRoot(container).render(React.createElement(Theme, {scheme: document.documentElement.dataset.theme || 'light'},
+      React.createElement(Component, props)));
     return container;
   }
   for (const name of ['tabActions','tabBans','tabKnownBadImages','tabKnownSpam','tabMembers','tabCases','tabTemplates','tabLogChannels','tabDashboard','tabAnalytics','tabSettings','TabOwnerServers','TabDeletions','TabOwnerDeletions']) {
@@ -1221,7 +1223,7 @@ test('no page renders the old multi-line hero card markup', () => {
   for (const page of ['app.js', 'administration.js']) {
     const js = fs.readFileSync(new URL(`../frontend/${page}`, import.meta.url), 'utf8');
     assert.doesNotMatch(js, /dashboard-hero|under your care|COMMUNITY AT A GLANCE|DAILY TRENDS/, page);
-    // The only daisyUI hero left is the empty/loading state panel, which carries no eyebrow.
+    // The only hero left is the empty/loading state panel, which carries no eyebrow.
     const heroes = [...js.matchAll(/className: "hero(?: [^"]*)?"/g)];
     assert.equal(heroes.length, page === 'app.js' ? 1 : 0, page);
   }
@@ -1310,8 +1312,7 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   assert.equal(kpi(panel, 'Net growth').querySelector('.an-delta').textContent, '+5');
   assert.equal(kpi(panel, 'Warnings').getAttribute('aria-label'), 'Warnings: 3, up 1 vs previous 30 days');
   assert(kpi(panel, 'Joins').querySelector('svg.an-spark[aria-hidden="true"]'), 'each metric tile carries a sparkline');
-  // Several charts at once, no metric toggle.
-  assert.equal(panel.querySelector('.trend-picker'), null);
+  // The default chart compares all enforcement metrics.
   const charts = [...panel.querySelectorAll('svg[role="img"]')];
   assert.equal(charts.length, 3);
   assert.match(charts[0].getAttribute('aria-label'), /^Daily enforcement from .+: Warnings 3, Bans 1, Spam hits 5, Mod actions 2, Timeouts 1\. Use arrow keys/);
@@ -1324,6 +1325,14 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   assert.deepEqual([...ranks[0].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Spam filter', 'attachment_flood']);
   assert.deepEqual([...ranks[1].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Ban']);
   assert.deepEqual([...ranks[2].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Moderator One', 'User 9007199254740993']);
+  const metric = panel.querySelector('select[aria-label="Enforcement metric"]');
+  metric.value = 'bans';
+  await fire(metric, 'change');
+  assert.match(charts[0].getAttribute('aria-label'), /^Daily enforcement from .+: Bans 1\. Use arrow keys/);
+  assert.equal(pending.length, 1, 'changing visible metrics needs no API request');
+  metric.value = 'all';
+  await fire(metric, 'change');
+  assert.match(charts[0].getAttribute('aria-label'), /Warnings 3, Bans 1/);
 });
 
 test('analytics range switching fetches each range once and reuses loaded ranges until they expire', async () => {
@@ -2870,7 +2879,7 @@ test('Members coverage banner wraps its Reconcile action inside the box', () => 
     assert.ok(block, `missing ${selector}`);
     return Object.fromEntries(block[1].split(';').map(d => d.split(':').map(v => v.trim())).filter(([k]) => k));
   };
-  // daisyUI lays a two-child alert out as auto-width grid columns; the banner opts into a wrapping flex row.
+  // The banner wraps its actions when horizontal space runs out.
   assert.equal(rule('.alert-wrap').display, 'flex');
   assert.equal(rule('.alert-wrap')['flex-wrap'], 'wrap');
   assert.equal(rule('.alert-wrap > *')['min-width'], '0');
@@ -3896,8 +3905,8 @@ for (const kind of ['rule', 'command']) {
       else await app.editCommand(null);
       assert.equal(app.isDirty(), false, 'opening the editor does not modify it');
       const panel = elements.find(n => n.classList.contains('modal-box'));
-      assert.equal(panel?.matches('.modal-open > .modal-box'), true,
-        'daisyUI only reveals editor panels that are direct children of the open modal');
+      assert.equal(Boolean(panel?.closest('.modal-overlay[role=dialog]')), true,
+        'the editor is placed inside the accessible dialog');
       const button = action === 'add'
         ? elements.find(n => n.localName === 'button' && (n.textContent === '+ add step' || n.textContent === '+ add action'))
         : elements.find(n => n.localName === 'button' && /^Remove (action|step) 1$/.test(n.getAttribute('aria-label')));
@@ -5213,8 +5222,12 @@ const analyticsLayoutProbe = `(async () => {
   await frame();
   const rect = element => { const { top, bottom, left, right, width, height } = element.getBoundingClientRect(); return { top, bottom, left, right, width, height }; };
   const values = [...document.querySelectorAll('.an-kpi-value')];
+  const metric = document.querySelector('select[aria-label="Enforcement metric"]');
+  metric.focus({ preventScroll: true });
+  const metricStyle = getComputedStyle(metric);
   return JSON.stringify({
     theme: document.documentElement.dataset.theme, viewport: innerHeight, width: innerWidth,
+    metricControl: { height: rect(metric).height, outline: metricStyle.outlineStyle, outlineWidth: parseFloat(metricStyle.outlineWidth) },
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     header: rect(document.querySelector('.page-header')),
     kpis: rect(document.querySelector('.an-kpis')),
@@ -5227,6 +5240,69 @@ const analyticsLayoutProbe = `(async () => {
     rankOverflow: [...document.querySelectorAll('.an-rank-row')].some(row => row.scrollWidth > row.clientWidth + 1),
   });
 })()`;
+
+test('Mantine metrics, Automod actions, and editor focus work in the built workspace', { timeout: 180000 }, async t => {
+  const missing = !firefoxBinary ? 'Firefox is not on PATH'
+    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
+  if (missing) {
+    assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);
+    t.skip(missing);
+    return;
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  server = await serveBuiltApp(() => false);
+  browser = await launchFirefox();
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+  const { result } = await browser.send('script.evaluate', { expression: `(async () => {
+    async function element(selector) {
+      for (let i = 0; i < 200; i++) {
+        const match = document.querySelector(selector);
+        if (match) return match;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error("Missing " + selector);
+    }
+    const prompts = [];
+    window.confirm = message => { prompts.push(message); return false; };
+    (await element('#tabs [data-tab="analytics"]')).click();
+    const metric = await element('select[aria-label="Enforcement metric"]');
+    metric.value = 'bans';
+    metric.dispatchEvent(new Event('change', { bubbles: true }));
+    (await element('#tabs [data-tab="rules"]')).click();
+    if (prompts.length) return JSON.stringify({ prompts });
+    await element('#tabs [data-tab="rules"][aria-current="page"]');
+    const actions = [...document.querySelectorAll('.automod-rules .page-header-actions button')].map(button => {
+      const style = getComputedStyle(button);
+      return {
+        text: button.textContent, padding: parseFloat(style.paddingInlineStart) > 0,
+        filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
+      };
+    });
+    const add = await element('.automod-rules .page-header-actions button');
+    add.focus();
+    add.click();
+    const focused = await element('[role="dialog"] :focus');
+    const dialogLabel = focused.closest('[role="dialog"]').getAttribute('aria-label');
+    focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await element('.automod-rules .page-header-actions button:focus');
+    return JSON.stringify({ prompts, actions, dialogLabel, dialogClosed: !document.querySelector('[role="dialog"]') });
+  })()`, target: { context: browser.context }, awaitPromise: true });
+  const state = JSON.parse(result.value);
+  assert.deepEqual(state.prompts, [], 'a metric change must not trigger a discard prompt');
+  assert.deepEqual(state.actions, [
+    { text: 'Add custom rule', padding: true, filled: true, border: true },
+    { text: 'No links or media', padding: true, filled: true, border: true },
+  ]);
+  assert.equal(state.dialogLabel, 'Configuration editor');
+  assert.equal(state.dialogClosed, true, 'Escape closes the editor and returns focus to its opener');
+});
 
 test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
@@ -5257,6 +5333,9 @@ test('analytics dashboard shows enforcement and membership above the fold in bot
       const { result } = await browser.send('script.evaluate', { expression: analyticsLayoutProbe, target: { context: browser.context }, awaitPromise: true });
       const m = JSON.parse(result.value);
       assert.equal(m.theme, theme, name);
+      assert.ok(m.metricControl.height >= 24, `${name}: metric selector has a 24px target`);
+      assert.equal(m.metricControl.outline, 'solid', `${name}: the metric selector has visible focus`);
+      assert.ok(m.metricControl.outlineWidth >= 2, `${name}: 2px focus ring`);
       bars.add(m.bar);
       assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page scroll (${m.pageOverflow}px)`);
       assert.deepEqual(m.wrapped, [], `${name}: KPI numbers stay on one line`);
@@ -5864,6 +5943,7 @@ for (const [name, input, selector, expected] of [
   ['heading 2', '## Two', 'h2', 'Two'],
   ['heading 3', '### Three', 'h3', 'Three'],
   ['subtext', '-# Small **note**', 'small strong', 'note'],
+  ['subtext links', '-# [Docs](https://example.test)', 'small a[href="https://example.test"]', 'Docs'],
   ['single-line quotes', '> **quoted**\n> second\nafter', 'blockquote strong', 'quoted'],
   ['multiline quotes', '>>> first\nsecond\n**third**', 'blockquote strong', 'third'],
   ['bullet lists', '- first\n* **second**', 'ul > li strong', 'second'],
@@ -6529,8 +6609,6 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.match(css, /--accent:\s*#2266c2/);
   assert.match(css, /\[data-theme="dark"\][\s\S]*--bg:\s*#0d1727/);
   assert.match(css, /\[data-theme="dark"\][\s\S]*--accent:\s*#8bc1ff/);
-  assert.match(css, /--color-primary:\s*var\(--accent\)/);
-  assert.match(css, /--page-overflow:\s*visible/);
   assert.match(css, /#main-view\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.sidebar\s*\{[^}]*overflow:\s*visible/);
   assert.match(css, /#content\s*\{[^}]*max-width:\s*none/);
@@ -6539,7 +6617,7 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.doesNotMatch(css, /\.hero\s*\{[^}]*background:/);
   assert.doesNotMatch(css, /\.stat-grid/);
   assert.doesNotMatch(css, /\.btn\.primary/);
-  assert.match(css, /--color-base-100:\s*var\(--panel\)/);
+  assert.match(css, /\.bg-base-100\s*\{[^}]*background-color:\s*var\(--panel\)/);
   assert.match(js, /hero-content/);
   assert.match(js, /stat-title/);
   assert.match(js, /btn-primary/);
@@ -6572,12 +6650,12 @@ test('unauthenticated log-channel mutation returns to login', async () => {
 
 test('rule badges separate status from heading and preserve distinct semantic variants', () => {
   const { app } = harness();
-  for (const [enabled, dry_run, variant] of [[true, false, 'badge-success'], [true, true, 'badge-warning'], [false, false, 'badge-error']]) {
+  for (const [enabled, dry_run, variant] of [[true, false, 'rule-badge-on'], [true, true, 'rule-badge-dry'], [false, false, 'rule-badge-off']]) {
     const card = app.ruleCard({ name: 'Mention spam', rule_id: 'mention_spam', global: {}, guild_override: {}, effective: { enabled, dry_run } });
     assert.equal(textOf(findNode(card, n => n.localName === 'h3')), 'Mention spam');
     const badge = findNode(card, n => String(n.className).split(/\s+/).includes(variant));
     assert.ok(badge, variant);
-    assert.doesNotMatch(badge.className, /badge-ghost/);
+    assert.equal(badge.getAttribute('data-variant'), 'outline');
     assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('scope-tag')));
     assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('override-tag')));
   }
@@ -6932,7 +7010,7 @@ async function chooseOption(select, label) {
   await fire(select, 'change');
 }
 
-test('changing only a rule action through Headless UI marks unsaved edits', async () => {
+test('changing only a rule action in the configuration dialog marks unsaved edits', async () => {
   const h = harness();
   const modal = await h.app.editRule({name: 'Mentions', rule_id: 'mention_spam', effective: {enabled: true, dry_run: true, params: {}, actions: [{at: 1, action: 'warn'}]}});
   assert.equal(h.app.isDirty(), false);
@@ -7050,10 +7128,6 @@ test('server switcher name truncation keeps open rows inside the list and reuses
   assert.match(rule('.server-icon'), /width:\s*20px/);
   assert.match(rule('.server-icon'), /border-radius:\s*50%/);
   assert.match(rule('.server-picker > .select'), /width:\s*100%/);
-  // daisyUI menu items wrap, which sizes a row to its full text width; open rows must stay
-  // single-line and as wide as the list so the name ellipsis can apply.
-  const menu = fs.readFileSync(new URL('../tools/webui/node_modules/daisyui/components/menu.css', import.meta.url), 'utf8');
-  assert.match(menu, /& :where\(li\)\{flex-flow:column wrap/);
   assert.match(rule('.server-picker-list > li'), /flex-wrap:\s*nowrap/);
   assert.match(rule('.server-picker-list > li'), /(?:^|;)\s*min-width:\s*0/);
   for (const declaration of [/(?:^|;)\s*width:\s*100%/, /max-width:\s*100%/, /(?:^|;)\s*min-width:\s*0/, /display:\s*flex/])
@@ -7939,7 +8013,7 @@ test('field labels exclude control values and command steps have individual iden
   for (const label of h.nodes.get('#content').querySelectorAll('.field > label')) {
     assert.ok(['Message template', 'Save to'].includes(label.textContent));
     assert.ok(label.control);
-    assert.equal(label.control.getAttribute('aria-labelledby'), label.id);
+    assert.equal(label.control.labels[0], label);
   }
   const modal = await h.app.editCommand(null);
   await fire(findNode(modal, n => n.localName === 'button' && n.textContent === '+ add step'), 'click');
@@ -7951,7 +8025,7 @@ test('field labels exclude control values and command steps have individual iden
   const names = [];
   steps.forEach((step, i) => {
     for (const input of step.querySelectorAll('input, select')) {
-      const name = input.getAttribute('aria-labelledby').split(' ').map(id => h.document.getElementById(id)?.textContent || '').join(' ');
+      const name = [...input.labels].map(label => label.textContent).join(' ');
       assert.match(name, new RegExp(`[Ss]tep ${i + 1}\\b`));
       names.push(name);
     }
@@ -7966,12 +8040,14 @@ test('appearance retains the session choice across startup and workspace when st
   picker.value = 'dark';
   await fire(picker, 'change');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
   h.app.state.config = {templates: []};
   h.app.navigate('templates');
   await settle();
   assert.equal(picker.isConnected, false);
   assert.equal(h.document.querySelector('select[aria-label="Appearance"]').value, 'dark');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
 });
 
 test('custom rule rename updates the card heading after save without reloading', async () => {

@@ -98,6 +98,9 @@ npm ci --ignore-scripts --prefix tools/webui
 npm run build --prefix tools/webui
 ```
 
+With the locked dependencies installed, the same build can run on Bun with
+`bun --bun run --cwd tools/webui build`.
+
 Rebuild after editing `frontend/` or `tools/webui/`. Output is in
 `dist/frontend/`, ignored by Git. GitHub Actions runs these steps before checks and
 release packaging. The bot and API `--no-default-features` builds need no WebUI build.
@@ -117,92 +120,50 @@ The generated files are:
 GitHub Actions also packages these files as an independent `jmodguard-webui` GHCR image. See [independent Bunny updates](BUNNY-UPDATES.md) for owner access, the Storage publisher, and rollout gates.
 The public source install does not upload a separate frontend to Bunny; an operator chooses the initial hosting path.
 
-The dependency audit keeps the libraries that supply existing behavior:
-
 | Dependency | Used for | Build decision |
 |---|---|---|
-| React and ReactDOM | Rendering and component lifecycle on the moderation and Administration pages | Retained; replace manual DOM construction, reconciliation and event wiring |
-| Headless UI | Native selects, editor dialogs, focus/dismissal and form label associations | Include Dialog, Field, Label, Input, Select and Textarea plus their internal helpers; exclude Combobox, Menu, Tabs, Listbox and other components |
-| Floating UI | Upstream Headless popup dependency | Excluded from browser assets; retained only in the installation lockfile |
-| React Aria and its support packages | Headless control focus/hover handling | Retained internal dependencies |
-| TanStack Virtual | Upstream Headless Combobox virtualization dependency | Excluded from browser assets; retained only in the installation lockfile |
-| daisyUI | Component styles on both pages | Include the 17 used component families, base styles and light/dark themes; omit the broad optional color and radius utility sheets |
-| esbuild, es-module-lexer and jsdom | Build, import checks and real React/DOM regression tests | Build/test only; never loaded by the browser |
+| React and ReactDOM | Rendering and component lifecycle in the workspace and Administration | Both entry pages share one React runtime |
+| Mantine Core and Hooks | Theme, panels, buttons, status badges, editor dialogs, native field composition, tables, and Analytics controls | Bundle the used components and their CSS layers |
+| esbuild, es-module-lexer and jsdom | Build, module checks, and React/DOM regression tests | Build and test only |
 
-Exact versions are declared in `tools/webui/package.json` and pinned transitively
-by its lockfile. `tools/webui/style.css` lists the used CSS chunks; update it when
-adding a component family. These include alert, badge, button, card, checkbox,
-fieldset, hero, input, menu, modal, navbar, select, stat, table, textarea, toast and toggle.
-The four used theme utilities (`bg-base-100`, `bg-base-200`, `text-warning`,
-`rounded-box`) live with the existing token mappings in `frontend/style.css`.
-This avoids loading all color/opacity and directional/responsive radius variants
-without adding a CSS pruning tool or replacing framework widgets.
-`tools/webui/components.js` selects component entries inside the pinned Headless
-package because its public barrel retains unused component initializers. A
-dependency upgrade must preserve those paths or update the adapter and pass the
-component exclusion check. No third-party source is patched or copied into Git.
-`dist/webui-metafile.json` records every build input/import and emitted-byte
-contribution for auditing; it is not published. Both page entries preload and
-import the same runtime. Library licenses travel with the files that use them.
-Browsers fetch no external module server
-or stylesheet, and no generated bundle is committed.
-The old `JMODGUARD_ESM_BASE` and `JMODGUARD_DAISYUI_HREF` overrides are retired.
-Both pages use React throughout; there is no parallel vanilla renderer. React's `useSyncExternalStore` subscribes the two roots to immutable UI
-status snapshots from the existing API controllers. Each root mounts once;
-controllers update state instead of calling `root.render` after each change.
-Synchronous controller guards still prevent duplicate submissions between awaits.
-Configuration drafts use controlled React inputs keyed by record and field,
-with React context identifying each save group. Partial saves retain sibling
-edits without scanning DOM inputs, assigning positional IDs or replaying events.
-Retry retains the captured guild, tab and membership; navigation discards drafts.
-The shared appearance hook retains the session preference even without storage. API permissions, membership fencing, queued receipts and moderation
-policy remain application logic. Headless UI owns dialog focus restoration,
-Escape/outside dismissal and field label associations. Selects use native browser
-menus and keyboard selection, styled by daisyUI; inline text filtering is removed.
-The sidebar **Your server** switcher is the one exception: native options cannot
-show images, so it is a small first-party listbox in `frontend/app.js`. Its trigger
-is a button with the compact daisyUI select size and chevron; the open list is a
-daisyUI menu. Each server shows a 20px round Discord CDN icon (the same
-`serverIconUrl` source as the owner Bot servers page, using the guild `icon` hash
-`/api/me` already returns) or a letter avatar when it has no icon or the image
-fails to load; long names end in an ellipsis with the full name as a tooltip.
-Arrow keys, Home and End move the active option (`aria-activedescendant` on the
-focused `role="listbox"`), Enter or Space selects, Escape closes and returns focus
-to the trigger, and Tab or an outside click closes. Opening it makes no API or
-Discord request; choosing another server runs the same unsaved-changes check,
-draft reset and configuration reload as before.
-The rule editor's member search is not a combobox either: matches appear as a
-short list of buttons in a daisyUI menu below a plain text input, and role and
-channel pickers are native selects. Chosen items are daisyUI badges with a remove
-button.
-Headless Listbox is another installed option, but its custom popup retains the
-Floating UI stack. React Aria offers lower-level selection hooks that need custom
-rendering and state integration. Reusing Headless Select for form fields and the
-small custom switcher avoids both additions.
-TanStack and Floating UI are required, non-optional dependencies of the pinned
-Headless UI package. Removing their lock entries or installed directories is not
-a supported removal: the next `npm ci` must install that declared graph. Their
-absence from browser output is checked by the packaged dependency tests.
+`tools/webui/package.json` and its lockfile pin the exact versions.
+`tools/webui/style.css` lists the Mantine CSS chunks in cascade order.
+Core styles come before the components that build on them.
+`frontend/controls.css` sets the compact control dimensions and shared states.
+`frontend/style.css` defines the pale-blue and navy palettes, the workspace
+layout, and styles for app-specific views. `dist/webui-metafile.json` records
+the build inputs and output contributions for auditing. The release ships the
+built assets with library notices. Browsers fetch no external module server or
+stylesheet. The generated bundle stays outside Git.
 
-Status messages use daisyUI alert variants; toast positioning and field labels
-use the toast and fieldset sheets. Setup actions and command-step panels reuse
-button/card foundations (including rule escalation panels), with only the existing palette and geometry adjustments.
-Obsolete `*-bordered` and unavailable shadow utility classes are omitted.
-Pale blue light and navy dark colors stay the existing theme tokens.
-Buttons, cards, hero, stats, badges, tables, inputs, and selects
-use daisyUI component classes mapped onto
-those tokens. First-party CSS is the workspace shell and theme, not a
-restyle of daisyUI widgets back into the previous custom controls.
+Both React entry pages mount once. `useSyncExternalStore` subscribes the roots
+to immutable status snapshots from the API controllers. Synchronous controller
+guards prevent duplicate submissions between awaits. Configuration drafts are
+keyed by record, field, and save group. Partial saves retain sibling edits.
+Retry retains the captured guild, tab, and membership. Leaving a dirty view
+prompts before discarding drafts.
 
-Both themes share one desktop admin-console density, set by tokens in
-`frontend/style.css`: 14px body text (`--ui-font-size`), daisyUI
-`--size-field` for 30px buttons, inputs and selects (24px `sm`),
-`--size-selector` for 24px checkboxes and badges, 16px card padding
-(`--card-p`), 12px section gaps (`--ui-gap`) and 20px stat numerals
-(`--stat-value-size`). `--target-min` keeps every control, including `xs`
-buttons, square icon buttons and info-tooltip triggers, at least 24px
-(WCAG 2.2 target size), and all controls share one visible focus ring.
-Narrow (720px or less) and touch screens scale fields back up to 40px.
+The shared appearance hook applies the resolved Light or Dark scheme to the
+Mantine provider. API permissions, membership fencing, queued receipts and
+moderation policy remain application logic. Mantine Modal handles focus
+trapping and restoration, Escape, and outside dismissal. Workspace editors
+use explicit native label associations and native browser input and select
+behavior within Mantine components.
+
+The sidebar **Your server** switcher uses a first-party listbox to display a 20px
+Discord CDN icon or letter avatar for each server. Long names truncate with
+the full name available as a tooltip. Arrow keys, Home and End move the active
+option. Enter or Space selects it. Escape returns focus to the trigger. Tab or
+an outside click closes the list. Opening it makes no API or Discord request.
+Selecting another server checks for unsaved changes and reloads its
+configuration. Rule editor member search displays matches in a short list of
+buttons, and role and channel pickers use native selects.
+
+Both themes share one desktop scale with 14px body text, 30px default controls,
+24px compact controls, 16px card padding, 12px section gaps and 20px stat numerals.
+`--target-min` keeps icon buttons and info tooltip triggers at least 24px, and
+controls share a visible focus ring. On narrow or touch screens, default fields
+grow to 40px.
 Workspace tabs open with a single header line instead of hero cards; status
 panels for loading, server discovery and configuration errors keep a compact
 hero. The Dashboard
@@ -797,7 +758,7 @@ matching, dry-run/enforcement behavior and hash-only retention.
 
 ### Appearance
 
-Choose Light, Dark, or System from the Appearance selector on the sign-in screen or sidebar. Light uses a pale blue workspace; Dark pairs it with navy surfaces and soft blue accents. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. daisyUI widgets reuse those same tokens: cards and stats use `--panel`, hero and tinted surfaces use `--hero`, and primary actions use `--accent`. They do not switch the workspace to daisyUI’s default palette.
+Choose Light, Dark, or System from the Appearance selector on the sign-in screen or sidebar. Light uses a pale blue workspace; Dark pairs it with navy surfaces and soft blue accents. The browser remembers this preference across reloads and sign-ins. System follows your device appearance, including changes while the page is open. If browser storage is unavailable, the choice still applies for the current page. Mantine components use the same panel, text, border, and blue accent tokens as the workspace.
 
 ### Icons
 

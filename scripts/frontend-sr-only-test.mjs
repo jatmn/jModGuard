@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 // Visually hidden control labels must stay readable by screen readers (#600).
-// Check the built stylesheet the pages actually load (daisyUI + frontend/style.css);
+// Check the built stylesheet the pages actually load;
 // ci-preflight builds it with `npm run build --prefix tools/webui` before this test.
 const css = readFileSync(new URL("../dist/frontend/style.css", import.meta.url), "utf8");
 const app = readFileSync(new URL("../frontend/app.js", import.meta.url), "utf8");

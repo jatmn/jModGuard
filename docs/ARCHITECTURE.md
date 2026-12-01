@@ -271,7 +271,7 @@ crates/bot/src/state.rs               BotState, compiled config cache and slash-
 crates/api/src/web/state.rs           ApiState and config-version observation
 crates/api/src/web/oauth.rs           dashboard OAuth client and identity models
 crates/runtime/src/health.rs  GET/HEAD /health liveness and /ready readiness (in-memory; bot listener; API bind until axum)
-frontend/                  admin SPA (Bunny CDN; local embed-ui; daisyUI/Headless bundled at build time, not vendored)
+frontend/                  admin SPA (Bunny CDN; local embed-ui; Mantine bundled at build time)
 migrations/                v0.2.0 schema and later migration steps
 Dockerfile.bot
 Dockerfile.api

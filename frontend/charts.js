@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { Button, Progress, UnstyledButton } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 
@@ -192,7 +193,7 @@ export function TrendMetricPicker({ metric, onChange }) {
     { className: "trend-picker", role: "group", "aria-label": "Trend metric" },
     ...TREND_METRICS.map(([key, label]) =>
       h(
-        "button",
+        UnstyledButton,
         {
           key,
           type: "button",
@@ -395,11 +396,13 @@ export function RangeSelector({ value, onChange, disabled }) {
     { className: "an-range", role: "group", "aria-label": "Analytics date range" },
     ...ANALYTICS_RANGES.map((days) =>
       h(
-        "button",
+        Button,
         {
           key: days,
           type: "button",
-          className: `btn btn-sm an-range-btn${value === days ? " an-range-active" : ""}`,
+          size: "compact-xs",
+          variant: value === days ? "filled" : "default",
+          className: `an-range-btn${value === days ? " an-range-active" : ""}`,
           "aria-pressed": value === days ? "true" : "false",
           "aria-label": `Last ${days} days`,
           disabled,
@@ -621,7 +624,10 @@ export function RankList({ rows, label, empty, color = "an-mod" }) {
         "li",
         { key: row.key, className: "an-rank-row", title: `${row.title ?? row.label}: ${formatExact(row.count)}` },
         h("span", { className: "an-rank-label" }, row.label),
-        h("span", { className: "an-rank-track", "aria-hidden": "true" }, h("span", { className: "an-rank-fill", style: { width: `${Math.max(2, (row.count / max) * 100).toFixed(1)}%` } })),
+        h(Progress, {
+          className: "an-rank-track", "aria-hidden": "true", color: "currentColor",
+          value: row.count > 0 ? Math.max(2, (row.count / max) * 100) : 0,
+        }),
         // `text` replaces the count display (a share or signed change); `title` keeps the exact figures.
         h("span", { className: "an-rank-count", "aria-label": row.text ?? formatExact(row.count) }, row.text ?? formatCount(row.count)),
       ),
@@ -889,7 +895,7 @@ export function ResourceRangeSelector({ value, onChange }) {
     { className: "an-range", role: "group", "aria-label": "Resource range" },
     ...RESOURCE_RANGES.map(([range, label]) =>
       h(
-        "button",
+        UnstyledButton,
         {
           key: range,
           type: "button",

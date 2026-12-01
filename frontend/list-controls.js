@@ -1,3 +1,4 @@
+import { Box, UnstyledButton } from "../tools/webui/mantine.js";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -288,7 +289,7 @@ function ListField({ label, children }) {
 
 export function ListPageSize({ controls }) {
   return h(ListField, { label: "Rows per page" },
-    h("select", {
+    h(Box, { component: "select",
       className: "select select-sm",
       value: controls.view.pageSize,
       onChange: (event) => controls.setPageSize(event.target.value),
@@ -301,7 +302,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
   const { filters } = view;
   const { from: fromLabel = "From", to: toLabel = "To" } = config.dateLabels ?? {};
   const date = (key, label, bounds) => h(ListField, { label },
-    h("input", noAutofill({
+    h(Box, noAutofill({ component: "input",
       className: "input input-sm",
       type: "date",
       value: filters[key],
@@ -310,7 +311,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     })),
   );
   const text = (key, label, placeholder, type = "text") => h(ListField, { key, label },
-    h("input", noAutofill({
+    h(Box, noAutofill({ component: "input",
       className: "input input-sm",
       type,
       value: drafts[key] ?? filters[key],
@@ -326,7 +327,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     { key: "to", label: toLabel },
   ].filter(({ key }) => filters[key]).map(({ key, label, options }) => {
     const value = (filterOptions[key] ?? options)?.[filters[key]]?.label ?? filters[key];
-    return h("button", {
+    return h(UnstyledButton, {
       key, type: "button", className: "btn btn-xs btn-outline",
       "aria-label": `Remove ${label.toLowerCase()} filter`,
       onClick: () => setFilter(key, ""),
@@ -348,7 +349,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
       if (kind === "text") return text(key, label, placeholder);
       if (render) return h(ListField, { key, label }, render(filters[key], (value) => setFilter(key, value)));
       return h(ListField, { key, label },
-        h("select", {
+        h(Box, { component: "select",
           className: "select select-sm",
           value: filters[key],
           onChange: (event) => setFilter(key, event.target.value),
@@ -363,7 +364,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     date("to", `${toLabel} (UTC)`, { min: filters.from || undefined }),
     h(ListPageSize, { controls }),
     hasFilters(view) || Object.values(drafts).some(Boolean)
-      ? h("button", { type: "button", className: "btn btn-sm", onClick: () => replaceFilters() }, "Clear filters")
+      ? h(UnstyledButton, { type: "button", className: "btn btn-sm", onClick: () => replaceFilters() }, "Clear filters")
       : null,
     chips.length ? h("div", { className: "row list-filter-chips" }, ...chips) : null,
   );
@@ -373,7 +374,7 @@ export function ListSortHeading({ column, controls }) {
   const { sort, dir } = controls.view;
   const active = sort === column.key;
   return h("th", { scope: "col", "aria-sort": active ? (dir === "asc" ? "ascending" : "descending") : undefined },
-    h("button", { type: "button", className: "list-sort", title: column.title, onClick: () => controls.sortBy(column) },
+    h(UnstyledButton, { type: "button", className: "list-sort", title: column.title, onClick: () => controls.sortBy(column) },
       column.label,
       active && column.orderLabels?.[dir] ? h("span", { className: "muted list-sort-order" }, column.orderLabels[dir]) : null,
       active ? h(Icon, {
@@ -454,6 +455,6 @@ export function ListLoadProgress({ loaded, onCancel }) {
     h("span", { className: "muted", role: "status" },
       loaded === 0 ? "Loading rows…" : `${loaded.toLocaleString()} rows loaded…`,
     ),
-    h("button", { type: "button", className: "btn btn-sm", onClick: onCancel }, "Cancel loading"),
+    h(UnstyledButton, { type: "button", className: "btn btn-sm", onClick: onCancel }, "Cancel loading"),
   );
 }

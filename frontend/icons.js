@@ -3,7 +3,7 @@ import React from "react";
 // The one Web UI icon set (#588): hand-authored 24×24 round stroke paths, no
 // icon-library dependency. The Web UI shows these SVGs, never emoji or glyph icons.
 // Each icon is drawn in a fixed color by meaning (an "intent"): the --icon-*
-// palette in frontend/style.css, independent of the daisyUI theme tokens.
+// palette in frontend/style.css, independent of the surface palette.
 export const ICON_PATHS = {
   // Row and record actions.
   hammer: ["M9.5 7.5l4-4l7 7l-4 4z", "M13 11l-9 9"],

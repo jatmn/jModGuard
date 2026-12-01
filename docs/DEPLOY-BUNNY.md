@@ -132,7 +132,7 @@ API image to the **root** so they are `/` (or `/index.html`),
 A trusted `main` image published under its full source
 SHA is sufficient; no Stable or Nightly release tag is required. This manual
 upload is only the bootstrap that makes the Administration page reachable.
-daisyUI and Headless UI are bundled into the existing CSS/JS assets.
+Mantine is bundled into the existing CSS and JavaScript assets.
 
 **Later updates.** GitHub Actions **Publish** builds the WebUI package to GHCR.
 The owner installs it from **Administration → Updates**; the API writes it to
@@ -492,8 +492,7 @@ On the Pull Zone from step 2 (Storage origin for the files):
    **Override Origin URL**, **Bypass Perma-Cache**, and
    **Override Cache Time = 0** actions. The separate rule keeps the path
    patterns within Bunny’s per-trigger limit.
-6. Everything else stays on Storage, including `/` and its scripts and stylesheet. daisyUI and
-   Headless UI are included in those built CSS/JS files.
+6. Everything else stays on Storage, including `/` and its scripts and stylesheet. Those files include the bundled Mantine styles and runtime.
 
 After rollout, request `/privacy`, `/terms`, and `/api/legal/style.css` on
 the public origin without cookies. Check that both policy pages return HTTP 200
