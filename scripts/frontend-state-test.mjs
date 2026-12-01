@@ -14719,7 +14719,11 @@ test('a system admin without a server admin grant can add a bot server', async (
     });
     if (url === '/api/server-enrollments/pending') return response({ requests: [] });
     if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
-    if (url === '/api/owner-servers') return response({ servers: observed ? [directoryServer] : [] });
+    if (url === '/api/owner-servers') {
+      if (granted) return response({ servers: observed ? [directoryServer] : [] });
+      return { ok: false, status: 403, headers: { get: () => null },
+        text: async () => JSON.stringify({ error: 'bot owner or system admin required' }) };
+    }
     assert.fail(`unexpected request ${url}`);
   });
   await h.app.init();
@@ -14740,7 +14744,8 @@ test('a system admin without a server admin grant can add a bot server', async (
   assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
 
   granted = false;
-  await h.app.init();
+  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
+  await settle();
   assert.equal(botServersTab(), null);
   assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
 });

@@ -6676,6 +6676,7 @@ async fn owner_routes_reject_a_discord_administrator() {
     ];
     for (method, route, input) in routes {
         let (expected, message) = match route {
+            "/api/owner-servers" => (StatusCode::FORBIDDEN, "bot owner or system admin required"),
             "/api/preview" => (
                 StatusCode::BAD_REQUEST,
                 "preview requires the configured bot owner",

@@ -391,6 +391,10 @@ function clearOwnerLeaveRequest(server) {
 function TabOwnerServers() {
   const owner = isBotOwner();
   const result = useCachedApiRead("/api/owner-servers", "servers", { cache: owner });
+  const accessDenied = !owner && result.error?.status === 403;
+  useEffect(() => {
+    if (accessDenied) void init();
+  }, [accessDenied]);
   const [receipts, setReceipts] = useState({});
   const timers = useRef(new Set());
   const mounted = useRef(true);
@@ -512,7 +516,7 @@ function TabOwnerServers() {
     pollRemoval(server, job, 0);
   };
   const servers = result.data?.servers || [];
-  const installUrl = state.me.install_url;
+  const installUrl = accessDenied ? null : state.me.install_url;
   return h(
     "div",
     null,
