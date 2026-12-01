@@ -240,7 +240,7 @@ test("narrow and touch screens scale controls up, never below the 24px target", 
 });
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
-  test(`${theme} compact text, header and tooltip colors keep 4.5:1`, () => {
+  test(`${theme} compact text, links and tooltip colors keep 4.5:1`, () => {
     const colors = tokens(selector);
     const color = (body, property) => {
       const name = declaration(body, property)?.match(/^var\((--[\w-]+)\)$/)?.[1];
@@ -260,6 +260,8 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       ["setup note", color(rule(".setup-note"), "color"), colors["--panel"]],
       ["field help", color(rule(".field-help"), "color"), colors["--panel"]],
       ["analytics note", color(rule(".dashboard-note p"), "color"), color(rule(".dashboard-note"), "background")],
+      ["template preview link", color(rule(".template-preview .discord-markdown a"), "color"),
+        color(rule(".template-preview .discord-markdown"), "background")],
       ["sidebar labels", colors["--side-muted"], colors["--sidebar"]],
       ["active navigation", colors["--selected-text"], colors["--selected"]],
     ];

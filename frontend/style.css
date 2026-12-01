@@ -375,7 +375,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .template-preview .discord-markdown ol { list-style: decimal; }
 .template-preview .discord-markdown pre { overflow-x: auto; white-space: pre-wrap; }
 .template-preview .discord-markdown code { background: var(--panel2); font-family: monospace; }
-.template-preview .discord-markdown a { color: var(--color-info); text-decoration: underline; }
+.template-preview .discord-markdown a { color: var(--accent); text-decoration: underline; }
 .preview-spoiler { display: inline-block; }
 .preview-spoiler summary { cursor: pointer; }
 .template-preview .code { min-height: 14rem; margin: 0; line-height: 1.65; }
