@@ -562,22 +562,47 @@ async fn guild_snapshot(
 
 const COMMAND_PERMISSION_DENIED: &str = "you don't have permission to use that command";
 
-async fn system_admin_command_allowed(app: &BotState, guild: GuildId, actor: UserId) -> bool {
-    let (Ok(guild_id), Ok(actor_id)) = (i64::try_from(guild.get()), i64::try_from(actor.get()))
-    else {
-        return false;
-    };
-    db::can_run_system_admin_command(
+struct StatusAccess<'a> {
+    app: &'a BotState,
+    actor: UserId,
+    enrollment: db::GuildEnrollment,
+}
+
+impl<'a> StatusAccess<'a> {
+    async fn capture(app: &'a BotState, guild: GuildId, actor: UserId) -> Option<Self> {
+        let enrollment = status_enrollment(app, i64::try_from(guild.get()).ok()?, actor).await?;
+        Some(Self {
+            app,
+            actor,
+            enrollment,
+        })
+    }
+
+    async fn is_current(&self) -> bool {
+        status_enrollment(self.app, self.enrollment.guild_id, self.actor)
+            .await
+            .as_ref()
+            == Some(&self.enrollment)
+    }
+}
+
+async fn status_enrollment(
+    app: &BotState,
+    guild: i64,
+    actor: UserId,
+) -> Option<db::GuildEnrollment> {
+    db::system_admin_command_enrollment(
         &app.db,
-        guild_id,
-        actor_id,
+        guild,
+        i64::try_from(actor.get()).ok()?,
         actor.get() == app.cfg.bot.owner_id,
     )
     .await
     .inspect_err(|error| {
         tracing::warn!("system admin command access cannot be verified: {error:#}")
     })
-    .unwrap_or(false)
+    .ok()
+    .flatten()
 }
 
 fn check_enforcement(
@@ -799,19 +824,22 @@ pub async fn handle_prefix(
         return Ok(false);
     };
     let cmd = cmd.clone();
-    if cmd.behavior.is_system_admin_only()
-        && !system_admin_command_allowed(app, guild_id, msg.author.id).await
-    {
-        raced_channel_say(
-            app,
-            msg.channel_id,
-            http,
-            guild_id.get(),
-            COMMAND_PERMISSION_DENIED.into(),
-        )
-        .await;
-        return Ok(true);
-    }
+    let status = if cmd.behavior.is_system_admin_only() {
+        let Some(access) = StatusAccess::capture(app, guild_id, msg.author.id).await else {
+            raced_channel_say(
+                app,
+                msg.channel_id,
+                http,
+                guild_id.get(),
+                COMMAND_PERMISSION_DENIED.into(),
+            )
+            .await;
+            return Ok(true);
+        };
+        Some(access)
+    } else {
+        None
+    };
     let ctx =
         ctx.ok_or_else(|| anyhow::anyhow!("prefix command dispatch requires gateway context"))?;
 
@@ -896,10 +924,19 @@ pub async fn handle_prefix(
         guild_id,
         msg.channel_id
     );
-    let outcome = match behaviors::run_with_userinfo_identity(&env, userinfo_identity).await {
+    let outcome = match behaviors::run_with_userinfo_identity(
+        &env,
+        userinfo_identity,
+        status.as_ref().map(|access| &access.enrollment),
+    )
+    .await
+    {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!("command `{}` failed: {e:#}", cmd.name);
+            if status.is_some() {
+                return Ok(true);
+            }
             let argument = e.downcast_ref::<usage::ArgumentError>();
             let reply = match argument {
                 Some(error) => usage::reply(error, &cfg, &cmd, usage::Invocation::Prefix(name)),
@@ -938,6 +975,7 @@ pub async fn handle_prefix(
         msg.channel_id,
         msg.author.id,
         outcome,
+        status.as_ref(),
     )
     .await;
     Ok(true)
@@ -1278,17 +1316,22 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
     }
     let guild_id = slash.guild_id;
 
-    // Defer so slow behaviors (purge, bans) don't hit the 3s window.
-    let deferred = SlashResponseState::after_defer(
-        serenity::builder::CreateInteractionResponse::Defer(
-            serenity::builder::CreateInteractionResponseMessage::new(),
-        )
-        .execute(&ctx.http, (slash.id, slash.token.as_str()))
-        .await
-        .is_ok(),
-    );
+    // Shipped labels have a fixed behavior. A custom label must resolve
+    // before acknowledging the interaction because defer fixes visibility.
+    let shipped_privacy = crate::defaults::builtin_command_for_label(&slash.name)
+        .map(|_| crate::defaults::is_system_admin_command_label(&slash.name));
+    let load_config = app.configs.get(&app.db, guild_id.get());
+    let (mut deferred, config) = match shipped_privacy {
+        Some(private) => (defer_slash(ctx, &slash, private).await, load_config.await),
+        None => (
+            SlashResponseState::Initial,
+            tokio::time::timeout(Duration::from_millis(1500), load_config)
+                .await
+                .unwrap_or_else(|error| Err(error.into())),
+        ),
+    };
 
-    let cfg = match app.configs.get(&app.db, guild_id.get()).await {
+    let cfg = match config {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("interaction: config load failed: {e:#}");
@@ -1322,20 +1365,27 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
         return;
     };
     let cmd = cmd.clone();
-    if cmd.behavior.is_system_admin_only()
-        && !system_admin_command_allowed(app, guild_id, slash.actor).await
-    {
-        respond(
-            &app.activation,
-            &slash,
-            ctx,
-            deferred,
-            COMMAND_PERMISSION_DENIED,
-            false,
-        )
-        .await;
-        return;
+    let private = cmd.behavior.is_system_admin_only();
+    if shipped_privacy.is_none() {
+        deferred = defer_slash(ctx, &slash, private).await;
     }
+    let status = if private {
+        let Some(access) = StatusAccess::capture(app, guild_id, slash.actor).await else {
+            respond(
+                &app.activation,
+                &slash,
+                ctx,
+                deferred,
+                COMMAND_PERMISSION_DENIED,
+                false,
+            )
+            .await;
+            return;
+        };
+        Some(access)
+    } else {
+        None
+    };
 
     tracing::info!(
         "slash command `{}` invoked by {} in guild {}",
@@ -1400,10 +1450,38 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
         dm,
         None,
     );
-    match behaviors::run_with_userinfo_identity(&env, userinfo_identity).await {
+    match behaviors::run_with_userinfo_identity(
+        &env,
+        userinfo_identity,
+        status.as_ref().map(|access| &access.enrollment),
+    )
+    .await
+    {
         Ok(outcome) => {
-            if deliver_slash_success(&app.activation, &ctx.http, &slash, deferred, &cmd, &outcome)
-                .await
+            if let Some(access) = &status
+                && !access.is_current().await
+            {
+                respond(
+                    &app.activation,
+                    &slash,
+                    ctx,
+                    deferred,
+                    COMMAND_PERMISSION_DENIED,
+                    false,
+                )
+                .await;
+                return;
+            }
+            if deliver_slash_success(
+                &app.activation,
+                &ctx.http,
+                &slash,
+                deferred,
+                &cmd,
+                &outcome,
+                status.as_ref(),
+            )
+            .await
                 != RacedWrite::Cutoff
             {
                 log_outcome(
@@ -1420,6 +1498,19 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
             }
         }
         Err(e) => {
+            if status.is_some() {
+                tracing::warn!("status command failed: {e:#}");
+                respond(
+                    &app.activation,
+                    &slash,
+                    ctx,
+                    deferred,
+                    "status unavailable",
+                    false,
+                )
+                .await;
+                return;
+            }
             let argument = e.downcast_ref::<usage::ArgumentError>();
             let text = match argument {
                 Some(error) => {
@@ -1506,15 +1597,30 @@ pub(crate) fn options_to_args_with_dm(
 enum SlashResponseState {
     Initial,
     DeferredPublic,
+    DeferredEphemeral,
 }
 
 impl SlashResponseState {
-    fn after_defer(accepted: bool) -> Self {
-        if accepted {
-            Self::DeferredPublic
-        } else {
-            Self::Initial
-        }
+    fn is_deferred(self) -> bool {
+        self != Self::Initial
+    }
+}
+
+async fn defer_slash(ctx: &Context, slash: &SlashCtx, private: bool) -> SlashResponseState {
+    use serenity::builder::{CreateInteractionResponse, CreateInteractionResponseMessage};
+
+    let mut message = CreateInteractionResponseMessage::new();
+    if private {
+        message = message.ephemeral(true);
+    }
+    let defer = CreateInteractionResponse::Defer(message);
+    match defer
+        .execute(&ctx.http, (slash.id, slash.token.as_str()))
+        .await
+    {
+        Ok(()) if private => SlashResponseState::DeferredEphemeral,
+        Ok(()) => SlashResponseState::DeferredPublic,
+        Err(_) => SlashResponseState::Initial,
     }
 }
 
@@ -1526,7 +1632,7 @@ async fn respond(
     text: &str,
     suppress_mentions: bool,
 ) -> RacedWrite {
-    let delivered = if deferred == SlashResponseState::DeferredPublic {
+    let delivered = if deferred.is_deferred() {
         raced_slash_edit(
             activation,
             &ctx.http,
@@ -1725,7 +1831,7 @@ async fn raced_slash_edit(
     if suppress_mentions {
         edit = edit.allowed_mentions(no_mentions());
     }
-    raced_slash_edit_response(activation, http, token, edit, None).await
+    raced_slash_edit_response(activation, http, token, edit, None, None).await
 }
 
 async fn raced_slash_edit_response(
@@ -1734,12 +1840,18 @@ async fn raced_slash_edit_response(
     token: &str,
     edit: EditInteractionResponse,
     fallback: Option<EditInteractionResponse>,
+    status: Option<&StatusAccess<'_>>,
 ) -> RacedWrite {
     let call = crate::discord::race_discord_call(activation, edit.execute(http, token)).await;
     let refused =
         matches!(&call, crate::discord::DiscordCall::Finished(Err(error)) if embed_refused(error));
     let call = match fallback {
         Some(fallback) if refused => {
+            if let Some(access) = status
+                && !access.is_current().await
+            {
+                return RacedWrite::Finished;
+            }
             tracing::warn!("slash embed reply refused for missing permissions; sending plain text");
             crate::discord::race_discord_call(activation, fallback.execute(http, token)).await
         }
@@ -1770,7 +1882,7 @@ async fn raced_slash_create_message(
     if suppress_mentions {
         message = message.allowed_mentions(no_mentions());
     }
-    raced_slash_create_response(activation, http, id, token, message, None).await
+    raced_slash_create_response(activation, http, id, token, message, None, None).await
 }
 
 async fn raced_slash_create_response(
@@ -1780,6 +1892,7 @@ async fn raced_slash_create_response(
     token: &str,
     message: serenity::builder::CreateInteractionResponseMessage,
     fallback: Option<serenity::builder::CreateInteractionResponseMessage>,
+    status: Option<&StatusAccess<'_>>,
 ) -> RacedWrite {
     let call = crate::discord::race_discord_call(
         activation,
@@ -1790,6 +1903,11 @@ async fn raced_slash_create_response(
         matches!(&call, crate::discord::DiscordCall::Finished(Err(error)) if embed_refused(error));
     let call = match fallback {
         Some(fallback) if refused => {
+            if let Some(access) = status
+                && !access.is_current().await
+            {
+                return RacedWrite::Finished;
+            }
             tracing::warn!(
                 "slash embed answer refused for missing permissions; sending plain text"
             );
@@ -1819,13 +1937,21 @@ async fn deliver_slash_success(
     deferred: SlashResponseState,
     cmd: &CommandDef,
     outcome: &BehaviorOutcome,
+    status: Option<&StatusAccess<'_>>,
 ) -> RacedWrite {
+    // Never edit a public defer with status data, even if a caller violates
+    // the dispatcher's requirement to select visibility before deferring.
+    if cmd.behavior.is_system_admin_only()
+        && (status.is_none() || deferred == SlashResponseState::DeferredPublic)
+    {
+        return RacedWrite::Finished;
+    }
     let answer = slash_answer(cmd, outcome);
     let text = render_outcome(cmd, outcome);
     let suppress_mentions = suppress_untrusted_mentions(&cmd.behavior);
     match answer {
         SlashAnswer::Withdraw => {
-            if deferred == SlashResponseState::DeferredPublic {
+            if deferred.is_deferred() {
                 withdraw_deferred_slash_answer(activation, http, slash.token.as_str(), &cmd.name)
                     .await
             } else {
@@ -1845,7 +1971,7 @@ async fn deliver_slash_success(
             if let Some(embed) = reply_embed(cmd, outcome) {
                 // Same embed, disabled mentions and plain-text fallback as prefix.
                 let content = embed_reply_content(cmd, outcome);
-                return if deferred == SlashResponseState::DeferredPublic {
+                return if deferred.is_deferred() {
                     let mut edit = EditInteractionResponse::new()
                         .embed(embed)
                         .allowed_mentions(no_mentions());
@@ -1862,6 +1988,7 @@ async fn deliver_slash_success(
                         slash.token.as_str(),
                         edit,
                         Some(fallback),
+                        status,
                     )
                     .await
                 } else {
@@ -1886,11 +2013,12 @@ async fn deliver_slash_success(
                         slash.token.as_str(),
                         message,
                         Some(fallback),
+                        status,
                     )
                     .await
                 };
             }
-            if deferred == SlashResponseState::DeferredPublic {
+            if deferred.is_deferred() {
                 raced_slash_edit(
                     activation,
                     http,
@@ -2100,9 +2228,8 @@ enum SlashAnswer {
     /// Public reply: edit the deferred answer, or send a public initial
     /// response when the defer failed.
     Public,
-    /// Ephemeral initial response when the defer failed. A deferred answer is
-    /// already public (ephemeral is fixed at the initial response), so it is
-    /// edited in place like `Public`.
+    /// Ephemeral initial response when the defer failed. An accepted defer
+    /// retains the visibility set when it was sent.
     Ephemeral,
     /// The behavior's visible effect already landed in the invocation channel
     /// (e.g. same-channel `/say`): delete the deferred answer so no redundant
@@ -2114,7 +2241,9 @@ enum SlashAnswer {
 fn slash_answer(cmd: &CommandDef, outcome: &BehaviorOutcome) -> SlashAnswer {
     if outcome.confirmation() == Confirmation::EffectAlreadyVisible {
         SlashAnswer::Withdraw
-    } else if outcome.response.is_none() && outcome.embed.is_none() && cmd.response.is_empty() {
+    } else if cmd.behavior.is_system_admin_only()
+        || (outcome.response.is_none() && outcome.embed.is_none() && cmd.response.is_empty())
+    {
         SlashAnswer::Ephemeral
     } else {
         SlashAnswer::Public
@@ -2162,6 +2291,75 @@ async fn withdraw_deferred_slash_answer(
     )
 }
 
+fn prefix_messages(
+    cmd: &CommandDef,
+    outcome: &BehaviorOutcome,
+) -> Option<(CreateMessage, Option<CreateMessage>)> {
+    let suppress_mentions = suppress_untrusted_mentions(&cmd.behavior);
+    let text = prefix_response_text(cmd, outcome).map(|text| text_message(text, suppress_mentions));
+    if let Some(embed) = reply_embed(cmd, outcome) {
+        let mut message = CreateMessage::new()
+            .embed(embed)
+            .allowed_mentions(no_mentions());
+        if let Some(content) = embed_reply_content(cmd, outcome) {
+            message = message.content(content);
+        }
+        Some((message, text))
+    } else {
+        text.map(|message| (message, None))
+    }
+}
+
+async fn raced_status_dm(
+    http: &serenity::http::Http,
+    status: &StatusAccess<'_>,
+    message: CreateMessage,
+    fallback: Option<CreateMessage>,
+) -> RacedWrite {
+    use crate::discord::{DISCORD_REST_TIMEOUT, DiscordCall, race_discord_call};
+
+    let channel = match race_discord_call(
+        &status.app.activation,
+        tokio::time::timeout(DISCORD_REST_TIMEOUT, status.actor.create_dm_channel(http)),
+    )
+    .await
+    {
+        DiscordCall::Finished(Ok(Ok(channel)))
+            if channel.recipient.id == status.actor
+                && channel.kind == serenity::model::channel::ChannelType::Private =>
+        {
+            channel.id
+        }
+        DiscordCall::Cancelled => return RacedWrite::Cutoff,
+        _ => {
+            tracing::warn!("could not open the caller's status DM");
+            return RacedWrite::Finished;
+        }
+    };
+    let has_fallback = fallback.is_some();
+    for (attempt, message) in Some(message).into_iter().chain(fallback).enumerate() {
+        if !status.is_current().await {
+            return RacedWrite::Finished;
+        }
+        match race_discord_call(
+            &status.app.activation,
+            tokio::time::timeout(DISCORD_REST_TIMEOUT, channel.send_message(http, message)),
+        )
+        .await
+        {
+            DiscordCall::Finished(Ok(Ok(_))) => return RacedWrite::Finished,
+            DiscordCall::Cancelled => return RacedWrite::Cutoff,
+            DiscordCall::Finished(Ok(Err(error)))
+                if attempt == 0 && has_fallback && embed_refused(&error) => {}
+            _ => {
+                tracing::warn!("could not deliver the caller's status DM");
+                return RacedWrite::Finished;
+            }
+        }
+    }
+    RacedWrite::Finished
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_outcome(
     app: &Arc<BotState>,
@@ -2172,19 +2370,14 @@ async fn send_outcome(
     channel_id: serenity::model::id::ChannelId,
     actor_id: serenity::model::id::UserId,
     outcome: BehaviorOutcome,
+    status: Option<&StatusAccess<'_>>,
 ) {
-    let suppress_mentions = suppress_untrusted_mentions(&cmd.behavior);
-    let text = prefix_response_text(cmd, &outcome);
-    let write = match (reply_embed(cmd, &outcome), text) {
-        (Some(embed), text) => {
-            let message = CreateMessage::new()
-                .embed(embed)
-                .allowed_mentions(no_mentions());
-            let message = match embed_reply_content(cmd, &outcome) {
-                Some(content) => message.content(content),
-                None => message,
-            };
-            let fallback = text.map(|text| text_message(text, suppress_mentions));
+    let write = match prefix_messages(cmd, &outcome) {
+        Some((message, fallback)) if cmd.behavior.is_system_admin_only() => {
+            let Some(access) = status else { return };
+            raced_status_dm(http, access, message, fallback).await
+        }
+        Some((message, fallback)) => {
             raced_channel_message(
                 app,
                 channel_id,
@@ -2196,18 +2389,7 @@ async fn send_outcome(
             )
             .await
         }
-        (None, Some(text)) => {
-            raced_channel_text(
-                app,
-                channel_id,
-                http,
-                guild_id.get(),
-                text,
-                suppress_mentions,
-            )
-            .await
-        }
-        (None, None) => RacedWrite::Finished,
+        None => RacedWrite::Finished,
     };
     if write == RacedWrite::Cutoff {
         return;
@@ -4619,6 +4801,7 @@ mod tests {
             ChannelId::new(2),
             UserId::new(3),
             outcome(None, false),
+            None,
         )
         .await;
         assert!(
@@ -4660,6 +4843,7 @@ mod tests {
             SlashResponseState::DeferredPublic,
             &cmd,
             &outcome,
+            None,
         )
         .await;
         assert_ne!(write, RacedWrite::Cutoff);

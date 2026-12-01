@@ -25,28 +25,34 @@ pub async fn has_system_admin_grant(db: &Db, user_id: i64) -> Result<bool> {
 
 /// Authorize instance-wide command data in a currently approved server. A bot
 /// membership observation alone does not establish approval.
-pub async fn can_run_system_admin_command(
+pub async fn system_admin_command_enrollment(
     db: &Db,
     guild: i64,
     actor: i64,
     is_owner: bool,
-) -> Result<bool> {
+) -> Result<Option<GuildEnrollment>> {
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let allowed = tx.query_row(
-            &format!(
-                "SELECT (?3 OR EXISTS(SELECT 1 FROM system_admins WHERE user_id=?2))
-                     AND EXISTS(
-                         SELECT 1 FROM guild_enrollments e
-                         WHERE e.guild_id=?1 AND e.active=1
-                           AND ({GRANDFATHERED_DASHBOARD} OR ({LIVE_DELEGATE}) IS NOT NULL)
-                     )"
-            ),
-            params![guild, actor, i64::from(is_owner)],
-            |row| Ok(row.get(0)?),
-        )?;
+        let enrollment = tx
+            .query_row(
+                &format!(
+                    "SELECT e.id,e.joined_at_ns FROM guild_enrollments e
+                 WHERE e.guild_id=?1 AND e.active=1
+                   AND (?3 OR EXISTS(SELECT 1 FROM system_admins WHERE user_id=?2))
+                   AND ({GRANDFATHERED_DASHBOARD} OR ({LIVE_DELEGATE}) IS NOT NULL)"
+                ),
+                params![guild, actor, i64::from(is_owner)],
+                |row| {
+                    Ok(GuildEnrollment {
+                        guild_id: guild,
+                        id: row.get(0)?,
+                        joined_at_ns: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
         tx.finish_read()?;
-        Ok(allowed)
+        Ok(enrollment)
     })
     .await
 }

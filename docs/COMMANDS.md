@@ -28,9 +28,10 @@ different invocation).
   saving an override is refused until both are updated.
 - **System admin only** lists fixed status commands. The configured instance
   owner and system admins with a current grant can run them only in an approved,
-  active server. The same check applies to slash commands and legacy custom
-  commands that use the status behavior. A guild command override cannot disable
-  the built-in or change its aliases or access.
+  active server. Prefix commands send status to the caller by direct message.
+  If Discord blocks the DM, the caller can use `/stats` for a private reply.
+  Legacy custom commands that use the status behavior follow the same rules.
+  A guild command override cannot disable the built-in or change its aliases or access.
 
 Prefix commands: `<prefix><name> <args>` (default prefix `!`). If an
 argument is missing or invalid, the bot names it and shows the command syntax,
