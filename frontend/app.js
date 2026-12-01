@@ -389,7 +389,8 @@ function clearOwnerLeaveRequest(server) {
 }
 
 function TabOwnerServers() {
-  const result = useCachedApiRead("/api/owner-servers", "servers");
+  const owner = isBotOwner();
+  const result = useCachedApiRead("/api/owner-servers", "servers", { cache: owner });
   const [receipts, setReceipts] = useState({});
   const timers = useRef(new Set());
   const mounted = useRef(true);
@@ -398,10 +399,10 @@ function TabOwnerServers() {
     for (const timer of timers.current) clearTimeout(timer);
     timers.current.clear();
   }, []);
-  if (!isBotOwner()) {
+  if (!owner && !isSystemAdmin()) {
     return emptyPanel(
-      "Owner access required",
-      "This section is available only to the configured bot owner.",
+      "System admin access required",
+      "This section is available to the configured bot owner and system admins.",
     );
   }
   const clearReceipt = (guildId) => {
@@ -533,7 +534,7 @@ function TabOwnerServers() {
           "aria-label": "Add server (opens Discord in a new tab)",
         }, "Add server"),
       h(ActionButton, { className: "btn", onClick: () => result.refresh() }, "Refresh"),
-      h(ActionButton, {
+      owner && h(ActionButton, {
         className: "btn",
         onClick: () => navigate("server-admins"),
       }, "Manage server access"),
@@ -542,14 +543,14 @@ function TabOwnerServers() {
     installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
     h(
       DataTable,
-      { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", "Manage"] },
+      { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", ...(owner ? ["Manage"] : [])] },
       result.loading || result.error || !servers.length
         ? h(
             "tr",
             null,
             h(
               "td",
-              { colSpan: 7, className: result.error ? "err" : result.loading ? "" : "muted" },
+              { colSpan: owner ? 7 : 6, className: result.error ? "err" : result.loading ? "" : "muted" },
               result.loading
                 ? "Loading…"
                 : result.error
@@ -599,7 +600,7 @@ function TabOwnerServers() {
                 null,
                 h(Badge, { component: "span", className: `badge badge-soft badge-sm ${statusClass}` }, status),
               ),
-              h(
+              owner && h(
                 "td",
                 null,
                 server.active &&
@@ -2808,11 +2809,12 @@ function Content() {
   // Owner sections cover every server the bot serves; they need no selected
   // guild or loaded configuration.
   const ownerSections = {
-    servers: TabOwnerServers, "server-admins": TabServerAdmins,
+    "server-admins": TabServerAdmins,
     usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics,
     resources: TabBotResources, "owner-deletions": TabOwnerDeletions,
   };
   const tab = workspaceTab(state.tab);
+  if (tab === "servers") return h(TabOwnerServers);
   if (tab === "server-enrollment") return h(TabServerEnrollment);
   if (tab === "server-approvals") return h(TabServerApprovals);
   if (tab === "system-admins") return h(TabSystemAdmins);
@@ -2990,11 +2992,12 @@ const workspaceNavigation = [
     ["commands", "Commands", "settings"], ["templates", "Templates", "settings"],
   ]],
   ["Server access", [
+    ["servers", "Bot servers", "bot-servers"],
     ["server-enrollment", "Your servers", "enrollment"],
     ["server-approvals", "Server approvals", "approver"],
   ]],
   ["Owner", [
-    ["servers", "Bot servers", "owner"], ["server-admins", "Server admins", "owner"], ["resources", "Bot Resources", "owner"],
+    ["server-admins", "Server admins", "owner"], ["resources", "Bot Resources", "owner"],
     ["usage", "Database Usage", "owner"], ["platform-analytics", "Platform analytics", "owner"],
     ["owner-deletions", "Deletions (all servers)", "owner"],
     ["system-admins", "System admins", "owner"],
@@ -3159,6 +3162,7 @@ function tabAllowed(tab) {
   const access = tabAccess.get(tab);
   if (isGuildTab(tab) && selectedGuild()?.enrolled === false) return false;
   if (access === "owner") return isBotOwner();
+  if (access === "bot-servers") return isBotOwner() || isSystemAdmin();
   if (access === "enrollment") return canRequestServerEnrollment();
   if (access === "deletions") return canHandleDeletions();
   if (access === "approver") return isSystemAdmin();

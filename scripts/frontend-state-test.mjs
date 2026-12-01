@@ -10499,14 +10499,14 @@ function ownerHarness(fetchImpl) {
   return h;
 }
 
-test('Bot servers is an owner-only navigation sub-section', () => {
+test('Bot servers is hidden from users without instance authority', () => {
   const navLabels = (h) => [...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.textContent.trim());
   const owner = ownerHarness(async () => response({ servers: [] }));
   owner.app.navigate('dashboard');
   assert.ok(navLabels(owner).some(label => label.includes('Bot servers')), 'owner sees the section in the main interface');
   const nonOwner = harness(async () => response({ servers: [] }));
   nonOwner.app.navigate('dashboard');
-  assert.ok(!navLabels(nonOwner).some(label => label.includes('Bot servers')), 'non-owner never sees the section');
+  assert.ok(!navLabels(nonOwner).some(label => label.includes('Bot servers')), 'a user without a system admin grant never sees the section');
   nonOwner.app.navigate('servers');
   assert.equal(nonOwner.app.state.tab, 'dashboard');
 });
@@ -12637,7 +12637,7 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
 });
 
 // #746: the sidebar groups pages by purpose; every page keeps its tab route.
-test('sidebar groups pages as Overview, Moderation, Automod, Configuration and Owner', async () => {
+test('sidebar groups pages as Overview, Moderation, Automod, Configuration, Server access and Owner', async () => {
   const groups = (h) => {
     const result = [];
     for (const item of h.document.querySelectorAll('#tabs li')) {
@@ -12654,7 +12654,8 @@ test('sidebar groups pages as Overview, Moderation, Automod, Configuration and O
     ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
     ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
     ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Owner', 'servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins'],
+    ['Server access', 'servers'],
+    ['Owner', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins'],
   ]);
   // Dashboard is already selected. Click it last so every button must change the tab.
   for (const tab of groups(owner).flatMap(([, ...tabs]) => tabs).reverse()) {
@@ -13718,7 +13719,7 @@ test('owner sections list Database Usage, Platform analytics and Bot Resources; 
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.navigate('dashboard');
   const labels = navLabels(owner);
-  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Bot servers', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)', 'System admins']);
+  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)', 'System admins']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
   nonOwner.app.navigate('dashboard');
@@ -14706,6 +14707,44 @@ test('Server approvals disables server approval until the matching admin request
   ]);
 });
 
+test('a system admin without a server admin grant can add a bot server', async () => {
+  const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678';
+  let granted = true;
+  let observed = false;
+  const h = harness(async (url, options) => {
+    assert.equal(options.method, 'POST');
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: granted,
+      can_enroll_server: !granted, install_url: granted ? installUrl : null,
+    });
+    if (url === '/api/server-enrollments/pending') return response({ requests: [] });
+    if (url === '/api/server-enrollments') return response({ requests: [], guilds: [] });
+    if (url === '/api/owner-servers') return response({ servers: observed ? [directoryServer] : [] });
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  const botServersTab = () => h.nodes.get('#tabs [data-tab="servers"]');
+  assert.ok(botServersTab());
+  assert.equal(h.nodes.get('#tabs [data-tab="server-enrollment"]'), null);
+  assert.equal(h.nodes.get('#tabs [data-tab="server-admins"]'), null);
+  await fire(botServersTab(), 'click');
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Bot servers');
+  const install = content.querySelector('a[aria-label^="Add server"]');
+  assert.equal(install?.getAttribute('href'), installUrl);
+  assert.equal(install?.getAttribute('target'), '_blank');
+  observed = true;
+  await fire([...content.querySelectorAll('button')].find(button => button.textContent === 'Refresh'), 'click');
+  assert.match(content.textContent, /Alpha/);
+  assert.doesNotMatch(content.textContent, /Manage server access/);
+  assert.equal(content.querySelector('button[aria-label="Remove"]'), null);
+
+  granted = false;
+  await h.app.init();
+  assert.equal(botServersTab(), null);
+  assert.equal(content.querySelector('a[aria-label^="Add server"]'), null);
+});
+
 function restoreResourcesFixture(guilds, configRead, preview = false, identity = {}) {
   const calls = [];
   const user = { id: '123456789012345678' };
@@ -14771,7 +14810,7 @@ test('a system admin can grant and approve enrollment without an owner workspace
   visibility(h, 'visible');
   await settle();
   assert.match(content.textContent, /Enrolling server/, 'returning after the refresh interval reads new requests');
-  for (const ownerTab of ['servers', 'server-admins', 'system-admins']) {
+  for (const ownerTab of ['server-admins', 'system-admins']) {
     assert.equal(h.nodes.get(`#tabs [data-tab="${ownerTab}"]`), null);
   }
   assert.equal(h.document.querySelector('a[href="/administration/index.html"]'), null);

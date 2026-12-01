@@ -1,9 +1,9 @@
-//! Owner-only server directory: every server the bot is or was connected to,
-//! who added the bot, and owner-initiated departure. The session-owner gate is
-//! the only authorization; no Discord guild list is fetched for it. Directory
-//! rows are display facts and never authorize guild access.
+//! Server directory for the owner and system admins: every server the bot is
+//! or was connected to and who added it. Departure is owner-only. Instance
+//! authorization does not fetch Discord guilds, and directory rows never
+//! authorize guild access.
 use super::state::ApiState;
-use super::{session_owner, trusted_web_origin};
+use super::{ApiError, GuildAccessError, server_admins, session_owner, trusted_web_origin};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -27,20 +27,32 @@ async fn owner(
     app: &Arc<ApiState>,
     session: &Session,
 ) -> Result<String, (StatusCode, Json<Value>)> {
-    match session_owner(app, session).await {
-        Ok(auth) => Ok(auth.user.id),
-        Err(failure) if failure.0.is::<super::SessionStoreUnavailable>() => Err(error(
+    session_owner(app, session)
+        .await
+        .map(|auth| auth.user.id)
+        .map_err(|failure| auth_error(failure, "bot owner required"))
+}
+
+fn auth_error(failure: ApiError, required: &str) -> (StatusCode, Json<Value>) {
+    if failure.0.is::<super::SessionStoreUnavailable>() {
+        error(StatusCode::SERVICE_UNAVAILABLE, "session store unavailable")
+    } else if matches!(
+        failure.0.downcast_ref::<GuildAccessError>(),
+        Some(GuildAccessError::Unverified)
+    ) {
+        error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "session store unavailable",
-        )),
-        Err(failure) if failure.0.is::<super::AuthLost>() => Err((
+            &GuildAccessError::Unverified.to_string(),
+        )
+    } else if failure.0.is::<super::AuthLost>() {
+        (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"discord authorization failed", "code":"auth_lost"})),
-        )),
-        Err(failure) if failure.0.is::<super::NotAuthenticated>() => {
-            Err(error(StatusCode::UNAUTHORIZED, "sign in required"))
-        }
-        Err(_) => Err(error(StatusCode::FORBIDDEN, "bot owner required")),
+        )
+    } else if failure.0.is::<super::NotAuthenticated>() {
+        error(StatusCode::UNAUTHORIZED, "sign in required")
+    } else {
+        error(StatusCode::FORBIDDEN, required)
     }
 }
 
@@ -59,19 +71,20 @@ fn guild_id(raw: u64) -> Result<i64, (StatusCode, Json<Value>)> {
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid guild id"))
 }
 
-/// Owner-only directory of every server the bot is or was connected to.
+/// Directory of every server the bot is or was connected to.
 /// POST read: a cached GET must never retain a directory snapshot.
 pub async fn overview(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    owner(&app, &session).await?;
-    origin(&app, &headers)?;
+    server_admins::enrollment_approver(&app, &session, &headers)
+        .await
+        .map_err(|failure| auth_error(failure, "bot owner or system admin required"))?;
     let servers = db::owner_guild_directory(&app.db, DIRECTORY_LIMIT)
         .await
         .map_err(|failure| {
-            tracing::warn!("owner directory read failed: {failure:#}");
+            tracing::warn!("server directory read failed: {failure:#}");
             error(StatusCode::SERVICE_UNAVAILABLE, "directory unavailable")
         })?;
     Ok(Json(json!({ "servers": servers })))
@@ -272,7 +285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_directory_rejects_everyone_but_the_configured_owner() {
+    async fn directory_requires_instance_authority_and_a_trusted_origin() {
         let app = app_with_owner(99);
 
         // Anonymous: a session without a user id is rejected before any read.
@@ -292,7 +305,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(failure.0, StatusCode::FORBIDDEN);
-        assert_eq!(failure.1.0["error"], "bot owner required");
+        assert_eq!(failure.1.0["error"], "bot owner or system admin required");
 
         // Missing or untrusted origin: rejected for everyone.
         let owner = session_for_user(99).await;
