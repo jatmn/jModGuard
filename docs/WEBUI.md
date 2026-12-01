@@ -253,14 +253,22 @@ permission or owns the server.
 
 New instances need a Discord account configured as `bot.owner_id` (or
 `JMODGUARD_OWNER_ID`) to approve dashboard access for new memberships.
-The configured instance owner can use **Owner → Server admins** to
-grant a Discord account the ability to request enrollment. Enter the admin's
-Discord user ID. The admin signs in, opens **Server enrollment**, and requests
-a server where they have **Manage Server**. The owner reviews the server and
-account IDs and selects **Approve**.
+Open **Your servers** and request enrollment for a server where you have
+**Manage Server**. Submitting your first server also creates an application for
+server admin access, unless you already have a grant. You can see both requests
+in **Your servers**. Signing in or opening the page makes no request.
+
+The instance owner or a system admin can review both requests. A server request
+can be approved after its applicant has an approved server admin grant. Denying
+the admin application also denies the pending server request. A denied applicant
+can submit a fresh application. The instance owner can pre-add a server admin
+and set their enrollment limit in **Server admins**.
+A granted admin only needs approval for the server. The server's **Audit Log**
+records requests and decisions. An account can submit up to five new or
+replacement server requests per minute.
 
 The admin starts the approved installation in Discord, then returns to
-**Server enrollment** and selects **Finish enrollment** after the bot joins.
+**Your servers** and selects **Finish enrollment** after the bot joins.
 The delegated workspace opens for that server after confirmation. The Discord
 application must allow other people to install it through the **Public Bot**
 setting. Discord controls which guild permissions the admin can authorize.
@@ -280,7 +288,7 @@ Global configuration and Updates stay owner-only.
 
 The configured owner can add and remove a **System admin** from the **System
 admins** page using a Discord user ID. A system admin opens **Server approvals**
-to grant a server admin account and approve pending server enrollments.
+to grant a server admin account or approve or deny pending admin and server requests.
 Revoking system admin access removes those powers on the current login.
 Previously issued server grants and approvals keep their own lifecycle.
 

@@ -116,6 +116,75 @@ async fn server_approval_binds_an_unapproved_remote_membership() {
     assert_eq!(status, GuildDashboardAccess::Restricted);
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable remote libSQL server"]
+async fn server_approval_requires_application_on_the_remote_writer() {
+    use jmodguard::db::{
+        ControlOp, ControlReply, ServerAdminError, apply_control_as, server_enrollment_profile,
+    };
+    let writer = Db::open_with(remote_options(true)).unwrap();
+    let reader = Db::open_with(remote_options(false)).unwrap();
+    let guild_id = 88_442;
+    let user_id = 41_003;
+
+    let submit = ControlOp::ApplyForServerEnrollment {
+        user_id,
+        guild_id,
+        guild_name: "Unenrolled server".into(),
+    };
+    assert!(matches!(
+        apply_control_as(&writer, None, submit.clone(), None, user_id)
+            .await
+            .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    assert!(matches!(
+        apply_control_as(&writer, None, submit, None, user_id)
+            .await
+            .unwrap(),
+        ControlReply::Unchanged { .. }
+    ));
+    let pending = server_enrollment_profile(&reader, user_id).await.unwrap();
+    let admin = pending.admin_request.unwrap();
+    assert!(pending.grant.is_none());
+    assert_eq!(pending.requests.len(), 1);
+    assert!(pending.requests[0].needs_admin_approval);
+    let approve_guild = ControlOp::ApproveServerEnrollment {
+        guild_id,
+        request_id: pending.requests[0].request_id.clone(),
+    };
+    let error = apply_control_as(&writer, None, approve_guild.clone(), None, 101)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ServerAdminError>(),
+        Some(&ServerAdminError::ApprovalRequired)
+    );
+    let approve_admin = ControlOp::ApproveServerAdminRequest {
+        user_id,
+        request_id: admin.request_id,
+    };
+    assert!(matches!(
+        apply_control_as(&writer, None, approve_admin, None, 101)
+            .await
+            .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    assert!(matches!(
+        apply_control_as(&writer, None, approve_guild, None, 101)
+            .await
+            .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    let approved = server_enrollment_profile(&reader, user_id).await.unwrap();
+    assert!(approved.admin_request.is_none());
+    assert!(approved.grant.is_some());
+    assert_eq!(
+        approved.requests[0].status,
+        jmodguard::db::ServerEnrollmentStatus::Approved
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable remote libSQL server"]
 async fn bot_bootstrap_and_api_share_remote_database() {

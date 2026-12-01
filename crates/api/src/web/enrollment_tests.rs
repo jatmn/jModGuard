@@ -10611,6 +10611,268 @@ async fn owner_router_request_for(
     )
 }
 
+async fn enrollment_approver_cookie(f: &Fixture) -> String {
+    let session = Session::new(None, Arc::new(f.store.clone()), None);
+    session.insert(SESSION_USER, 99u64).await.unwrap();
+    session
+        .insert(SESSION_TOKEN, "other-user-token")
+        .await
+        .unwrap();
+    session.save().await.unwrap();
+    format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap())
+}
+
+#[tokio::test]
+async fn server_enrollment_application_requires_admin_review_before_guild_approval() {
+    let f = Fixture::new(false).await;
+    let owner = enrollment_approver_cookie(&f).await;
+    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
+    let queue = "/api/server-enrollments/pending";
+    let intake = "/api/server-enrollments";
+
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["can_request_server_enrollment"], true);
+    assert_eq!(me["guilds"][0]["enrolled"], false);
+    let (status, profile) = applicant(intake, "").await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert!(profile["grant"].is_null() && profile["admin_request"].is_null());
+    assert_eq!(profile["requests"], serde_json::json!([]));
+    assert_eq!(profile["guilds"][0]["id"], "10");
+    assert_eq!(applicant(queue, "").await.0, StatusCode::FORBIDDEN);
+    let (status, empty) = review(queue, "").await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(
+        empty,
+        serde_json::json!({"admin_requests":[], "requests":[]})
+    );
+
+    assert_eq!(
+        applicant("/api/server-enrollments/30/request", "{}")
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "unauthorized direct submission"
+    );
+    assert_eq!(
+        f.request("POST", "/api/server-enrollments/10/request", "{}")
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "trusted origin is required"
+    );
+    assert_eq!(review(queue, "").await.1, empty);
+    assert!(
+        db::query_events(&f.app.db, 10, None, None, 25)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let (status, created) = applicant("/api/server-enrollments/10/request", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["changed"], true);
+    let (status, repeat) = applicant("/api/server-enrollments/10/request", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat["changed"], false);
+    let (status, over_limit) = applicant("/api/server-enrollments/20/request", "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{over_limit}");
+    assert_eq!(over_limit["code"], "server_admin_limit");
+    let (_, profile) = applicant(intake, "").await;
+    assert!(profile["grant"].is_null());
+    assert_eq!(profile["admin_request"]["denied"], false);
+    assert_eq!(profile["requests"][0]["status"], "pending");
+    let (status, pending) = review(queue, "").await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["admin_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["admin_requests"][0]["user_id"], "42");
+    assert_eq!(pending["requests"][0]["guild_id"], "10");
+    assert_eq!(pending["requests"][0]["needs_admin_approval"], true);
+
+    let review_body = |request: &serde_json::Value| {
+        serde_json::json!({"request_id": request["request_id"]}).to_string()
+    };
+    let application = review_body(&pending["admin_requests"][0]);
+    let guild = review_body(&pending["requests"][0]);
+    let (status, premature) = review("/api/server-enrollments/10/approve", &guild).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{premature}");
+    assert_eq!(premature["code"], "server_admin_approval_required");
+    assert_eq!(
+        applicant("/api/server-admin-requests/42/approve", &application)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, approved) = review("/api/server-admin-requests/42/approve", &application).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["changed"], true);
+    let (_, profile) = applicant(intake, "").await;
+    assert!(profile["admin_request"].is_null());
+    assert_eq!(
+        profile["grant"]["grant_id"],
+        pending["admin_requests"][0]["request_id"]
+    );
+    assert_eq!(profile["requests"][0]["needs_admin_approval"], false);
+    assert_eq!(profile["requests"][0]["status"], "pending");
+
+    let membership = db::enroll_guild(&f.app.db, 10, 100).await.unwrap().unwrap();
+    let (status, approved) = review("/api/server-enrollments/10/approve", &guild).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["changed"], true);
+    let (status, finished) = applicant("/api/server-enrollments/10/finish", &guild).await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    let (_, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(me["guilds"][0]["enrolled"], true);
+
+    for (kind, actor) in [
+        ("server_admin_requested", "42"),
+        ("server_enrollment_requested", "42"),
+        ("server_admin_approved", "99"),
+        ("server_enrollment_approved", "99"),
+    ] {
+        let (status, events) = owner_router_request_for(
+            &f,
+            "POST",
+            &format!("/api/guilds/10/events?event={kind}"),
+            "",
+            &f.cookie,
+            Some(&membership.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+        assert_eq!(events[0]["event_type"], kind);
+        assert_eq!(events[0]["actor_id"], actor);
+        assert_eq!(events[0]["user_id"], "42");
+    }
+    let (status, events) = owner_router_request_for(
+        &f,
+        "POST",
+        "/api/guilds/20/events",
+        "",
+        &f.cookie,
+        Some(&membership.id),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "cross-guild read was admitted: {events}"
+    );
+}
+
+#[tokio::test]
+async fn server_enrollment_application_denial_releases_only_the_reviewed_reservation() {
+    let f = Fixture::new(false).await;
+    let owner = enrollment_approver_cookie(&f).await;
+    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
+
+    let path = "/api/server-enrollments/10/request";
+    assert_eq!(applicant(path, "{}").await.0, StatusCode::OK);
+    let (_, pending) = review("/api/server-enrollments/pending", "").await;
+    let application =
+        serde_json::json!({"request_id": pending["admin_requests"][0]["request_id"]}).to_string();
+    let guild = serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+    let (status, denied) = review("/api/server-admin-requests/42/deny", &application).await;
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    assert_eq!(denied["changed"], true);
+    assert_eq!(
+        review("/api/server-admin-requests/42/deny", &application)
+            .await
+            .1["changed"],
+        false
+    );
+    assert_eq!(
+        review("/api/server-admin-requests/42/approve", &application)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        review("/api/server-enrollments/10/approve", &guild).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, profile) = applicant("/api/server-enrollments", "").await;
+    assert!(profile["grant"].is_null());
+    assert_eq!(profile["admin_request"]["denied"], true);
+    assert_eq!(profile["requests"][0]["status"], "denied");
+    db::grant_server_admin(&f.app.db, 55).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.app.db, 55).await.unwrap();
+    assert!(
+        db::request_server_enrollment(&f.app.db, 55, grant.grant_id, 10, "Server 10".into())
+            .await
+            .unwrap()
+    );
+    let (_, prior_applicant) = applicant("/api/server-enrollments", "").await;
+    assert_eq!(prior_applicant["requests"][0]["status"], "denied");
+    assert_eq!(
+        prior_applicant["requests"][0]["request_id"],
+        pending["requests"][0]["request_id"]
+    );
+    let (status, submitted) = applicant("/api/server-enrollments/20/request", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let (_, replacement) = applicant("/api/server-enrollments", "").await;
+    assert_eq!(replacement["admin_request"]["denied"], false);
+    assert_ne!(
+        replacement["admin_request"]["request_id"],
+        pending["admin_requests"][0]["request_id"]
+    );
+    assert_eq!(
+        review("/api/server-admin-requests/42/approve", &application)
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "a stale decision cannot apply to the fresh application"
+    );
+}
+
+#[tokio::test]
+async fn server_enrollment_application_limits_successful_new_requests_for_preadded_admins() {
+    let f = Fixture::new(false).await;
+    let owner = enrollment_approver_cookie(&f).await;
+    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    let review = |path, body| owner_router_request(&f, "POST", path, body, &owner);
+    db::grant_server_admin(&f.app.db, 42).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&f.app.db, 42).await.unwrap();
+    let body = serde_json::json!({"grant_id": grant.grant_id}).to_string();
+    for _ in 0..5 {
+        let (status, created) = applicant("/api/server-enrollments/10/request", &body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["changed"], true);
+        let (_, pending) = review("/api/server-enrollments/pending", "").await;
+        assert_eq!(pending["admin_requests"], serde_json::json!([]));
+        assert_eq!(pending["requests"][0]["needs_admin_approval"], false);
+        let guild =
+            serde_json::json!({"request_id": pending["requests"][0]["request_id"]}).to_string();
+        let (status, denied) = owner_router_request(
+            &f,
+            "POST",
+            "/api/server-enrollments/10/deny",
+            &guild,
+            &owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+    }
+    let (status, limited) = applicant("/api/server-enrollments/20/request", &body).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{limited}");
+    assert_eq!(limited["code"], "server_enrollment_rate_limited");
+    let (_, pending) = review("/api/server-enrollments/pending", "").await;
+    assert_eq!(
+        pending,
+        serde_json::json!({"admin_requests":[], "requests":[]})
+    );
+    assert!(
+        db::query_events(&f.app.db, 20, None, None, 25)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn server_admin_enrollment_is_reviewed_and_revocable_on_the_dashboard_routes() {
     let f = Fixture::new(false).await;

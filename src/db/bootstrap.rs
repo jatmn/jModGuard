@@ -218,7 +218,7 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                     .saturating_mul(512)
                     .saturating_add(u64::try_from(id_bytes)?.saturating_mul(8))
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
-            } else if matches!(target, 28 | 29 | 31 | 33) {
+            } else if matches!(target, 28 | 29 | 31 | 33 | 34) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {

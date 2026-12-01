@@ -22,6 +22,10 @@ pub enum ServerAdminError {
     Limit,
     #[error("No active bot membership is available. Try again after the bot joins.")]
     AwaitingMembership,
+    #[error("This request requires an approved server admin application.")]
+    ApprovalRequired,
+    #[error("Too many enrollment requests. Try again in a minute.")]
+    RateLimited,
 }
 
 impl ServerAdminError {
@@ -32,6 +36,8 @@ impl ServerAdminError {
             Self::GuildInUse => "server_admin_guild_in_use",
             Self::Limit => "server_admin_limit",
             Self::AwaitingMembership => "server_admin_awaiting_membership",
+            Self::ApprovalRequired => "server_admin_approval_required",
+            Self::RateLimited => "server_enrollment_rate_limited",
         }
     }
 
@@ -42,6 +48,8 @@ impl ServerAdminError {
             "server_admin_guild_in_use" => Self::GuildInUse,
             "server_admin_limit" => Self::Limit,
             "server_admin_awaiting_membership" => Self::AwaitingMembership,
+            "server_admin_approval_required" => Self::ApprovalRequired,
+            "server_enrollment_rate_limited" => Self::RateLimited,
             _ => return None,
         })
     }
@@ -51,25 +59,122 @@ fn new_revision() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
+#[derive(Debug, Serialize)]
+pub struct ServerAdminRequest {
+    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    pub user_id: i64,
+    pub request_id: String,
+    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    pub origin_guild_id: i64,
+    pub denied: bool,
+}
+
+fn admin_request(row: &Row) -> Result<ServerAdminRequest> {
+    Ok(ServerAdminRequest {
+        user_id: row.get(0)?,
+        request_id: row.get(1)?,
+        origin_guild_id: row.get(2)?,
+        denied: row.get(3)?,
+    })
+}
+
+fn read_admin_request(conn: &impl SqlExecutor, user: i64) -> Result<Option<ServerAdminRequest>> {
+    conn.query_row(
+        "SELECT user_id, request_id, origin_guild_id, denied
+         FROM server_admin_requests WHERE user_id=?1",
+        params![user],
+        admin_request,
+    )
+    .optional()
+}
+
+fn read_grant(conn: &impl SqlExecutor, user: i64) -> Result<Option<ServerAdminGrant>> {
+    conn.query_row(
+        "SELECT grant_id, server_limit FROM server_admins WHERE user_id=?1",
+        params![user],
+        |row| {
+            Ok(ServerAdminGrant {
+                user_id: user,
+                grant_id: row.get(0)?,
+                server_limit: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn audit_enrollment(
+    conn: &impl SqlExecutor,
+    guild: i64,
+    user: i64,
+    actor: Option<i64>,
+    event: &str,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    super::guild_stores::refuse_fenced_write(conn, guild)?;
+    insert_event_conn(
+        conn,
+        guild,
+        event,
+        Some(user),
+        actor,
+        None,
+        at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    )?;
+    Ok(())
+}
+
 pub async fn grant_server_admin(db: &Db, user: i64) -> Result<bool> {
+    grant_server_admin_request(db, user, None, None).await
+}
+
+pub(super) async fn grant_server_admin_request(
+    db: &Db,
+    user: i64,
+    expected_request: Option<String>,
+    actor: Option<i64>,
+) -> Result<bool> {
     anyhow::ensure!(user > 0, "invalid user ID");
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM server_admins WHERE user_id=?1)",
-            params![user],
-            |row| Ok(row.get(0)?),
-        )?;
-        if exists {
+        if let Some(grant) = read_grant(&tx, user)? {
+            anyhow::ensure!(
+                expected_request.is_none_or(|request| request == grant.grant_id),
+                ServerAdminError::Changed
+            );
             tx.finish_read()?;
             return Ok(false);
         }
+        let application = read_admin_request(&tx, user)?;
+        let pending = application.as_ref().filter(|request| !request.denied);
+        if let Some(expected) = expected_request {
+            anyhow::ensure!(
+                pending.is_some_and(|request| expected == request.request_id),
+                ServerAdminError::Changed
+            );
+        }
         tx.ensure_mutation_receipt()?;
+        let grant_id = pending.map_or_else(new_revision, |request| request.request_id.clone());
         tx.execute_rows(
             "INSERT INTO server_admins (user_id, grant_id) VALUES (?1, ?2)",
-            params![user, new_revision()],
+            params![user, grant_id],
             1,
         )?;
+        if let Some(application) = application {
+            tx.execute_rows(
+                "DELETE FROM server_admin_requests WHERE user_id=?1",
+                params![user],
+                1,
+            )?;
+            audit_enrollment(
+                &tx,
+                application.origin_guild_id,
+                user,
+                actor,
+                "server_admin_approved",
+                Utc::now(),
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     })
@@ -208,6 +313,7 @@ pub struct ServerEnrollmentRequest {
     pub guild_name: String,
     pub status: ServerEnrollmentStatus,
     pub needs_install: bool,
+    pub needs_admin_approval: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -217,6 +323,7 @@ pub enum ServerEnrollmentStatus {
     Approved,
     Active,
     Ended,
+    Denied,
 }
 
 const ENROLLMENT_STATUS_COLUMNS: &str = "
@@ -228,12 +335,20 @@ const ENROLLMENT_STATUS_COLUMNS: &str = "
                WHERE e.guild_id=g.guild_id AND e.active=1),
            g.approved_enrollment_id IS NOT NULL AND NOT EXISTS(
                SELECT 1 FROM guild_enrollments e
-               WHERE e.guild_id=g.guild_id AND e.id=g.approved_enrollment_id AND e.active=1)";
+               WHERE e.guild_id=g.guild_id AND e.id=g.approved_enrollment_id AND e.active=1),
+           NOT EXISTS(SELECT 1 FROM server_admins c
+                      WHERE c.user_id=g.user_id AND c.grant_id=g.grant_id)";
 
 const LIVE_ENROLLMENT_REQUESTS: &str = "
     FROM server_admin_guilds g
     JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
     WHERE g.disabled=0";
+
+const REVIEWABLE_ENROLLMENT_REQUESTS: &str = "
+    FROM server_admin_guilds g
+    LEFT JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
+    LEFT JOIN server_admin_requests p ON p.user_id=g.user_id AND p.request_id=g.grant_id AND p.denied=0
+    WHERE g.disabled=0 AND (a.user_id IS NOT NULL OR p.user_id IS NOT NULL)";
 
 fn enrollment_request(row: &Row, start: i32) -> Result<ServerEnrollmentRequest> {
     let approved: bool = row.get(start + 4)?;
@@ -256,6 +371,7 @@ fn enrollment_request(row: &Row, start: i32) -> Result<ServerEnrollmentRequest> 
         guild_name: row.get(start + 3)?,
         status,
         needs_install: row.get(start + 7)?,
+        needs_admin_approval: row.get(start + 9)?,
     })
 }
 
@@ -273,14 +389,47 @@ fn read_enrollment_requests(
     Ok(rows)
 }
 
+#[derive(Serialize)]
+pub struct ServerEnrollmentReviewQueue {
+    pub admin_requests: Vec<ServerAdminRequest>,
+    pub requests: Vec<ServerEnrollmentRequest>,
+}
+
+pub async fn server_enrollment_review_queue(db: &Db) -> Result<ServerEnrollmentReviewQueue> {
+    db.with_conn(|conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let requests = pending_enrollments(&tx)?;
+        let mut stmt = tx.prepare(
+            "SELECT user_id, request_id, origin_guild_id, denied
+             FROM server_admin_requests WHERE denied=0 ORDER BY user_id",
+        )?;
+        let admin_requests = stmt
+            .query_map((), admin_request)?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        tx.finish_read()?;
+        Ok(ServerEnrollmentReviewQueue {
+            admin_requests,
+            requests,
+        })
+    })
+    .await
+}
+
+fn pending_enrollments(conn: &impl SqlExecutor) -> Result<Vec<ServerEnrollmentRequest>> {
+    read_enrollment_requests(
+        conn,
+        &format!(
+            "{REVIEWABLE_ENROLLMENT_REQUESTS} AND g.approved_at_ns IS NULL ORDER BY g.guild_id"
+        ),
+        (),
+    )
+}
+
 pub async fn pending_server_enrollments(db: &Db) -> Result<Vec<ServerEnrollmentRequest>> {
     db.with_conn(|conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let rows = read_enrollment_requests(
-            &tx,
-            &format!("{LIVE_ENROLLMENT_REQUESTS} AND g.approved_at_ns IS NULL ORDER BY g.guild_id"),
-            (),
-        )?;
+        let rows = pending_enrollments(&tx)?;
         tx.finish_read()?;
         Ok(rows)
     })
@@ -293,20 +442,7 @@ pub async fn server_admin_enrollments(
 ) -> Result<(ServerAdminGrant, Vec<ServerEnrollmentRequest>)> {
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let grant = tx
-            .query_row(
-                "SELECT grant_id, server_limit FROM server_admins WHERE user_id=?1",
-                params![user],
-                |row| {
-                    Ok(ServerAdminGrant {
-                        user_id: user,
-                        grant_id: row.get(0)?,
-                        server_limit: row.get(1)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(ServerAdminError::GrantRequired)?;
+        let grant = read_grant(&tx, user)?.ok_or(ServerAdminError::GrantRequired)?;
         let requests = read_enrollment_requests(
             &tx,
             &format!("{LIVE_ENROLLMENT_REQUESTS} AND g.user_id=?1 ORDER BY g.guild_id"),
@@ -314,6 +450,42 @@ pub async fn server_admin_enrollments(
         )?;
         tx.finish_read()?;
         Ok((grant, requests))
+    })
+    .await
+}
+
+pub struct ServerEnrollmentProfile {
+    pub grant: Option<ServerAdminGrant>,
+    pub admin_request: Option<ServerAdminRequest>,
+    pub requests: Vec<ServerEnrollmentRequest>,
+    pub denied_requests: Vec<(i64, String)>,
+}
+
+pub async fn server_enrollment_profile(db: &Db, user: i64) -> Result<ServerEnrollmentProfile> {
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let grant = read_grant(&tx, user)?;
+        let admin_request = read_admin_request(&tx, user)?;
+        let requests = read_enrollment_requests(
+            &tx,
+            &format!("{REVIEWABLE_ENROLLMENT_REQUESTS} AND g.user_id=?1 ORDER BY g.guild_id"),
+            params![user],
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT guild_id, request_id FROM server_enrollment_denials
+             WHERE user_id=?1 ORDER BY guild_id",
+        )?;
+        let denied_requests = stmt
+            .query_map(params![user], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        tx.finish_read()?;
+        Ok(ServerEnrollmentProfile {
+            grant,
+            admin_request,
+            requests,
+            denied_requests,
+        })
     })
     .await
 }
@@ -336,8 +508,9 @@ pub async fn server_enrollment_candidates(
              LEFT JOIN server_admin_guilds g ON g.guild_id=candidate.value
              LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
              LEFT JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
+             LEFT JOIN server_admin_requests p ON p.user_id=g.user_id AND p.request_id=g.grant_id AND p.denied=0
              WHERE NOT ({GRANDFATHERED_DASHBOARD})
-               AND (g.user_id=?1 OR g.disabled=1 OR a.user_id IS NULL)",
+               AND (g.user_id=?1 OR g.disabled=1 OR (a.user_id IS NULL AND p.user_id IS NULL))",
         ))?;
         let rows = stmt
             .query_map(params![user, guilds], |row| Ok(row.get(0)?))?
@@ -349,10 +522,49 @@ pub async fn server_enrollment_candidates(
     .await
 }
 
+const ENROLLMENT_SUBMISSIONS_PER_MINUTE: usize = 5;
+
+fn next_enrollment_rate_window(
+    conn: &impl SqlExecutor,
+    user: i64,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let prior: Option<String> = conn
+        .query_row(
+            "SELECT submission_times FROM server_enrollment_rate_windows WHERE user_id=?1",
+            params![user],
+            |row| Ok(row.get(0)?),
+        )
+        .optional()?;
+    let mut times: Vec<i64> = prior
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    let now = now.timestamp_millis();
+    times.retain(|submitted| *submitted > now.saturating_sub(60_000));
+    anyhow::ensure!(
+        times.len() < ENROLLMENT_SUBMISSIONS_PER_MINUTE,
+        ServerAdminError::RateLimited
+    );
+    times.push(now);
+    Ok(serde_json::to_string(&times)?)
+}
+
 pub async fn request_server_enrollment(
     db: &Db,
     user: i64,
     grant_id: String,
+    guild: i64,
+    guild_name: String,
+) -> Result<bool> {
+    submit_server_enrollment(db, user, Some(grant_id), guild, guild_name).await
+}
+
+pub(super) async fn submit_server_enrollment(
+    db: &Db,
+    user: i64,
+    expected_grant: Option<String>,
     guild: i64,
     guild_name: String,
 ) -> Result<bool> {
@@ -362,21 +574,31 @@ pub async fn request_server_enrollment(
     );
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        let (limit, used): (i64, i64) = tx
-            .query_row(
-                "SELECT a.server_limit, (SELECT count(*) FROM server_admin_guilds g
-                  WHERE g.user_id=a.user_id AND g.grant_id=a.grant_id AND g.disabled=0)
-                 FROM server_admins a WHERE a.user_id=?1 AND a.grant_id=?2",
-                params![user, grant_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(ServerAdminError::GrantRequired)?;
+        let grant = read_grant(&tx, user)?;
+        let (grant_id, limit, new_application) = match (grant, expected_grant) {
+            (Some(grant), Some(expected)) if expected == grant.grant_id => {
+                (grant.grant_id, i64::from(grant.server_limit), false)
+            }
+            (None, None) => match read_admin_request(&tx, user)? {
+                Some(application) if !application.denied => (application.request_id, 1, false),
+                _ => (new_revision(), 1, true),
+            },
+            (Some(_), None) => return Err(ServerAdminError::Changed.into()),
+            _ => return Err(ServerAdminError::GrantRequired.into()),
+        };
+        let used: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM server_admin_guilds
+             WHERE user_id=?1 AND grant_id=?2 AND disabled=0",
+            params![user, grant_id.as_str()],
+            |row| Ok(row.get(0)?),
+        )?;
         let current = tx
             .query_row(
                 "SELECT g.user_id, g.grant_id, g.disabled, COALESCE(g.enrollment_id,g.approved_enrollment_id),
                         EXISTS(SELECT 1 FROM server_admins a
                                WHERE a.user_id=g.user_id AND a.grant_id=g.grant_id)
+                        OR EXISTS(SELECT 1 FROM server_admin_requests p
+                                  WHERE p.user_id=g.user_id AND p.request_id=g.grant_id AND p.denied=0)
                  FROM server_admin_guilds g WHERE g.guild_id=?1",
                 params![guild],
                 |row| {
@@ -420,7 +642,19 @@ pub async fn request_server_enrollment(
             return Err(ServerAdminError::GuildInUse.into());
         }
         anyhow::ensure!(replacing_current || used < limit, ServerAdminError::Limit);
+        let now = Utc::now();
+        let rate_window = next_enrollment_rate_window(&tx, user, now)?;
         tx.ensure_mutation_receipt()?;
+        if new_application {
+            tx.execute_rows(
+                "INSERT INTO server_admin_requests (user_id,request_id,origin_guild_id)
+                 VALUES (?1,?2,?3) ON CONFLICT(user_id) DO UPDATE SET
+                 request_id=excluded.request_id, origin_guild_id=excluded.origin_guild_id, denied=0",
+                params![user, grant_id.as_str(), guild],
+                1,
+            )?;
+            audit_enrollment(&tx, guild, user, Some(user), "server_admin_requested", now)?;
+        }
         tx.execute_rows(
             "INSERT INTO server_admin_guilds (guild_id,user_id,grant_id,request_id,guild_name)
              VALUES (?1,?2,?3,?4,?5) ON CONFLICT(guild_id) DO UPDATE SET
@@ -429,6 +663,18 @@ pub async fn request_server_enrollment(
              enrollment_id=NULL, disabled=0",
             params![guild, user, grant_id, new_revision(), guild_name],
              1,
+        )?;
+        tx.execute_rows(
+            "DELETE FROM server_enrollment_denials WHERE user_id=?1 AND guild_id=?2",
+            params![user, guild],
+            1,
+        )?;
+        audit_enrollment(&tx, guild, user, Some(user), "server_enrollment_requested", now)?;
+        tx.execute_rows(
+            "INSERT INTO server_enrollment_rate_windows (user_id,submission_times)
+             VALUES (?1,?2) ON CONFLICT(user_id) DO UPDATE SET submission_times=excluded.submission_times",
+            params![user, rate_window],
+            1,
         )?;
         tx.commit()?;
         Ok(true)
@@ -442,19 +688,31 @@ pub async fn approve_server_enrollment(
     request_id: String,
     approved_at_ns: i64,
 ) -> Result<bool> {
+    approve_server_enrollment_as(db, guild, request_id, approved_at_ns, None).await
+}
+
+pub(super) async fn approve_server_enrollment_as(
+    db: &Db,
+    guild: i64,
+    request_id: String,
+    approved_at_ns: i64,
+    actor: Option<i64>,
+) -> Result<bool> {
     anyhow::ensure!(guild > 0 && approved_at_ns > 0, "invalid approval");
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        let approved: bool = tx
+        let (user, approved, needs_admin_approval): (i64, bool, bool) = tx
             .query_row(
-                "SELECT g.approved_at_ns IS NOT NULL FROM server_admin_guilds g
-                 JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
-                 WHERE g.guild_id=?1 AND g.request_id=?2 AND g.disabled=0",
+                &format!(
+                    "SELECT g.user_id, g.approved_at_ns IS NOT NULL, a.user_id IS NULL
+                     {REVIEWABLE_ENROLLMENT_REQUESTS} AND g.guild_id=?1 AND g.request_id=?2"
+                ),
                 params![guild, request_id.as_str()],
-                |row| Ok(row.get(0)?),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or(ServerAdminError::Changed)?;
+        anyhow::ensure!(!needs_admin_approval, ServerAdminError::ApprovalRequired);
         if approved {
             tx.finish_read()?;
             return Ok(false);
@@ -466,6 +724,128 @@ pub async fn approve_server_enrollment(
              WHERE guild_id=?1 AND request_id=?2",
             params![guild, request_id, approved_at_ns, active],
             1,
+        )?;
+        audit_enrollment(
+            &tx,
+            guild,
+            user,
+            actor,
+            "server_enrollment_approved",
+            Utc::now(),
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+}
+
+fn deny_enrollment_conn(
+    tx: &crate::db_compat::Transaction,
+    guild: i64,
+    user: i64,
+    request_id: &str,
+    actor: Option<i64>,
+) -> Result<()> {
+    tx.execute_rows(
+        "UPDATE server_admin_guilds SET disabled=1 WHERE guild_id=?1 AND request_id=?2",
+        params![guild, request_id],
+        1,
+    )?;
+    tx.execute_rows(
+        "INSERT INTO server_enrollment_denials (user_id,guild_id,request_id)
+         VALUES (?1,?2,?3) ON CONFLICT(user_id,guild_id) DO UPDATE SET
+         request_id=excluded.request_id",
+        params![user, guild, request_id],
+        1,
+    )?;
+    audit_enrollment(
+        tx,
+        guild,
+        user,
+        actor,
+        "server_enrollment_denied",
+        Utc::now(),
+    )
+}
+
+pub(super) async fn deny_server_enrollment(
+    db: &Db,
+    guild: i64,
+    request_id: String,
+    actor: Option<i64>,
+) -> Result<bool> {
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        let request: Option<i64> = tx
+            .query_row(
+                &format!(
+                    "SELECT g.user_id {REVIEWABLE_ENROLLMENT_REQUESTS}
+                     AND g.guild_id=?1 AND g.request_id=?2 AND g.approved_at_ns IS NULL"
+                ),
+                params![guild, request_id.as_str()],
+                |row| Ok(row.get(0)?),
+            )
+            .optional()?;
+        let Some(user) = request else {
+            let denied = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM server_enrollment_denials
+                 WHERE guild_id=?1 AND request_id=?2)",
+                params![guild, request_id],
+                |row| Ok(row.get::<bool>(0)?),
+            )?;
+            anyhow::ensure!(denied, ServerAdminError::Changed);
+            tx.finish_read()?;
+            return Ok(false);
+        };
+        tx.ensure_mutation_receipt()?;
+        deny_enrollment_conn(&tx, guild, user, &request_id, actor)?;
+        tx.commit()?;
+        Ok(true)
+    })
+    .await
+}
+
+pub(super) async fn deny_server_admin_request(
+    db: &Db,
+    user: i64,
+    request_id: String,
+    actor: Option<i64>,
+) -> Result<bool> {
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        let request = read_admin_request(&tx, user)?
+            .filter(|request| request.request_id == request_id)
+            .ok_or(ServerAdminError::Changed)?;
+        if request.denied {
+            tx.finish_read()?;
+            return Ok(false);
+        }
+        // A pending application uses the default one-server limit. Release
+        // its reservation while retaining the requester's refusal status.
+        let pending = tx
+            .query_row(
+                "SELECT guild_id, request_id FROM server_admin_guilds
+                 WHERE user_id=?1 AND grant_id=?2 AND disabled=0 AND approved_at_ns IS NULL",
+                params![user, request_id.as_str()],
+                |row| Ok((row.get(0)?, row.get::<String>(1)?)),
+            )
+            .optional()?;
+        tx.ensure_mutation_receipt()?;
+        tx.execute_rows(
+            "UPDATE server_admin_requests SET denied=1 WHERE user_id=?1 AND request_id=?2",
+            params![user, request_id],
+            1,
+        )?;
+        if let Some((guild, enrollment_request)) = pending {
+            deny_enrollment_conn(&tx, guild, user, &enrollment_request, actor)?;
+        }
+        audit_enrollment(
+            &tx,
+            request.origin_guild_id,
+            user,
+            actor,
+            "server_admin_denied",
+            Utc::now(),
         )?;
         tx.commit()?;
         Ok(true)
@@ -639,6 +1019,7 @@ pub struct DashboardProfileAccess {
     pub can_enroll_server: bool,
     pub is_system_admin: bool,
     pub blocked_guilds: std::collections::HashSet<i64>,
+    pub enrolled_guilds: std::collections::HashSet<i64>,
 }
 
 /// Profile discovery only. Protected operations check live authorization separately.
@@ -664,25 +1045,30 @@ async fn dashboard_access_snapshot(
     };
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let (can_enroll_server, is_system_admin, blocked): (bool, bool, String) = tx.query_row(
+        let (can_enroll_server, is_system_admin, guilds): (bool, bool, String) = tx.query_row(
             &format!(
                 "WITH has_grant AS (SELECT EXISTS(SELECT 1 FROM server_admins WHERE user_id=?1) AS granted)
                  SELECT granted, {system_admin},
-                        (SELECT json_group_array(candidate.value) FROM json_each(?2) candidate
-                         LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
-                         WHERE (e.guild_id IS NOT NULL AND NOT ({GRANDFATHERED_DASHBOARD})
+                        (SELECT json_group_array(json_array(
+                             candidate.value,
+                             (e.guild_id IS NOT NULL AND NOT ({GRANDFATHERED_DASHBOARD})
                                 AND ({LIVE_DELEGATE}) IS NOT ?1)
-                            OR (granted=1 AND e.guild_id IS NULL))
+                                OR (granted=1 AND e.guild_id IS NULL),
+                             e.guild_id IS NOT NULL))
+                         FROM json_each(?2) candidate
+                         LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1)
                  FROM has_grant"
             ),
             params![user, guilds],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         tx.finish_read()?;
+        let guilds: Vec<(i64, u8, u8)> = serde_json::from_str(&guilds)?;
         Ok(DashboardProfileAccess {
             can_enroll_server,
             is_system_admin,
-            blocked_guilds: serde_json::from_str(&blocked)?,
+            blocked_guilds: guilds.iter().filter_map(|&(guild, blocked, _)| (blocked != 0).then_some(guild)).collect(),
+            enrolled_guilds: guilds.iter().filter_map(|&(guild, _, enrolled)| (enrolled != 0).then_some(guild)).collect(),
         })
     })
     .await

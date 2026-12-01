@@ -149,10 +149,10 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
         if let Some(error) = self.0.downcast_ref::<crate::db::ServerAdminError>() {
-            let status = if *error == crate::db::ServerAdminError::GrantRequired {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::CONFLICT
+            let status = match error {
+                crate::db::ServerAdminError::GrantRequired => StatusCode::FORBIDDEN,
+                crate::db::ServerAdminError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::CONFLICT,
             };
             return (
                 status,
@@ -1752,9 +1752,9 @@ async fn api_me(
     } else {
         None
     };
-    let (is_system_admin, can_enroll_server, needs_server_approval) =
+    let (is_system_admin, can_enroll_server, needs_server_approval, enrolled_guilds) =
         if owner || preview::current().is_some() {
-            (false, false, false)
+            (false, false, false, None)
         } else {
             let user = i64::try_from(auth.discord_user_id()).unwrap_or(0);
             let candidates = auth
@@ -1766,6 +1766,7 @@ async fn api_me(
                 is_system_admin,
                 can_enroll_server,
                 blocked_guilds: blocked,
+                enrolled_guilds,
             } = crate::db::dashboard_profile_access(&state.db, user, candidates)
                 .await
                 .map_err(|error| {
@@ -1793,7 +1794,12 @@ async fn api_me(
                     .cloned()
                     .collect();
             }
-            (is_system_admin, can_enroll_server, needs_approval)
+            (
+                is_system_admin,
+                can_enroll_server,
+                needs_approval,
+                Some(enrolled_guilds),
+            )
         };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
@@ -1826,6 +1832,9 @@ async fn api_me(
                 "can_ban_members": g.ban_members_permission(),
                 "can_delete_cases": g.administrator_permission(),
                 "can_handle_deletions": moderator,
+                "enrolled": enrolled_guilds.as_ref().is_none_or(|guilds| {
+                    g.id.parse::<i64>().is_ok_and(|id| guilds.contains(&id))
+                }),
             }))
         })
         .collect();
@@ -1843,6 +1852,7 @@ async fn api_me(
         "is_system_admin": is_system_admin,
         "install_url": install_url,
         "can_enroll_server": can_enroll_server,
+        "can_request_server_enrollment": preview::current().is_none(),
         "needs_server_approval": needs_server_approval,
         "preview": preview::current().map(|preview| serde_json::json!({
             "guild_id": preview.guild_id.to_string(),
@@ -2125,6 +2135,10 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
             axum::routing::delete(server_admins::revoke_guild),
         )
         .route(
+            "/api/server-admin-requests/{user_id}/{decision}",
+            axum::routing::post(server_admins::review_admin_request),
+        )
+        .route(
             "/api/server-enrollments",
             axum::routing::post(server_admins::enrollments),
         )
@@ -2139,6 +2153,10 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route(
             "/api/server-enrollments/{guild_id}/approve",
             axum::routing::post(server_admins::approve),
+        )
+        .route(
+            "/api/server-enrollments/{guild_id}/deny",
+            axum::routing::post(server_admins::deny),
         )
         .route(
             "/api/server-enrollments/{guild_id}/install",
