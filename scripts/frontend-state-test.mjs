@@ -5225,6 +5225,60 @@ const analyticsLayoutProbe = `(async () => {
   });
 })()`;
 
+test('Mantine metric changes allow navigation and Automod actions keep their button styles', { timeout: 180000 }, async t => {
+  const missing = !firefoxBinary ? 'Firefox is not on PATH'
+    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
+  if (missing) {
+    assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);
+    t.skip(missing);
+    return;
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  server = await serveBuiltApp(() => false);
+  browser = await launchFirefox();
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+  const { result } = await browser.send('script.evaluate', { expression: `(async () => {
+    async function element(selector) {
+      for (let i = 0; i < 200; i++) {
+        const match = document.querySelector(selector);
+        if (match) return match;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      throw new Error("Missing " + selector);
+    }
+    const prompts = [];
+    window.confirm = message => { prompts.push(message); return false; };
+    (await element('#tabs [data-tab="analytics"]')).click();
+    const metric = await element('select[aria-label="Enforcement metric"]');
+    metric.value = 'bans';
+    metric.dispatchEvent(new Event('change', { bubbles: true }));
+    (await element('#tabs [data-tab="rules"]')).click();
+    if (prompts.length) return JSON.stringify({ prompts });
+    await element('#tabs [data-tab="rules"][aria-current="page"]');
+    const actions = [...document.querySelectorAll('.automod-rules .page-header-actions button')].map(button => {
+      const style = getComputedStyle(button);
+      return {
+        text: button.textContent, padding: parseFloat(style.paddingInlineStart) > 0,
+        filled: style.backgroundColor !== 'rgba(0, 0, 0, 0)', border: parseFloat(style.borderInlineStartWidth) > 0,
+      };
+    });
+    return JSON.stringify({ prompts, actions });
+  })()`, target: { context: browser.context }, awaitPromise: true });
+  const state = JSON.parse(result.value);
+  assert.deepEqual(state.prompts, [], 'a metric change must not trigger a discard prompt');
+  assert.deepEqual(state.actions, [
+    { text: 'Add custom rule', padding: true, filled: true, border: true },
+    { text: 'No links or media', padding: true, filled: true, border: true },
+  ]);
+});
+
 test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
     : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;

@@ -4454,6 +4454,7 @@ function tabAnalytics() {
     className: "an-metric-select",
     size: "xs",
     "aria-label": "Enforcement metric",
+    "data-no-draft": true,
     value: enforcementMetric,
     data: [{ value: "all", label: "All metrics" }, ...ENFORCEMENT_METRICS.map(([value, label]) => ({ value, label }))],
     onChange: event => setEnforcementMetric(event.currentTarget.value),
