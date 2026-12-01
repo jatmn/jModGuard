@@ -14641,6 +14641,28 @@ test('Your servers asks for both approvals only after a new applicant submits', 
   assert.match(content.textContent, /Starting community.*Awaiting server admin approval/);
 });
 
+test('Your servers explains a hidden reservation and missing Discord role scope', async () => {
+  const guild = { id: '9007199254740995', name: 'Available community' };
+  const h = harness(async (url) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_request_server_enrollment: true, role_scope_missing: true,
+    });
+    assert.equal(url, '/api/server-enrollments');
+    return response({
+      grant: null, guilds: [guild], admin_request: { denied: false },
+      requests: [], unavailable_reservations: 1,
+    });
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.equal(content.querySelector('h2').textContent, 'Your servers');
+  assert.match(content.textContent, /Sign out and sign in again so jModGuard can check your server roles/);
+  assert.match(content.textContent, /still uses an enrollment slot.*Ask a system admin to release it/);
+  assert.doesNotMatch(content.textContent, /Available community/);
+  assert.ok(![...content.querySelectorAll('button')].some(button => button.textContent === 'Request enrollment'));
+});
+
 test('Server approvals disables server approval until the matching admin request is approved', async () => {
   const user = '42', guild = '9007199254740995';
   const application = { user_id: user, request_id: 'admin-request' };

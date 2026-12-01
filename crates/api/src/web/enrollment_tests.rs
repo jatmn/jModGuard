@@ -10764,6 +10764,36 @@ async fn server_enrollment_application_requires_admin_review_before_guild_approv
 }
 
 #[tokio::test]
+async fn server_enrollment_application_reports_unavailable_reservations_without_guild_details() {
+    let f = Fixture::new(false).await;
+    let applicant = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    assert_eq!(
+        applicant("/api/server-enrollments/10/request", "{}")
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let guilds = vec![member_guild(10), managed_guild(20)];
+    expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
+    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    tests::seed_auth_caches(&f.app, 42, guilds);
+    let (status, profile) = applicant("/api/server-enrollments", "").await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["unavailable_reservations"], 1);
+    assert_eq!(
+        profile["admin_request"],
+        serde_json::json!({"denied": false})
+    );
+    assert_eq!(profile["requests"], serde_json::json!([]));
+    assert_eq!(profile["guilds"].as_array().unwrap().len(), 1);
+    assert_eq!(profile["guilds"][0]["id"], "20");
+    let (status, refused) = applicant("/api/server-enrollments/20/request", "{}").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "server_admin_limit");
+}
+
+#[tokio::test]
 async fn server_enrollment_application_denial_releases_only_the_reviewed_reservation() {
     let f = Fixture::new(false).await;
     let owner = enrollment_approver_cookie(&f).await;
@@ -12104,7 +12134,8 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
         me["guilds"],
         serde_json::json!([{
             "id": "10", "name": "fixture", "icon": null, "manage": false, "access": "dashboard",
-            "can_ban_members": false, "can_delete_cases": false, "can_handle_deletions": false
+            "can_ban_members": false, "can_delete_cases": false, "can_handle_deletions": false,
+            "enrolled": true
         }])
     );
     assert_eq!(me["role_scope_missing"], false);

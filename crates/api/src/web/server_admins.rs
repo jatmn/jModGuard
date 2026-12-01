@@ -258,7 +258,9 @@ pub async fn enrollments(
                 .map(|id| (id, *guild))
         })
         .collect();
+    let total_reservations = requests.len();
     requests.retain(|request| managed_by_id.contains_key(&request.guild_id));
+    let unavailable_reservations = total_reservations - requests.len();
     requests.extend(
         denied_requests
             .into_iter()
@@ -290,8 +292,9 @@ pub async fn enrollments(
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "grant": grant,
-        "admin_request": admin_request,
+        "admin_request": admin_request.map(|request| json!({"denied": request.denied})),
         "requests": requests,
+        "unavailable_reservations": unavailable_reservations,
         "guilds": guilds,
     })))
 }

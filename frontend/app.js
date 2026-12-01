@@ -764,10 +764,11 @@ function TabServerEnrollment() {
   const grant = result.data?.grant;
   const application = result.data?.admin_request;
   const requests = result.data?.requests || [];
+  const hiddenReservations = result.data?.unavailable_reservations || 0;
   const assigned = new Set(requests.filter((request) =>
     request.status !== "ended" && request.status !== "denied").map((request) => request.guild_id));
   const maySubmit = !result.error && Boolean(result.data) &&
-    (Boolean(grant) || assigned.size === 0);
+    (Boolean(grant) || (assigned.size === 0 && hiddenReservations === 0));
   const guilds = (result.data?.guilds || []).filter((guild) => !assigned.has(guild.id));
   const selected = guilds.find((guild) => guild.id === guildId);
   const requestEnrollment = async (id) => {
@@ -789,6 +790,10 @@ function TabServerEnrollment() {
     h("div", { className: "card-body" },
       h("h2", null, "Your servers"),
       h("p", null, "Request enrollment for a server you manage in Discord."),
+      state.me?.role_scope_missing && h("p", { role: "status" },
+        "Sign out and sign in again so jModGuard can check your server roles."),
+      hiddenReservations > 0 && h("p", { role: "status" },
+        "A request for a server you can no longer manage still uses an enrollment slot. Ask a system admin to release it."),
       application && h("p", { role: "status" }, application.denied
         ? "Your server admin request was denied."
         : "Your server admin request is awaiting approval."),
