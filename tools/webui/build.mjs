@@ -47,6 +47,7 @@ for (const [file, emitted] of Object.entries(bundle.metafile.outputs)) {
   fs.appendFileSync(path.join(root, file), "\n" + projectNotice + "\n" + notices + "\n");
 }
 const daisyui = fileURLToPath(import.meta.resolve("daisyui/daisyui.css"));
+const mantine = fileURLToPath(import.meta.resolve("@mantine/core/styles.css"));
 const css = buildSync({
   absWorkingDir: root,
   entryPoints: [path.join(import.meta.dirname, "style.css")],
@@ -55,7 +56,11 @@ const css = buildSync({
   minify: true,
   metafile: true,
   legalComments: "inline",
-  banner: { css: projectNotice + "\n/*! daisyUI\n" + licenseText(path.dirname(daisyui)) + "\n*/" },
+  banner: { css: [
+    projectNotice,
+    "/*! daisyUI\n" + licenseText(path.dirname(daisyui)) + "\n*/",
+    "/*! @mantine/core\n" + licenseText(path.dirname(mantine)) + "\n*/",
+  ].join("\n") },
 });
 // Build-only audit evidence: not included in published assets.
 fs.writeFileSync(path.join(root, "dist/webui-metafile.json"),

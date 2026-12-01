@@ -98,6 +98,9 @@ npm ci --ignore-scripts --prefix tools/webui
 npm run build --prefix tools/webui
 ```
 
+With the locked dependencies installed, the same build can run on Bun with
+`bun --bun run --cwd tools/webui build`.
+
 Rebuild after editing `frontend/` or `tools/webui/`. Output is in
 `dist/frontend/`, ignored by Git. GitHub Actions runs these steps before checks and
 release packaging. The bot and API `--no-default-features` builds need no WebUI build.
@@ -122,16 +125,19 @@ The dependency audit keeps the libraries that supply existing behavior:
 | Dependency | Used for | Build decision |
 |---|---|---|
 | React and ReactDOM | Rendering and component lifecycle on the moderation and Administration pages | Retained; replace manual DOM construction, reconciliation and event wiring |
+| Mantine Core and Hooks | Shared color scheme, Analytics panels and controls, Automod rule cards and editor sections, and Administration update cards | Bundle selected primitives and styles. Both pages use the existing pale-blue and navy tokens |
 | Headless UI | Native selects, editor dialogs, focus/dismissal and form label associations | Include Dialog, Field, Label, Input, Select and Textarea plus their internal helpers; exclude Combobox, Menu, Tabs, Listbox and other components |
 | Floating UI | Upstream Headless popup dependency | Excluded from browser assets; retained only in the installation lockfile |
 | React Aria and its support packages | Headless control focus/hover handling | Retained internal dependencies |
 | TanStack Virtual | Upstream Headless Combobox virtualization dependency | Excluded from browser assets; retained only in the installation lockfile |
-| daisyUI | Component styles on both pages | Include the 17 used component families, base styles and light/dark themes; omit the broad optional color and radius utility sheets |
+| daisyUI | Styles for existing shell, forms, tables, and dialogs | Include the 17 used component families, base styles and light/dark themes; omit the broad optional color and radius utility sheets |
 | esbuild, es-module-lexer and jsdom | Build, import checks and real React/DOM regression tests | Build/test only; never loaded by the browser |
 
 Exact versions are declared in `tools/webui/package.json` and pinned transitively
 by its lockfile. `tools/webui/style.css` lists the used CSS chunks; update it when
-adding a component family. These include alert, badge, button, card, checkbox,
+adding a component family. Mantine styles use a separate CSS layer so that
+the existing workspace theme can set colors and sizes. The daisyUI styles
+include alert, badge, button, card, checkbox,
 fieldset, hero, input, menu, modal, navbar, select, stat, table, textarea, toast and toggle.
 The four used theme utilities (`bg-base-100`, `bg-base-200`, `text-warning`,
 `rounded-box`) live with the existing token mappings in `frontend/style.css`.
@@ -155,7 +161,8 @@ Configuration drafts use controlled React inputs keyed by record and field,
 with React context identifying each save group. Partial saves retain sibling
 edits without scanning DOM inputs, assigning positional IDs or replaying events.
 Retry retains the captured guild, tab and membership; navigation discards drafts.
-The shared appearance hook retains the session preference even without storage. API permissions, membership fencing, queued receipts and moderation
+The shared appearance hook retains the session preference even without storage and supplies
+the resolved Light or Dark scheme to the Mantine provider. API permissions, membership fencing, queued receipts and moderation
 policy remain application logic. Headless UI owns dialog focus restoration,
 Escape/outside dismissal and field label associations. Selects use native browser
 menus and keyboard selection, styled by daisyUI; inline text filtering is removed.

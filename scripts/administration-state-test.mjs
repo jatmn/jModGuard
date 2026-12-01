@@ -10,6 +10,7 @@ import React, { useSyncExternalStore, useEffect, useState } from "../tools/webui
 import { createRoot as reactRoot } from "../tools/webui/node_modules/react-dom/client.js";
 import { flushSync } from "../tools/webui/node_modules/react-dom/index.js";
 import { afterEach } from "node:test";
+import * as mantine from "../tools/webui/mantine.js";
 
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
@@ -51,7 +52,7 @@ function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = 
   const timers = new Map();
   let nextTimer = 0;
   const context = vm.createContext({
-    document, window, React, useSyncExternalStore, useEffect, useState,
+    document, window, React, useSyncExternalStore, useEffect, useState, ...mantine,
     createRoot(container) {
       globalThis.window = window; globalThis.document = document;
       const root = reactRoot(container); roots.push(root);
@@ -655,9 +656,11 @@ test("appearance changes even when browser storage is unavailable", () => {
   select.value = "dark";
   fire(select, "change");
   assert.equal(run("document.documentElement.dataset.theme", view.context), "dark");
+  assert.equal(run("document.documentElement.dataset.mantineColorScheme", view.context), "dark");
   select.value = "light";
   fire(select, "change");
   assert.equal(run("document.documentElement.dataset.theme", view.context), "light");
+  assert.equal(run("document.documentElement.dataset.mantineColorScheme", view.context), "light");
 });
 
 

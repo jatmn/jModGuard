@@ -48,6 +48,9 @@ test("WebUI package has immutable references and both entry pages", () => {
     const css = fs.readFileSync(path.join(assets, "style.css"), "utf8");
     assert.doesNotMatch(css, /@import\b/);
     assert.match(css, /daisyUI/);
+    const mantineLicense = fs.readFileSync(path.join(repo, "tools/webui/node_modules/@mantine/core/LICENSE"), "utf8");
+    assert.ok(css.includes(mantineLicense));
+    assert.ok(fs.readFileSync(path.join(assets, "webui-runtime.js"), "utf8").includes(mantineLicense));
     const projectLicense = fs.readFileSync(path.join(repo, "LICENSE.md"), "utf8");
     for (const name of ["workspace.js", "administration.js", "webui-runtime.js", "style.css"]) {
       const asset = fs.readFileSync(path.join(assets, name), "utf8");
@@ -64,6 +67,7 @@ test("both entries share React DOM without pulling workspace features into Admin
   const runtime = js.outputs["dist/frontend/webui-runtime.js"];
   const contributions = output => Object.keys(output.inputs).filter(input => output.inputs[input].bytesInOutput > 0);
   assert.ok(contributions(runtime).some(input => /react-dom\/cjs\/react-dom-client\.production\.js$/.test(input)));
+  assert.ok(contributions(runtime).some(input => /@mantine\/core\/esm\/core\/MantineProvider\/MantineProvider\.mjs$/.test(input)));
   const runtimeJs = fs.readFileSync(path.join(repo, "dist/frontend/webui-runtime.js"), "utf8");
   const reactDomLicense = fs.readFileSync(path.join(repo, "tools/webui/node_modules/react-dom/LICENSE"), "utf8");
   assert.ok(runtimeJs.includes(reactDomLicense));
@@ -109,6 +113,7 @@ test("WebUI CSS retains used widgets and excludes unused component families", ()
   // Optional utility sheets contain hundreds of unused colors/opacity/radius variants.
   const { css: metadata } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
   assert.ok(!Object.keys(metadata.inputs).some((name) => /daisyui\/(colors\/|utilities\/radius\.css)/.test(name)));
+  assert.ok(!Object.keys(metadata.inputs).some((name) => /@mantine\/core\/(?:styles\.css|styles\.layer\.css|styles\/baseline)/.test(name)));
   for (const name of ["bg-base-300", "text-secondary", "rounded-t-box", "rounded-selector"]) {
     assert.ok(!css.includes("." + name), "unused theme utility " + name);
   }

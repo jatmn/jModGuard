@@ -1,5 +1,5 @@
 import { createState, useStore } from "./state.js";
-import { Appearance, useAppearance } from "./appearance.js";
+import { Appearance, useAppearance, WebuiTheme } from "./appearance.js";
 import {
   ActivityHeatmap,
   CapacityGauge,
@@ -37,6 +37,7 @@ import {
   HeadlessSelect,
   HeadlessTextarea,
 } from "../tools/webui/components.js";
+import { Badge, Button, NativeSelect, Paper } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
@@ -67,10 +68,10 @@ const DraftGroup = createContext(null);
 function DraftCard({ group, children, ...props }) {
   return h(DraftGroup.Provider, { value: group }, h("div", props, children));
 }
-function ActionButton({ onClick, savedFields, disabled, ...props }) {
+function ActionButton({ onClick, savedFields, disabled, component = "button", ...props }) {
   const working = useContext(BusyContext);
   const group = useContext(DraftGroup);
-  return h("button", {
+  return h(component, {
     ...props,
     disabled: working || disabled,
     onClick: onClick && ((event) => handleEvent(onClick, event, savedFields, group)),
@@ -2487,6 +2488,10 @@ function selectWorkspace(snapshot) {
 
 function App() {
   const appearance = useAppearance();
+  return h(WebuiTheme, { scheme: appearance.scheme }, h(Workspace, { appearance }));
+}
+
+function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
 
   useEffect(() => {
@@ -4395,11 +4400,11 @@ function runningNetShape(points) {
   return net.map((value) => value - floor);
 }
 
-function analyticsPanel(title, id, body, className = "") {
+function analyticsPanel(title, id, body, className = "", control = null) {
   return h(
-    "section",
-    { className: `an-panel card bg-base-100 card-border ${className}`, "aria-labelledby": id },
-    h("h3", { className: "an-panel-title", id }, title),
+    Paper,
+    { component: "section", withBorder: true, className: `an-panel ${className}`, "aria-labelledby": id },
+    h("header", { className: "an-panel-header" }, h("h3", { className: "an-panel-title", id }, title), control),
     body,
   );
 }
@@ -4408,6 +4413,7 @@ function tabAnalytics() {
   const guildId = useRef(state.guildId).current;
   const g = selectedGuild();
   const [days, setDays] = useState(30);
+  const [enforcementMetric, setEnforcementMetric] = useState("all");
   const result = useAnalyticsSummary(guildId, days);
   const data = result.data;
   const loading = result.loading;
@@ -4441,6 +4447,17 @@ function tabAnalytics() {
   const unavailable = h("p", { className: "an-empty muted" }, "Unavailable");
   const body = (render) => (data ? render() : failed ? unavailable : pending("Loading…"));
   const noTrendData = h("p", { className: "an-empty muted" }, "No trend data in this range.");
+  const enforcementMetrics = enforcementMetric === "all"
+    ? ENFORCEMENT_METRICS
+    : ENFORCEMENT_METRICS.filter(([key]) => key === enforcementMetric);
+  const metricSelect = h(NativeSelect, {
+    className: "an-metric-select",
+    size: "xs",
+    "aria-label": "Enforcement metric",
+    value: enforcementMetric,
+    data: [{ value: "all", label: "All metrics" }, ...ENFORCEMENT_METRICS.map(([value, label]) => ({ value, label }))],
+    onChange: event => setEnforcementMetric(event.currentTarget.value),
+  });
   return h(
     "div",
     { className: "contents chart-page analytics-page" },
@@ -4459,8 +4476,8 @@ function tabAnalytics() {
         )
       : null,
     h(
-      "section",
-      { className: "an-kpis", "aria-label": `Totals for the last ${rangeLabel}` },
+      Paper,
+      { component: "section", withBorder: true, className: "an-kpis", "aria-label": `Totals for the last ${rangeLabel}` },
       h(KpiTile, {
         label: "Members",
         value: members?.current ?? 0,
@@ -4487,7 +4504,8 @@ function tabAnalytics() {
     h(
       "div",
       { className: "an-grid" },
-      analyticsPanel("Enforcement per day", "an-enforcement", body(() => points.length ? h(EnforcementChart, { points }) : noTrendData), "an-span-7"),
+      analyticsPanel("Enforcement per day", "an-enforcement",
+        body(() => points.length ? h(EnforcementChart, { points, metrics: enforcementMetrics }) : noTrendData), "an-span-7", metricSelect),
       analyticsPanel("Membership per day", "an-membership", body(() => points.length ? h(MembershipChart, { points }) : noTrendData), "an-span-5"),
       analyticsPanel(
         "Top automod rules",
@@ -4613,31 +4631,30 @@ function tabRules() {
     (state.guildId !== "0" || r.rule_id !== ONBOARDING_TRAP_RULE));
   return h(
     "div",
-    {},
-    h("h2", {}, "Automod rules"),
-    canEditSettings() && h(
-      "div",
-      { className: "row", style: { marginBottom: "12px" } },
-      h(
+    { className: "automod-rules" },
+    pageHeader(
+      "Automod rules",
+      "Each rule catches one kind of abuse. Use dry-run while you tune it.",
+      canEditSettings() && h(
         ActionButton,
         {
-          className: "btn btn-primary btn-sm",
+          component: Button,
+          size: "xs",
           onClick: () => ui.set({ editor: h(CustomRuleEditor, { record: newCustomRuleDraft(), creating: true }) }),
         },
         "Add custom rule",
       ),
-      state.guildId && state.guildId !== "0"
-        ? h(
-            ActionButton,
-            {
-              className: "btn btn-outline btn-sm",
-              onClick: () => ui.set({ editor: h(CustomRuleEditor, { record: newMediaRuleDraft(), creating: true }) }),
-            },
-            "No links or media",
-          )
-        : null,
+      canEditSettings() && state.guildId && state.guildId !== "0" && h(
+        ActionButton,
+        {
+          component: Button,
+          size: "xs",
+          variant: "default",
+          onClick: () => ui.set({ editor: h(CustomRuleEditor, { record: newMediaRuleDraft(), creating: true }) }),
+        },
+        "No links or media",
+      ),
     ),
-    h("p", { className: "muted" }, "Each rule catches one kind of abuse. Use dry-run while you tune it."),
     h(GoodToKnow, {
       items: [
         "Each time a rule catches a member, they get a strike. Actions are set per strike count.",
@@ -4646,7 +4663,7 @@ function tabRules() {
         "In dry-run, a rule only logs what it would have done.",
       ],
     }),
-    ...rules.map((r) => ruleCard(r)),
+    h("div", { className: "rule-list" }, ...rules.map((rule) => ruleCard(rule))),
   );
 }
 
@@ -4666,11 +4683,11 @@ function ruleCard(r) {
           ? "delete and ban"
           : "enabled";
   return h(
-    "div",
-    { className: "card bg-base-100 card-border" },
+    Paper,
+    { key: r.rule_id, withBorder: true, className: "rule-list-card" },
     h(
       "div",
-      { className: "card-body" },
+      { className: "rule-list-body" },
       h(
         "div",
         { className: "row", style: { justifyContent: "space-between" } },
@@ -4682,16 +4699,18 @@ function ruleCard(r) {
             "div",
             { className: "tag-group", "aria-label": "Rule status and source" },
             h(
-              "span",
+              Badge,
               {
-                className: `badge badge-soft badge-sm ${{ off: "badge-error", dry: "badge-warning", on: "badge-success" }[badge]}`,
+                component: "span",
+                variant: "outline",
+                className: `rule-badge rule-badge-${badge}`,
               },
               label,
             ),
             r.guild_override
-              ? h("span", { className: "badge badge-soft badge-sm badge-neutral override-tag" }, "server override")
+              ? h(Badge, { component: "span", variant: "outline", className: "rule-badge override-tag" }, "server override")
               : null,
-            r.global && !trap ? h("span", { className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global") : null,
+            r.global && !trap ? h(Badge, { component: "span", variant: "outline", className: "rule-badge scope-tag" }, "global") : null,
           ),
         ),
         h(
@@ -4938,8 +4957,8 @@ function RuleSummary({ text }) {
 
 function EditorSection({ title, hint, className = "", children }) {
   return h(
-    "section",
-    { className: `editor-section ${className}`.trim(), "aria-label": title },
+    Paper,
+    { component: "section", withBorder: true, className: `editor-section ${className}`.trim(), "aria-label": title },
     h("h4", { className: "editor-section-title" }, title),
     hint ? h("p", { className: "field-help" }, hint) : null,
     children,

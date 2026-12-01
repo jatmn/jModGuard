@@ -1,5 +1,5 @@
 import { createState, useStore } from "./state.js";
-import { Appearance, useAppearance } from "./appearance.js";
+import { Appearance, useAppearance, WebuiTheme } from "./appearance.js";
 import { ACTION_ICONS, Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
 /* Owner Administration: component updates. Database Usage and Platform analytics
@@ -7,6 +7,7 @@ import { noAutofill } from "./no-autofill.js";
    authoritative. */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Button, Paper } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Access, snapshot freshness and mutation activity are independent dimensions.
@@ -274,7 +275,7 @@ function ComponentCard({ record, revision }) {
   const help = !ui.getSnapshot().snapshot.apply_enabled ? "On-demand installation is disabled for this deployment."
     : record.component === "webui" ? !ui.getSnapshot().snapshot.webui_storage_configured ? "Configure WebUI Storage to enable installation." : ""
     : !observed?.self_update_enabled ? "Self-update is not enabled or the running component could not be verified." : "";
-  return h("section", { className: "card bg-base-100 administration-card" },
+  return h(Paper, { component: "section", withBorder: true, className: "administration-card" },
     h("div", { className: "card-body" },
       h("div", { className: "administration-card-heading" },
         h("div", null, h("h2", { className: "card-title" }, record.component.toUpperCase()),
@@ -362,6 +363,10 @@ function refresh() {
 
 function Administration() {
   const appearance = useAppearance();
+  return h(WebuiTheme, { scheme: appearance.scheme }, h(AdministrationView, { appearance }));
+}
+
+function AdministrationView({ appearance }) {
   const display = useStore(ui);
   useEffect(() => {
     const visible = () => {
@@ -387,8 +392,9 @@ function Administration() {
   return h(React.Fragment, null,
     h("header", { className: "administration-header" },
       h("div", null, h("span", { className: "eyebrow" }, "OWNER ADMINISTRATION"), h("h1", { id: "admin-title" }, "Updates")),
-      h("div", { className: "administration-tools" }, h("button", { id: "refresh-status", type: "button", className: "btn btn-sm", disabled: (display.activity === "busy"),
-        onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }), "Refresh status"), h(Appearance, appearance), h("a", { className: "btn btn-sm", href: workspaceHref }, h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), "Back to workspace"))),
+      h("div", { className: "administration-tools" }, h(Button, { id: "refresh-status", type: "button", size: "xs", variant: "default", disabled: (display.activity === "busy"),
+        leftSection: h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }),
+        onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, "Refresh status"), h(Appearance, appearance), h("a", { className: "btn btn-sm", href: workspaceHref }, h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), "Back to workspace"))),
     h("p", { id: "update-status", className: `alert alert-soft administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`, role: "status", "aria-live": "polite" }, display.status.message),
     h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h("a", { id: "sign-in-link", className: "btn btn-primary", href: login }, "Sign in with Discord")),
     h("div", { id: "updates", className: display.access === "allowed" ? "" : "hidden" },

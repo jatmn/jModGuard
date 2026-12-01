@@ -13,6 +13,7 @@ import path from 'node:path';
 
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
 import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext } from '../tools/webui/node_modules/react/index.js';
+import * as mantine from '../tools/webui/mantine.js';
 
 
 // Node's WebSocket dispatches with the global Event; keep Node's before jsdom replaces it.
@@ -139,7 +140,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
       Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
     } },
     React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, createRoot, flushSync,
-    Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea,
+    Dialog, DialogPanel, Field, Label, HeadlessInput, HeadlessSelect, HeadlessTextarea, ...mantine,
     fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
     setTimeout: timerApi.setTimeout, clearTimeout: timerApi.clearTimeout,
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
@@ -153,7 +154,9 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   const fixtureContent = document.querySelector('#content');
   function mount(Component, props) {
     const container = document.createElement('div'); container.className = 'test-panel'; fixtureContent.append(container);
-    createRoot(container).render(React.createElement(Component, props));
+    const Theme = vm.runInContext('WebuiTheme', context);
+    createRoot(container).render(React.createElement(Theme, {scheme: document.documentElement.dataset.theme || 'light'},
+      React.createElement(Component, props)));
     return container;
   }
   for (const name of ['tabActions','tabBans','tabKnownBadImages','tabKnownSpam','tabMembers','tabCases','tabTemplates','tabLogChannels','tabDashboard','tabAnalytics','tabSettings','TabOwnerServers','TabDeletions','TabOwnerDeletions']) {
@@ -1310,8 +1313,7 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   assert.equal(kpi(panel, 'Net growth').querySelector('.an-delta').textContent, '+5');
   assert.equal(kpi(panel, 'Warnings').getAttribute('aria-label'), 'Warnings: 3, up 1 vs previous 30 days');
   assert(kpi(panel, 'Joins').querySelector('svg.an-spark[aria-hidden="true"]'), 'each metric tile carries a sparkline');
-  // Several charts at once, no metric toggle.
-  assert.equal(panel.querySelector('.trend-picker'), null);
+  // The default chart compares all enforcement metrics.
   const charts = [...panel.querySelectorAll('svg[role="img"]')];
   assert.equal(charts.length, 3);
   assert.match(charts[0].getAttribute('aria-label'), /^Daily enforcement from .+: Warnings 3, Bans 1, Spam hits 5, Mod actions 2, Timeouts 1\. Use arrow keys/);
@@ -1324,6 +1326,14 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   assert.deepEqual([...ranks[0].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Spam filter', 'attachment_flood']);
   assert.deepEqual([...ranks[1].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Ban']);
   assert.deepEqual([...ranks[2].querySelectorAll('.an-rank-label')].map((n) => n.textContent), ['Moderator One', 'User 9007199254740993']);
+  const metric = panel.querySelector('select[aria-label="Enforcement metric"]');
+  metric.value = 'bans';
+  await fire(metric, 'change');
+  assert.match(charts[0].getAttribute('aria-label'), /^Daily enforcement from .+: Bans 1\. Use arrow keys/);
+  assert.equal(pending.length, 1, 'changing visible metrics needs no API request');
+  metric.value = 'all';
+  await fire(metric, 'change');
+  assert.match(charts[0].getAttribute('aria-label'), /Warnings 3, Bans 1/);
 });
 
 test('analytics range switching fetches each range once and reuses loaded ranges until they expire', async () => {
@@ -5196,8 +5206,12 @@ const analyticsLayoutProbe = `(async () => {
   await frame();
   const rect = element => { const { top, bottom, left, right, width, height } = element.getBoundingClientRect(); return { top, bottom, left, right, width, height }; };
   const values = [...document.querySelectorAll('.an-kpi-value')];
+  const metric = document.querySelector('select[aria-label="Enforcement metric"]');
+  metric.focus({ preventScroll: true });
+  const metricStyle = getComputedStyle(metric);
   return JSON.stringify({
     theme: document.documentElement.dataset.theme, viewport: innerHeight, width: innerWidth,
+    metricControl: { height: rect(metric).height, outline: metricStyle.outlineStyle, outlineWidth: parseFloat(metricStyle.outlineWidth) },
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     header: rect(document.querySelector('.page-header')),
     kpis: rect(document.querySelector('.an-kpis')),
@@ -5240,6 +5254,9 @@ test('analytics dashboard shows enforcement and membership above the fold in bot
       const { result } = await browser.send('script.evaluate', { expression: analyticsLayoutProbe, target: { context: browser.context }, awaitPromise: true });
       const m = JSON.parse(result.value);
       assert.equal(m.theme, theme, name);
+      assert.ok(m.metricControl.height >= 24, `${name}: metric selector has a 24px target`);
+      assert.equal(m.metricControl.outline, 'solid', `${name}: the metric selector has visible focus`);
+      assert.ok(m.metricControl.outlineWidth >= 2, `${name}: 2px focus ring`);
       bars.add(m.bar);
       assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page scroll (${m.pageOverflow}px)`);
       assert.deepEqual(m.wrapped, [], `${name}: KPI numbers stay on one line`);
@@ -6555,12 +6572,12 @@ test('unauthenticated log-channel mutation returns to login', async () => {
 
 test('rule badges separate status from heading and preserve distinct semantic variants', () => {
   const { app } = harness();
-  for (const [enabled, dry_run, variant] of [[true, false, 'badge-success'], [true, true, 'badge-warning'], [false, false, 'badge-error']]) {
+  for (const [enabled, dry_run, variant] of [[true, false, 'rule-badge-on'], [true, true, 'rule-badge-dry'], [false, false, 'rule-badge-off']]) {
     const card = app.ruleCard({ name: 'Mention spam', rule_id: 'mention_spam', global: {}, guild_override: {}, effective: { enabled, dry_run } });
     assert.equal(textOf(findNode(card, n => n.localName === 'h3')), 'Mention spam');
     const badge = findNode(card, n => String(n.className).split(/\s+/).includes(variant));
     assert.ok(badge, variant);
-    assert.doesNotMatch(badge.className, /badge-ghost/);
+    assert.equal(badge.getAttribute('data-variant'), 'outline');
     assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('scope-tag')));
     assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('override-tag')));
   }
@@ -7949,12 +7966,14 @@ test('appearance retains the session choice across startup and workspace when st
   picker.value = 'dark';
   await fire(picker, 'change');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
   h.app.state.config = {templates: []};
   h.app.navigate('templates');
   await settle();
   assert.equal(picker.isConnected, false);
   assert.equal(h.document.querySelector('select[aria-label="Appearance"]').value, 'dark');
   assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
 });
 
 test('custom rule rename updates the card heading after save without reloading', async () => {

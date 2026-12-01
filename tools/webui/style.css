@@ -25,4 +25,13 @@
 @import "daisyui/components/button.css";
 @import "daisyui/components/hero.css";
 @import "daisyui/components/menu.css";
+@import "@mantine/core/styles/default-css-variables.layer.css";
+@import "@mantine/core/styles/global.layer.css";
+@import "@mantine/core/styles/Badge.layer.css";
+@import "@mantine/core/styles/Button.layer.css";
+@import "@mantine/core/styles/Combobox.layer.css";
+@import "@mantine/core/styles/Input.layer.css";
+@import "@mantine/core/styles/Paper.layer.css";
+@import "@mantine/core/styles/Progress.layer.css";
+@import "@mantine/core/styles/UnstyledButton.layer.css";
 @import "../../frontend/style.css";
