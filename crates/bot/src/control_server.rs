@@ -88,8 +88,8 @@ fn evict_and_insert(
     request_id: String,
     actor_user_id: i64,
     state: ReplyState,
+    now: Instant,
 ) {
-    let now = Instant::now();
     evict_results(guard, now);
     guard.insert(
         request_id,
@@ -113,7 +113,12 @@ fn is_not_the_writer(reply: &ControlReply) -> bool {
     matches!(reply, ControlReply::Failed { message, .. } if message == control::NOT_THE_WRITER || message == control::RECOVERY_IN_PROGRESS)
 }
 
-fn remember(results: &Results, request_id: &str, reply: &ControlReply) {
+fn remember(
+    results: &Results,
+    request_id: &str,
+    reply: &ControlReply,
+    now: impl FnOnce() -> Instant,
+) {
     let mut guard = results
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -130,6 +135,7 @@ fn remember(results: &Results, request_id: &str, reply: &ControlReply) {
         request_id.to_owned(),
         actor_user_id,
         ReplyState::Ready(reply.clone()),
+        now(),
     );
 }
 
@@ -159,16 +165,21 @@ pub fn spawn(app: Arc<BotState>) -> anyhow::Result<Option<std::net::SocketAddr>>
     spawn_listener(
         app,
         #[cfg(test)]
-        None,
-        #[cfg(test)]
-        None,
+        ListenerTestHooks::default(),
     )
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ListenerTestHooks {
+    completion: Option<tokio::sync::oneshot::Sender<String>>,
+    waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
+    wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 fn spawn_listener(
     app: Arc<BotState>,
-    #[cfg(test)] mut completion: Option<tokio::sync::oneshot::Sender<String>>,
-    #[cfg(test)] mut waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)] mut hooks: ListenerTestHooks,
 ) -> anyhow::Result<Option<std::net::SocketAddr>> {
     let key = match control::load_writer_key(app.cfg.bot.control_secret.as_str()) {
         Ok(key) => key,
@@ -203,17 +214,24 @@ fn spawn_listener(
     let worker = Arc::clone(&app);
     let worker_results = Arc::clone(&results);
     tokio::spawn(async move {
+        let now_ms = || {
+            #[cfg(test)]
+            if let Some(clock) = &hooks.wall_time_ms {
+                return clock.load(Ordering::SeqCst);
+            }
+            control::now_ms()
+        };
         while let Some(job) = rx.recv().await {
             while worker.activation.moderation_depth() > 0 && worker.activation.may_record() {
                 #[cfg(test)]
-                if let Some(waiting) = waiting_for_moderation.take() {
+                if let Some(waiting) = hooks.waiting_for_moderation.take() {
                     let _ = waiting.send(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let reply = if !worker.activation.may_record() {
                 not_the_writer()
-            } else if control::now_ms() > job.expires_ms {
+            } else if now_ms() > job.expires_ms {
                 ControlReply::Failed {
                     code: Some("save_expired".into()),
                     message: "request expired".into(),
@@ -222,7 +240,7 @@ fn spawn_listener(
                 let decision = authorize_write(&worker, &job).await;
                 if !worker.activation.may_record() {
                     not_the_writer()
-                } else if control::now_ms() > job.expires_ms {
+                } else if now_ms() > job.expires_ms {
                     ControlReply::Failed {
                         code: Some("save_expired".into()),
                         message: "request expired".into(),
@@ -245,10 +263,10 @@ fn spawn_listener(
                     }
                 }
             };
-            remember(&worker_results, &job.request_id, &reply);
+            remember(&worker_results, &job.request_id, &reply, Instant::now);
             let _ = job.reply.send(reply);
             #[cfg(test)]
-            if let Some(completion) = completion.take() {
+            if let Some(completion) = hooks.completion.take() {
                 let _ = completion.send(job.request_id);
             }
         }
@@ -441,6 +459,7 @@ fn handle(
                 request_id.clone(),
                 actor_user_id,
                 ReplyState::Pending,
+                Instant::now(),
             ),
         }
     }
@@ -511,10 +530,10 @@ mod tests {
         assert!(matches!(reply, ControlReply::Saved { .. }));
     }
 
-    #[test]
-    fn old_ready_result_is_evicted_and_a_pending_entry_is_kept() {
+    #[tokio::test(start_paused = true)]
+    async fn old_ready_result_is_evicted_and_a_pending_entry_is_kept() {
         let results = Arc::new(Mutex::new(HashMap::new()));
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         {
             let mut guard = results.lock().unwrap();
             guard.insert(
@@ -544,6 +563,7 @@ mod tests {
             &ControlReply::Unchanged {
                 body: serde_json::Value::Null,
             },
+            || now,
         );
         let guard = results.lock().unwrap();
         assert!(
@@ -562,7 +582,6 @@ mod tests {
 
         let mut guard = results.lock().unwrap();
         guard.clear();
-        let now = Instant::now();
         for index in 0..RESULT_CAP - 1 {
             guard.insert(
                 format!("pending-{index}"),
@@ -586,6 +605,7 @@ mod tests {
             "newest-ready".into(),
             1,
             ReplyState::Ready(ControlReply::Busy),
+            now,
         );
         assert_eq!(guard.len(), RESULT_CAP);
         assert!(!guard.contains_key("oldest-ready"));
@@ -675,11 +695,19 @@ mod tests {
     async fn submit_during_moderation(
         bot: &Arc<BotState>,
         frame: Vec<u8>,
+        wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
     ) -> tokio::task::JoinHandle<ControlReply> {
         let (waiting, admitted) = tokio::sync::oneshot::channel();
-        let bound = spawn_listener(Arc::clone(bot), None, Some(waiting))
-            .unwrap()
-            .unwrap();
+        let bound = spawn_listener(
+            Arc::clone(bot),
+            ListenerTestHooks {
+                waiting_for_moderation: Some(waiting),
+                wall_time_ms,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
         let mut pending = tokio::task::spawn_blocking(move || submit(bound, frame));
         tokio::select! {
             signal = admitted => signal.expect("worker dropped the moderation wait signal"),
@@ -1893,7 +1921,7 @@ mod tests {
             destination: scope(&destination),
             sections: vec!["settings".into()],
         };
-        let pending = submit_during_moderation(&bot, seal(&op, 7)).await;
+        let pending = submit_during_moderation(&bot, seal(&op, 7), None).await;
         source_allowed.store(false, Ordering::SeqCst);
         drop(hold);
         let reply = pending.await.unwrap();
@@ -1964,7 +1992,7 @@ mod tests {
                 open_case: true,
             },
         };
-        let pending = submit_during_moderation(&bot, seal(&op, 7)).await;
+        let pending = submit_during_moderation(&bot, seal(&op, 7), None).await;
         source_allowed.store(false, Ordering::SeqCst);
         drop(hold);
         let reply = pending.await.unwrap();
@@ -1986,17 +2014,14 @@ mod tests {
                 permissions: 1 << 5,
             })
         });
-        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let hold = bot.activation.hold_rule();
-        let frame = control::seal_with_expiry(
-            &key(),
-            &patch(&enrollment, "!late"),
-            7,
-            control::now_ms().saturating_add(250),
-        )
-        .unwrap();
-        let pending = tokio::task::spawn_blocking(move || submit(bound, frame));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let admitted_at = control::now_ms();
+        let expires_at = admitted_at + control::CONTROL_REQUEST_LIFETIME_MS;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(admitted_at));
+        let frame =
+            control::seal_with_expiry(&key(), &patch(&enrollment, "!late"), 7, expires_at).unwrap();
+        let pending = submit_during_moderation(&bot, frame, Some(Arc::clone(&clock))).await;
+        clock.store(expires_at + 1, Ordering::SeqCst);
         drop(hold);
         let reply = pending.await.unwrap();
         assert_eq!(failure_message(&reply), "request expired");
@@ -2041,7 +2066,8 @@ mod tests {
             .unwrap();
         allow_actor(&bot);
         let hold = bot.activation.hold_rule();
-        let pending = submit_during_moderation(&bot, seal(&patch(&enrollment, "!queued"), 7)).await;
+        let pending =
+            submit_during_moderation(&bot, seal(&patch(&enrollment, "!queued"), 7), None).await;
         bot.activation.note_lease_lost();
         drop(hold);
         let reply = pending.await.unwrap();
@@ -2062,9 +2088,15 @@ mod tests {
             .unwrap();
         allow_actor(&bot);
         let (completion, completed) = tokio::sync::oneshot::channel();
-        let bound = spawn_listener(Arc::clone(&bot), Some(completion), None)
-            .unwrap()
-            .unwrap();
+        let bound = spawn_listener(
+            Arc::clone(&bot),
+            ListenerTestHooks {
+                completion: Some(completion),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
         let hold = bot.activation.hold_rule();
         let scope = scope(&enrollment);
         let op = db::ControlOp::AddBadword {
@@ -2319,15 +2351,25 @@ mod tests {
             rand::random::<u128>()
         ));
         let database = db::Db::open(&path, 2).unwrap();
-        crate::recovery::queue(&database, &["mark-api"])
-            .await
-            .unwrap();
         let mut cfg = BotProcessConfig::default();
         cfg.db.path = path.clone();
         cfg.bot.control_bind = "127.0.0.1:0".into();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let bot = BotState::new(cfg, database).unwrap();
-        crate::recovery::arm_pending_pause();
+        let (paused, resume) = bot.activation.pause_next_recovery_read();
+        // An unrelated recovery can read its empty queue while this pause is armed.
+        let other = crate::activation::Activation::new();
+        other.mark_lock_held(true);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::recovery::run(&bot.db, &other),
+        )
+        .await
+        .expect("an unrelated activation must not consume the pause")
+        .unwrap();
+        crate::recovery::queue(&bot.db, &["mark-api"])
+            .await
+            .unwrap();
         assert!(
             crate::activation::claim_writer_lease(
                 &"x".repeat(32),
@@ -2338,12 +2380,10 @@ mod tests {
             .await
             .unwrap()
         );
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::recovery::pending_pause_entered(),
-        )
-        .await
-        .expect("recovery did not reach its first read");
+        tokio::time::timeout(Duration::from_secs(2), paused)
+            .await
+            .expect("recovery did not reach its first read")
+            .unwrap();
         let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
             .await
             .unwrap();
@@ -2358,18 +2398,18 @@ mod tests {
         };
         let refused = submit(bound, seal(&op, 7));
         assert_eq!(failure_message(&refused), "recovery in progress");
-        crate::recovery::release_pending_pause();
-        let finished = std::time::Instant::now();
-        while !crate::recovery::step_done(&bot.db, "mark-api")
-            .await
-            .unwrap()
-        {
-            assert!(
-                finished.elapsed() < Duration::from_secs(2),
-                "recovery did not finish after the read was released"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        resume.send(()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            bot.activation.wait_for_recovery_finish(),
+        )
+        .await
+        .expect("recovery did not finish after the read was released");
+        assert!(
+            crate::recovery::step_done(&bot.db, "mark-api")
+                .await
+                .unwrap()
+        );
         drop(bot);
         cleanup(&path);
     }
@@ -2402,12 +2442,11 @@ mod tests {
             &unknown,
         )
         .unwrap();
-        let started = std::time::Instant::now();
-        let reply = submit(bound, frame);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "a lookup must not wait behind moderation"
-        );
+        let lookup = tokio::task::spawn_blocking(move || submit(bound, frame));
+        let reply = tokio::time::timeout(Duration::from_secs(1), lookup)
+            .await
+            .expect("a lookup must not wait behind moderation")
+            .unwrap();
         assert_eq!(failure_message(&reply), control::OUTCOME_UNKNOWN);
         assert!(
             db::list_badwords(&bot.db, enrollment.guild_id)

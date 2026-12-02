@@ -81,6 +81,12 @@ enum IntakeState {
     Draining,
 }
 
+#[cfg(test)]
+struct RecoveryReadPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 pub struct Activation {
     instance: String,
     authority: Mutex<WriterAuthority>,
@@ -94,6 +100,10 @@ pub struct Activation {
     in_flight: std::sync::atomic::AtomicUsize,
     moderation_depth: std::sync::atomic::AtomicUsize,
     recovery: AtomicU8,
+    #[cfg(test)]
+    recovery_finished: tokio::sync::Notify,
+    #[cfg(test)]
+    recovery_read_pause: Mutex<Option<RecoveryReadPause>>,
     exit_hook: fn(i32),
     #[cfg(test)]
     startup_delay: Mutex<Duration>,
@@ -161,6 +171,10 @@ impl Activation {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             moderation_depth: std::sync::atomic::AtomicUsize::new(0),
             recovery: AtomicU8::new(RecoveryState::Idle as u8),
+            #[cfg(test)]
+            recovery_finished: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            recovery_read_pause: Mutex::new(None),
             #[cfg(not(test))]
             exit_hook: |code| std::process::exit(code),
             #[cfg(test)]
@@ -199,6 +213,45 @@ impl Activation {
             RecoveryState::Idle
         };
         self.recovery.store(state as u8, Ordering::Release);
+        #[cfg(test)]
+        if !active {
+            self.recovery_finished.notify_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_recovery_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        *self.recovery_read_pause.lock().unwrap() = Some(RecoveryReadPause { entered, release });
+        (paused, resume)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_recovery_read_release(&self) {
+        let pause = self.recovery_read_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_recovery_finish(&self) {
+        loop {
+            let finished = self.recovery_finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            if !self.recovery_in_progress() {
+                return;
+            }
+            finished.await;
+        }
     }
 
     #[cfg(test)]

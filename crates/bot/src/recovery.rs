@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PENDING_KEY: &str = "maintenance_recovery_pending";
 
@@ -17,15 +17,6 @@ static FAIL_STEPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static FAIL_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
-static HOLD_PENDING: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static PENDING_ENTERED: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
-/// Wakes waiters after `PENDING_ENTERED` or `RELEASE_PENDING` is set.
-#[cfg(test)]
-static PENDING_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-#[cfg(test)]
 static BEFORE_COMMIT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
 
@@ -33,47 +24,6 @@ static BEFORE_COMMIT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
 pub(crate) fn recovery_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-#[cfg(test)]
-pub(crate) fn arm_pending_pause() {
-    RELEASE_PENDING.store(false, Ordering::Release);
-    PENDING_ENTERED.store(false, Ordering::Release);
-    HOLD_PENDING.store(true, Ordering::Release);
-}
-
-#[cfg(test)]
-async fn wait_for_pending_flag(flag: &AtomicBool) {
-    loop {
-        let changed = PENDING_CHANGED.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if flag.load(Ordering::Acquire) {
-            return;
-        }
-        changed.await;
-    }
-}
-
-/// Resolves once the armed pending read has paused.
-#[cfg(test)]
-pub(crate) async fn pending_pause_entered() {
-    wait_for_pending_flag(&PENDING_ENTERED).await;
-}
-
-#[cfg(test)]
-pub(crate) fn release_pending_pause() {
-    RELEASE_PENDING.store(true, Ordering::Release);
-    PENDING_CHANGED.notify_waiters();
-}
-
-#[cfg(test)]
-async fn pause_pending_read() {
-    if HOLD_PENDING.swap(false, Ordering::AcqRel) {
-        PENDING_ENTERED.store(true, Ordering::Release);
-        PENDING_CHANGED.notify_waiters();
-        wait_for_pending_flag(&RELEASE_PENDING).await;
-    }
 }
 
 pub async fn queue(db: &Db, steps: &[&str]) -> Result<()> {
@@ -90,7 +40,6 @@ pub async fn queue(db: &Db, steps: &[&str]) -> Result<()> {
 pub async fn pending(db: &Db) -> Result<Vec<String>> {
     #[cfg(test)]
     {
-        pause_pending_read().await;
         if FAIL_PENDING_READS.load(Ordering::Acquire) > 0 {
             FAIL_PENDING_READS.fetch_sub(1, Ordering::AcqRel);
             anyhow::bail!("injected pending read failure");
@@ -182,6 +131,8 @@ pub async fn run(db: &Db, activation: &Arc<Activation>) -> Result<()> {
         if !activation.may_record() {
             return Ok(());
         }
+        #[cfg(test)]
+        activation.wait_for_recovery_read_release().await;
         let steps = match pending(db).await {
             Ok(steps) => steps,
             Err(error) => {
