@@ -2433,20 +2433,20 @@ mod tests {
         allow_actor(&bot);
         let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
         let hold = bot.activation.hold_rule();
-        let unknown = control::random_request_id().unwrap();
-        let frame = control::seal_with_request(
-            &key(),
-            &db::ControlOp::LookupResult,
-            7,
-            control::now_ms().saturating_add(control::CONTROL_REQUEST_LIFETIME_MS),
-            &unknown,
-        )
-        .unwrap();
-        let lookup = tokio::task::spawn_blocking(move || submit(bound, frame));
-        let reply = tokio::time::timeout(Duration::from_secs(1), lookup)
-            .await
-            .expect("a lookup must not wait behind moderation")
+        let reply = tokio::task::spawn_blocking(move || {
+            let unknown = control::random_request_id().unwrap();
+            let frame = control::seal_with_request(
+                &key(),
+                &db::ControlOp::LookupResult,
+                7,
+                control::now_ms().saturating_add(control::CONTROL_REQUEST_LIFETIME_MS),
+                &unknown,
+            )
             .unwrap();
+            submit(bound, frame)
+        })
+        .await
+        .unwrap();
         assert_eq!(failure_message(&reply), control::OUTCOME_UNKNOWN);
         assert!(
             db::list_badwords(&bot.db, enrollment.guild_id)

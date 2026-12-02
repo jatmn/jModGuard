@@ -1430,9 +1430,10 @@ function DatabaseUsage() {
   }, []);
   const snapshot = view.snapshot;
   const databases = snapshot?.databases ?? [];
+  // Keep chart-page on chart roots for embedded clients still using the previous stylesheet.
   return h(
     "div",
-    { className: "contents database-usage-page" },
+    { className: "contents chart-page database-usage-page" },
     pageHeader(
       "Database Usage",
       snapshot ? `Response ${usageAge(snapshot.generated_at) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
@@ -1802,7 +1803,7 @@ function PlatformAnalytics() {
   const memberNote = [memberWarning || memberStatus, fleetWarning].filter(Boolean).join(" ");
   return h(
     "div",
-    { className: "contents analytics-page platform-page" },
+    { className: "contents chart-page analytics-page platform-page" },
     pageHeader(
       "Platform analytics",
       `All servers · last ${rangeLabel} (UTC)`,
@@ -2522,7 +2523,7 @@ function BotResources() {
     h("tr", { key: name }, h("th", { scope: "row" }, label), ...[botHistory, apiHistory].map((history, i) => h("td", { key: i }, resourceValue(format(rangeRate(history, name))))));
   return h(
     "div",
-    { className: "contents analytics-page resources-page" },
+    { className: "contents chart-page analytics-page resources-page" },
     pageHeader(
       "Bot Resources",
       snapshot ? `Bot and API · ${rangeLabel} (UTC) · response ${formatDuration(Math.max(0, Date.now() - snapshot.generated_at_ms)) ?? "just now"} old` : "Bot and API",
@@ -4685,7 +4686,7 @@ function tabAnalytics() {
   });
   return h(
     "div",
-    { className: "contents analytics-page" },
+    { className: "contents chart-page analytics-page" },
     pageHeader(
       "Analytics",
       g ? `${g.name} · last ${rangeLabel} (UTC)` : `Last ${rangeLabel} (UTC)`,
