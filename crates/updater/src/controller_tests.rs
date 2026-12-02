@@ -190,8 +190,9 @@ fn main() {
             } else {
                 event("exit-partial");
                 let incomplete_start = std::time::Instant::now();
+                let wait_for_complete = std::env::var_os("JMODGUARD_TEST_WAIT_FOR_EXIT_CODE").is_some();
                 while !STOP.load(Ordering::SeqCst)
-                    && incomplete_start.elapsed() < std::time::Duration::from_millis(200)
+                    && (wait_for_complete || incomplete_start.elapsed() < std::time::Duration::from_millis(200))
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     match std::fs::read_to_string(root.join(format!("exit-code-{name}"))) {
@@ -5606,71 +5607,39 @@ async fn exit_code_child_retries_empty_and_partial_records() {
     let ready = root.join("ready");
     let events = root.join("events");
 
-    async fn spawn_child(binary: &Path, ready: &Path) -> tokio::process::Child {
-        use std::process::Stdio;
-        Command::new(binary)
-            .env("JMODGUARD_READY_FILE", ready)
-            .stderr(Stdio::piped())
+    for incomplete in ["", "7"] {
+        tokio::fs::write(&exit, incomplete).await.unwrap();
+        let mut child = Command::new(&binary)
+            .env("JMODGUARD_READY_FILE", &ready)
+            .env("JMODGUARD_TEST_WAIT_FOR_EXIT_CODE", "1")
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .unwrap()
-    }
-
-    async fn stderr_has_parse_error(child: &mut tokio::process::Child) -> bool {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_end(&mut buf).await;
-        }
-        String::from_utf8_lossy(&buf).contains("ParseIntError")
-    }
-
-    tokio::fs::write(&exit, "").await.unwrap();
-    let mut child = spawn_child(&binary, &ready).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(child.try_wait().unwrap().is_none());
-    child.kill().await.unwrap();
-    let _ = child.wait().await;
-    assert!(!stderr_has_parse_error(&mut child).await);
-
-    let _ = tokio::fs::remove_file(&events).await;
-    tokio::fs::write(&exit, "7").await.unwrap();
-    let hold = root.join("hold-exit-record-ready");
-    tokio::fs::write(&hold, "hold").await.unwrap();
-    let mut child = spawn_child(&binary, &ready).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Ok(text) = tokio::fs::read_to_string(&events).await
-                && text.lines().any(|line| line == "exit-record.exit-partial")
-            {
-                break;
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                assert!(child.try_wait().unwrap().is_none(), "{incomplete:?}");
+                if let Ok(text) = tokio::fs::read_to_string(&events).await
+                    && text.lines().any(|line| line == "exit-record.exit-partial")
+                {
+                    break;
+                }
+                poll.tick().await;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("fixture never observed the partial exit record");
-    assert!(child.try_wait().unwrap().is_none());
-    publish_exit_code_sync(&exit, 78);
-    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        })
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status.code(), Some(78));
-    assert!(!stderr_has_parse_error(&mut child).await);
-    let _ = tokio::fs::remove_file(&hold).await;
-
-    for _ in 0..40 {
-        tokio::fs::write(&exit, "").await.unwrap();
-        let mut child = spawn_child(&binary, &ready).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        .expect("fixture never observed the incomplete exit record");
         publish_exit_code_sync(&exit, 78);
-        let status = child.wait().await.unwrap();
-        assert_eq!(status.code(), Some(78));
-        assert!(!stderr_has_parse_error(&mut child).await);
-        let _ = tokio::fs::remove_file(&exit).await;
-        let _ = tokio::fs::remove_file(&ready).await;
-        let _ = tokio::fs::remove_file(&events).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
+            .await
+            .expect("fixture did not consume the complete exit record")
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(78), "{incomplete:?}: {stderr}");
+        assert!(!stderr.contains("ParseIntError"), "{stderr}");
+        assert!(!ready.exists(), "fixture signaled readiness before exit");
+        tokio::fs::remove_file(&events).await.unwrap();
     }
 
     tokio::fs::remove_dir_all(&root).await.unwrap();

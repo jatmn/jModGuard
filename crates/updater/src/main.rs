@@ -3778,26 +3778,44 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn launcher_rejects_ready_late_reply() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let result =
-            renew_launcher_fence_promptly(Instant::now() + Duration::from_millis(100), || async {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(150));
-                Ok(true)
-            })
-            .await;
-        assert!(result.is_err(), "late success must never count");
+        let (release, reply) = tokio::sync::oneshot::channel();
+        let mut reply = Some(reply);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let mut renewal =
+            std::pin::pin!(renew_launcher_fence_promptly(deadline.into_std(), || {
+                let reply = reply.take().expect("one renewal attempt");
+                async {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(reply.await.unwrap())
+                }
+            }));
+        assert!(
+            poll_fn(|cx| Poll::Ready(renewal.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        tokio::time::advance(Duration::from_millis(150)).await;
+        release.send(true).unwrap();
+        let error = renewal.await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "launcher fence renewal completed too late"
+        );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_launcher_error_retries_and_extends_the_fence() {
         let path =
             std::env::temp_dir().join(format!("launcher_slow_{:032x}.db", rand::random::<u128>()));
         let db = Db::open(&path, 2).unwrap();
-        let control = UpdateControl::from_application(&db);
+        let control = paused_launcher_control(&db);
         control.arm_launcher_fence(&"a".repeat(32));
         assert!(control.renew_launcher_fence().await.unwrap());
         let before = control.launcher_fence_deadline().unwrap();
@@ -3811,9 +3829,23 @@ mod tests {
             })
             .unwrap()
         };
+        // Give the persisted lease a shorter but still live horizon so a
+        // renewal advances it even when both SQL writes occur in one wall-clock tick.
+        let expires = |row: &str| row.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap();
         let before_row = read_fence();
+        let short_expiry = expires(&before_row) - 5_000;
+        let (owner, _) = before_row.rsplit_once(' ').unwrap();
+        let shorter = format!("{owner} {short_expiry}");
+        db.with_conn_sync(move |conn| {
+            conn.execute_bounded(
+                "UPDATE meta SET value=?1 WHERE key='launcher_lease'",
+                [shorter],
+                4096,
+            )
+        })
+        .unwrap();
         let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let began = Instant::now();
+        let began = tokio::time::Instant::now();
         let result = renew_launcher_fence_promptly(before, || async {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3829,9 +3861,8 @@ mod tests {
         );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(control.launcher_fence_deadline().unwrap() > before);
-        let expires = |row: &str| row.rsplit_once(' ').unwrap().1.parse::<i64>().unwrap();
         assert!(
-            expires(&read_fence()) > expires(&before_row),
+            expires(&read_fence()) > short_expiry,
             "fence renewed durably"
         );
         assert!(began.elapsed() >= Duration::from_secs(3));
