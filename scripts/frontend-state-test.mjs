@@ -5041,12 +5041,13 @@ const densityProbe = `(async () => {
   for (let i = 0; i < 200 && !document.querySelector('.dashboard-stats'); i++) await wait();
   for (let i = 0; i < 200 && /Loading/.test(document.querySelector('.dashboard-stats').textContent); i++) await wait();
   await frame();
-  const rect = element => { const { top, bottom, width, height } = element.getBoundingClientRect(); return { top, bottom, width, height }; };
+  const rect = element => { const { left, top, bottom, width, height } = element.getBoundingClientRect(); return { left, top, bottom, width, height }; };
   const statBoxes = [...document.querySelectorAll('.dashboard-stats .stat')].map(rect);
   const lastStatTop = Math.max(...statBoxes.map(stat => stat.top));
   const result = { theme: document.documentElement.dataset.theme, viewport: innerHeight, scrollY,
     bodyFont: parseFloat(getComputedStyle(document.body).fontSize),
     statFont: parseFloat(getComputedStyle(document.querySelector('.stat-value')).fontSize),
+    workspace: rect(document.querySelector('.workspace')), content: rect(document.querySelector('#content')),
     stats: rect(document.querySelector('.dashboard-stats')), header: rect(document.querySelector('.page-header')),
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
     lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
@@ -5100,6 +5101,10 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
       const { result } = await browser.send('script.evaluate', { expression: densityProbe, target: { context: browser.context }, awaitPromise: true });
       const m = JSON.parse(result.value);
+      const expectedWidth = Math.min(m.workspace.width, 1440);
+      assert.equal(m.content.width, expectedWidth, `${name}: workspace content width`);
+      const expectedLeft = m.workspace.left + (m.workspace.width - expectedWidth) / 2;
+      assert.ok(Math.abs(m.content.left - expectedLeft) < 1, `${name}: workspace content is centered`);
       assert.equal(m.theme, theme, name);
       assert.ok(m.gettingStarted, `${name}: incomplete setup shows Getting started`);
       assert.equal(m.bodyFont, 14, `${name}: body text`);
@@ -6611,7 +6616,6 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.match(css, /\[data-theme="dark"\][\s\S]*--accent:\s*#8bc1ff/);
   assert.match(css, /#main-view\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.sidebar\s*\{[^}]*overflow:\s*visible/);
-  assert.match(css, /#content\s*\{[^}]*max-width:\s*none/);
   assert.doesNotMatch(css, /\.sidebar\s*\{[^}]*position:\s*fixed/);
   assert.doesNotMatch(css, /\.hero\s*\{[^}]*display:\s*block/);
   assert.doesNotMatch(css, /\.hero\s*\{[^}]*background:/);

@@ -4652,8 +4652,8 @@ mod tests {
         assert!(gaps.snapshot(42).is_empty());
     }
 
-    #[test]
-    fn gateway_case_suppressions_are_scoped_consumed_and_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn gateway_case_suppressions_are_scoped_consumed_and_bounded() {
         let mut suppressions = GatewayCaseSuppressions::default();
         suppressions.insert(GatewayCaseAction::Ban, 10, 20, None);
         assert!(!suppressions.remove(GatewayCaseAction::Unban, 10, 20));
@@ -4667,7 +4667,7 @@ mod tests {
                 guild: 30,
                 user: 40,
                 operation_id: None,
-                expires: Instant::now() - Duration::from_secs(1),
+                expires: tokio::time::Instant::now().into_std() - Duration::from_secs(1),
                 released: Arc::new(SuppressionRelease::default()),
             },
         );
@@ -4891,14 +4891,8 @@ mod tests {
 
     #[test]
     fn poll_config_version_invalidates_after_cross_process_write() {
-        let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_poll_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("jmodguard_poll_{:032x}.db", rand::random::<u128>()));
         let bot_db = Db::open_with(DbOpenOptions {
             read_only: false,
             path: tmp.clone(),
@@ -4944,12 +4938,8 @@ mod tests {
         // Regression: old u64::MAX "first observation" skip left a warm cache
         // stale when a cross-process write landed before the first successful poll.
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_poll_warm_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_poll_warm_{:032x}.db",
+            rand::random::<u128>()
         ));
         let bot_db = Db::open_with(DbOpenOptions {
             read_only: false,
@@ -5007,12 +4997,8 @@ mod tests {
     #[test]
     fn revision_token_detects_failover_aba_at_same_version() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_revision_aba_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_revision_aba_{:032x}.db",
+            rand::random::<u128>()
         ));
         let bot_db = Db::open_with(DbOpenOptions {
             read_only: false,
@@ -5086,12 +5072,8 @@ mod tests {
     #[test]
     fn slash_revision_forces_sync_when_counter_is_reused() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_slash_revision_aba_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_slash_revision_aba_{:032x}.db",
+            rand::random::<u128>()
         ));
         let db = Db::open_with(DbOpenOptions {
             read_only: false,
@@ -5127,12 +5109,8 @@ mod tests {
     #[test]
     fn pending_slash_registry_rebaselines_only_after_primary_confirmation() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_slash_pending_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_slash_pending_{:032x}.db",
+            rand::random::<u128>()
         ));
         let db = Db::open_with(DbOpenOptions {
             read_only: false,
@@ -5191,12 +5169,8 @@ mod tests {
     #[test]
     fn primary_rebaseline_rejects_snapshot_across_concurrent_local_write() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_rebaseline_generation_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_rebaseline_generation_{:032x}.db",
+            rand::random::<u128>()
         ));
         let db = Db::open_with(DbOpenOptions {
             read_only: false,
@@ -5250,12 +5224,8 @@ mod tests {
     #[test]
     fn slash_resync_retries_only_failures_and_defers_empty_cache() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_slash_plan_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_slash_plan_{:032x}.db",
+            rand::random::<u128>()
         ));
         let db = Db::open_with(DbOpenOptions {
             read_only: false,

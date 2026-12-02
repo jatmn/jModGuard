@@ -6099,14 +6099,30 @@ async fn guild_reads_reuse_the_snapshot_for_minutes_and_refresh_it_in_the_backgr
     // still get the cached answer at once, and share one background request.
     expire_auth_cache(&f.app, revalidating_age()).await;
     f.discord.guilds.lock().unwrap().clear();
-    let (a, b, c) = tokio::join!(
+    let refresh = Arc::new(GuildResponseGate::default());
+    f.discord
+        .guild_responses
+        .lock()
+        .unwrap()
+        .insert("Bearer fixture-token", Arc::clone(&refresh));
+    let (a, b, c, ()) = tokio::join!(
         f.request("GET", "/api/guilds/10/config", ""),
         f.request("POST", "/api/guilds/10/stats", ""),
         f.request("GET", "/api/guilds/10/config", ""),
+        async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                refresh.captured.notified(),
+            )
+            .await
+            .expect("background refresh requested the replacement guild list");
+        },
     );
     for (status, body) in [a, b, c] {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+    assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
+    refresh.release.notify_one();
     background_refreshes_finished(&f.app).await;
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
     assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), me_calls);
