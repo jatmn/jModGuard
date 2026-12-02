@@ -599,6 +599,29 @@ impl GuildDataStore {
         scope: GuildDataScope,
         observations: Vec<SnapshotObservation>,
     ) -> Result<Vec<SnapshotOutcome>> {
+        self.observe_snapshots_with_clock(scope, observations, write_time_ms)
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn observe_snapshot_at_for_test(
+        &self,
+        scope: GuildDataScope,
+        observation: SnapshotObservation,
+        now_ms: i64,
+    ) -> Result<SnapshotOutcome> {
+        Ok(self
+            .observe_snapshots_with_clock(scope, vec![observation], move || Ok(now_ms))
+            .await?
+            .remove(0))
+    }
+
+    async fn observe_snapshots_with_clock(
+        &self,
+        scope: GuildDataScope,
+        observations: Vec<SnapshotObservation>,
+        write_clock: impl Fn() -> Result<i64> + Send + Sync + 'static,
+    ) -> Result<Vec<SnapshotOutcome>> {
         anyhow::ensure!(
             observations.len() <= SNAPSHOT_CAPTURE_BATCH,
             SnapshotError::BatchLimit
@@ -610,7 +633,7 @@ impl GuildDataStore {
             let bytes = bound_fields(&mut observation.fields)?;
             prepared.push((observation, expires, bytes));
         }
-        self.observe_snapshot_batch(scope, prepared)
+        self.observe_snapshot_batch(scope, prepared, write_clock)
             .await?
             .ok_or_else(|| SnapshotError::BatchCapacity.into())
     }
@@ -619,6 +642,7 @@ impl GuildDataStore {
         &self,
         scope: GuildDataScope,
         batch: Vec<(SnapshotObservation, i64, usize)>,
+        write_clock: impl Fn() -> Result<i64> + Send + Sync + 'static,
     ) -> Result<Option<Vec<SnapshotOutcome>>> {
         self.refuse_fenced_guild_write(scope.guild_id()).await?;
         let expected = self.expected.clone();
@@ -633,7 +657,7 @@ impl GuildDataStore {
                 let mut stmt = tx.prepare("SELECT channel_id,message_id FROM guild_message_snapshots WHERE guild_id=?1 AND enrollment_id=?2 AND (channel_id,message_id) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?3))")?;
                 for row in stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),keys], |r| Ok((r.get::<i64>(0)?,r.get::<i64>(1)?)))? { seen.insert(row?); }
             }
-            let now = write_time_ms()?;
+            let now = write_clock()?;
             let reserve = growth_reserve(&tx)?;
             let mut values = Vec::new();
             let mut placeholders = Vec::new();

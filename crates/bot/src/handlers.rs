@@ -3338,21 +3338,17 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    fn bot_role_change_clears_remembered_discord_targets_for_guild() {
+    #[tokio::test(start_paused = true)]
+    async fn bot_role_change_clears_remembered_discord_targets_for_guild() {
         use crate::discord::DiscordRestTarget;
         use serenity::model::id::{RoleId, UserId};
-        use std::time::Instant;
 
         let path = std::env::temp_dir().join(format!(
-            "jmg-bot-role-clear-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmg-bot-role-clear-{:032x}",
+            rand::random::<u128>()
         ));
         let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let guild = 42_u64;
         let channel = DiscordRestTarget::GuildChannel { guild, channel: 99 };
         app.remembered_discord_targets
@@ -3370,21 +3366,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 
-    #[test]
-    fn subject_role_change_clears_remembered_kick_ban_and_timeout_only() {
+    #[tokio::test(start_paused = true)]
+    async fn subject_role_change_clears_remembered_kick_ban_and_timeout_only() {
         use crate::discord::{AutomodRestAction, DiscordRestTarget};
         use serenity::model::id::RoleId;
-        use std::time::Instant;
 
         let path = std::env::temp_dir().join(format!(
-            "jmg-subject-role-clear-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmg-subject-role-clear-{:032x}",
+            rand::random::<u128>()
         ));
         let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let guild = 42_u64;
         let user = 99_u64;
         let kick = DiscordRestTarget::AutomodMember {
@@ -3428,21 +3420,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 
-    #[test]
-    fn subject_role_cache_miss_clears_remembered_moderation_actions() {
+    #[tokio::test(start_paused = true)]
+    async fn subject_role_cache_miss_clears_remembered_moderation_actions() {
         use crate::discord::{AutomodRestAction, DiscordRestTarget};
         use serenity::model::id::RoleId;
-        use std::time::Instant;
 
         let path = std::env::temp_dir().join(format!(
-            "jmg-subject-role-miss-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmg-subject-role-miss-{:032x}",
+            rand::random::<u128>()
         ));
         let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let guild = 42_u64;
         let user = 99_u64;
         let kick = DiscordRestTarget::AutomodMember {
@@ -4574,7 +4562,7 @@ mod rate_limit_tests {
     use serenity::http::LightMethod;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tracing::instrument::WithSubscriber;
 
     fn wait(timeout: Duration, method: LightMethod, path: &str, global: bool) -> RateLimitWait {
@@ -4798,12 +4786,12 @@ mod rate_limit_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn rate_limit_wait_log_throttles_per_route() {
         let (directory, app, _handler) = test_state().await;
         let log = CapturedLog::default();
         let dispatch = log.dispatch();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now().into_std();
         let members = wait(
             Duration::from_secs(1),
             LightMethod::Get,
@@ -5277,12 +5265,12 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn global_wait_logs_after_a_local_wait_on_the_same_route() {
         let (directory, app, _handler) = test_state().await;
         let log = CapturedLog::default();
         let dispatch = log.dispatch();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now().into_std();
         let members = wait(
             Duration::from_secs(1),
             LightMethod::Get,
@@ -5319,7 +5307,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn distinct_resource_ids_share_one_throttle_key() {
         use serenity::http::Route;
         use serenity::model::id::InteractionId;
@@ -5327,7 +5315,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         let (directory, app, _handler) = test_state().await;
         let log = CapturedLog::default();
         let dispatch = log.dispatch();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now().into_std();
         tracing::dispatcher::with_default(&dispatch, || {
             assert!(note_rate_limit_wait(
                 &app,
@@ -5635,7 +5623,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn rate_limit_wait_log_redacts_interaction_tokens() {
         use serenity::http::Route;
         use serenity::model::id::{ApplicationId, InteractionId};
@@ -5643,7 +5631,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         let (directory, app, _handler) = test_state().await;
         let log = CapturedLog::default();
         let dispatch = log.dispatch();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now().into_std();
 
         let patch_path = Route::WebhookOriginalInteractionResponse {
             application_id: ApplicationId::new(100),
