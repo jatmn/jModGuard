@@ -564,6 +564,11 @@ async fn execute_inner(
     if chrono::Utc::now().timestamp() >= job.expires_at {
         return Ok(());
     }
+    // Older queue payloads stay readable, but platform approval is required
+    // before any worker can reconfigure this event.
+    if job.action.changes_system_log_channel() {
+        return finish_validation_outcome(db, job, "system_log_requires_approval").await;
+    }
     let membership = async {
         match discord.membership_joined_at_ns(job).await? {
             Some(joined_at_ns) => Ok::<_, anyhow::Error>(ActionMembership::from_check(

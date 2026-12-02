@@ -219,9 +219,7 @@ fn spawn_listener(
                     message: "request expired".into(),
                 }
             } else {
-                let decision = worker
-                    .authorize_control_actor(&job.op, job.actor_user_id)
-                    .await;
+                let decision = authorize_write(&worker, &job).await;
                 if !worker.activation.may_record() {
                     not_the_writer()
                 } else if control::now_ms() > job.expires_ms {
@@ -265,7 +263,52 @@ fn spawn_listener(
     Ok(Some(bound))
 }
 
-/// `Some` means the actor check failed and apply must not run.
+async fn authorize_write(worker: &BotState, job: &Job) -> Result<(), &'static str> {
+    worker
+        .authorize_control_actor(&job.op, job.actor_user_id)
+        .await?;
+    if let db::ControlOp::SetSystemLogDestination {
+        enrollment,
+        channel_id: Some(channel_id),
+    } = &job.op
+    {
+        let http = worker
+            .control_discord_http()
+            .ok_or("Discord channel verification is unavailable.")?;
+        let guild = u64::try_from(enrollment.guild_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or("Invalid Discord server ID.")?;
+        let channel = u64::try_from(*channel_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or("Invalid Discord channel ID.")?;
+        let validation = tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::discord::validate_log_channel_guild(
+                http,
+                guild,
+                serenity::model::id::ChannelId::new(channel),
+            ),
+        )
+        .await;
+        match validation {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err("Use a channel in the selected server that can receive messages.");
+            }
+            Err(_) => return Err("Discord channel verification timed out."),
+        }
+        // The live check can cross a role or lease change. Keep the apply
+        // fences, and recheck that this signer still has system admin access.
+        worker
+            .authorize_control_actor(&job.op, job.actor_user_id)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `Some` means authorization or Discord validation failed and apply must not run.
 fn reject_unauthorized_control(decision: Result<(), &'static str>) -> Option<ControlReply> {
     match decision {
         Err(message) => Some(ControlReply::Failed {
@@ -765,6 +808,140 @@ mod tests {
         );
         assert!(!db::has_system_admin_grant(&bot.db, approver).await.unwrap());
         assert_eq!(db::list_server_admins(&bot.db).await.unwrap().len(), 1);
+        drop(bot);
+        cleanup(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn system_log_writer_requires_current_platform_authority_and_a_channel_in_the_guild() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (bot, path) = writer_bot_with_owner(99).await;
+        allow_actor(&bot);
+        let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let route = line.split_whitespace().nth(1).unwrap();
+                let (id, guild, kind) = match route {
+                    "/api/v10/channels/456" => ("456", "10", 0),
+                    "/api/v10/channels/457" => ("457", "20", 0),
+                    "/api/v10/channels/458" => ("458", "10", 4),
+                    _ => panic!("unexpected Discord request {line:?}"),
+                };
+                loop {
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let body = serde_json::json!({"id": id, "guild_id": guild, "type": kind, "name": "notice"}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http = Arc::new(
+            serenity::http::HttpBuilder::new("fixture")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        bot.install_http_member_lookup(http);
+        let bound = spawn(Arc::clone(&bot)).unwrap().unwrap();
+        let request = |actor, op| submit(bound, seal(&op, actor));
+        let change = |channel_id| db::ControlOp::SetSystemLogDestination {
+            enrollment: enrollment.clone(),
+            channel_id,
+        };
+        assert!(matches!(
+            request(7, change(Some(456))),
+            ControlReply::Failed { .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            request(99, db::ControlOp::GrantSystemAdmin { user_id: 7 }),
+            ControlReply::Saved { .. }
+        ));
+
+        for invalid in [457, 458] {
+            assert_eq!(
+                failure_message(&request(7, change(Some(invalid)))),
+                "Use a channel in the selected server that can receive messages."
+            );
+        }
+        assert!(
+            db::approved_system_log_destination(&bot.db, 10)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            request(7, change(Some(456))),
+            ControlReply::Saved { .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            db::approved_system_log_destination(&bot.db, 10)
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_id,
+            456
+        );
+
+        let grant_id = db::list_system_admins(&bot.db)
+            .await
+            .unwrap()
+            .remove(0)
+            .grant_id;
+        assert!(matches!(
+            request(
+                99,
+                db::ControlOp::RevokeSystemAdmin {
+                    user_id: 7,
+                    grant_id
+                }
+            ),
+            ControlReply::Saved { .. }
+        ));
+        assert!(matches!(
+            request(7, change(None)),
+            ControlReply::Failed { .. }
+        ));
+        assert!(
+            db::approved_system_log_destination(&bot.db, 10)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            request(99, change(None)),
+            ControlReply::Saved { .. }
+        ));
+        assert!(
+            db::approved_system_log_destination(&bot.db, 10)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
         drop(bot);
         cleanup(&path);
     }

@@ -1,0 +1,68 @@
+//! Global system log routing. This API never inherits guild permissions.
+
+use super::{ApiResult, server_admins};
+use crate::db::{self, ControlOp, SystemLogDestinationRow};
+use crate::web::state::ApiState;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tower_sessions::Session;
+
+#[derive(Serialize)]
+pub struct Destinations {
+    destinations: Vec<SystemLogDestinationRow>,
+}
+
+pub async fn list(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+) -> ApiResult<Json<Destinations>> {
+    server_admins::enrollment_approver(&app, &session, &headers).await?;
+    Ok(Json(Destinations {
+        destinations: db::system_log_destinations(&app.db).await?,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveDestination {
+    enrollment_id: String,
+    // Required field. An explicit null revokes the destination.
+    channel_id: serde_json::Value,
+}
+
+pub async fn save(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(guild_id): Path<u64>,
+    Json(body): Json<SaveDestination>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = server_admins::enrollment_approver(&app, &session, &headers).await?;
+    let guild_id = server_admins::id(guild_id)?;
+    let enrollment = db::guild_enrollment(&app.db, guild_id)
+        .await?
+        .filter(|enrollment| enrollment.id == body.enrollment_id)
+        .ok_or(db::EnrollmentChanged)?;
+    let channel_id = match body.channel_id {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(id) => {
+            Some(server_admins::id(id.parse().map_err(|_| {
+                anyhow::anyhow!("Invalid Discord channel ID.")
+            })?)?)
+        }
+        _ => return Err(anyhow::anyhow!("Invalid Discord channel ID.").into()),
+    };
+    server_admins::commit(
+        &app,
+        actor,
+        ControlOp::SetSystemLogDestination {
+            enrollment,
+            channel_id,
+        },
+    )
+    .await
+}

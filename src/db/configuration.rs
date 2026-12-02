@@ -50,6 +50,10 @@ pub async fn put_enrolled_log_filter(
     filter: LogFilter,
 ) -> Result<LogFilter> {
     anyhow::ensure!(crate::types::is_log_event(event), "unknown log event type");
+    anyhow::ensure!(
+        event != crate::types::SYSTEM_LOG_EVENT,
+        "system log channels are platform configuration"
+    );
     anyhow::ensure!(scope.guild_id() > 0, "log filters are guild-only");
     let filter = filter.normalized()?;
     let keys = vec![scope.guild_id().into(), event.to_owned().into()];
@@ -755,8 +759,10 @@ pub async fn list_log_channels(db: &Db, guild_id: i64) -> Result<Vec<(String, i6
 }
 
 fn list_log_channels_conn(conn: &impl SqlExecutor, guild_id: i64) -> Result<Vec<(String, i64)>> {
-    let mut stmt =
-        conn.prepare("SELECT event_type, channel_id FROM log_channels WHERE guild_id = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT event_type, channel_id FROM log_channels
+             WHERE guild_id = ?1 AND event_type != 'system'",
+    )?;
     let rows = stmt.query_map(params![guild_id], |r| {
         Ok((r.get::<String>(0)?, r.get::<i64>(1)?))
     })?;
@@ -775,6 +781,10 @@ pub(super) fn write_log_channel_conn(
     event: &str,
     channel_id: Option<i64>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        event != crate::types::SYSTEM_LOG_EVENT,
+        "system log channels require approval in System log channels"
+    );
     let changed = if let Some(channel_id) = channel_id {
         conn.execute_rows(
             "INSERT INTO log_channels (guild_id, event_type, channel_id) VALUES (?1, ?2, ?3)
@@ -1547,7 +1557,7 @@ SELECT
   (SELECT json_group_object(name, data) FROM commands WHERE guild_id = ?2),
   (SELECT json_group_object(event_type, template) FROM templates WHERE guild_id = ?1),
   (SELECT json_group_object(event_type, template) FROM templates WHERE guild_id = ?2),
-  (SELECT json_group_object(event_type, channel_id) FROM log_channels WHERE guild_id = ?1),
+  (SELECT json_group_object(event_type, channel_id) FROM log_channels WHERE guild_id = ?1 AND event_type != 'system'),
   (SELECT json_group_array(json_object(
         'id', id,
         'guild_id', guild_id,

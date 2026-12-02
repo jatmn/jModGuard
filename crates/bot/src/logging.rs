@@ -1453,7 +1453,9 @@ pub(crate) trait LogDelivery: Sync {
             None => message,
         };
         if let Some(attempt) = attempt {
-            attempt.before_send().await?;
+            if !attempt.before_send().await? {
+                return Ok(false);
+            }
             let result = self.send(channel, message).await;
             if let Err(error) = &result
                 && let Some((status, _)) = error
@@ -1813,9 +1815,21 @@ async fn emit_to_observed_with_audit(
         if let Some(attempt) = &log_attempt {
             attempt.ensure_current_enrollment().await?;
         }
+        let system_destination = if event == crate::types::SYSTEM_LOG_EVENT {
+            let Some(destination) =
+                db::approved_system_log_destination(&app.db, guild_id.get() as i64).await?
+            else {
+                return Ok(Delivery::Unconfigured);
+            };
+            Some(destination)
+        } else {
+            None
+        };
         let cfg = app.configs.get(&app.db, guild_id.get()).await?;
         let grouped_cleanup = event == "automod_delete" && vars.contains_key("cleanup_total");
-        let route = if grouped_cleanup {
+        let route = if let Some(destination) = system_destination.as_ref() {
+            Some((ChannelId::new(destination.channel_id as u64), None))
+        } else if grouped_cleanup {
             cleanup_incident::summary_route(&cfg)
         } else {
             channel_for(&cfg, event).map(|channel| (channel, None))
@@ -1823,10 +1837,11 @@ async fn emit_to_observed_with_audit(
         let Some((channel_id, bulk_filter)) = route else {
             return Ok(Delivery::Unconfigured);
         };
-        if [log_filter_for(&cfg, event), bulk_filter]
-            .into_iter()
-            .flatten()
-            .any(|filter| excluded(filter, &vars))
+        if system_destination.is_none()
+            && [log_filter_for(&cfg, event), bulk_filter]
+                .into_iter()
+                .flatten()
+                .any(|filter| excluded(filter, &vars))
         {
             return Ok(Delivery::Unconfigured);
         }
@@ -2013,8 +2028,21 @@ async fn emit_to_observed_with_audit(
             let nonce = serenity::model::channel::Nonce::String(nonce);
             message = message.nonce(nonce).enforce_nonce(true);
         }
+        let mut system_status = crate::discord::LogDispatch::default();
         let call = crate::discord::race_discord_call(&app.activation, async {
-            if after_rate_limit || log_attempt.is_some() {
+            if let Some(destination) = system_destination.as_ref() {
+                let mut attempt =
+                    crate::discord::LogAttempt::system(&mut system_status, &app.db, destination);
+                sink.send_after_rate_limit(
+                    channel_id,
+                    message,
+                    None,
+                    &commit,
+                    &on_global_rate_limit,
+                    Some(&mut attempt),
+                )
+                .await
+            } else if after_rate_limit || log_attempt.is_some() {
                 sink.send_after_rate_limit(
                     channel_id,
                     message,

@@ -54,6 +54,8 @@ pub const RULE_IDS: [&str; 10] = [
     "known_spam",
 ];
 
+pub const SYSTEM_LOG_EVENT: &str = "system";
+
 /// Log event types emitted to per-event log channels.
 pub const EVENT_TYPES: [&str; 14] = [
     "member_join",

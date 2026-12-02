@@ -984,6 +984,74 @@ async fn log_channel_validation_and_revision_are_bot_owned() {
 }
 
 #[tokio::test]
+async fn system_log_actions_saved_by_older_versions_cannot_restore_delivery() {
+    let legacy = Action::SetLogChannel {
+        event: "system".into(),
+        channel_id: Some(456),
+    };
+    let f = Fixture::new();
+    for (guild, receipt_already_running) in [(10, false), (20, true)] {
+        let job = f.enqueue(guild, "legacy", log_channel(Some(456))).await;
+        let error = db::enqueue_bot_action(
+            &f.db,
+            guild,
+            42,
+            &f.request_key("new"),
+            legacy.clone(),
+            now(),
+            Limits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "system log channels require approval in System log channels"
+        );
+        let id = job.id.clone();
+        let payload = serde_json::to_string(&legacy).unwrap();
+        f.db.with_conn(move |conn| {
+            conn.execute_bounded(
+                "UPDATE bot_actions SET payload=?1,resource='log:system' WHERE id=?2",
+                params![payload, id],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        if receipt_already_running {
+            let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
+            assert!(db::begin_bot_action(&f.db, &claim, now()).await.unwrap());
+            assert!(
+                db::finish_bot_action(&f.db, &claim, "succeeded", "log_channel_set")
+                    .await
+                    .unwrap()
+            );
+        } else {
+            drain(&f.db, &MockDiscord::default(), &WorkerLimits::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            f.persisted_status(&job).await,
+            ("failed".into(), Some("system_log_requires_approval".into()))
+        );
+        assert!(
+            db::approved_system_log_destination(&f.db, guild)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db::list_log_channels(&f.db, guild)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
 async fn direct_config_write_supersedes_in_flight_log_action() {
     let f = Fixture::new();
     f.enqueue(10, "queued", log_channel(Some(123))).await;

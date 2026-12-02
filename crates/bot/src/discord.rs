@@ -370,6 +370,7 @@ impl LogDispatch {
 pub(crate) struct LogAttempt<'a> {
     pub status: &'a mut LogDispatch,
     journal: Option<(&'a crate::db::Db, crate::db::CleanupJournalKey<'a>)>,
+    system_destination: Option<(&'a crate::db::Db, &'a crate::db::SystemLogDestination)>,
     claim: Option<crate::db::CleanupDispatchClaim>,
     pub previous_part_sent: bool,
 }
@@ -382,8 +383,20 @@ impl<'a> LogAttempt<'a> {
         Self {
             status,
             journal,
+            system_destination: None,
             claim: None,
             previous_part_sent: false,
+        }
+    }
+
+    pub fn system(
+        status: &'a mut LogDispatch,
+        db: &'a crate::db::Db,
+        destination: &'a crate::db::SystemLogDestination,
+    ) -> Self {
+        Self {
+            system_destination: Some((db, destination)),
+            ..Self::new(status, None)
         }
     }
 
@@ -399,7 +412,15 @@ impl<'a> LogAttempt<'a> {
         Ok(())
     }
 
-    pub async fn before_send(&mut self) -> Result<()> {
+    pub async fn before_send(&mut self) -> Result<bool> {
+        if let Some((db, destination)) = self.system_destination
+            && crate::db::approved_system_log_destination(db, destination.guild_id)
+                .await?
+                .as_ref()
+                != Some(destination)
+        {
+            return Ok(false);
+        }
         if let Some((db, key)) = self.journal {
             if key.messages.is_empty() {
                 self.ensure_current_enrollment().await?;
@@ -416,7 +437,7 @@ impl<'a> LogAttempt<'a> {
             }
         }
         *self.status = LogDispatch::MayHaveSent;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn reset_journal_if_unsent(&mut self) -> Result<()> {
@@ -512,8 +533,10 @@ pub(crate) async fn send_discord_log_after_rate_limit(
         let post = post
             .build()
             .map_err(|_| anyhow!("discord log delivery failed"))?;
-        if let Some(attempt) = attempt.as_deref_mut() {
-            attempt.before_send().await?;
+        if let Some(attempt) = attempt.as_deref_mut()
+            && !attempt.before_send().await?
+        {
+            return Ok(false);
         }
         let response = match client.execute(post).await {
             Ok(response) => response,

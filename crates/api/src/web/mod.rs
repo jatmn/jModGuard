@@ -21,6 +21,7 @@ mod server_admins;
 pub mod server_names;
 pub mod state;
 mod system_admins;
+mod system_log_channels;
 pub mod updates;
 pub mod usage;
 
@@ -2137,6 +2138,14 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route(
             "/api/server-admin-requests/{user_id}/{decision}",
             axum::routing::post(server_admins::review_admin_request),
+        )
+        .route(
+            "/api/system-log-channels",
+            axum::routing::post(system_log_channels::list),
+        )
+        .route(
+            "/api/system-log-channels/{guild_id}",
+            axum::routing::put(system_log_channels::save),
         )
         .route(
             "/api/server-enrollments",

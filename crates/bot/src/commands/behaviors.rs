@@ -2009,6 +2009,18 @@ fn set_rule_dry_run(rule_id: &str, rule: &mut crate::types::RuleDef, on: bool) -
     Ok(())
 }
 
+fn guild_log_channel_event(event: &str, action: &'static str) -> Result<()> {
+    if event == crate::types::SYSTEM_LOG_EVENT {
+        return Err(ArgumentError::invalid(
+            "event",
+            "System admins manage this destination in System log channels.",
+        )
+        .for_action(action)
+        .into());
+    }
+    Ok(())
+}
+
 async fn run_logchannel(env: &CmdEnv<'_>, default_action: &str) -> Result<BehaviorOutcome> {
     let mut args = env.args.clone();
     let action = args
@@ -2048,6 +2060,7 @@ async fn run_logchannel(env: &CmdEnv<'_>, default_action: &str) -> Result<Behavi
             let event = args
                 .required("event")
                 .map_err(|error| error.for_action(SET))?;
+            guild_log_channel_event(&event, SET)?;
             if !crate::types::is_log_event(&event) {
                 return Err(ArgumentError::invalid("event", "Choose a known log event.")
                     .for_action(SET)
@@ -2081,6 +2094,7 @@ async fn run_logchannel(env: &CmdEnv<'_>, default_action: &str) -> Result<Behavi
             let event = args
                 .required("event")
                 .map_err(|error| error.for_action(UNSET))?;
+            guild_log_channel_event(&event, UNSET)?;
             db::delete_log_channel(&env.app.db, guild, &event).await?;
             env.app.invalidate_configs();
             Ok(BehaviorOutcome {

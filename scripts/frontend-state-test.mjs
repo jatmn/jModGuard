@@ -10919,7 +10919,7 @@ test('configured bot owner can open the fleet workspace without a server selecti
   await h.app.init();
   await settle();
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins']);
+    ['servers', 'system-log-channels', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins']);
   assert.equal(h.nodes.get('#guild-select'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
@@ -12629,7 +12629,8 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
     dashboard: 'Dashboard', analytics: 'Analytics', cases: 'Cases', bans: 'Bans', members: 'Members',
     actions: 'Bot actions', events: 'Audit Log', deletions: 'Deletions', rules: 'Automod Rules', badwords: 'Badwords',
     'known-spam': 'Known spam', 'known-bad-images': 'Known-bad images', settings: 'Settings',
-    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates', servers: 'Bot servers', 'server-admins': 'Server admins',
+    logchannels: 'Log Channels', commands: 'Commands', templates: 'Templates',
+    servers: 'Bot servers', 'system-log-channels': 'System log channels', 'server-admins': 'Server admins',
     resources: 'Bot Resources', usage: 'Database Usage', 'platform-analytics': 'Platform analytics',
     'owner-deletions': 'Deletions (all servers)',
     'system-admins': 'System admins',
@@ -12658,7 +12659,7 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
 });
 
 // #746: the sidebar groups pages by purpose; every page keeps its tab route.
-test('sidebar groups pages as Overview, Moderation, Automod, Configuration, Server access and Owner', async () => {
+test('sidebar groups pages by purpose and current role', async () => {
   const groups = (h) => {
     const result = [];
     for (const item of h.document.querySelectorAll('#tabs li')) {
@@ -12675,7 +12676,7 @@ test('sidebar groups pages as Overview, Moderation, Automod, Configuration, Serv
     ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
     ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
     ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Server access', 'servers'],
+    ['Server access', 'servers', 'system-log-channels'],
     ['Owner', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins'],
   ]);
   // Dashboard is already selected. Click it last so every button must change the tab.
@@ -16109,4 +16110,67 @@ test('an owner create whose saved request ID has closed starts a new request', a
   await fire(button('Start a new request instead'), 'click');
   await settle();
   assert.doesNotMatch(content(), /Record request finishes request/);
+});
+
+test('guild log channels omit stale system mappings and block access to the system console', async () => {
+  const calls = [];
+  const h = harness(async (url) => {
+    calls.push(url);
+    return response({});
+  });
+  h.app.state.config = { enrollment_id: 'membership', log_channels: [
+    { event: 'system', effective: '111' },
+    { event: 'member_join', effective: '222' },
+  ] };
+  h.app.navigate('logchannels');
+  const content = h.nodes.get('#content');
+  assert.match(content.textContent, /Member join/i);
+  assert.doesNotMatch(content.textContent, /System/i);
+  assert.equal(h.document.querySelector('#tabs [data-tab="system-log-channels"]'), null);
+  h.app.navigate('system-log-channels');
+  assert.equal(h.app.state.tab, 'dashboard');
+  assert.ok(!calls.includes('/api/system-log-channels'));
+});
+
+test('system admins explicitly approve migrated channel IDs in their own workspace', async () => {
+  const guildId = '9007199254740999';
+  const channelId = '9007199254740997';
+  const enrollment = { id: 'current' };
+  let approval = false;
+  let saves = 0;
+  const h = harness(async (url, options) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], is_bot_owner: false, is_system_admin: true,
+    });
+    if (url === '/api/server-enrollments/pending') return response({ requests: [] });
+    if (url === '/api/system-log-channels') {
+      assert.equal(options.method, 'POST');
+      return response({ destinations: [
+        { guild_id: guildId, guild_name: 'Fixture server', channel_id: channelId, approved: approval, enrollment },
+      ] });
+    }
+    assert.equal(url, `/api/system-log-channels/${guildId}`);
+    assert.equal(options.method, 'PUT');
+    assert.deepEqual(JSON.parse(options.body), { enrollment_id: enrollment.id, channel_id: channelId });
+    saves += 1;
+    approval = true;
+    return response({ changed: true });
+  });
+  await h.app.init();
+  await fire(h.document.querySelector('#tabs [data-tab="system-log-channels"]'), 'click');
+  const content = h.nodes.get('#content');
+  assert.match(content.textContent, /Old per-server mappings need approval/);
+  assert.match(content.textContent, /Needs approval/);
+  assert.match(content.textContent, new RegExp(channelId));
+  const select = content.querySelector('select');
+  select.value = guildId;
+  await fire(select, 'change');
+  const label = 'Approve channel';
+  const button = () => [...content.querySelectorAll('button')].find(node => node.textContent === label);
+  assert.equal(content.querySelector('input').value, channelId);
+  assert.equal(saves, 0);
+  await fire(button(), 'click');
+  assert.equal(saves, 1);
+  assert.match(content.textContent, /Approved/);
+  assert.equal(button().disabled, true);
 });

@@ -1430,3 +1430,60 @@ async fn exercise_received_gateway_ban_delivery(bot: &Db) {
     let count = bot.with_conn(move |conn| conn.query_row("SELECT count(*) FROM events WHERE guild_id=8844 AND actor_id=77 AND CAST(json_extract(data,'$.audit_entry_id') AS INTEGER)=?1",params![entry_id],|row|Ok(row.get::<i64>(0)?))).await.unwrap();
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable remote libSQL server"]
+async fn system_log_destination_revocation_is_visible_across_remote_connections() {
+    use jmodguard::db::{
+        ControlOp, ControlReply, apply_control, approved_system_log_destination, enroll_guild,
+        retire_guild_enrollment, system_log_destinations,
+    };
+
+    let writer = Db::open_with(remote_options(true)).unwrap();
+    let reader = Db::open_with(remote_options(false)).unwrap();
+    let guild_id = 88_445;
+    let enrollment = enroll_guild(&writer, guild_id, 100).await.unwrap().unwrap();
+    let change = |channel_id| ControlOp::SetSystemLogDestination {
+        enrollment: enrollment.clone(),
+        channel_id,
+    };
+
+    assert!(
+        approved_system_log_destination(&reader, guild_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for channel_id in [Some(123_456_789_012_345_678), None] {
+        assert!(matches!(
+            apply_control(&writer, None, change(channel_id), None)
+                .await
+                .unwrap(),
+            ControlReply::Saved { .. }
+        ));
+        let row = system_log_destinations(&reader)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.guild_id == guild_id)
+            .unwrap();
+        assert_eq!(row.approved, channel_id.is_some());
+        assert_eq!(
+            approved_system_log_destination(&reader, guild_id)
+                .await
+                .unwrap()
+                .map(|route| route.channel_id),
+            channel_id
+        );
+    }
+
+    retire_guild_enrollment(&writer, guild_id, 100)
+        .await
+        .unwrap();
+    assert!(
+        apply_control(&writer, None, change(Some(456)), None)
+            .await
+            .unwrap_err()
+            .is::<jmodguard::db::EnrollmentChanged>()
+    );
+}

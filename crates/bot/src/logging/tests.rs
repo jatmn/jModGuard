@@ -1434,12 +1434,176 @@ async fn member_rejoin_delivers_when_indexed_case_exceeds_read_budget() {
     assert!(content.contains("91"), "{content}");
 }
 
+async fn set_system_log_destination(
+    app: &BotState,
+    enrollment: db::GuildEnrollment,
+    channel_id: Option<i64>,
+) {
+    let reply = db::apply_control(
+        &app.db,
+        None,
+        db::ControlOp::SetSystemLogDestination {
+            enrollment,
+            channel_id,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, db::ControlReply::Saved { .. }), "{reply:?}");
+}
+
+#[tokio::test]
+async fn system_logs_require_an_approved_current_membership() {
+    let f = Fixture::new();
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    db::enroll_guild(&f.app.db, 790, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app
+        .db
+        .with_conn(|conn| {
+            conn.execute_bounded(
+                "INSERT INTO system_log_destinations(guild_id,channel_id)
+                 VALUES (789,111),(790,222)",
+                (),
+                65_536,
+            )?;
+            conn.execute_bounded(
+                "INSERT INTO log_filters(guild_id,event_type,data) VALUES (789,'system',?1)",
+                db::params![r#"{"users":["123"],"channels":[]}"#],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        db::upsert_log_channel(&f.app.db, 789, "system", 333)
+            .await
+            .is_err()
+    );
+
+    let sink = Sink::default();
+    let emit = |guild_id| {
+        emit_system_notice_to(
+            &f.app,
+            &sink,
+            GuildId::new(guild_id),
+            "fixture".into(),
+            Admission::Immediate,
+        )
+    };
+    assert_eq!(emit(789).await, Delivery::Unconfigured);
+    assert_eq!(emit(790).await, Delivery::Unconfigured);
+    set_system_log_destination(&f.app, enrollment.clone(), Some(456)).await;
+    assert_eq!(
+        emit_to(
+            &f.app,
+            &sink,
+            GuildId::new(789),
+            "system",
+            BTreeMap::from([("user_id".into(), "123".into())]),
+        )
+        .await,
+        Delivery::Sent,
+        "the platform route must ignore the old guild filter"
+    );
+    assert_eq!(emit(790).await, Delivery::Unconfigured);
+    db::retire_guild_enrollment(&f.app.db, 789, 100)
+        .await
+        .unwrap();
+    let replacement = db::enroll_guild(&f.app.db, 789, 101)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(enrollment, replacement);
+    assert_eq!(emit(789).await, Delivery::Unconfigured);
+    let messages = sink.messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, ChannelId::new(456));
+}
+
+#[tokio::test]
+async fn system_log_approval_is_rechecked_at_the_transport_boundary() {
+    use std::sync::atomic::Ordering;
+
+    struct RevokingSink<'a> {
+        app: &'a BotState,
+        enrollment: db::GuildEnrollment,
+        http: serenity::http::Http,
+    }
+
+    #[serenity::async_trait]
+    impl LogDelivery for RevokingSink<'_> {
+        async fn send(&self, _: ChannelId, _: CreateMessage) -> anyhow::Result<()> {
+            panic!("system logs must use the fenced transport");
+        }
+
+        async fn send_after_rate_limit(
+            &self,
+            channel: ChannelId,
+            message: CreateMessage,
+            attachment: Option<CreateAttachment>,
+            still_current: &(dyn Fn() -> bool + Sync),
+            on_global_rate_limit: &crate::discord::OnGlobalRateLimitCallback,
+            attempt: Option<&mut crate::discord::LogAttempt<'_>>,
+        ) -> anyhow::Result<bool> {
+            // The first routing decision is complete. Revoke before the
+            // transport's last check, as can happen while the bucket is busy.
+            set_system_log_destination(self.app, self.enrollment.clone(), None).await;
+            self.http
+                .send_after_rate_limit(
+                    channel,
+                    message,
+                    attachment,
+                    still_current,
+                    on_global_rate_limit,
+                    attempt,
+                )
+                .await
+        }
+    }
+
+    let f = Fixture::new();
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    set_system_log_destination(&f.app, enrollment.clone(), Some(456)).await;
+    let (http, calls, server) = discord_status_proxy(404, 10003).await;
+    let sink = RevokingSink {
+        app: &f.app,
+        enrollment,
+        http,
+    };
+    assert_eq!(
+        emit_system_notice_to(
+            &f.app,
+            &sink,
+            GuildId::new(789),
+            "fixture".into(),
+            Admission::Immediate
+        )
+        .await,
+        Delivery::Dropped
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
 #[tokio::test]
 async fn graceful_shutdown_notice_uses_system_route_and_compact_uptime() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     let sink = Sink::default();
     let content = shutdown_notice_content(3_661);
     assert_eq!(
@@ -1485,9 +1649,11 @@ async fn graceful_shutdown_notice_uses_system_route_and_compact_uptime() {
 #[tokio::test]
 async fn graceful_shutdown_emits_notices_before_cutoff() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     let sink = Arc::new(Sink::default());
     let app = Arc::clone(&f.app);
     let delivery = Arc::clone(&sink);
@@ -1512,9 +1678,11 @@ async fn graceful_shutdown_emits_notices_before_cutoff() {
 #[tokio::test]
 async fn lease_loss_cutoff_emits_no_shutdown_notices() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     f.app.activation.note_lease_lost();
     let sink = Arc::new(Sink::default());
     let sent = emit_shutdown_notices_to(
@@ -1535,9 +1703,11 @@ async fn shutdown_notice_waits_for_busy_log_delivery_capacity() {
     use std::future::Future;
 
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     let sink = Sink::default();
     let permit = f.app.log_delivery_slots.acquire().await.unwrap();
     let mut notice = Box::pin(emit_system_notice_to(
@@ -1566,9 +1736,11 @@ async fn shutdown_notice_waits_for_busy_log_delivery_capacity() {
 async fn shutdown_phase_attempts_all_guilds_with_shared_send_capacity() {
     let f = Fixture::new();
     for guild in 789..793 {
-        db::upsert_log_channel(&f.app.db, guild, "system", guild + 100)
+        let enrollment = db::enroll_guild(&f.app.db, guild, 100)
             .await
+            .unwrap()
             .unwrap();
+        set_system_log_destination(&f.app, enrollment, Some(guild + 100)).await;
     }
     let sink = Arc::new(Sink::default());
     let sent = emit_shutdown_notices_to(
@@ -1636,9 +1808,11 @@ async fn shutdown_notices_spend_at_most_three_seconds_waiting_for_capacity() {
 #[tokio::test]
 async fn shutdown_stops_pending_start_notices_before_sending_stop() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     let sink = Arc::new(Sink::default());
     let release_sync = Arc::new(tokio::sync::Notify::new());
     let (sync_started, sync_started_rx) = tokio::sync::oneshot::channel();
@@ -6536,9 +6710,11 @@ fn rejoin_note_leave_clears_member_state() {
 async fn routine_report_retries_slot_admission_and_expires_within_its_deadline() {
     use std::future::Future;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "system", 456)
+    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
         .await
+        .unwrap()
         .unwrap();
+    set_system_log_destination(&f.app, enrollment, Some(456)).await;
     let sink = Sink::default();
     for release in [true, false] {
         let permit = f.app.log_delivery_slots.acquire().await.unwrap();

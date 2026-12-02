@@ -1500,6 +1500,7 @@ fn require_reclaim_sql(sql: &str) -> Result<()> {
                     | "templates"
                     | "badwords"
                     | "log_channels"
+                    | "system_log_destinations"
                     | "bot_actions"
                     | "nickname_reconcile"
                     | "warns"

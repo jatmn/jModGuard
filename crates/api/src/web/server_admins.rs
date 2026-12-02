@@ -18,7 +18,7 @@ pub(super) struct Forbidden;
 
 impl std::fmt::Display for Forbidden {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Permission to manage server enrollment is required.")
+        formatter.write_str("You do not have permission to perform this action.")
     }
 }
 
