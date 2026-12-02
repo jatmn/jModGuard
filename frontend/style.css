@@ -69,7 +69,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .eyebrow { display: block; font-size: 10px; font-weight: 750; letter-spacing: 1.9px; color: var(--muted); }
 .workspace-header strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
 #workspace-status { flex: 0 0 auto; color: var(--muted); font-size: 12px; text-align: right; }
-#content { width: 100%; max-width: none; padding: 20px 24px; margin: 0; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--ui-gap); }
+#content { width: 100%; max-width: 1440px; padding: 20px 24px; margin: 0 auto; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--ui-gap); }
 #content > div:not(.hero):not(.contents):not(.stats):not(.alert):not(.card):not(.modal) { display: flex; flex-direction: column; gap: var(--ui-gap); }
 .workspace-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin: 0 24px; padding: 10px 0; border-top: 1px solid var(--shell-border); color: var(--muted); font-size: 11px; }
 
@@ -408,7 +408,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 }
 
 /* Owner Updates shares the workspace palette and Mantine components. */
-.administration-page #content { max-width: 1440px; margin-inline: auto; padding: 20px 24px; gap: 16px; }
+.administration-page #content { padding: 20px 24px; gap: 16px; }
 .administration-header, .administration-tools, .administration-overview, .administration-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .administration-header { padding-bottom: 10px; border-bottom: 1px solid var(--shell-border); }
 /* One header line: the eyebrow sits beside the title instead of above it. */
@@ -447,7 +447,6 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .administration-info { display: grid; gap: var(--ui-gap); }
 
 /* Shared chart layout. SVG plots supply their fixed height. */
-#content:has(> .chart-page) { max-width: 1440px; margin-inline: auto; }
 .chart-plot { display: block; width: 100%; font-size: var(--ui-font-size-sm); }
 .chart-axis-tick { stroke: var(--muted); pointer-events: none; }
 .chart-font-probe { position: absolute; width: 1em; height: 1em; visibility: hidden; }
