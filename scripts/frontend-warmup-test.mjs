@@ -33,7 +33,7 @@ function loadFrontend(fetchImpl, clock, timers) {
     console,
   });
   return vm.runInContext(
-    `${src}\n({ isApiWarmup, isOriginStarting, isUnauthenticated, isDiscordRateLimited, parseRetryAfterMs, waitForApiMe, api, apiError, API_WARMUP_BUDGET_MS, ORIGIN_REACHABILITY_BUDGET_MS, originGaveUpMessage })`,
+    `${src}\n({ isApiWarmup, isOriginStarting, isUnauthenticated, isDiscordRateLimited, parseRetryAfterMs, waitForApiMe: () => waitForApiMe(() => true), api, apiError, API_WARMUP_BUDGET_MS, ORIGIN_REACHABILITY_BUDGET_MS, originGaveUpMessage })`,
     context,
   );
 }

@@ -396,8 +396,8 @@ from the stable baseline and do not move `latest`; see [RELEASES.md](RELEASES.md
 
 ## Implemented: owner server directory
 
-The main WebUI has an owner-only "Bot servers" sub-section listing every server the
-bot is or was connected to, who added the bot (a bounded audit-log BOT_ADD lookup at
+The main WebUI has a "Bot servers" section for the owner and system admins. It lists every
+server the bot is or was connected to, who added the bot (a bounded audit-log BOT_ADD lookup at
 join time, backfilled by a paced pass over the memberships present at startup), member count and join date. The adder
 is stored with the membership (join time) it was captured for, so a rejoined server shows
 "Unknown" until its own capture resolves instead of the previous installer. Every active
@@ -407,9 +407,10 @@ departure retires that exact membership like any other membership change, withou
 for the gateway event. The request is bound to the membership the owner reviewed (the directory
 row's enrollment token, sent as `x-jmodguard-enrollment` like guild actions), so a server that
 rejoined since the directory loaded is refused until refreshed. The WebUI keeps a departure's
-request key across lost responses so a retry recovers the original request. Routes live under `/api/owner-servers`,
-are gated on the configured bot owner session (`bot.owner_id`) with a trusted-origin
-check, and never fetch the Discord guild list.
+request key across lost responses so a retry recovers the original request. Routes live under
+`/api/owner-servers`, check a trusted origin and never fetch the Discord guild list.
+The configured bot owner (`bot.owner_id`) and system admins can read the directory.
+Only the owner can request departure or read departure receipts.
 
 ## Implemented: public installation
 

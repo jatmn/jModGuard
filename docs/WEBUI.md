@@ -289,12 +289,16 @@ Global configuration and Updates stay owner-only.
 The configured owner can add and remove a **System admin** from the **System
 admins** page using a Discord user ID. A system admin opens **Server approvals**
 to grant a server admin account or approve or deny pending admin and server requests.
-Revoking system admin access removes those powers on the current login.
+They can also open **Bot servers → Add server** to install the bot in a server
+they manage in Discord. Refresh **Bot servers** after Discord confirms the
+installation to see the new membership. Dashboard access for that server
+still follows the approval flow above. Revoking system admin access removes
+the **Bot servers** page and approval controls on the current login.
 Previously issued server grants and approvals keep their own lifecycle.
 
 The configured owner alone can manage system admin grants, revoke server
-admin grants, change their limits or assignments, or access Updates, recovery,
-and global configuration.
+admin grants, change their limits or assignments, remove the bot from servers,
+or access Updates, recovery, and global configuration.
 
 ### Access by Discord role
 
@@ -314,7 +318,7 @@ can run it), copying configuration, member import controls
 (Pause, Resume, Retry, **Reconcile from Discord**), case notes and the role list
 itself. Case removal, the Removed records view and case-removal role IDs stay with
 Administrators and the server owner. Global configuration, Administration (Updates),
-the Owner sections (Bot servers, Bot Resources, Database Usage, Platform analytics) and **View as…**
+the Owner sections (including Bot Resources, Database Usage and Platform analytics) and **View as…**
 stay with the configured bot owner. Ban, unban and ban-reason edits keep
 their own Discord **Ban Members** requirement.
 
@@ -455,8 +459,9 @@ the workspace then refreshes current configuration. If that refresh fails, use
 | **Bot actions** | latest queued ban/unban/log-channel receipts with readable ban results; cancel unstarted work; force-cancel a stuck log-channel request so a new save can run (does not undo Discord) |
 | **Settings** | prefix, bot nickname (persisted immediately, then asynchronously applied/cleared on Discord by the bot; transient failures use persisted bounded backoff and permanent failures are shown for operator action; empty / `!setname` with no args / `/setname` without `name` all clear); global prefix (owner only); **copy config from another server** |
 
-The **Owner** sidebar group appears only for the configured bot owner and needs no
-selected server. **Bot servers** lists the bot's servers. **Server admins** shows
+In the **Server access** sidebar group, **Bot servers** lists the bot's servers
+for the configured owner and system admins. The **Owner** group appears only
+for the configured owner and needs no selected server. **Server admins** shows
 each Discord account with a grant, its pending and approved servers, and its
 enrollment limit. Each assignment uses one slot until the owner revokes it.
 Set the limit to a nonnegative whole number. A limit of zero pauses new

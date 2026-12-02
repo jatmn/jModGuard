@@ -1747,11 +1747,6 @@ async fn api_me(
 ) -> ApiResult<Json<serde_json::Value>> {
     let mut auth = require_auth(&state, &session).await?;
     let owner = is_bot_owner(&state, &auth);
-    let install_url = if owner {
-        oauth::guild_install_url(&state.cfg.web.oauth_client_id)
-    } else {
-        None
-    };
     let (is_system_admin, can_enroll_server, needs_server_approval, enrolled_guilds) =
         if owner || preview::current().is_some() {
             (false, false, false, None)
@@ -1801,6 +1796,11 @@ async fn api_me(
                 Some(enrolled_guilds),
             )
         };
+    let install_url = if owner || is_system_admin {
+        oauth::guild_install_url(&state.cfg.web.oauth_client_id)
+    } else {
+        None
+    };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
     let guilds: Vec<serde_json::Value> = auth

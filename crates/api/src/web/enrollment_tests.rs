@@ -6676,6 +6676,7 @@ async fn owner_routes_reject_a_discord_administrator() {
     ];
     for (method, route, input) in routes {
         let (expected, message) = match route {
+            "/api/owner-servers" => (StatusCode::FORBIDDEN, "bot owner or system admin required"),
             "/api/preview" => (
                 StatusCode::BAD_REQUEST,
                 "preview requires the configured bot owner",
@@ -11176,7 +11177,7 @@ fn fresh_request_key(label: &str) -> String {
 }
 
 #[tokio::test]
-async fn profile_offers_guild_install_to_only_the_configured_owner() {
+async fn profile_offers_guild_install_to_owner_but_not_an_ungranted_user() {
     let client_id = "123456789012345678";
     let install_url = "https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot%20applications.commands&integration_type=0&permissions=1099645922438";
     for (owner, expected) in [(true, Some(install_url)), (false, None)] {
@@ -11496,12 +11497,87 @@ async fn owner_directory_serves_string_snowflakes_for_every_server() {
 }
 
 #[tokio::test]
-async fn owner_directory_rejects_non_owner_sessions() {
+async fn directory_rejects_sessions_without_instance_authority() {
     let f = Fixture::new(false).await;
     let (status, body) =
         owner_router_request(&f, "POST", "/api/owner-servers", "", &f.cookie).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"], "bot owner required");
+    assert_eq!(body["error"], "bot owner or system admin required");
+}
+
+#[tokio::test]
+async fn system_admin_can_add_a_bot_server_without_a_server_admin_grant() {
+    let f = Fixture::with_oauth_client_id(false, "123456789012345678").await;
+    let session = Session::new(None, Arc::new(f.store.clone()), None);
+    session.insert(SESSION_USER, 99u64).await.unwrap();
+    session.save().await.unwrap();
+    let owner = format!("{SESSION_COOKIE_NAME}={}", session.id().unwrap());
+    let post = |path, body, cookie| owner_router_request(&f, "POST", path, body, cookie);
+    let grant = r#"{"user_id":"42"}"#;
+
+    let (status, body) = post("/api/system-admins/grant", grant, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, me) = post("/api/me", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["is_bot_owner"], false);
+    assert_eq!(me["is_system_admin"], true);
+    assert_eq!(
+        me["can_enroll_server"], false,
+        "no scoped server admin grant"
+    );
+    assert_eq!(
+        me["install_url"].as_str(),
+        oauth::guild_install_url("123456789012345678").as_deref()
+    );
+
+    assert_eq!(
+        post("/api/owner-servers", "", &f.cookie).await,
+        (StatusCode::OK, serde_json::json!({"servers": []}))
+    );
+    assert_eq!(
+        f.request("POST", "/api/owner-servers", "").await.0,
+        StatusCode::FORBIDDEN,
+        "the system admin grant does not bypass the trusted origin requirement"
+    );
+    db::enroll_guild(&f.app.db, 10, 100).await.unwrap();
+    let (status, directory) = post("/api/owner-servers", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{directory}");
+    assert_eq!(directory["servers"][0]["guild_id"], "10");
+    assert_eq!(directory["servers"][0]["active"], true);
+    let (status, config) = f.request("POST", "/api/guilds/10/config", "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{config}");
+    assert_eq!(config["code"], "server_admin_access_denied");
+    assert_eq!(
+        post(
+            "/api/owner-servers/10/leave",
+            r#"{"request_id":"fixture"}"#,
+            &f.cookie,
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (_, admins) = post("/api/system-admins", "", &owner).await;
+    let revoke = serde_json::json!({"grant_id": admins["admins"][0]["grant_id"]}).to_string();
+    let (status, body) =
+        owner_router_request(&f, "DELETE", "/api/system-admins/42", &revoke, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post("/api/server-admins/grant", grant, &owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, me) = post("/api/me", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["is_system_admin"], false);
+    assert_eq!(
+        me["can_enroll_server"], true,
+        "only the scoped grant remains"
+    );
+    assert!(me["install_url"].is_null());
+    assert_eq!(
+        post("/api/owner-servers", "", &f.cookie).await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -13428,7 +13504,10 @@ async fn system_admin_can_approve_enrollment_until_revoked_but_cannot_use_update
     assert_eq!(me["is_bot_owner"], false);
     assert_eq!(me["is_system_admin"], true);
     assert_eq!(me["can_enroll_server"], false);
-    assert!(me["install_url"].is_null());
+    assert_eq!(
+        me["install_url"].as_str(),
+        oauth::guild_install_url("42").as_deref()
+    );
     assert_eq!(
         f.request("POST", "/api/server-admins/grant", r#"{"user_id":"55"}"#)
             .await
