@@ -120,6 +120,8 @@ impl WriterLink {
     pub async fn supports_server_enrollment_removal(&self) -> bool {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        // The positive capability reply is the canonical output of write_frame.
+        const SUPPORTED: &[u8] = br#"{"status":"unchanged","body":true}"#;
         let response = tokio::time::timeout(Duration::from_millis(500), async {
             let frame = seal_with_request(
                 &self.key,
@@ -130,19 +132,15 @@ impl WriterLink {
             )?;
             let mut stream = tokio::net::TcpStream::connect(self.addr).await?;
             stream.write_all(&frame).await?;
-            let length = stream.read_u32().await? as usize;
-            anyhow::ensure!((1..=BODY_LIMIT).contains(&length), "invalid control reply");
-            let mut body = vec![0; length];
+            if stream.read_u32().await? as usize != SUPPORTED.len() {
+                return Ok(false);
+            }
+            let mut body = [0; SUPPORTED.len()];
             stream.read_exact(&mut body).await?;
-            Ok::<ControlReply, anyhow::Error>(serde_json::from_slice(&body)?)
+            Ok::<bool, anyhow::Error>(body.as_slice() == SUPPORTED)
         })
         .await;
-        matches!(
-            response,
-            Ok(Ok(ControlReply::Unchanged {
-                body: serde_json::Value::Bool(true)
-            }))
-        )
+        matches!(response, Ok(Ok(true)))
     }
 
     pub async fn submit(&self, op: ControlOp, actor_user_id: i64) -> Result<ControlReply> {
@@ -715,6 +713,45 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn removal_support_requires_the_writers_exact_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut supported = Vec::new();
+        write_frame(
+            &mut supported,
+            &ControlReply::Unchanged {
+                body: serde_json::Value::Bool(true),
+            },
+        )
+        .unwrap();
+        let different_order = br#"{"body":true,"status":"unchanged"}"#;
+        let mut unexpected = (different_order.len() as u32).to_be_bytes().to_vec();
+        unexpected.extend_from_slice(different_order);
+        let oversized = (BODY_LIMIT as u32).to_be_bytes().to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let writer = WriterLink::connect(listener.local_addr().unwrap(), vec![0; 32]).unwrap();
+        let peer = tokio::spawn(async move {
+            for reply in [supported, unexpected, oversized] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request_len = stream.read_u32().await.unwrap();
+                let mut request = vec![0; request_len as usize];
+                stream.read_exact(&mut request).await.unwrap();
+                stream.write_all(&reply).await.unwrap();
+            }
+        });
+
+        let supported = writer.supports_server_enrollment_removal().await;
+        let unexpected = writer.supports_server_enrollment_removal().await;
+        let oversized = writer.supports_server_enrollment_removal().await;
+        peer.await.unwrap();
+        assert!(supported);
+        assert!(!unexpected);
+        assert!(!oversized);
+    }
 
     #[test]
     fn known_spam_patch_opt_in_preserves_a_legacy_save_identity() {
