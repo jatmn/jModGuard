@@ -314,6 +314,9 @@ async fn bot_bootstrap_and_api_share_remote_database() {
 
     exercise_action_storage(&bot, &api).await;
     exercise_membership_storage(&bot, &api).await;
+    // This writes mutation receipts, so it must follow removal of the membership exercise's
+    // temporary database-wide trigger in the same smoke sequence.
+    exercise_system_log_destinations(&bot, &api).await;
     exercise_captured_action_membership(&bot, &api).await;
     exercise_dispatch_completion(&bot).await;
     exercise_nickname_membership(&bot, &api).await;
@@ -1431,37 +1434,33 @@ async fn exercise_received_gateway_ban_delivery(bot: &Db) {
     assert_eq!(count, 1);
 }
 
-#[tokio::test]
-#[ignore = "requires a disposable remote libSQL server"]
-async fn system_log_destination_revocation_is_visible_across_remote_connections() {
+async fn exercise_system_log_destinations(writer: &Db, reader: &Db) {
     use jmodguard::db::{
         ControlOp, ControlReply, apply_control, approved_system_log_destination, enroll_guild,
         retire_guild_enrollment, system_log_destinations,
     };
 
-    let writer = Db::open_with(remote_options(true)).unwrap();
-    let reader = Db::open_with(remote_options(false)).unwrap();
     let guild_id = 88_445;
-    let enrollment = enroll_guild(&writer, guild_id, 100).await.unwrap().unwrap();
+    let enrollment = enroll_guild(writer, guild_id, 100).await.unwrap().unwrap();
     let change = |channel_id| ControlOp::SetSystemLogDestination {
         enrollment: enrollment.clone(),
         channel_id,
     };
 
     assert!(
-        approved_system_log_destination(&reader, guild_id)
+        approved_system_log_destination(reader, guild_id)
             .await
             .unwrap()
             .is_none()
     );
     for channel_id in [Some(123_456_789_012_345_678), None] {
         assert!(matches!(
-            apply_control(&writer, None, change(channel_id), None)
+            apply_control(writer, None, change(channel_id), None)
                 .await
                 .unwrap(),
             ControlReply::Saved { .. }
         ));
-        let row = system_log_destinations(&reader)
+        let row = system_log_destinations(reader)
             .await
             .unwrap()
             .into_iter()
@@ -1469,7 +1468,7 @@ async fn system_log_destination_revocation_is_visible_across_remote_connections(
             .unwrap();
         assert_eq!(row.approved, channel_id.is_some());
         assert_eq!(
-            approved_system_log_destination(&reader, guild_id)
+            approved_system_log_destination(reader, guild_id)
                 .await
                 .unwrap()
                 .map(|route| route.channel_id),
@@ -1477,11 +1476,11 @@ async fn system_log_destination_revocation_is_visible_across_remote_connections(
         );
     }
 
-    retire_guild_enrollment(&writer, guild_id, 100)
+    retire_guild_enrollment(writer, guild_id, 100)
         .await
         .unwrap();
     assert!(
-        apply_control(&writer, None, change(Some(456)), None)
+        apply_control(writer, None, change(Some(456)), None)
             .await
             .unwrap_err()
             .is::<jmodguard::db::EnrollmentChanged>()

@@ -59,8 +59,8 @@ pub async fn system_log_destinations(db: &Db) -> Result<Vec<SystemLogDestination
     .await
 }
 
-/// Only a destination approved for the current enrollment can deliver.
-/// A primary snapshot avoids sending to a revoked destination on a lagging replica.
+/// Only an approval for the current enrollment of an unfenced guild can deliver.
+/// A primary snapshot observes both revocations and move fences before transport.
 pub async fn approved_system_log_destination(
     db: &Db,
     guild_id: i64,
@@ -72,7 +72,8 @@ pub async fn approved_system_log_destination(
                 "SELECT d.channel_id, e.id FROM system_log_destinations d
                  JOIN guild_enrollments e ON e.guild_id=d.guild_id
                     AND e.active=1 AND e.id=d.enrollment_id
-                 WHERE d.guild_id=?1",
+                 WHERE d.guild_id=?1
+                    AND NOT EXISTS (SELECT 1 FROM guild_write_fences f WHERE f.guild_id=d.guild_id)",
                 params![guild_id],
                 |row| {
                     Ok(SystemLogDestination {

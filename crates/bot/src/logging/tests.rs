@@ -1528,18 +1528,107 @@ async fn system_logs_require_an_approved_current_membership() {
     assert_eq!(messages[0].0, ChannelId::new(456));
 }
 
+async fn set_system_log_test_move_fence(db: &db::Db, guild_id: i64, fenced: bool) {
+    let destination = db::guild_stores::StoreId::new();
+    if fenced {
+        db::guild_stores::register_store(
+            db,
+            destination.clone(),
+            db::guild_stores::StorePolicy::Dedicated { guild_id },
+        )
+        .await
+        .unwrap();
+    }
+    db.with_conn(move |conn| {
+        if fenced {
+            conn.execute_bounded(
+                "INSERT INTO guild_write_fences(guild_id,generation,phase,
+                      destination_store_id,destination_revision,created_at)
+                 VALUES (?1,?2,'freeze',?3,?2,unixepoch())",
+                db::params![guild_id, "a".repeat(32), destination.as_str()],
+                65_536,
+            )?;
+        } else {
+            conn.execute_bounded(
+                "DELETE FROM guild_write_fences WHERE guild_id=?1",
+                db::params![guild_id],
+                65_536,
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn system_logs_pause_until_the_guild_fence_clears() {
+    let f = Fixture::new();
+    let db = &f.app.db;
+    let enrollment = db::enroll_guild(db, 789, 100).await.unwrap().unwrap();
+    set_system_log_destination(&f.app, enrollment.clone(), Some(456)).await;
+    let sink = Sink::default();
+    let emit = || {
+        emit_system_notice_to(
+            &f.app,
+            &sink,
+            GuildId::new(789),
+            "fixture".into(),
+            Admission::Immediate,
+        )
+    };
+    assert_eq!(emit().await, Delivery::Sent);
+
+    set_system_log_test_move_fence(db, 789, true).await;
+    let error = db::enroll_guild(db, 789, 101).await.unwrap_err();
+    assert!(
+        error.is::<db::guild_stores::GuildWriteFenced>(),
+        "{error:#}"
+    );
+    assert_eq!(
+        db::guild_enrollment(db, 789).await.unwrap(),
+        Some(enrollment.clone())
+    );
+    assert_eq!(emit().await, Delivery::Unconfigured);
+    let revoke = db::ControlOp::SetSystemLogDestination {
+        enrollment: enrollment.clone(),
+        channel_id: None,
+    };
+    let error = db::apply_control(db, None, revoke.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.is::<db::guild_stores::GuildWriteFenced>(),
+        "{error:#}"
+    );
+    assert_eq!(emit().await, Delivery::Unconfigured);
+
+    set_system_log_test_move_fence(db, 789, false).await;
+    assert!(matches!(
+        db::apply_control(db, None, revoke, None).await.unwrap(),
+        db::ControlReply::Saved { .. }
+    ));
+    assert_ne!(
+        db::enroll_guild(db, 789, 101).await.unwrap(),
+        Some(enrollment)
+    );
+    assert_eq!(emit().await, Delivery::Unconfigured);
+    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn system_log_approval_is_rechecked_at_the_transport_boundary() {
     use std::sync::atomic::Ordering;
 
-    struct RevokingSink<'a> {
+    struct ChangingDestinationSink<'a> {
         app: &'a BotState,
         enrollment: db::GuildEnrollment,
         http: serenity::http::Http,
+        install_fence: bool,
     }
 
     #[serenity::async_trait]
-    impl LogDelivery for RevokingSink<'_> {
+    impl LogDelivery for ChangingDestinationSink<'_> {
         async fn send(&self, _: ChannelId, _: CreateMessage) -> anyhow::Result<()> {
             panic!("system logs must use the fenced transport");
         }
@@ -1553,9 +1642,12 @@ async fn system_log_approval_is_rechecked_at_the_transport_boundary() {
             on_global_rate_limit: &crate::discord::OnGlobalRateLimitCallback,
             attempt: Option<&mut crate::discord::LogAttempt<'_>>,
         ) -> anyhow::Result<bool> {
-            // The first routing decision is complete. Revoke before the
-            // transport's last check, as can happen while the bucket is busy.
-            set_system_log_destination(self.app, self.enrollment.clone(), None).await;
+            // Simulate a change while the report waits for the transport.
+            if self.install_fence {
+                set_system_log_test_move_fence(&self.app.db, self.enrollment.guild_id, true).await;
+            } else {
+                set_system_log_destination(self.app, self.enrollment.clone(), None).await;
+            }
             self.http
                 .send_after_rate_limit(
                     channel,
@@ -1569,31 +1661,34 @@ async fn system_log_approval_is_rechecked_at_the_transport_boundary() {
         }
     }
 
-    let f = Fixture::new();
-    let enrollment = db::enroll_guild(&f.app.db, 789, 100)
-        .await
-        .unwrap()
-        .unwrap();
-    set_system_log_destination(&f.app, enrollment.clone(), Some(456)).await;
-    let (http, calls, server) = discord_status_proxy(404, 10003).await;
-    let sink = RevokingSink {
-        app: &f.app,
-        enrollment,
-        http,
-    };
-    assert_eq!(
-        emit_system_notice_to(
-            &f.app,
-            &sink,
-            GuildId::new(789),
-            "fixture".into(),
-            Admission::Immediate
-        )
-        .await,
-        Delivery::Dropped
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    server.abort();
+    for install_fence in [false, true] {
+        let f = Fixture::new();
+        let enrollment = db::enroll_guild(&f.app.db, 789, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        set_system_log_destination(&f.app, enrollment.clone(), Some(456)).await;
+        let (http, calls, server) = discord_status_proxy(404, 10003).await;
+        let sink = ChangingDestinationSink {
+            app: &f.app,
+            enrollment,
+            http,
+            install_fence,
+        };
+        assert_eq!(
+            emit_system_notice_to(
+                &f.app,
+                &sink,
+                GuildId::new(789),
+                "fixture".into(),
+                Admission::Immediate
+            )
+            .await,
+            Delivery::Dropped
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
 }
 
 #[tokio::test]

@@ -283,7 +283,10 @@ requests retain their identities. The bot applies the migration during the
 Migration 0035 moves old per-server system log channel IDs into the system
 admin console as destinations awaiting approval. A system admin must approve a
 channel in a server where the bot is enrolled before system logs can reach it.
-The approval ends with the current bot enrollment. Outstanding legacy system
+The bot must have View Channel, Send Messages, and Embed Links in the approved
+text or announcement channel. A persisted guild move fence pauses system log
+delivery and approval changes. The approval ends with the current bot
+enrollment. Outstanding legacy system
 log requests are closed during the upgrade. Migration removes any global
 system rows from the active channel table. Historical global rows stay in
 `legacy_global_log_channels` with delivery disabled. Compatibility rows in

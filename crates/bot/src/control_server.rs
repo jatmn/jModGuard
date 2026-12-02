@@ -285,18 +285,16 @@ async fn authorize_write(worker: &BotState, job: &Job) -> Result<(), &'static st
             .ok_or("Invalid Discord channel ID.")?;
         let validation = tokio::time::timeout(
             Duration::from_secs(3),
-            crate::discord::validate_log_channel_guild(
-                http,
-                guild,
+            crate::discord::validate_system_log_channel(
+                &http,
+                serenity::model::id::GuildId::new(guild),
                 serenity::model::id::ChannelId::new(channel),
             ),
         )
         .await;
         match validation {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                return Err("Use a channel in the selected server that can receive messages.");
-            }
+            Ok(Err(message)) => return Err(message),
             Err(_) => return Err("Discord channel verification timed out."),
         }
         // The live check can cross a role or lease change. Keep the apply
@@ -831,12 +829,57 @@ mod tests {
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
                 let route = line.split_whitespace().nth(1).unwrap();
-                let (id, guild, kind) = match route {
-                    "/api/v10/channels/456" => ("456", "10", 0),
-                    "/api/v10/channels/457" => ("457", "20", 0),
-                    "/api/v10/channels/458" => ("458", "10", 4),
-                    _ => panic!("unexpected Discord request {line:?}"),
+                use serde_json::json;
+                let user = json!({"id": "8", "username": "jmodguard", "bot": true});
+                let role = |id, name, permissions| {
+                    json!({
+                        "id": id, "name": name, "permissions": permissions,
+                        "color": 0, "colors": {"primary_color": 0},
+                        "position": 0, "hoist": false, "managed": false
+                    })
                 };
+                let channel = |id, guild, kind, overwrites| {
+                    json!({
+                        "id": id, "guild_id": guild, "type": kind,
+                        "name": "notice", "permission_overwrites": overwrites
+                    })
+                };
+                let deny_member =
+                    |bits| json!([{"id": "8", "type": 1, "allow": "0", "deny": bits}]);
+                let body = match route {
+                    "/api/v10/users/@me" => user,
+                    "/api/v10/guilds/10/members/8" => json!({
+                        "user": user, "roles": ["11"], "deaf": false, "mute": false, "flags": 0
+                    }),
+                    "/api/v10/guilds/10" => json!({
+                        "id": "10", "name": "fixture", "owner_id": "9",
+                        "verification_level": 0, "default_message_notifications": 0,
+                        "explicit_content_filter": 0, "emojis": [], "features": [],
+                        "mfa_level": 0, "system_channel_flags": 0, "premium_tier": 0,
+                        "preferred_locale": "en-US", "nsfw_level": 0, "stickers": [],
+                        "premium_progress_bar_enabled": false,
+                        "roles": [role("10", "@everyone", "19456"), role("11", "bot", "0")]
+                    }),
+                    // A role overwrite restores Send Messages denied by @everyone.
+                    "/api/v10/channels/456" => channel(
+                        "456",
+                        "10",
+                        0,
+                        json!([
+                            {"id": "10", "type": 0, "allow": "0", "deny": "2048"},
+                            {"id": "11", "type": 0, "allow": "2048", "deny": "0"}
+                        ]),
+                    ),
+                    "/api/v10/channels/457" => channel("457", "20", 0, json!([])),
+                    "/api/v10/channels/458" => channel("458", "10", 4, json!([])),
+                    "/api/v10/channels/459" => channel("459", "10", 11, json!([])),
+                    "/api/v10/channels/460" => channel("460", "10", 0, deny_member("2048")),
+                    "/api/v10/channels/461" => channel("461", "10", 0, deny_member("16384")),
+                    "/api/v10/channels/462" => channel("462", "10", 0, deny_member("1024")),
+                    "/api/v10/channels/463" => channel("463", "10", 5, json!([])),
+                    _ => panic!("unexpected Discord request {line:?}"),
+                }
+                .to_string();
                 loop {
                     line.clear();
                     stream.read_line(&mut line).await.unwrap();
@@ -845,7 +888,6 @@ mod tests {
                     }
                 }
                 seen.fetch_add(1, Ordering::SeqCst);
-                let body = serde_json::json!({"id": id, "guild_id": guild, "type": kind, "name": "notice"}).to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -880,31 +922,36 @@ mod tests {
             ControlReply::Saved { .. }
         ));
 
-        for invalid in [457, 458] {
-            assert_eq!(
-                failure_message(&request(7, change(Some(invalid)))),
-                "Use a channel in the selected server that can receive messages."
-            );
-        }
-        assert!(
-            db::approved_system_log_destination(&bot.db, 10)
-                .await
-                .unwrap()
-                .is_none()
-        );
         assert!(matches!(
             request(7, change(Some(456))),
             ControlReply::Saved { .. }
         ));
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        for invalid in [457, 458, 459] {
+            assert_eq!(
+                failure_message(&request(7, change(Some(invalid)))),
+                "Use a text or announcement channel in the selected server."
+            );
+        }
+        for denied in [460, 461, 462] {
+            assert_eq!(
+                failure_message(&request(7, change(Some(denied)))),
+                "The bot needs View Channel, Send Messages, and Embed Links in the selected channel."
+            );
+        }
         assert_eq!(
             db::approved_system_log_destination(&bot.db, 10)
                 .await
                 .unwrap()
                 .unwrap()
                 .channel_id,
-            456
+            456,
+            "an invalid replacement must preserve the saved destination"
         );
+        assert!(matches!(
+            request(7, change(Some(463))),
+            ControlReply::Saved { .. }
+        ));
 
         let grant_id = db::list_system_admins(&bot.db)
             .await

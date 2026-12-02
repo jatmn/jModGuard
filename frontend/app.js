@@ -793,7 +793,7 @@ function TabSystemLogChannels() {
   const serverLabel = (row) => row.guild_name ? `${row.guild_name} (${row.guild_id})` : row.guild_id;
   const configured = destinations.filter((row) => row.channel_id);
   return h("section", null,
-    pageHeader("System log channels", "Approve a Discord channel in each server that should receive system logs.",
+    pageHeader("System log channels", "Approve a Discord text or announcement channel where the bot can view the channel, send messages, and embed links.",
       h(ActionButton, { className: "btn btn-sm", onClick: result.refresh }, "Refresh")),
     h("p", null, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
     result.loading && h("p", { role: "status" }, "Loading system log destinations…"),
