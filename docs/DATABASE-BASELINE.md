@@ -41,7 +41,7 @@ modified or used to establish provider-specific behavior.
 
 Use a new local SQLite path or an empty remote libSQL database, with matching bot/API
 binaries. Start the bot to initialize it, then the API. Core migration
-`0023_baseline.sql` creates the v0.2.0 schema and migrations 0024–0034 run after it.
+`0023_baseline.sql` creates the v0.2.0 schema and migrations 0024–0035 run after it.
 Guild stores start from `0016_baseline.sql` at schema version 17 and run migrations
 0017–0024 after it. Existing installations at or past those baseline versions
 resume from their recorded version. For a recognized earlier database, upgrade
@@ -276,3 +276,24 @@ server request. Existing server admin grants and pending or approved guild
 requests retain their identities. The bot applies the migration during the
 [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to core schema
 34. The guild schema stays at 25.
+
+
+## System log destinations
+
+Migration 0035 moves old per-server system log channel IDs into the system
+admin console as destinations awaiting approval. A system admin must approve a
+channel in a server where the bot is enrolled before system logs can reach it.
+The bot must have View Channel, Send Messages, and Embed Links in the approved
+text or announcement channel. A persisted guild move fence pauses system log
+delivery and approval changes. The approval ends with the current bot
+enrollment. Outstanding legacy system
+log requests are closed during the upgrade. Migration removes any global
+system rows from the active channel table. Historical global rows stay in
+`legacy_global_log_channels` with delivery disabled. Compatibility rows in
+guild stores never backed system log delivery and grant no approval.
+System audit records and log templates keep their existing storage. Existing
+guild ignore filters no longer apply to system logs.
+
+The bot applies this migration during the
+[paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to core schema
+35. The guild schema stays at 25.

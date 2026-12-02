@@ -814,3 +814,98 @@ fn builtin_command_access_migration_drops_legacy_rows_and_is_idempotent() {
     }
     cleanup_db(&path);
 }
+
+#[test]
+fn system_log_migration_marks_legacy_destinations_inactive() {
+    let path = tmp_db_path("system_log_destinations");
+    let conn = Connection::open(&path).unwrap();
+    let before_system_logs = MIGRATIONS.partition_point(|(version, _)| *version <= 34);
+    apply_core_steps(&conn, &MIGRATIONS[..before_system_logs]);
+    write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, "34").unwrap();
+    conn.execute_batch_bounded(
+        "INSERT INTO guild_enrollments VALUES (42,'current',100,1);
+         INSERT INTO log_channels VALUES
+            (0,'system',111),(42,'system',222),(43,'system',333),
+            (42,'member_join',444),(44,'system',0);
+         INSERT INTO events (guild_id,event_type,data,created_at)
+            VALUES (42,'system','retained audit','2026-09-07');
+         INSERT INTO templates VALUES (0,'system','retained template');
+         INSERT INTO legacy_global_log_channels VALUES ('system',555);
+         INSERT INTO bot_actions (id,guild_id,actor_id,request_key,request_created_at,resource,
+                                  payload,state,created_at,expires_at,enrollment_id,joined_at_ns)
+         VALUES ('legacy',42,7,'legacy',100,'log:system','{}','uncertain',100,200,'current',100),
+                ('normal',42,7,'normal',100,'log:member_join','{}','uncertain',100,200,'current',100);",
+        64 * 1024 * 1024,
+    )
+    .unwrap();
+    drop(conn);
+
+    assert!(is_schema_not_ready(
+        &Db::open_with(options(&path, false)).err().unwrap()
+    ));
+    drop(Db::open_with(options(&path, true)).unwrap());
+    let db = Db::open_with(options(&path, false)).unwrap();
+    let rows = tokio_test_block_on(system_log_destinations(&db)).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.guild_id,
+                row.channel_id.as_deref(),
+                row.approved,
+                row.enrollment.is_some()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (42, Some("222"), false, true),
+            (43, Some("333"), false, false)
+        ],
+    );
+    assert!(
+        tokio_test_block_on(approved_system_log_destination(&db, 42))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        tokio_test_block_on(list_log_channels(&db, 42)).unwrap(),
+        [("member_join".into(), 444)]
+    );
+    db.with_conn_sync(|conn| {
+        let (legacy, archive, audit, template): (i64, i64, String, String) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM log_channels WHERE event_type='system'),
+                (SELECT channel_id FROM legacy_global_log_channels WHERE event_type='system'),
+                (SELECT data FROM events WHERE event_type='system'),
+                (SELECT template FROM templates WHERE event_type='system' AND guild_id=0)",
+            (),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(
+            (legacy, archive, audit.as_str(), template.as_str()),
+            (0, 555, "retained audit", "retained template")
+        );
+        let mut stmt = conn.prepare("SELECT id,state,outcome FROM bot_actions ORDER BY id")?;
+        let actions = stmt
+            .query_map((), |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            actions,
+            [
+                (
+                    "legacy".into(),
+                    "failed".into(),
+                    Some("system_log_requires_approval".into())
+                ),
+                ("normal".into(), "uncertain".into(), None),
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    cleanup_db(&path);
+}

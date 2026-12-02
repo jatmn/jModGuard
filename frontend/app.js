@@ -754,6 +754,75 @@ function TabSystemAdmins() {
   );
 }
 
+function SystemLogDestinationEditor({ row, refresh }) {
+  const [channelId, setChannelId] = useState(row.channel_id || "");
+  const channel = channelId.trim();
+  const save = async (destination) => {
+    try {
+      await api(`/api/system-log-channels/${row.guild_id}`, "PUT", {
+        enrollment_id: row.enrollment.id,
+        channel_id: destination,
+      });
+    } catch (error) {
+      if (error.status === 403 || error.status === 409) refresh();
+      throw error;
+    }
+    refresh();
+    toast(destination ? "System log channel approved." : "System log destination removed.", "success");
+  };
+  return h("div", { className: "row form-actions" },
+    h("label", null, "Discord channel ID",
+      h(Box, { component: "input", className: "input", inputMode: "numeric",
+        value: channelId, onChange: (event) => setChannelId(event.target.value) }),
+    ),
+    h(ActionButton, { className: "btn btn-primary",
+      disabled: !/^[1-9][0-9]{0,18}$/.test(channel) || (row.approved && row.channel_id === channel),
+      onClick: () => save(channel),
+    }, "Approve channel"),
+    row.channel_id && h(ActionButton, { className: "btn", onClick: () => save(null) },
+      "Remove destination"),
+  );
+}
+
+function TabSystemLogChannels() {
+  const result = useCachedApiRead("/api/system-log-channels", "destinations", { cache: false });
+  const [guildId, setGuildId] = useState("");
+  const destinations = result.data?.destinations || [];
+  const enrolled = destinations.filter((row) => row.enrollment);
+  const selected = enrolled.find((row) => row.guild_id === guildId);
+  const serverLabel = (row) => row.guild_name ? `${row.guild_name} (${row.guild_id})` : row.guild_id;
+  const configured = destinations.filter((row) => row.channel_id);
+  return h("section", null,
+    pageHeader("System log channels", "Approve a Discord text or announcement channel where the bot can view the channel, send messages, and embed links.",
+      h(ActionButton, { className: "btn btn-sm", onClick: result.refresh }, "Refresh")),
+    h("p", null, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
+    result.loading && h("p", { role: "status" }, "Loading system log destinations…"),
+    result.error && h("p", { role: "alert" }, result.error.message),
+    result.data && h(Paper, { className: "card bg-base-100 card-border", "data-no-draft": true },
+      h("div", { className: "card-body" },
+        enrolled.length ? h("label", null, "Server",
+          h(Select, { className: "select", value: selected?.guild_id || "",
+            onChange: (event) => setGuildId(event.target.value) },
+            h("option", { value: "" }, "Choose a server"),
+            enrolled.map((row) => h("option", { key: row.guild_id, value: row.guild_id }, serverLabel(row))),
+          ),
+        ) : h("p", null, "The bot has no active servers."),
+        selected && h(SystemLogDestinationEditor, {
+          key: JSON.stringify([selected.enrollment.id, selected.channel_id, selected.approved]),
+          row: selected, refresh: result.refresh,
+        }),
+        h("h3", null, "Saved destinations"),
+        configured.length ? h("ul", { className: "list" }, configured.map((row) =>
+          h("li", { key: row.guild_id, className: "list-row" },
+            h("span", null, `${serverLabel(row)} · Channel ${row.channel_id}`),
+            h("span", null, row.approved ? "Approved" : row.enrollment ? "Needs approval" : "Inactive server"),
+          ),
+        )) : h("p", null, "No saved destinations."),
+      ),
+    ),
+  );
+}
+
 function TabServerApprovals() {
   const pending = useCachedApiRead("/api/server-enrollments/pending", "requests", { cache: false });
   return h("section", null,
@@ -2828,6 +2897,7 @@ function Content() {
   if (tab === "servers") return h(TabOwnerServers);
   if (tab === "server-enrollment") return h(TabServerEnrollment);
   if (tab === "server-approvals") return h(TabServerApprovals);
+  if (tab === "system-log-channels") return h(TabSystemLogChannels);
   if (tab === "system-admins") return h(TabSystemAdmins);
   if (Object.hasOwn(ownerSections, tab)) return h(ownerSections[tab]);
   if (tab === "deletions") return h(TabDeletions, { key: state.guildId });
@@ -3012,6 +3082,7 @@ const workspaceNavigation = [
     ["servers", "Bot servers", "bot-servers"],
     ["server-enrollment", "Your servers", "enrollment"],
     ["server-approvals", "Server approvals", "approver"],
+    ["system-log-channels", "System log channels", "system-logs"],
   ]],
   ["Owner", [
     ["server-admins", "Server admins", "owner"], ["resources", "Bot Resources", "owner"],
@@ -3183,6 +3254,7 @@ function tabAllowed(tab) {
   if (access === "enrollment") return canRequestServerEnrollment();
   if (access === "deletions") return canHandleDeletions();
   if (access === "approver") return isSystemAdmin();
+  if (access === "system-logs") return isBotOwner() || isSystemAdmin();
   return guildAccessRank[guildAccess()] >= guildAccessRank[access];
 }
 
@@ -8006,7 +8078,8 @@ function tabLogChannels() {
         "Bot actions shows the full result of each change.",
       ],
     }),
-    ...state.config.log_channels.map((lc) => h(LogChannelCard, { key: lc.event, lc })),
+    ...state.config.log_channels.filter((lc) => lc.event !== "system")
+      .map((lc) => h(LogChannelCard, { key: lc.event, lc })),
   );
 }
 
@@ -8180,7 +8253,7 @@ function LogChannelCard({ lc }) {
 }
 
 function actionIsLogChannel(job) {
-  return job && job.action && job.action.kind === "set_log_channel";
+  return job?.action?.kind === "set_log_channel" && job.action.event !== "system";
 }
 
 function actionCanCancel(job) {
@@ -8189,7 +8262,7 @@ function actionCanCancel(job) {
   const unstarted = job.state === "pending" || job.state === "claimed";
   switch (kind) {
     case "set_log_channel":
-      return canEditSettings() && (unstarted || job.state === "running" || job.state === "uncertain");
+      return actionIsLogChannel(job) && canEditSettings() && (unstarted || job.state === "running" || job.state === "uncertain");
     case "member_sync":
       return canManageServer() && unstarted;
     case "ban":
@@ -12952,6 +13025,7 @@ function TabOwnerDeletions() {
 function tabActions() {
   const guildId = state.guildId;
   const result = useApiRead(`/api/guilds/${guildId}/actions`);
+  const actions = (result.data || []).filter((job) => job.action.kind !== "set_log_channel" || actionIsLogChannel(job));
   return h(
     "div",
     null,
@@ -12973,7 +13047,7 @@ function tabActions() {
     h(
       DataTable,
       { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
-      result.loading || result.error || !result.data?.length
+      result.loading || result.error || !actions.length
         ? h(
             "tr",
             null,
@@ -12987,7 +13061,7 @@ function tabActions() {
                   : "No bot actions yet.",
             ),
           )
-        : result.data.map((job) =>
+        : actions.map((job) =>
             h(
               "tr",
               { key: job.id },

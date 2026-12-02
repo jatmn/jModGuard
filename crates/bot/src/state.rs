@@ -1034,6 +1034,8 @@ pub struct BotState {
     /// Test seam. Production reads [`Self::discord_cache`] instead.
     control_actor_lookup: Mutex<Option<Arc<ControlActorLookup>>>,
     member_lookup: Mutex<Option<Arc<MemberLookup>>>,
+    // The writer listener starts before the Discord client is initialized.
+    control_discord_http: Mutex<Option<Arc<serenity::http::Http>>>,
     discord_cache: Mutex<Option<Arc<serenity::cache::Cache>>>,
     pub(crate) remembered_discord_targets: crate::discord::RememberedDiscordTargets,
     /// Gateway access changes queued for the WebUI (#653).
@@ -1153,6 +1155,7 @@ impl BotState {
             ready_shards: Mutex::new(ShardSessions::default()),
             control_actor_lookup: Mutex::new(None),
             member_lookup: Mutex::new(None),
+            control_discord_http: Mutex::new(None),
             discord_cache: Mutex::new(None),
             remembered_discord_targets: crate::discord::RememberedDiscordTargets::default(),
             access_marks: Default::default(),
@@ -1357,6 +1360,7 @@ impl BotState {
     }
 
     pub fn install_http_member_lookup(&self, http: Arc<serenity::http::Http>) {
+        *self.control_discord_http.lock() = Some(Arc::clone(&http));
         self.install_member_lookup(move |guild_id, user_id| {
             let http = Arc::clone(&http);
             async move {
@@ -1373,6 +1377,10 @@ impl BotState {
                 }
             }
         });
+    }
+
+    pub(crate) fn control_discord_http(&self) -> Option<Arc<serenity::http::Http>> {
+        self.control_discord_http.lock().clone()
     }
 
     pub async fn authorize_control_actor(

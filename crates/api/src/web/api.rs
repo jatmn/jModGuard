@@ -152,6 +152,7 @@ pub async fn guild_config(
     for event in crate::types::EVENT_TYPES
         .into_iter()
         .chain(crate::types::ACTIVITY_LOG_EVENTS)
+        .filter(|event| *event != crate::types::SYSTEM_LOG_EVENT)
     {
         let guild_row = snapshot.guild_log_channels.get(event).copied();
         let effective = guild_row.unwrap_or(0);
@@ -996,6 +997,16 @@ pub async fn delete_template(
 // log channels
 // ---------------------------------------------------------------------------
 
+fn require_guild_log_channel(event: &str) -> ApiResult<()> {
+    if event == crate::types::SYSTEM_LOG_EVENT {
+        return Err(anyhow::anyhow!(
+            "Use the System log channels page to manage this destination."
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub async fn put_log_filter(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -1005,6 +1016,7 @@ pub async fn put_log_filter(
 ) -> ApiResult<Json<serde_json::Value>> {
     let auth = real_guild_scope(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
+    require_guild_log_channel(&event)?;
     let scope = super::configuration_write_scope(&app, &auth, guild_id, guild_id as i64)?;
     let (request, target) = scope.to_wires();
     let (_, body) = app
@@ -1067,6 +1079,7 @@ pub async fn get_logchannel(
 ) -> ApiResult<Json<serde_json::Value>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
+    require_guild_log_channel(&event)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let guild_override = db::list_enrolled_log_channels(&app.db, scope)
         .await?
@@ -1091,6 +1104,7 @@ pub async fn put_logchannel(
 ) -> ApiResult<(StatusCode, Json<db::BotAction>)> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
+    require_guild_log_channel(&event)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
     if scope == GLOBAL_SCOPE {
         return Err(ApiError(anyhow::anyhow!(
@@ -1129,6 +1143,7 @@ pub async fn delete_logchannel(
 ) -> ApiResult<(StatusCode, Json<db::BotAction>)> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
+    require_guild_log_channel(&event)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
     if scope == GLOBAL_SCOPE {
         return Err(ApiError(anyhow::anyhow!(
@@ -1979,9 +1994,12 @@ pub(super) async fn enqueue_action(
 fn can_access_action(auth: &AuthCtx, guild: u64, action: &Action, need: GuildAccess) -> bool {
     match action {
         Action::Ban { .. } | Action::Unban { .. } => auth.can_ban_members(guild),
-        Action::SetLogChannel { .. } => auth
-            .guild_access(guild)
-            .is_some_and(|access| access >= need),
+        Action::SetLogChannel { .. } => {
+            !action.changes_system_log_channel()
+                && auth
+                    .guild_access(guild)
+                    .is_some_and(|access| access >= need)
+        }
         Action::MemberSync { .. } => auth.can_manage(guild),
         // Owner-only platform action; never exposed through guild dashboards.
         Action::LeaveGuild {} => false,

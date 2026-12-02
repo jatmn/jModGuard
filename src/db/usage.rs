@@ -85,6 +85,7 @@ fn data_group(name: &str) -> usize {
             | "rules"
             | "templates"
             | "log_channels"
+            | "system_log_destinations"
             | "badwords"
             | "log_filters"
             | "meta"

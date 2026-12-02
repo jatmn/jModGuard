@@ -130,6 +130,7 @@ export const NAV_ICONS = {
   resources: { icon: "activity", intent: "info" },
   "system-admins": { icon: "users", intent: "members" },
   "server-approvals": { icon: "server", intent: "info" },
+  "system-log-channels": { icon: "hash", intent: "neutral" },
   // The sidebar's own buttons: owner tools, preview exit and the account footer.
   administration: { icon: "crown", intent: "info" },
   "view-as": { icon: "eye", intent: "info" },

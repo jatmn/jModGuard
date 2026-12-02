@@ -14832,3 +14832,136 @@ async fn recording_an_operator_request_again_fills_only_its_original_servers() {
         "a server that joined later never takes part"
     );
 }
+
+#[tokio::test]
+async fn system_log_routes_require_current_platform_authority_and_hide_guild_mapping() {
+    let f = Fixture::new(false).await;
+    f.enroll(10).await;
+    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
+    let owner = enrollment_approver_cookie(&f).await;
+    let list = "/api/system-log-channels";
+    let save = "/api/system-log-channels/10";
+    let channel = "123456789012345678";
+    let body =
+        serde_json::json!({"enrollment_id": enrollment.id, "channel_id": channel}).to_string();
+    let revoke_body =
+        serde_json::json!({"enrollment_id": enrollment.id, "channel_id": null}).to_string();
+    let request = |method, path, body, cookie| owner_router_request(&f, method, path, body, cookie);
+
+    assert_eq!(
+        request("POST", list, "", &f.cookie).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request("PUT", save, &body, &f.cookie).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(request("POST", list, "", &owner).await.0, StatusCode::OK);
+    assert_eq!(
+        request(
+            "POST",
+            "/api/system-admins/grant",
+            r#"{"user_id":"42"}"#,
+            &owner
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(f.request("POST", list, "").await.0, StatusCode::FORBIDDEN);
+
+    let (status, response) = request("PUT", save, &body, &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, response) = request("POST", list, "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["destinations"][0]["channel_id"], channel);
+    assert_eq!(response["destinations"][0]["approved"], true);
+    let (status, cfg) = f
+        .request_token("POST", "/api/guilds/10/config", "", Some(&enrollment.id))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cfg}");
+    assert!(
+        !cfg["log_channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["event"] == "system")
+    );
+    assert!(
+        cfg["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["event"] == "system")
+    );
+    let (status, guild_routes) = f
+        .request_token(
+            "GET",
+            "/api/guilds/10/logchannels",
+            "",
+            Some(&enrollment.id),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{guild_routes}");
+    assert_eq!(guild_routes["guild"], serde_json::json!([]));
+    for (method, endpoint, body) in [
+        ("POST", "/api/guilds/10/logchannels/system", ""),
+        (
+            "PUT",
+            "/api/guilds/10/logchannels/system",
+            r#"{"request_id":"unused","channel_id":"999"}"#,
+        ),
+        (
+            "DELETE",
+            "/api/guilds/10/logchannels/system",
+            r#"{"request_id":"unused"}"#,
+        ),
+        ("PUT", "/api/guilds/10/logfilters/system", "{}"),
+    ] {
+        let (status, response) = f
+            .request_token(method, endpoint, body, Some(&enrollment.id))
+            .await;
+        assert!(status.is_client_error(), "{status} {response}");
+        assert!(!response.to_string().contains(channel), "{response}");
+    }
+    assert_eq!(
+        db::approved_system_log_destination(&f.app.db, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .channel_id
+            .to_string(),
+        channel
+    );
+
+    let grant_id = db::list_system_admins(&f.app.db)
+        .await
+        .unwrap()
+        .remove(0)
+        .grant_id;
+    let remove_grant = serde_json::json!({"grant_id": grant_id}).to_string();
+    assert_eq!(
+        request("DELETE", "/api/system-admins/42", &remove_grant, &owner)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        request("POST", list, "", &f.cookie).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request("PUT", save, &revoke_body, &f.cookie).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request("PUT", save, &revoke_body, &owner).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        db::approved_system_log_destination(&f.app.db, 10)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

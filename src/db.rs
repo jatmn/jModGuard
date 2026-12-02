@@ -50,6 +50,8 @@ mod system_admins;
 pub use system_admins::*;
 mod guild_join_info;
 pub use guild_join_info::*;
+mod system_log_destinations;
+pub use system_log_destinations::*;
 mod configuration;
 mod known_bad_images;
 mod known_spam;
@@ -121,6 +123,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         34,
         include_str!("../migrations/0034_server_enrollment_requests.sql"),
+    ),
+    (
+        35,
+        include_str!("../migrations/0035_system_log_destinations.sql"),
     ),
 ];
 

@@ -45,6 +45,14 @@ pub struct CopyAck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlOp {
+    SetSystemLogDestination {
+        enrollment: GuildEnrollment,
+        #[serde(
+            serialize_with = "crate::ids::ser_opt_i64_str",
+            deserialize_with = "crate::ids::de_opt_i64"
+        )]
+        channel_id: Option<i64>,
+    },
     GrantSystemAdmin {
         user_id: i64,
     },
@@ -525,7 +533,8 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::ApproveServerAdminRequest { .. }
         | ControlOp::DenyServerAdminRequest { .. }
         | ControlOp::ApproveServerEnrollment { .. }
-        | ControlOp::DenyServerEnrollment { .. } => ControlActorNeed::EnrollmentApprover,
+        | ControlOp::DenyServerEnrollment { .. }
+        | ControlOp::SetSystemLogDestination { .. } => ControlActorNeed::EnrollmentApprover,
         ControlOp::RequestServerEnrollment { user_id, .. }
         | ControlOp::ApplyForServerEnrollment { user_id, .. } => {
             ControlActorNeed::Identity(*user_id)
@@ -982,6 +991,13 @@ async fn apply_control_inner(
     actor: Option<i64>,
 ) -> Result<ControlReply> {
     match op {
+        ControlOp::SetSystemLogDestination {
+            enrollment,
+            channel_id,
+        } => {
+            system_log_destinations::set_system_log_destination(db, enrollment, channel_id).await?;
+            saved_null()
+        }
         ControlOp::GrantSystemAdmin { user_id } => {
             Ok(access_change_reply(grant_system_admin(db, user_id).await?))
         }

@@ -202,6 +202,11 @@ async fn enqueue_bot_action_inner(
     let guild = scope.guild;
     limits.validate()?;
     action.validate()?;
+    // Existing jobs must still decode and be claimable so the worker can retire them.
+    anyhow::ensure!(
+        !action.changes_system_log_channel(),
+        "system log channels require approval in System log channels"
+    );
     anyhow::ensure!(guild > 0 && actor > 0, "invalid guild or actor");
     anyhow::ensure!(
         !request.is_empty()
@@ -661,6 +666,15 @@ async fn finish_bot_action_inner(
         } else {
             (state, outcome)
         };
+        let (state, outcome) =
+            if state == ActionState::Succeeded && job.action.changes_system_log_channel() {
+                (
+                    ActionState::Failed,
+                    "system_log_requires_approval".to_owned(),
+                )
+            } else {
+                (state, outcome)
+            };
         let write_fenced = policy == CompletionPolicy::Dispatched
             && state == ActionState::Succeeded
             && super::guild_stores::guild_write_fenced(&tx, job.guild_id)?;

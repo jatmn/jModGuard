@@ -218,6 +218,24 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                     .saturating_mul(512)
                     .saturating_add(u64::try_from(id_bytes)?.saturating_mul(8))
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
+            } else if target == 35 {
+                let (destinations, jobs): (i64, i64) = tx.query_row(
+                    "SELECT (SELECT COUNT(*) FROM log_channels
+                             WHERE event_type='system' AND guild_id>0 AND channel_id>0),
+                            (SELECT COUNT(*) FROM bot_actions WHERE resource='log:system'
+                             AND state IN ('pending','claimed','running','uncertain'))",
+                    (),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                // Closing active receipts moves their index entries and can
+                // write existing action pages. The payload itself is unchanged.
+                let receipt_pages = u64::try_from(jobs)?
+                    .saturating_mul(8)
+                    .saturating_mul(tx.capacity_page_size()?);
+                u64::try_from(destinations)?
+                    .saturating_mul(512)
+                    .saturating_add(receipt_pages)
+                    .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
             } else if matches!(target, 28 | 29 | 31 | 33 | 34) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH

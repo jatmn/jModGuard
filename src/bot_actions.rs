@@ -95,6 +95,10 @@ impl Action {
         }
         Ok(())
     }
+    pub fn changes_system_log_channel(&self) -> bool {
+        matches!(self, Self::SetLogChannel { event, .. } if event == crate::types::SYSTEM_LOG_EVENT)
+    }
+
     pub fn resource(&self) -> String {
         match self {
             Self::Ban { user_id, .. } => format!("ban:{user_id}"),
