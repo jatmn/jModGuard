@@ -455,18 +455,16 @@ async fn caller_cancellation_and_removal_cannot_release_a_live_writer_lock() {
     assert!(independent.cleanup(f.db.clone(), t.clone()).await.is_err());
     child_probe(&f.local, true);
     resume_tx.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if f.job(&t).await.state == EvidenceState::CleanupPending
-                && independent.cleanup(f.db.clone(), t.clone()).await.is_ok()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
+    let completed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.local.admission.acquire(),
+    )
     .await
+    .expect("the cancelled caller's transfer did not finish")
     .unwrap();
+    drop(completed);
+    assert_eq!(f.job(&t).await.state, EvidenceState::CleanupPending);
+    independent.cleanup(f.db.clone(), t.clone()).await.unwrap();
     child_probe(&f.local, false);
     assert_eq!(f.job(&t).await.state, EvidenceState::Erased);
 }

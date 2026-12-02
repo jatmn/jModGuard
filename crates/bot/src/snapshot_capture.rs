@@ -4521,7 +4521,7 @@ mod tests {
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
         let snowflake = |offset: u64| {
-            let ms = chrono::Utc::now().timestamp_millis() as u64 - 1_420_070_400_000;
+            let ms = app.snapshots.started_at_ms as u64 - 1_420_070_400_000;
             MessageId::new((ms << 22) + offset)
         };
         let (edited, bulk_cached, bulk_unseen) = (snowflake(1), snowflake(2), snowflake(3));
@@ -4534,11 +4534,13 @@ mod tests {
             app.snapshots
                 .on_gateway_event(&app, ctx.clone(), &Event::MessageCreate(create));
         }
+        let edited_at =
+            chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms + 1).unwrap();
         let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
             "id": edited.to_string(), "channel_id": "456", "guild_id": "789",
             "author": {"id": "42", "username": "advisor", "discriminator": "0"},
             "content": "second draft text",
-            "edited_timestamp": chrono::Utc::now().to_rfc3339()
+            "edited_timestamp": edited_at.to_rfc3339()
         }))
         .unwrap();
         app.snapshots
@@ -4623,7 +4625,7 @@ mod tests {
         store.close_membership(scope).await.unwrap();
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
-        let ms = chrono::Utc::now().timestamp_millis() as u64 - 1_420_070_400_000;
+        let ms = app.snapshots.started_at_ms as u64 - 1_420_070_400_000;
         let id = MessageId::new((ms << 22) + 1);
         let create: serenity::model::event::MessageCreateEvent =
             serde_json::from_value(message_json(id, "observed before the outage")).unwrap();
@@ -5285,16 +5287,17 @@ mod tests {
         app.snapshots.content_access.lock().insert(789);
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let id = MessageId::new(((now as u64 - 1_420_070_400_000) << 22) + 1);
         app.snapshots.remember_recent(
             &scope,
             &cache_observation(id.get() as i64, now, "cached original"),
             true,
         );
+        let edited_at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
         let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
             "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-            "content": "current edit", "edited_timestamp": chrono::Utc::now().to_rfc3339()
+            "content": "current edit", "edited_timestamp": edited_at.to_rfc3339()
         }))
         .unwrap();
         app.snapshots
@@ -5323,7 +5326,7 @@ mod tests {
         app.snapshots.content_access.lock().insert(789);
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let id = MessageId::new(((now as u64 - 1_420_070_400_000) << 22) + 1);
         app.snapshots.remember_recent(
             &scope,
@@ -5333,9 +5336,10 @@ mod tests {
         // The real maintenance failure path: the store rejects this cleanup time.
         app.snapshots.maintain_at(&app, Some(-1)).await;
         assert!(app.snapshots.capture_paused(&scope));
+        let edited_at = chrono::DateTime::from_timestamp_millis(now + 1).unwrap();
         let update: MessageUpdateEvent = serde_json::from_value(serde_json::json!({
             "id": id.to_string(), "channel_id": "456", "guild_id": "789",
-            "content": "current edit", "edited_timestamp": chrono::Utc::now().to_rfc3339()
+            "content": "current edit", "edited_timestamp": edited_at.to_rfc3339()
         }))
         .unwrap();
         app.snapshots
@@ -5387,7 +5391,7 @@ mod tests {
             .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
-        let now = chrono::Utc::now();
+        let now = chrono::DateTime::from_timestamp_millis(app.snapshots.started_at_ms).unwrap();
         let id = MessageId::new(((now.timestamp_millis() as u64 - 1_420_070_400_000) << 22) + 1);
         let create = serde_json::from_value(message_json(id, "original create text")).unwrap();
         app.snapshots

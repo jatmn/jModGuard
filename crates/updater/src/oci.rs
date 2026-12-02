@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -283,6 +285,8 @@ pub struct Registry {
     http: reqwest::Client,
     base: String,
     pull_token_service: Option<&'static str>,
+    #[cfg(test)]
+    signature_clock: Option<Arc<Mutex<chrono::DateTime<Utc>>>>,
 }
 
 impl Registry {
@@ -309,7 +313,26 @@ impl Registry {
                 .build()?,
             base: base.to_owned(),
             pull_token_service: (base == "https://ghcr.io").then_some("ghcr.io"),
+            #[cfg(test)]
+            signature_clock: None,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_fixture_signature_clock(
+        mut self,
+        clock: Arc<Mutex<chrono::DateTime<Utc>>>,
+    ) -> Self {
+        self.signature_clock = Some(clock);
+        self
+    }
+
+    fn signature_now(&self) -> chrono::DateTime<Utc> {
+        #[cfg(test)]
+        if let Some(clock) = &self.signature_clock {
+            return *clock.lock().unwrap();
+        }
+        Utc::now()
     }
 
     /// Configure authentication for a signed loopback registry fixture.
@@ -503,7 +526,7 @@ impl<'a> RepositoryPull<'a> {
                 manifest_digest,
                 manifest_bytes,
                 &signature,
-                Utc::now(),
+                self.registry.signature_now(),
                 expiry,
             );
         }
@@ -551,7 +574,7 @@ impl<'a> RepositoryPull<'a> {
                 manifest_digest,
                 manifest_bytes,
                 &envelope,
-                Utc::now(),
+                self.registry.signature_now(),
                 expiry,
             ) {
                 Ok(()) => return Ok(()),

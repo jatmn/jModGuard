@@ -35,10 +35,16 @@ use tokio::sync::RwLock;
 struct RegistryFixture {
     tag: String,
     objects: HashMap<String, Vec<u8>>,
-    delayed_payload: Option<(String, chrono::DateTime<chrono::Utc>)>,
+    payload_expiry: Option<PayloadExpiry>,
     failed_payload: Option<(String, StatusCode)>,
     watched_blob: Option<(String, Arc<AtomicUsize>)>,
     pulls: Option<Arc<Mutex<HashMap<String, PullRequests>>>>,
+}
+
+struct PayloadExpiry {
+    digest: String,
+    clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+    expires: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Default)]
@@ -122,12 +128,15 @@ async fn serve_object(
     {
         requests.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some((delayed, expires)) = &fixture.delayed_payload
-        && key == delayed
+    if let Some(payload) = &fixture.payload_expiry
+        && key == payload.digest
     {
-        let now = chrono::Utc::now();
-        assert!(now < *expires, "payload request must start before expiry");
-        tokio::time::sleep((*expires - now).to_std().unwrap()).await;
+        let mut clock = payload.clock.lock().unwrap();
+        assert!(
+            *clock < payload.expires,
+            "payload request must start before expiry"
+        );
+        *clock = payload.expires + chrono::Duration::milliseconds(1);
     }
     if let Some((failed, status)) = &fixture.failed_payload
         && key == failed
@@ -665,7 +674,10 @@ async fn cosign_payload_fetch_crossing_expiry_is_refused() {
     let digest = image(&mut fixture, 'e', b"\x7fELFsigned", "development");
     let tag = jmodguard_updater::signature::signature_tag_for_digest(&digest).unwrap();
     fixture.objects.remove(&tag);
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(3);
+    let expires = "2026-09-23T00:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let clock = Arc::new(Mutex::new(expires - chrono::Duration::seconds(1)));
     signing().sign(
         &mut fixture.objects,
         "api",
@@ -674,14 +686,17 @@ async fn cosign_payload_fetch_crossing_expiry_is_refused() {
         SigningKeyChoice::Current,
     );
     let manifest: serde_json::Value = serde_json::from_slice(&fixture.objects[&tag]).unwrap();
-    fixture.delayed_payload = Some((
-        manifest["layers"][0]["digest"].as_str().unwrap().into(),
+    fixture.payload_expiry = Some(PayloadExpiry {
+        digest: manifest["layers"][0]["digest"].as_str().unwrap().into(),
+        clock: Arc::clone(&clock),
         expires,
-    ));
+    });
     fixture.tag = digest;
     let (registry, server) = serve(fixture).await;
+    let registry = registry.with_fixture_signature_clock(clock);
     let result = registry.discover("api", "latest").await;
     server.abort();
+    let _ = server.await;
     assert_eq!(
         signature_rejection_phrase(&result.unwrap_err()),
         Some("expired image signature")
