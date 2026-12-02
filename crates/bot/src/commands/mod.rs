@@ -2125,8 +2125,9 @@ fn truncate_to_char_limit(text: &str, max_units: usize) -> String {
     text.chars().take(max_units).collect()
 }
 
+const DISCORD_MESSAGE_LIMIT: usize = 2000;
+
 fn render_outcome(cmd: &CommandDef, outcome: &BehaviorOutcome) -> String {
-    const DISCORD_MESSAGE_LIMIT: usize = 2000;
     // A skipped plan step stays visible whatever the response template, and
     // the reply body gives up room for it.
     let Some(notice) = outcome
@@ -2370,7 +2371,11 @@ fn prefix_messages(
     let suppress_mentions = suppress_untrusted_mentions(&cmd.behavior);
     let text = prefix_response_text(cmd, outcome).map(|text| {
         let text = match source {
-            Some(source) => truncate_to_char_limit(&format!("{source}\n{text}"), 2000),
+            Some(source) => {
+                let body_limit = DISCORD_MESSAGE_LIMIT - source.encode_utf16().count() - 1;
+                let body = jmodguard::log_embeds::clip(&text, body_limit);
+                format!("{source}\n{body}")
+            }
             None => text,
         };
         text_message(text, suppress_mentions)

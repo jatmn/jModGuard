@@ -4498,6 +4498,38 @@ async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() 
     fx.finish();
 }
 
+#[tokio::test]
+async fn status_dm_reserves_utf16_space_for_the_source_header() {
+    use serenity::model::permissions::Permissions;
+
+    let emoji = "🚀".repeat(1024);
+    let fx = StatsDispatch::new(
+        true,
+        vec![
+            custom_stats_command("wide-report", &format!("{emoji}{{response}}")),
+            custom_stats_command("wide-caption", &emoji),
+        ],
+    )
+    .await;
+    fx.install(Permissions::MANAGE_GUILD);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
+
+    for (command, attempts) in [("!wide-report", 1), ("!wide-caption", 2)] {
+        fx.prefix(command).await;
+        let replies = fx.replies();
+        assert_eq!(replies.len(), attempts, "{command}: {replies:?}");
+        let (route, plain) = replies.last().unwrap();
+        assert!(route.contains("/channels/80/messages"), "{route}");
+        assert!(!has_embed(plain));
+        let content = plain["content"].as_str().unwrap();
+        assert!(content.starts_with("Server ID: `10`\n"), "{command}");
+        let units = content.encode_utf16().count();
+        assert!(units <= 2000, "{command} used {units} UTF-16 units");
+    }
+    fx.finish();
+}
+
 /// Without Embed Links Discord refuses the embed with 403/50013; the same
 /// reply is then sent once as plain text, and the channel is not parked.
 #[tokio::test]
