@@ -6034,10 +6034,10 @@ mod tests {
                 .unwrap();
             let scope = app.tenant.activate(enrollment).await.unwrap().unwrap();
             let store = app.tenant.store(&scope).await.unwrap();
-            let now = 1_800_000_000_000;
+            let now = 1_700_000_000_000;
             for id in 1..=401 {
                 let outcome = store
-                    .observe_snapshot(
+                    .observe_snapshot_at_for_test(
                         scope.clone(),
                         SnapshotObservation {
                             channel_id: 456,
@@ -6052,6 +6052,7 @@ mod tests {
                                 ..Default::default()
                             },
                         },
+                        now,
                     )
                     .await
                     .unwrap();
