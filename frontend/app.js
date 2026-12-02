@@ -859,6 +859,26 @@ const MANAGED_SERVER_STATUS = {
   not_enrolled: "Not enrolled",
 };
 
+function managedServerRows(profile, requests) {
+  if (Array.isArray(profile?.managed_servers)) return profile.managed_servers;
+  // An older API returns eligible candidates and the user's own requests
+  // separately. Keep those actions available during an independent UI update.
+  const rows = new Map((profile?.guilds || []).map((guild) =>
+    [guild.id, { ...guild, status: "not_enrolled", can_request: true }]));
+  for (const request of requests) {
+    const guild = rows.get(request.guild_id);
+    const status = request.status === "active" ? "set_up"
+      : ["pending", "approved"].includes(request.status) ? "pending" : "not_enrolled";
+    rows.set(request.guild_id, {
+      id: request.guild_id,
+      name: guild?.name || request.guild_name,
+      status,
+      can_request: status === "not_enrolled" && guild?.can_request === true,
+    });
+  }
+  return [...rows.values()];
+}
+
 function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
   const grant = result.data?.grant;
@@ -867,7 +887,7 @@ function TabServerEnrollment() {
   const hiddenReservations = result.data?.unavailable_reservations || 0;
   const reserved = requests.some((request) => request.status !== "ended" && request.status !== "denied");
   const maySubmit = Boolean(grant) || (!reserved && hiddenReservations === 0);
-  const guilds = result.data?.guilds || [];
+  const guilds = managedServerRows(result.data, requests);
   const requestsByGuild = new Map(requests.map((request) => [request.guild_id, request]));
   const refresh = async () => {
     await init();
@@ -3013,8 +3033,16 @@ async function init() {
     readSessionEnding = false;
     const previousGuild = state.guildId;
     const previousAccess = guildAccess();
-    state.guilds = [...profile.guilds, ...(profile.enrollment_guilds || [])];
-    restoreWorkspace();
+    const enrollmentSelection = state.tab === "server-enrollment" && selectedGuild()?.enrolled === false
+      ? state.guildId : null;
+    state.guilds = [
+      ...profile.guilds.map((guild) => {
+        const status = profile.enrollment_statuses?.[guild.id];
+        return status ? { ...guild, enrollment_status: status } : guild;
+      }),
+      ...(profile.enrollment_guilds || []),
+    ];
+    restoreWorkspace(enrollmentSelection);
     const guildContextChanged = state.guildId !== previousGuild || guildAccess() !== previousAccess;
     // An owner tab skips the refresh, so defer a fresh read to the next guild tab.
     if (guildContextChanged || !tabNeedsGuildConfig()) resetGuildConfig();
@@ -3121,7 +3149,7 @@ function workspaceKey() {
   return `jmodguard.workspace:${apiBase()}:${state.me.user.id}`;
 }
 
-function restoreWorkspace() {
+function restoreWorkspace(enrollmentSelection) {
   let saved = {};
   try {
     saved = JSON.parse(window.localStorage.getItem(workspaceKey())) || {};
@@ -3132,8 +3160,12 @@ function restoreWorkspace() {
   const { list, guild, caseId } = restoreListLocation(WORKSPACE_LISTS, available);
   const linkedList = WORKSPACE_LISTS.has(list);
   const linkedGuild = linkedList && available.find((g) => g.id === guild);
-  state.guildId = linkedGuild?.id || available.find((g) => g.id === saved.guildId)?.id || available[0]?.id || null;
-  state.tab = workspaceTab(linkedList ? linkedGuild ? list : null : saved.tab);
+  const retainedEnrollment = state.guilds.find((g) => g.id === enrollmentSelection);
+  const savedGuilds = saved.tab === "server-enrollment" ? state.guilds : available;
+  state.guildId = linkedGuild?.id || retainedEnrollment?.id ||
+    savedGuilds.find((g) => g.id === saved.guildId)?.id || available[0]?.id || null;
+  state.tab = workspaceTab(linkedList ? linkedGuild ? list : null
+    : retainedEnrollment ? "server-enrollment" : saved.tab);
   if (linkedGuild && state.tab === "cases" && caseId) {
     pendingCase = { guildId: guild, caseId };
   }

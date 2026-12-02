@@ -142,6 +142,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<server_admins::RemovalUnavailable>() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": server_admins::RemovalUnavailable.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<server_admins::Forbidden>() {
             return (
                 StatusCode::FORBIDDEN,
@@ -1142,26 +1149,17 @@ async fn guild_access_mark(app: &ApiState, user_id: u64, guilds: &[u64]) -> ApiR
     let Ok(user) = i64::try_from(user_id) else {
         return Ok(0);
     };
-    let mut guilds = guilds
+    let guilds = guilds
         .iter()
         .filter_map(|guild| i64::try_from(*guild).ok())
-        .filter(|guild| *guild > 0);
-    let mut newest = 0;
-    while let Some(guild) = guilds.next() {
-        let other_guild = guilds.next();
-        match crate::db::access_mark_for_guilds(&app.db, guild, other_guild, user).await {
-            Ok(mark) => newest = newest.max(mark),
-            Err(error) => {
-                tracing::warn!(
-                    guild_id = guild,
-                    ?other_guild,
-                    "access marks unavailable: {error:#}"
-                );
-                return Err(ApiError(GuildAccessError::Unverified.into()));
-            }
-        }
-    }
-    Ok(newest)
+        .filter(|guild| *guild > 0)
+        .collect();
+    crate::db::access_mark_for_guild_list(&app.db, guilds, user)
+        .await
+        .map_err(|error| {
+            tracing::warn!("access marks unavailable: {error:#}");
+            ApiError(GuildAccessError::Unverified.into())
+        })
 }
 
 async fn finish_guild_list(
@@ -1819,6 +1817,7 @@ async fn api_me(
     };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
+    let mut enrollment_statuses = std::collections::HashMap::new();
     let guilds: Vec<serde_json::Value> = auth
         .guilds
         .iter()
@@ -1839,6 +1838,12 @@ async fn api_me(
             if access.is_none() && !moderator {
                 return None;
             }
+            if let Some(server) = profile_access.as_ref().and_then(|profile| {
+                let id = g.id.parse().ok()?;
+                profile.managed_enrollments.get(&id)
+            }) {
+                enrollment_statuses.insert(g.id.as_str(), server.status);
+            }
             Some(serde_json::json!({
                 "id": g.id,
                 "name": g.name,
@@ -1848,10 +1853,6 @@ async fn api_me(
                 "can_ban_members": g.ban_members_permission(),
                 "can_delete_cases": g.administrator_permission(),
                 "can_handle_deletions": moderator,
-                "enrollment_status": profile_access.as_ref().and_then(|profile| {
-                    let id = g.id.parse().ok()?;
-                    profile.managed_enrollments.get(&id).map(|server| server.status)
-                }),
                 "enrolled": enrolled_guilds.is_none_or(|guilds| {
                     g.id.parse::<i64>().is_ok_and(|id| guilds.contains(&id))
                 }),
@@ -1867,6 +1868,7 @@ async fn api_me(
         },
         "guilds": guilds,
         "enrollment_guilds": enrollment_guilds,
+        "enrollment_statuses": enrollment_statuses,
         "role_scope_missing": role_scope_missing,
         "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
         "is_bot_owner": owner,

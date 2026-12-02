@@ -14606,7 +14606,7 @@ test('a granted admin can request enrollment before they have a workspace', asyn
     });
     if (url === '/api/server-enrollments') return response({
       grant: { grant_id: 'captured-grant' },
-      guilds: [{ ...guild, status: pending ? 'pending' : 'bot_not_invited', can_request: !pending }],
+      guilds: [guild],
       requests: pending ? [{ guild_id: guild.id, guild_name: guild.name, status: 'pending', request_id: 'first' }] : [],
     });
     if (url === `/api/server-enrollments/${guild.id}/request`) {
@@ -14636,7 +14636,7 @@ test('Your servers asks for both approvals only after a new applicant submits', 
     });
     if (url === '/api/server-enrollments') return response({
       grant: null,
-      guilds: [{ ...guild, status: submitted ? 'pending' : 'bot_not_invited', can_request: !submitted }],
+      managed_servers: [{ ...guild, status: submitted ? 'pending' : 'bot_not_invited', can_request: !submitted }],
       admin_request: submitted ? { denied: false } : null,
       requests: submitted ? [{
         guild_id: guild.id, guild_name: guild.name, request_id: 'server-request', status: 'pending',
@@ -14671,7 +14671,7 @@ test('Your servers explains a hidden reservation and missing Discord role scope'
     });
     assert.equal(url, '/api/server-enrollments');
     return response({
-      grant, guilds: [{ ...guild, status: 'bot_not_invited', can_request: true }],
+      grant, managed_servers: [{ ...guild, status: 'bot_not_invited', can_request: true }],
       admin_request: grant ? null : { denied: false },
       requests: [], unavailable_reservations: 1,
     });
@@ -14748,7 +14748,8 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   const h = harness(async (url, options) => {
     if (url === '/api/me') return response({
       user: { id: '42' }, can_request_server_enrollment: true,
-      guilds: removed ? [] : [{ ...active, enrolled: true, enrollment_status: 'set_up', access: 'manage' }],
+      guilds: removed ? [] : [{ ...active, enrolled: true, access: 'manage' }],
+      enrollment_statuses: removed ? {} : { [id]: 'set_up' },
       enrollment_guilds: [
         { ...pending, enrolled: false, enrollment_status: 'pending' },
         { ...notInvited, enrolled: false, enrollment_status: 'bot_not_invited' },
@@ -14760,7 +14761,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
     if (url === workspaceStatsPath(active)) return response({});
     if (url === '/api/server-enrollments') return response({
       grant: { grant_id: 'current-grant' },
-      guilds: [
+      managed_servers: [
         { ...active, status: removed ? 'not_enrolled' : 'set_up', can_request: removed,
           removal: removed ? null : { enrollment_id: membership, request_id: requestId } },
         { ...pending, status: 'pending', can_request: false },
@@ -14812,6 +14813,7 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.deepEqual(inviteVisits, [inviteUrl]);
   botJoined = true;
   await fire(buttonIn(content, 'Refresh'), 'click');
+  assert.equal(h.nodes.get('#guild-select-value').textContent, pending.name);
   assert.equal(buttonIn(row(approved), 'Invite bot'), undefined);
   await fire(buttonIn(row(approved), 'Finish enrollment'), 'click');
   assert.deepEqual(enrollmentActions, [
@@ -14827,6 +14829,38 @@ test('Your servers shows enrollment status and confirms removal before ending ac
   assert.deepEqual(removals, [['DELETE', { enrollment_id: membership, request_id: requestId }]]);
   assert.match(row(active).textContent, /Not enrolled.*Request enrollment/);
   assert.equal(remove(), undefined);
+});
+
+test('Your servers preserves approved actions with an older API response', async () => {
+  const inviteUrl = 'https://discord.com/oauth2/authorize?guild_id=10';
+  const approved = { guild_id: '10', guild_name: 'Approved server', status: 'approved', request_id: 'prior-request' };
+  const calls = [];
+  let installed = false;
+  const h = harness(async (url, options) => {
+    if (url === '/api/me') return response({ user: { id: '42' }, guilds: [], can_enroll_server: true });
+    if (url === '/api/server-enrollments') return response({
+      grant: { grant_id: 'existing-grant' }, guilds: [{ id: '20', name: 'Available server' }],
+      requests: [{ ...approved, needs_install: !installed }],
+    });
+    calls.push([url, JSON.parse(options.body)]);
+    return response(url.endsWith('/install') ? { install_url: inviteUrl } : { changed: true });
+  });
+  const visits = [];
+  h.location.assign = url => visits.push(url);
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  const button = text => [...content.querySelectorAll('button')].find(candidate => candidate.textContent === text);
+  assert.ok(button('Request enrollment'));
+  await fire(button('Invite bot'), 'click');
+  assert.deepEqual(visits, [inviteUrl]);
+  installed = true;
+  await fire(button('Refresh'), 'click');
+  await fire(button('Finish enrollment'), 'click');
+  assert.deepEqual(calls, [
+    ['/api/server-enrollments/10/install', { request_id: approved.request_id }],
+    ['/api/server-enrollments/10/finish', { request_id: approved.request_id }],
+  ]);
 });
 
 test('a system admin without a server admin grant can add a bot server', async () => {

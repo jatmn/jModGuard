@@ -1047,6 +1047,7 @@ pub struct ServerEnrollmentRemoval {
 
 pub struct ManagedServerEnrollment {
     pub status: ManagedServerStatus,
+    pub is_candidate: bool,
     pub can_request: bool,
     pub removal: Option<ServerEnrollmentRemoval>,
 }
@@ -1160,10 +1161,13 @@ async fn dashboard_access_snapshot(
                     None
                 }
             });
+            let is_candidate = !grandfathered
+                && guild.reservation.is_none_or(|reserving_user| reserving_user == user);
             access.managed_enrollments.insert(guild.guild_id, ManagedServerEnrollment {
                 status,
-                can_request: matches!(status, ManagedServerStatus::NotEnrolled | ManagedServerStatus::BotNotInvited)
-                    && guild.reservation.is_none_or(|reserving_user| reserving_user == user),
+                is_candidate,
+                can_request: is_candidate
+                    && matches!(status, ManagedServerStatus::NotEnrolled | ManagedServerStatus::BotNotInvited),
                 removal,
             });
         }

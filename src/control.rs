@@ -115,6 +115,36 @@ impl WriterLink {
         Ok(Self { addr, key })
     }
 
+    /// One short frame to the active signed writer. Older writers reject the
+    /// operation without applying it, so existing enrollment stays available.
+    pub async fn supports_server_enrollment_removal(&self) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let response = tokio::time::timeout(Duration::from_millis(500), async {
+            let frame = seal_with_request(
+                &self.key,
+                &ControlOp::ServerEnrollmentRemovalSupport,
+                0,
+                now_ms().saturating_add(CONTROL_REQUEST_LIFETIME_MS),
+                &random_request_id()?,
+            )?;
+            let mut stream = tokio::net::TcpStream::connect(self.addr).await?;
+            stream.write_all(&frame).await?;
+            let length = stream.read_u32().await? as usize;
+            anyhow::ensure!((1..=BODY_LIMIT).contains(&length), "invalid control reply");
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await?;
+            Ok::<ControlReply, anyhow::Error>(serde_json::from_slice(&body)?)
+        })
+        .await;
+        matches!(
+            response,
+            Ok(Ok(ControlReply::Unchanged {
+                body: serde_json::Value::Bool(true)
+            }))
+        )
+    }
+
     pub async fn submit(&self, op: ControlOp, actor_user_id: i64) -> Result<ControlReply> {
         let request_id = random_request_id()?;
         self.submit_request(op, actor_user_id, request_id).await

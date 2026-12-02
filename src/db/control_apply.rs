@@ -276,6 +276,8 @@ pub enum ControlOp {
         observation: ComponentObservation,
         now: i64,
     },
+    /// Probe the signed writer link without reserving or applying a write.
+    ServerEnrollmentRemovalSupport,
     /// Read a stored result. This never starts an apply.
     LookupResult,
     RecordComponentFailure {
@@ -591,6 +593,7 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::RecordUpdateCheck { .. }
         | ControlOp::RecordComponentRunning { .. }
         | ControlOp::RecordBakedComponentRunning { .. }
+        | ControlOp::ServerEnrollmentRemovalSupport
         | ControlOp::LookupResult
         | ControlOp::RecordComponentFailure { .. }
         | ControlOp::RecordComponentRollback { .. }
@@ -1436,6 +1439,9 @@ async fn apply_control_inner(
             record_baked_component_running(db, &component, observation, now).await?;
             saved_null()
         }
+        ControlOp::ServerEnrollmentRemovalSupport => Ok(ControlReply::Unchanged {
+            body: serde_json::Value::Bool(true),
+        }),
         ControlOp::LookupResult => Ok(ControlReply::Failed {
             code: None,
             message: crate::control::OUTCOME_UNKNOWN.into(),
