@@ -5590,6 +5590,20 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
       assert.deepEqual(m.heights, heights, `${name}: plot heights are independent of width`);
       if (tab.includes('analytics')) assert.ok(m.sparks > 0, `${name}: KPI sparklines are covered`);
       assert.ok(m.contentWidth <= 1440, `${name}: capped content`);
+      if (defaultFontSize === 16 && width === 2560) {
+        // The previous stylesheet capped chart pages only when the app supplied chart-page.
+        const legacyWidth = await evaluate(`(() => {
+          const style = document.createElement('style');
+          style.textContent = '#content { max-width: none; } #content:has(> .chart-page) { max-width: 1440px; }';
+          document.head.append(style);
+          try {
+            return document.querySelector('#content').getBoundingClientRect().width;
+          } finally {
+            style.remove();
+          }
+        })()`);
+        assert.equal(legacyWidth, 1440, `${name}: capped content with the previous stylesheet's width rules`);
+      }
       assert.equal(m.cardTops.length, 2, `${name}: both cards present`);
       if (defaultFontSize === 16) {
         assert.ok(m.overflow <= 0, `${name}: no horizontal page overflow`);
