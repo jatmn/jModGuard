@@ -238,7 +238,13 @@ pub async fn enrollments(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     check_origin(&app, &headers)?;
-    let auth = require_auth(&app, &session).await?;
+    let display = require_auth(&app, &session).await?;
+    let candidates: Vec<u64> = display
+        .guilds
+        .iter()
+        .filter_map(|guild| guild.id.parse().ok())
+        .collect();
+    let auth = require_auth_for_guilds(&app, &session, &candidates).await?;
     let user = id(auth.discord_user_id())?;
     let db::ServerEnrollmentProfile {
         grant,
@@ -277,18 +283,23 @@ pub async fn enrollments(
                 })
             }),
     );
-    let available =
-        db::server_enrollment_candidates(&app.db, user, managed_by_id.keys().copied().collect())
+    let access =
+        db::dashboard_profile_access(&app.db, user, managed_by_id.keys().copied().collect())
             .await?;
     let guilds = managed
         .into_iter()
-        .filter(|guild| {
-            guild
-                .id
-                .parse::<i64>()
-                .is_ok_and(|id| available.contains(&id))
+        .filter_map(|guild| {
+            let id: i64 = guild.id.parse().ok()?;
+            let enrollment = access.managed_enrollments.get(&id)?;
+            Some(json!({
+                "id": guild.id,
+                "name": guild.name,
+                "icon": guild.icon,
+                "status": enrollment.status,
+                "can_request": enrollment.can_request,
+                "removal": enrollment.removal,
+            }))
         })
-        .map(|guild| json!({"id": guild.id, "name": guild.name}))
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "grant": grant,
@@ -378,6 +389,34 @@ pub async fn finish(
             user_id,
             guild_id: id(guild_id)?,
             request_id: revision(body.request_id)?,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveEnrollmentBody {
+    enrollment_id: String,
+    request_id: Option<String>,
+}
+
+pub async fn remove(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(guild_id): Path<u64>,
+    Json(body): Json<RemoveEnrollmentBody>,
+) -> ApiResult<Json<Value>> {
+    let (user_id, _) = guild_actor(&app, &session, &headers, guild_id).await?;
+    commit(
+        &app,
+        user_id,
+        ControlOp::RemoveServerEnrollment {
+            user_id,
+            guild_id: id(guild_id)?,
+            enrollment_id: revision(body.enrollment_id)?,
+            request_id: body.request_id.map(revision).transpose()?,
         },
     )
     .await

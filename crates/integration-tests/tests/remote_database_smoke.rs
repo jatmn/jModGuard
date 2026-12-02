@@ -120,7 +120,9 @@ async fn server_approval_binds_an_unapproved_remote_membership() {
 #[ignore = "requires a disposable remote libSQL server"]
 async fn server_approval_requires_application_on_the_remote_writer() {
     use jmodguard::db::{
-        ControlOp, ControlReply, ServerAdminError, apply_control_as, server_enrollment_profile,
+        ControlOp, ControlReply, GuildDashboardAccess, ManagedServerStatus, ServerAdminError,
+        apply_control_as, dashboard_guild_enrollment, dashboard_profile_access, enroll_guild,
+        finish_server_enrollment, query_events, server_enrollment_profile,
     };
     let writer = Db::open_with(remote_options(true)).unwrap();
     let reader = Db::open_with(remote_options(false)).unwrap();
@@ -183,6 +185,54 @@ async fn server_approval_requires_application_on_the_remote_writer() {
         approved.requests[0].status,
         jmodguard::db::ServerEnrollmentStatus::Approved
     );
+
+    let installed = enroll_guild(&writer, guild_id, 100).await.unwrap().unwrap();
+    finish_server_enrollment(
+        &writer,
+        guild_id,
+        user_id,
+        approved.requests[0].request_id.clone(),
+    )
+    .await
+    .unwrap();
+    let overview = dashboard_profile_access(&reader, user_id, vec![guild_id])
+        .await
+        .unwrap();
+    let entry = &overview.managed_enrollments[&guild_id];
+    assert_eq!(entry.status, ManagedServerStatus::SetUp);
+    let removal = entry.removal.as_ref().unwrap();
+    assert!(matches!(
+        apply_control_as(
+            &writer,
+            None,
+            ControlOp::RemoveServerEnrollment {
+                user_id,
+                guild_id,
+                enrollment_id: removal.enrollment_id.clone(),
+                request_id: removal.request_id.clone(),
+            },
+            None,
+            user_id
+        )
+        .await
+        .unwrap(),
+        ControlReply::Saved { .. }
+    ));
+    assert_eq!(
+        dashboard_guild_enrollment(&reader, guild_id).await.unwrap(),
+        Some((installed, GuildDashboardAccess::Restricted)),
+    );
+    let events = query_events(
+        &reader,
+        guild_id,
+        Some("server_enrollment_removed"),
+        None,
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].actor_id, Some(user_id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

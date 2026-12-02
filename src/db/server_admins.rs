@@ -490,38 +490,6 @@ pub async fn server_enrollment_profile(db: &Db, user: i64) -> Result<ServerEnrol
     .await
 }
 
-/// Guilds eligible to appear in the request picker. OAuth permission and
-/// final grant admission are checked again when a request is submitted.
-pub async fn server_enrollment_candidates(
-    db: &Db,
-    user: i64,
-    guilds: Vec<i64>,
-) -> Result<std::collections::HashSet<i64>> {
-    if guilds.is_empty() {
-        return Ok(Default::default());
-    }
-    let guilds = serde_json::to_string(&guilds)?;
-    db.with_conn(move |conn| {
-        let tx = conn.transaction_primary_snapshot()?;
-        let mut stmt = tx.prepare(&format!(
-            "SELECT candidate.value FROM json_each(?2) candidate
-             LEFT JOIN server_admin_guilds g ON g.guild_id=candidate.value
-             LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
-             LEFT JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
-             LEFT JOIN server_admin_requests p ON p.user_id=g.user_id AND p.request_id=g.grant_id AND p.denied=0
-             WHERE NOT ({GRANDFATHERED_DASHBOARD})
-               AND (g.user_id=?1 OR g.disabled=1 OR (a.user_id IS NULL AND p.user_id IS NULL))",
-        ))?;
-        let rows = stmt
-            .query_map(params![user, guilds], |row| Ok(row.get(0)?))?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
-        tx.finish_read()?;
-        Ok(rows)
-    })
-    .await
-}
-
 const ENROLLMENT_SUBMISSIONS_PER_MINUTE: usize = 5;
 
 fn next_enrollment_rate_window(
@@ -938,6 +906,52 @@ pub async fn finish_server_enrollment(
     .await
 }
 
+/// End dashboard enrollment without retiring the bot's observed membership.
+pub(super) async fn remove_server_enrollment(
+    db: &Db,
+    guild: i64,
+    user: i64,
+    enrollment_id: String,
+    request_id: Option<String>,
+) -> Result<()> {
+    db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        anyhow::ensure!(
+            active_enrollment_conn(&tx, guild)?.is_some_and(|active| active.id == enrollment_id),
+            ServerAdminError::Changed
+        );
+        tx.ensure_mutation_receipt()?;
+        let changed = match request_id {
+            Some(request_id) => tx.execute_rows(
+                "UPDATE server_admin_guilds SET disabled=1
+                 WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND request_id=?4
+                   AND disabled=0 AND EXISTS (
+                       SELECT 1 FROM server_admins a
+                       WHERE a.user_id=?3 AND a.grant_id=server_admin_guilds.grant_id
+                   )",
+                params![guild, enrollment_id, user, request_id],
+                1,
+            )?,
+            None => tx.execute_rows(
+                "DELETE FROM dashboard_discord_enrollments WHERE guild_id=?1 AND enrollment_id=?2",
+                params![guild, enrollment_id],
+                1,
+            )?,
+        };
+        anyhow::ensure!(changed == 1, ServerAdminError::Changed);
+        audit_enrollment(
+            &tx,
+            guild,
+            user,
+            Some(user),
+            "server_enrollment_removed",
+            Utc::now(),
+        )?;
+        tx.commit()
+    })
+    .await
+}
+
 // Only this exact membership was enrolled when the instance upgraded.
 pub(super) const GRANDFATHERED_DASHBOARD: &str =
     "EXISTS(SELECT 1 FROM dashboard_discord_enrollments d
@@ -1016,11 +1030,44 @@ pub async fn dashboard_server_admin_access(
     Ok((access.can_enroll_server, access.blocked_guilds))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedServerStatus {
+    SetUp,
+    Pending,
+    BotNotInvited,
+    NotEnrolled,
+}
+
+#[derive(Serialize)]
+pub struct ServerEnrollmentRemoval {
+    pub enrollment_id: String,
+    pub request_id: Option<String>,
+}
+
+pub struct ManagedServerEnrollment {
+    pub status: ManagedServerStatus,
+    pub can_request: bool,
+    pub removal: Option<ServerEnrollmentRemoval>,
+}
+
+#[derive(serde::Deserialize)]
+struct DashboardGuildObservation {
+    guild_id: i64,
+    enrollment_id: Option<String>,
+    grandfathered: u8,
+    delegate: Option<i64>,
+    reservation: Option<i64>,
+    request_id: Option<String>,
+    pending: u8,
+}
+
 pub struct DashboardProfileAccess {
     pub can_enroll_server: bool,
     pub is_system_admin: bool,
     pub blocked_guilds: std::collections::HashSet<i64>,
     pub enrolled_guilds: std::collections::HashSet<i64>,
+    pub managed_enrollments: std::collections::HashMap<i64, ManagedServerEnrollment>,
 }
 
 /// Profile discovery only. Protected operations check live authorization separately.
@@ -1048,29 +1095,79 @@ async fn dashboard_access_snapshot(
         let tx = conn.transaction_primary_snapshot()?;
         let (can_enroll_server, is_system_admin, guilds): (bool, bool, String) = tx.query_row(
             &format!(
-                "WITH has_grant AS (SELECT EXISTS(SELECT 1 FROM server_admins WHERE user_id=?1) AS granted)
-                 SELECT granted, {system_admin},
-                        (SELECT json_group_array(json_array(
-                             candidate.value,
-                             (e.guild_id IS NOT NULL AND NOT ({GRANDFATHERED_DASHBOARD})
-                                AND ({LIVE_DELEGATE}) IS NOT ?1)
-                                OR (granted=1 AND e.guild_id IS NULL),
-                             e.guild_id IS NOT NULL))
+                "SELECT EXISTS(SELECT 1 FROM server_admins WHERE user_id=?1), {system_admin},
+                        (SELECT json_group_array(json_object(
+                             'guild_id', candidate.value,
+                             'enrollment_id', e.id,
+                             'grandfathered', {GRANDFATHERED_DASHBOARD},
+                             'delegate', ({LIVE_DELEGATE}),
+                             'reservation', CASE WHEN g.disabled=0 AND
+                                 (a.user_id IS NOT NULL OR p.user_id IS NOT NULL) THEN g.user_id END,
+                             'request_id', g.request_id,
+                             'pending', CASE WHEN g.disabled=0 AND
+                                 (a.user_id IS NOT NULL OR p.user_id IS NOT NULL) AND
+                                 g.enrollment_id IS NULL AND
+                                 (g.approved_enrollment_id IS NULL OR g.approved_enrollment_id=e.id)
+                                 THEN 1 ELSE 0 END))
                          FROM json_each(?2) candidate
-                         LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1)
-                 FROM has_grant"
+                         LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
+                         LEFT JOIN server_admin_guilds g ON g.guild_id=candidate.value
+                         LEFT JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
+                         LEFT JOIN server_admin_requests p
+                           ON p.user_id=g.user_id AND p.request_id=g.grant_id AND p.denied=0)",
             ),
             params![user, guilds],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         tx.finish_read()?;
-        let guilds: Vec<(i64, u8, u8)> = serde_json::from_str(&guilds)?;
-        Ok(DashboardProfileAccess {
+        let guilds: Vec<DashboardGuildObservation> = serde_json::from_str(&guilds)?;
+        let mut access = DashboardProfileAccess {
             can_enroll_server,
             is_system_admin,
-            blocked_guilds: guilds.iter().filter_map(|&(guild, blocked, _)| (blocked != 0).then_some(guild)).collect(),
-            enrolled_guilds: guilds.iter().filter_map(|&(guild, _, enrolled)| (enrolled != 0).then_some(guild)).collect(),
-        })
+            blocked_guilds: Default::default(),
+            enrolled_guilds: Default::default(),
+            managed_enrollments: Default::default(),
+        };
+        for guild in guilds {
+            let bot_present = guild.enrollment_id.is_some();
+            let grandfathered = guild.grandfathered != 0;
+            let delegated = guild.delegate == Some(user);
+            if bot_present {
+                access.enrolled_guilds.insert(guild.guild_id);
+                if !grandfathered && !delegated {
+                    access.blocked_guilds.insert(guild.guild_id);
+                }
+            } else if can_enroll_server {
+                access.blocked_guilds.insert(guild.guild_id);
+            }
+            let status = if grandfathered || guild.delegate.is_some() {
+                ManagedServerStatus::SetUp
+            } else if guild.pending != 0 {
+                ManagedServerStatus::Pending
+            } else if bot_present {
+                ManagedServerStatus::NotEnrolled
+            } else {
+                ManagedServerStatus::BotNotInvited
+            };
+            let removal = guild.enrollment_id.and_then(|enrollment_id| {
+                if grandfathered {
+                    Some(ServerEnrollmentRemoval { enrollment_id, request_id: None })
+                } else if delegated {
+                    guild.request_id.map(|request_id| ServerEnrollmentRemoval {
+                        enrollment_id, request_id: Some(request_id),
+                    })
+                } else {
+                    None
+                }
+            });
+            access.managed_enrollments.insert(guild.guild_id, ManagedServerEnrollment {
+                status,
+                can_request: matches!(status, ManagedServerStatus::NotEnrolled | ManagedServerStatus::BotNotInvited)
+                    && guild.reservation.is_none_or(|reserving_user| reserving_user == user),
+                removal,
+            });
+        }
+        Ok(access)
     })
     .await
 }

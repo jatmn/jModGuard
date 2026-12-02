@@ -10735,6 +10735,289 @@ async fn enrollment_approver_cookie(f: &Fixture) -> String {
 }
 
 #[tokio::test]
+async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_requests() {
+    let f = Fixture::new(false).await;
+    let app = &f.app;
+    let mut legacy = managed_guild(10);
+    legacy.icon = Some("saved-icon".into());
+    let guilds = vec![
+        legacy,
+        managed_guild(20),
+        managed_guild(30),
+        managed_guild(40),
+        managed_guild(50),
+        member_guild(60),
+    ];
+    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    tests::seed_auth_caches(app, 42, guilds);
+    f.enroll(10).await;
+    db::enroll_guild(&app.db, 40, 100).await.unwrap();
+    let foreign_membership = db::enroll_guild(&app.db, 50, 100).await.unwrap().unwrap();
+    db::grant_server_admin(&app.db, 55).await.unwrap();
+    let (grant, _) = db::server_admin_enrollments(&app.db, 55).await.unwrap();
+    db::request_server_enrollment(&app.db, 55, grant.grant_id, 50, "Foreign guild".into())
+        .await
+        .unwrap();
+    let (_, requests) = db::server_admin_enrollments(&app.db, 55).await.unwrap();
+    let foreign_request = &requests[0].request_id;
+
+    let post = |path, body| owner_router_request(&f, "POST", path, body, &f.cookie);
+    let intake = "/api/server-enrollments";
+    assert_eq!(
+        post("/api/server-enrollments/20/request", "{}").await.0,
+        StatusCode::OK
+    );
+    let (status, profile) = post(intake, "").await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    let rows: Vec<_> = profile["guilds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|guild| {
+            (
+                guild["id"].as_str().unwrap(),
+                guild["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("10", "set_up"),
+            ("20", "pending"),
+            ("30", "bot_not_invited"),
+            ("40", "not_enrolled"),
+            ("50", "pending"),
+        ]
+    );
+    assert_eq!(profile["guilds"][0]["icon"], "saved-icon");
+    assert_eq!(profile["guilds"][4]["can_request"], false);
+    assert_eq!(profile["requests"].as_array().unwrap().len(), 1);
+    assert!(!profile.to_string().contains(foreign_request));
+
+    let (status, me) = f.request("POST", "/api/me", "").await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["guilds"][0]["enrollment_status"], "set_up");
+    assert_eq!(me["guilds"][1]["enrollment_status"], "pending");
+    assert_eq!(me["enrollment_guilds"][0]["id"], "40");
+    assert_eq!(me["enrollment_guilds"][0]["enrolled"], false);
+
+    db::approve_server_enrollment(&app.db, 50, foreign_request.clone(), 101)
+        .await
+        .unwrap();
+    db::finish_server_enrollment(&app.db, 50, 55, foreign_request.clone())
+        .await
+        .unwrap();
+    let (_, profile) = post(intake, "").await;
+    let foreign = &profile["guilds"][4];
+    assert_eq!(foreign["status"], "set_up");
+    assert_eq!(foreign["removal"], serde_json::Value::Null);
+    let forged = serde_json::json!({
+        "enrollment_id": foreign_membership.id,
+        "request_id": foreign_request,
+    })
+    .to_string();
+    assert_eq!(
+        owner_router_request(
+            &f,
+            "DELETE",
+            "/api/server-enrollments/50",
+            &forged,
+            &f.cookie
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // A gateway access mark invalidates the permission snapshot even with a
+    // populated display cache, including a guild previously below Manage Server.
+    *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(60)];
+    db::record_access_marks(&app.db, vec![], vec![(10, 42), (60, 42)])
+        .await
+        .unwrap();
+    let (status, profile) = post(intake, "").await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["guilds"].as_array().unwrap().len(), 1);
+    assert_eq!(profile["guilds"][0]["id"], "60");
+    assert_eq!(profile["unavailable_reservations"], 1);
+    assert_eq!(profile["requests"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
+    for delegated in [false, true] {
+        let mut f = Fixture::new(false).await;
+        let db = &f.app.db;
+        let grant_body = if delegated {
+            db::enroll_guild(db, 10, 100).await.unwrap();
+            db::grant_server_admin(db, 42).await.unwrap();
+            let (grant, _) = db::server_admin_enrollments(db, 42).await.unwrap();
+            db::request_server_enrollment(db, 42, grant.grant_id.clone(), 10, "Fixture".into())
+                .await
+                .unwrap();
+            let (_, requests) = db::server_admin_enrollments(db, 42).await.unwrap();
+            let request = &requests[0].request_id;
+            db::approve_server_enrollment(db, 10, request.clone(), 101)
+                .await
+                .unwrap();
+            db::finish_server_enrollment(db, 10, 42, request.clone())
+                .await
+                .unwrap();
+            Some(serde_json::json!({"grant_id": grant.grant_id}).to_string())
+        } else {
+            f.enroll(10).await;
+            None
+        };
+        let membership = db::guild_enrollment(db, 10).await.unwrap().unwrap();
+        assert_eq!(
+            f.request("POST", "/api/guilds/10/config", "").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            f.request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let bot = f.attach_save_writer().await;
+        let db = &bot.db;
+        let post = async |path: &str, body: &str| {
+            owner_router_request(&f, "POST", path, body, &f.cookie).await
+        };
+        let remove = async |body: &str| {
+            owner_router_request(&f, "DELETE", "/api/server-enrollments/10", body, &f.cookie).await
+        };
+        let (_, profile) = post("/api/server-enrollments", "").await;
+        let removal = profile["guilds"][0]["removal"].to_string();
+        assert_eq!(
+            profile["guilds"][0]["removal"]["enrollment_id"],
+            membership.id
+        );
+        assert_eq!(
+            profile["guilds"][0]["removal"]["request_id"].is_string(),
+            delegated
+        );
+        assert_eq!(
+            f.request("DELETE", "/api/server-enrollments/10", &removal)
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "trusted origin is required"
+        );
+        *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(20)];
+        db::record_access_marks(db, vec![], vec![(10, 42)])
+            .await
+            .unwrap();
+        assert_eq!(remove(&removal).await.0, StatusCode::FORBIDDEN);
+        assert!(
+            db::query_events(db, 10, Some("server_enrollment_removed"), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        *f.discord.guilds.lock().unwrap() = vec![managed_guild(10), managed_guild(20)];
+        db::record_access_marks(db, vec![], vec![(10, 42)])
+            .await
+            .unwrap();
+        let queued = if delegated {
+            db::enqueue_bot_action(
+                db,
+                10,
+                42,
+                "1000_remove-enrollment",
+                jmodguard::bot_actions::Action::Unban {
+                    user_id: 55,
+                    reason: "Fixture".into(),
+                },
+                1_000,
+                jmodguard::bot_actions::Limits::default(),
+            )
+            .await
+            .unwrap();
+            let claim = db::claim_bot_action(db, 1_000).await.unwrap().unwrap();
+            assert!(db::begin_bot_action(db, &claim, 1_000).await.unwrap());
+            Some(claim)
+        } else {
+            None
+        };
+        let (status, body) = remove(&removal).await;
+        if let Some(claim) = queued {
+            assert_eq!(
+                db::bot_action_dispatch(db, &claim).await.unwrap(),
+                db::BotActionDispatch::PermissionRevoked
+            );
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], true);
+        assert_eq!(remove(&removal).await.0, StatusCode::CONFLICT);
+        let (status, denied) = f.request("POST", "/api/guilds/10/config", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["code"], "server_admin_access_denied");
+        assert_eq!(
+            db::guild_enrollment(db, 10).await.unwrap(),
+            Some(membership.clone())
+        );
+        assert_eq!(db::get_settings(db, 10).await.unwrap().prefix, "?");
+        let entries = db::query_events(db, 10, Some("server_enrollment_removed"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].actor_id, Some(42));
+
+        let (_, profile) = post("/api/server-enrollments", "").await;
+        assert_eq!(profile["guilds"][0]["status"], "not_enrolled");
+        assert_eq!(profile["guilds"][0]["can_request"], true);
+        assert!(profile["guilds"][0]["removal"].is_null());
+        if let Some(grant_body) = grant_body {
+            let request_path = "/api/server-enrollments/10/request";
+            let finish_path = "/api/server-enrollments/10/finish";
+            let old = &serde_json::from_str::<serde_json::Value>(&removal).unwrap()["request_id"];
+            assert_eq!(
+                post(
+                    finish_path,
+                    &serde_json::json!({"request_id": old}).to_string()
+                )
+                .await
+                .0,
+                StatusCode::CONFLICT
+            );
+            // Removal frees the grant's single slot and does not authorize
+            // stale controls when a fresh approval binds the same membership.
+            assert_eq!(post(request_path, &grant_body).await.0, StatusCode::OK);
+            let (_, requests) = db::server_admin_enrollments(db, 42).await.unwrap();
+            let request = &requests[0].request_id;
+            assert_ne!(old, request);
+            db::approve_server_enrollment(db, 10, request.clone(), 102)
+                .await
+                .unwrap();
+            assert_eq!(
+                post(
+                    finish_path,
+                    &serde_json::json!({"request_id": request}).to_string()
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        } else {
+            db::retire_guild_enrollment(db, 10, membership.joined_at_ns)
+                .await
+                .unwrap();
+            db::enroll_test_dashboard_guild(db, 10, membership.joined_at_ns + 1)
+                .await
+                .unwrap();
+        }
+        assert_eq!(remove(&removal).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            f.request("POST", "/api/guilds/10/config", "").await.0,
+            StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
 async fn server_enrollment_application_requires_admin_review_before_guild_approval() {
     let f = Fixture::new(false).await;
     let owner = enrollment_approver_cookie(&f).await;
@@ -11042,7 +11325,9 @@ async fn server_admin_enrollment_is_reviewed_and_revocable_on_the_dashboard_rout
     let (_, delegate) = post("/api/server-enrollments", "", &f.cookie).await;
     let grant_id = delegate["grant"]["grant_id"].as_str().unwrap();
     assert_eq!(delegate["guilds"][0]["id"], "10");
-    assert_eq!(delegate["guilds"].as_array().unwrap().len(), 1);
+    assert_eq!(delegate["guilds"].as_array().unwrap().len(), 2);
+    assert_eq!(delegate["guilds"][1]["status"], "set_up");
+    assert_eq!(delegate["guilds"][1]["can_request"], false);
     let grant_body = serde_json::json!({"grant_id": grant_id}).to_string();
     let (status, legacy) = post("/api/server-enrollments/20/request", &grant_body, &f.cookie).await;
     assert_eq!(status, StatusCode::CONFLICT, "{legacy}");

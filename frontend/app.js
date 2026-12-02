@@ -208,6 +208,16 @@ function ServerIcon({ guild }) {
   return h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, initial.toUpperCase());
 }
 
+function ServerEnrollmentMarker({ status, id }) {
+  if (status !== "set_up" && status !== "pending") return null;
+  const ready = status === "set_up";
+  const label = ready ? "Set up" : "Enrollment pending";
+  return h("span", { id, title: label, className: "server-enrollment-marker" },
+    h(Icon, { name: ready ? "check-circle" : "clock", intent: ready ? "success" : "warning" }),
+    h("span", { className: "sr-only" }, label),
+  );
+}
+
 // Native <option> elements cannot show images, so the sidebar switcher is a
 // small listbox: focus moves to the open list, which tracks the active option
 // with aria-activedescendant. It makes no requests; choosing a different server
@@ -282,6 +292,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         "aria-expanded": open ? "true" : "false",
         "aria-controls": "guild-select-list",
         "aria-labelledby": "guild-select-label guild-select-value",
+        "aria-describedby": ["set_up", "pending"].includes(selected?.enrollment_status) ? "guild-select-status" : undefined,
         onClick: () => (open ? close(false) : show()),
         onKeyDown: (event) => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -295,6 +306,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         { id: "guild-select-value", className: "server-picker-name", title: selected?.name },
         selected ? selected.name : "Select a server",
       ),
+      h(ServerEnrollmentMarker, { status: selected?.enrollment_status, id: "guild-select-status" }),
     ),
     h(
       "ul",
@@ -326,6 +338,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
               },
               h(ServerIcon, { guild }),
               h("span", { className: "server-picker-name", title: guild.name }, guild.name),
+              h(ServerEnrollmentMarker, { status: guild.enrollment_status }),
             ),
           ),
         ),
@@ -338,7 +351,7 @@ async function switchGuild(guildId) {
   ui.set({ pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null, editor: null });
   pendingCase = null;
   state.guildId = guildId;
-  state.tab = workspaceTab(state.tab);
+  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : state.tab);
   syncListLocation();
   resetGuildConfig();
   ui.set({ edits: "clean" });
@@ -839,38 +852,43 @@ function canRequestServerEnrollment() {
     (state.me?.can_request_server_enrollment === true || state.me?.can_enroll_server === true);
 }
 
+const MANAGED_SERVER_STATUS = {
+  set_up: "Set up",
+  pending: "Enrollment pending",
+  bot_not_invited: "Bot not invited",
+  not_enrolled: "Not enrolled",
+};
+
 function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
-  const [guildId, setGuildId] = useState("");
   const grant = result.data?.grant;
   const application = result.data?.admin_request;
   const requests = result.data?.requests || [];
   const hiddenReservations = result.data?.unavailable_reservations || 0;
-  const assigned = new Set(requests.filter((request) =>
-    request.status !== "ended" && request.status !== "denied").map((request) => request.guild_id));
-  const maySubmit = !result.error && Boolean(result.data) &&
-    (Boolean(grant) || (assigned.size === 0 && hiddenReservations === 0));
-  const guilds = (result.data?.guilds || []).filter((guild) => !assigned.has(guild.id));
-  const selected = guilds.find((guild) => guild.id === guildId);
+  const reserved = requests.some((request) => request.status !== "ended" && request.status !== "denied");
+  const maySubmit = Boolean(grant) || (!reserved && hiddenReservations === 0);
+  const guilds = result.data?.guilds || [];
+  const requestsByGuild = new Map(requests.map((request) => [request.guild_id, request]));
+  const refresh = async () => {
+    await init();
+    result.refresh();
+  };
   const requestEnrollment = async (id) => {
     await api(`/api/server-enrollments/${id}/request`, "POST", grant ? { grant_id: grant.grant_id } : {});
-    setGuildId("");
-    result.refresh();
+    await refresh();
     toast("Enrollment request sent.", "success");
   };
-  const statuses = {
-    pending: "Awaiting approval",
-    approved: "Approved",
-    active: "Enrolled",
-    ended: "Membership changed. Request approval again.",
-    denied: "Enrollment denied",
+  const removeEnrollment = async (guild) => {
+    if (!confirm(`Remove ${guild.name} from the system? This ends dashboard access. The bot stays installed and continues moderation. Saved configuration and retained data are kept, and removing the server is recorded in the Audit Log.`)) return;
+    await api(`/api/server-enrollments/${guild.id}`, "DELETE", guild.removal);
+    await refresh();
+    toast("Server enrollment removed.", "success");
   };
 
   return h(
     Paper, { component: "section", className: "card bg-base-100 card-border" },
     h("div", { className: "card-body" },
       h("h2", null, "Your servers"),
-      h("p", null, "Request enrollment for a server you manage in Discord."),
       state.me?.role_scope_missing && h("p", { role: "status" },
         "Sign out and sign in again so jModGuard can check your server roles."),
       hiddenReservations > 0 && h("p", { role: "status" },
@@ -881,50 +899,53 @@ function TabServerEnrollment() {
       grant && h("p", { role: "status" }, "Your server admin access is approved."),
       result.error && h("p", { role: "alert" }, result.error.message),
       result.loading && h("p", { role: "status" }, "Loading server enrollment…"),
-      maySubmit && guilds.length > 0 && h("div", { className: "row form-actions", "data-no-draft": true },
-        h("label", null, "Discord server",
-          h(Box, { component: "select",
-            className: "select",
-            value: selected?.id || "",
-            onChange: (event) => setGuildId(event.target.value),
-          },
-          h("option", { value: "" }, "Choose a server"),
-          ...guilds.map((guild) => h("option", { value: guild.id, key: guild.id }, guild.name))),
-        ),
-        h(ActionButton, {
-          className: "btn btn-primary",
-          disabled: !selected,
-          onClick: () => requestEnrollment(selected.id),
-        }, "Request enrollment"),
-      ),
-      maySubmit && !guilds.length && !requests.length && h("p", null, "No eligible Discord servers were found."),
-      requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
-        h("li", { key: request.request_id, className: "list-row" },
-          h("div", null, h("strong", null, request.guild_name),
-            h("p", null, request.needs_admin_approval ? "Awaiting server admin approval" : statuses[request.status])),
-          request.status === "approved" && request.needs_install && h(ActionButton, {
-            className: "btn btn-sm",
-            onClick: async () => {
-              const { install_url } = await api(`/api/server-enrollments/${request.guild_id}/install`, "POST", {
-                request_id: request.request_id,
-              });
-              window.location.assign(install_url);
-            },
-          }, "Install in Discord"),
-          request.status === "approved" && h(ActionButton, {
-            className: "btn btn-sm",
-            onClick: async () => {
-              await api(`/api/server-enrollments/${request.guild_id}/finish`, "POST", {
-                request_id: request.request_id,
-              });
-              await init();
-              result.refresh();
-              toast("Server enrolled.", "success");
-            },
-          }, "Finish enrollment"),
-        ),
-      )),
-      h(ActionButton, { className: "btn btn-sm", onClick: () => result.refresh() }, "Refresh"),
+      result.data && !guilds.length && h("p", null, "No manageable Discord servers were found."),
+      guilds.length > 0 && h("ul", { className: "list" }, ...guilds.map((guild) => {
+        const request = requestsByGuild.get(guild.id);
+        const approved = guild.status === "pending" && request?.status === "approved";
+        const status = approved
+          ? request.needs_install ? "bot_not_invited" : "not_enrolled"
+          : guild.status;
+        const detail = {
+          pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
+          approved: "Enrollment approved",
+          ended: "Membership changed. Request approval again.",
+          denied: "Enrollment denied",
+        }[request?.status];
+        return h("li", { key: guild.id, className: "list-row" },
+          h(ServerIcon, { guild }),
+          h("div", { className: "list-col-grow" }, h("strong", null, guild.name),
+            h("p", null, MANAGED_SERVER_STATUS[status], detail && ` · ${detail}`)),
+          !result.error && h("div", { className: "row" },
+            maySubmit && guild.can_request && h(ActionButton, {
+              className: "btn btn-sm btn-primary",
+              onClick: () => requestEnrollment(guild.id),
+            }, "Request enrollment"),
+            approved && request.needs_install && h(ActionButton, {
+              className: "btn btn-sm",
+              onClick: async () => {
+                const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
+                  request_id: request.request_id,
+                });
+                window.location.assign(install_url);
+              },
+            }, "Invite bot"),
+            approved && !request.needs_install && h(ActionButton, {
+              className: "btn btn-sm",
+              onClick: async () => {
+                await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
+                await refresh();
+                toast("Server enrolled.", "success");
+              },
+            }, "Finish enrollment"),
+            guild.removal && h(ActionButton, {
+              className: "btn btn-sm btn-outline",
+              onClick: () => removeEnrollment(guild),
+            }, "Remove from system"),
+          ),
+        );
+      })),
+      h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh"),
     ),
   );
 }
@@ -2992,7 +3013,7 @@ async function init() {
     readSessionEnding = false;
     const previousGuild = state.guildId;
     const previousAccess = guildAccess();
-    state.guilds = state.me.guilds;
+    state.guilds = [...profile.guilds, ...(profile.enrollment_guilds || [])];
     restoreWorkspace();
     const guildContextChanged = state.guildId !== previousGuild || guildAccess() !== previousAccess;
     // An owner tab skips the refresh, so defer a fresh read to the next guild tab.
@@ -11588,7 +11609,7 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
 const AUDIT_EXTRA_EVENT_TYPES = [
   "ban_reason_edit", "command_enabled",
   "server_admin_requested", "server_admin_approved", "server_admin_denied",
-  "server_enrollment_requested", "server_enrollment_approved", "server_enrollment_denied",
+  "server_enrollment_requested", "server_enrollment_approved", "server_enrollment_denied", "server_enrollment_removed",
 ];
 // Command rows are written after the command succeeds, but `!timeout` stores
 // "timeout" both when it adds and when it removes a timeout.
@@ -11659,6 +11680,7 @@ const AUDIT_EVENT_SUMMARIES = {
   server_enrollment_requested: () => ["Requested server enrollment"],
   server_enrollment_approved: () => ["Server enrollment request approved"],
   server_enrollment_denied: () => ["Server enrollment request denied"],
+  server_enrollment_removed: () => ["Removed server enrollment"],
   command_enabled: (data) => [
     `Command ${auditText(data.command) ?? "unknown"} turned ${data.enabled ? "on" : "off"}`,
     data.scope === "global" ? "for every server" : "for this server",
