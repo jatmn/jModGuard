@@ -1473,7 +1473,7 @@ mod tests {
     use serenity::builder::CreateMessage;
     use serenity::model::id::ChannelId;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     async fn fixture_discord_http_error(status: u16, code: isize) -> serenity::Error {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1518,10 +1518,10 @@ mod tests {
         err
     }
 
-    #[test]
-    fn forget_clears_remembered_target_before_ttl() {
+    #[tokio::test(start_paused = true)]
+    async fn forget_clears_remembered_target_before_ttl() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let channel = DiscordRestTarget::GuildChannel {
             guild: 1,
             channel: 2,
@@ -1532,10 +1532,10 @@ mod tests {
         assert!(!cache.blocked(channel, now));
     }
 
-    #[test]
-    fn permanent_targets_block_until_ttl_and_transient_statuses_do_not() {
+    #[tokio::test(start_paused = true)]
+    async fn permanent_targets_block_until_ttl_and_transient_statuses_do_not() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let channel = DiscordRestTarget::GuildChannel {
             guild: 10,
             channel: 20,
@@ -1561,6 +1561,9 @@ mod tests {
     #[tokio::test]
     async fn resource_specific_automod_errors_are_not_remembered() {
         use super::should_remember_rest_rejection;
+        let missing = fixture_discord_http_error(404, 10008).await;
+        let denied = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let delete = DiscordRestTarget::AutomodDelete {
             guild: 10,
             channel: 1,
@@ -1570,21 +1573,21 @@ mod tests {
             channel: 9,
         };
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
-        let missing = fixture_discord_http_error(404, 10008).await;
+        let now = tokio::time::Instant::now().into_std();
         let epoch = cache.capture_recovery_epoch(delete);
         cache.remember_rest_rejection(epoch, &missing, delete, now);
         assert!(!cache.blocked(delete, now));
         assert!(!cache.blocked(other_channel, now));
         assert!(!should_remember_rest_rejection(&missing, delete));
-        let denied = fixture_discord_http_error(403, 50013).await;
         assert!(should_remember_rest_rejection(&denied, delete));
     }
 
     #[tokio::test]
     async fn automod_delete_permission_failure_blocks_the_whole_channel() {
+        let denied = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let channel = DiscordRestTarget::AutomodDelete {
             guild: 10,
             channel: 20,
@@ -1593,7 +1596,6 @@ mod tests {
             guild: 10,
             channel: 21,
         };
-        let denied = fixture_discord_http_error(403, 50013).await;
         let epoch = cache.capture_recovery_epoch(channel);
         cache.remember_rest_rejection(epoch, &denied, channel, now);
         assert!(cache.blocked(channel, now));
@@ -1603,23 +1605,24 @@ mod tests {
     #[tokio::test]
     async fn invalid_form_body_does_not_block_guild_channel() {
         use super::should_remember_rest_rejection;
+        let invalid = fixture_discord_http_error(400, 50035).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 90,
             channel: 91,
         };
-        let invalid = fixture_discord_http_error(400, 50035).await;
         assert!(!should_remember_rest_rejection(&invalid, target));
         let epoch = cache.capture_recovery_epoch(target);
         cache.remember_rest_rejection(epoch, &invalid, target, now);
         assert!(!cache.blocked(target, now));
     }
 
-    #[test]
-    fn remembered_targets_clear_per_guild_and_on_config_reset() {
+    #[tokio::test(start_paused = true)]
+    async fn remembered_targets_clear_per_guild_and_on_config_reset() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let a = DiscordRestTarget::GuildChannel {
             guild: 1,
             channel: 2,
@@ -1640,13 +1643,14 @@ mod tests {
     #[tokio::test]
     async fn clear_guild_races_ahead_of_late_delivery_forget() {
         use super::should_remember_rest_rejection;
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 5,
             channel: 6,
         };
-        let deny = fixture_discord_http_error(403, 50013).await;
         assert!(should_remember_rest_rejection(&deny, target));
         let epoch = cache.capture_recovery_epoch(target);
         cache.remember_rest_rejection(epoch, &deny, target, now);
@@ -1659,14 +1663,15 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_clear_guild_during_in_flight_skips_remember() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 11,
             channel: 12,
         };
         let epoch = cache.capture_recovery_epoch(target);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_guild(11);
         cache.remember_rest_rejection(epoch, &deny, target, now);
         assert!(!cache.blocked(target, now));
@@ -1674,14 +1679,15 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_clear_all_during_in_flight_skips_remember() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 21,
             channel: 22,
         };
         let epoch = cache.capture_recovery_epoch(target);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_all();
         cache.remember_rest_rejection(epoch, &deny, target, now);
         assert!(!cache.blocked(target, now));
@@ -1689,15 +1695,16 @@ mod tests {
 
     #[tokio::test]
     async fn late_member_rejection_after_role_recovery_does_not_remember() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::AutomodMember {
             guild: 9,
             user: 8,
             action: AutomodRestAction::Kick,
         };
         let epoch = cache.capture_recovery_epoch(target);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_member_moderation_rejections(9, 8);
         cache.remember_rest_rejection(epoch, &deny, target, now);
         assert!(!cache.blocked(target, now));
@@ -1706,8 +1713,10 @@ mod tests {
     #[tokio::test]
     async fn stale_in_flight_rejection_fails_after_role_clear_and_slot_eviction() {
         const CAP: usize = 4096;
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let stale_touch = now - Duration::from_secs(3600);
         let victim = DiscordRestTarget::AutomodMember {
             guild: 5,
@@ -1723,15 +1732,14 @@ mod tests {
         }
         assert!(!cache.member_recovery_slot_present(5, 1));
         assert!(cache.member_moderation_generation_floor() >= 1);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.remember_rest_rejection(epoch, &deny, victim, now);
         assert!(!cache.blocked(victim, now));
     }
 
-    #[test]
-    fn member_capacity_eviction_alone_raises_generation_floor() {
+    #[tokio::test(start_paused = true)]
+    async fn member_capacity_eviction_alone_raises_generation_floor() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let victim = DiscordRestTarget::AutomodMember {
             guild: 3,
             user: 1,
@@ -1755,10 +1763,10 @@ mod tests {
         assert!(cache.blocked(victim, now));
     }
 
-    #[test]
-    fn member_ttl_expiry_alone_raises_generation_floor() {
+    #[tokio::test(start_paused = true)]
+    async fn member_ttl_expiry_alone_raises_generation_floor() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let victim = DiscordRestTarget::AutomodMember {
             guild: 3,
             user: 1,
@@ -1781,9 +1789,10 @@ mod tests {
 
     #[tokio::test]
     async fn slotless_rejection_is_cached_after_unrelated_guild_expiry() {
-        let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
         let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
+        let cache = RememberedDiscordTargets::default();
+        let now = tokio::time::Instant::now().into_std();
         let expired_at = now - REMEMBERED_REST_TARGET_TTL - Duration::from_secs(1);
         let bystander = DiscordRestTarget::GuildChannel {
             guild: 13,
@@ -1833,9 +1842,10 @@ mod tests {
 
     #[tokio::test]
     async fn slotless_rejection_is_cached_after_unrelated_guild_eviction() {
-        let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
         let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
+        let cache = RememberedDiscordTargets::default();
+        let now = tokio::time::Instant::now().into_std();
         let bystander = DiscordRestTarget::GuildChannel {
             guild: 10_003,
             channel: 1,
@@ -1884,10 +1894,10 @@ mod tests {
         assert!(cache.blocked(second, now));
     }
 
-    #[test]
-    fn recheck_after_unrelated_guild_expiry_keeps_slotless_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn recheck_after_unrelated_guild_expiry_keeps_slotless_epoch() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let bystander = DiscordRestTarget::GuildChannel {
             guild: 23,
             channel: 24,
@@ -1914,10 +1924,10 @@ mod tests {
         assert_eq!(cache.state.lock().guild_generation_floor, 0);
     }
 
-    #[test]
-    fn recheck_after_unrelated_guild_eviction_keeps_slotless_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn recheck_after_unrelated_guild_eviction_keeps_slotless_epoch() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let bystander = DiscordRestTarget::GuildChannel {
             guild: 10_003,
             channel: 3,
@@ -1944,10 +1954,10 @@ mod tests {
         assert_eq!(cache.state.lock().guild_generation_floor, 0);
     }
 
-    #[test]
-    fn clear_after_unrelated_expiry_still_rejects_slotless_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn clear_after_unrelated_expiry_still_rejects_slotless_epoch() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let bystander = DiscordRestTarget::GuildChannel {
             guild: 31,
             channel: 32,
@@ -1964,10 +1974,10 @@ mod tests {
         assert!(!cache.blocked(bystander, now));
     }
 
-    #[test]
-    fn recheck_after_own_guild_expiry_keeps_slot_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn recheck_after_own_guild_expiry_keeps_slot_epoch() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 41,
             channel: 42,
@@ -1988,10 +1998,10 @@ mod tests {
         assert_eq!(cache.state.lock().guild_reclaimed_floor.get(&41), Some(&9));
     }
 
-    #[test]
-    fn recheck_after_own_guild_eviction_keeps_slot_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn recheck_after_own_guild_eviction_keeps_slot_epoch() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 1,
             channel: 1,
@@ -2012,10 +2022,10 @@ mod tests {
         assert_eq!(cache.state.lock().guild_reclaimed_floor.get(&1), Some(&9));
     }
 
-    #[test]
-    fn reclaimed_guild_floors_stay_bounded_and_reject_stale_epochs() {
+    #[tokio::test(start_paused = true)]
+    async fn reclaimed_guild_floors_stay_bounded_and_reject_stale_epochs() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let expired_at = now - REMEMBERED_REST_TARGET_TTL - Duration::from_secs(1);
         let sample = DiscordRestTarget::GuildChannel {
             guild: 1,
@@ -2057,6 +2067,7 @@ mod tests {
     #[tokio::test]
     async fn guild_slot_reclamation_does_not_restore_stale_rejections() {
         let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         for expire in [false, true] {
             let cache = RememberedDiscordTargets::default();
             let target = DiscordRestTarget::GuildChannel {
@@ -2067,10 +2078,11 @@ mod tests {
             cache.clear_guild(1);
             let stale = cache.capture_recovery_epoch(target);
             cache.clear_guild(1);
-            let now = Instant::now();
+            let now = tokio::time::Instant::now().into_std();
             if expire {
-                // Advance cleanup time, without sleeping for the 30-minute TTL.
-                cache.prune_recovery_metadata_for_test(now + REMEMBERED_REST_TARGET_TTL);
+                // Expire the timestamp recorded by the guild clear.
+                let touched = cache.state.lock().guild_recovery[&1].touched;
+                cache.prune_recovery_metadata_for_test(touched + REMEMBERED_REST_TARGET_TTL);
                 assert_eq!(cache.recovery_metadata_counts().0, 0);
             } else {
                 for guild in 2..=(super::MAX_REMEMBERED_REST_TARGETS + 1) {
@@ -2100,8 +2112,10 @@ mod tests {
     #[tokio::test]
     async fn evicted_member_recovery_slot_does_not_restore_stale_generation() {
         const CAP: usize = 4096;
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let stale = now - Duration::from_secs(3600);
         let victim = DiscordRestTarget::AutomodMember {
             guild: 3,
@@ -2115,7 +2129,6 @@ mod tests {
             cache.seed_member_recovery_slot(3, user as u64, 1, now);
         }
         assert!(!cache.member_recovery_slot_present(3, 1));
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_member_moderation_rejections(3, 1);
         cache.remember_rest_rejection(epoch, &deny, victim, now);
         assert!(!cache.blocked(victim, now));
@@ -2124,14 +2137,15 @@ mod tests {
     #[tokio::test]
     async fn recovery_metadata_maps_are_bounded_at_capacity() {
         const CAP: usize = 4096;
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         for guild in 0..(CAP + 64) {
             cache.clear_guild(guild as u64);
         }
         let (guilds, _) = cache.recovery_metadata_counts();
         assert!(guilds <= CAP);
-        let deny = fixture_discord_http_error(403, 50013).await;
         for user in 0..(CAP + 64) {
             let member = DiscordRestTarget::AutomodMember {
                 guild: 2,
@@ -2145,13 +2159,14 @@ mod tests {
         assert!(members <= CAP);
     }
 
-    #[test]
-    fn recovery_metadata_pruned_after_ttl() {
+    #[tokio::test(start_paused = true)]
+    async fn recovery_metadata_pruned_after_ttl() {
         let cache = RememberedDiscordTargets::default();
-        let touched = Instant::now() - REMEMBERED_REST_TARGET_TTL - Duration::from_secs(1);
+        let now = tokio::time::Instant::now().into_std();
+        let touched = now - REMEMBERED_REST_TARGET_TTL - Duration::from_secs(1);
         cache.seed_guild_recovery_slot(7, 3, touched);
         cache.seed_member_recovery_slot(8, 9, 2, touched);
-        cache.prune_recovery_metadata_for_test(Instant::now());
+        cache.prune_recovery_metadata_for_test(now);
         assert_eq!(cache.recovery_metadata_counts(), (0, 0));
     }
 
@@ -2183,22 +2198,25 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_unchanged_epoch_still_remembers_permanent_failure() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 31,
             channel: 32,
         };
         let epoch = cache.capture_recovery_epoch(target);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.remember_rest_rejection(epoch, &deny, target, now);
         assert!(cache.blocked(target, now));
     }
 
     #[tokio::test]
     async fn recovery_clear_one_guild_does_not_invalidate_another_guild_epoch() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let guild_a = DiscordRestTarget::GuildChannel {
             guild: 41,
             channel: 1,
@@ -2208,7 +2226,6 @@ mod tests {
             channel: 2,
         };
         let epoch_b = cache.capture_recovery_epoch(guild_b);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_guild(41);
         cache.remember_rest_rejection(epoch_b, &deny, guild_b, now);
         assert!(!cache.blocked(guild_a, now));
@@ -2217,24 +2234,25 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_double_clear_guild_still_skips_stale_epoch() {
+        let deny = fixture_discord_http_error(403, 50013).await;
+        tokio::time::pause();
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 51,
             channel: 52,
         };
         let epoch = cache.capture_recovery_epoch(target);
-        let deny = fixture_discord_http_error(403, 50013).await;
         cache.clear_guild(51);
         cache.clear_guild(51);
         cache.remember_rest_rejection(epoch, &deny, target, now);
         assert!(!cache.blocked(target, now));
     }
 
-    #[test]
-    fn atomic_try_remember_holds_lock_between_epoch_check_and_insert() {
+    #[tokio::test(start_paused = true)]
+    async fn atomic_try_remember_holds_lock_between_epoch_check_and_insert() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 61,
             channel: 62,
@@ -2244,10 +2262,10 @@ mod tests {
         assert!(cache.blocked(target, now));
     }
 
-    #[test]
-    fn clear_between_epoch_check_and_insert_does_not_remember_with_atomic_path() {
+    #[tokio::test(start_paused = true)]
+    async fn clear_between_epoch_check_and_insert_does_not_remember_with_atomic_path() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 71,
             channel: 72,
@@ -2261,10 +2279,10 @@ mod tests {
         assert!(!cache.blocked(target, now));
     }
 
-    #[test]
-    fn clear_between_epoch_check_and_insert_would_remember_without_recheck() {
+    #[tokio::test(start_paused = true)]
+    async fn clear_between_epoch_check_and_insert_would_remember_without_recheck() {
         let cache = RememberedDiscordTargets::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let target = DiscordRestTarget::GuildChannel {
             guild: 81,
             channel: 82,
@@ -2276,10 +2294,10 @@ mod tests {
         assert!(cache.blocked(target, now));
     }
 
-    #[test]
-    fn transient_deadlines_grow_with_jitter_and_stop_at_one_hour() {
+    #[tokio::test(start_paused = true)]
+    async fn transient_deadlines_grow_with_jitter_and_stop_at_one_hour() {
         let mut retry = super::RestRetry::default();
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut previous = 0;
         for _ in 0..16 {
             retry.fail(super::RetryClass::Transient, now, 30);

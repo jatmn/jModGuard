@@ -685,6 +685,20 @@ async fn cosign_payload_fetch_crossing_expiry_is_refused() {
         &expires.to_rfc3339(),
         SigningKeyChoice::Current,
     );
+    let (registry, server) = serve(RegistryFixture {
+        tag: digest.clone(),
+        objects: fixture.objects.clone(),
+        ..Default::default()
+    })
+    .await;
+    let before_expiry = registry
+        .with_fixture_signature_clock(Arc::clone(&clock))
+        .discover("api", "latest")
+        .await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(before_expiry.unwrap().digest, digest);
+
     let manifest: serde_json::Value = serde_json::from_slice(&fixture.objects[&tag]).unwrap();
     fixture.payload_expiry = Some(PayloadExpiry {
         digest: manifest["layers"][0]["digest"].as_str().unwrap().into(),
