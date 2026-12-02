@@ -6753,6 +6753,8 @@ function CommandEnabledCell({ record, canManage }) {
 
 function tabCommands() {
   const cmds = state.config.commands;
+  const systemCommands = cmds.filter((command) => command.system_admin_only);
+  const prefix = state.config.settings?.prefix || "!";
   const canManage = canManageServer() && !isPreview();
   return h(
     "div",
@@ -6770,7 +6772,7 @@ function tabCommands() {
     ),
     !canManage &&
       h("p", { className: "muted" }, "Editing commands needs Manage Server: allowed roles change who can use a command, and plans can grant roles and run moderation actions."),
-    h("p", { className: "muted" }, "Change any command's replies, who can use it, and its cooldown. Built-ins keep their name and behavior."),
+    h("p", { className: "muted" }, "Change command replies, who can use them, and their cooldowns. Built-ins keep their name and behavior."),
     h(GoodToKnow, {
       items: [
         "Custom commands can run several steps: reply, DM, log, change roles, timeout, kick or ban.",
@@ -6780,7 +6782,7 @@ function tabCommands() {
     h(
       DataTable,
       { headings: ["Command", "Category", "Description", "Permission", "State", ""], className: "commands-table table" },
-      cmds.map((c) => {
+      cmds.filter((command) => !command.system_admin_only).map((c) => {
         const d = c.effective;
         return h(
           "tr",
@@ -6819,6 +6821,17 @@ function tabCommands() {
           ),
         );
       }),
+    ),
+    systemCommands.length > 0 && h(
+      "section", { "aria-labelledby": "system-admin-commands" },
+      h("h3", { id: "system-admin-commands" }, "System admin only"),
+      h("p", { className: "muted" }, "Available to system admins in approved servers."),
+      h("ul", {}, systemCommands.map(({ effective }) =>
+        h("li", { key: effective.name },
+          h("code", {}, [effective.name, ...effective.aliases].map((name) => `${prefix}${name}`).join(", ")),
+          ` — ${effective.description}`,
+        ),
+      )),
     ),
   );
 }

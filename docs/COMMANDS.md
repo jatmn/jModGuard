@@ -6,7 +6,7 @@ different invocation).
 
 - **Custom commands** live in the database (per server, with a global fallback)
   and can be renamed, reworded, re-permissioned, disabled or given a cooldown.
-- **Built-in commands** ship with the bot. Each server can override one: its
+- **Built-in commands** ship with the bot. Each server can override its
   aliases, description, usage, behavior settings (default reason, delete days,
   default minutes/count/seconds, default subcommand), reply, log event, enabled
   state, cooldown, role/channel restrictions and
@@ -20,12 +20,19 @@ different invocation).
   that a later release turns into a built-in) are ignored. Global built-in rows
   are shipped seeds and are never applied, and the API refuses saving a
   built-in at the global scope. Copying configuration to or from the global
-  scope does not copy built-in rows. A copy into the global scope replaces its
-  command rows, seeds included; the missing seeds return the next time the bot
-  opens the database.
+  scope skips built-in rows. A copy into the global scope replaces editable
+  command rows, including those built-in seeds. The bot restores missing seeds
+  when it opens the database.
   When two overrides claim the same new alias, the built-in whose name sorts
   first keeps it. While a rolling update pairs this API with an older bot,
   saving an override is refused until both are updated.
+- **System admin only** lists fixed status commands. The configured instance
+  owner and system admins with a current grant can run them only in an approved,
+  active server. Prefix commands send status and the source server ID to the
+  caller by direct message.
+  If Discord blocks the DM, the caller can use `/stats` for a private reply.
+  Legacy custom commands that use the status behavior follow the same rules.
+  A guild command override cannot disable the built-in or change its aliases or access.
 
 Prefix commands: `<prefix><name> <args>` (default prefix `!`). If an
 argument is missing or invalid, the bot names it and shows the command syntax,
@@ -57,7 +64,7 @@ an example, and the help command. Public usage replies expire after 30 seconds.
 | `!testregex <pattern> [sample]` | Admin | admin | Test a regex against raw + normalized text |
 | `!help [command]` | Utility | everyone | List commands (`!commands`, `!h`) |
 | `!about` | Utility | everyone | Project embed: repo link, version, uptime, highlights (plain text without Embed Links) |
-| `!stats` | Utility | admin | Uptime, this server’s retained moderation counts, release state, and this bot container’s CPU and memory (alias: `!status`) |
+| `!stats` (`!status`) | System admin only | system admin | Uptime, this server’s retained moderation counts, release state, and the bot and API containers’ CPU and memory |
 
 `/kick` and `/ban` accept an optional boolean `dm` to DM the reason to the target.
 

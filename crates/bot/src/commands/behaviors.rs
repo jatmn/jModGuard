@@ -1,7 +1,7 @@
 //! Built-in command behavior executors, plus the slash-option spec used to
 //! mirror commands to Discord.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use serenity::builder::EditChannel;
 use serenity::model::application::CommandOptionType;
 use serenity::model::prelude::{ChannelId, Timestamp};
@@ -197,18 +197,19 @@ use crate::types::Behavior;
 use crate::{db, logging};
 
 fn skips_case_enrollment(behavior: &Behavior) -> bool {
-    matches!(behavior, Behavior::Voice)
+    matches!(behavior, Behavior::Voice | Behavior::Stats)
 }
 
 /// Runs a command behavior. Returns an optional extra response plus vars
 /// used to render the command's response template.
 pub async fn run(env: &CmdEnv<'_>) -> Result<BehaviorOutcome> {
-    run_with_userinfo_identity(env, None).await
+    run_with_userinfo_identity(env, None, None).await
 }
 
 pub(super) async fn run_with_userinfo_identity(
     env: &CmdEnv<'_>,
     userinfo_identity: Option<super::userinfo::InvocationIdentity>,
+    status_enrollment: Option<&db::GuildEnrollment>,
 ) -> Result<BehaviorOutcome> {
     let mut vars = behaviors_base_vars(env);
     let enrollment = if skips_case_enrollment(&env.cmd.behavior) {
@@ -1410,12 +1411,9 @@ pub(super) async fn run_with_userinfo_identity(
         }
         Behavior::Stats => {
             // Guild-scoped only — same contract as WebUI `/api/guilds/{id}/stats`.
-            let (embed, text) = stats_response(
-                env.app,
-                env.guild_id.get() as i64,
-                env.app.start.elapsed().as_secs(),
-            )
-            .await?;
+            let enrollment = status_enrollment.context("status enrollment unavailable")?;
+            let (embed, text) =
+                stats_response(env.app, enrollment, env.app.start.elapsed().as_secs()).await?;
             Ok(BehaviorOutcome {
                 // Plain text for `{response}` templates and the Embed Links fallback.
                 response: Some(text),
@@ -1435,9 +1433,10 @@ pub(super) async fn run_with_userinfo_identity(
 
 async fn stats_response(
     app: &crate::state::BotState,
-    guild_id: i64,
+    enrollment: &db::GuildEnrollment,
     uptime_seconds: u64,
 ) -> Result<(jmodguard::log_embeds::LogEmbed, String)> {
+    let s = db::enrolled_guild_stats(&app.db, enrollment.clone()).await?;
     let api_task = jmodguard::read_link::try_read_link(
         &app.cfg.bot.read_target,
         app.cfg.bot.control_secret.as_str(),
@@ -1447,12 +1446,8 @@ async fn stats_response(
     .map(|link| tokio::task::spawn_blocking(move || link.fetch_container_use_blocking()));
     // Cached by the background sampler. This does not open cgroup files or wait.
     let bot_use = jmodguard::cgroup::latest_container_sample();
-    let s = db::guild_stats(&app.reads, guild_id).await?;
     let cases = async {
-        let enrollment = db::guild_enrollment(&app.db, guild_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("guild membership unavailable"))?;
-        let (store, scope) = app.tenant.live(enrollment).await?;
+        let (store, scope) = app.tenant.live(enrollment.clone()).await?;
         store.case_count(scope, crate::tenant::case_limits()).await
     }
     .await
@@ -2354,8 +2349,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_skips_case_enrollment_capture() {
+    fn voice_and_stats_skip_uncaptured_case_enrollment() {
         assert!(skips_case_enrollment(&Behavior::Voice));
+        assert!(skips_case_enrollment(&Behavior::Stats));
         assert!(!skips_case_enrollment(&Behavior::Help));
     }
 
@@ -2388,7 +2384,7 @@ mod tests {
             .is_some()
         );
         assert_eq!(db::guild_stats(&app.db, 10).await.unwrap().events, 0);
-        let cases_only = stats_response(&app, 10, 20).await.unwrap().0;
+        let cases_only = stats_response(&app, &enrollment, 20).await.unwrap().0;
         assert_eq!(stats_field(&cases_only, "Cases"), "`1`", "{cases_only:?}");
         assert!(
             !cases_only
@@ -2409,36 +2405,34 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db::guild_stats(&app.db, 10).await.unwrap().events, 1);
-        let legacy_and_cases = stats_response(&app, 10, 20).await.unwrap().0;
+        let legacy_and_cases = stats_response(&app, &enrollment, 20).await.unwrap().0;
         assert_eq!(
             stats_field(&legacy_and_cases, "Cases"),
             "`1`",
             "{legacy_and_cases:?}"
         );
 
-        let (store, scope) = app.tenant.live(enrollment).await.unwrap();
+        let (store, scope) = app.tenant.live(enrollment.clone()).await.unwrap();
         store.close_membership(scope).await.unwrap();
-        let closed = stats_response(&app, 10, 20).await.unwrap().0;
+        let closed = stats_response(&app, &enrollment, 20).await.unwrap().0;
         assert_eq!(stats_field(&closed, "Cases"), "`unavailable`", "{closed:?}");
 
-        let missing = stats_response(&app, 20, 20).await.unwrap().0;
-        assert_eq!(
-            stats_field(&missing, "Cases"),
-            "`unavailable`",
-            "{missing:?}"
-        );
+        db::retire_guild_enrollment(&app.db, 10, 100).await.unwrap();
+        let replacement = db::enroll_guild(&app.db, 10, 101).await.unwrap().unwrap();
+        assert_ne!(enrollment.id, replacement.id);
+        assert!(stats_response(&app, &enrollment, 20).await.is_err());
         let empty = db::enroll_guild(&app.db, 20, 100).await.unwrap().unwrap();
-        let unplaced = stats_response(&app, 20, 20).await.unwrap().0;
+        let unplaced = stats_response(&app, &empty, 20).await.unwrap().0;
         assert_eq!(
             stats_field(&unplaced, "Cases"),
             "`unavailable`",
             "{unplaced:?}"
         );
-        app.tenant.activate(empty).await.unwrap();
-        let zero = stats_response(&app, 20, 20).await.unwrap().0;
+        app.tenant.activate(empty.clone()).await.unwrap();
+        let zero = stats_response(&app, &empty, 20).await.unwrap().0;
         assert_eq!(stats_field(&zero, "Cases"), "`0`", "{zero:?}");
 
-        db::enroll_guild(&app.db, 30, 100).await.unwrap().unwrap();
+        let offline_enrollment = db::enroll_guild(&app.db, 30, 100).await.unwrap().unwrap();
         let offline = StoreId::new();
         register_store(&app.db, offline.clone(), StorePolicy::Shared)
             .await
@@ -2446,7 +2440,10 @@ mod tests {
         assign_initial_placement(&app.db, 30, offline)
             .await
             .unwrap();
-        let offline = stats_response(&app, 30, 20).await.unwrap().0;
+        let offline = stats_response(&app, &offline_enrollment, 20)
+            .await
+            .unwrap()
+            .0;
         assert_eq!(
             stats_field(&offline, "Cases"),
             "`unavailable`",
@@ -2475,7 +2472,8 @@ mod tests {
         let app =
             crate::state::BotState::new(crate::config::BotProcessConfig::default(), db.clone())
                 .unwrap();
-        let healthy = stats_response(&app, 10, 20).await.unwrap().0;
+        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        let healthy = stats_response(&app, &enrollment, 20).await.unwrap().0;
         assert_eq!(stats_field(&healthy, "Warns"), "`1`", "{healthy:?}");
         assert!(
             stats_field(&healthy, "Container use").contains("**Bot CPU:** `unavailable`"),
@@ -2500,7 +2498,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let (unavailable, text) = stats_response(&app, 10, 20).await.unwrap();
+        let (unavailable, text) = stats_response(&app, &enrollment, 20).await.unwrap();
         // The plain-text form (custom `{response}`, Embed Links fallback) keeps
         // the pre-embed layout and the same data.
         for line in [
@@ -2562,6 +2560,7 @@ mod tests {
         cfg.bot.read_target = "127.0.0.1:1".into();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let app = crate::state::BotState::new(cfg, db.clone()).unwrap();
+        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress_flag = std::sync::Arc::clone(&progress);
         // The test runtime has one thread, so the spawned task runs only while
@@ -2571,7 +2570,7 @@ mod tests {
         });
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            stats_response(&app, 10, 5),
+            stats_response(&app, &enrollment, 5),
         )
         .await;
         assert!(
@@ -2594,7 +2593,8 @@ mod tests {
         cfg.bot.read_target = "0.0.0.0:8083".into();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let app = crate::state::BotState::new(cfg, db.clone()).unwrap();
-        let text = stats_response(&app, 10, 5).await.unwrap().0;
+        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        let text = stats_response(&app, &enrollment, 5).await.unwrap().0;
         assert!(
             stats_field(&text, "Container use").contains("**API CPU:** `unavailable`"),
             "{text:?}"
@@ -2633,7 +2633,8 @@ mod tests {
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let app = crate::state::BotState::new(cfg, db.clone()).unwrap();
         let started = Instant::now();
-        let text = stats_response(&app, 10, 5).await.unwrap().0;
+        let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
+        let text = stats_response(&app, &enrollment, 5).await.unwrap().0;
         let elapsed = started.elapsed();
         assert!(
             elapsed

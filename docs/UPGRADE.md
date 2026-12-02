@@ -125,10 +125,9 @@ Do **not** run a new API against a DB that has not been migrated by a new bot
 The readable-log upgrade updates exact previous default templates once at bot
 startup, including copies in guild scopes. Custom templates stay intact.
 See [template upgrade behavior](TEMPLATES.md#existing-saved-templates).
-Untouched saved `stats` commands gain the `status` prefix alias unless a saved
-command already uses that name/alias; customized commands stay intact.
-Add the alias manually in the Commands editor where needed. Stats now shows
-readable uptime with bold labels and inline-code values.
+The built-in `stats` command uses the shipped `status` alias. Saved overrides
+for this built-in are ignored. The configured instance owner and granted
+system admins can use both names and `/stats` in approved, active servers.
 Publish matching frontend/API artifacts and reload older settings pages.
 
 ## 6. Verify

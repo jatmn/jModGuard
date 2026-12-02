@@ -275,6 +275,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         super::super::SlashResponseState::DeferredPublic,
         &userinfo,
         &outcome,
+        None,
     )
     .await;
     super::super::deliver_slash_success(
@@ -284,6 +285,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         super::super::SlashResponseState::Initial,
         &userinfo,
         &outcome,
+        None,
     )
     .await;
     super::super::send_outcome(
@@ -295,6 +297,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         ChannelId::new(2),
         UserId::new(7),
         outcome,
+        None,
     )
     .await;
     let mut say = jmodguard::defaults::default_commands()
@@ -318,6 +321,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
             suppress_response: false,
             embed: None,
         },
+        None,
     )
     .await;
     let requests = captured.lock().unwrap().clone();
@@ -395,7 +399,17 @@ async fn capturing_proxy_for_commands(
     Arc<std::sync::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    capturing_proxy_with(success, false, None, Vec::new()).await
+    capturing_proxy_with(success, false, None, Vec::new(), None).await
+}
+
+#[derive(Default)]
+struct StatusDmFixture {
+    hold_open: std::sync::atomic::AtomicBool,
+    opened: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    reject_messages: std::sync::atomic::AtomicBool,
+    slash_ack: tokio::sync::Notify,
+    leave_public_defer_loading: std::sync::atomic::AtomicBool,
 }
 
 /// `reject_embeds` answers any request carrying an embed with Discord's
@@ -405,6 +419,7 @@ async fn capturing_proxy_with(
     reject_embeds: bool,
     deleted: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     messages: Vec<serenity::model::channel::Message>,
+    status_dm: Option<Arc<StatusDmFixture>>,
 ) -> (
     serenity::http::Http,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -450,6 +465,7 @@ async fn capturing_proxy_with(
             }
             let request = String::from_utf8_lossy(&request).into_owned();
             let route = request.lines().next().unwrap_or_default();
+            let is_callback = route.contains("/interactions/1/token/callback");
             if success
                 && let Some(response) =
                     crate::commands::mod_reason_dm::fixture_owned_guild_response(route, 7)
@@ -459,6 +475,41 @@ async fn capturing_proxy_with(
             }
             let (status, body) = if !success {
                 ("403 Forbidden", "{}".to_string())
+            } else if route.starts_with("POST ")
+                && route.contains("/users/@me/channels")
+                && let Some(dm) = &status_dm
+            {
+                if dm
+                    .hold_open
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    dm.opened.notify_one();
+                    dm.resume.notified().await;
+                }
+                let recipient = &request_json(&request)["recipient_id"];
+                assert_eq!(
+                    recipient,
+                    &serde_json::json!(StatsDispatch::ACTOR.to_string())
+                );
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "id": StatsDispatch::DM.to_string(),
+                        "type": 1,
+                        "recipients": [StatsDispatch::author()],
+                    })
+                    .to_string(),
+                )
+            } else if route.starts_with("POST ")
+                && route.contains("/channels/80/messages")
+                && status_dm
+                    .as_ref()
+                    .is_some_and(|dm| dm.reject_messages.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                (
+                    "403 Forbidden",
+                    r#"{"code":50007,"message":"Cannot send messages to this user"}"#.into(),
+                )
             } else if reject_embeds && request.contains("\"embeds\":[{") {
                 (
                     "403 Forbidden",
@@ -484,10 +535,29 @@ async fn capturing_proxy_with(
             } else if route.starts_with("POST ") && route.contains("/messages/bulk-delete") {
                 ("204 No Content", String::new())
             } else if (route.starts_with("POST ") && route.contains("/messages"))
-                || (route.starts_with("PATCH ") && route.contains("/webhooks/"))
+                || route.contains("/webhooks/")
+                    && (route.starts_with("PATCH ") || route.starts_with("POST "))
             {
+                use serenity::model::channel::MessageFlags;
+
                 let mut message = serenity::model::channel::Message::default();
                 message.id = serenity::model::id::MessageId::new(77);
+                if route.contains("/webhooks/") {
+                    let payload = request_json(&request);
+                    message.content = payload["content"].as_str().unwrap_or_default().to_owned();
+                    message.flags = payload["flags"]
+                        .as_u64()
+                        .map(MessageFlags::from_bits_retain);
+                    if message.content == super::super::PRIVATE_STATUS_NOTICE
+                        && status_dm.as_ref().is_some_and(|transport| {
+                            transport
+                                .leave_public_defer_loading
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        message.flags = Some(MessageFlags::LOADING);
+                    }
+                }
                 ("200 OK", serde_json::to_string(&message).unwrap())
             } else if route.starts_with("GET ") && route.contains("/messages") {
                 ("200 OK", serde_json::to_string(&messages).unwrap())
@@ -515,6 +585,9 @@ async fn capturing_proxy_with(
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
+            if is_callback && let Some(transport) = &status_dm {
+                transport.slash_ack.notify_one();
+            }
         }
     });
     let http = serenity::http::HttpBuilder::new("fixture")
@@ -2757,7 +2830,8 @@ async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
                 message
             })
             .collect();
-        let (http, requests, server) = capturing_proxy_with(true, false, None, messages).await;
+        let (http, requests, server) =
+            capturing_proxy_with(true, false, None, messages, None).await;
         let ctx = test_context(Arc::new(Cache::new()), Arc::new(http)).await;
         let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv::new(
             &app,
@@ -2955,6 +3029,7 @@ struct StatsDispatch {
     http: Arc<serenity::http::Http>,
     captured: Arc<std::sync::Mutex<Vec<String>>>,
     deleted: tokio::sync::mpsc::UnboundedReceiver<String>,
+    status_dm: Arc<StatusDmFixture>,
     server: tokio::task::JoinHandle<()>,
     ctx: serenity::client::Context,
     cfg: Arc<crate::state::CachedGuildConfig>,
@@ -2964,6 +3039,7 @@ impl StatsDispatch {
     const GUILD: u64 = 10;
     const ACTOR: u64 = 7;
     const ROLE: u64 = 50;
+    const DM: u64 = 80;
 
     /// `custom` adds guild commands (prefix config and stored rows for slash).
     async fn new(reject_embeds: bool, custom: Vec<crate::types::CommandDef>) -> Self {
@@ -2979,15 +3055,40 @@ impl StatsDispatch {
             .map(|cmd| (cmd.name.clone(), cmd))
             .collect::<std::collections::HashMap<_, _>>();
         for custom in custom {
-            crate::db::upsert_command(&app.db, Self::GUILD as i64, &custom.name, &custom)
-                .await
-                .unwrap();
+            if custom.behavior.is_system_admin_only() {
+                // A custom Stats row could have been saved by an older build.
+                use crate::db::SqlExecutor;
+                let name = custom.name.clone();
+                let data = serde_json::to_string(&custom).unwrap();
+                app.db
+                    .with_conn(move |conn| {
+                        conn.execute_bounded(
+                            "INSERT INTO commands (guild_id, name, data) VALUES (?1, ?2, ?3)",
+                            crate::db::params![Self::GUILD as i64, name, data],
+                            64 * 1024 * 1024,
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                crate::db::upsert_command(&app.db, Self::GUILD as i64, &custom.name, &custom)
+                    .await
+                    .unwrap();
+            }
             commands.insert(custom.name.clone(), custom);
         }
         let cache = Arc::new(Cache::new());
         let (deletions, deleted) = tokio::sync::mpsc::unbounded_channel();
-        let (http, captured, server) =
-            capturing_proxy_with(true, reject_embeds, Some(deletions), Vec::new()).await;
+        let status_dm = Arc::new(StatusDmFixture::default());
+        let (http, captured, server) = capturing_proxy_with(
+            true,
+            reject_embeds,
+            Some(deletions),
+            Vec::new(),
+            Some(Arc::clone(&status_dm)),
+        )
+        .await;
         let http = Arc::new(http);
         let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
         let cfg = Arc::new(crate::state::CachedGuildConfig {
@@ -3016,10 +3117,50 @@ impl StatsDispatch {
             http,
             captured,
             deleted,
+            status_dm,
             server,
             ctx,
             cfg,
         }
+    }
+
+    async fn approve_guild(&self) {
+        crate::db::enroll_test_dashboard_guild(&self.app.db, Self::GUILD as i64, 10)
+            .await
+            .unwrap();
+    }
+
+    async fn grant_system_admin(&self) {
+        crate::db::apply_control(
+            &self.app.db,
+            None,
+            crate::db::ControlOp::GrantSystemAdmin {
+                user_id: Self::ACTOR as i64,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn revoke_system_admin(&self) {
+        let grant = crate::db::list_system_admins(&self.app.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|grant| grant.user_id == Self::ACTOR as i64)
+            .unwrap();
+        crate::db::apply_control(
+            &self.app.db,
+            None,
+            crate::db::ControlOp::RevokeSystemAdmin {
+                user_id: grant.user_id,
+                grant_id: grant.grant_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     }
 
     fn install(&self, permissions: serenity::model::permissions::Permissions) {
@@ -3173,6 +3314,96 @@ impl StatsDispatch {
         replies.into_iter().next().unwrap().1
     }
 
+    fn assert_slash_visibility(&self, ephemeral: bool) {
+        let requests = self.captured.lock().unwrap();
+        let callbacks: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request
+                    .lines()
+                    .next()
+                    .is_some_and(|route| route.contains("/interactions/1/token/callback"))
+            })
+            .map(|request| request_json(request))
+            .collect();
+        assert_eq!(callbacks.len(), 1, "{callbacks:?}");
+        assert_eq!(callbacks[0]["type"], 5, "{callbacks:?}");
+        let flags = callbacks[0]["data"]["flags"].as_u64().unwrap_or(0);
+        let ephemeral_flag = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
+        assert_eq!(flags & ephemeral_flag != 0, ephemeral, "{callbacks:?}");
+    }
+
+    fn private_reply(&self, slash: bool, label: &str) -> serde_json::Value {
+        if slash {
+            self.assert_slash_visibility(true);
+        }
+        let replies = self.replies();
+        assert_eq!(replies.len(), 1, "{label}: {replies:?}");
+        let (route, payload) = replies.into_iter().next().unwrap();
+        if slash {
+            assert!(
+                route.starts_with("PATCH ") && route.contains("/webhooks/"),
+                "{label}: {route}"
+            );
+        } else {
+            assert!(
+                route.starts_with("POST ") && route.contains("/channels/80/messages"),
+                "{label}: {route}"
+            );
+        }
+        payload
+    }
+
+    async fn slash_after_cold_config(&self, name: &str) {
+        async fn hold(
+            db: &crate::db::Db,
+        ) -> (
+            std::sync::mpsc::Sender<()>,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+        ) {
+            let (ready, acquired) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let db = db.clone();
+            let task = tokio::spawn(async move {
+                db.with_conn(move |_| {
+                    let _ = ready.send(());
+                    released.recv_timeout(std::time::Duration::from_secs(10))?;
+                    Ok(())
+                })
+                .await
+            });
+            acquired.await.unwrap();
+            (release, task)
+        }
+
+        assert!(self.app.configs.last_known(Self::GUILD).is_none());
+        let held = [hold(&self.app.db).await, hold(&self.app.db).await];
+        let release_after_ack = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.status_dm.slash_ack.notified(),
+            )
+            .await
+            .expect("slash command must be acknowledged while the cold config read is blocked");
+            self.assert_slash_visibility(false);
+            for (release, task) in held {
+                release.send(()).unwrap();
+                task.await.unwrap().unwrap();
+            }
+        };
+        tokio::join!(self.slash(name), release_after_ack);
+    }
+
+    async fn status_access(&self) -> super::super::StatusAccess<'_> {
+        super::super::StatusAccess::capture(
+            &self.app,
+            GuildId::new(Self::GUILD),
+            UserId::new(Self::ACTOR),
+        )
+        .await
+        .unwrap()
+    }
+
     fn finish(self) {
         self.server.abort();
         drop(self.app);
@@ -3212,6 +3443,7 @@ async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
     .await;
     observe();
     fx.slash("userinfo").await;
+    fx.assert_slash_visibility(false);
     observe();
     fx.prefix_with_mentions("!userinfo <@91>", vec![target])
         .await;
@@ -3779,39 +4011,78 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
     );
 }
 
-/// `!status` (prefix alias) and `/stats` share one dispatch: the permission
-/// denial is unchanged text, and an allowed caller gets one log-style embed.
+/// Both prefix labels and the slash command require a current system grant
+/// and server approval. An admitted invocation sends one log-style embed.
 #[tokio::test]
-async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_check() {
+async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
     use serenity::model::permissions::Permissions;
     const DENIED: &str = "you don't have permission to use that command";
     let fx = StatsDispatch::new(false, Vec::new()).await;
 
-    fx.install(Permissions::MANAGE_MESSAGES | Permissions::VIEW_CHANNEL);
-    fx.prefix("!status").await;
-    let denied = fx.sent("denied prefix");
-    // Unchanged `{display name} — {reason}` text (the partial fixture member
-    // carries no user name).
-    let content = denied["content"].as_str().unwrap();
-    assert!(content.ends_with(&format!(" — {DENIED}")), "{content}");
-    assert!(
-        denied["embeds"].as_array().is_none_or(Vec::is_empty),
-        "{denied}"
-    );
-    fx.slash("stats").await;
-    let denied = fx.sent("denied slash");
-    assert_eq!(denied["content"], DENIED);
-    assert!(
-        denied["embeds"].as_array().is_none_or(Vec::is_empty),
-        "{denied}"
-    );
-
+    let assert_denied = |label| {
+        let denied = fx.sent(label);
+        assert_eq!(denied["content"], DENIED, "{label}: {denied}");
+        assert!(!has_embed(&denied), "{label}: {denied}");
+    };
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
-    fx.prefix("!status").await;
-    let prefix = fx.sent("allowed prefix");
+    crate::db::enroll_guild(&fx.app.db, StatsDispatch::GUILD as i64, 10)
+        .await
+        .unwrap();
+    fx.grant_system_admin().await;
+    for name in ["!stats", "!status"] {
+        fx.prefix(name).await;
+        assert_denied("prefix from system admin in unapproved server");
+    }
     fx.slash("stats").await;
-    let slash = fx.sent("allowed slash");
-    for payload in [&prefix, &slash] {
+    assert_denied("slash from system admin in unapproved server");
+
+    let db = &fx.app.db;
+    let actor = StatsDispatch::ACTOR as i64;
+    let guild = StatsDispatch::GUILD as i64;
+    crate::db::grant_server_admin(db, actor).await.unwrap();
+    let (grant, _) = crate::db::server_admin_enrollments(db, actor)
+        .await
+        .unwrap();
+    crate::db::request_server_enrollment(db, actor, grant.grant_id, guild, "Test guild".into())
+        .await
+        .unwrap();
+    let request = crate::db::pending_server_enrollments(db)
+        .await
+        .unwrap()
+        .remove(0);
+    crate::db::approve_server_enrollment(db, guild, request.request_id.clone(), 11)
+        .await
+        .unwrap();
+    crate::db::finish_server_enrollment(db, guild, actor, request.request_id)
+        .await
+        .unwrap();
+
+    fx.revoke_system_admin().await;
+    for name in ["!stats", "!status"] {
+        fx.prefix(name).await;
+        assert_denied("prefix from a server admin without a current system grant");
+    }
+    fx.slash("stats").await;
+    assert_denied("slash from a server admin without a current system grant");
+
+    fx.grant_system_admin().await;
+    fx.install(Permissions::VIEW_CHANNEL);
+    fx.prefix("!stats").await;
+    let prefix = fx.private_reply(false, "allowed canonical prefix");
+    fx.prefix("!status").await;
+    let alias = fx.private_reply(false, "allowed alias");
+    fx.slash("stats").await;
+    let slash = fx.private_reply(true, "allowed slash");
+    assert_eq!(
+        prefix["embeds"][0]["description"],
+        "Server ID: `10`\n**Server stats**"
+    );
+    assert_eq!(
+        alias["embeds"][0]["description"],
+        "Server ID: `10`\n**Server stats**"
+    );
+    assert_eq!(slash["embeds"][0]["description"], "**Server stats**");
+    for payload in [&prefix, &alias, &slash] {
         assert!(
             payload["content"].as_str().is_none_or(str::is_empty),
             "{payload}"
@@ -3824,7 +4095,6 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
             embed["title"],
             format!("{} Status", jmodguard::emoji::STATUS)
         );
-        assert_eq!(embed["description"], "**Server stats**");
         // A fresh database has no release observations: attention accent.
         assert_eq!(embed["color"], jmodguard::log_embeds::YELLOW);
         let fields = embed["fields"].as_array().unwrap();
@@ -3895,12 +4165,13 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
         }
         assert!(!containers.contains("pid"), "{containers}");
     }
-    let without_uptime = |payload: &serde_json::Value| {
-        let mut embed = payload["embeds"][0].clone();
-        embed["fields"][0]["value"] = serde_json::Value::Null;
-        embed
+    let report_fields = |payload: &serde_json::Value| {
+        let mut fields = payload["embeds"][0]["fields"].clone();
+        fields[0]["value"] = serde_json::Value::Null;
+        fields
     };
-    assert_eq!(without_uptime(&prefix), without_uptime(&slash));
+    assert_eq!(report_fields(&prefix), report_fields(&alias));
+    assert_eq!(report_fields(&prefix), report_fields(&slash));
 
     // A non-deferred slash answer and an oversized embed use the same bounds.
     let mut stats = jmodguard::defaults::default_commands()
@@ -3932,6 +4203,7 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
         name: "stats".into(),
         options: Vec::new(),
     };
+    let access = fx.status_access().await;
     super::super::deliver_slash_success(
         &fx.app.activation,
         fx.http.as_ref(),
@@ -3939,6 +4211,7 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
         super::super::SlashResponseState::Initial,
         &stats,
         &outcome,
+        Some(&access),
     )
     .await;
     let initial = fx.sent("initial slash");
@@ -3951,17 +4224,24 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
         ChannelId::new(2),
         UserId::new(StatsDispatch::ACTOR),
         outcome,
+        Some(&access),
     )
     .await;
-    let prefix = fx.sent("oversized prefix");
+    let prefix = fx.private_reply(false, "oversized prefix");
     let ephemeral = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
     assert_eq!(
         initial["flags"].as_u64().unwrap_or(0) & ephemeral,
-        0,
-        "public answer"
+        ephemeral,
+        "initial status reply is private"
     );
-    assert_eq!(initial["embeds"], prefix["embeds"]);
     let embed = &prefix["embeds"][0];
+    assert!(
+        embed["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Server ID: `10`\n")
+    );
+    assert_eq!(initial["embeds"][0]["fields"], embed["fields"]);
     let units = |value: &serde_json::Value| value.as_str().unwrap().encode_utf16().count();
     let mut total = units(&embed["title"]) + units(&embed["description"]);
     for field in embed["fields"].as_array().unwrap() {
@@ -3983,6 +4263,71 @@ async fn stats_prefix_and_slash_send_the_status_embed_after_the_same_permission_
     let containers = embed["fields"][5]["value"].as_str().unwrap();
     assert!(containers.trim_end_matches('…').chars().all(|c| c == '名'));
 
+    fx.finish();
+}
+
+#[tokio::test]
+async fn stats_membership_replacement_between_render_and_dm_blocks_delivery() {
+    use serenity::model::permissions::Permissions;
+    use std::sync::atomic::Ordering;
+
+    let fx = StatsDispatch::new(false, Vec::new()).await;
+    fx.install(Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
+    let original = fx.status_access().await.enrollment;
+    fx.status_dm.hold_open.store(true, Ordering::SeqCst);
+    let replace = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fx.status_dm.opened.notified(),
+        )
+        .await
+        .expect("the status command reaches Discord's DM channel lookup");
+        let db = &fx.app.db;
+        let guild = StatsDispatch::GUILD as i64;
+        crate::db::retire_guild_enrollment(db, guild, original.joined_at_ns)
+            .await
+            .unwrap();
+        // An independently approved replacement must not authorize the old request.
+        let replacement = crate::db::enroll_test_dashboard_guild(db, guild, 20)
+            .await
+            .unwrap();
+        assert_ne!(original, replacement);
+        fx.status_dm.resume.notify_one();
+    };
+    tokio::join!(fx.prefix("!stats"), replace);
+    assert!(
+        fx.replies().is_empty(),
+        "the old request must send no status data"
+    );
+
+    fx.prefix("!stats").await;
+    assert!(has_embed(&fx.private_reply(
+        false,
+        "new request in the approved replacement"
+    )));
+    fx.finish();
+}
+
+#[tokio::test]
+async fn blocked_status_dm_never_falls_back_to_a_guild_channel() {
+    use serenity::model::permissions::Permissions;
+    use std::sync::atomic::Ordering;
+
+    let fx = StatsDispatch::new(false, Vec::new()).await;
+    fx.install(Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
+    fx.status_dm.reject_messages.store(true, Ordering::SeqCst);
+    fx.prefix("!status").await;
+    let replies = fx.replies();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0].0.contains("/channels/80/messages"),
+        "{replies:?}"
+    );
+    assert!(has_embed(&replies[0].1), "{replies:?}");
     fx.finish();
 }
 
@@ -4020,28 +4365,118 @@ fn has_embed(payload: &serde_json::Value) -> bool {
     payload["embeds"].as_array().is_some_and(|e| !e.is_empty())
 }
 
+#[tokio::test]
+async fn slow_custom_slash_command_completes_the_same_public_response() {
+    use serenity::model::permissions::Permissions;
+
+    let mut help = jmodguard::defaults::custom_command_fixture("delayed-help");
+    help.behavior = crate::types::Behavior::Help;
+    help.response.clear();
+    let fx = StatsDispatch::new(false, vec![help]).await;
+    fx.install(Permissions::MANAGE_GUILD);
+    fx.slash_after_cold_config("delayed-help").await;
+
+    let replies = fx.replies();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0].0.starts_with("PATCH ") && replies[0].0.contains("/messages/@original"),
+        "{replies:?}"
+    );
+    assert!(
+        replies[0].1["content"]
+            .as_str()
+            .unwrap()
+            .contains("`delayed-help`"),
+        "{replies:?}"
+    );
+    fx.finish();
+}
+
+#[tokio::test]
+async fn slow_legacy_slash_stats_follows_the_confirmed_public_notice_privately() {
+    use serenity::model::channel::MessageFlags;
+    use serenity::model::permissions::Permissions;
+    use std::sync::atomic::Ordering;
+
+    for edit_confirmed in [true, false] {
+        let fx = StatsDispatch::new(true, vec![custom_stats_command("late-report", "")]).await;
+        fx.install(Permissions::MANAGE_GUILD);
+        fx.approve_guild().await;
+        fx.grant_system_admin().await;
+        fx.status_dm
+            .leave_public_defer_loading
+            .store(!edit_confirmed, Ordering::SeqCst);
+        fx.slash_after_cold_config("late-report").await;
+
+        let replies = fx.replies();
+        assert_eq!(
+            replies.len(),
+            if edit_confirmed { 3 } else { 1 },
+            "{replies:?}"
+        );
+        let (route, notice) = &replies[0];
+        assert!(
+            route.starts_with("PATCH ") && route.contains("/messages/@original"),
+            "{route}"
+        );
+        assert_eq!(notice["content"], super::super::PRIVATE_STATUS_NOTICE);
+        assert!(!has_embed(notice), "{notice}");
+        if edit_confirmed {
+            for (route, reply) in &replies[1..] {
+                assert!(
+                    route.starts_with("POST ")
+                        && route.contains("/webhooks/1/token ")
+                        && !route.contains("/messages/"),
+                    "{route}"
+                );
+                assert_eq!(
+                    reply["flags"].as_u64().unwrap() & MessageFlags::EPHEMERAL.bits(),
+                    MessageFlags::EPHEMERAL.bits(),
+                    "{reply}"
+                );
+            }
+            assert!(has_embed(&replies[1].1));
+            assert!(!has_embed(&replies[2].1));
+            assert_plain_stats(replies[2].1["content"].as_str().unwrap());
+        }
+        fx.finish();
+    }
+}
+
 /// A customized Stats response using `{response}` gets the plain-text stats,
 /// as before the embed, and no embed; other custom text sits above the embed.
 #[tokio::test]
 async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() {
     use serenity::model::permissions::Permissions;
+    let mut report = custom_stats_command("report", "Server report:\n{response}");
+    report.aliases = vec!["report-old".into()];
     let fx = StatsDispatch::new(
         false,
-        vec![
-            custom_stats_command("report", "Server report:\n{response}"),
-            custom_stats_command("numbers", "Latest numbers:"),
-        ],
+        vec![report, custom_stats_command("numbers", "Latest numbers:")],
     )
     .await;
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
     fx.prefix("!report").await;
-    let prefix = fx.sent("prefix {response}");
+    let denied = fx.sent("legacy custom prefix is also protected");
+    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
+    assert!(!has_embed(&denied));
     fx.slash("report").await;
-    let slash = fx.sent("slash {response}");
-    for payload in [&prefix, &slash] {
+    let denied = fx.sent("legacy custom slash is also protected");
+    assert_eq!(denied["content"], super::super::COMMAND_PERMISSION_DENIED);
+    assert!(!has_embed(&denied));
+
+    fx.grant_system_admin().await;
+    fx.prefix("!report-old").await;
+    let prefix = fx.private_reply(false, "prefix alias {response}");
+    fx.slash("report").await;
+    let slash = fx.private_reply(true, "slash {response}");
+    for (payload, source) in [(&prefix, "Server ID: `10`\n"), (&slash, "")] {
         let content = payload["content"].as_str().unwrap();
         assert!(
-            content.starts_with("Server report:\n**📊 Stats (this server)**"),
+            content.starts_with(&format!(
+                "{source}Server report:\n**📊 Stats (this server)**"
+            )),
             "{content}"
         );
         assert_plain_stats(content);
@@ -4049,9 +4484,9 @@ async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() 
     }
 
     fx.prefix("!numbers").await;
-    let prefix = fx.sent("prefix custom text");
+    let prefix = fx.private_reply(false, "prefix custom text");
     fx.slash("numbers").await;
-    let slash = fx.sent("slash custom text");
+    let slash = fx.private_reply(true, "slash custom text");
     for payload in [&prefix, &slash] {
         assert_eq!(payload["content"], "Latest numbers:");
         assert_eq!(
@@ -4063,6 +4498,38 @@ async fn custom_stats_response_gets_plain_text_stats_through_prefix_and_slash() 
     fx.finish();
 }
 
+#[tokio::test]
+async fn status_dm_reserves_utf16_space_for_the_source_header() {
+    use serenity::model::permissions::Permissions;
+
+    let emoji = "🚀".repeat(1024);
+    let fx = StatsDispatch::new(
+        true,
+        vec![
+            custom_stats_command("wide-report", &format!("{emoji}{{response}}")),
+            custom_stats_command("wide-caption", &emoji),
+        ],
+    )
+    .await;
+    fx.install(Permissions::MANAGE_GUILD);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
+
+    for (command, attempts) in [("!wide-report", 1), ("!wide-caption", 2)] {
+        fx.prefix(command).await;
+        let replies = fx.replies();
+        assert_eq!(replies.len(), attempts, "{command}: {replies:?}");
+        let (route, plain) = replies.last().unwrap();
+        assert!(route.contains("/channels/80/messages"), "{route}");
+        assert!(!has_embed(plain));
+        let content = plain["content"].as_str().unwrap();
+        assert!(content.starts_with("Server ID: `10`\n"), "{command}");
+        let units = content.encode_utf16().count();
+        assert!(units <= 2000, "{command} used {units} UTF-16 units");
+    }
+    fx.finish();
+}
+
 /// Without Embed Links Discord refuses the embed with 403/50013; the same
 /// reply is then sent once as plain text, and the channel is not parked.
 #[tokio::test]
@@ -4070,6 +4537,8 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
     use serenity::model::permissions::Permissions;
     let fx = StatsDispatch::new(true, Vec::new()).await;
     fx.install(Permissions::MANAGE_GUILD | Permissions::VIEW_CHANNEL);
+    fx.approve_guild().await;
+    fx.grant_system_admin().await;
     let assert_fallback = |label: &str, method: &str| {
         let replies = fx.replies();
         assert_eq!(replies.len(), 2, "{label}: {replies:?}");
@@ -4078,8 +4547,19 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
         assert!(has_embed(embed), "{label}: {embed}");
         assert!(embed_route.starts_with(method), "{label}: {embed_route}");
         assert_eq!(embed_route, text_route, "{label}");
+        if label.ends_with("prefix") {
+            assert!(
+                text_route.contains("/channels/80/messages"),
+                "{label}: {text_route}"
+            );
+        }
         assert!(!has_embed(text), "{label}: {text}");
-        let content = text["content"].as_str().unwrap();
+        let mut content = text["content"].as_str().unwrap();
+        if label.ends_with("prefix") {
+            content = content
+                .strip_prefix("Server ID: `10`\n")
+                .expect("DM fallback names the source");
+        }
         assert!(
             content.starts_with("**📊 Stats (this server)**"),
             "{content}"
@@ -4093,6 +4573,7 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
         assert_fallback(&format!("{round} prefix"), "POST");
     }
     fx.slash("stats").await;
+    fx.assert_slash_visibility(true);
     assert_fallback("deferred slash", "PATCH");
 
     let stats = custom_stats_command("stats", "");
@@ -4129,6 +4610,7 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
         name: "stats".into(),
         options: Vec::new(),
     };
+    let access = fx.status_access().await;
     super::super::deliver_slash_success(
         &fx.app.activation,
         fx.http.as_ref(),
@@ -4136,10 +4618,11 @@ async fn refused_stats_embed_falls_back_to_plain_text_for_prefix_and_slash() {
         super::super::SlashResponseState::Initial,
         &stats,
         &outcome,
+        Some(&access),
     )
     .await;
     let text = assert_fallback("initial slash", "POST");
     let ephemeral = serenity::model::channel::MessageFlags::EPHEMERAL.bits();
-    assert_eq!(text["flags"].as_u64().unwrap_or(0) & ephemeral, 0, "public");
+    assert_eq!(text["flags"].as_u64().unwrap_or(0) & ephemeral, ephemeral);
     fx.finish();
 }

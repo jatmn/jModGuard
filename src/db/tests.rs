@@ -3625,6 +3625,38 @@ fn copying_commands_keeps_builtin_overrides_per_server() {
 }
 
 #[test]
+fn copying_commands_preserves_existing_legacy_stats_and_never_copies_them() {
+    let tmp = tmp_db_path("copy_legacy_stats");
+    let db = Db::open(&tmp, 2).unwrap();
+    for (guild_id, name) in [(10, "source-report"), (11, "keep-report")] {
+        let mut command = crate::defaults::custom_command_fixture(name);
+        command.behavior = crate::types::Behavior::Stats;
+        let data = serde_json::to_string(&command).unwrap();
+        tokio_test_block_on(db.with_conn(move |conn| {
+            conn.execute_bounded(
+                "INSERT INTO commands (guild_id, name, data) VALUES (?1, ?2, ?3)",
+                params![guild_id, name, data],
+                64 * 1024 * 1024,
+            )?;
+            Ok(())
+        }))
+        .unwrap();
+    }
+    for name in ["keep-report", "copy-me"] {
+        let ordinary = crate::defaults::custom_command_fixture(name);
+        tokio_test_block_on(upsert_command(&db, 10, name, &ordinary)).unwrap();
+    }
+    tokio_test_block_on(copy_guild_config(&db, 10, 11, vec!["commands".into()])).unwrap();
+    let commands = tokio_test_block_on(load_config_parts(&db, 11))
+        .unwrap()
+        .commands;
+    assert!(!commands.contains_key("source-report"));
+    assert!(commands["keep-report"].behavior.is_system_admin_only());
+    assert!(!commands["copy-me"].behavior.is_system_admin_only());
+    cleanup_db(&tmp);
+}
+
+#[test]
 fn unflagged_guild_builtin_rows_are_ignored_and_writers_flag_overrides() {
     let tmp = tmp_db_path("builtin_unflagged_rows");
     let db = Db::open(&tmp, 2).unwrap();
@@ -4268,6 +4300,7 @@ fn readable_defaults_upgrade_preserves_customizations_and_runs_once() {
             )?;
         }
         let mut stats = crate::defaults::default_commands().into_iter().find(|c| c.name == "stats").unwrap();
+        stats.category = "Utility".into();
         stats.aliases.clear();
         for guild in [0, 123, 456] {
             if guild == 456 {
@@ -4393,6 +4426,7 @@ fn stats_default_upgrade_reaches_saved_guilds_after_presentation_marker() {
             .into_iter()
             .find(|cmd| cmd.name == "stats")
             .unwrap();
+        stats.category = "Utility".into();
         stats.permission = "everyone".into();
         stats.description =
             "This server's retained moderation counts (records, warns, bans).".into();

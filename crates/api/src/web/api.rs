@@ -712,6 +712,7 @@ fn command_config_rows(
                 "guild_override": guild_row,
                 "global": global_row,
                 "builtin": shipped.is_some(),
+                "system_admin_only": def.behavior.is_system_admin_only(),
                 "min_permission": shipped.map(|cmd| cmd.permission),
             })
         })
