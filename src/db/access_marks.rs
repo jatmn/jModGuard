@@ -174,16 +174,30 @@ pub async fn access_mark_for_guilds(
     other_guild: Option<i64>,
     user: i64,
 ) -> Result<i64> {
+    access_mark_for_guild_list(
+        db,
+        std::iter::once(guild).chain(other_guild).collect(),
+        user,
+    )
+    .await
+}
+
+/// Read all requested guild and member marks in one primary snapshot.
+pub async fn access_mark_for_guild_list(db: &Db, guilds: Vec<i64>, user: i64) -> Result<i64> {
+    if guilds.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<_> = guilds
+        .into_iter()
+        .flat_map(|guild| [guild_key(guild), member_key(guild, user)])
+        .collect();
+    let keys = serde_json::to_string(&keys)?;
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
         let mark: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) FROM meta WHERE key IN (?1, ?2, ?3, ?4)",
-            params![
-                guild_key(guild),
-                member_key(guild, user),
-                other_guild.map(guild_key),
-                other_guild.map(|guild| member_key(guild, user)),
-            ],
+            "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0)
+             FROM meta WHERE key IN (SELECT value FROM json_each(?1))",
+            params![keys],
             |row| Ok(row.get(0)?),
         )?;
         tx.finish_read()?;

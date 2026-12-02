@@ -382,6 +382,16 @@ fn handle(
             return;
         }
     };
+    if matches!(op, db::ControlOp::ServerEnrollmentRemovalSupport) {
+        let available = activation.may_record() && !activation.recovery_in_progress();
+        let _ = reply(
+            stream,
+            &ControlReply::Unchanged {
+                body: available.into(),
+            },
+        );
+        return;
+    }
     if matches!(op, db::ControlOp::LookupResult) {
         let done = lookup_reply(results, &request_id, actor_user_id);
         let _ = reply(stream, &done);

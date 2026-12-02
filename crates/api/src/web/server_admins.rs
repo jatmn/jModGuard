@@ -238,7 +238,13 @@ pub async fn enrollments(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     check_origin(&app, &headers)?;
-    let auth = require_auth(&app, &session).await?;
+    let display = require_auth(&app, &session).await?;
+    let candidates: Vec<u64> = display
+        .guilds
+        .iter()
+        .filter_map(|guild| guild.id.parse().ok())
+        .collect();
+    let auth = require_auth_for_guilds(&app, &session, &candidates).await?;
     let user = id(auth.discord_user_id())?;
     let db::ServerEnrollmentProfile {
         grant,
@@ -277,25 +283,44 @@ pub async fn enrollments(
                 })
             }),
     );
-    let available =
-        db::server_enrollment_candidates(&app.db, user, managed_by_id.keys().copied().collect())
+    let access =
+        db::dashboard_profile_access(&app.db, user, managed_by_id.keys().copied().collect())
             .await?;
-    let guilds = managed
-        .into_iter()
-        .filter(|guild| {
-            guild
-                .id
-                .parse::<i64>()
-                .is_ok_and(|id| available.contains(&id))
-        })
-        .map(|guild| json!({"id": guild.id, "name": guild.name}))
-        .collect::<Vec<_>>();
+    let removal_supported = access
+        .managed_enrollments
+        .values()
+        .any(|entry| entry.removal.is_some())
+        && app.server_enrollment_removal_supported().await;
+    let mut guilds = Vec::new();
+    let mut managed_servers = Vec::new();
+    for guild in managed {
+        let Some(enrollment) = guild
+            .id
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| access.managed_enrollments.get(&id))
+        else {
+            continue;
+        };
+        if enrollment.is_candidate {
+            guilds.push(json!({"id": guild.id, "name": guild.name}));
+        }
+        managed_servers.push(json!({
+            "id": guild.id,
+            "name": guild.name,
+            "icon": guild.icon,
+            "status": enrollment.status,
+            "can_request": enrollment.can_request,
+            "removal": enrollment.removal.as_ref().filter(|_| removal_supported),
+        }));
+    }
     Ok(Json(json!({
         "grant": grant,
         "admin_request": admin_request.map(|request| json!({"denied": request.denied})),
         "requests": requests,
         "unavailable_reservations": unavailable_reservations,
         "guilds": guilds,
+        "managed_servers": managed_servers,
     })))
 }
 
@@ -378,6 +403,48 @@ pub async fn finish(
             user_id,
             guild_id: id(guild_id)?,
             request_id: revision(body.request_id)?,
+        },
+    )
+    .await
+}
+
+#[derive(Debug)]
+pub(super) struct RemovalUnavailable;
+
+impl std::fmt::Display for RemovalUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Server enrollment removal is temporarily unavailable.")
+    }
+}
+
+impl std::error::Error for RemovalUnavailable {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveEnrollmentBody {
+    enrollment_id: String,
+    request_id: Option<String>,
+}
+
+pub async fn remove(
+    State(app): State<Arc<ApiState>>,
+    session: Session,
+    headers: HeaderMap,
+    Path(guild_id): Path<u64>,
+    Json(body): Json<RemoveEnrollmentBody>,
+) -> ApiResult<Json<Value>> {
+    let (user_id, _) = guild_actor(&app, &session, &headers, guild_id).await?;
+    if !app.server_enrollment_removal_supported().await {
+        return Err(RemovalUnavailable.into());
+    }
+    commit(
+        &app,
+        user_id,
+        ControlOp::RemoveServerEnrollment {
+            user_id,
+            guild_id: id(guild_id)?,
+            enrollment_id: revision(body.enrollment_id)?,
+            request_id: body.request_id.map(revision).transpose()?,
         },
     )
     .await

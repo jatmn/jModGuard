@@ -110,6 +110,12 @@ pub enum ControlOp {
         guild_id: i64,
         request_id: String,
     },
+    RemoveServerEnrollment {
+        user_id: i64,
+        guild_id: i64,
+        enrollment_id: String,
+        request_id: Option<String>,
+    },
     PatchSettings {
         scope: ScopeWire,
         prefix: FieldPatch<String>,
@@ -270,6 +276,8 @@ pub enum ControlOp {
         observation: ComponentObservation,
         now: i64,
     },
+    /// Probe the signed writer link without reserving or applying a write.
+    ServerEnrollmentRemovalSupport,
     /// Read a stored result. This never starts an apply.
     LookupResult,
     RecordComponentFailure {
@@ -539,7 +547,8 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::ApplyForServerEnrollment { user_id, .. } => {
             ControlActorNeed::Identity(*user_id)
         }
-        ControlOp::FinishServerEnrollment { guild_id, .. } => {
+        ControlOp::FinishServerEnrollment { guild_id, .. }
+        | ControlOp::RemoveServerEnrollment { guild_id, .. } => {
             ControlActorNeed::ManageGuild(*guild_id)
         }
         ControlOp::PatchSettings { scope, .. }
@@ -584,6 +593,7 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::RecordUpdateCheck { .. }
         | ControlOp::RecordComponentRunning { .. }
         | ControlOp::RecordBakedComponentRunning { .. }
+        | ControlOp::ServerEnrollmentRemovalSupport
         | ControlOp::LookupResult
         | ControlOp::RecordComponentFailure { .. }
         | ControlOp::RecordComponentRollback { .. }
@@ -625,6 +635,9 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
 pub fn control_actor_needs(op: &ControlOp) -> Vec<ControlActorNeed> {
     match op {
         ControlOp::FinishServerEnrollment {
+            user_id, guild_id, ..
+        }
+        | ControlOp::RemoveServerEnrollment {
             user_id, guild_id, ..
         } => vec![
             ControlActorNeed::Identity(*user_id),
@@ -1078,6 +1091,16 @@ async fn apply_control_inner(
         } => Ok(access_change_reply(
             finish_server_enrollment(db, guild_id, user_id, request_id).await?,
         )),
+        ControlOp::RemoveServerEnrollment {
+            user_id,
+            guild_id,
+            enrollment_id,
+            request_id,
+        } => {
+            anyhow::ensure!(actor == Some(user_id), "actor is not allowed");
+            remove_server_enrollment(db, guild_id, user_id, enrollment_id, request_id).await?;
+            saved_null()
+        }
         ControlOp::PatchSettings {
             scope,
             prefix,
@@ -1416,6 +1439,9 @@ async fn apply_control_inner(
             record_baked_component_running(db, &component, observation, now).await?;
             saved_null()
         }
+        ControlOp::ServerEnrollmentRemovalSupport => Ok(ControlReply::Unchanged {
+            body: serde_json::Value::Bool(true),
+        }),
         ControlOp::LookupResult => Ok(ControlReply::Failed {
             code: None,
             message: crate::control::OUTCOME_UNKNOWN.into(),

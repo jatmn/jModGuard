@@ -495,6 +495,16 @@ impl ApiState {
         self.commit_actor(0, op).await
     }
 
+    pub(super) async fn server_enrollment_removal_supported(&self) -> bool {
+        if !self.db.is_read_only() {
+            return true;
+        }
+        match &self.writer {
+            Some(writer) => writer.supports_server_enrollment_removal().await,
+            None => false,
+        }
+    }
+
     pub async fn commit_actor(
         &self,
         actor_user_id: i64,

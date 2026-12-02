@@ -245,9 +245,10 @@ Never put a database URL or token in these files.
 
 ## Access
 
-`http://localhost:8080` → **Login with Discord** → pick a server. Servers
-with dashboard access appear when your Discord account has **Manage Server**
-permission or owns the server.
+`http://localhost:8080` → **Login with Discord** → pick a server. The sidebar
+marks servers that are set up and those with enrollment pending. **Your
+servers** lists the servers you manage in Discord and shows whether the bot
+has joined and dashboard enrollment is complete.
 
 ### Enroll a server as a delegated admin
 
@@ -267,8 +268,8 @@ A granted admin only needs approval for the server. The server's **Audit Log**
 records requests and decisions. An account can submit up to five new or
 replacement server requests per minute.
 
-The admin starts the approved installation in Discord, then returns to
-**Your servers** and selects **Finish enrollment** after the bot joins.
+The admin selects **Invite bot** for an approved installation, then returns
+to **Your servers** and selects **Finish enrollment** after the bot joins.
 The delegated workspace opens for that server after confirmation. The Discord
 application must allow other people to install it through the **Public Bot**
 setting. Discord controls which guild permissions the admin can authorize.
@@ -279,10 +280,15 @@ where the invite came from. Memberships active at upgrade retain their original
 Discord permission checks. The configured owner can continue enrolling and viewing
 servers without a grant or cap. [Discord bot authorization](https://docs.discord.com/developers/topics/oauth2#bot-authorization-flow)
 
-The owner can revoke a grant from **Server admins**. Revocation removes
-the delegate's WebUI access. The owner can separately remove the bot from
-**Bot servers**. A new grant or a replacement installation needs new approval.
-Global configuration and Updates stay owner-only.
+Select **Remove from system** in **Your servers** to end your server's
+dashboard enrollment. This frees its grant slot, if any, and adds an
+**Audit Log** entry. The bot stays installed and continues moderation with the
+saved configuration. Retained data stays on its existing retention schedule.
+Request approval again to restore dashboard enrollment.
+
+The owner can revoke a grant from **Server admins** and remove the bot from
+Discord through **Bot servers**. A new grant or a replacement installation
+needs new approval. Global configuration and Updates stay owner-only.
 
 ### Delegate enrollment approvals
 

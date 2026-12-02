@@ -1175,8 +1175,28 @@ fn server_admin_request_is_live(conn: &impl SqlExecutor, job: &BotAction) -> Res
     )
 }
 
-/// Recheck membership, move fencing, and delegated approval before dispatch.
+/// Recheck membership, move fencing, and captured delegated approval.
 pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDispatch> {
+    check_bot_action_dispatch(db, job, false).await
+}
+
+/// The production worker also checks the exact grandfathered dashboard
+/// authority of non-owner jobs without a captured delegated request.
+pub async fn dashboard_bot_action_dispatch(
+    db: &Db,
+    job: &BotAction,
+    instance_owner_id: u64,
+) -> Result<BotActionDispatch> {
+    let check_grandfathered = job.server_admin_request_id.is_none()
+        && u64::try_from(job.actor_id) != Ok(instance_owner_id);
+    check_bot_action_dispatch(db, job, check_grandfathered).await
+}
+
+async fn check_bot_action_dispatch(
+    db: &Db,
+    job: &BotAction,
+    check_grandfathered: bool,
+) -> Result<BotActionDispatch> {
     let job = job.clone();
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_write()?;
@@ -1184,10 +1204,22 @@ pub async fn bot_action_dispatch(db: &Db, job: &BotAction) -> Result<BotActionDi
             BotActionDispatch::EnrollmentEnded
         } else if super::guild_stores::guild_write_fenced(&tx, job.guild_id)? {
             BotActionDispatch::GuildMoveFenced
-        } else if !server_admin_request_is_live(&tx, &job)? {
-            BotActionDispatch::PermissionRevoked
         } else {
-            BotActionDispatch::Ready
+            let approved = if check_grandfathered {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dashboard_discord_enrollments
+                     WHERE guild_id=?1 AND enrollment_id=?2)",
+                    params![job.guild_id, job.enrollment_id.as_deref()],
+                    |row| Ok(row.get::<bool>(0)?),
+                )?
+            } else {
+                server_admin_request_is_live(&tx, &job)?
+            };
+            if approved {
+                BotActionDispatch::Ready
+            } else {
+                BotActionDispatch::PermissionRevoked
+            }
         };
         tx.finish_read()?;
         Ok(status)
