@@ -88,8 +88,8 @@ fn evict_and_insert(
     request_id: String,
     actor_user_id: i64,
     state: ReplyState,
+    now: Instant,
 ) {
-    let now = Instant::now();
     evict_results(guard, now);
     guard.insert(
         request_id,
@@ -113,7 +113,12 @@ fn is_not_the_writer(reply: &ControlReply) -> bool {
     matches!(reply, ControlReply::Failed { message, .. } if message == control::NOT_THE_WRITER || message == control::RECOVERY_IN_PROGRESS)
 }
 
-fn remember(results: &Results, request_id: &str, reply: &ControlReply) {
+fn remember(
+    results: &Results,
+    request_id: &str,
+    reply: &ControlReply,
+    now: impl FnOnce() -> Instant,
+) {
     let mut guard = results
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -130,6 +135,7 @@ fn remember(results: &Results, request_id: &str, reply: &ControlReply) {
         request_id.to_owned(),
         actor_user_id,
         ReplyState::Ready(reply.clone()),
+        now(),
     );
 }
 
@@ -257,7 +263,7 @@ fn spawn_listener(
                     }
                 }
             };
-            remember(&worker_results, &job.request_id, &reply);
+            remember(&worker_results, &job.request_id, &reply, Instant::now);
             let _ = job.reply.send(reply);
             #[cfg(test)]
             if let Some(completion) = hooks.completion.take() {
@@ -453,6 +459,7 @@ fn handle(
                 request_id.clone(),
                 actor_user_id,
                 ReplyState::Pending,
+                Instant::now(),
             ),
         }
     }
@@ -556,6 +563,7 @@ mod tests {
             &ControlReply::Unchanged {
                 body: serde_json::Value::Null,
             },
+            || now,
         );
         let guard = results.lock().unwrap();
         assert!(
@@ -597,6 +605,7 @@ mod tests {
             "newest-ready".into(),
             1,
             ReplyState::Ready(ControlReply::Busy),
+            now,
         );
         assert_eq!(guard.len(), RESULT_CAP);
         assert!(!guard.contains_key("oldest-ready"));
@@ -2342,15 +2351,25 @@ mod tests {
             rand::random::<u128>()
         ));
         let database = db::Db::open(&path, 2).unwrap();
-        crate::recovery::queue(&database, &["mark-api"])
-            .await
-            .unwrap();
         let mut cfg = BotProcessConfig::default();
         cfg.db.path = path.clone();
         cfg.bot.control_bind = "127.0.0.1:0".into();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let bot = BotState::new(cfg, database).unwrap();
-        crate::recovery::arm_pending_pause();
+        let (paused, resume) = bot.activation.pause_next_recovery_read();
+        // An unrelated recovery can read its empty queue while this pause is armed.
+        let other = crate::activation::Activation::new();
+        other.mark_lock_held(true);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::recovery::run(&bot.db, &other),
+        )
+        .await
+        .expect("an unrelated activation must not consume the pause")
+        .unwrap();
+        crate::recovery::queue(&bot.db, &["mark-api"])
+            .await
+            .unwrap();
         assert!(
             crate::activation::claim_writer_lease(
                 &"x".repeat(32),
@@ -2361,12 +2380,10 @@ mod tests {
             .await
             .unwrap()
         );
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::recovery::pending_pause_entered(),
-        )
-        .await
-        .expect("recovery did not reach its first read");
+        tokio::time::timeout(Duration::from_secs(2), paused)
+            .await
+            .expect("recovery did not reach its first read")
+            .unwrap();
         let enrollment = db::enroll_test_dashboard_guild(&bot.db, 10, 100)
             .await
             .unwrap();
@@ -2381,7 +2398,7 @@ mod tests {
         };
         let refused = submit(bound, seal(&op, 7));
         assert_eq!(failure_message(&refused), "recovery in progress");
-        crate::recovery::release_pending_pause();
+        resume.send(()).unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
             bot.activation.wait_for_recovery_finish(),
