@@ -475,18 +475,13 @@ async fn cancellation_keeps_started_transfer_alive_and_independent_cleanup_block
     assert!(independent.cleanup(f.db.clone(), t.clone()).await.is_err());
     assert!(f.backend.cleanup(f.db.clone(), t.clone()).await.is_err());
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if f.job(&t).await.state == EvidenceState::CleanupPending
-                && f.backend.cleanup(f.db.clone(), t.clone()).await.is_ok()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), f.backend.admission.acquire())
+        .await
+        .expect("the cancelled caller's transfer did not finish")
+        .unwrap();
+    drop(completed);
+    assert_eq!(f.job(&t).await.state, EvidenceState::CleanupPending);
+    f.backend.cleanup(f.db.clone(), t.clone()).await.unwrap();
     assert_eq!(f.job(&t).await.state, EvidenceState::Erased);
 }
 
