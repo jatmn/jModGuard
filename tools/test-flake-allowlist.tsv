@@ -92,9 +92,6 @@ sleep	crates/bot/src/logging/automod_delete_log.rs	logging::automod_delete_log::
 clock	crates/bot/src/logging/automod_delete_log.rs	logging::automod_delete_log::saturated_report_slots_still_log_reconciled_automod_delete	2	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::audit_claims_are_scoped_atomic_and_bounded_without_live_eviction	3	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::ban_report_returns_late_audit_for_its_stored_row	1	#666
-clock	crates/bot/src/logging/tests.rs	logging::tests::bulk_channel_delivery_clear_guild_unblocks_before_next_attempt	2	#666
-clock	crates/bot/src/logging/tests.rs	logging::tests::bulk_channel_delivery_forget_after_successful_fallback_clears_remembered	2	#666
-clock	crates/bot/src/logging/tests.rs	logging::tests::bulk_channel_delivery_terminal_fallback_failure_is_remembered	2	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::bulk_text_fallback_delivers_every_part_after_attachment_forbidden	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::committed_snapshot_transition_reaches_edit_and_delete_delivery	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::conditional_transient_5xx_and_429_are_not_remembered	2	#666
@@ -105,8 +102,6 @@ clock	crates/bot/src/logging/tests.rs	logging::tests::global_429_notifies_member
 clock	crates/bot/src/logging/tests.rs	logging::tests::global_429_slow_pacing_write_does_not_spend_the_log_deadline	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::global_429_virtual_wait_blocks_an_earlier_member_sync_claim	2	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::late_audit_is_retried_but_disabled_reports_do_not_lookup	1	#666
-clock	crates/bot/src/logging/tests.rs	logging::tests::queued_bulk_transcript_expires_before_attachment_and_text_fallback	2	#666
-sleep	crates/bot/src/logging/tests.rs	logging::tests::queued_bulk_transcript_expires_before_attachment_and_text_fallback	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::unresolved_observations_fence_old_handlers_and_overlapping_audit_windows	1	#666
 clock	crates/bot/src/logging/tests.rs	logging::tests::untracked_observation_temporarily_disables_attribution_without_evicting_uncertainty	3	#666
@@ -153,7 +148,6 @@ sleep	crates/bot/src/state.rs	state::tests::cancelled_audit_callback_reconciles_
 sleep	crates/bot/src/state.rs	state::tests::cancelled_saved_ban_retries_its_queued_audit_after_release	1	#666
 clock	crates/bot/src/state.rs	state::tests::cleared_audit_cannot_reconcile_a_later_ban	1	#666
 clock	crates/bot/src/state.rs	state::tests::invalidated_observation_releases_without_fencing_new_membership_or_other_users	1	#666
-clock	crates/bot/src/state.rs	state::tests::overlapping_ban_observations_remain_contested_until_last_owner_finishes	1	#666
 clock	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 sleep	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 clock	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666

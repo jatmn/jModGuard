@@ -2748,8 +2748,7 @@ impl BulkTranscript {
         }
     }
 
-    fn expire_retained(&mut self) {
-        let now = chrono::Utc::now().timestamp_millis();
+    fn expire_retained(&mut self, now: i64) {
         for entry in &mut self.entries {
             if entry.expires_at_ms.is_some_and(|expiry| expiry <= now) {
                 self.bytes -= entry.text.len();
@@ -3254,7 +3253,16 @@ pub(crate) async fn emit_retained_bulk_to(
     channel: ChannelId,
     transcript: BulkTranscript,
 ) -> BulkDeliveryOutcome {
-    emit_retained_bulk_with_journal(app, sink, guild, channel, transcript, None).await
+    emit_retained_bulk_with_journal(
+        app,
+        sink,
+        guild,
+        channel,
+        transcript,
+        None,
+        chrono::Utc::now,
+    )
+    .await
 }
 
 async fn emit_retained_bulk_with_journal(
@@ -3264,12 +3272,13 @@ async fn emit_retained_bulk_with_journal(
     channel: ChannelId,
     mut transcript: BulkTranscript,
     journal: Option<db::CleanupJournalKey<'_>>,
+    expiry_clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
 ) -> BulkDeliveryOutcome {
     let time = chrono::Utc::now().to_rfc3339();
     let Some(_permit) = acquire_log_delivery(app).await else {
         return BulkDeliveryOutcome::Failed;
     };
-    transcript.expire_retained();
+    transcript.expire_retained(expiry_clock().timestamp_millis());
     let vars = BTreeMap::from([
         ("channel".into(), format!("<#{channel}>")),
         ("channel_id".into(), channel.to_string()),

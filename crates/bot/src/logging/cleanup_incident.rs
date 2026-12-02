@@ -1488,6 +1488,7 @@ impl IndividualCleanup<'_> {
             ChannelId::new(source),
             transcript,
             Some(self.journal(&messages)),
+            chrono::Utc::now,
         )
         .await
             != BulkDeliveryOutcome::Failed
