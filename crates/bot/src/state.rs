@@ -4593,12 +4593,8 @@ mod tests {
     #[test]
     fn overlapping_ban_observations_remain_contested_until_last_owner_finishes() {
         let tmp = std::env::temp_dir().join(format!(
-            "jmodguard_ban_owners_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "jmodguard_ban_owners_{:032x}.db",
+            rand::random::<u128>()
         ));
         let db = Db::open_with(DbOpenOptions {
             read_only: false,

@@ -4254,21 +4254,16 @@ fn incomplete_bulk_fallback_without_rest_error_counts_delivery_failure() {
     );
 }
 
-#[test]
-fn bulk_channel_delivery_forget_after_successful_fallback_clears_remembered() {
-    let path = std::env::temp_dir().join(format!(
-        "jmg-bulk-forget-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+#[tokio::test(start_paused = true)]
+async fn bulk_channel_delivery_forget_after_successful_fallback_clears_remembered() {
+    let path =
+        std::env::temp_dir().join(format!("jmg-bulk-forget-{:032x}", rand::random::<u128>()));
     let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
     let target = crate::discord::DiscordRestTarget::GuildChannel {
         guild: 1,
         channel: 2,
     };
-    let now = std::time::Instant::now();
+    let now = tokio::time::Instant::now().into_std();
     app.remembered_discord_targets
         .remember_permanent_for_test(target, now);
     assert!(app.remembered_discord_targets.blocked(target, now));
@@ -4283,20 +4278,16 @@ fn bulk_channel_delivery_forget_after_successful_fallback_clears_remembered() {
 
 #[tokio::test]
 async fn bulk_channel_delivery_terminal_fallback_failure_is_remembered() {
-    let path = std::env::temp_dir().join(format!(
-        "jmg-bulk-remember-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("jmg-bulk-remember-{:032x}", rand::random::<u128>()));
     let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
     let target = crate::discord::DiscordRestTarget::GuildChannel {
         guild: 3,
         channel: 4,
     };
-    let now = std::time::Instant::now();
     let error = fixture_discord_http_error(403, 50013).await;
+    tokio::time::pause();
+    let now = tokio::time::Instant::now().into_std();
     let recovery = app
         .remembered_discord_targets
         .capture_recovery_epoch(target);
@@ -4308,20 +4299,15 @@ async fn bulk_channel_delivery_terminal_fallback_failure_is_remembered() {
 
 #[tokio::test]
 async fn bulk_channel_delivery_clear_guild_unblocks_before_next_attempt() {
-    let path = std::env::temp_dir().join(format!(
-        "jmg-bulk-clear-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = std::env::temp_dir().join(format!("jmg-bulk-clear-{:032x}", rand::random::<u128>()));
     let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
     let target = crate::discord::DiscordRestTarget::GuildChannel {
         guild: 7,
         channel: 8,
     };
-    let now = std::time::Instant::now();
     let error = fixture_discord_http_error(403, 50013).await;
+    tokio::time::pause();
+    let now = tokio::time::Instant::now().into_std();
     let recovery = app
         .remembered_discord_targets
         .capture_recovery_epoch(target);
@@ -6842,32 +6828,37 @@ async fn routine_report_retries_slot_admission_and_expires_within_its_deadline()
 #[tokio::test]
 async fn queued_bulk_transcript_expires_before_attachment_and_text_fallback() {
     use std::future::Future;
+    use std::sync::atomic::{AtomicI64, Ordering};
     let f = Fixture::with_timeout(30);
     db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
         .await
         .unwrap();
     f.app.invalidate_configs();
+    let fixture_time = 1_700_000_000_000;
+    let expiry_clock = AtomicI64::new(fixture_time);
     let mut expired = replay_snapshot("expired-bulk-secret");
-    expired.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
-    let valid = replay_snapshot("still-valid-bulk-text");
+    expired.expires_at_ms = fixture_time + 1;
+    let mut valid = replay_snapshot("still-valid-bulk-text");
+    valid.expires_at_ms = fixture_time + 2;
     let mut transcript = BulkTranscript::new(2);
     transcript.push(MessageId::new(123), Some(&expired));
     transcript.push(MessageId::new(124), Some(&valid));
     let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Forbidden).await;
     let held = f.app.log_delivery_slots.acquire().await.unwrap();
-    let send = emit_retained_bulk_to(
+    let send = emit_retained_bulk_with_journal(
         &f.app,
         &http,
         GuildId::new(789),
         ChannelId::new(456),
         transcript,
+        None,
+        || chrono::DateTime::from_timestamp_millis(expiry_clock.load(Ordering::SeqCst)).unwrap(),
     );
     tokio::pin!(send);
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
     assert!(first.is_pending());
     assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
-    assert!(expired.expires_at_ms > chrono::Utc::now().timestamp_millis());
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    expiry_clock.store(expired.expires_at_ms, Ordering::SeqCst);
     drop(held);
     let outcome = send.await;
     let seen = request_text(&requests.lock().unwrap());
