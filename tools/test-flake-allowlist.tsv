@@ -226,10 +226,6 @@ sleep	crates/bot/tests/launcher_revision.rs	standalone_bot_without_launcher_mark
 clock	crates/integration-tests/tests/dual_process_smoke.rs	smoke_bot_and_api_executables_share_sqlite	1	#666
 clock	crates/runtime/src/cgroup.rs	cgroup::tests::first_cpu_sample_is_not_a_percentage	1	#666
 clock	crates/runtime/src/cgroup.rs	cgroup::tests::latest_sample_does_not_wait_and_starts_unavailable	1	#666
-clock	crates/updater/src/main.rs	tests::launcher_rejects_ready_late_reply	1	#666
-sleep	crates/updater/src/main.rs	tests::launcher_rejects_ready_late_reply	1	#666
-clock	crates/updater/src/main.rs	tests::slow_launcher_error_retries_and_extends_the_fence	1	#666
-sleep	crates/updater/src/main.rs	tests::slow_launcher_error_retries_and_extends_the_fence	1	#666
 clock	crates/updater/tests/registry.rs	cosign_payload_fetch_crossing_expiry_is_refused	1	#666
 sleep	src/bunny_evidence/tests.rs	bunny_evidence::tests::cancellation_keeps_started_transfer_alive_and_independent_cleanup_blocked	1	#666
 clock	src/custom_rules.rs	custom_rules::tests::catastrophic_pattern_finishes_quickly	1	#666
