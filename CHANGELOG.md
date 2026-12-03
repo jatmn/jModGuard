@@ -4,6 +4,27 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.4](https://github.com/jatmn/jModGuard/compare/v0.2.3...v0.2.4) (2026-12-03)
+
+
+### Features
+
+* **commands:** restrict status commands to system admins ([#1107](https://github.com/jatmn/jModGuard/issues/1107)) ([a7111ab](https://github.com/jatmn/jModGuard/commit/a7111abf935172bb3473cee3a2fbe2febc90bfe7))
+* **webui:** let server managers request enrollment ([#1108](https://github.com/jatmn/jModGuard/issues/1108)) ([83f56b6](https://github.com/jatmn/jModGuard/commit/83f56b6c44395d1f774c9e77ff756c22113b7f3b))
+* **webui:** manage dashboard enrollment from Your servers ([#1110](https://github.com/jatmn/jModGuard/issues/1110)) ([d855e54](https://github.com/jatmn/jModGuard/commit/d855e545e5d4316b972595c57cf81851078f78b3))
+* **webui:** replace the WebUI component stack with Mantine ([#1096](https://github.com/jatmn/jModGuard/issues/1096)) ([1bf23ce](https://github.com/jatmn/jModGuard/commit/1bf23ceb0eb184f02f0e8cded73ff43db6666b75))
+* **webui:** restrict system log channels to approved destinations ([#1109](https://github.com/jatmn/jModGuard/issues/1109)) ([be4784a](https://github.com/jatmn/jModGuard/commit/be4784a35305f7eaa99b876a4731f2da0072fe94))
+* **webui:** Sentinel Fleet Workbench shell and Bento Command Center (PR 1/2) ([#1118](https://github.com/jatmn/jModGuard/issues/1118)) ([fdefd9d](https://github.com/jatmn/jModGuard/commit/fdefd9d3e43c6e2d395c9852d39f41ca3ab6d434))
+* **webui:** zero-modal Configuration workbench with Global diff (PR 2/2) ([#1119](https://github.com/jatmn/jModGuard/issues/1119)) ([e859a0b](https://github.com/jatmn/jModGuard/commit/e859a0b6c73aa48656cc5a8921d7cd7e26ae2fa7))
+
+
+### Bug Fixes
+
+* **db:** consolidate core migrations for v0.2.4 ([#1120](https://github.com/jatmn/jModGuard/issues/1120)) ([30d94d0](https://github.com/jatmn/jModGuard/commit/30d94d03461d88be3b86bea0970f6c74b6b46a80))
+* **deps:** bump cross-spawn to 7.1.2 to patch GHSA-ghv9-86vm-4v8m ([#1100](https://github.com/jatmn/jModGuard/issues/1100)) ([7deaa22](https://github.com/jatmn/jModGuard/commit/7deaa227496143ddc1d7eb80e2a29d15665e14fb))
+* **webui:** center workspace pages at a shared maximum width ([#1114](https://github.com/jatmn/jModGuard/issues/1114)) ([de08139](https://github.com/jatmn/jModGuard/commit/de08139d2957564a73f06e34624155171cf18416))
+* **webui:** give system admins access to Bot servers ([#1106](https://github.com/jatmn/jModGuard/issues/1106)) ([83866cd](https://github.com/jatmn/jModGuard/commit/83866cd8b8d84649c2cd75a410a501450e8c63c0))
+
 ## [0.2.3](https://github.com/jatmn/jModGuard/compare/v0.2.2...v0.2.3) (2026-11-30)
 
 
