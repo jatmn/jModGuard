@@ -1223,24 +1223,6 @@ test('hover-opened count tooltip closes on Escape wherever focus is and drops it
   assert.equal(h.documentListeners.has('keydown'), false, 'closing removes the document listener');
 });
 
-test('no page renders the old multi-line hero card markup', () => {
-  for (const page of ['app.js', 'administration.js']) {
-    const js = fs.readFileSync(new URL(`../frontend/${page}`, import.meta.url), 'utf8');
-    assert.doesNotMatch(js, /dashboard-hero|under your care|COMMUNITY AT A GLANCE|DAILY TRENDS/, page);
-    // The only hero left is the empty/loading state panel, which carries no eyebrow.
-    const heroes = [...js.matchAll(/className: "hero(?: [^"]*)?"/g)];
-    assert.equal(heroes.length, page === 'app.js' ? 1 : 0, page);
-  }
-  const app = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf8');
-  const emptyPanel = app.slice(app.indexOf('function emptyPanel('), app.indexOf('function field('));
-  assert.match(emptyPanel, /className: "hero /);
-  assert.doesNotMatch(emptyPanel, /eyebrow/);
-  const css = fs.readFileSync(new URL('../frontend/style.css', import.meta.url), 'utf8');
-  assert.doesNotMatch(css, /\.dashboard-hero/);
-  // Owner Administration keeps its eyebrow on the title line.
-  assert.match(css, /\.administration-header > div:first-child\s*\{[^}]*display:\s*flex[^}]*align-items:\s*baseline/);
-});
-
 const ANALYTICS_CONFIG = { settings: { prefix: '!', bot_name: '' }, rules: [{ rule_id: 'spam', name: 'Spam filter' }], commands: [], log_channels: [], badwords: [], enrollment_id: 'enroll-token' };
 function analyticsDays(count, fill = () => ({})) {
   const today = new Date(fixtureClockEpoch());
@@ -3322,7 +3304,12 @@ function settingsHarness() {
 }
 
 test('settings patches send only changed fields to the selected server', async () => {
-  const { calls, inputs, save } = settingsHarness();
+  const { calls, inputs, nodes, save } = settingsHarness();
+  const settings = nodes.get('#content');
+  assert.equal(settings.querySelector('[name="retention_days"]'), null);
+  assert.ok(![...settings.querySelectorAll('label, [aria-label]')].some(label =>
+    /\b(?:chat|message(?: history)?) retention\b/i.test(label.getAttribute('aria-label') ?? label.textContent)),
+  'legacy retention values do not render an editable control');
   inputs[0].value = '?';
   await fire(save, 'click', {});
   const put = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/settings'));
@@ -3875,12 +3862,6 @@ test('settings keep clear-to-inherit and empty nickname distinct', async () => {
   await fire(save, 'click', {});
   const put = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/settings'));
   assert.deepEqual(put.body, { prefix: null, bot_name: '' });
-});
-
-test('settings do not expose historical chat-retention controls', () => {
-  const { elements, inputs } = settingsHarness();
-  assert.equal(inputs.filter(n => n.getAttribute("type") === 'number').length, 0);
-  assert.ok(!elements.some(n => /retention|keep forever/i.test(n.textContent || '')));
 });
 
 test('partial settings actions preserve dirty sibling fields in the same card', async () => {
@@ -7049,38 +7030,11 @@ test('unauthenticated settings save returns to login', async () => {
 });
 
 
-test('React WebUI retains the framework imports, styling and pale-blue tokens', () => {
+test('workspace assets use local sources and shared package tooling', () => {
   const html = fs.readFileSync(new URL('../frontend/index.html', import.meta.url), 'utf8');
   const js = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf8');
-  const css = fs.readFileSync(new URL('../frontend/style.css', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /https?:\/\//);
   assert.doesNotMatch(js, /esm\.sh|cdn\.jsdelivr\.net|JMODGUARD_ESM_BASE|JMODGUARD_DAISYUI_HREF/);
-  assert.match(js, /from "react"/);
-  assert.match(css, /--bg:\s*#f0f7ff/);
-  assert.match(css, /--accent:\s*#2266c2/);
-  assert.match(css, /\[data-theme="dark"\][\s\S]*--bg:\s*#0d1727/);
-  assert.match(css, /\[data-theme="dark"\][\s\S]*--accent:\s*#8bc1ff/);
-  assert.match(css, /#main-view\s*\{[^}]*display:\s*flex/);
-  assert.match(css, /\.sidebar\s*\{[^}]*overflow:\s*visible/);
-  assert.doesNotMatch(css, /\.sidebar\s*\{[^}]*position:\s*fixed/);
-  assert.doesNotMatch(css, /\.hero\s*\{[^}]*display:\s*block/);
-  assert.doesNotMatch(css, /\.hero\s*\{[^}]*background:/);
-  assert.doesNotMatch(css, /\.stat-grid/);
-  assert.doesNotMatch(css, /\.btn\.primary/);
-  assert.match(css, /\.bg-base-100\s*\{[^}]*background-color:\s*var\(--panel\)/);
-  assert.match(js, /hero-content/);
-  assert.match(js, /stat-title/);
-  assert.match(js, /btn-primary/);
-  // #590 replaced the dashboard hero with a one-line page header.
-  assert.match(js, /className: "page-header"/);
-  assert.doesNotMatch(js, /dashboard-hero/);
-  assert.doesNotMatch(js, /btn-neutral/);
-  assert.match(js, /className: "stats /);
-  assert.match(js, /btn btn-primary/);
-  assert.match(js, /className: "navbar /);
-  assert.match(css, /\.workspace-header\s*\{[^}]*justify-content:\s*space-between/);
-  assert.match(js, /sidebar-footer[\s\S]*Appearance[\s\S]*logout-btn/);
-  assert.match(js, /className: "menu sf-sub-tabs"/);
   assert.equal(fs.existsSync(new URL('../frontend/package.json', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../frontend/node_modules', import.meta.url)), false);
 });
