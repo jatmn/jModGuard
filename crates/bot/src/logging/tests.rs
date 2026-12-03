@@ -3541,14 +3541,14 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
                 sends: Default::default(),
             };
             let vars = templates::user_vars(123, "username", "Display");
-            assert_eq!(
-                emit_to(&f.app, &sink, GuildId::new(789), event, vars.clone()).await,
-                previous
-            );
-            assert_eq!(
-                emit_to(&f.app, &sink, GuildId::new(789), event, vars).await,
-                Delivery::Sent
-            );
+            // Preload config on real time, then advance audit retry waits on paused time.
+            f.app.configs.get(&f.app.db, 789).await.unwrap();
+            tokio::time::pause();
+            let first = emit_to(&f.app, &sink, GuildId::new(789), event, vars.clone()).await;
+            let second = emit_to(&f.app, &sink, GuildId::new(789), event, vars).await;
+            tokio::time::resume();
+            assert_eq!(first, previous);
+            assert_eq!(second, Delivery::Sent);
             let messages = sink.sink.messages.lock().unwrap();
             let last = log_text(&messages.last().unwrap().1);
             assert!(last.contains("**Moderator:** <@888>"), "{last}");
@@ -6289,6 +6289,26 @@ async fn global_429_past_the_log_deadline_still_persists_pacing() {
     db::upsert_log_channel(&f.app.db, 789, "automod", 456)
         .await
         .unwrap();
+    // Preload config before pausing time, and shorten SQLite's C-level busy
+    // wait on both pooled connections so paused-clock retry backoffs under the
+    // real writer lock do not spend 7 x 5s of real wall time before the 1s
+    // virtual log deadline expires.
+    f.app.configs.get(&f.app.db, 789).await.unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let set_short_busy = || {
+        let db = f.app.db.clone();
+        let barrier = Arc::clone(&barrier);
+        async move {
+            db.with_conn(move |conn| {
+                conn.execute_batch("PRAGMA busy_timeout=10")?;
+                barrier.wait();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    tokio::join!(set_short_busy(), set_short_busy());
     let (lock_thread, release) = hold_sqlite_writer_lock(&f.path);
     let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply {
         status: 429,

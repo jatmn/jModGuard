@@ -422,7 +422,7 @@ impl AuditPass {
 
 struct PendingGatewayBanAudit {
     entry_id: i64,
-    expires: Instant,
+    expires: tokio::time::Instant,
     attribution: Option<db::GatewayBanAuditAttribution>,
     valid: Arc<AuditValidity>,
     retrying: Arc<AuditRetrySlot>,
@@ -446,7 +446,7 @@ impl Drop for PendingGatewayBanAudit {
 }
 
 impl GatewayManualBanAuditQueue {
-    fn prune(&mut self, now: Instant) {
+    fn prune(&mut self, now: tokio::time::Instant) {
         for deque in self.entries.values_mut() {
             deque.retain(|entry| entry.expires > now);
         }
@@ -468,7 +468,7 @@ impl GatewayManualBanAuditQueue {
         if entry_id <= 0 {
             return;
         }
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         self.prune(now);
         let deque = self.entries.entry((guild, user)).or_default();
         if let Some(entry) = deque.iter_mut().find(|entry| entry.entry_id == entry_id) {
@@ -490,7 +490,7 @@ impl GatewayManualBanAuditQueue {
     }
 
     fn pending(&mut self, guild: u64, user: u64) -> Vec<i64> {
-        self.prune(Instant::now());
+        self.prune(tokio::time::Instant::now());
         self.entries
             .get(&(guild, user))
             .map(|entries| entries.iter().map(|entry| entry.entry_id).collect())
@@ -506,7 +506,7 @@ impl GatewayManualBanAuditQueue {
         if entry_id <= 0 {
             return;
         }
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         self.prune(now);
         let key = (guild, user);
         let Some(deque) = self.entries.get_mut(&key) else {
@@ -1043,6 +1043,8 @@ pub struct BotState {
     #[cfg(test)]
     gateway_ban_path_phases: Mutex<Vec<&'static str>>,
     #[cfg(test)]
+    gateway_ban_wall_clock: (i64, tokio::time::Instant),
+    #[cfg(test)]
     member_sync_rate_limit_persist_exit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -1085,6 +1087,7 @@ impl BotState {
         read_opts.read_only = true;
         read_opts.migrate = false;
         let reads = Db::open_with(read_opts).context("failed to open the bot read database")?;
+        let started_at_ms = chrono::Utc::now().timestamp_millis();
         Ok(Arc::new(Self {
             db,
             reads,
@@ -1130,7 +1133,6 @@ impl BotState {
             gateway_ban_flights: {
                 // A restart lost earlier in-flight observations. New rows must
                 // not claim audit actions from before this process started.
-                let started_at_ms = chrono::Utc::now().timestamp_millis();
                 std::array::from_fn(|_| {
                     Arc::new(Mutex::new(GatewayBanFlight {
                         started_at_ms,
@@ -1161,6 +1163,8 @@ impl BotState {
             access_marks: Default::default(),
             #[cfg(test)]
             gateway_ban_path_phases: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            gateway_ban_wall_clock: (started_at_ms, tokio::time::Instant::now()),
             #[cfg(test)]
             member_sync_rate_limit_persist_exit_hook: Mutex::new(None),
         }))
@@ -1827,6 +1831,31 @@ impl BotState {
         self.pending_member_gaps.lock().acknowledge(gap);
     }
 
+    fn gateway_ban_now_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            let elapsed = i64::try_from(self.gateway_ban_wall_clock.1.elapsed().as_millis())
+                .unwrap_or(i64::MAX);
+            self.gateway_ban_wall_clock.0.saturating_add(elapsed)
+        }
+        #[cfg(not(test))]
+        {
+            chrono::Utc::now().timestamp_millis()
+        }
+    }
+
+    pub(crate) fn gateway_ban_now(&self) -> chrono::DateTime<chrono::Utc> {
+        #[cfg(test)]
+        {
+            chrono::DateTime::from_timestamp_millis(self.gateway_ban_now_ms())
+                .unwrap_or_else(chrono::Utc::now)
+        }
+        #[cfg(not(test))]
+        {
+            chrono::Utc::now()
+        }
+    }
+
     pub(crate) async fn begin_gateway_ban_observation(
         self: &Arc<Self>,
         guild: u64,
@@ -1840,7 +1869,7 @@ impl BotState {
             // never holds this lock, and no eligible arrival can remain hidden
             // while reconciliation decides that its match window has closed.
             let mut state = flight.lock();
-            observed = chrono::Utc::now();
+            observed = self.gateway_ban_now();
             let subject = state
                 .subjects
                 .entry((guild, user))
@@ -1902,7 +1931,9 @@ impl BotState {
         let mut retry = AuditPass::Initial;
         let mut backoff = Duration::from_secs(1);
         loop {
-            if valid.state() == AuditValidityState::Invalidated || expires <= Instant::now() {
+            if valid.state() == AuditValidityState::Invalidated
+                || expires <= tokio::time::Instant::now()
+            {
                 return Ok(false);
             }
             let blocked = gateway_ban_audit_blocked(&flight.lock(), guild, user);
@@ -1912,11 +1943,11 @@ impl BotState {
             if blocked && retry.is_initial() {
                 return Ok(false);
             }
-            let remaining_ms = audit_at + 5_001 - chrono::Utc::now().timestamp_millis();
+            let remaining_ms = audit_at + 5_001 - self.gateway_ban_now_ms();
             if remaining_ms > 0 {
                 tokio::time::sleep(
                     Duration::from_millis(remaining_ms as u64)
-                        .min(expires.saturating_duration_since(Instant::now())),
+                        .min(expires.saturating_duration_since(tokio::time::Instant::now())),
                 )
                 .await;
                 continue;
@@ -1929,13 +1960,32 @@ impl BotState {
                         let valid = Arc::clone(&valid);
                         let enrollment = enrollment.clone();
                         let attribution = attribution.clone();
+                        #[cfg(test)]
+                        let wall_clock = self.gateway_ban_wall_clock;
+                        #[cfg(test)]
+                        let runtime = tokio::runtime::Handle::current();
                         move |conn| {
                             {
                                 let state = flight.lock();
+                                #[cfg(test)]
+                                let (now, now_ms) = {
+                                    let _enter = runtime.enter();
+                                    let now = tokio::time::Instant::now();
+                                    let elapsed = i64::try_from(
+                                        now.saturating_duration_since(wall_clock.1).as_millis(),
+                                    )
+                                    .unwrap_or(i64::MAX);
+                                    (now, wall_clock.0.saturating_add(elapsed))
+                                };
+                                #[cfg(not(test))]
+                                let (now, now_ms) = (
+                                    tokio::time::Instant::now(),
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
                                 if valid.state() == AuditValidityState::Invalidated
-                                    || expires <= Instant::now()
+                                    || expires <= now
                                     || gateway_ban_audit_blocked(&state, guild, user)
-                                    || chrono::Utc::now().timestamp_millis() <= audit_at + 5_000
+                                    || now_ms <= audit_at + 5_000
                                 {
                                     return Ok(false);
                                 }
@@ -1982,8 +2032,10 @@ impl BotState {
                     }
                 }
             }
-            tokio::time::sleep(backoff.min(expires.saturating_duration_since(Instant::now())))
-                .await;
+            tokio::time::sleep(
+                backoff.min(expires.saturating_duration_since(tokio::time::Instant::now())),
+            )
+            .await;
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
@@ -3876,7 +3928,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_saved_ban_retries_its_queued_audit_after_release() {
         let directory = std::env::temp_dir().join(format!(
             "cancelled_saved_ban_{:032x}",
@@ -3946,7 +3998,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cleared_audit_cannot_reconcile_a_later_ban() {
         for requeue in [false, true] {
             let directory =
@@ -3958,7 +4010,7 @@ mod tests {
             )
             .unwrap();
             let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-            let observed = chrono::Utc::now() + chrono::Duration::seconds(1);
+            let observed = app.gateway_ban_now() + chrono::Duration::seconds(1);
             let audit = audit_id_at(observed.timestamp_millis());
             app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
             let reconcile =
@@ -4048,7 +4100,7 @@ mod tests {
                     .entries
                     .get_mut(&(10, 55))
                     .unwrap()[0]
-                    .expires = Instant::now() + Duration::from_secs(6);
+                    .expires = tokio::time::Instant::now() + Duration::from_secs(6);
             }
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -4130,7 +4182,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_audit_callback_reconciles_without_another_event() {
         let directory =
             std::env::temp_dir().join(format!("cancelled_audit_{:032x}", rand::random::<u128>()));
@@ -4200,7 +4252,7 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn audit_waits_for_delayed_callbacks_before_matching_an_older_ban() {
         let directory =
             std::env::temp_dir().join(format!("audit_window_{:032x}", rand::random::<u128>()));
@@ -4211,7 +4263,7 @@ mod tests {
         )
         .unwrap();
         let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let observed = chrono::Utc::now();
+        let observed = app.gateway_ban_now();
         let audit = audit_id_at(observed.timestamp_millis());
         // Delayed delivery of the older callback made its saved observation
         // fall inside the newer action's audit window.
@@ -4239,10 +4291,7 @@ mod tests {
             })
         };
         // Paused time ends this wait only once the pass is idle in its match window.
-        // The window itself is wall-clock time, so resume before it can elapse.
-        tokio::time::pause();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        tokio::time::resume();
         assert!(
             !reconcile.is_finished(),
             "reconciliation must wait for delayed callbacks"

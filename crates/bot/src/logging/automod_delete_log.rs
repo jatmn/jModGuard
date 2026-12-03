@@ -2208,6 +2208,9 @@ async fn deferred_bulk_only_success_reports_when_the_send_fails() {
         .log_delivery_slots
         .try_acquire_many(4)
         .expect("the fixture has four delivery permits");
+    // Preload config on real time, then advance the delivery-slot timeout on paused time.
+    f.app.configs.get(&f.app.db, 789).await.unwrap();
+    tokio::time::pause();
     let outcome = emit_retained_bulk_to(
         &f.app,
         &sink,
@@ -2216,6 +2219,7 @@ async fn deferred_bulk_only_success_reports_when_the_send_fails() {
         transcript,
     )
     .await;
+    tokio::time::resume();
     assert_eq!(outcome, BulkDeliveryOutcome::Failed);
     assert!(
         sink_bodies(&sink).is_empty(),

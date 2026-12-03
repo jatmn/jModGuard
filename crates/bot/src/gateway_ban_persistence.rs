@@ -639,7 +639,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn callback_cancellation_and_failed_initial_lookup_and_save_retain_actual_event() {
         let (dir, app, scope) = setup().await;
         app.tenant.activate(scope.clone()).await.unwrap();
@@ -654,7 +654,6 @@ mod tests {
         let observed = observation.observed;
         // Retry backoff runs on paused time: each wait below ends only once the
         // owner has run its attempt and is idle in its next backoff.
-        tokio::time::pause();
         let task = receive_ban(
             Arc::clone(&app),
             observation,
@@ -685,8 +684,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // The audit below waits out its wall-clock match window in real time.
-        tokio::time::resume();
         let rows =
             db::query_enrolled_events(&app.db, scope.clone(), Some("member_ban"), Some(55), 10)
                 .await
@@ -998,7 +995,7 @@ mod tests {
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn separate_same_user_bans_retained_together_both_receive_their_audits() {
         let (dir, app, scope) = setup().await;
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1027,9 +1024,7 @@ mod tests {
             Some(100),
         );
         // Paused time ends this wait only once both owners are idle in save backoff.
-        tokio::time::pause();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        tokio::time::resume();
         assert!(!first.is_finished() && !second.is_finished());
         sql(&app, "DROP TRIGGER fail_delivery_save").await;
         tokio::time::timeout(Duration::from_secs(10), async {

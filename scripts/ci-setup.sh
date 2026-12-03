@@ -42,6 +42,18 @@ if [[ "$1" == true ]]; then
     echo "ci-setup: rustup install attempt $attempt failed (exit $status); retrying in ${delay}s" >&2
     sleep "$delay"
   done
+  # Keep only the pinned toolchain installed before Swatinem/rust-cache hashes
+  # installed Rust versions; otherwise runner image rollouts with a newer
+  # preinstalled stable toolchain split the cache key and miss main's cache.
+  rustup default "$toolchain"
+  installed_toolchains="$(rustup toolchain list | awk '{print $1}')"
+  while IFS= read -r installed; do
+    [[ -n "$installed" ]] || continue
+    case "$installed" in
+      "$toolchain"|"${toolchain}"-*) continue ;;
+    esac
+    rustup toolchain uninstall "$installed"
+  done <<<"$installed_toolchains"
 fi
 if [[ "${NEED_NEXTEST:-false}" == true ]]; then
   # Prebuilt, checksum-pinned runner: avoid compiling tools or launching Cargo per test.

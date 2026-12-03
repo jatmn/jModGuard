@@ -9,7 +9,8 @@ use crate::db::{self, Db};
 use crate::{set_process_ready, shutdown_signal};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const RENEW_EVERY: Duration = Duration::from_secs(5);
 const RENEW_START_MARGIN: Duration = Duration::from_millis(100);
@@ -123,6 +124,8 @@ pub struct Activation {
     lease_ttl: Mutex<Duration>,
     #[cfg(test)]
     lease_margin: Mutex<Duration>,
+    #[cfg(test)]
+    wall_clock: (i64, Instant),
 }
 
 pub struct RuleHold {
@@ -199,7 +202,22 @@ impl Activation {
             )),
             #[cfg(test)]
             lease_margin: Mutex::new(LEASE_SAFETY_MARGIN),
+            #[cfg(test)]
+            wall_clock: (chrono::Utc::now().timestamp_millis(), Instant::now()),
         })
+    }
+
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            let elapsed =
+                i64::try_from(self.wall_clock.1.elapsed().as_millis()).unwrap_or(i64::MAX);
+            self.wall_clock.0.saturating_add(elapsed)
+        }
+        #[cfg(not(test))]
+        {
+            chrono::Utc::now().timestamp_millis()
+        }
     }
 
     pub fn recovery_in_progress(&self) -> bool {
@@ -502,7 +520,7 @@ pub async fn poll_writer_lock(db: &Db, activation: &Activation) -> anyhow::Resul
         return Ok(WriterLockPoll::Waiting);
     }
     let requested_at = Instant::now();
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = activation.now_ms();
     if db::claim_active_bot(db, activation.instance(), now_ms, activation.refuse_flag()).await? {
         activation.note_authority(requested_at);
         activation.mark_lock_held(true);
@@ -646,19 +664,19 @@ fn spawn_renewal_every(
                     } else if stall {
                         std::future::pending::<anyhow::Result<bool>>().await
                     } else {
+                        let db_deadline = std::time::Instant::now()
+                            + deadline.saturating_duration_since(Instant::now());
                         db::renew_active_bot(
                             &db,
                             activation.instance(),
-                            chrono::Utc::now().timestamp_millis(),
-                            deadline,
+                            activation.now_ms(),
+                            db_deadline,
                             activation.refuse_flag(),
                         )
                         .await
                     }
                 };
-                let result = match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(attempt_deadline), claim,
-                ).await {
+                let result = match tokio::time::timeout_at(attempt_deadline, claim).await {
                     Ok(result) => result,
                     Err(_) => Err(anyhow::anyhow!("active-bot lease renewal timed out")),
                 };
@@ -783,8 +801,8 @@ async fn wait_for_renewal_tick(
         .unwrap_or(deadline);
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => true,
-        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(renew_at)) => false,
+        _ = tokio::time::sleep_until(deadline) => true,
+        _ = tokio::time::sleep_until(renew_at) => false,
         _ = &mut tick => false,
     }
 }
@@ -924,7 +942,6 @@ mod tests {
     use super::*;
     use jmodguard::db::SqlExecutor;
     use std::sync::Arc;
-    use std::time::Instant;
 
     fn temp_db(label: &str) -> (std::path::PathBuf, Db) {
         let path = std::env::temp_dir().join(format!(
@@ -1221,7 +1238,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn black_holed_first_renewal_retries_and_extends_the_stored_lease() {
         for window in [Duration::from_secs(15), Duration::from_secs(3)] {
             let (path, db) = temp_db("renew-black-hole");
@@ -1244,7 +1261,7 @@ mod tests {
                 None,
                 Duration::from_secs(1),
             );
-            let observed = tokio::time::timeout_at(tokio::time::Instant::from_std(before), async {
+            let observed = tokio::time::timeout_at(before, async {
                 while activation.authority_deadline() == Some(before)
                     && !activation.recording_cut_off()
                 {
@@ -1268,7 +1285,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_renewal_error_retries_through_the_activation_loop() {
         // Retain the shorter 20s TTL regression: 5s margin/tick leave a 10s window.
         let (path, db) = temp_db("renew-slow-error");
@@ -1321,7 +1338,7 @@ mod tests {
         cleanup(&path);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn instant_renewal_errors_have_bounded_backoff_inside_authority() {
         let (path, db) = temp_db("renew-instant-errors");
         let activation = Activation::new();
@@ -1569,7 +1586,7 @@ mod tests {
         cleanup(&path);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_startup_epoch_raise_keeps_the_lease_held_and_renewing() {
         let _recovery = crate::recovery::recovery_test_lock().lock().await;
         let (path, db) = temp_db("slow-startup");
@@ -1607,12 +1624,13 @@ mod tests {
         cleanup(&path);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_core_claim_renews_before_remaining_authority_expires() {
         let (path, db) = temp_db("slow-claim");
         let activation = Activation::new();
         activation.set_lease_window(Duration::from_secs(20), LEASE_SAFETY_MARGIN);
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
+        tokio::time::advance(Duration::from_secs(12)).await;
         // Model a confirmed claim that spent 12s of its 15s window.
         activation.note_authority(Instant::now() - Duration::from_secs(12));
         let deadline = activation.authority_deadline().unwrap();
@@ -1827,13 +1845,14 @@ mod tests {
         writer
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn local_replacement_waits_for_a_crashed_holders_longer_lease() {
         let (path, db) = temp_db("long-takeover");
         let old = Activation::new();
+        let replacement = Activation::new();
         // The crashed holder still has 35s on its row: beyond the old local
         // DB-open budget, but within the production lease TTL.
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = replacement.now_ms();
         assert!(
             db::claim_active_bot(
                 &db,
@@ -1844,7 +1863,6 @@ mod tests {
             .await
             .unwrap()
         );
-        let replacement = Activation::new();
         let result = tokio::time::timeout(
             Duration::from_secs(45),
             wait_for_writer_lock(&db, &replacement),

@@ -70,7 +70,10 @@ The workflow has no top-level path filters that leave required checks pending.
 
 ## Toolchains and gates
 
-Rust follows `rust-toolchain.toml` (1.100.0), with clippy and rustfmt. Dylint uses
+Rust follows `rust-toolchain.toml` (1.100.0), with clippy and rustfmt. Hosted
+Rust setup installs that pinned toolchain, sets it as the rustup default, and
+removes any other preinstalled runner toolchains before `Swatinem/rust-cache`
+runs so runner image updates do not split the dependency cache key. Dylint uses
 6.4.0 and nightly-2026-08-20 from `dylint.toml`; the script installs source tools
 and their driver in a dedicated cache. After a run, `scripts/ci-dylint-libs.sh`
 publishes the installed tools and the metadata-built lint libraries into the
@@ -212,12 +215,13 @@ shell; signing alone does not complete publication. Rerun the failed **Promote
 images** job in the same workflow run while its build artifacts are available
 (the `publish-state-*` and `publish-build-ok-*` artifacts are retained for one day).
 The job restores the pinned plan and build handoffs, signs the existing staging
-digests again, reconstructs every component's queue, and calls
-`finish_deferred_promotions` after the whole signing loop succeeds. It does not
-rebuild images. Calling only `finish_deferred_promotions` in a fresh shell cannot
-recover the lost queue. If the build artifacts or staging images are unavailable,
-start a fresh owner-dispatched **Publish** run with the original full source SHA
-or release tag as described above, so all components are built again.
+digests again in parallel with isolated per-component workers, merges every
+component's queue in component order, and calls `finish_deferred_promotions`
+only after every component succeeds. It does not rebuild images. Calling only
+`finish_deferred_promotions` in a fresh shell cannot recover the lost queue. If
+the build artifacts or staging images are unavailable, start a fresh
+owner-dispatched **Publish** run with the original full source SHA or release
+tag as described above, so all components are built again.
 
 If failure or cancellation occurs inside `finish_deferred_promotions`, some tags
 may already have moved. For example, the bot's tags may be promoted before an
@@ -229,7 +233,7 @@ errors or a concurrent tag change can leave a partial publication. Check the job
 rollback diagnostics and current tag digests before retrying.
 
 Recover through the same **Promote images** rerun described above. It repeats the
-three-component signing loop and reconstructs the promotion queue from the pinned plan,
+three-component parallel signing step and reconstructs the promotion queue from the pinned plan,
 staging digests, and current registry tags. All `publish-build-ok-*` markers must
 be downloaded and present before signing starts. A successful retry promotes all
 queued tags and then clears the component build state. If the retained artifacts
