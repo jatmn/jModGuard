@@ -46,7 +46,6 @@ impl Handler {
     // function awaits one pacing write attempt before it returns; the log sender
     // only schedules the coalesced persist task. A late commit cannot shorten
     // `request_after_ms` because the SQL keeps the max.
-    #[allow(dead_code)]
     pub(crate) async fn record_rate_limit_wait(&self, wait: RateLimitWait) {
         apply_rate_limit_wait(&self.app, wait).await;
     }
@@ -70,8 +69,6 @@ pub(crate) async fn apply_rate_limit_wait(app: &Arc<BotState>, wait: RateLimitWa
 #[derive(Clone)]
 pub(crate) struct RateLimitWait {
     pub timeout: Duration,
-    #[allow(dead_code)]
-    pub limit: i64,
     pub method: LightMethod,
     pub path: String,
     pub global: bool,
@@ -663,7 +660,6 @@ impl EventHandler for Handler {
         );
         self.record_rate_limit_wait(RateLimitWait {
             timeout: data.timeout,
-            limit: data.limit,
             method: data.method,
             path: data.path,
             global: data.global,
@@ -4568,7 +4564,6 @@ mod rate_limit_tests {
     fn wait(timeout: Duration, method: LightMethod, path: &str, global: bool) -> RateLimitWait {
         RateLimitWait {
             timeout,
-            limit: 5,
             method,
             path: path.into(),
             global,

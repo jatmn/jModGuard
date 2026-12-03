@@ -7374,7 +7374,7 @@ async fn coordinator_oauth_rotation_retires_old_entry_and_payload() {
         CallbackQuery {
             code: Some("fixture".into()),
             state: Some("fixture".into()),
-            error: None,
+            _error: None,
         },
     )
     .await;
@@ -7673,7 +7673,7 @@ async fn retired_hydrated_handle_cannot_recreate_coordinator() {
         CallbackQuery {
             code: Some("fixture".into()),
             state: Some("fixture".into()),
-            error: None,
+            _error: None,
         },
     )
     .await;

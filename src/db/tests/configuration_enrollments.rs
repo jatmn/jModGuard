@@ -1000,7 +1000,7 @@ async fn identical_command_saves_preserve_versions_across_concurrency_and_restar
     let f = Fixture::new();
     let scope = f.scope(10).await;
     let write = edit_scope(&scope, false);
-    let mut command = crate::defaults::sample_plan_command();
+    let mut command = sample_plan_command();
     upsert_enrolled_command(&f.db, write.clone(), &command.name, &command)
         .await
         .unwrap();

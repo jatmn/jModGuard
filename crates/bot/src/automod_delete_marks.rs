@@ -1158,6 +1158,7 @@ impl AutomodDeleteMarks {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         guild: u64,
@@ -1811,21 +1812,6 @@ pub(crate) struct AutomodDeleteMarkAccess {
 }
 
 impl AutomodDeleteMarkAccess {
-    /// Test and direct callers. Enforcement uses [`Self::prepare_delete`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn insert(
-        &self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-        rule_id: &str,
-        rule_name: &str,
-    ) -> AutomodDeleteAttempt {
-        self.inner
-            .lock()
-            .insert(guild, channel, message, rule_id, rule_name, Instant::now())
-    }
-
     pub(crate) fn observe_gateway_delete(
         &self,
         guild: u64,
@@ -2081,20 +2067,6 @@ impl AutomodDeleteMarkAccess {
         self.inner
             .lock()
             .claim_or_defer_plain_replay(guild, channel, message, retained)
-    }
-
-    /// Test and direct callers. Enforcement success uses [`Self::confirm_prepared`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn confirm(
-        &self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-        attempt: AutomodDeleteAttempt,
-    ) -> Option<AutomodSettlement> {
-        self.inner
-            .lock()
-            .confirm(guild, channel, message, attempt, Instant::now())
     }
 
     pub(crate) fn remove_unconfirmed(

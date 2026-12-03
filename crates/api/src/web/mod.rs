@@ -1724,8 +1724,9 @@ impl<'a> RotatedLoginSession<'a> {
 struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
-    #[allow(dead_code)]
-    error: Option<String>,
+    // Keep the callback wire field without using provider error text.
+    #[serde(rename = "error")]
+    _error: Option<String>,
 }
 
 fn error_page(msg: &str) -> Response {
