@@ -116,10 +116,10 @@ a { color: inherit; text-decoration: none; }
   gap: .25rem;
   width: fit-content;
   height: auto;
-  padding: .05rem .4375rem;
+  padding: .08rem .5rem;
   color: var(--status-tone);
-  background-color: color-mix(in oklab, var(--status-tone) 8%, var(--panel));
-  border: 1px solid currentColor;
+  background-color: color-mix(in oklab, var(--status-tone) 12%, var(--panel));
+  border: 1px solid color-mix(in oklab, var(--status-tone) 32%, var(--panel));
   border-radius: 1rem;
   font-size: .75rem;
   font-weight: 600;

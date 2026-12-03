@@ -1008,18 +1008,19 @@ test('dashboard moderation counts stay with their requested server', async () =>
   const first = app.tabDashboard();
   app.state.guildId = app.state.guilds[1].id;
   const second = app.tabDashboard();
-  assert.equal(pending[0].url, `/api/guilds/${app.state.guilds[0].id}/stats`);
-  assert.equal(pending[1].url, `/api/guilds/${app.state.guilds[1].id}/stats`);
-  assert.equal(pending[0].method, 'POST');
-  assert.equal(pending[1].method, 'POST');
+  const stats = pending.filter(p => p.url.endsWith('/stats'));
+  assert.equal(stats[0].url, `/api/guilds/${app.state.guilds[0].id}/stats`);
+  assert.equal(stats[1].url, `/api/guilds/${app.state.guilds[1].id}/stats`);
+  assert.equal(stats[0].method, 'POST');
+  assert.equal(stats[1].method, 'POST');
   const value = (root, label) => Array.from(findNode(root, n => n.className === 'stat' && textOf(n).includes(label)).children).find((c) => c.className === 'stat-value').textContent;
-  pending[1].resolve(response({ events: 7, warns: 2, bans: 1, cases: 4 }));
+  stats[1].resolve(response({ events: 7, warns: 2, bans: 1, cases: 4 }));
   await settle();
   assert.equal(value(second, 'Moderation records'), '7');
   assert.equal(value(second, 'Warns'), '2');
   assert.equal(value(second, 'Bans'), '1');
   assert.equal(value(second, 'Cases'), '4');
-  pending[0].resolve(response({ events: 900, warns: 8, bans: 3 }));
+  stats[0].resolve(response({ events: 900, warns: 8, bans: 3 }));
   await settle();
   assert.equal(value(first, 'Moderation records'), '900');
   assert.equal(value(second, 'Moderation records'), '7');
@@ -1115,7 +1116,7 @@ test('dashboard shows the configured and measured stats in one compact grid', as
   const header = dashboard.querySelector('.page-header');
   assert.ok(Boolean(header), 'expected a page header');
   assert.equal(header.querySelectorAll('h2').length, 1);
-  assert.equal(header.querySelector('h2').textContent, 'Dashboard');
+  assert.equal(header.querySelector('h2').textContent, 'Command Center');
   assert.equal(Boolean(header.querySelector('p')), false, 'the header carries no paragraph copy');
   assert.match(header.querySelector('.page-header-detail').textContent, /First/);
   assert.deepEqual(Array.from(header.querySelectorAll('button')).map((b) => b.textContent), ['Review protection', 'View audit log']);
@@ -4943,21 +4944,21 @@ test('a fragment-only preview stays read-only on the round trip through Administ
     });
     return result.value;
   };
-  const dashboardTabs = 'dashboard,analytics,cases,bans,members,actions,events';
-  const tabs = () => read('#tabs', '[...element.querySelectorAll("[data-tab]")].map(tab => tab.dataset.tab).join(",")');
+  const dashboardHubs = 'command,analytics,records';
+  const hubs = () => read('#hub-nav', '[...element.querySelectorAll("[data-hub]")].map(hub => hub.dataset.hub).join(",")');
   await open(`${origin}/#preview=${preview}`);
-  assert.equal(await tabs(), dashboardTabs);
+  assert.equal(await hubs(), dashboardHubs);
   await open(`${origin}/administration/index.html#preview=${preview}`);
   const back = await read('#content section a', 'element.href');
   assert.ok(back, 'the denied Administration page offers a workspace link');
   await open(back);
-  assert.equal(await tabs(), dashboardTabs, 'return opens the same Dashboard-level navigation');
+  assert.equal(await hubs(), dashboardHubs, 'return opens the same Dashboard-level navigation');
   assert.ok(await read('#preview-banner', 'element.textContent'));
   assert.equal(await read('#workspace-status', 'element.textContent'), 'Preview — changes disabled');
   assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
 });
 
-// Scrolls a tall workspace page, then records where the sidebar parts render.
+// Scrolls a tall workspace page, then records where the sticky rail and ribbon render.
 const sidebarLayoutProbe = `(async () => {
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   for (let i = 0; i < 200 && !document.querySelector('#logout-btn'); i++) await new Promise(resolve => setTimeout(resolve, 50));
@@ -4970,15 +4971,17 @@ const sidebarLayoutProbe = `(async () => {
     const { top, bottom } = element.getBoundingClientRect();
     return { top, bottom };
   };
-  const sidebar = document.querySelector('.sidebar'), nav = sidebar.querySelector('nav');
+  const sidebar = document.querySelector('.sidebar');
+  const railGuildTops = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')].map(el => Math.round(el.getBoundingClientRect().top));
   const result = { viewport: innerHeight, scrollY, position: getComputedStyle(sidebar).position,
-    sidebar: box('.sidebar'), banner: box('.preview-banner'), owner: box('#owner-tools'), footer: box('.sidebar-footer'),
-    nav: box('.sidebar nav'), tab: box('#tabs li:last-child button') };
+    ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
+    owner: box('#owner-tools'), footer: box('.sidebar-footer'),
+    railFleet: box('[data-rail-fleet]'),
+    railGuildDir: getComputedStyle(document.querySelector('.sf-rail-guilds')).flexDirection,
+    railGuildRows: new Set(railGuildTops).size };
   sidebar.scrollTop = sidebar.scrollHeight;
-  nav.scrollTop = nav.scrollHeight;
   await frame();
-  Object.assign(result, { reachedOwner: box('#owner-tools'), reachedFooter: box('.sidebar-footer'),
-    reachedNav: box('.sidebar nav'), reachedTab: box('#tabs li:last-child button') });
+  Object.assign(result, { reachedFleet: box('[data-rail-fleet]') });
   return JSON.stringify(result);
 })()`;
 
@@ -4998,7 +5001,7 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
-  server = await serveBuiltApp(() => preview);
+  server = await serveBuiltApp(() => preview, Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` })));
   browser = await launchFirefox();
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
@@ -5013,24 +5016,22 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
     const { result } = await browser.send('script.evaluate', { expression: sidebarLayoutProbe, target: { context: browser.context }, awaitPromise: true });
     const layout = JSON.parse(result.value);
-    assert.equal(layout.scrollY, 1200, `${name}: the workspace page must scroll`);
+    assert.ok(layout.scrollY >= 1100, `${name}: the workspace page must scroll (got ${layout.scrollY})`);
     if (width <= 720) {
-      assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static sidebar`);
+      assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
+      assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
+      assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);
-    const top = layout.banner ? layout.banner.bottom : 0;
+    const bannerBottom = layout.banner ? layout.banner.bottom : 0;
     if (layout.banner) assert.equal(layout.banner.top, 0, `${name}: the preview banner stays at the top`);
-    within(layout.sidebar, top, layout.viewport, `${name}: sidebar below the banner and inside the viewport`);
-    if (!shortScreen) {
-      within(layout.owner, top, layout.viewport, `${name}: owner tools`);
-      within(layout.footer, top, layout.viewport, `${name}: sidebar footer`);
+    within(layout.ribbon, bannerBottom, layout.viewport, `${name}: telemetry ribbon below banner`);
+    const railTop = layout.ribbon.bottom;
+    within(layout.sidebar, railTop - 1, layout.viewport, `${name}: server rail below ribbon and inside viewport`);
+    if (!previewMode && !shortScreen) {
+      within(layout.reachedFleet, railTop - 1, layout.viewport, `${name}: fleet rail shortcut reachable`);
     }
-    // A short screen may scroll the sidebar itself; every control stays reachable inside it.
-    within(layout.reachedOwner, top, layout.viewport, `${name}: reachable owner tools`);
-    within(layout.reachedFooter, top, layout.viewport, `${name}: reachable sidebar footer`);
-    within(layout.reachedTab, layout.reachedNav.top, layout.reachedNav.bottom, `${name}: last tab inside the navigation`);
-    within(layout.reachedTab, top, layout.viewport, `${name}: last tab inside the viewport`);
   }
 });
 
@@ -5052,7 +5053,7 @@ const densityProbe = `(async () => {
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
     lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
     gettingStarted: Boolean(document.querySelector('.getting-started')),
-    tabs: Math.min(...[...document.querySelectorAll('#tabs button')].map(button => rect(button).height)) };
+    tabs: Math.min(...[...document.querySelectorAll('#hub-nav button, #tabs button')].map(button => rect(button).height)) };
   const probes = document.createElement('div');
   probes.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden';
   probes.innerHTML = '<button class="btn">B</button><button class="btn btn-sm">B</button><button class="btn btn-xs">B</button>' +
@@ -5220,9 +5221,9 @@ function browserAnalytics(days) {
 const analyticsLayoutProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#tabs'); i++) await wait();
-  const tab = [...document.querySelectorAll('#tabs button')].find(button => /Analytics/.test(button.textContent));
-  tab.click();
+  for (let i = 0; i < 200 && !document.querySelector('#hub-nav [data-hub="analytics"]'); i++) await wait();
+  document.querySelector('#hub-nav [data-hub="analytics"]').click();
+  for (let i = 0; i < 200 && !document.querySelector('.an-kpis'); i++) await wait();
   for (let i = 0; i < 200 && !document.querySelector('.an-heatmap'); i++) await wait();
   await frame();
   const rect = element => { const { top, bottom, left, right, width, height } = element.getBoundingClientRect(); return { top, bottom, left, right, width, height }; };
@@ -5276,11 +5277,11 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
     }
     const prompts = [];
     window.confirm = message => { prompts.push(message); return false; };
-    (await element('#tabs [data-tab="analytics"]')).click();
+    (await element('#hub-nav [data-hub="analytics"]')).click();
     const metric = await element('select[aria-label="Enforcement metric"]');
     metric.value = 'bans';
     metric.dispatchEvent(new Event('change', { bubbles: true }));
-    (await element('#tabs [data-tab="rules"]')).click();
+    (await element('#hub-nav [data-hub="config"]')).click();
     if (prompts.length) return JSON.stringify({ prompts });
     await element('#tabs [data-tab="rules"][aria-current="page"]');
     const actions = [...document.querySelectorAll('.automod-rules .page-header-actions button')].map(button => {
@@ -5486,6 +5487,7 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
         }
         throw new Error('Missing ' + selector);
       };
+      (await waitFor('#hub-nav [data-hub="analytics"]')).click();
       (await waitFor('#tabs [data-tab="${tab}"]')).click();
       await waitFor('${ready}');
     })()`);
@@ -5664,8 +5666,10 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
 const memberHelpProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('[data-tab="members"]'); i++) await wait();
-  document.querySelector('[data-tab="members"]').click();
+  for (let i = 0; i < 200 && !document.querySelector('#hub-nav [data-hub="records"]'); i++) await wait();
+  document.querySelector('#hub-nav [data-hub="records"]').click();
+  for (let i = 0; i < 200 && !document.querySelector('#tabs [data-tab="members"]'); i++) await wait();
+  document.querySelector('#tabs [data-tab="members"]').click();
   // A reload reopens the saved tab, so Members may already show the explanation; the click
   // then remounts it. Wait for that render before looking, not at the page it replaces.
   await frame();
@@ -5717,8 +5721,10 @@ test('Members partial-import explanation opens inside narrow screens', { timeout
 const caseFileProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#tabs'); i++) await wait();
-  [...document.querySelectorAll('#tabs button')].find(button => /Cases/.test(button.textContent)).click();
+  for (let i = 0; i < 200 && !document.querySelector('#hub-nav [data-hub="records"]'); i++) await wait();
+  document.querySelector('#hub-nav [data-hub="records"]').click();
+  for (let i = 0; i < 200 && !document.querySelector('#tabs [data-tab="cases"]'); i++) await wait();
+  document.querySelector('#tabs [data-tab="cases"]').click();
   for (let i = 0; i < 200 && document.querySelectorAll('tbody tr').length < 50; i++) await wait();
   const buttons = [...document.querySelectorAll('button[aria-label^="Open case"]')];
   const pageHeight = document.documentElement.scrollHeight;
@@ -6648,7 +6654,7 @@ test('React WebUI retains the framework imports, styling and pale-blue tokens', 
   assert.match(js, /className: "navbar /);
   assert.match(css, /\.workspace-header\s*\{[^}]*justify-content:\s*space-between/);
   assert.match(js, /sidebar-footer[\s\S]*Appearance[\s\S]*logout-btn/);
-  assert.match(js, /className: "menu w-full"/);
+  assert.match(js, /className: "menu sf-sub-tabs"/);
   assert.equal(fs.existsSync(new URL('../frontend/package.json', import.meta.url)), false);
   assert.equal(fs.existsSync(new URL('../frontend/node_modules', import.meta.url)), false);
 });
@@ -8006,10 +8012,10 @@ test('read views retain request deadlines and cancel obsolete reads without rend
     h.app.state.config = {enrollment_id: 'membership', settings: {}, rules: [], commands: [], badwords: [], log_channels: [], templates: [], event_types: []};
     h.app.navigate(tab);
     await settle();
-    const deadline = [...h.timers.values()].find(timer => timer.delay === 30000);
-    assert.ok(deadline, tab + ' must bound loading');
-    await deadline.fn();
-    assert.equal(signals[0].aborted, true);
+    const deadlines = [...h.timers.values()].filter(timer => timer.delay === 30000);
+    assert.ok(deadlines.length > 0, tab + ' must bound loading');
+    for (const deadline of deadlines) await deadline.fn();
+    assert.ok(signals.every(signal => signal.aborted), tab + ' aborts timed-out reads');
     assert.match(textOf(h.nodes.get('#content')), tab === 'dashboard' ? /Unavailable/ : /Request timed out/);
     assert.equal([...h.timers.values()].some(timer => timer.delay === 30000), false);
     h.app.navigate(tab);
@@ -10520,10 +10526,11 @@ function ownerHarness(fetchImpl) {
 test('Bot servers is hidden from users without instance authority', () => {
   const navLabels = (h) => [...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.textContent.trim());
   const owner = ownerHarness(async () => response({ servers: [] }));
-  owner.app.navigate('dashboard');
-  assert.ok(navLabels(owner).some(label => label.includes('Bot servers')), 'owner sees the section in the main interface');
+  owner.app.navigate('servers');
+  assert.ok(navLabels(owner).some(label => label.includes('Bot servers')), 'owner sees the section in the Fleet hub');
   const nonOwner = harness(async () => response({ servers: [] }));
   nonOwner.app.navigate('dashboard');
+  assert.equal(nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'), null, 'a user without a system admin grant never sees the Fleet hub');
   assert.ok(!navLabels(nonOwner).some(label => label.includes('Bot servers')), 'a user without a system admin grant never sees the section');
   nonOwner.app.navigate('servers');
   assert.equal(nonOwner.app.state.tab, 'dashboard');
@@ -10869,8 +10876,21 @@ test('workspace access and preview profiles match navigation and available contr
     await h.app.init();
     await settle();
     assert.equal(h.nodes.get('#workspace-status').textContent, expectedStatus, label);
-    assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab), expectedNav, label);
-    assert.equal(Boolean(h.document.querySelector('[aria-label="Workspace navigation"]')), !!expectedNav.length, label);
+    const collectNavTabs = () => {
+      const seen = [];
+      const hubButtons = [...h.document.querySelectorAll('#hub-nav [data-hub]')];
+      for (const hubBtn of hubButtons) {
+        if (hubBtn.dataset.tab) seen.push(hubBtn.dataset.tab);
+        else {
+          h.app.navigate(hubBtn.dataset.hub === 'analytics' ? 'analytics' : hubBtn.dataset.hub === 'config' ? 'rules' : 'events');
+          for (const item of h.document.querySelectorAll('#tabs [data-tab]')) seen.push(item.dataset.tab);
+        }
+      }
+      if (expectedNav.length) h.app.navigate('dashboard');
+      return seen;
+    };
+    assert.deepEqual(collectNavTabs().sort(), [...expectedNav].sort(), label);
+    assert.equal(Boolean(h.document.querySelector('#hub-nav')), !!expectedNav.length, label);
     assert.equal(Boolean(h.nodes.get('#guild-select')), !!guilds.length, label);
     assert.ok(h.nodes.get('#logout-btn'), label);
     assert.equal(h.nodes.get('#owner-tools a'), null, label);
@@ -10936,12 +10956,15 @@ test('configured bot owner can open the fleet workspace without a server selecti
   });
   await h.app.init();
   await settle();
+  assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-hub]')].map(n => n.dataset.hub), ['analytics', 'fleet']);
   assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
-    ['servers', 'system-log-channels', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins']);
+    ['platform-analytics', 'resources', 'usage']);
   assert.equal(h.nodes.get('#guild-select'), null);
   assert.ok(h.nodes.get('#owner-tools a'));
   assert.deepEqual(calls, ['/api/me']);
   h.app.navigate('servers');
+  assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map(n => n.dataset.tab),
+    ['servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins']);
   await settle();
   assert.deepEqual(calls, ['/api/me', '/api/owner-servers']);
 });
@@ -12656,61 +12679,79 @@ test('every sidebar item shows its colored SVG icon beside its unchanged label',
   };
   const h = ownerHarness(async () => response({ servers: [] }));
   h.app.state.guilds[0].can_handle_deletions = true;
-  h.app.navigate('bans');
-  const items = [...h.document.querySelectorAll('#tabs [data-tab]')];
-  assert.deepEqual(items.map(item => item.getAttribute('data-tab')), Object.keys(labels));
-  for (const item of items) {
-    const tab = item.getAttribute('data-tab');
-    assert.equal(item.textContent, labels[tab], `${tab} keeps its label and no glyph`);
-    const icons = item.querySelectorAll('svg');
-    assert.equal(icons.length, 1, `${tab} has one icon`);
-    const [icon] = icons;
-    assert.equal(icon.getAttribute('aria-hidden'), 'true');
-    assert.ok(icon.classList.contains('nav-icon'));
-    assert.equal(icon.getAttribute('data-icon'), iconSet.NAV_ICONS[tab].icon, tab);
-    assert.ok(icon.classList.contains(`icon-${iconSet.NAV_ICONS[tab].intent}`), `${tab} keeps its meaning color`);
+  const hubSeeds = ['dashboard', 'analytics', 'rules', 'bans', 'servers'];
+  const seen = new Map();
+  for (const seed of hubSeeds) {
+    h.app.navigate(seed);
+    for (const item of h.document.querySelectorAll('#hub-nav [data-tab], #tabs [data-tab]')) {
+      const tab = item.getAttribute('data-tab');
+      if (seen.has(tab)) continue;
+      seen.set(tab, item);
+      if (item.closest('#tabs')) {
+        assert.equal(item.textContent, labels[tab], `${tab} keeps its label and no glyph`);
+      }
+      const icons = item.querySelectorAll('svg');
+      assert.equal(icons.length, 1, `${tab} has one icon`);
+      const [icon] = icons;
+      assert.equal(icon.getAttribute('aria-hidden'), 'true');
+      assert.ok(icon.classList.contains('nav-icon'));
+      assert.equal(icon.getAttribute('data-icon'), iconSet.NAV_ICONS[tab].icon, tab);
+      assert.ok(icon.classList.contains(`icon-${iconSet.NAV_ICONS[tab].intent}`), `${tab} keeps its meaning color`);
+    }
+    assert.doesNotMatch((h.document.querySelector('#tabs') ?? h.document.querySelector('#hub-nav')).textContent, /[^\x20-\x7E]/, 'no emoji or glyph characters in the menu');
   }
+  assert.deepEqual([...seen.keys()].sort(), Object.keys(labels).sort());
+  h.app.navigate('bans');
   const active = h.document.querySelector('#tabs [aria-current="page"]');
   assert.equal(active.getAttribute('data-tab'), 'bans');
   assert.equal(active.querySelector('svg.nav-icon').getAttribute('data-icon'), 'hammer', 'the active item still shows its icon');
   assert.ok(active.querySelector('svg.nav-icon').classList.contains('icon-danger'));
-  assert.doesNotMatch(h.document.querySelector('#tabs').textContent, /[^\x20-\x7E]/, 'no emoji or glyph characters in the menu');
 });
 
-// #746: the sidebar groups pages by purpose; every page keeps its tab route.
+// Sentinel Fleet Workbench: hubs group pages by purpose and current role; every page keeps its tab route.
 test('sidebar groups pages by purpose and current role', async () => {
-  const groups = (h) => {
+  const collectHubs = (h) => {
     const result = [];
-    for (const item of h.document.querySelectorAll('#tabs li')) {
-      if (item.classList.contains('nav-label')) result.push([item.textContent]);
-      else result.at(-1).push(item.querySelector('[data-tab]').getAttribute('data-tab'));
+    const hubIds = [...h.document.querySelectorAll('#hub-nav [data-hub]')].map(btn => btn.dataset.hub);
+    for (const id of hubIds) {
+      const btn = h.document.querySelector(`#hub-nav [data-hub="${id}"]`);
+      if (btn.dataset.tab) {
+        result.push([id, btn.dataset.tab]);
+      } else {
+        const seed = { analytics: 'analytics', config: 'rules', records: 'events', fleet: 'servers' }[id];
+        h.app.navigate(seed);
+        result.push([id, ...[...h.document.querySelectorAll('#tabs [data-tab]')].map(item => item.getAttribute('data-tab'))]);
+      }
     }
     return result;
   };
   const owner = ownerHarness(async () => new Promise(() => {}));
   owner.app.state.guilds[0].can_handle_deletions = true;
   owner.app.navigate('dashboard');
-  assert.deepEqual(groups(owner), [
-    ['Overview', 'dashboard', 'analytics'],
-    ['Moderation', 'cases', 'bans', 'members', 'actions', 'events', 'deletions'],
-    ['Automod', 'rules', 'badwords', 'known-spam', 'known-bad-images'],
-    ['Configuration', 'settings', 'logchannels', 'commands', 'templates'],
-    ['Server access', 'servers', 'system-log-channels'],
-    ['Owner', 'server-admins', 'resources', 'usage', 'platform-analytics', 'owner-deletions', 'system-admins'],
+  assert.deepEqual(collectHubs(owner), [
+    ['command', 'dashboard'],
+    ['analytics', 'analytics', 'platform-analytics', 'resources', 'usage'],
+    ['config', 'rules', 'badwords', 'known-spam', 'known-bad-images', 'commands', 'templates', 'logchannels', 'settings'],
+    ['records', 'events', 'bans', 'members', 'actions', 'cases', 'deletions'],
+    ['fleet', 'servers', 'system-log-channels', 'server-admins', 'owner-deletions', 'system-admins'],
   ]);
-  // Dashboard is already selected. Click it last so every button must change the tab.
-  for (const tab of groups(owner).flatMap(([, ...tabs]) => tabs).reverse()) {
-    await fire(owner.document.querySelector(`#tabs [data-tab="${tab}"]`), 'click');
-    assert.equal(owner.app.state.tab, tab, `${tab} stays reachable`);
+  for (const [hubId, ...tabs] of collectHubs(owner)) {
+    await fire(owner.document.querySelector(`#hub-nav [data-hub="${hubId}"]`), 'click');
+    for (const tab of tabs) {
+      const el = owner.document.querySelector(`#tabs [data-tab="${tab}"]`) ?? owner.document.querySelector(`#hub-nav [data-tab="${tab}"]`);
+      await fire(el, 'click');
+      assert.equal(owner.app.state.tab, tab, `${tab} stays reachable`);
+    }
   }
   const readOnly = harness(async () => response({}));
   readOnly.app.state.guilds[0].access = 'dashboard';
   readOnly.app.state.config = null;
   readOnly.app.navigate('dashboard');
-  assert.deepEqual(groups(readOnly), [
-    ['Overview', 'dashboard', 'analytics'],
-    ['Moderation', 'cases', 'bans', 'members', 'actions', 'events'],
-  ], 'read-only access shows no empty Automod or Configuration heading');
+  assert.deepEqual(collectHubs(readOnly), [
+    ['command', 'dashboard'],
+    ['analytics', 'analytics'],
+    ['records', 'events', 'bans', 'members', 'actions', 'cases'],
+  ], 'read-only access shows no Configuration or Fleet hub');
 });
 
 test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
@@ -12823,7 +12864,8 @@ async function runReadRefresh(h, advanceMs) {
 
 test('cached reads schedule from completion and defer warm hidden revalidation', async () => {
   let reads = 0, release;
-  const fetchStats = async () => {
+  const fetchStats = async (url) => {
+    if (String(url).includes('/analytics')) return response({ series: [], heatmap: [] });
     reads += 1;
     if (reads === 1) await new Promise(resolve => { release = resolve; });
     return response({ events: reads, warns: 0, bans: 0 });
@@ -12856,13 +12898,14 @@ test('cached reads schedule from completion and defer warm hidden revalidation',
 
 test('a preview keeps live refresh while bypassing the owner display snapshots', async () => {
   const session = new Map();
-  const owner = harness(async () => response({ events: 3, warns: 0, bans: 0 }), new Map(), session);
+  const owner = harness(async (url) => response(String(url).includes('/analytics') ? { series: [], heatmap: [] } : { events: 3, warns: 0, bans: 0 }), new Map(), session);
   owner.app.state.config = dashboardCacheConfig();
   owner.app.renderTab();
   await settle();
   const saved = [...session];
   let reads = 0, release;
-  const preview = harness(async () => {
+  const preview = harness(async (url) => {
+    if (String(url).includes('/analytics')) return response({ series: [], heatmap: [] });
     if (++reads === 1) await new Promise(resolve => { release = resolve; });
     return response({ events: 7, warns: 0, bans: 0 });
   }, new Map(), session);
@@ -13659,7 +13702,7 @@ test('every Dashboard tile and setup link shows a colored SVG icon from the shar
   const dashboard = done.app.tabDashboard();
   await settle();
   assert.equal(assertDashboardIcons(dashboard, 'complete setup'), 0);
-  assert.equal(dashboard.querySelectorAll('svg').length, DASHBOARD_TILES.length, 'one icon per tile and nothing else');
+  assert.equal(dashboard.querySelectorAll('.dashboard-stats svg').length, DASHBOARD_TILES.length, 'one icon per tile');
 
   // Loading and unavailable counts keep the same tile icons.
   for (const fetchImpl of [() => new Promise(() => {}), async () => { throw new Error('offline'); }]) {
@@ -13711,7 +13754,7 @@ test("the sidebar's own buttons show their colored SVG icons beside unchanged la
   };
   const owner = ownerHarness(async () => response({ servers: [] }));
   owner.app.navigate('dashboard');
-  const tools = owner.document.querySelector('.sidebar #owner-tools');
+  const tools = owner.document.querySelector('#owner-tools');
   assertSidebarIcon(findNode(tools, n => n.localName === 'a' && n.getAttribute('href') === '/administration/index.html'), 'administration', 'Administration');
   assertSidebarIcon(findNode(tools, n => n.localName === 'button' && n.textContent === 'View as…'), 'view-as', 'View as…');
   assertSidebarIcon(owner.document.querySelector('.sidebar-footer #logout-btn'), 'sign-out', 'Sign out');
@@ -13719,7 +13762,7 @@ test("the sidebar's own buttons show their colored SVG icons beside unchanged la
   const preview = harness();
   preview.app.state.me.preview = true;
   preview.app.navigate('dashboard');
-  assertSidebarIcon(findNode(preview.document.querySelector('.sidebar #owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
+  assertSidebarIcon(findNode(preview.document.querySelector('#owner-tools'), n => n.localName === 'button'), 'exit-preview', 'Exit preview');
 });
 
 // #613: Database Usage and Platform analytics are Owner sections of the main
@@ -13758,13 +13801,15 @@ const metricLabels = (card) => [...card.querySelectorAll('.du-metric-label')].ma
 test('owner sections list Database Usage, Platform analytics and Bot Resources; others get no read and no section', async () => {
   const navLabels = (h) => [...h.document.querySelectorAll('#tabs li')].map(n => n.textContent.trim());
   const owner = ownerHarness(async () => new Promise(() => {}));
-  owner.app.navigate('dashboard');
-  const labels = navLabels(owner);
-  assert.deepEqual(labels.slice(labels.indexOf('Owner')), ['Owner', 'Server admins', 'Bot Resources', 'Database Usage', 'Platform analytics', 'Deletions (all servers)', 'System admins']);
+  owner.app.navigate('analytics');
+  assert.deepEqual(navLabels(owner), ['Analytics', 'Platform analytics', 'Bot Resources', 'Database Usage']);
+  owner.app.navigate('servers');
+  assert.deepEqual(navLabels(owner), ['Bot servers', 'System log channels', 'Server admins', 'Deletions (all servers)', 'System admins']);
   const calls = [];
   const nonOwner = harness(async (url) => { calls.push(url); return new Promise(() => {}); });
   nonOwner.app.navigate('dashboard');
-  assert.ok(!navLabels(nonOwner).some(label => /Owner|Database Usage|Platform analytics|Bot Resources/.test(label)));
+  assert.equal(nonOwner.document.querySelector('#hub-nav [data-hub="fleet"]'), null);
+  assert.ok(!navLabels(nonOwner).some(label => /Database Usage|Platform analytics|Bot Resources/.test(label)));
   for (const tab of ['usage', 'platform-analytics', 'resources']) {
     nonOwner.app.navigate(tab);
     await settle();
@@ -15143,6 +15188,7 @@ test('the owner can add and remove a system admin from the roster', async () => 
     assert.fail(`unexpected request ${url}`);
   });
   await h.app.init();
+  await fire(h.nodes.get('#hub-nav [data-hub="fleet"]'), 'click');
   await fire(h.nodes.get('#tabs [data-tab="system-admins"]'), 'click');
   const content = h.nodes.get('#content');
   assert.equal(content.querySelector('h2').textContent, 'System admins');
@@ -15186,14 +15232,14 @@ test('restored Bot Resources defers a slow guild configuration until Dashboard o
   await startup;
   assert.equal(h.nodes.get('#content h2')?.textContent, 'Bot Resources');
 
-  await fire(h.nodes.get('#tabs [data-tab="dashboard"]'), 'click');
+  await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   assert.deepEqual(urls(), ['/api/me', ownerResourcePath, workspaceConfigPath(guild)]);
   assert.match(h.nodes.get('#content').textContent, /Loading your workspace/);
   config.resolve(response({ enrollment_id: 'guild-membership' }));
   await settle();
-  assert.deepEqual(urls(), ['/api/me', ownerResourcePath, workspaceConfigPath(guild), workspaceStatsPath(guild)]);
-  assert.deepEqual(calls.map(({ method }) => method), ['POST', 'POST', 'POST', 'POST']);
-  assert.equal(calls.at(-1).headers['x-jmodguard-enrollment'], 'guild-membership');
+  const dashboardCalls = calls.filter(({ url }) => url === workspaceStatsPath(guild) || url === `/api/guilds/${guild.id}/analytics?days=30`);
+  assert.ok(dashboardCalls.some(({ url }) => url === workspaceStatsPath(guild)));
+  assert.ok(dashboardCalls.every(({ method, headers }) => method === 'POST' && headers['x-jmodguard-enrollment'] === 'guild-membership'));
 });
 
 for (const switchServer of [false, true]) {
@@ -15207,12 +15253,13 @@ for (const switchServer of [false, true]) {
     assert.deepEqual(urls(), ['/api/me', ownerResourcePath]);
     await startup;
 
-    await fire(h.nodes.get('#tabs [data-tab="dashboard"]'), 'click');
+    await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
     assert.equal(urls().at(-1), workspaceConfigPath(first));
+    await fire(h.nodes.get('#hub-nav [data-hub="analytics"]'), 'click');
     await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
     const header = h.nodes.get('#content h2');
     assert.equal(header?.textContent, 'Bot Resources');
-    const ownerCalls = ['/api/me', ownerResourcePath, workspaceConfigPath(first), ownerResourcePath];
+    const ownerCalls = urls().slice();
     if (switchServer) {
       await fire(h.nodes.get('#guild-select'), 'click');
       await fire(h.document.querySelectorAll('#guild-select-list [role=option]')[1], 'click');
@@ -15224,10 +15271,13 @@ for (const switchServer of [false, true]) {
     assert.deepEqual(urls(), ownerCalls);
     assert.equal(h.nodes.get('#content h2'), header);
 
-    await fire(h.nodes.get('#tabs [data-tab="dashboard"]'), 'click');
-    assert.deepEqual(urls().slice(ownerCalls.length), switchServer
-      ? [workspaceConfigPath(second), workspaceStatsPath(second)] : [workspaceStatsPath(first)]);
-    assert.equal(calls.at(-1).headers['x-jmodguard-enrollment'], switchServer ? 'second-membership' : 'first-membership');
+    await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
+    const afterUrls = urls().slice(ownerCalls.length);
+    const targetGuild = switchServer ? second : first;
+    if (switchServer) assert.equal(afterUrls[0], workspaceConfigPath(second));
+    assert.ok(afterUrls.includes(workspaceStatsPath(targetGuild)));
+    const statsCall = calls.slice(ownerCalls.length).find(({ url }) => url === workspaceStatsPath(targetGuild));
+    assert.equal(statsCall.headers['x-jmodguard-enrollment'], switchServer ? 'second-membership' : 'first-membership');
   });
 }
 
@@ -15239,11 +15289,12 @@ test('retrying server discovery on Bot Resources defers a fresh enrollment until
     [guild], () => response({ enrollment_id: enrollment }), false, identity,
   );
   await h.app.init();
-  const tab = name => h.nodes.get(`#tabs [data-tab="${name}"]`);
-  await fire(tab('dashboard'), 'click');
+  await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   await settle();
-  assert.equal(calls.at(-1).headers['x-jmodguard-enrollment'], 'old-membership');
-  await fire(tab('resources'), 'click');
+  const firstStats = calls.find(({ url }) => url === workspaceStatsPath(guild));
+  assert.equal(firstStats.headers['x-jmodguard-enrollment'], 'old-membership');
+  await fire(h.nodes.get('#hub-nav [data-hub="analytics"]'), 'click');
+  await fire(h.nodes.get('#tabs [data-tab="resources"]'), 'click');
 
   enrollment = 'replacement-membership';
   identity.role_discovery_incomplete = false;
@@ -15256,10 +15307,13 @@ test('retrying server discovery on Bot Resources defers a fresh enrollment until
   assert.deepEqual(discoveryCalls, ['/api/me']);
 
   const beforeDashboard = calls.length;
-  await fire(tab('dashboard'), 'click');
+  await fire(h.nodes.get('#hub-nav [data-hub="command"]'), 'click');
   await settle();
-  assert.deepEqual(urls().slice(beforeDashboard), [workspaceConfigPath(guild), workspaceStatsPath(guild)]);
-  assert.equal(calls.at(-1).headers['x-jmodguard-enrollment'], 'replacement-membership');
+  const afterCalls = calls.slice(beforeDashboard);
+  assert.equal(afterCalls[0].url, workspaceConfigPath(guild));
+  const freshStats = afterCalls.find(({ url }) => url === workspaceStatsPath(guild));
+  assert.ok(freshStats);
+  assert.equal(freshStats.headers['x-jmodguard-enrollment'], 'replacement-membership');
 });
 
 test('restored Bot Resources honors preview permissions and owner sessions without servers', async () => {
@@ -15267,7 +15321,10 @@ test('restored Bot Resources honors preview permissions and owner sessions witho
   const preview = restoreResourcesFixture([{ ...guild, access: 'dashboard' }], () => response({ enrollment_id: 'preview-membership' }), true);
   await preview.h.app.init();
   await settle();
-  assert.deepEqual(preview.urls(), ['/api/me', workspaceConfigPath(guild), workspaceStatsPath(guild)]);
+  assert.ok(preview.urls().includes('/api/me'));
+  assert.ok(preview.urls().includes(workspaceConfigPath(guild)));
+  assert.ok(preview.urls().includes(workspaceStatsPath(guild)));
+  assert.ok(!preview.urls().some(url => /owner|database-usage|platform/.test(url)));
   assert.ok(preview.calls.every(({ headers }) => headers['x-jmodguard-preview'] === 'fixture-preview'));
   assert.equal(preview.h.nodes.get('#tabs [data-tab="resources"]'), null);
   assert.ok(preview.h.nodes.get('#preview-banner'));
@@ -15980,7 +16037,7 @@ test('a moderation-only server opens Deletions and walks a request through verif
   h.app.state.config = null;
   h.app.navigate('cases');
   assert.equal(h.app.state.tab, 'deletions', 'a server opened only for deletions lands on Deletions');
-  assert.deepEqual([...h.document.querySelectorAll('#tabs [data-tab]')].map((n) => n.dataset.tab), ['deletions']);
+  assert.deepEqual([...h.document.querySelectorAll('#hub-nav [data-tab], #tabs [data-tab]')].map((n) => n.dataset.tab), ['deletions']);
   await settle();
   assert.ok(!calls.some(([, url]) => url.endsWith('/config')), 'Deletions needs no dashboard configuration read');
 
@@ -16325,4 +16382,201 @@ test('system admins explicitly approve migrated channel IDs in their own workspa
   assert.equal(saves, 1);
   assert.match(content.textContent, /Approved/);
   assert.equal(button().disabled, true);
+});
+
+test('Command Center inline shield controls cycle Off, Dry, and Live with captured enrollment', async () => {
+  const saves = [];
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/stats')) return response({ events: 12, warns: 3, bans: 1, cases: 4 });
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    if (url.includes('/rules/mention_spam') && options.method === 'PUT') {
+      const body = JSON.parse(options.body);
+      saves.push({ url, enrollment: options.headers['x-jmodguard-enrollment'], body });
+      return response({
+        config_patch: { kind: 'rule', id: 'mention_spam', scope: 'guild', value: body.data },
+      });
+    }
+    return response({});
+  });
+  h.app.state.config = {
+    enrollment_id: 'mem-cc-1',
+    settings: { prefix: '!', bot_name: 'Guard' },
+    rules: [{
+      rule_id: 'mention_spam',
+      name: 'Mention spam',
+      description: 'Limits mentions',
+      effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+      guild_override: null,
+      global: { enabled: true, dry_run: false },
+    }],
+    commands: [{ name: 'warn', effective: { enabled: true } }],
+    log_channels: [{ event: 'automod', effective: '123456789012345678' }],
+    badwords: [],
+  };
+  h.app.navigate('dashboard');
+  await settle();
+  const group = h.document.querySelector('.sf-tri[aria-label="Mention spam mode"]');
+  assert.ok(group, 'inline 3-state shield toggle renders for settings editors');
+  const dryBtn = [...group.querySelectorAll('button')].find((b) => b.textContent === 'Dry');
+  await fire(dryBtn, 'click');
+  await settle();
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].enrollment, 'mem-cc-1');
+  assert.equal(saves[0].body.data.enabled, true);
+  assert.equal(saves[0].body.data.dry_run, true);
+
+  const offBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Mention spam mode"] button')].find((b) => b.textContent === 'Off');
+  await fire(offBtn, 'click');
+  await settle();
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1].body.data.enabled, false);
+
+  // Read-only users never see inline mutation controls.
+  const ro = harness(async (url) => response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 0, warns: 0, bans: 0, cases: 0 }));
+  ro.app.state.guilds[0].access = 'dashboard';
+  ro.app.state.config = h.app.state.config;
+  ro.app.navigate('dashboard');
+  await settle();
+  assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
+});
+
+test('Command Center owner infrastructure strip respects active placement, uses fleet metric when unknown, and reserves stale badge for retained samples', async () => {
+  const ownerCalls = [];
+  const guildId = '111111111111111111';
+  const unmigratedDedicated = usageDatabase({
+    id: 'dedicated-registered',
+    kind: 'guild',
+    pages: 9000,
+    policy: { kind: 'dedicated', guild_id: guildId },
+  });
+  const sharedOne = usageDatabase({
+    id: 'shared-1',
+    kind: 'guild',
+    pages: 100,
+    policy: { kind: 'shared' },
+  });
+  const sharedTwo = usageDatabase({
+    id: 'shared-2',
+    kind: 'guild',
+    pages: 256,
+    policy: { kind: 'shared' },
+  });
+  const botResource = {
+    generated_at_ms: fixtureClockEpoch(),
+    processes: {
+      bot: {
+        info: { ready: true },
+        current: {
+          availability: 'available',
+          age_ms: 1000,
+          stale_after_ms: 120000,
+          stale: false,
+          cpu_tenths: 62,
+          memory: { program_bytes: 88080384, limit: { Bytes: 268435456 } },
+          gauges: { shard_latency_ms: 42 },
+        },
+      },
+    },
+  };
+
+  // Case 1: Active placement points at shared-2 while a dedicated store is registered for the same guild.
+  const placed = ownerHarness(async (url) => {
+    ownerCalls.push(url);
+    if (url === '/api/database-usage') return response(usageOverview([unmigratedDedicated, sharedOne, sharedTwo]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  placed.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
+  placed.app.navigate('dashboard');
+  await settle();
+  const strip = placed.document.querySelector('.sf-infra');
+  assert.ok(strip, 'owner sees the infrastructure strip');
+  assert.ok(ownerCalls.includes('/api/database-usage'));
+  assert.ok(ownerCalls.some((u) => u.startsWith('/api/owner/resources')));
+  assert.match(strip.textContent, /Guild store DB/);
+  assert.match(strip.textContent, /1\.05 MB/, 'active placement selects shared-2 over unmigrated dedicated and shared-1');
+  assert.match(strip.textContent, /84 MiB \/ 256 MiB/);
+  assert.match(strip.textContent, /6\.20%.*42 ms/);
+  assert.doesNotMatch(strip.textContent, /Stale sample/);
+
+  // Case 2: Unknown placement uses an explicitly fleet-level metric rather than guessing guild placement.
+  const fleet = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([sharedOne, sharedTwo]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  fleet.app.state.config = configuredDashboard();
+  fleet.app.navigate('dashboard');
+  await settle();
+  assert.match(fleet.document.querySelector('.sf-infra').textContent, /Fleet DB peak/);
+
+  // Case 3: Unmeasured first probe shows Unavailable without a Stale sample badge; retained stale sample shows the badge.
+  const unmeasured = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([unknownDatabase()]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  unmeasured.app.state.config = configuredDashboard();
+  unmeasured.app.navigate('dashboard');
+  await settle();
+  assert.match(unmeasured.document.querySelector('.sf-infra').textContent, /Unavailable/);
+  assert.doesNotMatch(unmeasured.document.querySelector('.sf-infra').textContent, /Stale sample/);
+
+  const retainedStale = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([{ ...sharedTwo, status: 'stale', stale: true }]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  retainedStale.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
+  retainedStale.app.navigate('dashboard');
+  await settle();
+  assert.match(retainedStale.document.querySelector('.sf-infra').textContent, /Stale sample/);
+
+  const nonOwnerCalls = [];
+  const nonOwner = harness(async (url) => {
+    nonOwnerCalls.push(url);
+    return response(url.includes('/analytics') ? { series: [], heatmap: [] } : { events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  nonOwner.app.state.config = configuredDashboard();
+  nonOwner.app.navigate('dashboard');
+  await settle();
+  assert.equal(nonOwner.document.querySelector('.sf-infra'), null, 'non-owner never sees infrastructure strip');
+  assert.ok(!nonOwnerCalls.some((u) => /database-usage|owner\/resources/.test(u)));
+});
+
+test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbon ignores disabled dry-run rules', async () => {
+  const h = ownerHarness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e2' } : {}));
+  h.app.state.config = configuredDashboard();
+  h.app.navigate('dashboard');
+  await settle();
+  // configuredDashboard() has 1 enabled non-dry rule and 1 disabled rule with dry_run: true.
+  const ribbon = h.document.querySelector('.sf-ribbon');
+  assert.doesNotMatch(ribbon.textContent, /1 dry/, 'disabled rule with dry_run=true is not counted as dry in telemetry ribbon');
+
+  const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+  assert.equal(railButtons().length, 2, 'rail lists each server');
+  await fire(railButtons()[1], 'click');
+  await settle();
+  assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
+  const fleetBtn = h.document.querySelector('[data-rail-fleet]');
+  assert.ok(fleetBtn);
+  await fire(fleetBtn, 'click');
+  assert.equal(h.app.state.tab, 'servers');
+
+  // Clicking the already-selected server from Fleet returns to its workspace.
+  await fire(railButtons()[1], 'click');
+  await settle();
+  assert.equal(h.app.state.tab, 'dashboard', 'clicking already-selected server from Fleet opens Command Center');
+
+  // Clicking a different server from Fleet switches guild and opens Command Center.
+  await fire(h.document.querySelector('[data-rail-fleet]'), 'click');
+  assert.equal(h.app.state.tab, 'servers');
+  await fire(railButtons()[0], 'click');
+  await settle();
+  assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
+  assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
 });

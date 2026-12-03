@@ -279,7 +279,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   return h(
     "div",
     { ref: pickerRef, className: "server-picker" },
-    h("label", { id: "guild-select-label", htmlFor: "guild-select" }, "Your server"),
+    h("label", { id: "guild-select-label", htmlFor: "guild-select", className: "sr-only" }, "Your server"),
     h(
       UnstyledButton,
       {
@@ -346,17 +346,28 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   );
 }
 
-async function switchGuild(guildId) {
+async function switchGuild(guildId, targetTab = state.tab) {
   if (!canLeave()) return;
   ui.set({ pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null, editor: null });
   pendingCase = null;
   state.guildId = guildId;
-  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : state.tab);
+  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : targetTab);
   syncListLocation();
   resetGuildConfig();
   ui.set({ edits: "clean" });
   persistWorkspace();
   await loadWorkspaceConfig();
+}
+
+async function selectServerFromRail(guildId) {
+  const onFleetOrOwner = !isGuildTab(state.tab);
+  if (guildId === state.guildId) {
+    if (onFleetOrOwner) {
+      navigate(selectedGuild()?.enrolled === false ? "server-enrollment" : "dashboard");
+    }
+    return;
+  }
+  await switchGuild(guildId, onFleetOrOwner ? "dashboard" : state.tab);
 }
 
 function directoryStatusLabel(server, receipt) {
@@ -2651,7 +2662,7 @@ function PolicyLinks() {
 
 // Keep the workspace snapshot stable while only field values or baselines change.
 const WORKSPACE_FIELDS = ["view", "startupStatus", "previewAvailability", "contentRevision", "editor", "notification", "activity", "edits"];
-const WORKSPACE_STATE_FIELDS = ["me", "guilds", "guildId", "tab"];
+const WORKSPACE_STATE_FIELDS = ["me", "guilds", "guildId", "tab", "config"];
 let workspaceSnapshot;
 function selectWorkspace(snapshot) {
   if (!workspaceSnapshot || WORKSPACE_FIELDS.some(key => workspaceSnapshot[key] !== snapshot[key]) ||
@@ -2662,6 +2673,89 @@ function selectWorkspace(snapshot) {
     ]);
   }
   return workspaceSnapshot;
+}
+
+const WORKSPACE_HUBS = [
+  { id: "command", label: "Command Center", icon: "layout-grid", intent: "info", tabs: ["dashboard"] },
+  { id: "analytics", label: "Analytics", icon: "bar-chart", intent: "analytics", tabs: ["analytics", "platform-analytics", "resources", "usage"] },
+  { id: "config", label: "Configuration", icon: "sliders", intent: "neutral", tabs: ["rules", "badwords", "known-spam", "known-bad-images", "commands", "templates", "logchannels", "settings"] },
+  { id: "records", label: "Records", icon: "list", intent: "neutral", tabs: ["events", "bans", "members", "actions", "cases", "deletions"] },
+  { id: "fleet", label: "Fleet & Access", icon: "crown", intent: "info", tabs: ["servers", "server-enrollment", "server-approvals", "system-log-channels", "server-admins", "owner-deletions", "system-admins"] },
+];
+
+function hubForTab(tab) {
+  return WORKSPACE_HUBS.find((hub) => hub.tabs.includes(tab))?.id ?? "command";
+}
+
+function workspaceRoleBadge() {
+  if (isPreview()) return "Preview";
+  if (isBotOwner()) return "Owner";
+  const access = guildAccess();
+  if (access === "manage") return "Admin";
+  if (access === "settings") return "Settings";
+  if (access === "moderator") return "Moderator";
+  if (access === "dashboard") return "Read-only";
+  if (isSystemAdmin()) return "System admin";
+  return null;
+}
+
+function TelemetryRibbon({ display }) {
+  const cfg = display.config;
+  const rules = (cfg?.rules ?? []).filter((r) => r.rule_id !== "known_spam");
+  const rulesOn = rules.filter((r) => quickRuleState(r) === "on").length;
+  const rulesDry = rules.filter((r) => quickRuleState(r) === "dry").length;
+  const commands = cfg?.commands ?? [];
+  const commandsOn = commands.filter((c) => c.effective?.enabled).length;
+  const chans = (cfg?.log_channels ?? []).filter((l) => l.effective && String(l.effective) !== "0").length;
+  const prefix = cfg?.settings?.prefix;
+  return h(
+    "div",
+    { className: "sf-ribbon", role: "region", "aria-label": "Workspace telemetry" },
+    h(
+      "span",
+      { className: "sf-ribbon-brand" },
+      h("span", { className: `sf-dot ${display.activity === "busy" ? "sf-dot-warn" : "sf-dot-good"}`, "aria-hidden": "true" }),
+      "jModGuard",
+    ),
+    cfg && prefix != null && tabAllowed("settings") && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("settings") },
+      h("span", { className: "sf-ribbon-k" }, "Prefix"),
+      h("strong", { className: "mono" }, prefix),
+    ),
+    cfg && tabAllowed("rules") && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("rules") },
+      h("span", { className: "sf-ribbon-k" }, "Shields"),
+      h("strong", { className: "mono" }, `${rulesOn}/${rules.length}`),
+      rulesDry > 0 && h("span", { className: "sf-ribbon-warn" }, `${rulesDry} dry`),
+    ),
+    cfg && tabAllowed("commands") && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("commands") },
+      h("span", { className: "sf-ribbon-k" }, "Commands"),
+      h("strong", { className: "mono" }, `${commandsOn}/${commands.length}`),
+    ),
+    cfg && tabAllowed("logchannels") && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("logchannels") },
+      h("span", { className: "sf-ribbon-k" }, "Logs"),
+      h("strong", { className: "mono" }, String(chans)),
+    ),
+    isBotOwner() && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("resources") },
+      h(Icon, { name: NAV_ICONS.resources.icon, intent: NAV_ICONS.resources.intent }),
+      "Resources",
+    ),
+    isBotOwner() && h(
+      ActionButton,
+      { className: "sf-ribbon-link", onClick: () => navigate("usage") },
+      h(Icon, { name: NAV_ICONS.usage.icon, intent: NAV_ICONS.usage.intent }),
+      "DB Usage",
+    ),
+    h("span", { id: "workspace-status", className: "sf-ribbon-right" }, workspaceStatus(display)),
+  );
 }
 
 function App() {
@@ -2682,10 +2776,25 @@ function Workspace({ appearance }) {
     window.addEventListener("beforeunload", beforeUnload);
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, []);
-  const navigation = workspaceNavigation
-    .map(([group, items]) => [group, items.filter(([tab]) =>
-      tabAllowed(tab) && !(enrollmentUnavailable() && isGuildTab(tab)))])
-    .filter(([, items]) => items.length);
+  const tabLabels = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, label]) => [tab, label])));
+  const allowedTabs = new Set(
+    workspaceNavigation.flatMap(([, items]) => items
+      .filter(([tab]) => tabAllowed(tab) && !(enrollmentUnavailable() && isGuildTab(tab)))
+      .map(([tab]) => tab)),
+  );
+  const hubs = WORKSPACE_HUBS
+    .map((hub) => {
+      const items = hub.tabs.filter((tab) => allowedTabs.has(tab)).map((tab) => [tab, tabLabels.get(tab)]);
+      return { ...hub, items };
+    })
+    .filter((hub) => hub.items.length > 0);
+  const activeHubId = hubs.some((hub) => hub.id === hubForTab(display.tab))
+    ? hubForTab(display.tab)
+    : hubs[0]?.id ?? "command";
+  const activeHub = hubs.find((hub) => hub.id === activeHubId);
+  const fleetHub = hubs.find((hub) => hub.id === "fleet");
+  const roleBadge = workspaceRoleBadge();
+  const showSubBar = activeHub && activeHub.items.length > 1;
   return h(
     BusyContext.Provider,
     { value: (display.activity === "busy") },
@@ -2699,35 +2808,139 @@ function Workspace({ appearance }) {
       ? h(
           "div",
           { id: "main-view" },
+          h(TelemetryRibbon, { display }),
           h(
-            "aside",
-            { className: "sidebar" },
+            "div",
+            { className: "sf-body" },
+            h(
+              "aside",
+              { className: "sidebar sf-rail", "aria-label": "Servers and fleet" },
+              h(
+                "div",
+                { className: "brand", title: "jModGuard" },
+                h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
+              ),
+              h("span", { className: "sf-rail-div", "aria-hidden": true }),
+              display.guilds.length > 0 && h(
+                "div",
+                { className: "sf-rail-guilds", role: "group", "aria-label": "Switch server" },
+                ...display.guilds.map((guild) => {
+                  const selected = guild.id === display.guildId && activeHubId !== "fleet";
+                  return h(
+                    ActionButton,
+                    {
+                      key: guild.id,
+                      className: `sf-srv-btn${selected ? " sf-srv-active" : ""}`,
+                      "aria-label": guild.name,
+                      "aria-current": selected ? "true" : undefined,
+                      title: guild.name,
+                      onClick: () => selectServerFromRail(guild.id),
+                    },
+                    h(ServerIcon, { guild }),
+                    ["set_up", "pending"].includes(guild.enrollment_status) && h("span", {
+                      className: `sf-srv-dot${guild.enrollment_status === "pending" ? " sf-srv-dot-pending" : ""}`,
+                      "aria-hidden": true,
+                    }),
+                  );
+                }),
+              ),
+              fleetHub && h(
+                "div",
+                { className: "sf-rail-bottom" },
+                h(
+                  ActionButton,
+                  {
+                    className: `sf-srv-btn${activeHubId === "fleet" ? " sf-srv-active" : ""}`,
+                    "data-rail-fleet": "true",
+                    "aria-label": "Fleet and server access",
+                    "aria-current": activeHubId === "fleet" ? "true" : undefined,
+                    title: "Fleet and server access",
+                    onClick: () => navigate(fleetHub.items[0][0]),
+                  },
+                  h(Icon, { name: NAV_ICONS.administration.icon, intent: NAV_ICONS.administration.intent, className: "nav-icon" }),
+                ),
+              ),
+            ),
             h(
               "div",
-              { className: "brand" },
-              h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
-              h("span", null, "jModGuard", h("small", null, "MODERATION WORKSPACE")),
-            ),
-            display.guilds.length > 0 && h(
-              ServerPicker,
-              { guilds: display.guilds, selectedId: display.guildId, onSelect: switchGuild },
-            ),
-            display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
-              "Some server access checks could not finish. ",
-              h(ActionButton, { className: "btn btn-xs", onClick: async () => {
-                if (canLeave()) await init();
-              } }, "Retry server discovery"),
-            ),
-
-            navigation.length > 0 && h(
-              "nav",
-              { "aria-label": "Workspace navigation" },
+              { className: "workspace" },
               h(
-                "ul",
-                { id: "tabs", className: "menu w-full" },
-                ...navigation.flatMap(([group, items]) => [
-                  h("li", { key: `group-${group}`, className: "nav-label menu-title" }, group),
-                  ...items.map(([tab, label]) =>
+                "header",
+                { className: "navbar bg-base-100 workspace-header sf-hub-bar" },
+                h(
+                  "div",
+                  { className: "sf-hub-left" },
+                  h(
+                    "div",
+                    { className: "workspace-title" },
+                    h("strong", { id: "workspace-name" }, activeHubId === "fleet" ? "Fleet & Access" : (selectedGuild()?.name || "Your servers")),
+                    roleBadge && h(Badge, { component: "span", className: "badge badge-info" }, roleBadge),
+                  ),
+                  display.guilds.length > 0 && h(
+                    ServerPicker,
+                    { guilds: display.guilds, selectedId: display.guildId, onSelect: switchGuild },
+                  ),
+                  display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
+                    "Some server access checks could not finish. ",
+                    h(ActionButton, { className: "btn btn-xs", onClick: async () => {
+                      if (canLeave()) await init();
+                    } }, "Retry server discovery"),
+                  ),
+                ),
+                hubs.length > 0 && h(
+                  "nav",
+                  { id: "hub-nav", className: "sf-hub-pills", "aria-label": "Workspace hubs" },
+                  ...hubs.map((hub) => {
+                    const active = activeHubId === hub.id;
+                    const singleTab = hub.items.length === 1 ? hub.items[0][0] : undefined;
+                    return h(
+                      ActionButton,
+                      {
+                        key: hub.id,
+                        "data-hub": hub.id,
+                        "data-tab": singleTab,
+                        className: `sf-hub-pill${active ? " sf-hub-pill-active" : ""}`,
+                        "aria-current": active ? "page" : undefined,
+                        onClick: () => navigate(hub.items[0][0]),
+                      },
+                      h(Icon, { name: hub.icon, intent: hub.intent, className: "nav-icon" }),
+                      hub.label,
+                    );
+                  }),
+                ),
+                h(
+                  "div",
+                  { className: "sf-utility" },
+                  h(OwnerTools),
+                  h(
+                    "div",
+                    { className: "sidebar-footer" },
+                    h(Appearance, appearance),
+                    h(
+                      "div",
+                      { className: "sidebar-user" },
+                      h(
+                        "span",
+                        { id: "user-chip" },
+                        `${display.me?.user.username} (${display.me?.user.global_name || ""})`.trim(),
+                      ),
+                      h(
+                        ActionButton,
+                        { id: "logout-btn", className: "btn btn-sm btn-ghost", onClick: logout },
+                        h(Icon, { name: NAV_ICONS["sign-out"].icon, intent: NAV_ICONS["sign-out"].intent, className: "nav-icon" }),
+                        "Sign out",
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              showSubBar && h(
+                "nav",
+                { className: "sf-sub-bar", "aria-label": "Workspace navigation" },
+                h(
+                  "ul",
+                  { id: "tabs", className: "menu sf-sub-tabs" },
+                  ...activeHub.items.map(([tab, label]) =>
                     h(
                       "li",
                       { key: tab },
@@ -2744,60 +2957,20 @@ function Workspace({ appearance }) {
                       ),
                     ),
                   ),
-                ]),
-              ),
-            ),
-            h(OwnerTools),
-            h(
-              "div",
-              { className: "sidebar-footer" },
-              h(Appearance, appearance),
-              h(
-                "div",
-                { className: "sidebar-user" },
-                h(
-                  "span",
-                  { id: "user-chip" },
-                  `${display.me?.user.username} (${display.me?.user.global_name || ""})`.trim(),
-                ),
-                h(
-                  ActionButton,
-                  { id: "logout-btn", className: "btn btn-sm btn-ghost", onClick: logout },
-                  h(Icon, { name: NAV_ICONS["sign-out"].icon, intent: NAV_ICONS["sign-out"].intent, className: "nav-icon" }),
-                  "Sign out",
                 ),
               ),
-            ),
-          ),
-          h(
-            "div",
-            { className: "workspace" },
-            h(
-              "header",
-              { className: "navbar bg-base-100 workspace-header" },
               h(
-                "div",
-                { className: "workspace-title" },
-                h("span", { className: "eyebrow" }, "SERVER WORKSPACE"),
-                h("strong", { id: "workspace-name" }, selectedGuild()?.name || "Your servers"),
+                "main",
+                { id: "content", tabIndex: -1, onChange: trackDraft },
+                h(Content, { key: display.contentRevision }),
               ),
               h(
-                "span",
-                { id: "workspace-status" },
-                workspaceStatus(display),
+                "footer",
+                { className: "workspace-footer" },
+                "jModGuard ",
+                h(PolicyLinks),
+                h("span", null, "Built for better communities."),
               ),
-            ),
-            h(
-              "main",
-              { id: "content", tabIndex: -1, onChange: trackDraft },
-              h(Content, { key: display.contentRevision }),
-            ),
-            h(
-              "footer",
-              { className: "workspace-footer" },
-              "jModGuard ",
-              h(PolicyLinks),
-              h("span", null, "Built for better communities."),
             ),
           ),
         )
@@ -2815,19 +2988,24 @@ function Workspace({ appearance }) {
               h(
                 "p",
                 { className: "eyebrow" },
-                display.view === "login-view" ? "JMODGUARD / MODERATION WORKSPACE" : "YOUR COMMUNITY, IN GOOD HANDS",
+                display.view === "login-view" ? "JMODGUARD / SENTINEL FLEET WORKBENCH" : "CONNECTING TO WORKSPACE",
               ),
               display.view === "login-view"
                 ? h(
                     React.Fragment,
                     null,
-                    h("h1", null, "A calmer place", h("br"), "to keep order."),
+                    h("h1", null, "Discord moderation,", h("br"), "commanded cleanly."),
                     h(
                       "p",
                       null,
-                      "Thoughtful protection for your Discord community.",
-                      h("br"),
-                      "Manage your rules, people, and settings in one place.",
+                      "Real-time automod posture, server telemetry, and live bot configuration in one workspace.",
+                    ),
+                    h(
+                      "div",
+                      { className: "sf-login-pillars" },
+                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Command Center"), h("span", null, "Live shield toggles and guild posture at a glance.")),
+                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Data & Analytics"), h("span", null, "Enforcement trends, UTC heatmaps, and fleet telemetry.")),
+                      h("div", { className: "sf-login-pillar" }, h("strong", null, "Configuration"), h("span", null, "Automod rules, slash commands, templates, and log routing.")),
                     ),
                     h(
                       UnstyledButton,
@@ -2838,7 +3016,7 @@ function Workspace({ appearance }) {
                       "Continue with Discord",
                       h(Icon, { name: "external-link" }),
                     ),
-                    h("small", null, "For server managers and community builders."),
+                    h("small", null, "Sign in with Discord to access servers you manage."),
                     h("footer", null, h(PolicyLinks)),
                   )
                 : h(
@@ -3062,6 +3240,8 @@ async function init() {
 async function logout() {
   if (!canLeave()) return;
   stopPrivateWatchers();
+  ownerInfraCache = null;
+  analyticsCache.clear();
   state.guildId = null;
   ui.set({ edits: "clean" });
   if (isPreview()) {
@@ -3450,6 +3630,8 @@ function stopPrivateWatchers() {
 function handleAuthLoss(error) {
   if (!isUnauthenticated(error)) return false;
   stopPrivateWatchers();
+  ownerInfraCache = null;
+  analyticsCache.clear();
   if (currentPreviewToken()) {
     showPreviewUnavailable();
     return true;
@@ -4417,6 +4599,292 @@ function setupComplete(cfg) {
 const MODERATION_COUNTS_HELP =
   "Moderation records exclude routine history and older plan summaries whose action type was not recorded. Those summaries remain in the Audit Log.";
 
+const OWNER_INFRA_TTL_MS = 60000;
+let ownerInfraCache = null;
+
+function quickRuleState(record) {
+  const rule = record?.effective;
+  if (!rule?.enabled) return "off";
+  if (!isCustomRuleId(record.rule_id) && spamRule(record.rule_id) && !spamConfigured(record.rule_id, rule)) return "off";
+  return rule.dry_run ? "dry" : "on";
+}
+
+function canQuickSwitchRule(record, targetMode) {
+  if (!canEditSettings() || isPreview()) return false;
+  if (record?.rule_id === ONBOARDING_TRAP_RULE) {
+    const rule = record.effective;
+    if (!rule) return false;
+    if (targetMode !== "off" && !rule.params?.role_id) return false;
+    if (targetMode === "on" && !canManageServer() && (rule.params?.remove_role_ids?.length ?? 0) > 0 && (!rule.enabled || rule.dry_run)) {
+      return false;
+    }
+    return true;
+  }
+  if (targetMode === "off") return true;
+  const rule = record?.effective;
+  if (!rule) return false;
+  if (isCustomRuleId(record.rule_id) && rule.params?.preset === MEDIA_RULE_PRESET) {
+    return Array.isArray(rule.include_channels) && rule.include_channels.length > 0;
+  }
+  if (!isCustomRuleId(record.rule_id) && spamRule(record.rule_id)) {
+    return spamConfigured(record.rule_id, rule);
+  }
+  return true;
+}
+
+async function quickSetRuleMode(record, targetMode) {
+  if (!canEditSettings() || isPreview()) return;
+  if (quickRuleState(record) === targetMode) return;
+  if (!canQuickSwitchRule(record, targetMode)) {
+    editRule(record);
+    return;
+  }
+  const rule = ensureRuleLists(JSON.parse(JSON.stringify(record.effective)));
+  if (!isCustomRuleId(record.rule_id) && spamRule(record.rule_id)) {
+    if (targetMode === "off") {
+      rule.enabled = false;
+    } else {
+      rule.enabled = true;
+      const fallback = (key) => (key === "window_secs" ? 10 : 2);
+      setSpamRuleMode(
+        rule,
+        record.rule_id,
+        targetMode === "on",
+        (key) => Number(rule.params?.[key] ?? fallback(key)),
+        spamRuleBan(rule),
+      );
+    }
+  } else if (targetMode === "off") {
+    rule.enabled = false;
+  } else {
+    rule.enabled = true;
+    rule.dry_run = targetMode === "dry";
+  }
+  const payload = record.rule_id === ONBOARDING_TRAP_RULE
+    ? { scope: "guild", data: rule, expected: record.effective }
+    : { scope: "guild", data: rule, clear_guild_override: false };
+  const saved = await api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", payload);
+  if (!applyConfigPatch(saved) && !(await loadConfig())) return;
+  const labels = { off: "disabled", dry: "dry-run", on: "enforcing" };
+  toast(`${record.name}: ${labels[targetMode]}`, "success");
+  renderTab();
+}
+
+function DashboardTelemetryBento({ guildId }) {
+  const analytics = useAnalyticsSummary(guildId, 30);
+  const data = analytics.data;
+  const failed = Boolean(analytics.error) && !data;
+  const points = React.useMemo(() => toTrendPoints(data?.series), [data?.series]);
+  return h(
+    Paper,
+    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card analytics-page", "aria-labelledby": "cc-telemetry-title" },
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h("h3", { id: "cc-telemetry-title" }, "Enforcement telemetry"),
+      h(
+        "div",
+        { className: "row" },
+        h(Badge, { component: "span", className: "badge badge-info" }, "Last 30 days (UTC)"),
+        tabAllowed("analytics") && h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("analytics") }, "Full analytics"),
+      ),
+    ),
+    data
+      ? points.length
+        ? h(EnforcementChart, { points, metrics: ENFORCEMENT_METRICS })
+        : h("p", { className: "an-empty muted" }, "No trend data in this range.")
+      : h("p", { className: "an-empty muted", "aria-busy": failed ? "false" : "true" }, failed ? "Unavailable" : "Loading…"),
+    h("div", { className: "sf-sub-heading" }, "Activity by weekday and hour (UTC)"),
+    data
+      ? h(ActivityHeatmap, { cells: data.heatmap ?? [] })
+      : h("p", { className: "an-empty muted" }, failed ? "Unavailable" : "Loading…"),
+  );
+}
+
+function ActiveShieldsCard({ rules }) {
+  const visible = rules.filter((r) => r.rule_id !== "known_spam" && (state.guildId !== "0" || r.rule_id !== ONBOARDING_TRAP_RULE));
+  const liveCount = visible.filter((r) => quickRuleState(r) === "on").length;
+  const editable = canEditSettings() && !isPreview();
+  return h(
+    Paper,
+    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card", "aria-labelledby": "cc-shields-title" },
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h("h3", { id: "cc-shields-title" }, "Active shields"),
+      h(
+        "div",
+        { className: "row" },
+        h(Badge, { component: "span", className: `badge ${liveCount > 0 ? "badge-success" : ""}` }, `${liveCount}/${visible.length} live`),
+        tabAllowed("rules") && h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("rules") }, "All rules"),
+      ),
+    ),
+    visible.length === 0
+      ? h("p", { className: "muted" }, "No automod rules configured yet.")
+      : h(
+          "ul",
+          { className: "sf-shield-list" },
+          ...visible.map((r) => {
+            const mode = quickRuleState(r);
+            const badgeTone = mode === "on" ? "badge-success" : mode === "dry" ? "badge-warning" : "";
+            const badgeText = mode === "on" ? "Enforce" : mode === "dry" ? "Dry-run" : "Off";
+            return h(
+              "li",
+              { key: r.rule_id, className: "sf-shield-row" },
+              h(
+                "div",
+                { className: "sf-shield-meta" },
+                h(
+                  "div",
+                  { className: "sf-shield-name-row" },
+                  h("span", { className: "sf-shield-name" }, r.name),
+                  r.guild_override && h(Badge, { component: "span", className: "badge" }, "override"),
+                  !r.guild_override && r.global && h(Badge, { component: "span", className: "badge badge-info" }, "global"),
+                ),
+                r.description && h("span", { className: "sf-shield-desc", title: r.description }, r.description),
+              ),
+              h(
+                "div",
+                { className: "sf-shield-actions" },
+                editable
+                  ? h(
+                      "div",
+                      { className: "sf-tri", role: "group", "aria-label": `${r.name} mode` },
+                      ...[["off", "Off"], ["dry", "Dry"], ["on", "Live"]].map(([target, label]) =>
+                        h(
+                          ActionButton,
+                          {
+                            key: target,
+                            type: "button",
+                            className: mode === target ? `sf-tri-${target}` : "",
+                            "aria-pressed": mode === target ? "true" : "false",
+                            onClick: () => quickSetRuleMode(r, target),
+                          },
+                          label,
+                        ),
+                      ),
+                    )
+                  : h(Badge, { component: "span", className: `badge ${badgeTone}` }, badgeText),
+                editable && h(IconButton, { action: "edit", label: `Edit ${r.name}`, onClick: () => editRule(r) }),
+              ),
+            );
+          }),
+        ),
+  );
+}
+
+function OwnerInfraStrip({ guildId }) {
+  const [infra, setInfra] = useState(() => (ownerInfraCache && Date.now() - ownerInfraCache.at < OWNER_INFRA_TTL_MS ? ownerInfraCache.data : null));
+  const [loading, setLoading] = useState(() => !infra);
+  useEffect(() => {
+    if (ownerInfraCache && Date.now() - ownerInfraCache.at < OWNER_INFRA_TTL_MS) {
+      setInfra(ownerInfraCache.data);
+      setLoading(false);
+      return undefined;
+    }
+    let active = true;
+    setLoading(true);
+    Promise.allSettled([apiRead("/api/database-usage"), apiRead("/api/owner/resources?range=24h")]).then(([usageRes, resRes]) => {
+      if (!active) return;
+      const data = {
+        usage: usageRes.status === "fulfilled" ? usageRes.value : null,
+        resources: resRes.status === "fulfilled" ? resRes.value : null,
+      };
+      ownerInfraCache = { at: Date.now(), data };
+      setInfra(data);
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, []);
+  const databases = infra?.usage?.databases ?? [];
+  const activeStoreId = state.config?.guild_store_id ?? state.config?.store_id ?? null;
+  const placedDb = activeStoreId ? databases.find((d) => String(d.id) === String(activeStoreId)) ?? null : null;
+  const measuredDbs = databases.filter((d) => d.usage?.allocated_bytes != null);
+  const fleetPeakDb = measuredDbs.reduce((best, cur) => {
+    if (!best) return cur;
+    return (cur.percent_of_limit ?? -1) > (best.percent_of_limit ?? -1) ? cur : best;
+  }, null);
+  const coreDb = databases.find((d) => d.kind === "core") ?? null;
+  const targetDb = placedDb ?? fleetPeakDb ?? coreDb ?? databases[0] ?? null;
+  const dbLabel = placedDb
+    ? (placedDb.policy?.kind === "dedicated" ? "Dedicated guild DB" : "Guild store DB")
+    : databases.length === 1 && coreDb
+      ? "Core DB (fleet)"
+      : "Fleet DB peak";
+  const dbPct = targetDb?.percent_of_limit == null ? null : Math.min(100, Math.max(0, Math.round(targetDb.percent_of_limit)));
+  const dbTone = targetDb?.status === "critical" ? "bad" : targetDb?.status === "warning" ? "warn" : "good";
+  const dbStale = Boolean(targetDb && targetDb.usage != null && (targetDb.stale === true || targetDb.status === "stale"));
+  const botProcess = infra?.resources?.processes?.bot;
+  const botCurrent = botProcess?.current;
+  const botFreshness = botCurrent ? resourceFreshness(botCurrent, infra?.resources?.generated_at_ms) : "unavailable";
+  const botMemBytes = botCurrent?.memory?.program_bytes ?? null;
+  const botLimit = memoryLimitBytes(botCurrent?.memory);
+  const botPct = botMemBytes != null && botLimit ? Math.min(100, Math.max(0, Math.round((botMemBytes / botLimit) * 100))) : null;
+  const { divisor: cpuDivisor } = cpuScale(botProcess?.info?.cpu_limit);
+  const botCpuPct = cpuPercent(botCurrent?.cpu_tenths, cpuDivisor);
+  const botCpu = botCpuPct == null ? null : formatResourcePercent(botCpuPct);
+  const shardMs = botCurrent?.gauges?.shard_latency_ms;
+  const anyStale = !loading && (dbStale || botFreshness === "stale");
+  return h(
+    Paper,
+    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card sf-infra", "aria-labelledby": "cc-infra-title" },
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h(
+        "div",
+        { className: "row" },
+        h("h3", { id: "cc-infra-title" }, "Bot infrastructure & fleet health"),
+        anyStale && h(Badge, { component: "span", className: "badge badge-warning" }, "Stale sample"),
+      ),
+      h(
+        "div",
+        { className: "row" },
+        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("platform-analytics") }, "Platform analytics"),
+        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("resources") }, "Bot Resources"),
+        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("usage") }, "Database Usage"),
+      ),
+    ),
+    h(
+      "div",
+      { className: "sf-infra-grid" },
+      h(
+        "div",
+        { className: "sf-infra-item" },
+        h(
+          "div",
+          { className: "sf-infra-row" },
+          h("span", { className: "muted" }, dbLabel),
+          h("strong", { className: "mono" }, loading ? "Loading…" : targetDb?.usage?.allocated_bytes != null ? `${usageMB(targetDb.usage.allocated_bytes)}${targetDb.limit_bytes ? ` / ${usageMB(targetDb.limit_bytes)}` : ""}` : "Unavailable"),
+        ),
+        h("div", { className: "sf-infra-track" }, h("div", { className: `sf-infra-fill sf-infra-fill-${dbTone}`, style: { width: `${dbPct ?? 0}%` } })),
+      ),
+      h(
+        "div",
+        { className: "sf-infra-item" },
+        h(
+          "div",
+          { className: "sf-infra-row" },
+          h("span", { className: "muted" }, "Bot memory"),
+          h("strong", { className: "mono" }, loading ? "Loading…" : botFreshness !== "unavailable" && botMemBytes != null ? `${formatMemoryMiB(botMemBytes)}${botLimit ? ` / ${formatMemoryMiB(botLimit)}` : ""}` : "Unavailable"),
+        ),
+        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill", style: { width: `${botFreshness !== "unavailable" ? (botPct ?? 0) : 0}%` } })),
+      ),
+      h(
+        "div",
+        { className: "sf-infra-item" },
+        h(
+          "div",
+          { className: "sf-infra-row" },
+          h("span", { className: "muted" }, "Bot CPU & gateway"),
+          h("strong", { className: "mono" }, loading ? "Loading…" : botFreshness !== "unavailable" && (botCpu || shardMs != null) ? `${botCpu ?? "—"} · ${shardMs != null ? `${formatExact(shardMs)} ms` : "—"}` : "Unavailable"),
+        ),
+        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill sf-infra-fill-good", style: { width: `${botFreshness !== "unavailable" && botCpuPct != null ? Math.min(100, Math.round(botCpuPct)) : 0}%` } })),
+      ),
+    ),
+  );
+}
+
 function tabDashboard() {
   const guildId = useRef(state.guildId).current;
   const g = selectedGuild();
@@ -4440,7 +4908,7 @@ function tabDashboard() {
     "div",
     { className: "contents" },
     pageHeader(
-      "Dashboard",
+      "Command Center",
       g?.name,
       tabAllowed("rules") && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => navigate("rules") }, "Review protection"),
       h(ActionButton, { className: "btn btn-sm btn-outline", onClick: () => navigate("events") }, "View audit log"),
@@ -4462,7 +4930,6 @@ function tabDashboard() {
                 { className: "btn setup-link", onClick: () => navigate(tab) },
                 h("span", { className: "setup-number" }, number),
                 h("span", {}, h("strong", {}, title), h("span", {}, description)),
-                // The sidebar icon of the page the step opens, where the decorative arrow was.
                 h(Icon, { name: NAV_ICONS[tab].icon, intent: NAV_ICONS[tab].intent }),
               ),
             ),
@@ -4506,6 +4973,13 @@ function tabDashboard() {
         stat("Badword patterns", (cfg.badwords ?? []).length, "badword-patterns"),
       ),
     ),
+    h(
+      "div",
+      { className: "sf-bento-mid" },
+      h(DashboardTelemetryBento, { guildId }),
+      h(ActiveShieldsCard, { rules }),
+    ),
+    isBotOwner() && h(OwnerInfraStrip, { guildId }),
   );
 }
 
@@ -4554,6 +5028,7 @@ function analyticsKey(guildId, days) {
 }
 
 function cachedAnalytics(key) {
+  if (isPreview()) return null;
   const hit = analyticsCache.get(key);
   if (hit && Date.now() - hit.at < ANALYTICS_CLIENT_TTL_MS) return hit.data;
   if (hit) analyticsCache.delete(key);
@@ -4570,30 +5045,43 @@ function useAnalyticsSummary(guildId, days) {
       return undefined;
     }
     setResult({ key, data: null, error: null });
-    const controller = new AbortController();
+    let controller = null;
+    let timeout = null;
     let current = true;
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    apiRead(`/api/guilds/${guildId}/analytics?days=${days}`, controller.signal)
-      .then((data) => {
-        if (!current) return;
-        const now = Date.now();
-        for (const [stale, hit] of analyticsCache) if (now - hit.at >= ANALYTICS_CLIENT_TTL_MS) analyticsCache.delete(stale);
-        analyticsCache.set(key, { at: now, data });
-        setResult({ key, data, error: null });
-      })
-      .catch((error) => {
-        if (current)
-          setResult({
-            key,
-            data: null,
-            error: controller.signal.aborted ? apiError("Request timed out. Refresh to try again.") : error,
-          });
-      })
-      .finally(() => clearTimeout(timeout));
+    const start = () => {
+      if (!current || controller) return;
+      controller = new AbortController();
+      timeout = setTimeout(() => controller.abort(), 30000);
+      apiRead(`/api/guilds/${guildId}/analytics?days=${days}`, controller.signal)
+        .then((data) => {
+          if (!current) return;
+          if (!isPreview()) {
+            const now = Date.now();
+            for (const [stale, hit] of analyticsCache) if (now - hit.at >= ANALYTICS_CLIENT_TTL_MS) analyticsCache.delete(stale);
+            analyticsCache.set(key, { at: now, data });
+          }
+          setResult({ key, data, error: null });
+        })
+        .catch((error) => {
+          if (current)
+            setResult({
+              key,
+              data: null,
+              error: controller.signal.aborted ? apiError("Request timed out. Refresh to try again.") : error,
+            });
+        })
+        .finally(() => { clearTimeout(timeout); timeout = null; });
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== "hidden") start();
+    };
+    if (document.visibilityState === "hidden") document.addEventListener("visibilitychange", onVisible);
+    else start();
     return () => {
       current = false;
+      document.removeEventListener("visibilitychange", onVisible);
       clearTimeout(timeout);
-      controller.abort();
+      controller?.abort();
     };
   }, [key]);
   const fresh = result.key === key;
@@ -11779,7 +12267,7 @@ function tabEvents() {
   const rows = result.data?.events;
   const names = result.data?.names || {};
   const next = result.data?.next_cursor;
-  const eventTypes = Object.fromEntries([...new Set([...state.config.event_types, ...AUDIT_EXTRA_EVENT_TYPES])]
+  const eventTypes = Object.fromEntries([...new Set([...(state.config.event_types ?? []), ...AUDIT_EXTRA_EVENT_TYPES])]
     .map((value) => [value, { label: value }]));
   const fallback = result.canceled
     ? "Loading canceled. Refresh to try again."
