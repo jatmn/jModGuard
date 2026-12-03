@@ -3288,10 +3288,35 @@ function ownsConfigRead(request, guildId) {
 const pendingLogChannelActions = new Map();
 const logChannelPolls = new Map();
 const authLossCleanups = new Set();
-let focusedLogStream = { guildId: null, enrollmentId: null, event: "all" };
+let quickRuleRequest = 0;
+
+function defaultWorkbenchView(guildId = null, enrollmentId = null) {
+  return {
+    guildId,
+    enrollmentId,
+    rules: { query: "", modeFilter: "all", selectedId: null },
+    commands: { query: "", category: "all", selectedName: null },
+    logs: { event: "all" },
+  };
+}
+
+let workbenchView = defaultWorkbenchView();
 
 function clearWorkbenchViewState() {
-  focusedLogStream = { guildId: null, enrollmentId: null, event: "all" };
+  workbenchView = defaultWorkbenchView();
+}
+
+function getWorkbenchView(guildId, enrollmentId) {
+  if (workbenchView.guildId !== guildId || workbenchView.enrollmentId !== enrollmentId) {
+    workbenchView = defaultWorkbenchView(guildId, enrollmentId);
+  }
+  return workbenchView;
+}
+
+function patchWorkbenchView(guildId, enrollmentId, section, patch) {
+  const current = getWorkbenchView(guildId, enrollmentId);
+  workbenchView = { ...current, [section]: { ...current[section], ...patch } };
+  return workbenchView[section];
 }
 
 const actionReconcileDelays = [1000, 1500, 2500, 5000, 10000, 20000, 40000, 80000, 120000, 150000];
@@ -4646,6 +4671,10 @@ async function quickSetRuleMode(record, targetMode) {
     editRule(record);
     return;
   }
+  const reqGuildId = state.guildId;
+  const reqEnrollmentId = state.config?.enrollment_id ?? null;
+  const reqId = ++quickRuleRequest;
+  const scope = reqGuildId === "0" ? "global" : "guild";
   const rule = ensureRuleLists(JSON.parse(JSON.stringify(record.effective)));
   if (!isCustomRuleId(record.rule_id) && spamRule(record.rule_id)) {
     if (targetMode === "off") {
@@ -4669,9 +4698,11 @@ async function quickSetRuleMode(record, targetMode) {
   }
   const payload = record.rule_id === ONBOARDING_TRAP_RULE
     ? { scope: "guild", data: rule, expected: record.effective }
-    : { scope: "guild", data: rule, clear_guild_override: false };
-  const saved = await api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", payload);
+    : { scope, data: rule, clear_guild_override: false };
+  const saved = await api(`/api/guilds/${reqGuildId}/rules/${record.rule_id}`, "PUT", payload);
+  if (reqId !== quickRuleRequest || state.guildId !== reqGuildId || (state.config?.enrollment_id ?? null) !== reqEnrollmentId) return;
   if (!applyConfigPatch(saved) && !(await loadConfig())) return;
+  if (reqId !== quickRuleRequest || state.guildId !== reqGuildId || (state.config?.enrollment_id ?? null) !== reqEnrollmentId) return;
   const labels = { off: "disabled", dry: "dry-run", on: "enforcing" };
   toast(`${record.name}: ${labels[targetMode]}`, "success");
   renderTab();
@@ -5379,6 +5410,12 @@ function formatRuleSummaryFor(record) {
   if (trigger) {
     const shown = {};
     for (const f of trigger.fields || []) shown[f.key] = String(rule.params?.[f.key] ?? f.fallback);
+    if (record.rule_id === "invite") {
+      const codes = Array.isArray(rule.params?.allowlist_codes)
+        ? rule.params.allowlist_codes.filter((code) => typeof code === "string")
+        : [];
+      shown.allowlist_codes = codes.join(", ");
+    }
     const outcome = ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule));
     return ruleSummaryText(trigger.phrase(shown), outcome, rule.enabled, rule.dry_run);
   }
@@ -5500,10 +5537,15 @@ function RuleWorkbenchInspector({ record }) {
           {
             className: "btn btn-sm btn-outline",
             onClick: async () => {
-              await reloadAfter(
-                () => api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "DELETE", { scope: "guild" }),
-                () => toast("Rule reset to global", "success"),
-              );
+              const reqGuildId = state.guildId;
+              const reqEnrollmentId = state.config?.enrollment_id ?? null;
+              const reqId = ++quickRuleRequest;
+              const saved = await api(`/api/guilds/${reqGuildId}/rules/${record.rule_id}`, "DELETE", { scope: "guild" });
+              if (reqId !== quickRuleRequest || state.guildId !== reqGuildId || (state.config?.enrollment_id ?? null) !== reqEnrollmentId) return;
+              if (!applyConfigPatch(saved) && !(await loadConfig())) return;
+              if (reqId !== quickRuleRequest || state.guildId !== reqGuildId || (state.config?.enrollment_id ?? null) !== reqEnrollmentId) return;
+              toast("Rule reset to global", "success");
+              renderTab();
             },
           },
           "Reset to global",
@@ -5524,7 +5566,16 @@ function RuleWorkbenchInspector({ record }) {
                   h(
                     "li",
                     { key: idx, className: "sf-wb-step" },
-                    h("span", null, h("strong", null, `Strike ${step.at ?? idx + 1}`), ` — ${step.action}`, step.duration_minutes ? ` (${step.duration_minutes}m)` : "", step.action === "ban" && step.purge_last_hour ? " (purge 1h)" : "", step.reason ? `: ${step.reason}` : ""),
+                    h(
+                      "span",
+                      null,
+                      h("strong", null, `Strike ${step.at ?? idx + 1}`),
+                      ` — ${step.action}`,
+                      step.duration_minutes ? ` (${step.duration_minutes}m)` : "",
+                      step.action === "ban" && step.purge_last_hour ? " (purge 1h)" : "",
+                      step.action === "ban" && step.delete_days ? ` (delete ${step.delete_days}d)` : "",
+                      step.reason ? `: ${step.reason}` : "",
+                    ),
                     h(Badge, { component: "span", className: `badge ${step.action === "ban" ? "badge-error" : step.action === "timeout" || step.action === "warn" ? "badge-warning" : ""}` }, step.action),
                   ),
                 ),
@@ -5571,11 +5622,32 @@ function RuleWorkbenchInspector({ record }) {
 }
 
 function tabRules() {
+  const guildId = state.guildId;
+  const enrollmentId = state.config?.enrollment_id ?? null;
   const rules = state.config.rules.filter((r) => r.rule_id !== "known_spam" &&
-    (state.guildId !== "0" || r.rule_id !== ONBOARDING_TRAP_RULE));
-  const [query, setQuery] = useState("");
-  const [modeFilter, setModeFilter] = useState("all");
-  const [selectedId, setSelectedId] = useState(() => rules[0]?.rule_id ?? null);
+    (guildId !== "0" || r.rule_id !== ONBOARDING_TRAP_RULE));
+  const initial = getWorkbenchView(guildId, enrollmentId).rules;
+  const [query, setQueryState] = useState(initial.query);
+  const [modeFilter, setModeFilterState] = useState(initial.modeFilter);
+  const [selectedId, setSelectedIdState] = useState(() => initial.selectedId ?? rules[0]?.rule_id ?? null);
+  useEffect(() => {
+    const saved = getWorkbenchView(guildId, enrollmentId).rules;
+    setQueryState(saved.query);
+    setModeFilterState(saved.modeFilter);
+    setSelectedIdState(saved.selectedId ?? rules[0]?.rule_id ?? null);
+  }, [guildId, enrollmentId]);
+  const setQuery = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "rules", { query: next });
+    setQueryState(next);
+  };
+  const setModeFilter = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "rules", { modeFilter: next });
+    setModeFilterState(next);
+  };
+  const setSelectedId = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "rules", { selectedId: next });
+    setSelectedIdState(next);
+  };
   const needle = query.trim().toLowerCase();
   const filtered = rules.filter((r) => {
     if (modeFilter !== "all" && quickRuleState(r) !== modeFilter) return false;
@@ -7672,6 +7744,20 @@ function CommandEnabledCell({ record, canManage }) {
   );
 }
 
+function summarizeCommandBehavior(def) {
+  const behavior = def?.behavior;
+  if (!behavior || typeof behavior !== "object") return "Default";
+  const kind = String(behavior.kind || "custom");
+  const params = behavior.params && typeof behavior.params === "object" ? behavior.params : {};
+  if (kind === "plan") {
+    const steps = Array.isArray(params.steps) ? params.steps : [];
+    if (!steps.length) return "plan (0 steps)";
+    return `plan (${steps.length}): ${steps.map((s) => s.type || "step").join(", ")}`;
+  }
+  const entries = Object.entries(canonicalValue(params)).filter(([, v]) => v != null && v !== "");
+  return entries.length ? `${kind} (${entries.map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")})` : kind;
+}
+
 function CommandWorkbenchInspector({ record, prefix, canManage }) {
   if (!record) return null;
   const eff = record.effective || {};
@@ -7691,6 +7777,7 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
     ["Aliases", baseline ? formatList(baseAliases) : "—", formatList(effAliases), baseline != null && !canonicalEqual(baseAliases, effAliases)],
     ["Role restrictions", baseline ? formatList(baseRoles) : "—", formatList(effRoles), baseline != null && !canonicalEqual(baseRoles, effRoles)],
     ["Role grants", baseline ? formatList(baseGrants) : "—", formatList(effGrants), baseline != null && !canonicalEqual(baseGrants, effGrants)],
+    ["Behavior", baseline ? summarizeCommandBehavior(baseline) : "—", summarizeCommandBehavior(eff), baseline != null && !canonicalEqual(baseline.behavior ?? null, eff.behavior ?? null)],
   ];
   const sourceBadge = hasOverride
     ? h(Badge, { component: "span", className: "badge" }, "server override")
@@ -7754,23 +7841,45 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
 }
 
 function tabCommands() {
+  const guildId = state.guildId;
+  const enrollmentId = state.config?.enrollment_id ?? null;
   const cmds = state.config.commands;
   const visibleCommands = cmds.filter((command) => !command.system_admin_only);
   const systemCommands = cmds.filter((command) => command.system_admin_only);
   const prefix = state.config.settings?.prefix || "!";
   const canManage = canManageServer() && !isPreview();
-  const [query, setQuery] = useState("");
-  const [category, setCategory] = useState("all");
-  const [selectedName, setSelectedName] = useState(() => visibleCommands[0]?.name ?? null);
   const categories = [...new Set(visibleCommands.map((c) => c.effective?.category).filter(Boolean))];
+  const initial = getWorkbenchView(guildId, enrollmentId).commands;
+  const [query, setQueryState] = useState(initial.query);
+  const [category, setCategoryState] = useState(() => (initial.category === "all" || categories.includes(initial.category) ? initial.category : "all"));
+  const [selectedName, setSelectedNameState] = useState(() => initial.selectedName ?? visibleCommands[0]?.name ?? null);
+  useEffect(() => {
+    const saved = getWorkbenchView(guildId, enrollmentId).commands;
+    setQueryState(saved.query);
+    setCategoryState(saved.category === "all" || categories.includes(saved.category) ? saved.category : "all");
+    setSelectedNameState(saved.selectedName ?? visibleCommands[0]?.name ?? null);
+  }, [guildId, enrollmentId]);
+  const setQuery = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "commands", { query: next });
+    setQueryState(next);
+  };
+  const setCategory = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "commands", { category: next });
+    setCategoryState(next);
+  };
+  const setSelectedName = (next) => {
+    patchWorkbenchView(guildId, enrollmentId, "commands", { selectedName: next });
+    setSelectedNameState(next);
+  };
+  const activeCategory = category === "all" || categories.includes(category) ? category : "all";
   const needle = query.trim().toLowerCase();
   const filtered = visibleCommands.filter((c) => {
     const d = c.effective;
-    if (category !== "all" && d.category !== category) return false;
+    if (activeCategory !== "all" && d.category !== activeCategory) return false;
     if (!needle) return true;
     return `${d.name} ${d.description || ""} ${d.category || ""} ${(d.aliases || []).join(" ")}`.toLowerCase().includes(needle);
   });
-  const selected = filtered.find((c) => c.name === selectedName) ?? filtered[0] ?? null;
+  const selected = filtered.length === 0 ? null : (filtered.find((c) => c.name === selectedName) ?? filtered[0]);
   return h(
     "div",
     {},
@@ -7813,7 +7922,7 @@ function tabCommands() {
           className: "select select-sm",
           "aria-label": "Filter commands by category",
           "data-no-draft": true,
-          value: category,
+          value: activeCategory,
           onChange: (event) => setCategory(event.target.value),
         },
         h("option", { value: "all" }, "All categories"),
@@ -9027,20 +9136,16 @@ function tabLogChannels() {
   const guildId = state.guildId;
   const enrollmentId = state.config?.enrollment_id ?? null;
   const channels = state.config.log_channels.filter((lc) => lc.event !== "system");
-  const [selectedEvent, setSelectedEventState] = useState(() => {
-    if (
-      focusedLogStream.guildId === guildId
-      && focusedLogStream.enrollmentId === enrollmentId
-      && (focusedLogStream.event === "all" || channels.some((lc) => lc.event === focusedLogStream.event))
-    ) {
-      return focusedLogStream.event;
-    }
-    return "all";
-  });
+  const resolveEvent = (saved) => (saved === "all" || channels.some((lc) => lc.event === saved) ? saved : "all");
+  const [selectedEvent, setSelectedEventState] = useState(() => resolveEvent(getWorkbenchView(guildId, enrollmentId).logs.event));
+  useEffect(() => {
+    setSelectedEventState(resolveEvent(getWorkbenchView(guildId, enrollmentId).logs.event));
+  }, [guildId, enrollmentId]);
   const setSelectedEvent = (event) => {
-    focusedLogStream = { guildId, enrollmentId, event };
+    patchWorkbenchView(guildId, enrollmentId, "logs", { event });
     setSelectedEventState(event);
   };
+  const activeEvent = resolveEvent(selectedEvent);
   useEffect(() => {
     const visibility = () => {
       pauseLogChannelPolls(document.visibilityState !== "visible");
@@ -9055,7 +9160,7 @@ function tabLogChannels() {
     };
   }, [guildId, enrollmentId]);
   const routedCount = channels.filter((lc) => lc.effective && String(lc.effective) !== "0").length;
-  const visible = selectedEvent === "all" ? channels : channels.filter((lc) => lc.event === selectedEvent);
+  const visible = activeEvent === "all" ? channels : channels.filter((lc) => lc.event === activeEvent);
   return h(
     "div",
     {},
@@ -9093,8 +9198,8 @@ function tabLogChannels() {
           ActionButton,
           {
             type: "button",
-            className: `sf-log-nav-btn${selectedEvent === "all" ? " sf-log-nav-active" : ""}`,
-            "aria-pressed": selectedEvent === "all" ? "true" : "false",
+            className: `sf-log-nav-btn${activeEvent === "all" ? " sf-log-nav-active" : ""}`,
+            "aria-pressed": activeEvent === "all" ? "true" : "false",
             onClick: () => setSelectedEvent("all"),
           },
           h("span", null, "All streams"),
@@ -9102,7 +9207,7 @@ function tabLogChannels() {
         ),
         ...channels.map((lc) => {
           const routed = lc.effective && String(lc.effective) !== "0";
-          const active = selectedEvent === lc.event;
+          const active = activeEvent === lc.event;
           return h(
             ActionButton,
             {

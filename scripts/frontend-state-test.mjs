@@ -16781,4 +16781,127 @@ test('Log Channels routing nav preserves focused stream across refreshes and res
 
   await fire(h.document.querySelectorAll('.sf-log-nav-btn')[0], 'click');
   assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'All streams restores full list');
+
+  // Switching to another guild resets focused stream cleanly.
+  await fire(h.document.querySelectorAll('.sf-log-nav-btn')[2], 'click');
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1);
+  h.app.state.guildId = h.app.state.guilds[1].id;
+  h.app.state.config = { ...h.app.state.config, enrollment_id: 'mem-log-2' };
+  h.app.renderTab();
+  await settle();
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'guild switch resets focused log stream');
+});
+
+test('Workbench preserves filters across same-server refreshes, resets across server switches, and renders ban delete_days, invite allowlist, command behavior diff, and global/fenced rule toggles', async () => {
+  const pendingSaves = [];
+  const h = harness((url, options) => {
+    if (options?.method === 'PUT') {
+      return new Promise((resolve) => pendingSaves.push({ url, body: JSON.parse(options.body), resolve }));
+    }
+    return Promise.resolve(response({}));
+  });
+  h.app.state.config = {
+    enrollment_id: 'mem-s1',
+    settings: { prefix: '!' },
+    rules: [
+      {
+        rule_id: 'invite',
+        name: 'Invite links',
+        description: 'Blocks Discord invites',
+        effective: { enabled: true, dry_run: false, params: { allowlist_codes: ['partner1'] }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 3, purge_last_hour: false, reason: 'Promo' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+        guild_override: null,
+        global: { enabled: true, dry_run: false, params: { allowlist_codes: ['partner1'] }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 3, purge_last_hour: false, reason: 'Promo' }] },
+      },
+    ],
+    commands: [
+      {
+        name: 'custom_welcome',
+        scope: 'guild',
+        builtin: false,
+        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
+        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
+        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
+        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
+      },
+    ],
+    log_channels: [],
+    badwords: [],
+  };
+
+  // Invite allowlist summary + ban delete_days preview + filter persistence across renderTab().
+  h.app.navigate('rules');
+  await settle();
+  const ruleInsp = h.document.querySelector('.sf-wb-inspector');
+  assert.match(ruleInsp.textContent, /isn't on the allowed list/, 'invite allowlist summary reflects allowlist_codes');
+  assert.match(ruleInsp.textContent, /delete 3d/, 'ban escalation preview renders delete_days');
+
+  const ruleSearch = h.document.querySelector('input[aria-label="Filter automod rules"]');
+  ruleSearch.value = 'invite';
+  await fire(ruleSearch, 'input');
+  h.app.renderTab();
+  await settle();
+  assert.equal(h.document.querySelector('input[aria-label="Filter automod rules"]').value, 'invite', 'rule filter persists across same-server refresh');
+
+  // Pending rule mode save ignores late response after switching servers.
+  const dryBtn = [...h.document.querySelectorAll('.sf-tri[aria-label="Invite links inspector mode"] button')].find((b) => b.textContent === 'Dry');
+  const savePromise = fire(dryBtn, 'click');
+  assert.equal(pendingSaves.length, 1);
+  assert.equal(pendingSaves[0].body.scope, 'guild');
+  // Switch server before the PUT resolves.
+  h.app.state.guildId = h.app.state.guilds[1].id;
+  h.app.state.config = {
+    enrollment_id: 'mem-s2',
+    settings: { prefix: '?' },
+    rules: [{ ...h.app.state.config.rules[0], effective: { ...h.app.state.config.rules[0].effective, dry_run: false } }],
+    commands: [],
+    log_channels: [],
+    badwords: [],
+  };
+  pendingSaves[0].resolve(response({ config_patch: { kind: 'rule', id: 'invite', scope: 'guild', value: { ...pendingSaves[0].body.data, dry_run: true } } }));
+  await savePromise;
+  await settle();
+  assert.equal(h.app.state.config.rules[0].effective.dry_run, false, 'late response from server A never patches server B');
+
+  // Server switch resets rule search filter.
+  h.app.renderTab();
+  await settle();
+  assert.equal(h.document.querySelector('input[aria-label="Filter automod rules"]').value, '', 'server switch resets rule filter');
+
+  // Global workspace (guildId === "0") sends scope: "global".
+  h.app.state.guildId = '0';
+  h.app.state.guilds.push({ id: '0', name: 'Global', access: 'manage' });
+  h.app.state.config = { ...h.app.state.config, enrollment_id: null };
+  h.app.navigate('rules');
+  await settle();
+  const globalDry = [...h.document.querySelectorAll('.sf-tri[aria-label="Invite links inspector mode"] button')].find((b) => b.textContent === 'Dry');
+  const globalSave = fire(globalDry, 'click');
+  assert.equal(pendingSaves.at(-1).body.scope, 'global', 'global workbench rule toggle targets global scope');
+  pendingSaves.at(-1).resolve(response({ config_patch: { kind: 'rule', id: 'invite', scope: 'global', value: pendingSaves.at(-1).body.data } }));
+  await globalSave;
+  await settle();
+
+  // Command diff includes behavior comparison.
+  h.app.state.guildId = h.app.state.guilds[0].id;
+  h.app.state.config = {
+    enrollment_id: 'mem-s1',
+    settings: { prefix: '!' },
+    rules: [],
+    commands: [
+      {
+        name: 'custom_welcome',
+        scope: 'guild',
+        builtin: false,
+        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
+        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
+        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
+        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
+      },
+    ],
+    log_channels: [],
+    badwords: [],
+  };
+  h.app.navigate('commands');
+  await settle();
+  const cmdRows = Object.fromEntries([...h.document.querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
+  assert.match(cmdRows.Behavior, /plan \(1\)[\s\S]*plan \(2\)[\s\S]*Override/, 'command behavior changes surface as Override');
 });
