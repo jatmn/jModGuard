@@ -143,7 +143,6 @@ clock	crates/bot/src/state.rs	state::tests::ban_observation_release_and_restart_
 clock	crates/bot/src/state.rs	state::tests::invalidated_observation_releases_without_fencing_new_membership_or_other_users	1	#666
 clock	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 sleep	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
-clock	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666
 sleep	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666
 clock	crates/bot/src/text_spam.rs	text_spam::tests::enforce_drops_a_match_invalidated_during_member_lookup	1	#666
 sleep	crates/bot/tests/launcher_revision.rs	guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart	1	#666

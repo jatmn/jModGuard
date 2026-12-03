@@ -1614,7 +1614,7 @@ sign_components_parallel() {
 
   for component in "${components[@]}"; do
     worker_dir="${parallel_dir}/${component}"
-    mkdir -p "$worker_dir"
+    mkdir -p "$worker_dir" "${worker_dir}/tuf-root"
     (
       trap - EXIT INT TERM
       PROMOTION_QUEUE=()
@@ -1625,6 +1625,7 @@ sign_components_parallel() {
         JMODGUARD_DEFER_PROMOTION_DIR="$worker_dir" \
         JMODGUARD_VERIFIED_SOURCE_SHA="$verified_source_sha" \
         JMODGUARD_SKIP_REDACT_TOKENS=1 \
+        TUF_ROOT="${worker_dir}/tuf-root" \
         publish_component "$component"
     ) >"${worker_dir}/stdout" 2>"${worker_dir}/stderr" &
     worker_pids["$component"]=$!

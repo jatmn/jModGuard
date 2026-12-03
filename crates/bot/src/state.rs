@@ -4100,7 +4100,7 @@ mod tests {
                     .entries
                     .get_mut(&(10, 55))
                     .unwrap()[0]
-                    .expires = tokio::time::Instant::now() + Duration::from_secs(6);
+                    .expires -= GATEWAY_MANUAL_BAN_AUDIT_TTL - Duration::from_secs(6);
             }
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();

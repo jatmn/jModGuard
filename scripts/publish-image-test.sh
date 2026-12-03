@@ -2369,6 +2369,8 @@ JS
   }
   sign_published_digest() {
     local component="$1"
+    [[ -n "${TUF_ROOT:-}" && -d "$TUF_ROOT" ]] || publish_fail "${component}: parallel signing requires isolated TUF_ROOT"
+    printf '%s\n' "$TUF_ROOT" >>"$trace_dir/tuf-roots"
     printf '%s\n' "$component" >"$barrier_dir/${component}.entered"
     # Release only once all three workers are simultaneously inside signing.
     local waited=0
@@ -2387,6 +2389,7 @@ JS
   )" || fail "parallel signing and promotion failed: $output"
   assert_eq "$(wc -l <"$trace_dir/signed")" 3
   assert_eq "$(sort -u "$trace_dir/docker-configs" | wc -l)" 4
+  assert_eq "$(sort -u "$trace_dir/tuf-roots" | wc -l)" 3
   expected_promotions="$(printf '%s\n' \
     "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-bot:${HEAD_SHA} ghcr.io/jatmn/jmodguard-bot@${MOCK_BUILD_DIGEST}" \
     "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-bot:latest ghcr.io/jatmn/jmodguard-bot@${MOCK_BUILD_DIGEST}" \

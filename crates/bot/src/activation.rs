@@ -962,7 +962,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unready_bot_does_not_connect_post_started_or_act() {
         let idle = Activation::new();
         assert!(
@@ -2006,7 +2006,7 @@ mod tests {
         ready.notify_all();
         started.unwrap();
         std::thread::sleep(
-            before.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
+            activation.authority_remaining().unwrap_or_default() + Duration::from_millis(100),
         );
         tokio::time::timeout(Duration::from_secs(5), renewal)
             .await
@@ -2107,7 +2107,7 @@ mod tests {
         assert_eq!(activation.moderation_depth(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_renewal_cuts_off_at_the_authority_deadline_and_a_late_success_stays_off() {
         let (path, db) = temp_db("renew-stall");
         let activation = Activation::new();
