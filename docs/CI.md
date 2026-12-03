@@ -111,7 +111,7 @@ not as a routine pre-push step. Preflight
 builds without debug info unless the caller sets `CARGO_PROFILE_DEV_DEBUG` or
 `CARGO_PROFILE_TEST_DEBUG`, matching the hosted jobs.
 
-The hosted Rust jobs install checksum-pinned cargo-nextest 0.9.152. Preflight uses
+The hosted Rust jobs (other than `rust-clippy`) install checksum-pinned cargo-nextest 0.9.152. Preflight uses
 it to run tests in parallel, in a separate process per test, without launching
 Cargo for every test. It runs two tests per available CPU, because the slow
 cases wait on timers and deadlines rather than the CPU; set

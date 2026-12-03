@@ -427,7 +427,10 @@ case "$*" in
       exit 1
     fi
     ;;
-  'update --workspace --locked'|'clippy --locked '*|'build --locked '*|\
+  'update --workspace --locked')
+    exit "${CI_PREFLIGHT_TEST_UPDATE_RC:-0}"
+    ;;
+  'clippy --locked '*|'build --locked '*|\
   'test --locked '*' --doc -- --list --format terse'|\
   'test --locked '*' --doc -- --list --ignored --format terse'|\
   'test --locked -p jmodguard-integration-tests --test dual_process_smoke --no-run')
@@ -476,6 +479,7 @@ echo 'ci-preflight test: unexpected npm invocation' >&2
 exit 9
 SH
 chmod +x "$no_npm_bin/npm"
+: >"$cargo_log"
 if ! (
   cd "$frontend_root"
   PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
@@ -485,10 +489,18 @@ if ! (
   cat "$fixture/no-npm.log" >&2
   fail 'api-no-default and bot-test must not require tools/webui npm build'
 fi
+grep -Eq '^cargo nextest run .* -p jmodguard-api --no-default-features --lib$' "$cargo_log" \
+  || fail 'no-npm run must execute api-no-default tests'
+grep -Fxq 'cargo build --locked -p jmodguard-api --no-default-features' "$cargo_log" \
+  || fail 'no-npm run must execute the no-default-features API binary build'
+grep -Eq '^cargo nextest run .* -p jmodguard-bot$' "$cargo_log" \
+  || fail 'no-npm run must execute bot-test'
 
-# supply-chain owns the single CI workspace lockfile verification.
-: >"$cargo_log"
-run_fixture_cargo_preflight 0 --only supply-chain || true
+# supply-chain owns the single CI workspace lockfile verification and must propagate failures.
+supply_chain_rc=0
+CI_PREFLIGHT_TEST_UPDATE_RC=73 run_fixture_cargo_preflight 0 --only supply-chain || supply_chain_rc=$?
+[ "$supply_chain_rc" -eq 73 ] \
+  || fail "supply-chain must propagate cargo update --workspace --locked exit 73, got $supply_chain_rc"
 grep -Fxq 'cargo update --workspace --locked' "$cargo_log" \
   || fail 'supply-chain must run cargo update --workspace --locked'
 
