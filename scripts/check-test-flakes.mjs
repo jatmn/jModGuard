@@ -29,6 +29,15 @@ const isAncestor = (ancestor, descendant) => {
     }
 };
 
+const mergeBase = (a, b) => {
+    try {
+        return git("merge-base", a, b).trim();
+    } catch (error) {
+        if (error.status !== 1 && error.status !== 128) throw error;
+        return undefined;
+    }
+};
+
 function baseRevision() {
     const head = rev("HEAD");
     const rawEventBase = process.env.JMODGUARD_DIFF_BASE;
@@ -49,11 +58,12 @@ function baseRevision() {
         const checkedOutMerge = head === process.env.GITHUB_SHA &&
             /^refs\/pull\/[1-9]\d*\/merge$/.test(process.env.GITHUB_REF ?? "");
         if (mainParent === base ||
-            checkedOutMerge && git("merge-base", base, mainParent).trim() === base) return mainParent;
+            checkedOutMerge && mergeBase(base, mainParent) === base) return mainParent;
     }
     if (base && eventBase && !/^0+$/.test(eventBase) &&
         process.env.GITHUB_EVENT_NAME !== "pull_request") return base;
-    if (base && base !== head) return git("merge-base", base, head).trim();
+    const common = base && base !== head ? mergeBase(base, head) : undefined;
+    if (common) return common;
     if (head && git("status", "--porcelain", "-z")) return head;
     return rev("HEAD^") || git("hash-object", "-t", "tree", "--stdin").trim();
 }

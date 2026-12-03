@@ -577,6 +577,90 @@ try {
     const badCtx = { ...context, inputs: { source_sha: releaseMeta, validated_sha: badBase } };
     assert.equal(matrix(badCtx).include.length, 11, `invalid validated_sha (${badBase}) must run all eleven lanes`);
   }
+
+  // An older pinned release checkout (predating JMODGUARD_REQUIRE_DESCENDANT)
+  // must receive an empty JMODGUARD_DIFF_BASE from ci.yml itself in both plan
+  // and checks so the older selector/preflight cannot narrow on a reverse diff.
+  const selectStepScript = stepScript(jobs.get("plan"), "Select affected jobs");
+  const checksStepScript = stepScript(jobs.get("checks"), "Run selected checks");
+  const legacyRepo = path.join(scratch, "legacy-repo");
+  fs.mkdirSync(legacyRepo);
+  const legacyGit = (...args) => run("git", args, { cwd: legacyRepo });
+  legacyGit("init", "-q", "-b", "main");
+  legacyGit("config", "user.name", "CI fixture");
+  legacyGit("config", "user.email", "ci@example.invalid");
+  legacyGit("config", "commit.gpgsign", "false");
+  fs.mkdirSync(path.join(legacyRepo, "scripts"), { recursive: true });
+  // Pre-#1148-style selector that ignores JMODGUARD_REQUIRE_DESCENDANT and only
+  // falls back to all lanes when JMODGUARD_DIFF_BASE is empty.
+  fs.writeFileSync(path.join(legacyRepo, "scripts/select-checks.sh"), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_BASE_RECORD"
+if [ -z "\${JMODGUARD_DIFF_BASE:-}" ]; then
+  echo '{"include":[{"lane":"all-11-fallback","groups":"all"}]}'
+else
+  echo '{"include":[{"lane":"narrowed-bug","groups":"contracts"}]}'
+fi
+`);
+  fs.writeFileSync(path.join(legacyRepo, "scripts/ci-preflight.sh"), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_PREFLIGHT_BASE_RECORD"
+`);
+  legacyGit("add", "."); legacyGit("commit", "-qm", "older release source");
+  const legacyOlder = legacyGit("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(legacyRepo, "README.md"), "newer main\n");
+  legacyGit("add", "."); legacyGit("commit", "-qm", "newer validated main");
+  const legacyNewer = legacyGit("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(legacyRepo, "CHANGELOG.md"), "descendant release\n");
+  legacyGit("add", "."); legacyGit("commit", "-qm", "descendant release");
+  const legacyDescendant = legacyGit("rev-parse", "HEAD");
+
+  for (const [label, pinned, expectedBase, expectedLane] of [
+    ["older ancestor release", legacyOlder, "", "all-11-fallback"],
+    ["descendant release", legacyDescendant, legacyNewer, "narrowed-bug"],
+  ]) {
+    legacyGit("checkout", "-q", "--detach", pinned);
+    const legacyCtx = {
+      ...context,
+      github: { ...context.github, sha: legacyNewer, event: { before: legacyOlder, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
+      inputs: { source_sha: pinned, validated_sha: legacyNewer },
+    };
+    const ghOutput = path.join(scratch, `out-${label.replace(/\s+/g, "-")}`);
+    const ghSummary = path.join(scratch, `sum-${label.replace(/\s+/g, "-")}`);
+    const planBaseFile = path.join(scratch, `plan-base-${label.replace(/\s+/g, "-")}`);
+    const checksBaseFile = path.join(scratch, `checks-base-${label.replace(/\s+/g, "-")}`);
+    fs.writeFileSync(ghOutput, "");
+    fs.writeFileSync(ghSummary, "");
+    run("bash", ["-euo", "pipefail", "-c", selectStepScript], {
+      cwd: legacyRepo,
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: ghOutput,
+        GITHUB_STEP_SUMMARY: ghSummary,
+        LEGACY_BASE_RECORD: planBaseFile,
+        JMODGUARD_DIFF_BASE: binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", legacyCtx),
+        JMODGUARD_DIFF_HEAD: binding(jobs.get("plan"), "JMODGUARD_DIFF_HEAD", legacyCtx),
+        JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", legacyCtx),
+      },
+    });
+    assert.equal(fs.readFileSync(planBaseFile, "utf8"), expectedBase, `plan step must enforce ancestry for ${label}`);
+    const outLine = fs.readFileSync(ghOutput, "utf8").trim();
+    const parsed = JSON.parse(outLine.replace(/^matrix=/, ""));
+    assert.equal(parsed.include[0].lane, expectedLane, `plan matrix mismatch for ${label}`);
+
+    run("bash", ["-euo", "pipefail", "-c", checksStepScript], {
+      cwd: legacyRepo,
+      env: {
+        ...process.env,
+        CHECK_GROUPS: "contracts",
+        LEGACY_PREFLIGHT_BASE_RECORD: checksBaseFile,
+        JMODGUARD_DIFF_BASE: binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", legacyCtx),
+        JMODGUARD_DIFF_HEAD: binding(jobs.get("checks"), "JMODGUARD_DIFF_HEAD", legacyCtx),
+        JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("checks"), "JMODGUARD_REQUIRE_DESCENDANT", legacyCtx),
+      },
+    });
+    assert.equal(fs.readFileSync(checksBaseFile, "utf8"), expectedBase, `checks step must enforce ancestry for ${label}`);
+  }
   context.inputs.source_sha = "";
   context.inputs.validated_sha = "";
   for (const source of ["", head]) {

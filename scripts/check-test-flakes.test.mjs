@@ -249,4 +249,21 @@ test("JMODGUARD_REQUIRE_DESCENDANT=1 accepts an ancestor base and falls back for
         },
     });
     assert.equal(missingBase.status, 0, missingBase.stderr);
+
+    // An orphan commit with no common ancestor with origin/main must fall back
+    // to HEAD^ / empty tree instead of crashing in git merge-base.
+    git("checkout", "-q", "--orphan", "unrelated-release");
+    write("src/service.rs", sample("1_000"));
+    asAuthor("add", "src/service.rs", "tools/test-flake-allowlist.tsv");
+    asAuthor("commit", "-qm", "orphan root");
+    const orphan = git("rev-parse", "HEAD");
+    const unrelated = run("contracts", {
+        env: {
+            GITHUB_EVENT_NAME: "push",
+            JMODGUARD_DIFF_BASE: newer,
+            JMODGUARD_DIFF_HEAD: orphan,
+            JMODGUARD_REQUIRE_DESCENDANT: "1",
+        },
+    });
+    assert.equal(unrelated.status, 0, unrelated.stderr);
 });

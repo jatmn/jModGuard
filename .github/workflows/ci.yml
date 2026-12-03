@@ -66,6 +66,14 @@ jobs:
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           JMODGUARD_REQUIRE_DESCENDANT: ${{ inputs.source_sha != '' && '1' || '0' }}
         run: |
+          if [ "$JMODGUARD_REQUIRE_DESCENDANT" = 1 ]; then
+            if ! [[ "$JMODGUARD_DIFF_BASE" =~ ^[0-9a-f]{40}$ && "$JMODGUARD_DIFF_HEAD" =~ ^[0-9a-f]{40}$ ]] \
+               || ! git cat-file -e "${JMODGUARD_DIFF_BASE}^{commit}" 2>/dev/null \
+               || ! git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null \
+               || ! git merge-base --is-ancestor "$JMODGUARD_DIFF_BASE" "$JMODGUARD_DIFF_HEAD" 2>/dev/null; then
+              JMODGUARD_DIFF_BASE=""
+            fi
+          fi
           matrix="$(bash scripts/select-checks.sh matrix)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           printf '### Selected checks\n\n    %s\n' "$matrix" >> "$GITHUB_STEP_SUMMARY"
@@ -144,6 +152,14 @@ jobs:
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           JMODGUARD_REQUIRE_DESCENDANT: ${{ inputs.source_sha != '' && '1' || '0' }}
         run: |
+          if [ "$JMODGUARD_REQUIRE_DESCENDANT" = 1 ]; then
+            if ! [[ "$JMODGUARD_DIFF_BASE" =~ ^[0-9a-f]{40}$ && "$JMODGUARD_DIFF_HEAD" =~ ^[0-9a-f]{40}$ ]] \
+               || ! git cat-file -e "${JMODGUARD_DIFF_BASE}^{commit}" 2>/dev/null \
+               || ! git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null \
+               || ! git merge-base --is-ancestor "$JMODGUARD_DIFF_BASE" "$JMODGUARD_DIFF_HEAD" 2>/dev/null; then
+              JMODGUARD_DIFF_BASE=""
+            fi
+          fi
           if [ "$CHECK_GROUPS" = remote-database ]; then
             bash scripts/ci-remote-database.sh
           else
