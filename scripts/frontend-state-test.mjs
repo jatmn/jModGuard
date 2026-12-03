@@ -14104,7 +14104,7 @@ test('Platform analytics shows every metric together with changes, names, icons 
   assert.equal(page.querySelector('.page-header-detail').textContent, 'All servers · last 30 days (UTC)');
   assert.equal(page.querySelector('[aria-label="Last 30 days"]').getAttribute('aria-pressed'), 'true');
   // No single-metric toggle, no old stat cards, no explanatory paragraph.
-  assert.equal(page.querySelector('.trend-picker'), null);
+  assert.equal(page.querySelector('[role="group"][aria-label="Trend metric"]'), null);
   assert.equal(page.querySelector('.stat'), null);
   assert.doesNotMatch(textOf(page), /Fleet-wide moderation and membership trends|Per-server rows show guild IDs/);
   assert.match(h.nodes.get('#platform-analytics-help').textContent, /previous period of the same length/);
