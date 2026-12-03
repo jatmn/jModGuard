@@ -61,7 +61,7 @@ assert.match(jobs.get("prepare-publication"), /release_sha: \$\{\{ steps\.prepar
 assert.match(publishBuild, /JMODGUARD_RELEASE_SHA: \$\{\{ needs\.prepare-publication\.outputs\.release_sha \}\}/);
 assert.match(publishPromote, /JMODGUARD_RELEASE_SHA: \$\{\{ needs\.prepare-publication\.outputs\.release_sha \}\}/);
 function stepScript(job, stepName) {
-  const block = job.match(new RegExp(`^      - name: ${stepName}\\n([\\s\\S]*?)(?=^      - |$(?![\\s\\S]))`, "m"))?.[1];
+  const block = job.match(new RegExp(`^(?:      - |        )name: ${stepName}\\n([\\s\\S]*?)(?=^      - |$(?![\\s\\S]))`, "m"))?.[1];
   assert.ok(block, "missing step: " + stepName);
   const body = block.match(/^        run: \|\n([\s\S]*)/m)?.[1];
   assert.ok(body, "missing run script: " + stepName);
