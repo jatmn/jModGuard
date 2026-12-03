@@ -5143,12 +5143,25 @@ test('a fragment-only preview stays read-only on the round trip through Administ
   assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
 });
 
-// Scrolls a tall workspace page, then records where the sticky rail and ribbon render.
-const sidebarLayoutProbe = `(async () => {
+// Scrolls a tall workspace page, then records where the pinned navigation and rail render.
+const workspaceNavigationLayoutProbe = `(async () => {
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#logout-btn'); i++) await new Promise(resolve => setTimeout(resolve, 50));
-  document.querySelector('#content').style.minHeight = '3000px';
-  scrollTo(0, 1200);
+  const element = async selector => {
+    for (let i = 0; i < 200; i++) {
+      const match = document.querySelector(selector);
+      if (match) return match;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Missing ' + selector);
+  };
+  await element('#logout-btn');
+  const preview = Boolean(document.querySelector('.preview-banner'));
+  const hub = await element(preview ? '#hub-nav [data-hub="records"]' : '#hub-nav [data-hub="config"]');
+  hub.click();
+  await element('.sf-sub-bar');
+  if (!preview) (await element('.sf-workbench')).style.minHeight = '1800px';
+  const content = document.querySelector('#content');
+  content.style.minHeight = '3000px';
   await frame();
   const box = selector => {
     const element = document.querySelector(selector);
@@ -5156,21 +5169,66 @@ const sidebarLayoutProbe = `(async () => {
     const { top, bottom } = element.getBoundingClientRect();
     return { top, bottom };
   };
+  const initial = { rail: box('.sidebar'), header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), content: box('#content') };
+  scrollTo(0, 1200);
+  await frame();
   const sidebar = document.querySelector('.sidebar');
   const railGuildTops = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')].map(el => Math.round(el.getBoundingClientRect().top));
   const result = { viewport: innerHeight, scrollY, position: getComputedStyle(sidebar).position,
-    ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
-    owner: box('#owner-tools'), footer: box('.sidebar-footer'),
-    railFleet: box('[data-rail-fleet]'),
+    initial, ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
+    header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), inspector: box('.sf-wb-inspector'),
     railGuildDir: getComputedStyle(document.querySelector('.sf-rail-guilds')).flexDirection,
     railGuildRows: new Set(railGuildTops).size };
   sidebar.scrollTop = sidebar.scrollHeight;
   await frame();
-  Object.assign(result, { reachedFleet: box('[data-rail-fleet]') });
+  result.reachedFleet = box('[data-rail-fleet]');
+  if (!preview && innerHeight >= 480) {
+    const picker = await element('#guild-select');
+    picker.click();
+    const list = await element('#guild-select-list');
+    await frame();
+    const listRect = list.getBoundingClientRect();
+    result.picker = box('#guild-select-list');
+    result.pickerOnTop = list.contains(document.elementFromPoint(listRect.left + 10, listRect.top + 10));
+    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await frame();
+    const last = list.lastElementChild.querySelector('[role="option"]').getBoundingClientRect();
+    result.pickerLastVisible = last.top >= listRect.top - 0.5 && last.bottom <= listRect.bottom + 0.5;
+    result.pickerPageScroll = scrollY;
+    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await frame();
+
+    const add = await element('.automod-rules .page-header-actions button');
+    add.click();
+    const dialog = await element('[role="dialog"]');
+    await frame();
+    result.dialogLabel = dialog.getAttribute('aria-label');
+    result.dialogOnTop = ['.sf-ribbon', '.sf-hub-bar', '.sf-sub-bar'].every(selector => {
+      const { left, width, top, height } = document.querySelector(selector).getBoundingClientRect();
+      const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+      return hit?.closest('.mantine-Modal-root');
+    });
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await frame();
+  }
+
+  document.querySelector('.skip-link').click();
+  await frame();
+  result.skipTarget = box('#content').top;
+  const heading = document.createElement('h2');
+  heading.id = 'navigation-layout-heading';
+  heading.style.marginTop = '1000px';
+  heading.textContent = 'More settings';
+  content.append(heading);
+  const link = document.createElement('a');
+  link.href = '#' + heading.id;
+  link.click();
+  await frame();
+  result.heading = box('#navigation-layout-heading');
   return JSON.stringify(result);
 })()`;
 
-test('desktop sidebar keeps its footer controls in view while a tall page scrolls', { timeout: 180000 }, async t => {
+test('workspace navigation and desktop rail stay in view while a tall page scrolls', { timeout: 180000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
     : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
   if (missing) {
@@ -5186,7 +5244,15 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
-  server = await serveBuiltApp(() => preview, Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` })));
+  const guilds = Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` }));
+  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      ...ANALYTICS_CONFIG,
+      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
+    });
+    return true;
+  });
   browser = await launchFirefox();
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
@@ -5194,30 +5260,205 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
   for (const [width, height, previewMode, shortScreen] of [
     [1280, 713, false, false], [1280, 480, false, false], [1280, 713, true, false], [1280, 480, true, false],
     [1280, 300, false, true], [1280, 300, true, true], [700, 713, false, false],
+    [390, 713, false, false], [390, 713, true, false],
+    [390, 480, false, false], [390, 480, true, false],
   ]) {
     preview = previewMode;
     const name = `${width}x${height}${previewMode ? ' preview' : ''}`;
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-    await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-    const { result } = await browser.send('script.evaluate', { expression: sidebarLayoutProbe, target: { context: browser.context }, awaitPromise: true });
-    const layout = JSON.parse(result.value);
+    await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/?layout=${width}-${height}-${previewMode}`, wait: 'complete' });
+    const evaluation = await browser.send('script.evaluate', { expression: workspaceNavigationLayoutProbe, target: { context: browser.context }, awaitPromise: true });
+    assert.equal(evaluation.type, 'success', `${name}: ${evaluation.exceptionDetails?.text}`);
+    const layout = JSON.parse(evaluation.result.value);
     assert.ok(layout.scrollY >= 1100, `${name}: the workspace page must scroll (got ${layout.scrollY})`);
+    const bannerBottom = layout.banner?.bottom ?? 0;
+    if (layout.banner) assert.equal(layout.banner.top, 0, `${name}: the preview banner stays at the top`);
+    within(layout.ribbon, bannerBottom, layout.viewport, `${name}: telemetry ribbon below banner`);
+    within(layout.header, layout.ribbon.bottom, layout.viewport, `${name}: hub bar below ribbon`);
+    within(layout.subBar, layout.header.bottom, layout.viewport, `${name}: tabs below hub bar`);
+    assert.ok(layout.initial.content.top >= layout.initial.subBar.bottom - 0.5, `${name}: initial content follows the navigation`);
+    assert.ok(layout.skipTarget >= layout.subBar.bottom - 0.5, `${name}: skip link exposes the start of the content`);
+    within(layout.heading, layout.subBar.bottom, layout.viewport, `${name}: in-page jump exposes the heading`);
+    if (!previewMode && width >= 961) {
+      assert.ok(layout.inspector && layout.inspector.top >= layout.subBar.bottom, `${name}: inspector starts below the tabs`);
+    }
+    if (!previewMode && height >= 480) {
+      within(layout.picker, layout.ribbon.bottom, layout.viewport, `${name}: picker opens within the viewport`);
+      assert.equal(layout.pickerOnTop, true, `${name}: picker options are pointer-accessible`);
+      assert.equal(layout.pickerLastVisible, true, `${name}: the keyboard can scroll to the last option`);
+      assert.equal(layout.pickerPageScroll, layout.scrollY, `${name}: navigating the picker leaves the page where it was`);
+      assert.equal(layout.dialogLabel, 'Configuration editor');
+      assert.equal(layout.dialogOnTop, true, `${name}: dialog blocks interaction with the navigation`);
+    }
     if (width <= 720) {
+      assert.ok(layout.initial.rail.bottom <= layout.initial.header.top + 0.5, `${name}: mobile rail is above the header at page start`);
       assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
       assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
       assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);
-    const bannerBottom = layout.banner ? layout.banner.bottom : 0;
-    if (layout.banner) assert.equal(layout.banner.top, 0, `${name}: the preview banner stays at the top`);
-    within(layout.ribbon, bannerBottom, layout.viewport, `${name}: telemetry ribbon below banner`);
     const railTop = layout.ribbon.bottom;
     within(layout.sidebar, railTop - 1, layout.viewport, `${name}: server rail below ribbon and inside viewport`);
     if (!previewMode && !shortScreen) {
       within(layout.reachedFleet, railTop - 1, layout.viewport, `${name}: fleet rail shortcut reachable`);
     }
   }
+});
+
+test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
+  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
+    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
+    return t.skip('Firefox or the built WebUI is unavailable');
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser, preview = false;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
+  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      ...ANALYTICS_CONFIG,
+      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
+    });
+    return true;
+  });
+  browser = await launchFirefox(24);
+  for (const [width, height, checkPicker, previewMode = false] of [
+    [320, 640, false], [844, 390, false], [780, 275, true], [720, 275, true, true],
+  ]) {
+    preview = previewMode;
+    await t.test(`${width}×${height}${preview ? ' preview' : ''}`, async () => {
+      await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
+      await browser.send('browsingContext.navigate', { context: browser.context,
+        url: `http://127.0.0.1:${server.address().port}/?stress=${width}`, wait: 'complete' });
+      const { type, result, exceptionDetails } = await browser.send('script.evaluate', {
+        target: { context: browser.context }, awaitPromise: true, expression: `(async () => {
+          const find = async selector => {
+            for (let i = 0; i < 180; i++) {
+              const node = document.querySelector(selector);
+              if (node) return node;
+              await new Promise(resolve => requestAnimationFrame(resolve));
+            }
+            throw new Error('Missing ' + selector);
+          };
+          const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const numericFont = parseFloat(getComputedStyle(document.documentElement).fontSize);
+          const hub = await find('[data-hub="${preview ? 'records' : 'config'}"]');
+          hub.click();
+          const content = await find('#content');
+          content.style.minHeight = '3000px';
+          await find('.sf-sub-bar');
+          if (${checkPicker}) {
+            const trigger = await find('#guild-select');
+            trigger.click();
+            const list = await find('#guild-select-list');
+            await frame();
+            const reachable = option => {
+              const rect = option.getBoundingClientRect();
+              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+              return option.contains(hit);
+            };
+            const first = list.firstElementChild.querySelector('[role="option"]');
+            const last = list.lastElementChild.querySelector('[role="option"]');
+            const firstOnOpen = reachable(first);
+            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+            await frame();
+            const bounds = list.getBoundingClientRect();
+            const lastBounds = last.getBoundingClientRect();
+            const fullOption = lastBounds.top >= bounds.top - 0.5 && lastBounds.bottom <= bounds.bottom + 0.5;
+            const lastAfterEnd = reachable(last);
+            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+            await frame();
+            return JSON.stringify({
+              numericFont, dropdown: bounds.toJSON(), viewport: innerHeight, fullOption,
+              firstOnOpen, lastAfterEnd, firstAfterHome: reachable(first),
+              above: list.hasAttribute('data-picker-above'),
+            });
+          }
+          const add = await find('.automod-rules .page-header-actions button');
+          scrollTo(0, 1200);
+          await frame();
+          add.scrollIntoView({ block: 'start' });
+          await frame();
+          const button = add.getBoundingClientRect();
+          const hit = document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2);
+          return JSON.stringify({ numericFont, button: button.toJSON(), viewport: innerHeight, reachable: add.contains(hit) });
+        })()`,
+      });
+      assert.equal(type, 'success', exceptionDetails?.text);
+      const layout = JSON.parse(result.value);
+      assert.equal(layout.numericFont, 24);
+      if (checkPicker) {
+        if (previewMode) assert.equal(layout.above, true, 'the preview picker opens above the trigger');
+        assert.ok(layout.fullOption && layout.dropdown.bottom <= layout.viewport + 0.5, JSON.stringify(layout));
+        assert.ok(layout.firstOnOpen && layout.lastAfterEnd && layout.firstAfterHome, JSON.stringify(layout));
+      } else {
+        assert.ok(layout.reachable, JSON.stringify(layout));
+      }
+    });
+  }
+  await t.test('wheel chaining preserves the open picker scroll position', async () => {
+    preview = false;
+    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 700 } });
+    await browser.send('browsingContext.navigate', { context: browser.context,
+      url: `http://127.0.0.1:${server.address().port}/?stress=wheel`, wait: 'complete' });
+    const evaluate = async expression => {
+      const evaluation = await browser.send('script.evaluate', {
+        target: { context: browser.context }, awaitPromise: true, expression,
+      });
+      assert.equal(evaluation.type, 'success', evaluation.exceptionDetails?.text);
+      return JSON.parse(evaluation.result.value);
+    };
+    const pickerState = (condition) => evaluate(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      for (let i = 0; i < 180; i++) {
+        const list = document.querySelector('#guild-select-list');
+        if (list && !list.hidden && (${condition})) {
+          await frame();
+          const { top, left, width, height } = list.getBoundingClientRect();
+          return JSON.stringify({ top, left, width, height, page: scrollY, scroll: list.scrollTop,
+            end: list.scrollHeight - list.clientHeight, active: list.getAttribute('aria-activedescendant') });
+        }
+        await frame();
+      }
+      throw new Error('picker scroll condition not reached');
+    })()`);
+    await evaluate(`(async () => {
+      for (let i = 0; i < 180; i++) {
+        const button = document.querySelector('#guild-select');
+        if (button && document.querySelector('.sf-sub-bar')) {
+          document.querySelector('#content').style.minHeight = '3000px';
+          scrollTo(0, 600);
+          button.click();
+          return JSON.stringify(true);
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      throw new Error('picker trigger not ready');
+    })()`);
+    const start = await pickerState('scrollY >= 590');
+    const wheel = deltaY => browser.send('input.performActions', { context: browser.context, actions: [{
+      type: 'wheel', id: 'server-picker-wheel',
+      actions: [{ type: 'scroll', x: Math.round(start.left + start.width / 2),
+        y: Math.round(start.top + start.height / 2), deltaX: 0, deltaY }],
+    }] });
+    assert.ok(start.end > 0, 'the list must overflow');
+    await wheel(Math.ceil(start.end));
+    const end = await pickerState('list.scrollTop >= list.scrollHeight - list.clientHeight - 1');
+    assert.equal(end.page, start.page, 'the first wheel gesture scrolls the list');
+    await wheel(200);
+    const chained = await pickerState(`scrollY > ${end.page}`);
+    assert.equal(chained.top, end.top, 'the sticky picker stays in place when the page scrolls');
+    assert.equal(chained.height, end.height, 'chaining does not resize the picker');
+    assert.equal(chained.active, end.active, 'wheel gestures do not change the keyboard-active option');
+    assert.equal(chained.scroll, end.scroll, 'document scrolling preserves the user’s position in the list');
+  });
 });
 
 // Measures the dashboard and the compact control sizes in the real layout engine (#590).

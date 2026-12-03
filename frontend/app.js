@@ -217,6 +217,18 @@ function ServerEnrollmentMarker({ status, id }) {
   );
 }
 
+function revealActivePickerOption(list) {
+  const activeId = list.getAttribute("aria-activedescendant");
+  const option = activeId && list.ownerDocument.getElementById(activeId);
+  if (!option) return;
+  // Scroll the list itself so moving through options leaves the page in place.
+  const listTop = list.getBoundingClientRect().top + list.clientTop;
+  const listBottom = listTop + list.clientHeight;
+  const { top, bottom } = option.getBoundingClientRect();
+  if (top < listTop) list.scrollTop += top - listTop;
+  else if (bottom > listBottom) list.scrollTop += bottom - listBottom;
+}
+
 // Native <option> elements cannot show images, so the sidebar switcher is a
 // small listbox: focus moves to the open list, which tracks the active option
 // with aria-activedescendant. It makes no requests; choosing a different server
@@ -235,9 +247,49 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   useEffect(() => {
     if (disabled && open) setOpen(false);
   }, [disabled, open]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const picker = pickerRef.current;
+    const list = listRef.current;
+    const viewport = picker.ownerDocument.documentElement;
+    let listHeight = 0;
+    const measure = () => {
+      const { top, bottom } = picker.getBoundingClientRect();
+      // The popup has a four-pixel gap from the trigger and the viewport edge.
+      const below = (viewport.clientHeight || window.innerHeight) - bottom - 8;
+      const above = top - 8;
+      const first = list.firstElementChild;
+      const borderAndPadding = 10;
+      const optionHeight = (first?.getBoundingClientRect().height ?? 0) + borderAndPadding;
+      const placeAbove = below < optionHeight && above > below;
+      list.toggleAttribute("data-picker-above", placeAbove);
+      list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
+      const height = list.clientHeight;
+      // Scrolling the page can remeasure a sticky list without moving its scrollport.
+      if (height < listHeight) revealActivePickerOption(list);
+      listHeight = height;
+    };
+    measure();
+    const observer = window.ResizeObserver && new window.ResizeObserver(measure);
+    const workspace = picker.closest("#main-view");
+    // Wrapping in nearby rows can move the picker without resizing its own box.
+    for (const node of [
+      picker, picker.closest(".sf-hub-bar"), workspace?.querySelector(".sf-ribbon"),
+      workspace?.querySelector(".sf-rail"), picker.ownerDocument.getElementById("preview-banner"),
+    ]) {
+      if (node) observer?.observe(node, { box: "border-box" });
+    }
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure);
+    };
+  }, [open]);
   useEffect(() => {
     if (!open) return undefined;
-    listRef.current.focus();
+    listRef.current.focus({ preventScroll: true });
     const outside = (event) => {
       if (!pickerRef.current?.contains(event.target)) setOpen(false);
     };
@@ -245,7 +297,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     return () => document.removeEventListener("mousedown", outside);
   }, [open]);
   useEffect(() => {
-    if (open && guilds[active]) document.getElementById(optionId(guilds[active]))?.scrollIntoView?.({ block: "nearest" });
+    if (open) revealActivePickerOption(listRef.current);
   }, [open, active]);
   const show = () => {
     setActive(Math.max(selectedIndex, 0));
@@ -253,7 +305,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   };
   const close = (refocus) => {
     setOpen(false);
-    if (refocus) triggerRef.current?.focus();
+    if (refocus) triggerRef.current?.focus({ preventScroll: true });
   };
   const choose = (index) => {
     close(true);
@@ -2695,7 +2747,7 @@ function workspaceRoleBadge() {
   return null;
 }
 
-function TelemetryRibbon({ display }) {
+function TelemetryRibbon({ display, ribbonRef }) {
   const cfg = display.config;
   const rules = (cfg?.rules ?? []).filter((r) => r.rule_id !== "known_spam");
   const rulesOn = rules.filter((r) => quickRuleState(r) === "on").length;
@@ -2706,7 +2758,7 @@ function TelemetryRibbon({ display }) {
   const prefix = cfg?.settings?.prefix;
   return h(
     "div",
-    { className: "sf-ribbon", role: "region", "aria-label": "Workspace telemetry" },
+    { ref: ribbonRef, className: "sf-ribbon", role: "region", "aria-label": "Workspace telemetry" },
     h(
       "span",
       { className: "sf-ribbon-brand" },
@@ -2759,6 +2811,53 @@ function App() {
   return h(WebuiTheme, { scheme: appearance.scheme }, h(Workspace, { appearance }));
 }
 
+function useWorkspaceNavOffsets(view, preview, showSubBar) {
+  const main = useRef(null);
+  const banner = useRef(null);
+  const ribbon = useRef(null);
+  const header = useRef(null);
+  const subBar = useRef(null);
+  useLayoutEffect(() => {
+    const workspace = main.current;
+    if (!workspace) return;
+    const viewport = workspace.ownerDocument.documentElement;
+    const rows = [banner.current, ribbon.current, header.current, subBar.current];
+    const measure = () => {
+      const height = viewport.clientHeight || window.innerHeight;
+      // Reserve room to scroll and interact with content even when the bars wrap.
+      const limit = height - Math.min(height / 4, 96);
+      let bottom = rows[0]?.getBoundingClientRect().height ?? 0;
+      const pin = (row, eligible = true) => {
+        if (!row) return false;
+        const next = bottom + row.getBoundingClientRect().height;
+        const fits = eligible && next <= limit;
+        row.toggleAttribute("data-nav-scrolls", !fits);
+        if (fits) bottom = next;
+        return fits;
+      };
+      workspace.style.setProperty("--sf-preview-bottom", `${bottom}px`);
+      pin(rows[1]);
+      workspace.style.setProperty("--sf-ribbon-bottom", `${bottom}px`);
+      const headerPinned = pin(rows[2]);
+      workspace.style.setProperty("--sf-hub-bottom", `${bottom}px`);
+      pin(rows[3], headerPinned);
+      viewport.style.setProperty("--sf-nav-bottom", `${bottom}px`);
+    };
+    measure();
+    const observer = window.ResizeObserver && new window.ResizeObserver(measure);
+    for (const row of rows) {
+      if (row) observer?.observe(row, { box: "border-box" });
+    }
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      viewport.style.removeProperty("--sf-nav-bottom");
+    };
+  }, [view, preview, showSubBar]);
+  return { main, banner, ribbon, header, subBar };
+}
+
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
 
@@ -2805,21 +2904,23 @@ function Workspace({ appearance }) {
   const activeHub = hubs.find((hub) => hub.id === activeHubId);
   const fleetHub = hubs.find((hub) => hub.id === "fleet");
   const roleBadge = workspaceRoleBadge();
-  const showSubBar = activeHub && activeHub.items.length > 1;
+  const showSubBar = (activeHub?.items.length ?? 0) > 1;
+  const preview = isPreview();
+  const navigationRefs = useWorkspaceNavOffsets(display.view, preview, showSubBar);
   return h(
     BusyContext.Provider,
     { value: (display.activity === "busy") },
-    isPreview() &&
+    preview &&
       h(
         Box,
-        { component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
+        { ref: navigationRefs.banner, component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
         "Preview — changes disabled",
       ),
     display.view === "main-view"
       ? h(
           "div",
-          { id: "main-view" },
-          h(TelemetryRibbon, { display }),
+          { ref: navigationRefs.main, id: "main-view" },
+          h(TelemetryRibbon, { display, ribbonRef: navigationRefs.ribbon }),
           h(
             "div",
             { className: "sf-body" },
@@ -2877,7 +2978,7 @@ function Workspace({ appearance }) {
               { className: "workspace" },
               h(
                 "header",
-                { className: "navbar bg-base-100 workspace-header sf-hub-bar" },
+                { ref: navigationRefs.header, className: "navbar bg-base-100 workspace-header sf-hub-bar" },
                 h(
                   "div",
                   { className: "sf-hub-left" },
@@ -2947,7 +3048,7 @@ function Workspace({ appearance }) {
               ),
               showSubBar && h(
                 "nav",
-                { className: "sf-sub-bar", "aria-label": "Workspace navigation" },
+                { ref: navigationRefs.subBar, className: "sf-sub-bar", "aria-label": "Workspace navigation" },
                 h(
                   "ul",
                   { id: "tabs", className: "menu sf-sub-tabs" },

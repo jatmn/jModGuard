@@ -32,6 +32,7 @@
   --welcome-glow: #244a76;
 }
 * { box-sizing: border-box; }
+html { scroll-padding-block-start: var(--sf-nav-bottom, 0px); }
 html, body { margin: 0; min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
 body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size); line-height: 1.5; }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
@@ -51,7 +52,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 
 #main-view { display: flex; flex-direction: column; min-height: 100dvh; width: 100%; }
 .sf-body { display: flex; align-items: stretch; flex: 1; min-height: 0; width: 100%; }
-.sidebar { border-right: 1px solid var(--shell-border); position: relative; width: 58px; flex: 0 0 58px; min-height: calc(100dvh - var(--sf-ribbon-h, 2rem)); background: var(--sidebar); color: var(--side-text); padding: 10px 6px; display: flex; flex-direction: column; align-items: center; gap: 8px; overflow: visible; }
+.sidebar { border-right: 1px solid var(--shell-border); position: relative; width: 58px; flex: 0 0 58px; min-height: 0; background: var(--sidebar); color: var(--side-text); padding: 10px 6px; display: flex; flex-direction: column; align-items: center; gap: 8px; overflow: visible; }
 .brand { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 16px; font-weight: 750; letter-spacing: -.6px; padding: 0; }
 .brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; flex-shrink: 0; background: var(--selected); color: var(--selected-text); border: 1px solid var(--side-border); border-radius: 10px; font-size: 14px; font-weight: 800; letter-spacing: -1px; }
 .brand small { display: block; color: var(--side-muted); font-size: 8px; font-weight: 600; letter-spacing: 1.6px; }
@@ -104,7 +105,8 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .server-picker-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .server-icon { flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%; object-fit: cover; }
 .server-icon-letter { display: inline-flex; align-items: center; justify-content: center; background: var(--selected); color: var(--selected-text); font-size: 11px; font-weight: 700; line-height: 1; }
-.server-picker-list { position: absolute; z-index: 40; inset-inline: 0; min-width: 14rem; width: auto; flex-wrap: nowrap; max-height: min(20rem, 60dvh); overflow-y: auto; overflow-x: hidden; margin-top: 4px; padding: 4px; background: var(--panel); color: var(--text); border: 1px solid var(--shell-border); border-radius: var(--radius-box); box-shadow: 0 8px 22px #00000038; }
+.server-picker-list { position: absolute; top: 100%; z-index: 40; inset-inline: 0; min-width: 14rem; width: auto; flex-wrap: nowrap; max-height: min(20rem, 60dvh, var(--picker-space, 60dvh)); overflow-y: auto; overflow-x: hidden; margin-top: 4px; padding: 4px; background: var(--panel); color: var(--text); border: 1px solid var(--shell-border); border-radius: var(--radius-box); box-shadow: 0 8px 22px #00000038; }
+.server-picker-list[data-picker-above] { top: auto; bottom: 100%; margin-top: 0; margin-bottom: 4px; }
 .server-picker-list:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .server-picker-list > li { flex-wrap: nowrap; min-width: 0; max-width: 100%; }
 .server-picker-list [role=option] { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 100%; min-width: 0; min-height: var(--target-min); }
@@ -143,12 +145,8 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .owner-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0; }
 /* Desktop: pin the server rail to the viewport below the sticky telemetry ribbon (and preview banner). */
 @media (min-width: 721px) {
-  :root { --preview-banner-height: 3rem; --sf-ribbon-h: 2.125rem; }
-  .sf-ribbon { position: sticky; top: 0; z-index: 45; min-height: var(--sf-ribbon-h); }
-  .preview-banner + #main-view .sf-ribbon { top: var(--preview-banner-height); }
-  .sidebar { position: sticky; top: var(--sf-ribbon-h); height: calc(100dvh - var(--sf-ribbon-h)); min-height: 0; align-self: flex-start; overflow-y: auto; }
-  .preview-banner { height: var(--preview-banner-height); }
-  .preview-banner + #main-view .sidebar { top: calc(var(--preview-banner-height) + var(--sf-ribbon-h)); height: calc(100dvh - var(--preview-banner-height) - var(--sf-ribbon-h)); }
+  .sidebar { position: sticky; top: var(--sf-ribbon-bottom, 0px); height: calc(100dvh - var(--sf-ribbon-bottom, 0px)); align-self: flex-start; overflow-y: auto; }
+  .preview-banner { min-height: 3rem; }
 }
 
 @media (max-width: 1050px) {
@@ -766,6 +764,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
    Uses the shared Navy Dark and Ice-Blue Light tokens directly.
    ========================================================================== */
 .sf-ribbon {
+  position: sticky;
+  top: var(--sf-preview-bottom, 0px);
+  z-index: 45;
+  min-height: 2.125rem;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -828,6 +830,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-srv-dot-pending { background: var(--warn); }
 
 /* Workspace Hub Header & Contextual Sub-Bar */
+.sf-hub-bar { position: sticky; top: var(--sf-ribbon-bottom, 0px); z-index: 44; }
+/* An upward picker can overlap the ribbon and preview banner. */
+.sf-hub-bar:has(.server-picker-list[data-picker-above]:not([hidden])) { z-index: 51; }
+:is(.sf-ribbon, .sf-hub-bar, .sf-sub-bar)[data-nav-scrolls] { position: relative; top: auto; }
 .sf-hub-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
 .sf-hub-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .sf-hub-pill {
@@ -850,6 +856,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-utility { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
 
 .sf-sub-bar {
+  position: sticky;
+  top: var(--sf-hub-bottom, 0px);
+  z-index: 43;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -964,6 +973,19 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sf-rail-bottom { flex-direction: row; width: auto; margin-top: 0; margin-inline-start: auto; padding-top: 0; padding-inline-start: 6px; border-top: 0; border-inline-start: 1px solid var(--side-border); }
 }
 
+
+/* Keep room for the page when sticky controls would wrap on short phones. */
+@media (max-width: 720px) and (max-height: 36rem) {
+  :is(.sf-ribbon, .sf-hub-pills, .sf-utility) {
+    max-width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+  :is(.sf-ribbon, .sf-hub-pills, .sf-utility) > * { flex-shrink: 0; }
+  .sf-utility :is(.owner-tools, .sidebar-footer) { flex-wrap: nowrap; }
+  .sf-utility :is(#user-chip, #logout-btn) { white-space: nowrap; }
+}
+
 /* Sentinel Fleet Configuration Workbench (PR 2): master-detail split, Global vs. Server diff */
 .sf-wb-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .sf-wb-search { flex: 1 1 14rem; min-width: 0; }
@@ -972,7 +994,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-wb-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .sf-wb-inspector { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; min-width: 0; }
 @media (min-width: 961px) {
-  .sf-wb-inspector { position: sticky; top: calc(var(--sf-ribbon-h, 2.125rem) + 12px); }
+  .sf-wb-inspector { position: sticky; top: calc(var(--sf-nav-bottom, 0px) + 12px); }
 }
 .rule-list-card.sf-wb-selected { border-color: var(--accent) !important; background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }
 .sf-wb-clickable { cursor: pointer; }
