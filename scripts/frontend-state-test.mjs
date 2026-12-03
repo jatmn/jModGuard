@@ -1606,6 +1606,26 @@ test('sign-in restores a non-list workspace link using the authorized guild', as
   assert.equal(linked.session.size, 0);
 });
 
+test('account-wide approvals restore with a selected unenrolled server', () => {
+  const before = harness(async () => response({ requests: [] }));
+  const { me, guilds } = before.app.state;
+  const selected = guilds[1];
+  selected.enrolled = false;
+  Object.assign(me, { is_system_admin: true, can_enroll_server: true });
+  before.location.search = `?tab=server-enrollment&guild=${selected.id}`;
+  before.app.restoreWorkspace();
+  assert.equal(before.app.state.tab, 'server-enrollment');
+  before.app.navigate('server-approvals');
+  assert.equal(new URLSearchParams(before.location.search).get('guild'), selected.id);
+
+  const restored = harness(async () => response({ requests: [] }));
+  Object.assign(restored.app.state, { me, guilds });
+  restored.location.search = before.location.search;
+  restored.app.restoreWorkspace();
+  assert.equal(restored.app.state.tab, 'server-approvals');
+  assert.equal(restored.app.state.guildId, selected.id);
+});
+
 test('cases is a valid navigation and restored workspace tab', () => {
   const first = harness();
   first.app.state.config = null;
@@ -4991,6 +5011,18 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await click('[data-hub="records"]');
   await click('[data-tab="cases"]');
   await wait(search, 'Cases loads list filters');
+  const size = '[...document.querySelectorAll("#content label")].find(label => label.firstChild?.textContent === "Rows per page")?.control';
+  await wait(`(${size})?.value === '50'`, 'the first server starts at 50 rows');
+  await click('[aria-label="Second server"]');
+  await wait(`${query('guild')} === '${guilds[1].id}' && (${size})?.value === '50'`, 'the second server starts at the default');
+  await read(`const select = ${size}; select.value = '100'; select.dispatchEvent(new Event('change', { bubbles: true }));`);
+  await wait(`${query('page_size')} === '100'`, 'changing the second server size updates the URL');
+  await read('history.back()');
+  await wait(`${query('guild')} === '${guilds[0].id}' && (${size})?.value === '50'`, 'Back restores the first server size');
+  await read('history.forward()');
+  await wait(`${query('guild')} === '${guilds[1].id}' && (${size})?.value === '100'`, 'Forward restores the second server size');
+  await read('history.back()');
+  await wait(`${query('guild')} === '${guilds[0].id}' && (${size})?.value === '50'`, 'the first server keeps 50 rows');
   await read(`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(${search}, 'lookup');
     ${search}.dispatchEvent(new Event('input', { bubbles: true }))`);
   await wait(`${query('q')} === 'lookup'`, 'the Cases filter updates the current URL');

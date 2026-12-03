@@ -19,7 +19,7 @@ import {
   sumSeries,
 } from "./charts.js";
 import {
-  caseListQuery, filteredListQuery, flushPendingListSearch, listLinkKeys, ListControls, ListEmptyRow, ListLoadProgress,
+  caseListQuery, filteredListQuery, flushPendingListSearch, listLinkKeys, listPageSize, ListControls, ListEmptyRow, ListLoadProgress,
   ListSortHeading, listLoadProgress, readListLocation, readListPage, SEARCH_DELAY_MS, useListControls, workspaceHref,
 } from "./list-controls.js";
 import { ACTION_ICONS, DASHBOARD_ICONS, Icon, NAV_ICONS } from "./icons.js";
@@ -3403,7 +3403,7 @@ function workspaceQueryAfterLogin() {
     window.sessionStorage.removeItem(savedWorkspaceLocation);
     if (readWorkspaceLink(query).tab) return query;
     const { tab, guild } = readWorkspaceLink(remembered);
-    if (!tab || (guild && !state.guilds.some((entry) => entry.id === guild))) return query;
+    if (!tab || (isGuildTab(tab) && guild && !state.guilds.some((entry) => entry.id === guild))) return query;
     const config = WORKSPACE_LISTS.get(tab);
     const keys = config ? listLinkKeys(config) : ["tab", "guild"];
     for (const key of keys) {
@@ -3416,13 +3416,14 @@ function workspaceQueryAfterLogin() {
 function selectWorkspaceLink(query, saved = {}, enrollmentSelection) {
   const { tab, guild, caseId } = readWorkspaceLink(query);
   const available = state.guilds.filter((entry) => entry.enrolled !== false);
-  const linkedGuilds = tab === "server-enrollment" ? state.guilds : available;
+  const guildTab = isGuildTab(tab);
+  const linkedGuilds = guildTab ? available : state.guilds;
   const linkedGuild = tab && linkedGuilds.find((entry) => entry.id === guild);
   const retainedEnrollment = state.guilds.find((entry) => entry.id === enrollmentSelection);
   const savedGuilds = saved.tab === "server-enrollment" ? state.guilds : available;
   state.guildId = linkedGuild?.id || retainedEnrollment?.id ||
     savedGuilds.find((entry) => entry.id === saved.guildId)?.id || available[0]?.id || null;
-  state.tab = workspaceTab(tab ? (guild && !linkedGuild ? null : tab)
+  state.tab = workspaceTab(tab ? (guildTab && guild && !linkedGuild ? null : tab)
     : retainedEnrollment ? "server-enrollment" : saved.tab);
   pendingCase = linkedGuild && state.tab === "cases" && caseId ? { guildId: guild, caseId } : null;
 }
@@ -3438,13 +3439,15 @@ function workspaceQuery(destination = null, query = new URLSearchParams(location
   query.delete("guild");
   query.delete("case");
   if (state.tab) {
-    const isList = WORKSPACE_LISTS.has(state.tab);
-    query.set(isList ? "list" : "tab", state.tab);
+    const config = WORKSPACE_LISTS.get(state.tab);
+    query.set(config ? "list" : "tab", state.tab);
     if (state.guildId) query.set("guild", state.guildId);
-    if (isList && list === state.tab && guild === state.guildId && caseId) query.set("case", caseId);
+    if (config && list === state.tab && guild === state.guildId && caseId) query.set("case", caseId);
     if (destination && destination.get("list") === state.tab && destination.get("guild") === state.guildId) {
       for (const [key, value] of destination) query.set(key, value);
     }
+    // Preserve each entry’s page size even after another server changes the preference.
+    if (config && state.guildId) query.set("page_size", listPageSize(config, query.get("page_size")));
   }
   return query;
 }

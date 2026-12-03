@@ -66,7 +66,7 @@ export function filteredListQuery(config, guildId, filters) {
     filters: { ...emptyFilters(config), ...filters },
     sort: config.defaultSort,
     dir: config.defaultDir,
-    pageSize: preferredPageSize(config),
+    pageSize: listPageSize(config),
   }, new URLSearchParams());
 }
 
@@ -78,7 +78,8 @@ function pageSizePreference(config) {
   return `jmodguard.list-page-size.${config.list}`;
 }
 
-function preferredPageSize(config) {
+export function listPageSize(config, requested) {
+  if (PAGE_SIZES.includes(requested)) return requested;
   try {
     const stored = window.localStorage.getItem(pageSizePreference(config));
     if (PAGE_SIZES.includes(stored)) return stored;
@@ -89,8 +90,10 @@ function preferredPageSize(config) {
 function readView(config, guildId) {
   const query = new URLSearchParams(location.search);
   const filters = emptyFilters(config);
-  const initial = { filters, sort: config.defaultSort, dir: config.defaultDir, pageSize: preferredPageSize(config) };
-  if (query.get("list") !== config.list || query.get("guild") !== guildId) return initial;
+  const linked = query.get("list") === config.list && query.get("guild") === guildId;
+  const pageSize = listPageSize(config, linked ? query.get("page_size") : null);
+  const initial = { filters, sort: config.defaultSort, dir: config.defaultDir, pageSize };
+  if (!linked) return initial;
   for (const key of filterKeys(config)) filters[key] = query.get(key) || "";
   for (const [legacy, key] of Object.entries(config.legacyFilters ?? {})) {
     filters[key] ||= query.get(legacy) || "";
@@ -102,12 +105,11 @@ function readView(config, guildId) {
   }
   const sort = query.get("sort");
   const dir = query.get("dir");
-  const pageSize = query.get("page_size");
   return {
     filters,
     sort: config.columns.some((column) => column.key === sort) ? sort : initial.sort,
     dir: dir === "asc" || dir === "desc" ? dir : initial.dir,
-    pageSize: PAGE_SIZES.includes(pageSize) ? pageSize : initial.pageSize,
+    pageSize,
   };
 }
 
