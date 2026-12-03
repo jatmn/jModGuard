@@ -103,7 +103,6 @@ pub fn compact_normalized(input: &str) -> String {
 
 /// Checks a message against a compiled pattern, testing the raw text, the
 /// normalized form, and the compacted (space-stripped) form.
-#[allow(dead_code)]
 pub fn matches_badword(raw: &str, normalized: &str, pattern: &regex::Regex) -> bool {
     pattern.is_match(raw)
         || pattern.is_match(normalized)

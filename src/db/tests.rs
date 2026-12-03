@@ -2475,6 +2475,41 @@ fn copy_settings_copies_override_not_defaults() {
     cleanup_db(&tmp);
 }
 
+fn sample_plan_command() -> CommandDef {
+    use crate::types::{Behavior, PlanStep};
+
+    CommandDef {
+        name: "welcome".into(),
+        aliases: vec![],
+        category: "Custom".into(),
+        description: "Greet the user and ping a staff role.".into(),
+        usage: "!welcome".into(),
+        enabled: false,
+        permission: "everyone".into(),
+        roles: vec![],
+        grant_roles: vec![],
+        channels: vec![],
+        cooldown_secs: 30,
+        behavior: Behavior::Plan {
+            steps: vec![
+                PlanStep::Reply {
+                    template: "Hi {user}, welcome to **{guild}**!".into(),
+                },
+                PlanStep::React {
+                    emoji: "👋".into()
+                },
+                PlanStep::Log {
+                    event: "plan_executed".into(),
+                    template: "`{actor}` ran `{command}`".into(),
+                },
+            ],
+        },
+        response: String::new(),
+        log_event: String::new(),
+        builtin_override: false,
+    }
+}
+
 #[test]
 fn copy_sections_remove_destination_only_overrides() {
     let tmp = tmp_db_path("copy_sections_replace");
@@ -2488,7 +2523,7 @@ fn copy_sections_remove_destination_only_overrides() {
     rule.enabled = false;
     tokio_test_block_on(crate::db::upsert_rule(&db, 22, rule_id, &rule)).unwrap();
 
-    let command = crate::defaults::sample_plan_command();
+    let command = sample_plan_command();
     tokio_test_block_on(crate::db::upsert_command(&db, 22, &command.name, &command)).unwrap();
     tokio_test_block_on(crate::db::upsert_template(
         &db,

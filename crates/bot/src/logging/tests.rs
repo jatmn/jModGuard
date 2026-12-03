@@ -4637,7 +4637,8 @@ async fn replay_failed_automod_bulk(f: &Fixture, sink: &impl LogDelivery) {
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let retained = replay_snapshot("bulk fallback body");
     assert!(
         observed_delete_report(
@@ -4832,7 +4833,8 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
         let attempt = f
             .app
             .automod_delete_marks
-            .insert(789, 456, 123, "badword", "Bad words");
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+            .attempt;
         let retained = replay_snapshot("bulk fallback body");
         let placement = place_bulk_delete(
             &f.app,
@@ -5035,7 +5037,8 @@ async fn defer_inflight_bulk_only(f: &Fixture) -> Sink {
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let retained = replay_snapshot("bulk fallback body");
     let placement = place_bulk_delete(
         &f.app,
@@ -6414,7 +6417,6 @@ async fn global_429_stale_notice_and_failed_pacing_write_still_commits_after_ret
         &f.app,
         crate::handlers::RateLimitWait {
             timeout: Duration::from_secs(5),
-            limit: 50,
             method: serenity::http::LightMethod::Get,
             path: "/guilds/1/members".to_string(),
             global: false,

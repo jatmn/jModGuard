@@ -130,13 +130,21 @@ async fn confirmed_mark_emits_automod_delete_not_plain_delete() {
     db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
         .await
         .unwrap();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt);
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &delete_attempt,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "",
+    );
     let report = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -174,10 +182,18 @@ async fn automod_delete_channel_falls_back_to_message_delete() {
     let delete_attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "invite", "Invites");
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt);
+        .prepare_delete(789, 456, 123, "invite", "Invites", "");
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &delete_attempt,
+        false,
+        false,
+        "invite",
+        "Invites",
+        "",
+    );
     let report = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -223,13 +239,21 @@ async fn restart_substitute_has_no_mark() {
 #[tokio::test]
 async fn double_emit_path_consumes_mark_once() {
     let f = Fixture::new();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt);
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &delete_attempt,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "",
+    );
     let first = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -256,10 +280,10 @@ async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
     db::upsert_log_channel(&f.app.db, 789, "automod_delete", 456)
         .await
         .unwrap();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     assert!(
         observed_delete_report(
             &f.app,
@@ -277,10 +301,17 @@ async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
             .lock()
             .contains(789, 456, 123)
     );
-    let reconcile = f
-        .app
-        .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt);
+    let reconcile = f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &delete_attempt,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "",
+    );
     assert_eq!(
         reconcile.as_ref().map(|s| s.rule_id.as_str()),
         Some("badword")
@@ -316,10 +347,14 @@ async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
     db::upsert_log_channel(&f.app.db, 789, "automod_delete", 456)
         .await
         .unwrap();
-    let delete_attempt =
-        f.app
-            .automod_delete_marks
-            .insert(789, 456, 123, "repeated_text", "Repeated text");
+    let delete_attempt = f.app.automod_delete_marks.prepare_delete(
+        789,
+        456,
+        123,
+        "repeated_text",
+        "Repeated text",
+        "",
+    );
     assert!(
         observed_delete_report(
             &f.app,
@@ -333,7 +368,17 @@ async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
     let reconcile = f
         .app
         .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt)
+        .confirm_prepared(
+            789,
+            456,
+            123,
+            &delete_attempt,
+            false,
+            false,
+            "repeated_text",
+            "Repeated text",
+            "",
+        )
         .expect("spam reconcile");
     let sink = Sink::default();
     emit_reconciled_automod_delete(
@@ -394,13 +439,21 @@ async fn automod_delete_fallback_inherits_message_delete_ignore_filter() {
         Some(r#"{"users":["42"],"channels":[]}"#),
     )
     .await;
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt);
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &delete_attempt,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "",
+    );
     let mut report = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -429,10 +482,10 @@ async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
     )
     .await;
     remember_message(&f.app, 789, 456, 123, Some(42), None, None);
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     assert!(
         observed_delete_report(
             &f.app,
@@ -458,7 +511,17 @@ async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
     let reconcile = f
         .app
         .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt)
+        .confirm_prepared(
+            789,
+            456,
+            123,
+            &delete_attempt,
+            false,
+            false,
+            "badword",
+            "Bad words",
+            "",
+        )
         .unwrap();
     emit_reconciled_automod_delete(
         &f.app,
@@ -493,13 +556,21 @@ fn bulk_transcript_peel_automod_suppresses_empty_bulk() {
 #[tokio::test]
 async fn bulk_mix_splits_automod_from_plain_ids() {
     let f = Fixture::new();
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 10, "badword", "Bad words");
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 10, delete_attempt);
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 10, "badword", "Bad words", "");
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        10,
+        &delete_attempt,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "",
+    );
     let automod = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -532,7 +603,8 @@ async fn rest_failure_replays_plain_delete_after_gateway_pending() {
     let delete_attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     assert!(
         observed_delete_report(
             &f.app,
@@ -640,10 +712,10 @@ async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
         .unwrap();
     f.app.invalidate_configs();
     let retained = sample_retained("kept through settlement");
-    let delete_attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let delete_attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     assert!(
         observed_delete_report(
             &f.app,
@@ -657,7 +729,17 @@ async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
     let reconcile = f
         .app
         .automod_delete_marks
-        .confirm(789, 456, 123, delete_attempt)
+        .confirm_prepared(
+            789,
+            456,
+            123,
+            &delete_attempt,
+            false,
+            false,
+            "badword",
+            "Bad words",
+            "",
+        )
         .unwrap();
     let sink = Sink::default();
     emit_reconciled_automod_delete(
@@ -690,7 +772,8 @@ async fn rest_failure_replay_uses_stashed_retained_snapshot() {
     let delete_attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     assert!(
         observed_delete_report(
             &f.app,
@@ -745,9 +828,17 @@ async fn saved_pre_pr_automod_delete_template_renders_reason() {
         "Bad words",
         "blocked term",
     );
-    f.app
-        .automod_delete_marks
-        .confirm(789, 456, 123, prepared.attempt);
+    f.app.automod_delete_marks.confirm_prepared(
+        789,
+        456,
+        123,
+        &prepared,
+        false,
+        false,
+        "badword",
+        "Bad words",
+        "blocked term",
+    );
     let report = observed_delete_report(
         &f.app,
         GuildId::new(789),
@@ -873,7 +964,8 @@ async fn uncertain_gateway_timeout_keeps_plain_delete_and_retained_text() {
     let delete_attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     assert!(
         observed_delete_report(
             &f.app,
@@ -934,7 +1026,7 @@ fn unhooked_bulk_chunk_keeps_gateway_pending_in_transcript_without_individual_ro
     let f = Fixture::new();
     f.app
         .automod_delete_marks
-        .insert(789, 456, 10, "badword", "Bad words");
+        .prepare_delete(789, 456, 10, "badword", "Bad words", "");
     let mut transcript = BulkTranscript::new(2);
     for id in [10_u64, 11] {
         let report = observed_delete_report(
@@ -1107,10 +1199,10 @@ async fn account_pending_bulk(
     assert_eq!(bulk_configured, bulk);
     assert_eq!(message_configured, message);
 
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     let mut retained = sample_retained("bulk fallback body");
     retained.continuous = false;
     let mut transcript = BulkTranscript::new(2);
@@ -1138,7 +1230,17 @@ async fn account_pending_bulk(
             let settlement = f
                 .app
                 .automod_delete_marks
-                .confirm(789, 456, 123, attempt)
+                .confirm_prepared(
+                    789,
+                    456,
+                    123,
+                    &attempt,
+                    false,
+                    false,
+                    "badword",
+                    "Bad words",
+                    "",
+                )
                 .expect("gateway observation settles on success");
             emit_reconciled_automod_delete(
                 &f.app,
@@ -1155,10 +1257,10 @@ async fn account_pending_bulk(
             .await;
         }
         BulkOutcome::Failure | BulkOutcome::Race => {
-            let removal = f
-                .app
-                .automod_delete_marks
-                .remove_unconfirmed(789, 456, 123, attempt);
+            let removal =
+                f.app
+                    .automod_delete_marks
+                    .remove_unconfirmed(789, 456, 123, attempt.attempt);
             assert_eq!(
                 removal.action,
                 crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete,
@@ -1180,7 +1282,7 @@ async fn account_pending_bulk(
             if let Some(settlement) = f
                 .app
                 .automod_delete_marks
-                .take_uncertain_gateway_settlement(789, 456, 123, attempt)
+                .take_uncertain_gateway_settlement(789, 456, 123, attempt.attempt)
             {
                 emit_reconciled_automod_delete(
                     &f.app,
@@ -1196,10 +1298,10 @@ async fn account_pending_bulk(
                 )
                 .await;
             } else {
-                let removal = f
-                    .app
-                    .automod_delete_marks
-                    .remove_unconfirmed(789, 456, 123, attempt);
+                let removal =
+                    f.app
+                        .automod_delete_marks
+                        .remove_unconfirmed(789, 456, 123, attempt.attempt);
                 if removal.action
                     == crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
                 {
@@ -1335,7 +1437,8 @@ fn observe_bulk_only_pending(f: &Fixture) -> crate::automod_delete_marks::Automo
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let mut retained = sample_retained("bulk fallback body");
     retained.continuous = false;
     assert!(
@@ -1601,7 +1704,8 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let go = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(AtomicBool::new(false));
     let app = Arc::clone(&f.app);
@@ -1705,7 +1809,8 @@ async fn defer_then_expire(
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let mut retained = sample_retained("expired-snapshot-secret");
     retained.continuous = false;
     retained.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
@@ -1818,7 +1923,8 @@ async fn ambiguous_bulk_log_survives_ttl_without_a_second_report() {
     let attempt = f
         .app
         .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+        .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+        .attempt;
     let (_, reserved) = f
         .app
         .automod_delete_marks
@@ -1940,7 +2046,7 @@ async fn saturated_delete_emits_automod_delete_on_the_dedicated_channel() {
     for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
         f.app
             .automod_delete_marks
-            .insert(789, 456, message, "filler", "Filler");
+            .prepare_delete(789, 456, message, "filler", "Filler", "");
     }
     let gateway_first = 50_000;
     let prepared = f.app.automod_delete_marks.prepare_delete(
@@ -2047,10 +2153,10 @@ async fn bulk_owner_does_not_emit_again_when_an_individual_route_appears() {
         .await
         .unwrap();
     f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     let mut transcript = BulkTranscript::new(1);
     let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
         &f.app,
@@ -2094,7 +2200,17 @@ async fn bulk_owner_does_not_emit_again_when_an_individual_route_appears() {
     assert!(
         f.app
             .automod_delete_marks
-            .confirm(789, 456, 123, attempt)
+            .confirm_prepared(
+                789,
+                456,
+                123,
+                &attempt,
+                false,
+                false,
+                "badword",
+                "Bad words",
+                ""
+            )
             .is_none(),
         "a delivered bulk transcript must keep the only report"
     );
@@ -2111,10 +2227,10 @@ async fn inflight_bulk_releases_one_automod_report_only_if_the_send_fails() {
         .await
         .unwrap();
     f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     let mut transcript = BulkTranscript::new(1);
     let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
         &f.app,
@@ -2133,7 +2249,17 @@ async fn inflight_bulk_releases_one_automod_report_only_if_the_send_fails() {
     assert!(
         f.app
             .automod_delete_marks
-            .confirm(789, 456, 123, attempt)
+            .confirm_prepared(
+                789,
+                456,
+                123,
+                &attempt,
+                false,
+                false,
+                "badword",
+                "Bad words",
+                ""
+            )
             .is_none()
     );
     let sink = Sink::default();
@@ -2261,7 +2387,7 @@ async fn overlapping_saturated_attempts_share_one_report() {
         for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
             f.app
                 .automod_delete_marks
-                .insert(789, 456, message, "filler", "Filler");
+                .prepare_delete(789, 456, message, "filler", "Filler", "");
         }
         let message = 50_000;
         let first = f.app.automod_delete_marks.prepare_delete(
@@ -2394,7 +2520,8 @@ async fn freed_live_slot_keeps_a_successful_overflow_owner() {
             let attempt = f
                 .app
                 .automod_delete_marks
-                .insert(789, 456, message, "filler", "Filler");
+                .prepare_delete(789, 456, message, "filler", "Filler", "")
+                .attempt;
             if message == 0 {
                 filler = Some(attempt);
             }
@@ -2519,7 +2646,7 @@ async fn overlapping_saturated_failures_replay_one_plain_delete() {
     for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
         f.app
             .automod_delete_marks
-            .insert(789, 456, message, "filler", "Filler");
+            .prepare_delete(789, 456, message, "filler", "Filler", "");
     }
     let message = 50_000;
     let first =
@@ -2593,10 +2720,10 @@ async fn peeled_delete_uses_bulk_when_the_individual_route_disappears() {
         .await
         .unwrap();
     f.app.invalidate_configs();
-    let attempt = f
-        .app
-        .automod_delete_marks
-        .insert(789, 456, 123, "badword", "Bad words");
+    let attempt =
+        f.app
+            .automod_delete_marks
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     let mut transcript = BulkTranscript::new(1);
     let peeled = crate::snapshot_capture::peel_automod_bulk_chunk(
         &f.app,
@@ -2616,7 +2743,17 @@ async fn peeled_delete_uses_bulk_when_the_individual_route_disappears() {
     let settlement = f
         .app
         .automod_delete_marks
-        .confirm(789, 456, 123, attempt)
+        .confirm_prepared(
+            789,
+            456,
+            123,
+            &attempt,
+            false,
+            false,
+            "badword",
+            "Bad words",
+            "",
+        )
         .expect("peeled delete still settles");
     assert!(settlement.fallback_to_bulk);
     let sink = Sink::default();
@@ -2659,7 +2796,7 @@ async fn single_gateway_success_uses_bulk_only_route() {
             for message in 0..MAX_AUTOMOD_DELETE_MARKS as u64 {
                 f.app
                     .automod_delete_marks
-                    .insert(789, 456, message, "filler", "Filler");
+                    .prepare_delete(789, 456, message, "filler", "Filler", "");
             }
         }
         let prepared = f.app.automod_delete_marks.prepare_delete(

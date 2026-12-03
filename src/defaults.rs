@@ -2,7 +2,7 @@
 //! These are the global (guild_id = 0) fallbacks written on first boot.
 //! Every value here is fully editable at runtime via the WebUI / bot commands.
 
-use crate::types::{ActionDef, Behavior, CommandDef, PlanStep, RULE_IDS, RuleDef};
+use crate::types::{ActionDef, Behavior, CommandDef, RULE_IDS, RuleDef};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1309,41 +1309,6 @@ pub(crate) fn legacy_log_templates() -> Vec<(&'static str, &'static str)> {
         ),
         ("system", "**:gear: {content}"),
     ]
-}
-
-/// A sample custom command plan, used to demonstrate the step editor.
-#[allow(dead_code)]
-pub fn sample_plan_command() -> CommandDef {
-    CommandDef {
-        name: "welcome".into(),
-        aliases: vec![],
-        category: "Custom".into(),
-        description: "Greet the user and ping a staff role.".into(),
-        usage: "!welcome".into(),
-        enabled: false,
-        permission: "everyone".into(),
-        roles: vec![],
-        grant_roles: vec![],
-        channels: vec![],
-        cooldown_secs: 30,
-        behavior: Behavior::Plan {
-            steps: vec![
-                PlanStep::Reply {
-                    template: "Hi {user}, welcome to **{guild}**!".into(),
-                },
-                PlanStep::React {
-                    emoji: "👋".into()
-                },
-                PlanStep::Log {
-                    event: "plan_executed".into(),
-                    template: "`{actor}` ran `{command}`".into(),
-                },
-            ],
-        },
-        response: String::new(),
-        log_event: String::new(),
-        builtin_override: false,
-    }
 }
 
 pub const BAN_DURATION_ERROR: &str = "Ban duration must be a positive whole number of minutes.";

@@ -157,7 +157,6 @@ pub(crate) async fn delete_before_dispatch_deadline<F: Future<Output = bool> + S
     let on_wait = |wait: RatelimitInfo| {
         note_wait(crate::handlers::RateLimitWait {
             timeout: wait.timeout,
-            limit: wait.limit,
             method: wait.method,
             path: wait.path,
             global: wait.global,
@@ -211,7 +210,6 @@ pub(crate) async fn delete_before_dispatch_deadline<F: Future<Output = bool> + S
                     if let Some(timeout) = discord_retry_after(&receipt.headers) {
                         note_wait(crate::handlers::RateLimitWait {
                             timeout,
-                            limit: 50,
                             method: LightMethod::Delete,
                             path: path.to_string(),
                             global: true,
@@ -578,7 +576,6 @@ pub(crate) async fn send_discord_log_after_rate_limit(
             };
             on_global_rate_limit(crate::handlers::RateLimitWait {
                 timeout: retry_after,
-                limit: 50,
                 method: serenity::http::LightMethod::Post,
                 path: message_route.path().to_string(),
                 global: true,

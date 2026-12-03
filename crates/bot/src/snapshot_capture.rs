@@ -3194,11 +3194,20 @@ mod tests {
             .lock()
             .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
         app.snapshots.content_access.lock().insert(789);
-        let delete_attempt = app
-            .automod_delete_marks
-            .insert(789, 456, 10, "badword", "Bad words");
-        app.automod_delete_marks
-            .confirm(789, 456, 10, delete_attempt);
+        let delete_attempt =
+            app.automod_delete_marks
+                .prepare_delete(789, 456, 10, "badword", "Bad words", "");
+        app.automod_delete_marks.confirm_prepared(
+            789,
+            456,
+            10,
+            &delete_attempt,
+            false,
+            false,
+            "badword",
+            "Bad words",
+            "",
+        );
         store.close_membership(scope.clone()).await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         let epoch = app.snapshots.epoch.current();
@@ -5458,7 +5467,8 @@ mod tests {
         app.invalidate_configs();
         let attempt = app
             .automod_delete_marks
-            .insert(789, 456, 123, "badword", "Bad words");
+            .prepare_delete(789, 456, 123, "badword", "Bad words", "")
+            .attempt;
         let held: Vec<_> = (0..32)
             .map(|_| acquire_report_slot(&app).unwrap())
             .collect();
@@ -5518,7 +5528,8 @@ mod tests {
         let (app, path) = temp_app("snapshot_saturated_spawn");
         let attempt = app
             .automod_delete_marks
-            .insert(789, 456, 1_000, "badword", "Bad words");
+            .prepare_delete(789, 456, 1_000, "badword", "Bad words", "")
+            .attempt;
         let held: Vec<_> = (0..32)
             .map(|_| acquire_report_slot(&app).unwrap())
             .collect();
@@ -5651,17 +5662,28 @@ mod tests {
             .await
             .unwrap();
         app.invalidate_configs();
-        let confirmed = app
-            .automod_delete_marks
-            .insert(789, 456, 123, "badword", "Bad words");
+        let confirmed =
+            app.automod_delete_marks
+                .prepare_delete(789, 456, 123, "badword", "Bad words", "");
         assert!(
             app.automod_delete_marks
-                .confirm(789, 456, 123, confirmed)
+                .confirm_prepared(
+                    789,
+                    456,
+                    123,
+                    &confirmed,
+                    false,
+                    false,
+                    "badword",
+                    "Bad words",
+                    ""
+                )
                 .is_none()
         );
         let pending = app
             .automod_delete_marks
-            .insert(789, 456, 124, "badword", "Bad words");
+            .prepare_delete(789, 456, 124, "badword", "Bad words", "")
+            .attempt;
         let (http, bodies, server) = recording_delete_proxy().await;
         let ctx = test_delete_context_with(http).await;
         let held: Vec<_> = (0..held_slots)
@@ -5736,9 +5758,10 @@ mod tests {
         app.invalidate_configs();
         let mut first_attempt = None;
         for message in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
-            let attempt =
-                app.automod_delete_marks
-                    .insert(789, 456, message, "badword", "Bad words");
+            let attempt = app
+                .automod_delete_marks
+                .prepare_delete(789, 456, message, "badword", "Bad words", "")
+                .attempt;
             if message == 1 {
                 first_attempt = Some(attempt);
             }
@@ -5757,7 +5780,8 @@ mod tests {
         let overflow = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
         let attempt = app
             .automod_delete_marks
-            .insert(789, 456, overflow, "badword", "Bad words");
+            .prepare_delete(789, 456, overflow, "badword", "Bad words", "")
+            .attempt;
         let mut transcript = logging::BulkTranscript::new(1);
         let peeled = peel_automod_bulk_chunk(
             &app,
@@ -5815,9 +5839,14 @@ mod tests {
             .unwrap();
         app.invalidate_configs();
         for message in 1..=MAX_AUTOMOD_DELETE_MARKS as u64 {
-            let attempt =
-                app.automod_delete_marks
-                    .insert(789, 456, message, "badword", "Bad words");
+            let attempt = app.automod_delete_marks.prepare_delete(
+                789,
+                456,
+                message,
+                "badword",
+                "Bad words",
+                "",
+            );
             let (_, reserved) = app
                 .automod_delete_marks
                 .observe_and_reserve_bulk_delete(789, 456, message, None, true);
@@ -5834,7 +5863,17 @@ mod tests {
             );
             assert!(
                 app.automod_delete_marks
-                    .confirm(789, 456, message, attempt)
+                    .confirm_prepared(
+                        789,
+                        456,
+                        message,
+                        &attempt,
+                        false,
+                        false,
+                        "badword",
+                        "Bad words",
+                        ""
+                    )
                     .is_none(),
                 "ambiguous bulk already owns the report for {message}"
             );
@@ -5842,7 +5881,7 @@ mod tests {
         let blocked = MAX_AUTOMOD_DELETE_MARKS as u64 + 1;
         let blocked_attempt =
             app.automod_delete_marks
-                .insert(789, 456, blocked, "badword", "Bad words");
+                .prepare_delete(789, 456, blocked, "badword", "Bad words", "");
         let mut transcript = logging::BulkTranscript::new(1);
         let peeled = peel_automod_bulk_chunk(
             &app,
@@ -5861,7 +5900,17 @@ mod tests {
         let sink = RecordingSink::default();
         let settlement = app
             .automod_delete_marks
-            .confirm(789, 456, blocked, blocked_attempt)
+            .confirm_prepared(
+                789,
+                456,
+                blocked,
+                &blocked_attempt,
+                false,
+                false,
+                "badword",
+                "Bad words",
+                "",
+            )
             .expect("an unreserved mark settles on confirmation");
         logging::emit_reconciled_automod_delete(
             &app,
@@ -5883,7 +5932,7 @@ mod tests {
         );
         let still = blocked + 1;
         app.automod_delete_marks
-            .insert(789, 456, still, "badword", "Bad words");
+            .prepare_delete(789, 456, still, "badword", "Bad words", "");
         let (_, reserved) = app
             .automod_delete_marks
             .observe_and_reserve_bulk_delete(789, 456, still, None, true);
@@ -5895,7 +5944,7 @@ mod tests {
             .prune_at(Instant::now() + Duration::from_secs(10 * 60 + 5));
         let recovered = still + 1;
         app.automod_delete_marks
-            .insert(789, 456, recovered, "badword", "Bad words");
+            .prepare_delete(789, 456, recovered, "badword", "Bad words", "");
         let mut transcript = logging::BulkTranscript::new(1);
         let peeled = peel_automod_bulk_chunk(
             &app,

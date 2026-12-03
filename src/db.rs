@@ -1623,8 +1623,7 @@ impl Db {
         .context("lease db task panicked")?
     }
 
-    /// Runs a closure synchronously (tests only).
-    #[allow(dead_code)]
+    /// Runs a closure synchronously using a pooled connection.
     pub fn with_conn_sync<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Connection) -> Result<T>,
