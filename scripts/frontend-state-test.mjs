@@ -16580,3 +16580,117 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
   assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
 });
+
+test('Automod Rules workbench selects rules inline and compares Global vs Server overrides without dirtying drafts', async () => {
+  const h = harness(async () => response({}));
+  h.app.state.config = {
+    enrollment_id: 'mem-wb-1',
+    settings: { prefix: '!', bot_name: 'Guard' },
+    rules: [
+      {
+        rule_id: 'mention_spam',
+        name: 'Mention spam',
+        description: 'Limits mentions',
+        effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+        guild_override: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }] },
+        global: { enabled: true, dry_run: true, params: { max_mentions: 8 }, actions: [{ at: 1, action: 'warn', duration_minutes: 0, delete_days: 0, reason: '' }] },
+      },
+      {
+        rule_id: 'invite',
+        name: 'Invite links',
+        description: 'Blocks Discord invites',
+        effective: { enabled: false, dry_run: false, params: { allowlist_codes: [] }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+        guild_override: null,
+        global: { enabled: false, dry_run: false, params: { allowlist_codes: [] }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }] },
+      },
+    ],
+    commands: [],
+    log_channels: [{ event: 'automod', effective: '999888777666555444' }],
+    badwords: [],
+  };
+  h.app.navigate('rules');
+  await settle();
+  const inspector = () => h.document.querySelector('.sf-wb-inspector');
+  assert.ok(inspector(), 'rule inspector renders beside the rule list');
+  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Mention spam');
+  assert.match(inspector().textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
+
+  // Switch to Global Diff tab inside the inline inspector.
+  const diffTab = [...inspector().querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff');
+  await fire(diffTab, 'click');
+  const diffText = inspector().querySelector('.sf-diff-table').textContent;
+  assert.match(diffText, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
+  assert.equal(h.app.isDirty(), false, 'switching inspector view never marks drafts dirty');
+
+  // Filter rules by search without triggering dirty drafts.
+  const search = h.document.querySelector('input[aria-label="Filter automod rules"]');
+  search.value = 'invite';
+  await fire(search, 'input');
+  assert.equal(h.app.isDirty(), false, 'rule search never marks drafts dirty');
+  assert.equal(h.document.querySelectorAll('.rule-list-card').length, 1);
+  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Invite links');
+});
+
+test('Commands workbench filters and inspects Global vs Server override diffs cleanly', async () => {
+  const h = harness(async () => response({}));
+  h.app.state.config = {
+    enrollment_id: 'mem-cmd-1',
+    settings: { prefix: '!', bot_name: 'Guard' },
+    rules: [],
+    commands: [
+      {
+        name: 'warn',
+        scope: 'guild',
+        guild_override: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], allowed_roles: ['123'] },
+        global: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], allowed_roles: [] },
+        effective: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], allowed_roles: ['123'] },
+      },
+      {
+        name: 'ping',
+        scope: 'global',
+        guild_override: null,
+        global: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], allowed_roles: [] },
+        effective: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], allowed_roles: [] },
+      },
+    ],
+    log_channels: [],
+    badwords: [],
+  };
+  h.app.navigate('commands');
+  await settle();
+  const inspector = () => h.document.querySelector('.sf-wb-inspector');
+  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!warn');
+  assert.match(inspector().querySelector('.sf-diff-table').textContent, /0s[\s\S]*10s[\s\S]*Override/);
+
+  const filter = h.document.querySelector('select[aria-label="Filter commands by category"]');
+  filter.value = 'Utility';
+  await fire(filter, 'change');
+  assert.equal(h.app.isDirty(), false, 'category filter never marks drafts dirty');
+  assert.equal(h.document.querySelectorAll('.commands-table tbody tr').length, 1);
+  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!ping');
+});
+
+test('Log Channels routing nav focuses one stream and restores All streams cleanly', async () => {
+  const h = harness(async () => response({}));
+  h.app.state.config = {
+    enrollment_id: 'mem-log-1',
+    settings: { prefix: '!' },
+    rules: [],
+    commands: [],
+    log_channels: [
+      { event: 'automod', effective: '111222333444555666', ignore: { users: [], channels: [] } },
+      { event: 'member_join', effective: '0', ignore: { users: [], channels: [] } },
+    ],
+    badwords: [],
+  };
+  h.app.navigate('logchannels');
+  await settle();
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'default shows all streams');
+  const navButtons = [...h.document.querySelectorAll('.sf-log-nav-btn')];
+  assert.equal(navButtons.length, 3, 'All streams + 2 event streams');
+  await fire(navButtons[2], 'click');
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1, 'focuses selected stream');
+  assert.match(h.document.querySelector('.log-channel-card').textContent, /Member join/i);
+  await fire(h.document.querySelectorAll('.sf-log-nav-btn')[0], 'click');
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'All streams restores full list');
+});

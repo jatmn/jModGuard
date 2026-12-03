@@ -4495,15 +4495,15 @@ function field(label, ...children) {
   return h(Field, { className: "fieldset field" }, h(Label, { className: "fieldset-legend" }, label), ...children);
 }
 
+function eventLabel(event) {
+  return String(event).replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+}
+
 function eventHeading(event) {
   return h(
     "div",
     { className: "event-heading" },
-    h(
-      "h3",
-      { className: "card-title" },
-      event.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()),
-    ),
+    h("h3", { className: "card-title" }, eventLabel(event)),
     h("code", { className: "muted" }, event),
   );
 }
@@ -5340,9 +5340,206 @@ function newMediaRuleDraft() {
   };
 }
 
+function formatRuleSummaryFor(record) {
+  const rule = record.effective || {};
+  const trigger = RULE_TRIGGERS[record.rule_id];
+  if (trigger) {
+    const shown = {};
+    for (const f of trigger.fields || []) shown[f.key] = String(rule.params?.[f.key] ?? f.fallback);
+    const outcome = ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule));
+    return ruleSummaryText(trigger.phrase(shown), outcome, rule.enabled, rule.dry_run);
+  }
+  return record.description || "Custom automod rule.";
+}
+
+function summarizeRuleActions(rule) {
+  const list = rule?.actions ?? [];
+  if (!list.length) return "None";
+  return list.map((a) => {
+    const extra = a.action === "timeout" && a.duration_minutes ? ` (${a.duration_minutes}m)`
+      : a.action === "ban" && a.delete_days ? ` (delete ${a.delete_days}d)` : "";
+    return `Strike ${a.at ?? 1}: ${a.action}${extra}`;
+  }).join("; ");
+}
+
+function summarizeRuleExemptions(rule) {
+  if (!rule) return "None";
+  const parts = [];
+  if (rule.whitelist_roles?.length) parts.push(`${rule.whitelist_roles.length} roles`);
+  if (rule.whitelist_channels?.length) parts.push(`${rule.whitelist_channels.length} channels`);
+  if (rule.whitelist_users?.length) parts.push(`${rule.whitelist_users.length} users`);
+  if (rule.skip_moderators) parts.push("moderators");
+  return parts.length ? parts.join(", ") : "None";
+}
+
+function RuleWorkbenchInspector({ record }) {
+  const [pane, setPane] = useState("preview");
+  if (!record) return null;
+  const eff = record.effective || {};
+  const glob = record.global || null;
+  const mode = quickRuleState(record);
+  const editable = canEditSettings() && !isPreview();
+  const automodLog = (state.config?.log_channels ?? []).find((l) => l.event === "automod")?.effective;
+  const logDest = automodLog && String(automodLog) !== "0" ? `#${automodLog}` : "Not routed";
+  const summary = formatRuleSummaryFor(record);
+  const actions = eff.actions ?? [];
+  const diffRows = [
+    ["Enabled", glob ? (glob.enabled ? "On" : "Off") : "—", eff.enabled ? "On" : "Off"],
+    ["Mode", glob ? (glob.dry_run ? "Dry-run" : "Enforce") : "—", eff.dry_run ? "Dry-run" : "Enforce"],
+    ["Parameters", glob ? JSON.stringify(glob.params ?? {}) : "—", JSON.stringify(eff.params ?? {})],
+    ["Actions", glob ? summarizeRuleActions(glob) : "—", summarizeRuleActions(eff)],
+    ["Exemptions", glob ? summarizeRuleExemptions(glob) : "—", summarizeRuleExemptions(eff)],
+  ];
+  return h(
+    Paper,
+    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-wb-inspector", "aria-labelledby": "sf-rule-inspector-title" },
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h(
+        "div",
+        { className: "rule-heading" },
+        h("h3", { id: "sf-rule-inspector-title" }, record.name),
+        h(
+          "div",
+          { className: "tag-group" },
+          record.guild_override && h(Badge, { component: "span", className: "badge" }, "server override"),
+          !record.guild_override && glob && h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global"),
+          !glob && h(Badge, { component: "span", className: "badge" }, "server only"),
+        ),
+      ),
+      editable && h(
+        "div",
+        { className: "sf-tri", role: "group", "aria-label": `${record.name} inspector mode` },
+        ...[["off", "Off"], ["dry", "Dry"], ["on", "Live"]].map(([target, label]) =>
+          h(
+            ActionButton,
+            {
+              key: target,
+              type: "button",
+              className: mode === target ? `sf-tri-${target}` : "",
+              "aria-pressed": mode === target ? "true" : "false",
+              onClick: () => quickSetRuleMode(record, target),
+            },
+            label,
+          ),
+        ),
+      ),
+    ),
+    h("p", { className: "rule-summary" }, summary),
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h(
+        "div",
+        { className: "sf-tri", role: "tablist", "aria-label": "Rule inspector view" },
+        h(ActionButton, {
+          type: "button",
+          role: "tab",
+          className: pane === "preview" ? "sf-tri-on" : "",
+          "aria-selected": pane === "preview" ? "true" : "false",
+          onClick: () => setPane("preview"),
+        }, "Summary & Preview"),
+        h(ActionButton, {
+          type: "button",
+          role: "tab",
+          className: pane === "diff" ? "sf-tri-dry" : "",
+          "aria-selected": pane === "diff" ? "true" : "false",
+          onClick: () => setPane("diff"),
+        }, "Global Diff"),
+      ),
+      h(
+        "div",
+        { className: "row" },
+        editable && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editRule(record) }, "Full editor"),
+        editable && record.guild_override && glob && h(
+          ActionButton,
+          {
+            className: "btn btn-sm btn-outline",
+            onClick: async () => {
+              await reloadAfter(
+                () => api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "DELETE", { scope: "guild" }),
+                () => toast("Rule reset to global", "success"),
+              );
+            },
+          },
+          "Reset to global",
+        ),
+      ),
+    ),
+    pane === "preview"
+      ? h(
+          React.Fragment,
+          null,
+          h("div", { className: "sf-sub-heading" }, "Escalation & actions"),
+          actions.length === 0
+            ? h("p", { className: "muted" }, "No escalation actions configured.")
+            : h(
+                "ul",
+                { className: "sf-wb-steps" },
+                ...actions.map((step, idx) =>
+                  h(
+                    "li",
+                    { key: idx, className: "sf-wb-step" },
+                    h("span", null, h("strong", null, `Strike ${step.at ?? idx + 1}`), ` — ${step.action}`, step.duration_minutes ? ` (${step.duration_minutes}m)` : "", step.reason ? `: ${step.reason}` : ""),
+                    h(Badge, { component: "span", className: `badge ${step.action === "ban" ? "badge-error" : step.action === "timeout" || step.action === "warn" ? "badge-warning" : ""}` }, step.action),
+                  ),
+                ),
+              ),
+          h("div", { className: "sf-sub-heading" }, "Exemptions"),
+          h("p", { className: "muted" }, summarizeRuleExemptions(eff)),
+          h("div", { className: "sf-sub-heading" }, "Discord automod log preview"),
+          h(
+            "div",
+            { className: "log-embed", style: { borderLeftColor: mode === "on" ? "var(--good)" : mode === "dry" ? "var(--warn)" : "var(--muted)" } },
+            h("strong", { className: "log-embed-title" }, `${record.name} · ${logDest}`),
+            h("div", { className: "log-embed-description" }, mode === "dry"
+              ? `Dry-run match for ${record.name}: logged only, no enforcement action taken.`
+              : mode === "on"
+                ? `${record.name} matched in channel: ${summarizeRuleActions(eff)}.`
+                : `${record.name} is currently disabled.`),
+          ),
+        )
+      : h(
+          "div",
+          { className: "table-scroll" },
+          h(
+            Table,
+            { className: "table sf-diff-table" },
+            h("thead", null, h("tr", null, h("th", null, "Setting"), h("th", null, "Global default"), h("th", null, "This server"), h("th", null, "Status"))),
+            h(
+              "tbody",
+              null,
+              ...diffRows.map(([label, globalVal, effVal]) => {
+                const changed = glob != null && globalVal !== effVal;
+                return h(
+                  "tr",
+                  { key: label, className: changed ? "sf-diff-changed" : "" },
+                  h("th", { scope: "row" }, label),
+                  h("td", { className: "muted mono" }, globalVal),
+                  h("td", { className: "mono" }, effVal),
+                  h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, glob == null ? "Server only" : changed ? "Override" : "Inherited")),
+                );
+              }),
+            ),
+          ),
+        ),
+  );
+}
+
 function tabRules() {
   const rules = state.config.rules.filter((r) => r.rule_id !== "known_spam" &&
     (state.guildId !== "0" || r.rule_id !== ONBOARDING_TRAP_RULE));
+  const [query, setQuery] = useState("");
+  const [modeFilter, setModeFilter] = useState("all");
+  const [selectedId, setSelectedId] = useState(() => rules[0]?.rule_id ?? null);
+  const needle = query.trim().toLowerCase();
+  const filtered = rules.filter((r) => {
+    if (modeFilter !== "all" && quickRuleState(r) !== modeFilter) return false;
+    if (!needle) return true;
+    return `${r.name} ${r.description || ""} ${r.rule_id}`.toLowerCase().includes(needle);
+  });
+  const selected = filtered.find((r) => r.rule_id === selectedId) ?? filtered[0] ?? rules[0] ?? null;
   return h(
     "div",
     { className: "automod-rules" },
@@ -5377,11 +5574,56 @@ function tabRules() {
         "In dry-run, a rule only logs what it would have done.",
       ],
     }),
-    h("div", { className: "rule-list" }, ...rules.map((rule) => ruleCard(rule))),
+    rules.length > 0 && h(
+      "div",
+      { className: "sf-wb-toolbar" },
+      h(Input, {
+        type: "search",
+        className: "input input-sm sf-wb-search",
+        placeholder: "Filter rules by name or description…",
+        "aria-label": "Filter automod rules",
+        "data-search": true,
+        "data-no-draft": true,
+        value: query,
+        onChange: (event) => setQuery(event.target.value),
+      }),
+      h(
+        "div",
+        { className: "sf-tri", role: "group", "aria-label": "Filter rules by mode" },
+        ...[["all", "All"], ["on", "Live"], ["dry", "Dry"], ["off", "Off"]].map(([value, label]) =>
+          h(
+            ActionButton,
+            {
+              key: value,
+              type: "button",
+              className: modeFilter === value ? "sf-tri-on" : "",
+              "aria-pressed": modeFilter === value ? "true" : "false",
+              onClick: () => setModeFilter(value),
+            },
+            label,
+          ),
+        ),
+      ),
+    ),
+    h(
+      "div",
+      { className: rules.length > 0 ? "sf-workbench" : "" },
+      h(
+        "div",
+        { className: "sf-wb-list" },
+        filtered.length === 0 && rules.length > 0
+          ? h("p", { className: "muted" }, "No automod rules match this filter.")
+          : h("div", { className: "rule-list" }, ...filtered.map((rule) => ruleCard(rule, {
+              selected: selected?.rule_id === rule.rule_id,
+              onSelect: () => setSelectedId(rule.rule_id),
+            }))),
+      ),
+      selected && h(RuleWorkbenchInspector, { key: selected.rule_id, record: selected }),
+    ),
   );
 }
 
-function ruleCard(r) {
+function ruleCard(r, options = {}) {
   const rule = r.effective;
   const trap = r.rule_id === ONBOARDING_TRAP_RULE;
   const spam = !isCustomRuleId(r.rule_id) && spamRule(r.rule_id);
@@ -5398,7 +5640,14 @@ function ruleCard(r) {
           : "enabled";
   return h(
     Paper,
-    { key: r.rule_id, withBorder: true, className: "rule-list-card" },
+    {
+      key: r.rule_id,
+      withBorder: true,
+      className: `rule-list-card${options.selected ? " sf-wb-selected" : ""}${options.onSelect ? " sf-wb-clickable" : ""}`,
+      onClick: options.onSelect && ((event) => {
+        if (!event.target.closest("button, a, input, select, textarea")) options.onSelect();
+      }),
+    },
     h(
       "div",
       { className: "rule-list-body" },
@@ -7365,11 +7614,84 @@ function CommandEnabledCell({ record, canManage }) {
   );
 }
 
+function CommandWorkbenchInspector({ record, prefix, canManage }) {
+  if (!record) return null;
+  const eff = record.effective || {};
+  const glob = record.global || null;
+  const diffRows = [
+    ["State", glob ? (glob.enabled ? "Enabled" : "Disabled") : "—", eff.enabled ? "Enabled" : "Disabled"],
+    ["Permission", glob ? String(glob.permission ?? "—") : "—", String(eff.permission ?? "—")],
+    ["Cooldown", glob ? `${glob.cooldown_secs ?? 0}s` : "—", `${eff.cooldown_secs ?? 0}s`],
+    ["Aliases", glob ? ((glob.aliases ?? []).join(", ") || "None") : "—", (eff.aliases ?? []).join(", ") || "None"],
+    ["Allowed roles", glob ? `${(glob.allowed_roles ?? []).length}` : "—", `${(eff.allowed_roles ?? []).length}`],
+  ];
+  return h(
+    Paper,
+    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-wb-inspector", "aria-labelledby": "sf-cmd-inspector-title" },
+    h(
+      "div",
+      { className: "sf-bento-head" },
+      h(
+        "div",
+        { className: "command-identity" },
+        h("h3", { id: "sf-cmd-inspector-title", className: "mono" }, `${prefix}${eff.name}`),
+        h(
+          "div",
+          { className: "tag-group" },
+          h(Badge, { component: "span", className: `badge ${eff.enabled ? "badge-success" : ""}` }, eff.enabled ? "Slash + Prefix" : "Disabled"),
+          record.guild_override && h(Badge, { component: "span", className: "badge" }, "server override"),
+          !record.guild_override && glob && h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global"),
+        ),
+      ),
+      canManage && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editCommand(record) }, "Full editor"),
+    ),
+    eff.description && h("p", { className: "muted" }, eff.description),
+    h("div", { className: "sf-sub-heading" }, "Global vs. server override diff"),
+    h(
+      "div",
+      { className: "table-scroll" },
+      h(
+        Table,
+        { className: "table sf-diff-table" },
+        h("thead", null, h("tr", null, h("th", null, "Setting"), h("th", null, "Global default"), h("th", null, "This server"), h("th", null, "Status"))),
+        h(
+          "tbody",
+          null,
+          ...diffRows.map(([label, globalVal, effVal]) => {
+            const changed = glob != null && globalVal !== effVal;
+            return h(
+              "tr",
+              { key: label, className: changed ? "sf-diff-changed" : "" },
+              h("th", { scope: "row" }, label),
+              h("td", { className: "muted mono" }, globalVal),
+              h("td", { className: "mono" }, effVal),
+              h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, glob == null ? "Server only" : changed ? "Override" : "Inherited")),
+            );
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
 function tabCommands() {
   const cmds = state.config.commands;
+  const visibleCommands = cmds.filter((command) => !command.system_admin_only);
   const systemCommands = cmds.filter((command) => command.system_admin_only);
   const prefix = state.config.settings?.prefix || "!";
   const canManage = canManageServer() && !isPreview();
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("all");
+  const [selectedName, setSelectedName] = useState(() => visibleCommands[0]?.name ?? null);
+  const categories = [...new Set(visibleCommands.map((c) => c.effective?.category).filter(Boolean))];
+  const needle = query.trim().toLowerCase();
+  const filtered = visibleCommands.filter((c) => {
+    const d = c.effective;
+    if (category !== "all" && d.category !== category) return false;
+    if (!needle) return true;
+    return `${d.name} ${d.description || ""} ${d.category || ""} ${(d.aliases || []).join(" ")}`.toLowerCase().includes(needle);
+  });
+  const selected = filtered.find((c) => c.name === selectedName) ?? filtered[0] ?? null;
   return h(
     "div",
     {},
@@ -7393,14 +7715,47 @@ function tabCommands() {
         "Enabled commands also show up in Discord as slash commands.",
       ],
     }),
+    visibleCommands.length > 0 && h(
+      "div",
+      { className: "sf-wb-toolbar" },
+      h(Input, {
+        type: "search",
+        className: "input input-sm sf-wb-search",
+        placeholder: "Filter commands by name, alias, or description…",
+        "aria-label": "Filter commands",
+        "data-search": true,
+        "data-no-draft": true,
+        value: query,
+        onChange: (event) => setQuery(event.target.value),
+      }),
+      categories.length > 1 && h(
+        Select,
+        {
+          className: "select select-sm",
+          "aria-label": "Filter commands by category",
+          "data-no-draft": true,
+          value: category,
+          onChange: (event) => setCategory(event.target.value),
+        },
+        h("option", { value: "all" }, "All categories"),
+        ...categories.map((cat) => h("option", { key: cat, value: cat }, cat)),
+      ),
+    ),
     h(
       DataTable,
       { headings: ["Command", "Category", "Description", "Permission", "State", ""], className: "commands-table table" },
-      cmds.filter((command) => !command.system_admin_only).map((c) => {
+      filtered.map((c) => {
         const d = c.effective;
+        const isSelected = selected?.name === c.name;
         return h(
           "tr",
-          { key: c.name },
+          {
+            key: c.name,
+            className: isSelected ? "sf-cmd-row-selected sf-wb-clickable" : "sf-wb-clickable",
+            onClick: (event) => {
+              if (!event.target.closest("button, a, input, select, textarea")) setSelectedName(c.name);
+            },
+          },
           h(
             "td",
             {},
@@ -7436,6 +7791,7 @@ function tabCommands() {
         );
       }),
     ),
+    selected && h(CommandWorkbenchInspector, { key: selected.name, record: selected, prefix, canManage }),
     systemCommands.length > 0 && h(
       "section", { "aria-labelledby": "system-admin-commands" },
       h("h3", { id: "system-admin-commands" }, "System admin only"),
@@ -8579,6 +8935,7 @@ function TemplateCard({ record: t }) {
 }
 
 function tabLogChannels() {
+  const [selectedEvent, setSelectedEvent] = useState("all");
   useEffect(() => {
     const guildId = state.guildId, enrollmentId = state.config?.enrollment_id;
     const visibility = () => {
@@ -8593,6 +8950,9 @@ function tabLogChannels() {
         state.config?.enrollment_id !== enrollmentId);
     };
   }, [state.guildId, state.config?.enrollment_id]);
+  const channels = state.config.log_channels.filter((lc) => lc.event !== "system");
+  const routedCount = channels.filter((lc) => lc.effective && String(lc.effective) !== "0").length;
+  const visible = selectedEvent === "all" ? channels : channels.filter((lc) => lc.event === selectedEvent);
   return h(
     "div",
     {},
@@ -8620,8 +8980,46 @@ function tabLogChannels() {
         "Bot actions shows the full result of each change.",
       ],
     }),
-    ...state.config.log_channels.filter((lc) => lc.event !== "system")
-      .map((lc) => h(LogChannelCard, { key: lc.event, lc })),
+    h(
+      "div",
+      { className: channels.length > 0 ? "sf-workbench sf-workbench-logs" : "" },
+      channels.length > 0 && h(
+        Paper,
+        { component: "nav", withBorder: true, className: "card bg-base-100 sf-card sf-log-nav", "aria-label": "Log event streams" },
+        h(
+          ActionButton,
+          {
+            type: "button",
+            className: `sf-log-nav-btn${selectedEvent === "all" ? " sf-log-nav-active" : ""}`,
+            "aria-pressed": selectedEvent === "all" ? "true" : "false",
+            onClick: () => setSelectedEvent("all"),
+          },
+          h("span", null, "All streams"),
+          h("span", { className: "sf-log-nav-dest mono" }, `${routedCount}/${channels.length}`),
+        ),
+        ...channels.map((lc) => {
+          const routed = lc.effective && String(lc.effective) !== "0";
+          const active = selectedEvent === lc.event;
+          return h(
+            ActionButton,
+            {
+              key: lc.event,
+              type: "button",
+              className: `sf-log-nav-btn${active ? " sf-log-nav-active" : ""}`,
+              "aria-pressed": active ? "true" : "false",
+              onClick: () => setSelectedEvent(lc.event),
+            },
+            h("span", null, eventLabel(lc.event)),
+            h("span", { className: "sf-log-nav-dest mono" }, lc.pending_action ? "queued" : routed ? String(lc.effective) : "Unset"),
+          );
+        }),
+      ),
+      h(
+        "div",
+        { className: "sf-wb-list" },
+        ...visible.map((lc) => h(LogChannelCard, { key: lc.event, lc })),
+      ),
+    ),
   );
 }
 
