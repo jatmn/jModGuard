@@ -4611,10 +4611,18 @@ function quickRuleState(record) {
 
 function canQuickSwitchRule(record, targetMode) {
   if (!canEditSettings() || isPreview()) return false;
+  if (record?.rule_id === ONBOARDING_TRAP_RULE) {
+    const rule = record.effective;
+    if (!rule) return false;
+    if (targetMode !== "off" && !rule.params?.role_id) return false;
+    if (targetMode === "on" && !canManageServer() && (rule.params?.remove_role_ids?.length ?? 0) > 0 && (!rule.enabled || rule.dry_run)) {
+      return false;
+    }
+    return true;
+  }
   if (targetMode === "off") return true;
   const rule = record?.effective;
   if (!rule) return false;
-  if (record.rule_id === ONBOARDING_TRAP_RULE) return Boolean(rule.params?.role_id);
   if (isCustomRuleId(record.rule_id) && rule.params?.preset === MEDIA_RULE_PRESET) {
     return Array.isArray(rule.include_channels) && rule.include_channels.length > 0;
   }
@@ -4652,11 +4660,10 @@ async function quickSetRuleMode(record, targetMode) {
     rule.enabled = true;
     rule.dry_run = targetMode === "dry";
   }
-  const saved = await api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", {
-    scope: "guild",
-    data: rule,
-    clear_guild_override: false,
-  });
+  const payload = record.rule_id === ONBOARDING_TRAP_RULE
+    ? { scope: "guild", data: rule, expected: record.effective }
+    : { scope: "guild", data: rule, clear_guild_override: false };
+  const saved = await api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", payload);
   if (!applyConfigPatch(saved) && !(await loadConfig())) return;
   const labels = { off: "disabled", dry: "dry-run", on: "enforcing" };
   toast(`${record.name}: ${labels[targetMode]}`, "success");
@@ -4790,20 +4797,23 @@ function OwnerInfraStrip({ guildId }) {
     return () => { active = false; };
   }, []);
   const databases = infra?.usage?.databases ?? [];
-  const dedicatedDb = databases.find((d) => d.policy?.kind === "dedicated" && String(d.policy?.guild_id ?? "") === String(guildId)) ?? null;
-  const sharedDb = databases.find((d) => d.policy?.kind === "shared") ?? null;
+  const activeStoreId = state.config?.guild_store_id ?? state.config?.store_id ?? null;
+  const placedDb = activeStoreId ? databases.find((d) => String(d.id) === String(activeStoreId)) ?? null : null;
+  const measuredDbs = databases.filter((d) => d.usage?.allocated_bytes != null);
+  const fleetPeakDb = measuredDbs.reduce((best, cur) => {
+    if (!best) return cur;
+    return (cur.percent_of_limit ?? -1) > (best.percent_of_limit ?? -1) ? cur : best;
+  }, null);
   const coreDb = databases.find((d) => d.kind === "core") ?? null;
-  const targetDb = dedicatedDb ?? sharedDb ?? coreDb ?? null;
-  const dbLabel = dedicatedDb
-    ? "Dedicated guild DB"
-    : sharedDb
-      ? "Shared guild DB"
-      : coreDb
-        ? "Core DB (fleet)"
-        : "Database";
+  const targetDb = placedDb ?? fleetPeakDb ?? coreDb ?? databases[0] ?? null;
+  const dbLabel = placedDb
+    ? (placedDb.policy?.kind === "dedicated" ? "Dedicated guild DB" : "Guild store DB")
+    : databases.length === 1 && coreDb
+      ? "Core DB (fleet)"
+      : "Fleet DB peak";
   const dbPct = targetDb?.percent_of_limit == null ? null : Math.min(100, Math.max(0, Math.round(targetDb.percent_of_limit)));
   const dbTone = targetDb?.status === "critical" ? "bad" : targetDb?.status === "warning" ? "warn" : "good";
-  const dbStale = targetDb != null && (targetDb.availability === "unavailable" || targetDb.status === "stale");
+  const dbStale = Boolean(targetDb && targetDb.usage != null && (targetDb.stale === true || targetDb.status === "stale"));
   const botProcess = infra?.resources?.processes?.bot;
   const botCurrent = botProcess?.current;
   const botFreshness = botCurrent ? resourceFreshness(botCurrent, infra?.resources?.generated_at_ms) : "unavailable";

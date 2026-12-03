@@ -16440,54 +16440,101 @@ test('Command Center inline shield controls cycle Off, Dry, and Live with captur
   assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
 });
 
-test('Command Center owner infrastructure strip loads only for the bot owner and ignores foreign dedicated DBs', async () => {
+test('Command Center owner infrastructure strip respects active placement, uses fleet metric when unknown, and reserves stale badge for retained samples', async () => {
   const ownerCalls = [];
-  const foreignDedicated = usageDatabase({
-    id: 'foreign-dedicated',
+  const guildId = '111111111111111111';
+  const unmigratedDedicated = usageDatabase({
+    id: 'dedicated-registered',
     kind: 'guild',
     pages: 9000,
-    policy: { kind: 'dedicated', guild_id: '999999999999999999' },
+    policy: { kind: 'dedicated', guild_id: guildId },
   });
-  const sharedStore = usageDatabase({
-    id: 'shared-store',
+  const sharedOne = usageDatabase({
+    id: 'shared-1',
+    kind: 'guild',
+    pages: 100,
+    policy: { kind: 'shared' },
+  });
+  const sharedTwo = usageDatabase({
+    id: 'shared-2',
     kind: 'guild',
     pages: 256,
     policy: { kind: 'shared' },
   });
-  const owner = ownerHarness(async (url) => {
-    ownerCalls.push(url);
-    if (url === '/api/database-usage') return response(usageOverview([foreignDedicated, sharedStore]));
-    if (url.startsWith('/api/owner/resources')) return response({
-      generated_at_ms: fixtureClockEpoch(),
-      processes: {
-        bot: {
-          info: { ready: true },
-          current: {
-            availability: 'available',
-            age_ms: 1000,
-            stale_after_ms: 120000,
-            stale: false,
-            cpu_tenths: 62,
-            memory: { program_bytes: 88080384, limit: { Bytes: 268435456 } },
-            gauges: { shard_latency_ms: 42 },
-          },
+  const botResource = {
+    generated_at_ms: fixtureClockEpoch(),
+    processes: {
+      bot: {
+        info: { ready: true },
+        current: {
+          availability: 'available',
+          age_ms: 1000,
+          stale_after_ms: 120000,
+          stale: false,
+          cpu_tenths: 62,
+          memory: { program_bytes: 88080384, limit: { Bytes: 268435456 } },
+          gauges: { shard_latency_ms: 42 },
         },
       },
-    });
+    },
+  };
+
+  // Case 1: Active placement points at shared-2 while a dedicated store is registered for the same guild.
+  const placed = ownerHarness(async (url) => {
+    ownerCalls.push(url);
+    if (url === '/api/database-usage') return response(usageOverview([unmigratedDedicated, sharedOne, sharedTwo]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
     if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
     return response({ events: 5, warns: 1, bans: 0, cases: 1 });
   });
-  owner.app.state.config = configuredDashboard();
-  owner.app.navigate('dashboard');
+  placed.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
+  placed.app.navigate('dashboard');
   await settle();
-  const strip = owner.document.querySelector('.sf-infra');
+  const strip = placed.document.querySelector('.sf-infra');
   assert.ok(strip, 'owner sees the infrastructure strip');
   assert.ok(ownerCalls.includes('/api/database-usage'));
   assert.ok(ownerCalls.some((u) => u.startsWith('/api/owner/resources')));
-  assert.match(strip.textContent, /Shared guild DB/);
-  assert.match(strip.textContent, /1\.05 MB/, 'shows shared store size, never the foreign dedicated store');
+  assert.match(strip.textContent, /Guild store DB/);
+  assert.match(strip.textContent, /1\.05 MB/, 'active placement selects shared-2 over unmigrated dedicated and shared-1');
   assert.match(strip.textContent, /84 MiB \/ 256 MiB/);
   assert.match(strip.textContent, /6\.20%.*42 ms/);
+  assert.doesNotMatch(strip.textContent, /Stale sample/);
+
+  // Case 2: Unknown placement uses an explicitly fleet-level metric rather than guessing guild placement.
+  const fleet = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([sharedOne, sharedTwo]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  fleet.app.state.config = configuredDashboard();
+  fleet.app.navigate('dashboard');
+  await settle();
+  assert.match(fleet.document.querySelector('.sf-infra').textContent, /Fleet DB peak/);
+
+  // Case 3: Unmeasured first probe shows Unavailable without a Stale sample badge; retained stale sample shows the badge.
+  const unmeasured = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([unknownDatabase()]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  unmeasured.app.state.config = configuredDashboard();
+  unmeasured.app.navigate('dashboard');
+  await settle();
+  assert.match(unmeasured.document.querySelector('.sf-infra').textContent, /Unavailable/);
+  assert.doesNotMatch(unmeasured.document.querySelector('.sf-infra').textContent, /Stale sample/);
+
+  const retainedStale = ownerHarness(async (url) => {
+    if (url === '/api/database-usage') return response(usageOverview([{ ...sharedTwo, status: 'stale', stale: true }]));
+    if (url.startsWith('/api/owner/resources')) return response(botResource);
+    if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
+    return response({ events: 5, warns: 1, bans: 0, cases: 1 });
+  });
+  retainedStale.app.state.config = { ...configuredDashboard(), store_id: 'shared-2' };
+  retainedStale.app.navigate('dashboard');
+  await settle();
+  assert.match(retainedStale.document.querySelector('.sf-infra').textContent, /Stale sample/);
 
   const nonOwnerCalls = [];
   const nonOwner = harness(async (url) => {
