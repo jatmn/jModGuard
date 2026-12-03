@@ -982,4 +982,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sf-ribbon { padding-inline: 12px; }
   .sf-sub-bar { padding-inline: 12px; }
   .sf-shield-row { flex-wrap: wrap; }
+  .sf-rail-div { width: 1px; height: 22px; }
+  .sf-rail-guilds { flex-direction: row; flex-wrap: nowrap; width: auto; }
+  .sf-rail-bottom { flex-direction: row; width: auto; margin-top: 0; margin-inline-start: auto; padding-top: 0; padding-inline-start: 6px; border-top: 0; border-inline-start: 1px solid var(--side-border); }
 }

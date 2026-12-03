@@ -346,17 +346,28 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   );
 }
 
-async function switchGuild(guildId) {
+async function switchGuild(guildId, targetTab = state.tab) {
   if (!canLeave()) return;
   ui.set({ pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null, editor: null });
   pendingCase = null;
   state.guildId = guildId;
-  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : state.tab);
+  state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : targetTab);
   syncListLocation();
   resetGuildConfig();
   ui.set({ edits: "clean" });
   persistWorkspace();
   await loadWorkspaceConfig();
+}
+
+async function selectServerFromRail(guildId) {
+  const onFleetOrOwner = !isGuildTab(state.tab);
+  if (guildId === state.guildId) {
+    if (onFleetOrOwner) {
+      navigate(selectedGuild()?.enrolled === false ? "server-enrollment" : "dashboard");
+    }
+    return;
+  }
+  await switchGuild(guildId, onFleetOrOwner ? "dashboard" : state.tab);
 }
 
 function directoryStatusLabel(server, receipt) {
@@ -2691,8 +2702,8 @@ function workspaceRoleBadge() {
 function TelemetryRibbon({ display }) {
   const cfg = display.config;
   const rules = (cfg?.rules ?? []).filter((r) => r.rule_id !== "known_spam");
-  const rulesOn = rules.filter((r) => r.effective?.enabled).length;
-  const rulesDry = rules.filter((r) => r.effective?.dry_run).length;
+  const rulesOn = rules.filter((r) => quickRuleState(r) === "on").length;
+  const rulesDry = rules.filter((r) => quickRuleState(r) === "dry").length;
   const commands = cfg?.commands ?? [];
   const commandsOn = commands.filter((c) => c.effective?.enabled).length;
   const chans = (cfg?.log_channels ?? []).filter((l) => l.effective && String(l.effective) !== "0").length;
@@ -2823,7 +2834,7 @@ function Workspace({ appearance }) {
                       "aria-label": guild.name,
                       "aria-current": selected ? "true" : undefined,
                       title: guild.name,
-                      onClick: () => switchGuild(guild.id),
+                      onClick: () => selectServerFromRail(guild.id),
                     },
                     h(ServerIcon, { guild }),
                     ["set_up", "pending"].includes(guild.enrollment_status) && h("span", {
@@ -4779,22 +4790,43 @@ function OwnerInfraStrip({ guildId }) {
     return () => { active = false; };
   }, []);
   const databases = infra?.usage?.databases ?? [];
-  const targetDb = databases.find((d) => String(d.policy?.guild_id ?? "") === String(guildId)) ?? databases.find((d) => d.kind === "guild") ?? databases[0] ?? null;
+  const dedicatedDb = databases.find((d) => d.policy?.kind === "dedicated" && String(d.policy?.guild_id ?? "") === String(guildId)) ?? null;
+  const sharedDb = databases.find((d) => d.policy?.kind === "shared") ?? null;
+  const coreDb = databases.find((d) => d.kind === "core") ?? null;
+  const targetDb = dedicatedDb ?? sharedDb ?? coreDb ?? null;
+  const dbLabel = dedicatedDb
+    ? "Dedicated guild DB"
+    : sharedDb
+      ? "Shared guild DB"
+      : coreDb
+        ? "Core DB (fleet)"
+        : "Database";
   const dbPct = targetDb?.percent_of_limit == null ? null : Math.min(100, Math.max(0, Math.round(targetDb.percent_of_limit)));
   const dbTone = targetDb?.status === "critical" ? "bad" : targetDb?.status === "warning" ? "warn" : "good";
-  const botCurrent = infra?.resources?.processes?.bot?.current;
-  const botMem = botCurrent?.memory;
-  const botLimit = memoryLimitBytes(botMem);
-  const botPct = botMem?.rss_bytes != null && botLimit ? Math.min(100, Math.max(0, Math.round((botMem.rss_bytes / botLimit) * 100))) : null;
-  const botCpu = botCurrent?.cpu_tenths == null ? null : `${(botCurrent.cpu_tenths / 10).toFixed(1)}%`;
+  const dbStale = targetDb != null && (targetDb.availability === "unavailable" || targetDb.status === "stale");
+  const botProcess = infra?.resources?.processes?.bot;
+  const botCurrent = botProcess?.current;
+  const botFreshness = botCurrent ? resourceFreshness(botCurrent, infra?.resources?.generated_at_ms) : "unavailable";
+  const botMemBytes = botCurrent?.memory?.program_bytes ?? null;
+  const botLimit = memoryLimitBytes(botCurrent?.memory);
+  const botPct = botMemBytes != null && botLimit ? Math.min(100, Math.max(0, Math.round((botMemBytes / botLimit) * 100))) : null;
+  const { divisor: cpuDivisor } = cpuScale(botProcess?.info?.cpu_limit);
+  const botCpuPct = cpuPercent(botCurrent?.cpu_tenths, cpuDivisor);
+  const botCpu = botCpuPct == null ? null : formatResourcePercent(botCpuPct);
   const shardMs = botCurrent?.gauges?.shard_latency_ms;
+  const anyStale = !loading && (dbStale || botFreshness === "stale");
   return h(
     Paper,
     { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card sf-infra", "aria-labelledby": "cc-infra-title" },
     h(
       "div",
       { className: "sf-bento-head" },
-      h("h3", { id: "cc-infra-title" }, "Bot infrastructure & fleet health"),
+      h(
+        "div",
+        { className: "row" },
+        h("h3", { id: "cc-infra-title" }, "Bot infrastructure & fleet health"),
+        anyStale && h(Badge, { component: "span", className: "badge badge-warning" }, "Stale sample"),
+      ),
       h(
         "div",
         { className: "row" },
@@ -4812,7 +4844,7 @@ function OwnerInfraStrip({ guildId }) {
         h(
           "div",
           { className: "sf-infra-row" },
-          h("span", { className: "muted" }, targetDb ? `${usageTitle(targetDb)} DB` : "Database"),
+          h("span", { className: "muted" }, dbLabel),
           h("strong", { className: "mono" }, loading ? "Loading…" : targetDb?.usage?.allocated_bytes != null ? `${usageMB(targetDb.usage.allocated_bytes)}${targetDb.limit_bytes ? ` / ${usageMB(targetDb.limit_bytes)}` : ""}` : "Unavailable"),
         ),
         h("div", { className: "sf-infra-track" }, h("div", { className: `sf-infra-fill sf-infra-fill-${dbTone}`, style: { width: `${dbPct ?? 0}%` } })),
@@ -4824,9 +4856,9 @@ function OwnerInfraStrip({ guildId }) {
           "div",
           { className: "sf-infra-row" },
           h("span", { className: "muted" }, "Bot memory"),
-          h("strong", { className: "mono" }, loading ? "Loading…" : botMem?.rss_bytes != null ? `${formatMemoryMiB(botMem.rss_bytes)}${botLimit ? ` / ${formatMemoryMiB(botLimit)}` : ""}` : "Unavailable"),
+          h("strong", { className: "mono" }, loading ? "Loading…" : botFreshness !== "unavailable" && botMemBytes != null ? `${formatMemoryMiB(botMemBytes)}${botLimit ? ` / ${formatMemoryMiB(botLimit)}` : ""}` : "Unavailable"),
         ),
-        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill", style: { width: `${botPct ?? 0}%` } })),
+        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill", style: { width: `${botFreshness !== "unavailable" ? (botPct ?? 0) : 0}%` } })),
       ),
       h(
         "div",
@@ -4835,9 +4867,9 @@ function OwnerInfraStrip({ guildId }) {
           "div",
           { className: "sf-infra-row" },
           h("span", { className: "muted" }, "Bot CPU & gateway"),
-          h("strong", { className: "mono" }, loading ? "Loading…" : botCpu || shardMs != null ? `${botCpu ?? "—"} · ${shardMs != null ? `${formatExact(shardMs)} ms` : "—"}` : "Unavailable"),
+          h("strong", { className: "mono" }, loading ? "Loading…" : botFreshness !== "unavailable" && (botCpu || shardMs != null) ? `${botCpu ?? "—"} · ${shardMs != null ? `${formatExact(shardMs)} ms` : "—"}` : "Unavailable"),
         ),
-        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill sf-infra-fill-good", style: { width: `${botCurrent?.cpu_tenths != null ? Math.min(100, Math.round(botCurrent.cpu_tenths / 10)) : 0}%` } })),
+        h("div", { className: "sf-infra-track" }, h("div", { className: "sf-infra-fill sf-infra-fill-good", style: { width: `${botFreshness !== "unavailable" && botCpuPct != null ? Math.min(100, Math.round(botCpuPct)) : 0}%` } })),
       ),
     ),
   );

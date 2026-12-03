@@ -4972,10 +4972,13 @@ const sidebarLayoutProbe = `(async () => {
     return { top, bottom };
   };
   const sidebar = document.querySelector('.sidebar');
+  const railGuildTops = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')].map(el => Math.round(el.getBoundingClientRect().top));
   const result = { viewport: innerHeight, scrollY, position: getComputedStyle(sidebar).position,
     ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
     owner: box('#owner-tools'), footer: box('.sidebar-footer'),
-    railFleet: box('[data-rail-fleet]') };
+    railFleet: box('[data-rail-fleet]'),
+    railGuildDir: getComputedStyle(document.querySelector('.sf-rail-guilds')).flexDirection,
+    railGuildRows: new Set(railGuildTops).size };
   sidebar.scrollTop = sidebar.scrollHeight;
   await frame();
   Object.assign(result, { reachedFleet: box('[data-rail-fleet]') });
@@ -4998,7 +5001,7 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
-  server = await serveBuiltApp(() => preview);
+  server = await serveBuiltApp(() => preview, Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` })));
   browser = await launchFirefox();
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
@@ -5016,6 +5019,8 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     assert.ok(layout.scrollY >= 1100, `${name}: the workspace page must scroll (got ${layout.scrollY})`);
     if (width <= 720) {
       assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
+      assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
+      assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);
@@ -16435,22 +16440,54 @@ test('Command Center inline shield controls cycle Off, Dry, and Live with captur
   assert.equal(ro.document.querySelector('.sf-tri'), null, 'read-only access hides inline rule switches');
 });
 
-test('Command Center owner infrastructure strip loads only for the bot owner', async () => {
+test('Command Center owner infrastructure strip loads only for the bot owner and ignores foreign dedicated DBs', async () => {
   const ownerCalls = [];
+  const foreignDedicated = usageDatabase({
+    id: 'foreign-dedicated',
+    kind: 'guild',
+    pages: 9000,
+    policy: { kind: 'dedicated', guild_id: '999999999999999999' },
+  });
+  const sharedStore = usageDatabase({
+    id: 'shared-store',
+    kind: 'guild',
+    pages: 256,
+    policy: { kind: 'shared' },
+  });
   const owner = ownerHarness(async (url) => {
     ownerCalls.push(url);
-    if (url === '/api/database-usage') return response(usageOverview([usageDatabase()]));
-    if (url.startsWith('/api/owner/resources')) return response({ generated_at_ms: fixtureClockEpoch(), processes: { bot: { current: { cpu_tenths: 62, memory: { rss_bytes: 88080384, limit_bytes: 268435456 }, gauges: { shard_latency_ms: 42 } } } } });
+    if (url === '/api/database-usage') return response(usageOverview([foreignDedicated, sharedStore]));
+    if (url.startsWith('/api/owner/resources')) return response({
+      generated_at_ms: fixtureClockEpoch(),
+      processes: {
+        bot: {
+          info: { ready: true },
+          current: {
+            availability: 'available',
+            age_ms: 1000,
+            stale_after_ms: 120000,
+            stale: false,
+            cpu_tenths: 62,
+            memory: { program_bytes: 88080384, limit: { Bytes: 268435456 } },
+            gauges: { shard_latency_ms: 42 },
+          },
+        },
+      },
+    });
     if (url.includes('/analytics')) return response({ series: [], heatmap: [] });
     return response({ events: 5, warns: 1, bans: 0, cases: 1 });
   });
   owner.app.state.config = configuredDashboard();
   owner.app.navigate('dashboard');
   await settle();
-  assert.ok(owner.document.querySelector('.sf-infra'), 'owner sees the infrastructure strip');
+  const strip = owner.document.querySelector('.sf-infra');
+  assert.ok(strip, 'owner sees the infrastructure strip');
   assert.ok(ownerCalls.includes('/api/database-usage'));
   assert.ok(ownerCalls.some((u) => u.startsWith('/api/owner/resources')));
-  assert.match(owner.document.querySelector('.sf-infra').textContent, /6\.2%.*42 ms/);
+  assert.match(strip.textContent, /Shared guild DB/);
+  assert.match(strip.textContent, /1\.05 MB/, 'shows shared store size, never the foreign dedicated store');
+  assert.match(strip.textContent, /84 MiB \/ 256 MiB/);
+  assert.match(strip.textContent, /6\.20%.*42 ms/);
 
   const nonOwnerCalls = [];
   const nonOwner = harness(async (url) => {
@@ -16464,18 +16501,35 @@ test('Command Center owner infrastructure strip loads only for the bot owner', a
   assert.ok(!nonOwnerCalls.some((u) => /database-usage|owner\/resources/.test(u)));
 });
 
-test('Sentinel Fleet server rail switches servers and opens Fleet hub for owners', async () => {
+test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbon ignores disabled dry-run rules', async () => {
   const h = ownerHarness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e2' } : {}));
   h.app.state.config = configuredDashboard();
   h.app.navigate('dashboard');
   await settle();
-  const railButtons = [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
-  assert.equal(railButtons.length, 2, 'rail lists each server');
-  await fire(railButtons[1], 'click');
+  // configuredDashboard() has 1 enabled non-dry rule and 1 disabled rule with dry_run: true.
+  const ribbon = h.document.querySelector('.sf-ribbon');
+  assert.doesNotMatch(ribbon.textContent, /1 dry/, 'disabled rule with dry_run=true is not counted as dry in telemetry ribbon');
+
+  const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+  assert.equal(railButtons().length, 2, 'rail lists each server');
+  await fire(railButtons()[1], 'click');
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[1].id);
   const fleetBtn = h.document.querySelector('[data-rail-fleet]');
   assert.ok(fleetBtn);
   await fire(fleetBtn, 'click');
   assert.equal(h.app.state.tab, 'servers');
+
+  // Clicking the already-selected server from Fleet returns to its workspace.
+  await fire(railButtons()[1], 'click');
+  await settle();
+  assert.equal(h.app.state.tab, 'dashboard', 'clicking already-selected server from Fleet opens Command Center');
+
+  // Clicking a different server from Fleet switches guild and opens Command Center.
+  await fire(h.document.querySelector('[data-rail-fleet]'), 'click');
+  assert.equal(h.app.state.tab, 'servers');
+  await fire(railButtons()[0], 'click');
+  await settle();
+  assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
+  assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
 });
