@@ -133,11 +133,14 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     },
     set(target, key, value) { if (key === 'location') { location.href = value; return true; } return Reflect.set(target, key, value); },
   });
-  const context = vm.createContext({ document, window: appWindow, location, history: { replaceState(_state, _unused, url) {
-      historyUrls.push(url);
-      const next = new URL(url, win.location.origin);
-      Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
-    } },
+  const writeHistory = (state, _unused, url) => {
+    history.state = state;
+    historyUrls.push(url);
+    const next = new URL(url, win.location.origin);
+    Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
+  };
+  const history = { state: null, pushState: writeHistory, replaceState: writeHistory };
+  const context = vm.createContext({ document, window: appWindow, location, history,
     React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId, createRoot, flushSync,
     ...mantine,
     fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
@@ -1584,6 +1587,25 @@ test('workspace survives a fresh JS context and keeps snowflakes exact', () => {
   assert.equal(second.app.state.tab, 'settings');
 });
 
+test('sign-in restores a non-list workspace link using the authorized guild', async () => {
+  const linked = harness();
+  const { me, guilds } = linked.app.state;
+  linked.location.search = `?tab=settings&guild=${guilds[1].id}&return_to=//other.test`;
+  linked.app.handleAuthLoss({ status: 401 });
+  await settle();
+  const login = linked.document.getElementById('login-link');
+  assert.equal(login.getAttribute('href'), '/login');
+  login.addEventListener('click', event => event.preventDefault());
+  await fire(login, 'click');
+  const returning = harness(undefined, new Map(), linked.session);
+  Object.assign(returning.app.state, { me, guilds });
+  returning.app.restoreWorkspace();
+  assert.equal(returning.app.state.tab, 'settings');
+  assert.equal(returning.app.state.guildId, guilds[1].id);
+  assert.equal(returning.location.search, `?tab=settings&guild=${guilds[1].id}`);
+  assert.equal(linked.session.size, 0);
+});
+
 test('cases is a valid navigation and restored workspace tab', () => {
   const first = harness();
   first.app.state.config = null;
@@ -1990,13 +2012,14 @@ for (const route of ['same guild', 'late callback', 'cancelled navigation']) tes
     assert.ok(calls.includes(`/api/guilds/${originalGuild}/cases/${CASE_ID}`));
     assert.equal(h.app.state.tab, 'cases');
     assert.ok(h.document.querySelector('.case-view'), 'the handoff opens the case file dialog');
+    assert.equal(new URLSearchParams(h.location.search).get('case'), CASE_ID, 'the opened case has a shareable URL');
     await fire(iconAction(caseDialog(h), 'Close case'), 'click');
     await fire(h.document.querySelector('#content thead button'), 'click');
     const linked = new URLSearchParams(h.location.search);
     assert.equal(linked.get('list'), 'cases');
     assert.equal(linked.get('guild'), originalGuild);
     assert.equal(linked.get('sort'), 'case');
-    assert.equal(linked.get('case'), CASE_ID, 'the handoff survives the first Cases sort write');
+    assert.equal(linked.has('case'), false, 'sorting after dismissal keeps the list URL');
     h.app.navigate('members');
     assert.equal(new URLSearchParams(h.location.search).has('case'), false, 'the case link stays in Cases');
   } else {
@@ -4956,6 +4979,136 @@ test('a fragment-only preview stays read-only on the round trip through Administ
   assert.ok(await read('#preview-banner', 'element.textContent'));
   assert.equal(await read('#workspace-status', 'element.textContent'), 'Preview — changes disabled');
   assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
+});
+
+test('browser Back and Forward restore workspace pages, servers and case links', { timeout: 90000 }, async t => {
+  const missing = !firefoxBinary ? 'Firefox is not available' : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'WebUI not built' : null;
+  if (missing) {
+    assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);
+    return t.skip(missing);
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  const guilds = [
+    { id: '200000000000000002', name: 'First server' },
+    { id: '200000000000000003', name: 'Second server' },
+  ];
+  server = await serveBuiltApp(() => false, guilds, {}, (url, json, res) => {
+    if (url.pathname === '/before-workspace') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<title>Before workspace</title>');
+    } else if (url.pathname.endsWith('/config')) {
+      json({ enrollment_id: 'e1', settings: { prefix: '!' }, global_settings: { prefix: '!' },
+        rules: [], commands: [], log_channels: [], badwords: [] });
+    } else if (url.pathname.endsWith('/cases')) {
+      json({ cases: [CASE_ID], summaries: { [CASE_ID]: caseRecord() } });
+    } else if (url.pathname.endsWith(`/cases/${CASE_ID}`)) {
+      json({ case: caseRecord(), names: caseNames });
+    } else {
+      return false;
+    }
+    return true;
+  });
+  browser = await launchFirefox();
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const open = url => browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
+  const read = async expression => {
+    const result = await browser.send('script.evaluate', {
+      target: { context: browser.context }, awaitPromise: true, expression,
+    });
+    assert.equal(result.type, 'success', result.exceptionDetails?.text);
+    return result.result.value;
+  };
+  const wait = async (expression, message) => assert.equal(await read(`(async () => {
+    for (let frame = 0; frame < 180; frame++) {
+      if (${expression}) return true;
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+    return false;
+  })()`), true, message);
+  const node = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const click = async selector => {
+    await wait(node(selector), `expected ${selector}`);
+    await read(`${node(selector)}.click()`);
+  };
+  const page = hub => `${node(`[data-hub="${hub}"]`)}?.getAttribute('aria-current')`;
+  const tab = name => `${node(`[data-tab="${name}"]`)}?.getAttribute('aria-current') === 'page'`;
+  const dialog = node('.case-view');
+  const search = node('#content input[type="search"]');
+  const query = name => `new URLSearchParams(location.search).get(${JSON.stringify(name)})`;
+
+  await open(`${origin}/before-workspace`);
+  await open(`${origin}/`);
+  await click('.skip-link');
+  assert.equal(await read('document.activeElement.id'), 'content', 'the skip link focuses the workspace');
+  await click('[data-hub="analytics"]');
+  await browser.send('browsingContext.traverseHistory', { context: browser.context, delta: -1 });
+  await wait(`${page('command')} && location.pathname === '/'`, 'Back after changing pages must return to the first workspace page');
+  await read('history.forward()');
+  await wait(page('analytics'), 'Forward must restore Analytics');
+
+  await click('[data-hub="records"]');
+  await click('[data-tab="cases"]');
+  await wait(search, 'Cases loads list filters');
+  await read(`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(${search}, 'lookup');
+    ${search}.dispatchEvent(new Event('input', { bubbles: true }))`);
+  await wait(`${query('q')} === 'lookup'`, 'the Cases filter updates the current URL');
+  await click(`[aria-label="Open case ${CASE_ID}"]`);
+  const caseQuery = `${query('case')} === '${CASE_ID}'`;
+  await wait(`${dialog} && ${caseQuery}`, 'the opened case has its own URL');
+  await read('history.back()');
+  await wait(`${tab('cases')} && !${dialog} && ${search}?.value === 'lookup'`, 'Back closes the case and restores the Cases filter');
+  await read('history.forward()');
+  await wait(`${dialog} && ${caseQuery}`, 'Forward reopens the case');
+
+  const caseUrl = await read('location.href');
+  await click('[aria-label="Close case"]');
+  await wait(`!${dialog} && !${query('case')}`, 'Close removes the case from the list URL');
+  await read('history.back()');
+  await wait(`${dialog} && ${caseQuery}`, 'Back from the list reopens the explicitly closed case');
+  await read('history.forward()');
+  await wait(`!${dialog} && !${query('case')}`, 'Forward returns to the list after an explicit Close');
+  await click('[aria-label="Second server"]');
+  const secondGuildQuery = `${query('guild')} === '${guilds[1].id}'`;
+  await wait(`${secondGuildQuery} && ${search}?.value === ''`, 'the new server has its own Cases view');
+  await read('history.back()');
+  await wait(`${query('guild')} === '${guilds[0].id}' && ${search}?.value === 'lookup'`, 'Back restores the previous server and its filter');
+  await read('history.forward()');
+  await wait(secondGuildQuery, 'Forward restores the second server');
+
+  await click('[data-hub="config"]');
+  await click('[data-tab="settings"]');
+  const settingsUrl = await read('location.href');
+  const setting = node('#content input[type="text"]');
+  await wait(setting, 'Settings has an editable field');
+  await read(`window.discardDraft = false; window.leavePrompts = 0;
+    window.confirm = () => (++window.leavePrompts, window.discardDraft);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(${setting}, 'unsaved');
+    ${setting}.dispatchEvent(new Event('input', { bubbles: true }))`);
+  await wait(`${node('#workspace-status')}.textContent === 'Unsaved changes'`, 'editing creates a draft');
+  await read('history.back()');
+  await wait(`window.leavePrompts === 1 && location.href === ${JSON.stringify(settingsUrl)}`, 'declining Back restores the current history entry');
+  assert.equal(await read(`${setting}.value`), 'unsaved');
+  await read('window.discardDraft = true; history.back()');
+  await wait(`window.leavePrompts === 2 && ${page('config')} && !(${tab('settings')})`, 'accepting Back leaves Settings');
+  await read('history.forward()');
+  await wait(`${tab('settings')} && ${setting} && ${setting}.value !== 'unsaved'`, 'Forward returns to Settings with the draft discarded');
+
+  await open(caseUrl);
+  await wait(`${dialog} && ${caseQuery} && ${search}.value === 'lookup'`, 'a copied case URL overrides the last saved settings page');
+  await browser.send('browsingContext.reload', { context: browser.context, wait: 'complete' });
+  await wait(`${dialog} && ${caseQuery}`, 'refresh reopens the case');
+  await open(`${origin}/before-workspace`);
+  await open(settingsUrl);
+  await wait(`${tab('settings')} && ${secondGuildQuery}`, 'a non-list URL restores its page and server');
+  await browser.send('browsingContext.traverseHistory', { context: browser.context, delta: -1 });
+  await wait("location.pathname === '/before-workspace'", 'Back can leave the workspace from its first entry');
 });
 
 // Scrolls a tall workspace page, then records where the sticky rail and ribbon render.
@@ -10815,9 +10968,12 @@ test('dashboard role access hides settings tabs and keeps reads in place', async
   assert.equal(h.document.querySelector('[data-tab="settings"]'), null);
   assert.ok(h.document.querySelector('[data-tab="members"]'));
   assert.equal(h.document.querySelector('#workspace-status').textContent, 'Read-only access');
-  h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId: h.app.state.guilds[0].id, tab: 'settings' }));
+  const guildId = h.app.state.guilds[0].id;
+  h.storage.set(h.app.workspaceKey(), JSON.stringify({ guildId, tab: 'settings' }));
+  h.location.search = `?tab=settings&guild=${guildId}`;
   h.app.restoreWorkspace();
   assert.equal(h.app.state.tab, 'dashboard');
+  assert.equal(h.location.search, `?tab=dashboard&guild=${guildId}`);
 });
 
 test('workspace access and preview profiles match navigation and available controls', async () => {
@@ -10977,7 +11133,7 @@ test('a list link for an inaccessible server falls back to Dashboard on an acces
   await h.app.init();
   assert.equal(h.app.state.guildId, '20');
   assert.equal(h.app.state.tab, 'dashboard');
-  assert.equal(h.location.search, '');
+  assert.equal(h.location.search, '?tab=dashboard&guild=20');
 });
 
 test('settings role access omits Manage Server cards from Settings', async () => {
@@ -11445,6 +11601,7 @@ test('removing a case record waits for confirmation', async () => {
   assert.deepEqual(prompts, [removalPrompt, removalPrompt]);
   assert.deepEqual(removals(), [`/api/guilds/${h.app.state.guildId}/cases/${CASE_ID}`]);
   assert.equal(caseDialog(h), null, 'removing the case closes the dialog');
+  assert.equal(new URLSearchParams(h.location.search).has('case'), false, 'the URL no longer points to the removed case');
 });
 
 test('Case view opens the last row of a full page and renders required reads before evidence names', async () => {
@@ -12421,7 +12578,9 @@ test('Cases opens the case linked from an automod cleanup after sign-in', async 
   const query = () => new URLSearchParams(h.location.search);
   assert.equal(query().get('page_size'), '100', 'the mount canonicalized the URL');
   assert.equal(query().get('case'), CASE_ID);
+  const caseLink = h.location.search;
   await fire(iconAction(caseDialog(h), 'Close case'), 'click');
+  assert.equal(query().has('case'), false, 'dismissal removes the case from the list URL');
   await fire(root.querySelector('thead button'), 'click');
   const date = root.querySelector('input[type="date"]');
   date.value = '2026-01-02';
@@ -12429,13 +12588,13 @@ test('Cases opens the case linked from an automod cleanup after sign-in', async 
   await fire(findNode(root, n => n.localName === 'button' && n.textContent === 'Clear filters'), 'click');
   assert.equal(query().get('sort'), 'case');
   assert.equal(query().has('from'), false);
-  assert.equal(query().get('case'), CASE_ID, 'filter and sort writes keep the deep link');
+  assert.equal(query().has('case'), false, 'filter and sort writes keep the list link');
   assert.ok(calls.filter(c => c.url.includes('/cases?')).every(c => !new URLSearchParams(c.url.split('?')[1]).has('case')));
   const reopened = harness(fetchImpl);
-  reopened.location.search = h.location.search;
+  reopened.location.search = caseLink;
   reopened.app.restoreWorkspace();
   await casesView(reopened);
-  assert.ok(caseDialog(reopened), 'the updated link reopens the case');
+  assert.ok(caseDialog(reopened), 'the copied case URL still reopens the case');
 });
 
 test('Cases resets its filters, sort and pending search on a server switch', async () => {
@@ -12459,7 +12618,8 @@ test('Cases resets its filters, sort and pending search on a server switch', asy
   assert.equal(query.has('q'), false);
   assert.equal(query.has('outcome'), false);
   assert.equal(h.document.querySelector('#content input[type="search"]').value, '');
-  assert.equal(new URLSearchParams(h.location.search).has('list'), false);
+  assert.equal(new URLSearchParams(h.location.search).get('list'), 'cases');
+  assert.equal(new URLSearchParams(h.location.search).get('guild'), second.id);
   assert.equal(new URLSearchParams(h.location.search).has('case'), false);
   assert.equal([...h.timers.values()].some(timer => timer.delay === 300), false);
 });
@@ -12509,6 +12669,7 @@ test('Case file links filter to the member\'s other cases and open their Members
   assert.equal(caseDialog(h), null);
   const lastList = () => new URL(calls.filter(c => new URL(c.url, 'https://fixture.test').pathname.endsWith('/cases')).at(-1).url, 'https://fixture.test').searchParams;
   assert.equal(lastList().get('subject'), CASE_SUBJECT);
+  assert.equal(new URLSearchParams(h.location.search).has('case'), false, 'the filtered list has its own URL');
   assert.match(textOf(root.querySelector('.list-filters')), /Spammy/, 'the filter chip names the member');
   await openCase();
   await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Their other actions'), 'click', {});
