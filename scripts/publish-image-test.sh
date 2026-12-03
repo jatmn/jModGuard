@@ -356,11 +356,12 @@ for component in bot api webui; do
 done
 
 # Service builds cache intermediate builder stages through a dedicated :buildcache
-# registry tag; manual historical builds, legacy layouts and WebUI never overwrite it.
+# registry tag only for confirmed public-repository non-manual builds; private trials,
+# unset visibility, manual historical builds, legacy layouts and WebUI never overwrite it.
 for component in bot api; do
   image="ghcr.io/jatmn/jmodguard-${component}"
   for cache_mode in main release nightly; do
-    readarray -d '' -t cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" "$cache_mode")
+    readarray -d '' -t cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=false build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" "$cache_mode")
     contains_arg "type=registry,ref=${image}:buildcache" "${cache_args[@]}" \
       || fail "${component} (${cache_mode}) must import :buildcache"
     contains_arg "type=registry,ref=${image}:latest" "${cache_args[@]}" \
@@ -368,14 +369,24 @@ for component in bot api; do
     contains_arg "type=registry,ref=${image}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" "${cache_args[@]}" \
       || fail "${component} (${cache_mode}) must export mode=max :buildcache"
   done
-  readarray -d '' -t manual_cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" manual)
+  readarray -d '' -t private_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=true build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" main)
+  contains_arg "type=inline" "${private_cache_args[@]}" \
+    || fail "${component} private build must use inline cache export"
+  grep_array private_cache_args -q 'mode=max' \
+    && fail "${component} private build must not export intermediate layers to :buildcache"
+  readarray -d '' -t unset_vis_cache_args < <(env -u JMODGUARD_REPOSITORY_PRIVATE bash -c 'JMODGUARD_PUBLISH_IMAGE_LIB=1 source "$1"; build_args "$2" "$3" "" . "" current "$4" main' _ "$root/scripts/publish-image.sh" "$component" "$HEAD_SHA" "$(staging_ref "$component")")
+  contains_arg "type=inline" "${unset_vis_cache_args[@]}" \
+    || fail "${component} build with unset visibility must fail closed to inline cache export"
+  grep_array unset_vis_cache_args -q 'mode=max' \
+    && fail "${component} build with unset visibility must not export intermediate layers to :buildcache"
+  readarray -d '' -t manual_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=false build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" manual)
   contains_arg "type=registry,ref=${image}:buildcache" "${manual_cache_args[@]}" \
     || fail "${component} manual build may still import :buildcache"
   contains_arg "type=inline" "${manual_cache_args[@]}" \
     || fail "${component} manual build must use inline cache export"
   grep_array manual_cache_args -q 'mode=max' \
     && fail "${component} manual build must not overwrite :buildcache"
-  readarray -d '' -t legacy_cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" legacy "$(staging_ref "$component")" main)
+  readarray -d '' -t legacy_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=false build_args "$component" "$HEAD_SHA" "" . "" legacy "$(staging_ref "$component")" main)
   contains_arg "type=inline" "${legacy_cache_args[@]}" \
     || fail "${component} legacy build must use inline cache export"
   grep_array legacy_cache_args -q ':buildcache' \

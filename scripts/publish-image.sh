@@ -370,10 +370,10 @@ build_args() {
       --cache-from "type=registry,ref=${image}:buildcache"
       --cache-from "type=registry,ref=${image}:latest"
     )
-    if [[ "$mode" == "manual" ]]; then
-      cache_args+=(--cache-to type=inline)
-    else
+    if [[ "$mode" != "manual" && "${JMODGUARD_REPOSITORY_PRIVATE:-true}" == "false" ]]; then
       cache_args+=(--cache-to "type=registry,ref=${image}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+    else
+      cache_args+=(--cache-to type=inline)
     fi
   fi
   local -a args=(
