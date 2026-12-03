@@ -253,6 +253,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     const picker = pickerRef.current;
     const list = listRef.current;
     const viewport = picker.ownerDocument.documentElement;
+    let listHeight = 0;
     const measure = () => {
       const { top, bottom } = picker.getBoundingClientRect();
       // The popup has a four-pixel gap from the trigger and the viewport edge.
@@ -264,7 +265,10 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
       const placeAbove = below < optionHeight && above > below;
       list.toggleAttribute("data-picker-above", placeAbove);
       list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
-      revealActivePickerOption(list);
+      const height = list.clientHeight;
+      // Scrolling the page can remeasure a sticky list without moving its scrollport.
+      if (height < listHeight) revealActivePickerOption(list);
+      listHeight = height;
     };
     measure();
     const observer = window.ResizeObserver && new window.ResizeObserver(measure);

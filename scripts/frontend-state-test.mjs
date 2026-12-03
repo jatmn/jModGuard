@@ -5218,6 +5218,62 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
       }
     });
   }
+  await t.test('wheel chaining preserves the open picker scroll position', async () => {
+    preview = false;
+    await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 700 } });
+    await browser.send('browsingContext.navigate', { context: browser.context,
+      url: `http://127.0.0.1:${server.address().port}/?stress=wheel`, wait: 'complete' });
+    const evaluate = async expression => {
+      const evaluation = await browser.send('script.evaluate', {
+        target: { context: browser.context }, awaitPromise: true, expression,
+      });
+      assert.equal(evaluation.type, 'success', evaluation.exceptionDetails?.text);
+      return JSON.parse(evaluation.result.value);
+    };
+    const pickerState = (condition) => evaluate(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      for (let i = 0; i < 180; i++) {
+        const list = document.querySelector('#guild-select-list');
+        if (list && !list.hidden && (${condition})) {
+          await frame();
+          const { top, left, width, height } = list.getBoundingClientRect();
+          return JSON.stringify({ top, left, width, height, page: scrollY, scroll: list.scrollTop,
+            end: list.scrollHeight - list.clientHeight, active: list.getAttribute('aria-activedescendant') });
+        }
+        await frame();
+      }
+      throw new Error('picker scroll condition not reached');
+    })()`);
+    await evaluate(`(async () => {
+      for (let i = 0; i < 180; i++) {
+        const button = document.querySelector('#guild-select');
+        if (button && document.querySelector('.sf-sub-bar')) {
+          document.querySelector('#content').style.minHeight = '3000px';
+          scrollTo(0, 600);
+          button.click();
+          return JSON.stringify(true);
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      throw new Error('picker trigger not ready');
+    })()`);
+    const start = await pickerState('scrollY >= 590');
+    const wheel = deltaY => browser.send('input.performActions', { context: browser.context, actions: [{
+      type: 'wheel', id: 'server-picker-wheel',
+      actions: [{ type: 'scroll', x: Math.round(start.left + start.width / 2),
+        y: Math.round(start.top + start.height / 2), deltaX: 0, deltaY }],
+    }] });
+    assert.ok(start.end > 0, 'the list must overflow');
+    await wheel(Math.ceil(start.end));
+    const end = await pickerState('list.scrollTop >= list.scrollHeight - list.clientHeight - 1');
+    assert.equal(end.page, start.page, 'the first wheel gesture scrolls the list');
+    await wheel(200);
+    const chained = await pickerState(`scrollY > ${end.page}`);
+    assert.equal(chained.top, end.top, 'the sticky picker stays in place when the page scrolls');
+    assert.equal(chained.height, end.height, 'chaining does not resize the picker');
+    assert.equal(chained.active, end.active, 'wheel gestures do not change the keyboard-active option');
+    assert.equal(chained.scroll, end.scroll, 'document scrolling preserves the user’s position in the list');
+  });
 });
 
 // Measures the dashboard and the compact control sizes in the real layout engine (#590).
