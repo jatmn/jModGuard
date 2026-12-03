@@ -242,7 +242,14 @@ does not rebuild the API; API-only source does not rebuild the bot. Shared sourc
 launcher, migrations, every Cargo manifest and the license affect both services.
 The WebUI has its own inputs, including schema/compatibility-label sources. Missing
 history or registry evidence rebuilds conservatively. PR tests do not build/push
-release images. Published image layers use the previous `latest` cache.
+release images. Bot and API builds layer third-party dependency compilation and
+workspace crates in dependency order and reuse builder-stage layers through a
+per-component `:buildcache` registry cache (`mode=max`, `ignore-error=true`),
+with `:latest` as fallback. Manual historical builds read `:buildcache` without
+overwriting it, and WebUI/legacy builds retain inline `:latest` caching.
+`cargo fetch` reads `GITHUB_TOKEN` only through an ephemeral BuildKit secret
+mount and inline credential helper, so exported cache layers contain no
+credentials.
 
 The package jobs alone receive `packages: write`; each uses the ephemeral
 `GITHUB_TOKEN`, not a registry PAT. For all three existing GHCR packages, grant

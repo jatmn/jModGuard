@@ -481,12 +481,24 @@ pub struct ProcessInfo {
     pub schedulable_cpus: Option<u32>,
 }
 
+static BUILD_COMMIT: OnceLock<Option<String>> = OnceLock::new();
+
+/// Record the source commit baked into the executing binary; call early in `main`.
+/// Keeping `option_env!("JMODGUARD_BUILD_SHA")` in the leaf service binaries lets
+/// `jmodguard-runtime` and downstream libraries stay cached across commits.
+pub fn set_build_commit(sha: Option<&str>) {
+    let _ = BUILD_COMMIT.set(parse_build_commit(sha));
+}
+
+fn parse_build_commit(sha: Option<&str>) -> Option<String> {
+    sha.and_then(|sha| identifier(sha).filter(|sha| sha != "unknown"))
+}
+
 impl ProcessInfo {
     pub fn current() -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            commit: option_env!("JMODGUARD_BUILD_SHA")
-                .and_then(|sha| identifier(sha).filter(|sha| sha != "unknown")),
+            commit: BUILD_COMMIT.get().cloned().flatten(),
             started_at_ms: process_started_at_ms(),
             pod: env_identifier("BUNNYNET_MC_PODID").or_else(|| env_identifier("HOSTNAME")),
             region: env_identifier("BUNNYNET_MC_REGION"),
@@ -906,5 +918,17 @@ mod tests {
         assert_eq!(bounded_label(&format!(" {prefix}🦀tail ")), prefix);
         assert_eq!(identifier("pod-1"), Some("pod-1".into()));
         assert_eq!(identifier("has space"), None);
+    }
+
+    #[test]
+    fn build_commit_records_valid_sha_and_rejects_unknown_or_invalid() {
+        assert_eq!(parse_build_commit(None), None);
+        assert_eq!(parse_build_commit(Some("unknown")), None);
+        assert_eq!(parse_build_commit(Some("  ")), None);
+        assert_eq!(parse_build_commit(Some("abc def")), None);
+        let sha = "a".repeat(40);
+        assert_eq!(parse_build_commit(Some(&sha)), Some(sha.clone()));
+        set_build_commit(Some(&sha));
+        assert_eq!(ProcessInfo::current().commit, Some(sha));
     }
 }

@@ -186,8 +186,8 @@ grep -Fq 'docker "$@" || publish_fail "docker failed: $*"' "$root/scripts/publis
   push_trace="$TEST_SIGNING_DIR/push-trace"
   push_metadata="$TEST_SIGNING_DIR/build-metadata"
   build_context="$TEST_SIGNING_DIR/source context"
-  build=(buildx build --tag "$(staging_ref api)" "$build_context")
-  push=(buildx build --push --tag "$(staging_ref api)" "$build_context" --metadata-file "$push_metadata")
+  build=(buildx build --cache-from "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache" --tag "$(staging_ref api)" "$build_context")
+  push=(buildx build --push --cache-from "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache" --cache-to "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" --tag "$(staging_ref api)" "$build_context" --metadata-file "$push_metadata")
   push_error='ERROR: failed to push: blob unknown to registry'
   argv_matches() {
     local -n expected_argv="$1"
@@ -354,6 +354,40 @@ for component in bot api webui; do
       || fail "${component} must advertise current schema 35 (${field})"
   done
 done
+
+# Service builds cache intermediate builder stages through a dedicated :buildcache
+# registry tag; manual historical builds, legacy layouts and WebUI never overwrite it.
+for component in bot api; do
+  image="ghcr.io/jatmn/jmodguard-${component}"
+  for cache_mode in main release nightly; do
+    readarray -d '' -t cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" "$cache_mode")
+    contains_arg "type=registry,ref=${image}:buildcache" "${cache_args[@]}" \
+      || fail "${component} (${cache_mode}) must import :buildcache"
+    contains_arg "type=registry,ref=${image}:latest" "${cache_args[@]}" \
+      || fail "${component} (${cache_mode}) must keep :latest cache fallback"
+    contains_arg "type=registry,ref=${image}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" "${cache_args[@]}" \
+      || fail "${component} (${cache_mode}) must export mode=max :buildcache"
+  done
+  readarray -d '' -t manual_cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" manual)
+  contains_arg "type=registry,ref=${image}:buildcache" "${manual_cache_args[@]}" \
+    || fail "${component} manual build may still import :buildcache"
+  contains_arg "type=inline" "${manual_cache_args[@]}" \
+    || fail "${component} manual build must use inline cache export"
+  grep_array manual_cache_args -q 'mode=max' \
+    && fail "${component} manual build must not overwrite :buildcache"
+  readarray -d '' -t legacy_cache_args < <(build_args "$component" "$HEAD_SHA" "" . "" legacy "$(staging_ref "$component")" main)
+  contains_arg "type=inline" "${legacy_cache_args[@]}" \
+    || fail "${component} legacy build must use inline cache export"
+  grep_array legacy_cache_args -q ':buildcache' \
+    && fail "${component} legacy build must not touch :buildcache"
+done
+readarray -d '' -t webui_cache_args < <(build_args webui "$HEAD_SHA" "" . "" current "$(staging_ref webui)" main)
+contains_arg "type=registry,ref=ghcr.io/jatmn/jmodguard-webui:latest" "${webui_cache_args[@]}" \
+  || fail 'webui must import :latest cache'
+contains_arg "type=inline" "${webui_cache_args[@]}" \
+  || fail 'webui must keep inline cache export'
+grep_array webui_cache_args -q ':buildcache' \
+  && fail 'webui must not use :buildcache'
 
 # Migration origins are distinct from exact application runtime ranges.
 for field in update-control=3 upgrade-min-core=23 upgrade-min-guild=17 guild-schema=25; do
