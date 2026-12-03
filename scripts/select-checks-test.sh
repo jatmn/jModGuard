@@ -37,38 +37,43 @@ expect_each() {
   done
 }
 
-rust="contracts fmt dylint api bot runtime updater core integration boundaries supply-chain remote-database publish-tests bootstrap"
-all="contracts frontend fmt dylint api bot runtime updater core integration boundaries publish-tests bootstrap pullfrog runner-tests supply-chain remote-database"
+api_groups="api-clippy api-test api-no-default"
+api_embed_groups="api-embed-clippy api-test api-build"
+bot_groups="bot-clippy bot-test"
+integration_groups="integration-clippy integration"
+rust="contracts fmt dylint $api_groups $bot_groups runtime updater core $integration_groups boundaries supply-chain remote-database publish-tests bootstrap"
+all="contracts frontend fmt dylint $api_groups $bot_groups runtime updater core $integration_groups boundaries publish-tests bootstrap pullfrog runner-tests supply-chain remote-database"
 
 expect "contracts" docs/INSTALL.md
 expect "contracts" README.md
 expect "contracts" config.example.toml
 expect_each "contracts runner-tests" AGENTS.md docs/CI.md
 # Browser files reach Rust only through the default embed-ui feature, so they
-# skip the API built without it. A real API change still runs both halves once.
-expect "contracts frontend api-embed supply-chain" frontend/app.js frontend/administration/index.html
-expect "contracts frontend api-embed publish-tests supply-chain" tools/webui/package-lock.json
-expect "contracts frontend api-embed publish-tests supply-chain" tools/webui/build.mjs
-expect "contracts frontend fmt dylint api boundaries integration supply-chain" frontend/app.js crates/api/src/lib.rs
+# skip the API built without it. A real API change still runs both halves once,
+# and integration subsumes the standalone default-feature API/bot builds.
+expect "contracts frontend $api_embed_groups supply-chain" frontend/app.js frontend/administration/index.html
+expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/package-lock.json
+expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/build.mjs
+expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" frontend/app.js crates/api/src/lib.rs
 expect_each "contracts frontend" \
   scripts/frontend-state-test.mjs scripts/frontend-test-assert.mjs scripts/frontend-contrast-test.mjs \
   scripts/frontend-warmup-test.mjs scripts/frontend-sr-only-test.mjs scripts/package-webui.mjs \
   scripts/package-webui-test.mjs scripts/administration-state-test.mjs scripts/require-host-eslint-node.sh \
   tools/eslint/package.json tools/eslint-web-selftest.sh
-expect "contracts fmt dylint api boundaries integration supply-chain" crates/api/src/lib.rs
-expect "contracts fmt dylint api boundaries integration supply-chain" crates/api/Cargo.toml
-expect "contracts frontend fmt dylint api boundaries integration supply-chain" crates/api/src/web/template_preview_cases.json
-expect "contracts fmt dylint integration supply-chain" crates/integration-tests/tests/dual_process_smoke.rs
-expect "contracts fmt dylint integration remote-database supply-chain" crates/integration-tests/Cargo.toml
+expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/lib.rs
+expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/Cargo.toml
+expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/web/template_preview_cases.json
+expect "contracts fmt dylint $integration_groups supply-chain" crates/integration-tests/tests/dual_process_smoke.rs
+expect "contracts fmt dylint $integration_groups remote-database supply-chain" crates/integration-tests/Cargo.toml
 expect_each "contracts fmt dylint remote-database supply-chain" \
   crates/integration-tests/tests/remote_database_smoke.rs crates/integration-tests/tests/guild_store_smoke.rs
 expect "contracts frontend publish-tests supply-chain" Dockerfile.webui
-expect_each "contracts fmt dylint bot api updater boundaries integration supply-chain remote-database" \
+expect_each "contracts fmt dylint $bot_groups $api_groups updater boundaries $integration_groups supply-chain remote-database" \
   crates/bot/src/main.rs crates/bot/src/action_worker.rs crates/bot/Cargo.toml
-expect "contracts fmt bot updater core bootstrap publish-tests supply-chain" Dockerfile.bot
-expect "contracts fmt api updater core boundaries integration bootstrap publish-tests supply-chain" Dockerfile.api
-expect_each "contracts fmt dylint runtime boundaries core integration supply-chain" crates/runtime/src/lib.rs crates/runtime/Cargo.toml
-expect_each "contracts fmt dylint updater api bot boundaries supply-chain" crates/updater/src/lib.rs crates/updater/Cargo.toml
+expect "contracts fmt $bot_groups bot-build updater core bootstrap publish-tests supply-chain" Dockerfile.bot
+expect "contracts fmt $api_groups updater core boundaries $integration_groups bootstrap publish-tests supply-chain" Dockerfile.api
+expect_each "contracts fmt dylint runtime boundaries core $integration_groups supply-chain" crates/runtime/src/lib.rs crates/runtime/Cargo.toml
+expect_each "contracts fmt dylint updater $api_groups api-build $bot_groups bot-build boundaries supply-chain" crates/updater/src/lib.rs crates/updater/Cargo.toml
 expect_each "contracts dylint supply-chain" \
   dylint.toml tools/dylint/test-flake/src/lib.rs scripts/dylint.sh scripts/dylint-test.sh scripts/ci-dylint-libs.sh
 expect_each "contracts frontend dylint supply-chain" scripts/check-test-flakes.mjs scripts/check-test-flakes.test.mjs tools/test-flake-allowlist.tsv
@@ -89,7 +94,7 @@ expect_each "contracts runner-tests" \
   scripts/ci-timed-cargo-test.sh
 expect "$rust runner-tests" rust-toolchain.toml
 # Core consumers need coverage, but independent packages and shell fixtures do not.
-core="contracts fmt dylint api bot updater core integration boundaries supply-chain remote-database"
+core="contracts fmt dylint $api_groups $bot_groups updater core $integration_groups boundaries supply-chain remote-database"
 # all_rust groups shared src/migrations skip on purpose. A new rust group must
 # join $core or this list; leaving it out of both is a silent shared-source skip.
 core_omits="runtime publish-tests bootstrap"
@@ -121,7 +126,7 @@ expect "$all" mystery.bin
 # After --files --, a path named like an option is still a path.
 expect "$all" -- --odd.bin
 expect "contracts" -- docs/INSTALL.md
-expect "contracts frontend api-embed supply-chain" -- frontend/app.js --odd.md
+expect "contracts frontend $api_embed_groups supply-chain" -- frontend/app.js --odd.md
 expect "contracts updater publish-tests supply-chain" scripts/publish-image.sh
 expect_each "contracts publish-tests supply-chain" \
   scripts/publish-image-test.sh scripts/prepare-publication.sh scripts/prepare-publication-test.sh
@@ -235,25 +240,51 @@ expect_lint_packages '' dylint.toml crates/api/src/lib.rs
 expect_lint_packages '' mystery.bin
 bash "$selector" matrix --files docs/INSTALL.md >"$scratch/docs.json"
 bash "$selector" matrix --files src/db.rs >"$scratch/core.json"
+bash "$selector" matrix --files frontend/app.js >"$scratch/frontend.json"
+bash "$selector" matrix --files crates/updater/src/lib.rs >"$scratch/updater.json"
+bash "$selector" matrix --files Dockerfile.bot >"$scratch/docker-bot.json"
 node --input-type=module - "$scratch" <<'JS'
 import fs from "node:fs";
 import assert from "node:assert/strict";
 const read = name => JSON.parse(fs.readFileSync(`${process.argv[2]}/${name}.json`));
+const rustLanes = jobs => jobs.filter(j => j.lane.startsWith("rust-")).map(j => [j.lane, j.groups]);
 const docs = read("docs").include;
 assert.equal(docs.length, 1);
 assert.equal(docs[0].groups, "contracts");
 assert.equal(docs[0].rust, false);
 const core = read("core").include;
-assert.deepEqual(core.filter(j => j.lane.startsWith("rust-")).map(j => [j.lane, j.groups]), [
-  ["rust-api", "api boundaries"],
-  ["rust-bot", "bot integration"],
+assert.deepEqual(rustLanes(core), [
+  ["rust-clippy", "api-clippy bot-clippy integration-clippy boundaries"],
+  ["rust-api", "api-test"],
+  ["rust-api-no-default", "api-no-default"],
+  ["rust-bot", "bot-test"],
+  ["rust-integration", "integration"],
   ["rust-core", "updater core"],
 ]);
 assert.equal(new Set(core.flatMap(j => j.groups.split(" "))).size, core.flatMap(j => j.groups.split(" ")).length);
+assert.deepEqual(rustLanes(read("frontend").include), [
+  ["rust-clippy", "api-embed-clippy"],
+  ["rust-api", "api-test"],
+  ["rust-integration", "api-build"],
+]);
+assert.deepEqual(rustLanes(read("updater").include), [
+  ["rust-clippy", "api-clippy bot-clippy boundaries"],
+  ["rust-api", "api-test"],
+  ["rust-api-no-default", "api-no-default"],
+  ["rust-bot", "bot-test"],
+  ["rust-integration", "api-build bot-build"],
+  ["rust-core", "updater"],
+]);
+assert.deepEqual(rustLanes(read("docker-bot").include), [
+  ["rust-clippy", "bot-clippy"],
+  ["rust-bot", "bot-test"],
+  ["rust-integration", "bot-build"],
+  ["rust-core", "updater core"],
+]);
 JS
 # Matrix scheduling must neither omit nor duplicate a selected gate, including
 # narrow service changes and the full fallback plan.
-for path in docs/INSTALL.md crates/api/src/lib.rs crates/bot/src/main.rs crates/bot/src/action_worker.rs \
+for path in docs/INSTALL.md frontend/app.js Dockerfile.bot crates/api/src/lib.rs crates/bot/src/main.rs crates/bot/src/action_worker.rs \
   crates/runtime/src/lib.rs crates/updater/src/main.rs crates/integration-tests/src/lib.rs src/db.rs src/types.rs Cargo.lock mystery.bin; do
   bash "$selector" plan --files "$path" >"$scratch/plan"
   bash "$selector" matrix --files "$path" >"$scratch/matrix.json"

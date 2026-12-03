@@ -411,7 +411,7 @@ case "$*" in
     fi
     ;;
   'metadata --no-deps --format-version 1')
-    printf '%s\n' '{"packages":[{"name":"jmodguard-api","targets":[{"kind":["lib"]}]},{"name":"jmodguard-integration-tests","targets":[{"kind":["lib"]}]}]}'
+    printf '%s\n' '{"packages":[{"name":"jmodguard-api","targets":[{"kind":["lib"]}]},{"name":"jmodguard-bot","targets":[{"kind":["lib"]}]},{"name":"jmodguard-integration-tests","targets":[{"kind":["lib"]}]}]}'
     ;;
   'build --locked -p jmodguard-'*' --message-format=json-render-diagnostics')
     printf '{"reason":"compiler-artifact","target":{"name":"%s"},"executable":"/fixture/%s"}\n' "$4" "$4"
@@ -453,17 +453,47 @@ run_fixture_cargo_preflight() {
   ) >"$fixture/cargo-preflight.log" 2>&1
 }
 
-if ! run_fixture_cargo_preflight 0 --only api --only integration; then
+if ! run_fixture_cargo_preflight 0 --only api-no-default --only integration; then
   cat "$fixture/cargo-preflight.log" >&2
   fail 'nextest and ignored-smoke preflight must pass with successful tools'
 fi
 grep -Eq '^cargo nextest run .* -p jmodguard-api --no-default-features --lib$' "$cargo_log" \
   || fail 'nextest must forward the API package, no-default-features and lib selections'
+grep -Fxq 'cargo build --locked -p jmodguard-api --no-default-features' "$cargo_log" \
+  || fail 'api-no-default must verify the no-default-features API binary build'
 grep -Fxq 'cargo test --locked -p jmodguard-integration-tests --test dual_process_smoke -- --exact smoke_fixture --ignored --test-threads=1 --nocapture' "$cargo_log" \
   || fail 'the ignored dual-process smoke must use the GNU per-test runner'
+if grep -Fxq 'cargo update --workspace --locked' "$cargo_log"; then
+  fail 'non-supply-chain --only lanes must not duplicate cargo update --workspace --locked'
+fi
+
+# api-no-default and bot-test do not embed the WebUI and must skip npm setup.
+no_npm_bin="$fixture/no-npm-bin"
+mkdir -p "$no_npm_bin"
+cat >"$no_npm_bin/npm" <<'SH'
+#!/bin/bash
+echo 'ci-preflight test: unexpected npm invocation' >&2
+exit 9
+SH
+chmod +x "$no_npm_bin/npm"
+if ! (
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only api-no-default --only bot-test
+) >"$fixture/no-npm.log" 2>&1; then
+  cat "$fixture/no-npm.log" >&2
+  fail 'api-no-default and bot-test must not require tools/webui npm build'
+fi
+
+# supply-chain owns the single CI workspace lockfile verification.
+: >"$cargo_log"
+run_fixture_cargo_preflight 0 --only supply-chain || true
+grep -Fxq 'cargo update --workspace --locked' "$cargo_log" \
+  || fail 'supply-chain must run cargo update --workspace --locked'
 
 preflight_rc=0
-run_fixture_cargo_preflight 101 --only api || preflight_rc=$?
+run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
 [ "$preflight_rc" -eq 101 ] || fail "nextest exit 101 must reach the caller, got $preflight_rc"
 echo 'ci-preflight test: nextest argv, ignored-test fallback and failure propagation verified'
 

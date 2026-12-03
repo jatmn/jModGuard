@@ -23,7 +23,7 @@ commit's checks. New commits and reopened PRs still run affected checks.
 | Touched surface | Checks |
 |---|---|
 | Documentation or sample configuration | Contracts, plus `runner-tests` for `AGENTS.md` and `docs/CI.md` because the audit-expiry self-check reads them |
-| Frontend | Frontend and the default-feature API that embeds the generated UI (`api-embed`); the API built without the UI cannot observe these files |
+| Frontend | Frontend and the default-feature API checks that embed the generated UI (`api-embed-clippy`, `api-test`, `api-build`); the API built without the UI cannot observe these files |
 | API or bot | That service, integration, boundaries, formatting, scoped Dylint and supply chain, plus the API, updater and remote database groups for bot changes |
 | Shared root source or migrations | Core plus bot/API/updater/integration consumers and remote databases |
 | Runtime | Runtime and its core/integration consumers, boundaries, formatting, Dylint and supply chain |
@@ -38,12 +38,23 @@ produced by `src/log_embeds.rs` and read `src/types.rs` for command forms and au
 events. Changes to those files select these consumers in addition to their usual
 groups.
 
-Selected groups run in up to eight jobs: quick contracts/shell checks/formatting,
-frontend, three Rust jobs, Dylint, supply chain and remote databases. Rust work is
-split into API/boundaries, bot/integration, and core/updater/runtime. Each selected
-group still runs its existing independent package commands and feature variants.
-Bot and integration share their service builds on one runner; each job has its own
-Cargo target directory. The Rust jobs restore the existing shared dependency cache
+Selected groups run in up to eleven jobs: quick contracts/shell checks/formatting,
+frontend, six Rust jobs, Dylint, supply chain and remote databases. Rust work is
+balanced by step across Clippy/boundaries (`rust-clippy`), default-feature API
+tests (`rust-api`), `--no-default-features` API tests and binary build
+(`rust-api-no-default`), bot tests (`rust-bot`), integration tests plus
+dual-process smoke or standalone service builds (`rust-integration`), and
+core/updater/runtime (`rust-core`). Each selected group still runs its existing
+independent package commands and feature variants. When `integration` is
+selected, its `dual_process_smoke` build covers both default-feature service
+binaries so standalone `api-build` and `bot-build` are not repeated; when
+`integration` is omitted, those standalone build groups still run. Explicit
+workspace lockfile verification (`cargo update --workspace --locked`) runs once
+in `supply-chain` (always selected for Rust/publication plans) and once in full
+local preflight, while every Cargo invocation retains `--locked`. `rust-clippy`
+runs only static checks and skips installing `cargo-nextest`; `rust-bot` and
+`rust-api-no-default` skip building `tools/webui`. Each job has its own Cargo
+target directory. The Rust jobs restore the existing shared dependency cache
 and use pinned sccache 0.19.0 to share compiler outputs through GitHub's cache.
 Source, feature, compiler and embedded-file changes invalidate compiler entries;
 cache hits never skip tests. Linking and check-only compiler calls still run,

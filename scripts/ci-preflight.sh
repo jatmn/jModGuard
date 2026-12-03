@@ -452,9 +452,10 @@ Run the CI gates locally or on an ephemeral GitHub-hosted Linux runner.
 since the base, including uncommitted and untracked files, and the full suite
 when the change needs it. With neither flag, run the full suite.
 GitHub Actions groups affected checks into jobs. Known groups: contracts,
-frontend, fmt, dylint, api, api-embed, bot, runtime, updater, core,
-integration, boundaries, publish-tests, bootstrap, pullfrog, runner-tests,
-supply-chain.
+frontend, fmt, dylint, api-clippy, api-embed-clippy, api-test, api-no-default,
+api-build, bot-clippy, bot-test, bot-build, runtime, updater, core,
+integration-clippy, integration, boundaries, publish-tests, bootstrap, pullfrog,
+runner-tests, supply-chain.
 By default the whitespace diff base is origin/main. Pass --base origin/<branch>
 for a PR whose base is not main. Scheduled builds set
 JMODGUARD_AUDIT_FAIL_CLOSED=1 so cargo-audit fails the job.
@@ -464,7 +465,7 @@ EOF
 base_ref="${JMODGUARD_PREFLIGHT_BASE:-origin/main}"
 only_names=""
 affected=0
-known_only="contracts frontend fmt dylint api api-embed bot runtime updater core integration boundaries publish-tests bootstrap pullfrog runner-tests supply-chain"
+known_only="contracts frontend fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime updater core integration-clippy integration boundaries publish-tests bootstrap pullfrog runner-tests supply-chain"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base)
@@ -517,12 +518,18 @@ if [ "$affected" -eq 1 ]; then
   if [ "${#affected_paths[@]}" -gt 0 ]; then
     affected_groups="$(bash scripts/select-checks.sh plan --files -- "${affected_paths[@]}" | tr '\n' ' ')"
   fi
-  # A plan with every group is the full suite; api stands in for api-embed.
+  # A plan with every group is the full suite; api-clippy stands in for
+  # api-embed-clippy, and integration builds both service binaries.
   affected_full=1
   for group in $known_only; do
     case " $affected_groups " in
       *" $group "*) only_names="${only_names} $group" ;;
-      *) [ "$group" = api-embed ] || affected_full=0 ;;
+      *)
+        case "$group" in
+          api-embed-clippy|api-build|bot-build) ;;
+          *) affected_full=0 ;;
+        esac
+        ;;
     esac
   done
   if [ "$affected_full" -eq 1 ]; then
@@ -843,22 +850,20 @@ whitespace_check() {
   git diff --check
 }
 
-run_cargo() {
-  if should_run fmt || should_run dylint || should_run api || should_run api-embed || should_run bot || should_run runtime || should_run updater || should_run core || should_run integration || should_run boundaries || should_run supply-chain; then
-    return 0
-  fi
-  return 1
-}
-
 # Rust's default embed-ui and the publication tests consume the same built assets.
-if should_run api || should_run api-embed || should_run integration || should_run dylint || should_run frontend || should_run publish-tests; then
+if should_run api-clippy || should_run api-embed-clippy || should_run api-test || should_run api-build \
+  || should_run integration-clippy || should_run integration || should_run dylint \
+  || should_run frontend || should_run publish-tests; then
   bash scripts/require-host-eslint-node.sh
   npm ci --ignore-scripts --prefix tools/webui
   npm audit --prefix tools/webui --audit-level=high
   npm run build --prefix tools/webui
 fi
 
-if run_cargo; then
+# Every Rust Cargo invocation passes --locked; run the explicit workspace
+# lockfile check once in full preflight and once in the supply-chain lane
+# (which select-checks always adds to every Rust/publication plan).
+if [ -z "${only_names}" ] || should_run supply-chain; then
   echo 'ci-preflight: cargo update --workspace --locked'
   cargo update --workspace --locked
 fi
@@ -939,33 +944,39 @@ if [ -z "${only_names}" ]; then
   echo 'ci-preflight: cargo test --locked -p jmodguard-api --no-default-features --lib'
   run_timed_cargo_test cargo test --locked -p jmodguard-api --no-default-features --lib || exit $?
 else
-  # api-embed is the default-feature half of api: browser files reach Rust only
-  # through embed-ui, so the API built without it cannot observe them.
-  if should_run api || should_run api-embed; then
+  # api-embed-clippy is the default-feature half of api-clippy: browser files
+  # reach Rust only through embed-ui, so the API built without it cannot observe them.
+  if should_run api-clippy || should_run api-embed-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings
-    if should_run api; then
+    if should_run api-clippy; then
       echo 'ci-preflight: cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings'
       cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings
     fi
+  fi
+  if should_run api-test; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-api'
     run_timed_cargo_test cargo test --locked -p jmodguard-api || exit $?
-    if should_run api; then
-      echo 'ci-preflight: cargo test --locked -p jmodguard-api --no-default-features --lib'
-      run_timed_cargo_test cargo test --locked -p jmodguard-api --no-default-features --lib || exit $?
-    fi
+  fi
+  if should_run api-no-default; then
+    echo 'ci-preflight: cargo test --locked -p jmodguard-api --no-default-features --lib'
+    run_timed_cargo_test cargo test --locked -p jmodguard-api --no-default-features --lib || exit $?
+    echo 'ci-preflight: cargo build --locked -p jmodguard-api --no-default-features'
+    cargo build --locked -p jmodguard-api --no-default-features
+  fi
+  if should_run api-build; then
     echo 'ci-preflight: cargo build --locked -p jmodguard-api'
     cargo build --locked -p jmodguard-api
-    if should_run api; then
-      echo 'ci-preflight: cargo build --locked -p jmodguard-api --no-default-features'
-      cargo build --locked -p jmodguard-api --no-default-features
-    fi
   fi
-  if should_run bot; then
+  if should_run bot-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
+  fi
+  if should_run bot-test; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-bot'
     run_timed_cargo_test cargo test --locked -p jmodguard-bot || exit $?
+  fi
+  if should_run bot-build; then
     echo 'ci-preflight: cargo build --locked -p jmodguard-bot'
     cargo build --locked -p jmodguard-bot
   fi
@@ -987,9 +998,11 @@ else
     echo 'ci-preflight: cargo test --locked -p jmodguard'
     run_timed_cargo_test cargo test --locked -p jmodguard || exit $?
   fi
-  if should_run integration; then
+  if should_run integration-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings
+  fi
+  if should_run integration; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-integration-tests'
     run_timed_cargo_test cargo test --locked -p jmodguard-integration-tests || exit $?
     run_dual_process_smoke || exit $?

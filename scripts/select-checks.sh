@@ -47,8 +47,12 @@ done
 [ -n "$mode" ] || { usage >&2; exit 2; }
 
 groups=(
-  contracts frontend fmt dylint api api-embed bot runtime updater core
-  integration boundaries publish-tests bootstrap pullfrog runner-tests
+  contracts frontend fmt dylint
+  api-clippy api-embed-clippy api-test api-no-default api-build
+  bot-clippy bot-test bot-build
+  runtime updater core
+  integration-clippy integration
+  boundaries publish-tests bootstrap pullfrog runner-tests
   supply-chain remote-database
 )
 selected=""
@@ -71,6 +75,37 @@ add() {
   exit 2
 }
 
+drop() {
+  local padded=" ${selected} "
+  padded="${padded// $1 / }"
+  padded="${padded# }"
+  selected="${padded% }"
+}
+
+add_api() {
+  add api-clippy
+  add api-test
+  add api-no-default
+  add api-build
+}
+
+add_api_embed() {
+  add api-embed-clippy
+  add api-test
+  add api-build
+}
+
+add_bot() {
+  add bot-clippy
+  add bot-test
+  add bot-build
+}
+
+add_integration() {
+  add integration-clippy
+  add integration
+}
+
 all_groups() {
   echo "select-checks: all groups: $*" >&2
   full=1
@@ -84,8 +119,11 @@ all_groups() {
 
 all_rust() {
   dylint_full=1
+  add_api
+  add_bot
+  add_integration
   local group
-  for group in fmt dylint api bot runtime updater core integration boundaries supply-chain remote-database publish-tests bootstrap; do
+  for group in fmt dylint runtime updater core boundaries supply-chain remote-database publish-tests bootstrap; do
     add "$group"
   done
 }
@@ -95,8 +133,11 @@ all_rust() {
 # publish-tests and bootstrap stay out too. Every all_rust group this function
 # does not add must stay listed in select-checks-test.sh core_omits.
 core_consumers() {
+  add_api
+  add_bot
+  add_integration
   local group
-  for group in fmt dylint api bot updater core integration boundaries remote-database; do
+  for group in fmt dylint updater core boundaries remote-database; do
     add "$group"
   done
 }
@@ -105,20 +146,20 @@ core_consumers() {
 # bot/API consume it through the root crate. Exercise those groups on runtime edits.
 runtime_consumers() {
   add core
-  add integration
+  add_integration
 }
 
 # jmodguard-updater is a library dependency of jmodguard-api and a release
 # binary in both the bot and API images (jmodguard-launcher).
 updater_consumers() {
-  add api
-  add bot
+  add_api
+  add_bot
   add boundaries
 }
 
 # API, updater and remote database tests exercise the bot.
 bot_consumers() {
-  add api
+  add_api
   add updater
   add remote-database
 }
@@ -199,11 +240,11 @@ classify() {
       return
       ;;
     crates/api/Cargo.toml)
-      add fmt; add dylint; add api; add boundaries; add integration; add supply-chain
+      add fmt; add dylint; add_api; add boundaries; add_integration; add supply-chain
       return
       ;;
     crates/bot/Cargo.toml)
-      add fmt; add dylint; add bot; add boundaries; add integration; add supply-chain
+      add fmt; add dylint; add_bot; add boundaries; add_integration; add supply-chain
       bot_consumers
       return
       ;;
@@ -218,11 +259,11 @@ classify() {
       return
       ;;
     crates/integration-tests/Cargo.toml)
-      add fmt; add dylint; add integration; add remote-database; add supply-chain
+      add fmt; add dylint; add_integration; add remote-database; add supply-chain
       return
       ;;
     tools/webui/*)
-      add frontend; add api-embed; add publish-tests
+      add frontend; add_api_embed; add publish-tests
       return
       ;;
     Dockerfile.webui)
@@ -231,11 +272,11 @@ classify() {
       return
       ;;
     Dockerfile.bot)
-      add fmt; add bot; add updater; add core; add bootstrap; add publish-tests
+      add fmt; add_bot; add updater; add core; add bootstrap; add publish-tests
       return
       ;;
     Dockerfile.api)
-      add api; add fmt; add updater; add core; add boundaries; add integration; add bootstrap; add publish-tests
+      add_api; add fmt; add updater; add core; add boundaries; add_integration; add bootstrap; add publish-tests
       return
       ;;
     scripts/bootstrap-container.sh|scripts/bootstrap-container-test.sh)
@@ -284,7 +325,7 @@ classify() {
       # Default API embed-ui compiles these files with include_str!. The API
       # built without that feature cannot observe them.
       add frontend
-      add api-embed
+      add_api_embed
       ;;
     docs)
       add contracts
@@ -293,11 +334,11 @@ classify() {
       local crate="${path#crates/}"
       crate="${crate%%/*}"
       case "$crate" in
-        api) add fmt; add dylint; add api; add boundaries; add integration ;;
-        bot) add fmt; add dylint; add bot; add boundaries; add integration; bot_consumers ;;
+        api) add fmt; add dylint; add_api; add boundaries; add_integration ;;
+        bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
         runtime) add fmt; add dylint; add runtime; add boundaries; runtime_consumers ;;
         updater) add fmt; add dylint; add updater; updater_consumers ;;
-        integration-tests) add fmt; add dylint; add integration ;;
+        integration-tests) add fmt; add dylint; add_integration ;;
         *) all_groups "unclassified path: $path" ;;
       esac
       ;;
@@ -352,15 +393,23 @@ if [ "$full" -eq 0 ]; then
   fi
 fi
 
-# api is the embedded-UI checks plus the API built without them.
+# api-clippy covers default and --no-default-features clippy, subsuming api-embed-clippy.
 case " ${selected} " in
-  *" api "*) selected="${selected// api-embed/}" ;;
+  *" api-clippy "*) drop api-embed-clippy ;;
+esac
+
+# integration runs dual_process_smoke, which builds both default-feature service binaries.
+case " ${selected} " in
+  *" integration "*)
+    drop api-build
+    drop bot-build
+    ;;
 esac
 
 # cargo deny / cargo audit stay on every plan that compiles or publishes Rust.
 ensure_supply_chain() {
   local group
-  for group in fmt dylint api api-embed bot runtime updater core integration boundaries remote-database publish-tests bootstrap; do
+  for group in fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime updater core integration-clippy integration boundaries remote-database publish-tests bootstrap; do
     case " ${selected} " in
       *" ${group} "*) add supply-chain; return ;;
     esac
@@ -395,9 +444,9 @@ if [ "$dylint_full" -eq 0 ]; then
   lint_targets="$selected"
   # API unit tests call bot code. Runtime consumers have binary/unit-test
   # targets that compiling them only as dependencies would not check.
-  case " $selected " in *" bot "*) lint_targets="$lint_targets api" ;; esac
-  case " $selected " in *" runtime "*) lint_targets="$lint_targets api bot updater" ;; esac
-  for group in api bot runtime updater core integration; do
+  case " $selected " in *" bot-test "*) lint_targets="$lint_targets api-test" ;; esac
+  case " $selected " in *" runtime "*) lint_targets="$lint_targets api-test bot-test updater" ;; esac
+  for group in api-test bot-test runtime updater core integration; do
     wanted=0
     case " ${lint_targets} " in *" $group "*) wanted=1 ;; esac
     case "$group" in
@@ -407,6 +456,8 @@ if [ "$dylint_full" -eq 0 ]; then
     if [ "$wanted" -eq 1 ]; then
       package="jmodguard-${group}"
       case "$group" in
+        api-test) package=jmodguard-api ;;
+        bot-test) package=jmodguard-bot ;;
         core) package=jmodguard ;;
         integration) package=jmodguard-integration-tests ;;
       esac
@@ -415,15 +466,18 @@ if [ "$dylint_full" -eq 0 ]; then
   done
 fi
 
-# Balance the measured Rust work across runners without combining package
-# feature configurations. Bot/integration share their service builds locally.
+# Balance the measured Rust work by step across runners so no lane exceeds ~5-6m
+# while keeping related clippy metadata and service smoke builds together.
 SELECTED="$selected" LINT_PACKAGES="$dylint_packages" node --input-type=module - <<'JS'
 const selected = new Set(process.env.SELECTED.trim().split(/\s+/));
 const lanes = {
   quick: ["contracts", "fmt", "publish-tests", "bootstrap", "pullfrog", "runner-tests"],
   frontend: ["frontend"],
-  "rust-api": ["api", "api-embed", "boundaries"],
-  "rust-bot": ["bot", "integration"],
+  "rust-clippy": ["api-clippy", "api-embed-clippy", "bot-clippy", "integration-clippy", "boundaries"],
+  "rust-api": ["api-test"],
+  "rust-api-no-default": ["api-no-default"],
+  "rust-bot": ["bot-test"],
+  "rust-integration": ["integration", "api-build", "bot-build"],
   "rust-core": ["runtime", "updater", "core"],
   dylint: ["dylint"],
   "supply-chain": ["supply-chain"],
