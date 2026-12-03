@@ -250,22 +250,23 @@ for (const [event, ref, expected] of [
 ]) {
   assert.equal(Function("github", `return (${cacheMode});`)({ event_name: event, ref }), expected);
 }
-for (const lane of ["rust-api", "rust-bot", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
+for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot", "rust-integration", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
   const evaluate = (key, block = jobs.get("checks"), github = {}) => {
     const match = block.match(new RegExp(`${key}: \\$\\{\\{ (.+) \\}\\}`));
     assert.ok(match, `missing ${key} workflow binding`);
     return Function("matrix", "startsWith", "github", `return (${match[1]});`)({ lane }, (value, prefix) => value.startsWith(prefix), github);
   };
-  const rustTests = ["rust-api", "rust-bot", "rust-core"].includes(lane);
-  assert.equal(Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane }, (value, prefix) => value.startsWith(prefix)), rustTests);
-  assert.equal(evaluate("RUSTC_WRAPPER", selectedChecks), rustTests ? "sccache" : "");
+  const rustLane = lane.startsWith("rust-");
+  const rustTests = rustLane && lane !== "rust-clippy";
+  assert.equal(Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane }, (value, prefix) => value.startsWith(prefix)), rustLane);
+  assert.equal(evaluate("RUSTC_WRAPPER", selectedChecks), rustLane ? "sccache" : "");
   for (const isPrivate of [false, true]) {
     assert.equal(evaluate("CARGO_BUILD_JOBS", selectedChecks, { event: { repository: { private: isPrivate } } }),
-      rustTests && !isPrivate ? "4" : "2", `${lane} Cargo build jobs (private: ${isPrivate})`);
+      rustLane && !isPrivate ? "4" : "2", `${lane} Cargo build jobs (private: ${isPrivate})`);
   }
   assert.equal(evaluate("NEED_NEXTEST", configureEnv), rustTests);
-  assert.equal(evaluate("shared-key"), rustTests ? "rust" : lane, "retain the existing dependency cache");
-  assert.equal(evaluate("cache-targets"), rustTests || ["dylint", "remote-database"].includes(lane));
+  assert.equal(evaluate("shared-key"), rustLane ? "rust" : lane, "retain the existing dependency cache");
+  assert.equal(evaluate("cache-targets"), rustLane || ["dylint", "remote-database"].includes(lane));
 }
 const socket = fs.readFileSync(path.join(root, ".github/workflows/socket.yml"), "utf8");
 // runs-on takes the label as a scalar, list or labels group, or through a matrix/env
@@ -452,7 +453,7 @@ try {
     assert.equal(binding(jobs.get("checks"), "ref", context), source);
     assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", context), "");
     assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_HEAD", context), source);
-    assert.equal(matrix().include.length, 8, "a different source requires all eight lanes");
+    assert.equal(matrix().include.length, 11, "a different source requires all eleven lanes");
     assert.equal(git("rev-parse", "HEAD"), source);
     // The provider gate result is simulated; the production job guard must
     // withhold the entire bot/API/WebUI matrix for every unsuccessful R check.
@@ -1216,7 +1217,7 @@ try {
   fs.writeFileSync(path.join(repo, "frontend/app.js"), "// new\n");
   const browser = preflight("--affected", "--base", "main");
   assert.equal(browser.status, 7, browser.stderr);
-  assert.match(browser.stdout, /^ci-preflight: affected groups: contracts frontend api-embed supply-chain$/m);
+  assert.match(browser.stdout, /^ci-preflight: affected groups: contracts frontend api-embed-clippy api-test api-build supply-chain$/m);
   assert.ok(browser.calls.includes("require-host-eslint-node.sh"), "browser changes must reach the browser gates");
   // A path the selector cannot classify needs the full suite, as it does on
   // GitHub Actions. Its option-like name must reach the selector as a path.
