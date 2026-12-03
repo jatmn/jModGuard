@@ -218,6 +218,18 @@ function ServerEnrollmentMarker({ status, id }) {
   );
 }
 
+function revealActivePickerOption(list) {
+  const activeId = list.getAttribute("aria-activedescendant");
+  const option = activeId && list.ownerDocument.getElementById(activeId);
+  if (!option) return;
+  // Scroll the list itself so moving through options leaves the page in place.
+  const listTop = list.getBoundingClientRect().top + list.clientTop;
+  const listBottom = listTop + list.clientHeight;
+  const { top, bottom } = option.getBoundingClientRect();
+  if (top < listTop) list.scrollTop += top - listTop;
+  else if (bottom > listBottom) list.scrollTop += bottom - listBottom;
+}
+
 // Native <option> elements cannot show images, so the sidebar switcher is a
 // small listbox: focus moves to the open list, which tracks the active option
 // with aria-activedescendant. It makes no requests; choosing a different server
@@ -252,10 +264,18 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
       const placeAbove = below < optionHeight && above > below;
       list.toggleAttribute("data-picker-above", placeAbove);
       list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
+      revealActivePickerOption(list);
     };
     measure();
     const observer = window.ResizeObserver && new window.ResizeObserver(measure);
-    observer?.observe(picker);
+    const workspace = picker.closest("#main-view");
+    // Wrapping in nearby rows can move the picker without resizing its own box.
+    for (const node of [
+      picker, picker.closest(".sf-hub-bar"), workspace?.querySelector(".sf-ribbon"),
+      workspace?.querySelector(".sf-rail"), picker.ownerDocument.getElementById("preview-banner"),
+    ]) {
+      if (node) observer?.observe(node, { box: "border-box" });
+    }
     window.addEventListener("resize", measure);
     window.addEventListener("scroll", measure, { passive: true });
     return () => {
@@ -274,16 +294,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     return () => document.removeEventListener("mousedown", outside);
   }, [open]);
   useEffect(() => {
-    if (!open || !guilds[active]) return;
-    const option = document.getElementById(optionId(guilds[active]));
-    if (!option) return;
-    // Scroll the list itself so moving through options leaves the page in place.
-    const list = listRef.current;
-    const listTop = list.getBoundingClientRect().top + list.clientTop;
-    const listBottom = listTop + list.clientHeight;
-    const { top, bottom } = option.getBoundingClientRect();
-    if (top < listTop) list.scrollTop += top - listTop;
-    else if (bottom > listBottom) list.scrollTop += bottom - listBottom;
+    if (open) revealActivePickerOption(listRef.current);
   }, [open, active]);
   const show = () => {
     setActive(Math.max(selectedIndex, 0));

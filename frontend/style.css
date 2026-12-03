@@ -854,6 +854,8 @@ svg.icon-neutral { color: var(--icon-neutral); }
 
 /* Workspace Hub Header & Contextual Sub-Bar */
 .sf-hub-bar { position: sticky; top: var(--sf-ribbon-bottom, 0px); z-index: 44; }
+/* An upward picker can overlap the ribbon and preview banner. */
+.sf-hub-bar:has(.server-picker-list[data-picker-above]:not([hidden])) { z-index: 51; }
 :is(.sf-ribbon, .sf-hub-bar, .sf-sub-bar)[data-nav-scrolls] { position: relative; top: auto; }
 .sf-hub-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
 .sf-hub-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }

@@ -5128,14 +5128,14 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
   }
   const domEvent = globalThis.Event;
   globalThis.Event = NodeEvent;
-  let server, browser;
+  let server, browser, preview = false;
   t.after(async () => {
     await browser?.close();
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
-  server = await serveBuiltApp(() => false, guilds, {}, (url, json) => {
+  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
       ...ANALYTICS_CONFIG,
@@ -5144,8 +5144,11 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
     return true;
   });
   browser = await launchFirefox(24);
-  for (const [width, height, checkPicker] of [[320, 640, false], [844, 390, false], [780, 275, true]]) {
-    await t.test(`${width}×${height}`, async () => {
+  for (const [width, height, checkPicker, previewMode = false] of [
+    [320, 640, false], [844, 390, false], [780, 275, true], [720, 275, true, true],
+  ]) {
+    preview = previewMode;
+    await t.test(`${width}×${height}${preview ? ' preview' : ''}`, async () => {
       await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
       await browser.send('browsingContext.navigate', { context: browser.context,
         url: `http://127.0.0.1:${server.address().port}/?stress=${width}`, wait: 'complete' });
@@ -5161,24 +5164,39 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
           };
           const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const numericFont = parseFloat(getComputedStyle(document.documentElement).fontSize);
-          const hub = await find('[data-hub="config"]');
+          const hub = await find('[data-hub="${preview ? 'records' : 'config'}"]');
           hub.click();
           const content = await find('#content');
           content.style.minHeight = '3000px';
           await find('.sf-sub-bar');
-          const add = await find('.automod-rules .page-header-actions button');
           if (${checkPicker}) {
             const trigger = await find('#guild-select');
             trigger.click();
             const list = await find('#guild-select-list');
             await frame();
+            const reachable = option => {
+              const rect = option.getBoundingClientRect();
+              const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+              return option.contains(hit);
+            };
+            const first = list.firstElementChild.querySelector('[role="option"]');
+            const last = list.lastElementChild.querySelector('[role="option"]');
+            const firstOnOpen = reachable(first);
             list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
             await frame();
             const bounds = list.getBoundingClientRect();
-            const last = list.lastElementChild.querySelector('[role="option"]').getBoundingClientRect();
-            const fullOption = last.top >= bounds.top - 0.5 && last.bottom <= bounds.bottom + 0.5;
-            return JSON.stringify({ numericFont, dropdown: bounds.toJSON(), last: last.toJSON(), viewport: innerHeight, fullOption });
+            const lastBounds = last.getBoundingClientRect();
+            const fullOption = lastBounds.top >= bounds.top - 0.5 && lastBounds.bottom <= bounds.bottom + 0.5;
+            const lastAfterEnd = reachable(last);
+            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+            await frame();
+            return JSON.stringify({
+              numericFont, dropdown: bounds.toJSON(), viewport: innerHeight, fullOption,
+              firstOnOpen, lastAfterEnd, firstAfterHome: reachable(first),
+              above: list.hasAttribute('data-picker-above'),
+            });
           }
+          const add = await find('.automod-rules .page-header-actions button');
           scrollTo(0, 1200);
           await frame();
           add.scrollIntoView({ block: 'start' });
@@ -5192,7 +5210,9 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
       const layout = JSON.parse(result.value);
       assert.equal(layout.numericFont, 24);
       if (checkPicker) {
+        if (previewMode) assert.equal(layout.above, true, 'the preview picker opens above the trigger');
         assert.ok(layout.fullOption && layout.dropdown.bottom <= layout.viewport + 0.5, JSON.stringify(layout));
+        assert.ok(layout.firstOnOpen && layout.lastAfterEnd && layout.firstAfterHome, JSON.stringify(layout));
       } else {
         assert.ok(layout.reachable, JSON.stringify(layout));
       }
