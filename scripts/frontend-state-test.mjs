@@ -4958,12 +4958,25 @@ test('a fragment-only preview stays read-only on the round trip through Administ
   assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
 });
 
-// Scrolls a tall workspace page, then records where the sticky rail and ribbon render.
-const sidebarLayoutProbe = `(async () => {
+// Scrolls a tall workspace page, then records where the pinned navigation and rail render.
+const workspaceNavigationLayoutProbe = `(async () => {
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('#logout-btn'); i++) await new Promise(resolve => setTimeout(resolve, 50));
-  document.querySelector('#content').style.minHeight = '3000px';
-  scrollTo(0, 1200);
+  const element = async selector => {
+    for (let i = 0; i < 200; i++) {
+      const match = document.querySelector(selector);
+      if (match) return match;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw new Error('Missing ' + selector);
+  };
+  await element('#logout-btn');
+  const preview = Boolean(document.querySelector('.preview-banner'));
+  const hub = await element(preview ? '#hub-nav [data-hub="records"]' : '#hub-nav [data-hub="config"]');
+  hub.click();
+  await element('.sf-sub-bar');
+  if (!preview) (await element('.sf-workbench')).style.minHeight = '1800px';
+  const content = document.querySelector('#content');
+  content.style.minHeight = '3000px';
   await frame();
   const box = selector => {
     const element = document.querySelector(selector);
@@ -4971,21 +4984,66 @@ const sidebarLayoutProbe = `(async () => {
     const { top, bottom } = element.getBoundingClientRect();
     return { top, bottom };
   };
+  const initial = { rail: box('.sidebar'), header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), content: box('#content') };
+  scrollTo(0, 1200);
+  await frame();
   const sidebar = document.querySelector('.sidebar');
   const railGuildTops = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')].map(el => Math.round(el.getBoundingClientRect().top));
   const result = { viewport: innerHeight, scrollY, position: getComputedStyle(sidebar).position,
-    ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
-    owner: box('#owner-tools'), footer: box('.sidebar-footer'),
-    railFleet: box('[data-rail-fleet]'),
+    initial, ribbon: box('.sf-ribbon'), sidebar: box('.sidebar'), banner: box('.preview-banner'),
+    header: box('.sf-hub-bar'), subBar: box('.sf-sub-bar'), inspector: box('.sf-wb-inspector'),
     railGuildDir: getComputedStyle(document.querySelector('.sf-rail-guilds')).flexDirection,
     railGuildRows: new Set(railGuildTops).size };
   sidebar.scrollTop = sidebar.scrollHeight;
   await frame();
-  Object.assign(result, { reachedFleet: box('[data-rail-fleet]') });
+  result.reachedFleet = box('[data-rail-fleet]');
+  if (!preview && innerHeight >= 480) {
+    const picker = await element('#guild-select');
+    picker.click();
+    const list = await element('#guild-select-list');
+    await frame();
+    const listRect = list.getBoundingClientRect();
+    result.picker = box('#guild-select-list');
+    result.pickerOnTop = list.contains(document.elementFromPoint(listRect.left + 10, listRect.top + 10));
+    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await frame();
+    const last = list.lastElementChild.querySelector('[role="option"]').getBoundingClientRect();
+    result.pickerLastVisible = last.top >= listRect.top - 0.5 && last.bottom <= listRect.bottom + 0.5;
+    result.pickerPageScroll = scrollY;
+    list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await frame();
+
+    const add = await element('.automod-rules .page-header-actions button');
+    add.click();
+    const dialog = await element('[role="dialog"]');
+    await frame();
+    result.dialogLabel = dialog.getAttribute('aria-label');
+    result.dialogOnTop = ['.sf-ribbon', '.sf-hub-bar', '.sf-sub-bar'].every(selector => {
+      const { left, width, top, height } = document.querySelector(selector).getBoundingClientRect();
+      const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+      return hit?.closest('.mantine-Modal-root');
+    });
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await frame();
+  }
+
+  document.querySelector('.skip-link').click();
+  await frame();
+  result.skipTarget = box('#content').top;
+  const heading = document.createElement('h2');
+  heading.id = 'navigation-layout-heading';
+  heading.style.marginTop = '1000px';
+  heading.textContent = 'More settings';
+  content.append(heading);
+  const link = document.createElement('a');
+  link.href = '#' + heading.id;
+  link.click();
+  await frame();
+  result.heading = box('#navigation-layout-heading');
   return JSON.stringify(result);
 })()`;
 
-test('desktop sidebar keeps its footer controls in view while a tall page scrolls', { timeout: 180000 }, async t => {
+test('workspace navigation and desktop rail stay in view while a tall page scrolls', { timeout: 180000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not on PATH'
     : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
   if (missing) {
@@ -5001,7 +5059,15 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
-  server = await serveBuiltApp(() => preview, Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` })));
+  const guilds = Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` }));
+  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      ...ANALYTICS_CONFIG,
+      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
+    });
+    return true;
+  });
   browser = await launchFirefox();
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
@@ -5009,24 +5075,44 @@ test('desktop sidebar keeps its footer controls in view while a tall page scroll
   for (const [width, height, previewMode, shortScreen] of [
     [1280, 713, false, false], [1280, 480, false, false], [1280, 713, true, false], [1280, 480, true, false],
     [1280, 300, false, true], [1280, 300, true, true], [700, 713, false, false],
+    [390, 713, false, false], [390, 713, true, false],
+    [390, 480, false, false], [390, 480, true, false],
   ]) {
     preview = previewMode;
     const name = `${width}x${height}${previewMode ? ' preview' : ''}`;
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
-    await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
-    const { result } = await browser.send('script.evaluate', { expression: sidebarLayoutProbe, target: { context: browser.context }, awaitPromise: true });
-    const layout = JSON.parse(result.value);
+    await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/?layout=${width}-${height}-${previewMode}`, wait: 'complete' });
+    const evaluation = await browser.send('script.evaluate', { expression: workspaceNavigationLayoutProbe, target: { context: browser.context }, awaitPromise: true });
+    assert.equal(evaluation.type, 'success', `${name}: ${evaluation.exceptionDetails?.text}`);
+    const layout = JSON.parse(evaluation.result.value);
     assert.ok(layout.scrollY >= 1100, `${name}: the workspace page must scroll (got ${layout.scrollY})`);
+    const bannerBottom = layout.banner?.bottom ?? 0;
+    if (layout.banner) assert.equal(layout.banner.top, 0, `${name}: the preview banner stays at the top`);
+    within(layout.ribbon, bannerBottom, layout.viewport, `${name}: telemetry ribbon below banner`);
+    within(layout.header, layout.ribbon.bottom, layout.viewport, `${name}: hub bar below ribbon`);
+    within(layout.subBar, layout.header.bottom, layout.viewport, `${name}: tabs below hub bar`);
+    assert.ok(layout.initial.content.top >= layout.initial.subBar.bottom - 0.5, `${name}: initial content follows the navigation`);
+    assert.ok(layout.skipTarget >= layout.subBar.bottom - 0.5, `${name}: skip link exposes the start of the content`);
+    within(layout.heading, layout.subBar.bottom, layout.viewport, `${name}: in-page jump exposes the heading`);
+    if (!previewMode && width >= 961) {
+      assert.ok(layout.inspector && layout.inspector.top >= layout.subBar.bottom, `${name}: inspector starts below the tabs`);
+    }
+    if (!previewMode && height >= 480) {
+      within(layout.picker, layout.ribbon.bottom, layout.viewport, `${name}: picker opens within the viewport`);
+      assert.equal(layout.pickerOnTop, true, `${name}: picker options are pointer-accessible`);
+      assert.equal(layout.pickerLastVisible, true, `${name}: the keyboard can scroll to the last option`);
+      assert.equal(layout.pickerPageScroll, layout.scrollY, `${name}: navigating the picker leaves the page where it was`);
+      assert.equal(layout.dialogLabel, 'Configuration editor');
+      assert.equal(layout.dialogOnTop, true, `${name}: dialog blocks interaction with the navigation`);
+    }
     if (width <= 720) {
+      assert.ok(layout.initial.rail.bottom <= layout.initial.header.top + 0.5, `${name}: mobile rail is above the header at page start`);
       assert.equal(layout.position, 'static', `${name}: the stacked layout keeps a static rail`);
       assert.equal(layout.railGuildDir, 'row', `${name}: mobile server rail stays horizontal`);
       assert.equal(layout.railGuildRows, 1, `${name}: all 12 mobile server icons stay in one row`);
       continue;
     }
     assert.equal(layout.position, 'sticky', name);
-    const bannerBottom = layout.banner ? layout.banner.bottom : 0;
-    if (layout.banner) assert.equal(layout.banner.top, 0, `${name}: the preview banner stays at the top`);
-    within(layout.ribbon, bannerBottom, layout.viewport, `${name}: telemetry ribbon below banner`);
     const railTop = layout.ribbon.bottom;
     within(layout.sidebar, railTop - 1, layout.viewport, `${name}: server rail below ribbon and inside viewport`);
     if (!previewMode && !shortScreen) {

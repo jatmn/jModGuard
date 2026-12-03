@@ -238,7 +238,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   }, [disabled, open]);
   useEffect(() => {
     if (!open) return undefined;
-    listRef.current.focus();
+    listRef.current.focus({ preventScroll: true });
     const outside = (event) => {
       if (!pickerRef.current?.contains(event.target)) setOpen(false);
     };
@@ -246,7 +246,16 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     return () => document.removeEventListener("mousedown", outside);
   }, [open]);
   useEffect(() => {
-    if (open && guilds[active]) document.getElementById(optionId(guilds[active]))?.scrollIntoView?.({ block: "nearest" });
+    if (!open || !guilds[active]) return;
+    const option = document.getElementById(optionId(guilds[active]));
+    if (!option) return;
+    // Scroll the list itself so moving through options leaves the page in place.
+    const list = listRef.current;
+    const listTop = list.getBoundingClientRect().top + list.clientTop;
+    const listBottom = listTop + list.clientHeight;
+    const { top, bottom } = option.getBoundingClientRect();
+    if (top < listTop) list.scrollTop += top - listTop;
+    else if (bottom > listBottom) list.scrollTop += bottom - listBottom;
   }, [open, active]);
   const show = () => {
     setActive(Math.max(selectedIndex, 0));
@@ -254,7 +263,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   };
   const close = (refocus) => {
     setOpen(false);
-    if (refocus) triggerRef.current?.focus();
+    if (refocus) triggerRef.current?.focus({ preventScroll: true });
   };
   const choose = (index) => {
     close(true);
@@ -2699,7 +2708,7 @@ function workspaceRoleBadge() {
   return null;
 }
 
-function TelemetryRibbon({ display }) {
+function TelemetryRibbon({ display, ribbonRef }) {
   const cfg = display.config;
   const rules = (cfg?.rules ?? []).filter((r) => r.rule_id !== "known_spam");
   const rulesOn = rules.filter((r) => quickRuleState(r) === "on").length;
@@ -2710,7 +2719,7 @@ function TelemetryRibbon({ display }) {
   const prefix = cfg?.settings?.prefix;
   return h(
     "div",
-    { className: "sf-ribbon", role: "region", "aria-label": "Workspace telemetry" },
+    { ref: ribbonRef, className: "sf-ribbon", role: "region", "aria-label": "Workspace telemetry" },
     h(
       "span",
       { className: "sf-ribbon-brand" },
@@ -2763,6 +2772,43 @@ function App() {
   return h(WebuiTheme, { scheme: appearance.scheme }, h(Workspace, { appearance }));
 }
 
+function useWorkspaceNavOffsets(view, preview, showSubBar) {
+  const main = useRef(null);
+  const banner = useRef(null);
+  const ribbon = useRef(null);
+  const header = useRef(null);
+  const subBar = useRef(null);
+  useLayoutEffect(() => {
+    const workspace = main.current;
+    if (!workspace) return;
+    const pageStyle = workspace.ownerDocument.documentElement.style;
+    const stack = [
+      [banner.current, "--sf-preview-bottom", workspace.style],
+      [ribbon.current, "--sf-ribbon-bottom", workspace.style],
+      [header.current, "--sf-hub-bottom", workspace.style],
+      [subBar.current, "--sf-nav-bottom", pageStyle],
+    ];
+    const measure = () => {
+      // Each pinned row starts after the previous ones, even when controls wrap.
+      let bottom = 0;
+      for (const [row, property, style] of stack) {
+        bottom += row?.getBoundingClientRect().height ?? 0;
+        style.setProperty(property, `${bottom}px`);
+      }
+    };
+    measure();
+    const observer = window.ResizeObserver && new window.ResizeObserver(measure);
+    for (const [row] of stack) {
+      if (row) observer?.observe(row, { box: "border-box" });
+    }
+    return () => {
+      observer?.disconnect();
+      pageStyle.removeProperty("--sf-nav-bottom");
+    };
+  }, [view, preview, showSubBar]);
+  return { main, banner, ribbon, header, subBar };
+}
+
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
 
@@ -2794,21 +2840,23 @@ function Workspace({ appearance }) {
   const activeHub = hubs.find((hub) => hub.id === activeHubId);
   const fleetHub = hubs.find((hub) => hub.id === "fleet");
   const roleBadge = workspaceRoleBadge();
-  const showSubBar = activeHub && activeHub.items.length > 1;
+  const showSubBar = (activeHub?.items.length ?? 0) > 1;
+  const preview = isPreview();
+  const navigationRefs = useWorkspaceNavOffsets(display.view, preview, showSubBar);
   return h(
     BusyContext.Provider,
     { value: (display.activity === "busy") },
-    isPreview() &&
+    preview &&
       h(
         Box,
-        { component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
+        { ref: navigationRefs.banner, component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
         "Preview — changes disabled",
       ),
     display.view === "main-view"
       ? h(
           "div",
-          { id: "main-view" },
-          h(TelemetryRibbon, { display }),
+          { ref: navigationRefs.main, id: "main-view" },
+          h(TelemetryRibbon, { display, ribbonRef: navigationRefs.ribbon }),
           h(
             "div",
             { className: "sf-body" },
@@ -2866,7 +2914,7 @@ function Workspace({ appearance }) {
               { className: "workspace" },
               h(
                 "header",
-                { className: "navbar bg-base-100 workspace-header sf-hub-bar" },
+                { ref: navigationRefs.header, className: "navbar bg-base-100 workspace-header sf-hub-bar" },
                 h(
                   "div",
                   { className: "sf-hub-left" },
@@ -2936,7 +2984,7 @@ function Workspace({ appearance }) {
               ),
               showSubBar && h(
                 "nav",
-                { className: "sf-sub-bar", "aria-label": "Workspace navigation" },
+                { ref: navigationRefs.subBar, className: "sf-sub-bar", "aria-label": "Workspace navigation" },
                 h(
                   "ul",
                   { id: "tabs", className: "menu sf-sub-tabs" },
