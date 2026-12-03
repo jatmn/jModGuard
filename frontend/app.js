@@ -7675,7 +7675,7 @@ function CommandEnabledCell({ record, canManage }) {
 function CommandWorkbenchInspector({ record, prefix, canManage }) {
   if (!record) return null;
   const eff = record.effective || {};
-  const baseline = record.global ?? record.default ?? (record.builtin && !record.guild_override ? eff : null);
+  const baseline = record.default ?? record.global ?? (record.builtin && !record.guild_override ? eff : null);
   const hasOverride = Boolean(record.guild_override);
   const baseAliases = canonicalIdList(baseline?.aliases);
   const effAliases = canonicalIdList(eff.aliases);
@@ -7694,10 +7694,10 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
   ];
   const sourceBadge = hasOverride
     ? h(Badge, { component: "span", className: "badge" }, "server override")
-    : record.global
-      ? h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global")
-      : record.builtin || record.scope === "default"
-        ? h(Badge, { component: "span", className: "badge badge-info" }, "shipped default")
+    : record.builtin || record.scope === "default"
+      ? h(Badge, { component: "span", className: "badge badge-info" }, "shipped default")
+      : record.global
+        ? h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global")
         : h(Badge, { component: "span", className: "badge" }, "server only");
   return h(
     Paper,
@@ -7841,16 +7841,7 @@ function tabCommands() {
             h(
               "div",
               { className: "command-identity" },
-              h(
-                UnstyledButton,
-                {
-                  type: "button",
-                  className: "sf-wb-select-btn mono",
-                  "aria-pressed": isSelected ? "true" : "false",
-                  onClick: () => setSelectedName(c.name),
-                },
-                h("strong", { className: "mono" }, d.name),
-              ),
+              h("strong", { className: "mono" }, d.name),
               h(
                 "div",
                 { className: "tag-group" },
@@ -7874,7 +7865,17 @@ function tabCommands() {
           h(
             "td",
             {},
-            canManage && h(IconButton, { action: "edit", label: "Edit", onClick: () => editCommand(c) }),
+            h(
+              "div",
+              { className: "row" },
+              h(IconButton, {
+                action: "view",
+                label: `Inspect ${d.name}`,
+                "aria-pressed": isSelected ? "true" : "false",
+                onClick: () => setSelectedName(c.name),
+              }),
+              canManage && h(IconButton, { action: "edit", label: "Edit", onClick: () => editCommand(c) }),
+            ),
           ),
         );
       }),

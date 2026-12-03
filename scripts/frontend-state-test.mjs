@@ -12614,8 +12614,9 @@ test('Commands and Automod rules edit with blue pencils and remove steps with re
   h.app.state.config = { commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'utility', description: 'Ping', permission: 'everyone', enabled: true } }] };
   h.app.navigate('commands');
   const commands = h.nodes.get('#content');
+  assertIconAction(iconAction(commands, 'Inspect ping'), 'view', 'Inspect ping');
   assertIconAction(iconAction(commands, 'Edit'), 'edit', 'Edit');
-  assert.equal(assertIconRows(commands), 1);
+  assert.equal(assertIconRows(commands), 2);
   const editor = await h.app.editCommand(null);
   const add = findNode(editor, n => n.localName === 'button' && n.textContent === '+ add step');
   await fire(add, 'click', {});
@@ -16686,6 +16687,15 @@ test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and
         effective: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] },
       },
       {
+        name: 'ban',
+        scope: 'global',
+        builtin: true,
+        guild_override: null,
+        global: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: false, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
+        default: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
+        effective: { name: 'ban', category: 'Moderation', description: 'Ban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
+      },
+      {
         name: 'softban',
         scope: 'default',
         builtin: true,
@@ -16716,9 +16726,18 @@ test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and
   assert.match(warnRows['Role restrictions'], /111[\s\S]*222[\s\S]*Override/, 'swapped role restriction ID flags Override');
   assert.match(warnRows['Role grants'], /None[\s\S]*333[\s\S]*Override/, 'role grants are compared separately from restrictions');
 
+  // Stale disabled global seed on a built-in without guild_override uses resolved default (shipped default, no false Override).
+  const banBtn = h.document.querySelector('.commands-table button[aria-label="Inspect ban"]');
+  assert.ok(banBtn, 'command row exposes keyboard-focusable Inspect icon button');
+  await fire(banBtn, 'click');
+  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!ban');
+  assert.match(inspector().textContent, /shipped default/);
+  const banRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
+  assert.match(banRows.State, /Enabled[\s\S]*Enabled[\s\S]*Inherited/, 'ignores stale disabled global seed for built-in');
+
   // Keyboard selection button selects shipped built-in softban and shows shipped default baseline (not Server only).
-  const softbanBtn = [...h.document.querySelectorAll('.commands-table button.sf-wb-select-btn')].find((b) => b.textContent === 'softban');
-  assert.ok(softbanBtn, 'command row exposes focusable selection button');
+  const softbanBtn = h.document.querySelector('.commands-table button[aria-label="Inspect softban"]');
+  assert.ok(softbanBtn, 'command row exposes focusable Inspect button for softban');
   await fire(softbanBtn, 'click');
   assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!softban');
   assert.match(inspector().textContent, /shipped default/);
