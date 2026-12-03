@@ -160,23 +160,8 @@ function staggeredRowLabels({ width, lineHeight, gap, measureLabel }, rowHeight,
 
 // Shared trend rendering for the workspace and owner analytics views. Charts
 // are dependency-free SVG: the data arrives already bucketed per UTC day.
-export const TREND_METRICS = [
-  ["warns", "Warnings"],
-  ["bans", "Bans"],
-  ["automod", "Spam hits"],
-  ["modActions", "Mod actions"],
-  ["timeouts", "Timeouts"],
-  ["joins", "Joins"],
-  ["leaves", "Leaves"],
-];
-
 export function sumSeries(points, metric) {
   return points.reduce((total, point) => total + (point[metric] ?? 0), 0);
-}
-
-export function useTrendMetric(initial) {
-  const [metric, setMetric] = useState(initial);
-  return [metric, setMetric];
 }
 
 function dayLabel(day) {
@@ -185,26 +170,6 @@ function dayLabel(day) {
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   if (!year || !month || !date) return String(day);
   return `${months[month - 1]} ${date}`;
-}
-
-export function TrendMetricPicker({ metric, onChange }) {
-  return h(
-    "div",
-    { className: "trend-picker", role: "group", "aria-label": "Trend metric" },
-    ...TREND_METRICS.map(([key, label]) =>
-      h(
-        UnstyledButton,
-        {
-          key,
-          type: "button",
-          className: `btn btn-sm trend-pick${metric === key ? " trend-pick-active" : ""}`,
-          "aria-pressed": metric === key ? "true" : "false",
-          onClick: () => onChange(key),
-        },
-        label,
-      ),
-    ),
-  );
 }
 
 // ---------------------------------------------------------------------------
