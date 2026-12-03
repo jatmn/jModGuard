@@ -7744,6 +7744,15 @@ function CommandEnabledCell({ record, canManage }) {
   );
 }
 
+function summarizePlanStep(step) {
+  if (!step || typeof step !== "object") return "step";
+  const type = String(step.type || "step");
+  const details = Object.entries(canonicalValue(step))
+    .filter(([k, v]) => k !== "type" && v != null && v !== "")
+    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
+  return details.length ? `${type}(${details.join(", ")})` : type;
+}
+
 function summarizeCommandBehavior(def) {
   const behavior = def?.behavior;
   if (!behavior || typeof behavior !== "object") return "Default";
@@ -7752,7 +7761,7 @@ function summarizeCommandBehavior(def) {
   if (kind === "plan") {
     const steps = Array.isArray(params.steps) ? params.steps : [];
     if (!steps.length) return "plan (0 steps)";
-    return `plan (${steps.length}): ${steps.map((s) => s.type || "step").join(", ")}`;
+    return `plan (${steps.length}): ${steps.map(summarizePlanStep).join("; ")}`;
   }
   const entries = Object.entries(canonicalValue(params)).filter(([, v]) => v != null && v !== "");
   return entries.length ? `${kind} (${entries.map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")})` : kind;

@@ -16880,7 +16880,7 @@ test('Workbench preserves filters across same-server refreshes, resets across se
   await globalSave;
   await settle();
 
-  // Command diff includes behavior comparison.
+  // Command diff includes behavior comparison, including parameter changes within a matching step count/type.
   h.app.state.guildId = h.app.state.guilds[0].id;
   h.app.state.config = {
     enrollment_id: 'mem-s1',
@@ -16891,10 +16891,10 @@ test('Workbench preserves filters across same-server refreshes, resets across se
         name: 'custom_welcome',
         scope: 'guild',
         builtin: false,
-        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
-        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
-        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }] } } },
-        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', text: 'Hi' }, { type: 'log' }] } } },
+        guild_override: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Welcome aboard!' }] } } },
+        global: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hi' }] } } },
+        default: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hi' }] } } },
+        effective: { name: 'custom_welcome', category: 'Custom', description: 'Welcome', permission: 'Everyone', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Welcome aboard!' }] } } },
       },
     ],
     log_channels: [],
@@ -16903,5 +16903,5 @@ test('Workbench preserves filters across same-server refreshes, resets across se
   h.app.navigate('commands');
   await settle();
   const cmdRows = Object.fromEntries([...h.document.querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
-  assert.match(cmdRows.Behavior, /plan \(1\)[\s\S]*plan \(2\)[\s\S]*Override/, 'command behavior changes surface as Override');
+  assert.match(cmdRows.Behavior, /template=Hi[\s\S]*template=Welcome aboard![\s\S]*Override/, 'command plan step parameter changes are displayed and flagged as Override');
 });
