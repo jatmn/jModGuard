@@ -71,7 +71,10 @@ const matrixComponents = publishBuild.match(/component: \[([^\]]+)\]/)[1].split(
 const requireScript = stepScript(publishPromote, "Require every component build");
 const promoteScript = stepScript(publishPromote, "Sign and promote every component");
 const requiredComponents = requireScript.match(/for component in ([^;\n]+)/)[1].trim().split(/\s+/);
-const promotedComponents = promoteScript.match(/for component in ([^;\n]+)/)[1].trim().split(/\s+/);
+const promotedComponents = promoteScript
+  .match(/sign_components_parallel\s+\S+\s+([^\n]+)/)[1]
+  .trim()
+  .split(/\s+/);
 assert.deepEqual(matrixComponents, ["bot", "api", "webui"]);
 assert.deepEqual(requiredComponents, matrixComponents, "promotion must require every matrix build");
 assert.deepEqual(promotedComponents, matrixComponents, "promotion must cover every matrix build");
@@ -357,8 +360,25 @@ try {
   fs.writeFileSync(path.join(rustBin, "sudo"), '#!/bin/sh\nprintf "sudo %s\\n" "$*" >>"$SETUP_CALLS"\nexit "${SUDO_RESULT:-0}"\n', { mode: 0o755 });
   fs.writeFileSync(path.join(rustBin, "rustup"), [
     '#!/bin/sh',
-    'echo rustup >>"$SETUP_CALLS"',
-    'test "$(grep -c "^rustup$" "$SETUP_CALLS")" -gt "${RUSTUP_FAILURES:-0}" || exit 28',
+    'case "$1 $2" in',
+    '  "toolchain install")',
+    '    echo "rustup toolchain install" >>"$SETUP_CALLS"',
+    '    test "$(grep -c "^rustup toolchain install$" "$SETUP_CALLS")" -gt "${RUSTUP_FAILURES:-0}" || exit 28',
+    '    ;;',
+    '  "default "*)',
+    '    echo "rustup default $2" >>"$SETUP_CALLS"',
+    '    ;;',
+    '  "toolchain list")',
+    '    printf "%s\\n" "1.100.0-x86_64-unknown-linux-gnu (active, default)" "${PREINSTALLED_TOOLCHAINS:-stable-x86_64-unknown-linux-gnu}"',
+    '    ;;',
+    '  "toolchain uninstall")',
+    '    echo "rustup toolchain uninstall $3" >>"$SETUP_CALLS"',
+    '    ;;',
+    '  *)',
+    '    echo "unexpected rustup $*" >&2',
+    '    exit 1',
+    '    ;;',
+    'esac',
     '',
   ].join('\n'), { mode: 0o755 });
   fs.writeFileSync(path.join(rustBin, "sleep"), '#!/bin/sh\nprintf "sleep %s\\n" "$*" >>"$SETUP_CALLS"\n', { mode: 0o755 });
@@ -374,10 +394,19 @@ try {
   // Free space is reported in KiB: one terabyte, then one megabyte.
   const roomy = rustSetup("1073741824");
   assert.equal(roomy.status, 0, roomy.stderr);
-  assert.deepEqual(roomy.calls, ["rustup"], "a runner with room must not pay for the Android SDK delete");
+  assert.deepEqual(roomy.calls, [
+    "rustup toolchain install",
+    "rustup default 1.100.0",
+    "rustup toolchain uninstall stable-x86_64-unknown-linux-gnu",
+  ], "a runner with room must install the pinned toolchain and remove extra preinstalled toolchains");
   const short = rustSetup("1024");
   assert.equal(short.status, 0, short.stderr);
-  assert.deepEqual(short.calls, ["sudo rm -rf /usr/local/lib/android", "rustup"], "a short runner must free the space before Rust work");
+  assert.deepEqual(short.calls, [
+    "sudo rm -rf /usr/local/lib/android",
+    "rustup toolchain install",
+    "rustup default 1.100.0",
+    "rustup toolchain uninstall stable-x86_64-unknown-linux-gnu",
+  ], "a short runner must free the space before Rust work");
   const failedDelete = rustSetup("1024", { SUDO_RESULT: "5" });
   assert.notEqual(failedDelete.status, 0, "a failed delete must fail setup");
   assert.deepEqual(failedDelete.calls, ["sudo rm -rf /usr/local/lib/android"], "Rust work must not start after a failed delete");
@@ -386,10 +415,22 @@ try {
   assert.deepEqual(unreadable.calls, []);
   const transientRustup = rustSetup("1073741824", { RUSTUP_FAILURES: "1" });
   assert.equal(transientRustup.status, 0, transientRustup.stderr);
-  assert.deepEqual(transientRustup.calls, ["rustup", "sleep 5", "rustup"]);
+  assert.deepEqual(transientRustup.calls, [
+    "rustup toolchain install",
+    "sleep 5",
+    "rustup toolchain install",
+    "rustup default 1.100.0",
+    "rustup toolchain uninstall stable-x86_64-unknown-linux-gnu",
+  ]);
   const failedRustup = rustSetup("1073741824", { RUSTUP_FAILURES: "3" });
   assert.equal(failedRustup.status, 28, "persistent install failures must fail setup");
-  assert.deepEqual(failedRustup.calls, ["rustup", "sleep 5", "rustup", "sleep 10", "rustup"]);
+  assert.deepEqual(failedRustup.calls, [
+    "rustup toolchain install",
+    "sleep 5",
+    "rustup toolchain install",
+    "sleep 10",
+    "rustup toolchain install",
+  ]);
 
   const selectScan = socketSteps.find(step => step.startsWith("name: Select dependency scan"));
   const selectRun = selectScan?.match(/^        run: \|\n([\s\S]*)/m)?.[1];
@@ -506,12 +547,13 @@ assert.doesNotMatch(signFn, /promote_image_tag|registry_promote_tag/);
 assert.ok(signFn.indexOf("resolve_promotion_target") < signFn.indexOf("JMODGUARD_DEFER_PROMOTION"));
 assert.ok(signFn.indexOf("JMODGUARD_DEFER_PROMOTION") < signFn.indexOf("commit_queued_promotions"));
 assert.match(promoteScript, /export JMODGUARD_DEFER_PROMOTION=1/);
+assert.match(promoteScript, /sign_components_parallel/);
 assert.match(promoteScript, /finish_deferred_promotions/);
 assert.doesNotMatch(promoteScript, /bash scripts\/publish-image\.sh/);
 const deferAt = promoteScript.indexOf("export JMODGUARD_DEFER_PROMOTION=1");
-const loopAt = promoteScript.indexOf("for component in");
+const signAt = promoteScript.indexOf("sign_components_parallel");
 const finishAt = promoteScript.indexOf("finish_deferred_promotions");
-assert.ok(deferAt < loopAt && loopAt < finishAt, "promotion must resolve every component before it commits tags");
+assert.ok(deferAt < signAt && signAt < finishAt, "promotion must resolve every component before it commits tags");
 
 const oldBot = "sha256:" + "a".repeat(64);
 const oldWeb = "sha256:" + "b".repeat(64);
@@ -748,8 +790,11 @@ assert.equal(interruptedLines.some(line => line.startsWith("clear ")), false,
 const retriedLines = retryLines.slice(retryAt + 1);
 const retryWritesAt = retriedLines.findIndex(line => line.startsWith("write "));
 assert.ok(retryWritesAt >= 0, retryResult.trace);
-assert.deepEqual(retriedLines.slice(0, retryWritesAt).filter(line => line.startsWith("sign ")),
-  matrixComponents.map(component => `sign ${component}`), "retry must sign all three components before promotion");
+assert.deepEqual(
+  retriedLines.slice(0, retryWritesAt).filter(line => line.startsWith("sign ")).sort(),
+  matrixComponents.map(component => `sign ${component}`).sort(),
+  "retry must sign all three components before promotion",
+);
 const retryWrites = retryRefs.map(ref => `write ${ref} ${nextDigest}`);
 assert.deepEqual(retriedLines.filter(line => line.startsWith("write ")), retryWrites);
 const lastRetryWriteAt = retriedLines.indexOf(retryWrites.at(-1));

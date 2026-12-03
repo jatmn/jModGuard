@@ -1499,7 +1499,8 @@ publish_component_sign() {
   fi
   resolved="$(read_plan "$mode" "$ref" "$head")" || return $?
   IFS=$'\t' read -r sha label <<<"$resolved"
-  if [[ "$mode" == "manual" || "$mode" == "release" ]]; then
+  if [[ "$mode" == "manual" || "$mode" == "release" ]] \
+      && [[ "${JMODGUARD_VERIFIED_SOURCE_SHA:-}" != "$sha" ]]; then
     resolve_source manual "$sha" "$head" >/dev/null
   fi
   image="ghcr.io/jatmn/jmodguard-${component}"
@@ -1532,7 +1533,9 @@ publish_component_sign() {
   PROMOTION_SCRATCHES+=("$scratch")
   trap cleanup_promotion_scratch EXIT
   validate_signing_key_pair
-  redact_tokens "$token" "$source_token" "$_JMG_SIGNING_KEY" "$_JMG_SIGNING_PASSWORD"
+  if [[ "${JMODGUARD_SKIP_REDACT_TOKENS:-}" != 1 ]]; then
+    redact_tokens "$token" "$source_token" "$_JMG_SIGNING_KEY" "$_JMG_SIGNING_PASSWORD"
+  fi
   # docker login writes the GHCR token base64-encoded to $DOCKER_CONFIG/config.json.
   # The manifest lookup, tag promotion and `cosign sign`/`verify` read auth from this
   # config. It lives only in this run's scratch directory
@@ -1558,6 +1561,14 @@ publish_component_sign() {
   done < <(promotion_tag_list "$sha" "$label" "$channel")
   if [[ "${JMODGUARD_DEFER_PROMOTION:-}" == 1 ]]; then
     PROMOTION_DONE+=("${component}"$'\t'"${JMODGUARD_PUBLISH_STATE_DIR:-}"$'\t'"${image}:${sha}")
+    if [[ -n "${JMODGUARD_DEFER_PROMOTION_DIR:-}" ]]; then
+      if [[ "${#PROMOTION_QUEUE[@]}" -gt 0 ]]; then
+        printf '%s\n' "${PROMOTION_QUEUE[@]}" >"${JMODGUARD_DEFER_PROMOTION_DIR}/queue"
+      fi
+      if [[ "${#PROMOTION_DONE[@]}" -gt 0 ]]; then
+        printf '%s\n' "${PROMOTION_DONE[@]}" >"${JMODGUARD_DEFER_PROMOTION_DIR}/done"
+      fi
+    fi
     return 0
   fi
   commit_queued_promotions
@@ -1565,6 +1576,142 @@ publish_component_sign() {
   echo "Published ${image}:${sha}"
   trap - EXIT
   cleanup_promotion_scratch
+}
+
+sign_components_parallel() {
+  local state_base="$1"
+  shift
+  local -a components=("$@")
+  [[ "${#components[@]}" -gt 0 ]] || publish_fail 'no components specified for parallel signing'
+
+  # Capture secrets into shell variables (not exported env) and register log
+  # masks in the parent before spawning concurrent workers.
+  capture_signing_secrets
+  local username="${GHCR_USERNAME:-}"
+  local token="${GHCR_TOKEN:-}"
+  local source_token="${GITHUB_TOKEN:-}"
+  if [[ -z "$source_token" || "$source_token" == '$GITHUB_TOKEN' ]]; then
+    source_token="$token"
+  fi
+  redact_tokens "$token" "$source_token" "$_JMG_SIGNING_KEY" "$_JMG_SIGNING_PASSWORD"
+
+  # Pre-resolve manual/release source once in the parent so concurrent workers
+  # never race on .git/FETCH_HEAD.
+  local selection mode ref head resolved sha
+  selection="$(checked_request)" || return $?
+  if [[ "$selection" == "skip" ]]; then
+    echo 'Test-only build; no image publication'
+    return 0
+  fi
+  mode="${selection%%$'\t'*}"
+  local rest="${selection#*$'\t'}"
+  ref="${rest%%$'\t'*}"
+  head="${rest#*$'\t'}"
+  local verified_source_sha=""
+  if [[ "$mode" == "manual" || "$mode" == "release" ]] && publication_plan_exists; then
+    resolved="$(read_plan "$mode" "$ref" "$head")" || return $?
+    IFS=$'\t' read -r sha _ <<<"$resolved"
+    resolve_source manual "$sha" "$head" >/dev/null
+    verified_source_sha="$sha"
+  fi
+
+  local parallel_dir
+  parallel_dir="$(scratch_dir publish-sign-parallel)"
+  local -A worker_pids=()
+  local component worker_dir
+
+  cleanup_parallel_sign() {
+    local pid
+    if [[ "${#worker_pids[@]}" -gt 0 ]]; then
+      for pid in "${worker_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+      done
+      for pid in "${worker_pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+      done
+    fi
+    rm -rf "$parallel_dir"
+  }
+  trap 'cleanup_parallel_sign' EXIT
+  trap 'cleanup_parallel_sign; trap - EXIT; exit 130' INT
+  trap 'cleanup_parallel_sign; trap - EXIT; exit 143' TERM
+
+  for component in "${components[@]}"; do
+    worker_dir="${parallel_dir}/${component}"
+    mkdir -p "$worker_dir" "${worker_dir}/tuf-root"
+    (
+      trap - EXIT INT TERM
+      PROMOTION_QUEUE=()
+      PROMOTION_DONE=()
+      PROMOTION_SCRATCHES=()
+      JMODGUARD_PUBLISH_STATE_DIR="${state_base}/publish-state-${component}" \
+        JMODGUARD_DEFER_PROMOTION=1 \
+        JMODGUARD_DEFER_PROMOTION_DIR="$worker_dir" \
+        JMODGUARD_VERIFIED_SOURCE_SHA="$verified_source_sha" \
+        JMODGUARD_SKIP_REDACT_TOKENS=1 \
+        TUF_ROOT="${worker_dir}/tuf-root" \
+        publish_component "$component"
+    ) >"${worker_dir}/stdout" 2>"${worker_dir}/stderr" &
+    worker_pids["$component"]=$!
+  done
+
+  local failed=0 worker_rc
+  for component in "${components[@]}"; do
+    worker_rc=0
+    wait "${worker_pids[$component]}" || worker_rc=$?
+    if [[ "$worker_rc" -ne 0 ]]; then
+      failed=1
+    fi
+  done
+  worker_pids=()
+  trap - EXIT INT TERM
+  _JMG_SIGNING_KEY=""
+  _JMG_SIGNING_PASSWORD=""
+
+  for component in "${components[@]}"; do
+    worker_dir="${parallel_dir}/${component}"
+    [[ -s "${worker_dir}/stdout" ]] && cat "${worker_dir}/stdout"
+    [[ -s "${worker_dir}/stderr" ]] && cat "${worker_dir}/stderr" >&2
+  done
+
+  if [[ "$failed" -ne 0 ]]; then
+    rm -rf "$parallel_dir"
+    publish_fail 'parallel component signing failed'
+  fi
+
+  local line
+  for component in "${components[@]}"; do
+    worker_dir="${parallel_dir}/${component}"
+    if [[ -f "${worker_dir}/queue" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        PROMOTION_QUEUE+=("$line")
+      done <"${worker_dir}/queue"
+    fi
+    if [[ -f "${worker_dir}/done" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        PROMOTION_DONE+=("$line")
+      done <"${worker_dir}/done"
+    fi
+  done
+  rm -rf "$parallel_dir"
+
+  # Workers remove their own scratch (including signing keys and worker docker
+  # configs) on exit. Authenticate a fresh parent DOCKER_CONFIG for tag
+  # promotion only when at least one promotion is queued.
+  if [[ "${#PROMOTION_QUEUE[@]}" -gt 0 ]]; then
+    [[ -n "$username" ]] || publish_fail 'Set GHCR_USERNAME to the GitHub account owning the GHCR credential'
+    [[ -n "$token" ]] || publish_fail 'GHCR_TOKEN is empty; provide the workflow package-write token'
+    local promote_scratch
+    promote_scratch="$(scratch_dir publish-promote)"
+    PROMOTION_SCRATCHES+=("$promote_scratch")
+    trap cleanup_promotion_scratch EXIT
+    export DOCKER_CONFIG="${promote_scratch}/docker"
+    mkdir -m 700 "$DOCKER_CONFIG"
+    (printf '%s' "$token" | run_docker login ghcr.io --username "$username" --password-stdin) >/dev/null 2>&1 \
+      || publish_fail 'registry login failed before tag promotion'
+  fi
 }
 
 publish_component_phase() {

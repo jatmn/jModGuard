@@ -2361,6 +2361,171 @@ fi
 [[ ! -s "$signature_digest_trace" ]] || fail 'missing cosign must refuse before inspecting the image'
 rm -rf "$missing_cosign_path"
 
+# Parallel signing runs bot, api, and webui concurrently, merges deferred queues
+# in deterministic component order, and promotes nothing when any component fails.
+(
+  reload_publisher
+  parallel_tmp="$(mktemp -d "${TMPDIR:-/tmp}/publish-parallel-sign-XXXXXX")"
+  trap 'rm -rf "$parallel_tmp"' EXIT
+  state_base="$parallel_tmp/states"
+  barrier_dir="$parallel_tmp/barrier"
+  trace_dir="$parallel_tmp/traces"
+  scratch_parent="$parallel_tmp/scratch"
+  mkdir -p "$state_base" "$barrier_dir" "$trace_dir" "$scratch_parent"
+  for component in bot api webui; do
+    mkdir -p "$state_base/publish-state-${component}"
+    JMODGUARD_PUBLISH_STATE_DIR="$state_base/publish-state-${component}" \
+      write_publish_handoff "$component" true "$MOCK_BUILD_DIGEST"
+    JMODGUARD_PUBLISH_STATE_DIR="$state_base/publish-state-${component}" \
+      write_publish_state "$component" "$(COMPONENT="$component" IMAGE="ghcr.io/jatmn/jmodguard-${component}" SHA="$HEAD_SHA" LABEL="" MODE=main CHANNEL="" DIGEST="$MOCK_BUILD_DIGEST" STAGING_REF="$(staging_ref "$component")" node --input-type=commonjs - <<'JS'
+process.stdout.write(JSON.stringify({
+  component: process.env.COMPONENT,
+  image: process.env.IMAGE,
+  sha: process.env.SHA,
+  label: process.env.LABEL,
+  mode: process.env.MODE,
+  channel: process.env.CHANNEL,
+  published_digest: process.env.DIGEST,
+  staging_ref: process.env.STAGING_REF,
+}));
+JS
+)"
+  done
+
+  with_main
+  GHCR_USERNAME=publisher
+  GHCR_TOKEN=test-secret
+  GITHUB_TOKEN=""
+  JMODGUARD_PUBLISH_PHASE=sign
+  JMODGUARD_DEFER_PROMOTION=1
+  PLAN_JSON="$(plan_json main "" "$HEAD_SHA" "$HEAD_SHA" "")"
+  JMODGUARD_UPDATE_SIGNING_KEY="$SIGNING_KEY_VALUE"
+  JMODGUARD_UPDATE_SIGNING_PASSWORD="$SIGNING_PASSWORD_VALUE"
+  TMPDIR="$scratch_parent"
+  export GHCR_USERNAME GHCR_TOKEN GITHUB_TOKEN JMODGUARD_PUBLISH_PHASE JMODGUARD_DEFER_PROMOTION \
+    PLAN_JSON JMODGUARD_UPDATE_SIGNING_KEY JMODGUARD_UPDATE_SIGNING_PASSWORD TMPDIR
+
+  run_git() {
+    case "$1" in
+      rev-parse) printf '%s\n' "$HEAD_SHA" ;;
+      status) printf '' ;;
+      *) fail "unexpected git $*" ;;
+    esac
+  }
+  read_publication_plan() { printf '%s\n' "$PLAN_JSON"; }
+  redact_tokens() { :; }
+  run_docker() {
+    [[ "$1" != --deadline ]] || shift 2
+    if [[ "$1" == login ]]; then
+      cat >/dev/null
+      [[ -n "${DOCKER_CONFIG:-}" && -d "$DOCKER_CONFIG" ]] || fail 'docker login requires isolated DOCKER_CONFIG'
+      printf '%s\n' "$DOCKER_CONFIG" >>"$trace_dir/docker-configs"
+      return 0
+    fi
+    if [[ "$1 $2" == 'buildx imagetools' ]]; then
+      if [[ "$*" == *'{{json .Image}}'* ]]; then
+        printf '%s' '{"config":{"Labels":{"io.jmodguard.published-at":"2026-10-27T12:00:00Z","org.opencontainers.image.revision":"abc"}}}'
+        return 0
+      fi
+      printf '{"digest":"%s","size":10}\n' "$MOCK_BUILD_DIGEST"
+      return 0
+    fi
+    return 0
+  }
+  registry_promote_tag() {
+    printf 'promote %s\n' "$*" >>"$trace_dir/promotions"
+    return 0
+  }
+  sign_published_digest() {
+    local component="$1"
+    [[ -n "${TUF_ROOT:-}" && -d "$TUF_ROOT" ]] || publish_fail "${component}: parallel signing requires isolated TUF_ROOT"
+    printf '%s\n' "$TUF_ROOT" >>"$trace_dir/tuf-roots"
+    printf '%s\n' "$component" >"$barrier_dir/${component}.entered"
+    # Release only once all three workers are simultaneously inside signing.
+    local waited=0
+    while [[ ! ( -f "$barrier_dir/bot.entered" && -f "$barrier_dir/api.entered" && -f "$barrier_dir/webui.entered" ) ]]; do
+      (( waited < 50 )) || publish_fail "${component}: parallel signing barrier timed out"
+      waited=$((waited + 1))
+      sleep 0.05
+    done
+    printf 'signed %s\n' "$component" >>"$trace_dir/signed"
+    return 0
+  }
+
+  output="$(
+    sign_components_parallel "$state_base" bot api webui
+    finish_deferred_promotions
+  )" || fail "parallel signing and promotion failed: $output"
+  assert_eq "$(wc -l <"$trace_dir/signed")" 3
+  assert_eq "$(sort -u "$trace_dir/docker-configs" | wc -l)" 4
+  assert_eq "$(sort -u "$trace_dir/tuf-roots" | wc -l)" 3
+  expected_promotions="$(printf '%s\n' \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-bot:${HEAD_SHA} ghcr.io/jatmn/jmodguard-bot@${MOCK_BUILD_DIGEST}" \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-bot:latest ghcr.io/jatmn/jmodguard-bot@${MOCK_BUILD_DIGEST}" \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-api:${HEAD_SHA} ghcr.io/jatmn/jmodguard-api@${MOCK_BUILD_DIGEST}" \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-api:latest ghcr.io/jatmn/jmodguard-api@${MOCK_BUILD_DIGEST}" \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-webui:${HEAD_SHA} ghcr.io/jatmn/jmodguard-webui@${MOCK_BUILD_DIGEST}" \
+    "promote --prefer-index=false --tag ghcr.io/jatmn/jmodguard-webui:latest ghcr.io/jatmn/jmodguard-webui@${MOCK_BUILD_DIGEST}")"
+  assert_eq "$(<"$trace_dir/promotions")" "$expected_promotions"
+  for component in bot api webui; do
+    [[ ! -e "$state_base/publish-state-${component}/${component}.json" ]] \
+      || fail "parallel promotion did not clear build state for ${component}"
+  done
+  [[ -z "$(ls -A "$scratch_parent" 2>/dev/null || true)" ]] \
+    || fail "parallel signing left scratch behind: $(ls -A "$scratch_parent")"
+
+  # If any worker fails signing, no component may be promoted and state stays intact.
+  rm -f "$trace_dir/promotions" "$trace_dir/signed" "$trace_dir/docker-configs"
+  for component in bot api webui; do
+    JMODGUARD_PUBLISH_STATE_DIR="$state_base/publish-state-${component}" \
+      write_publish_state "$component" "$(COMPONENT="$component" IMAGE="ghcr.io/jatmn/jmodguard-${component}" SHA="$HEAD_SHA" LABEL="" MODE=main CHANNEL="" DIGEST="$MOCK_BUILD_DIGEST" STAGING_REF="$(staging_ref "$component")" node --input-type=commonjs - <<'JS'
+process.stdout.write(JSON.stringify({
+  component: process.env.COMPONENT,
+  image: process.env.IMAGE,
+  sha: process.env.SHA,
+  label: process.env.LABEL,
+  mode: process.env.MODE,
+  channel: process.env.CHANNEL,
+  published_digest: process.env.DIGEST,
+  staging_ref: process.env.STAGING_REF,
+}));
+JS
+)"
+  done
+  sign_published_digest() {
+    local component="$1"
+    printf 'signed %s\n' "$component" >>"$trace_dir/signed"
+    [[ "$component" != api ]] || return 1
+  }
+  if (
+    sign_components_parallel "$state_base" bot api webui
+    finish_deferred_promotions
+  ) >/dev/null 2>&1; then
+    fail 'parallel signing must fail when any component fails'
+  fi
+  [[ ! -s "$trace_dir/promotions" ]] || fail 'failed parallel signing must not promote any tag'
+  for component in bot api webui; do
+    [[ -s "$state_base/publish-state-${component}/${component}.json" ]] \
+      || fail "failed parallel signing must retain build state for ${component}"
+  done
+  [[ -z "$(ls -A "$scratch_parent" 2>/dev/null || true)" ]] \
+    || fail "failed parallel signing left scratch behind: $(ls -A "$scratch_parent")"
+
+  # Skipped components must not block active components or log in unnecessarily.
+  rm -f "$trace_dir/promotions" "$trace_dir/signed" "$trace_dir/docker-configs"
+  for component in bot api webui; do
+    rm -f "$state_base/publish-state-${component}/${component}.json"
+    JMODGUARD_PUBLISH_STATE_DIR="$state_base/publish-state-${component}" \
+      write_publish_handoff "$component" false
+  done
+  skip_output="$(
+    sign_components_parallel "$state_base" bot api webui
+    finish_deferred_promotions
+  )" || fail "all-skip parallel signing must succeed: $skip_output"
+  [[ ! -s "$trace_dir/promotions" ]] || fail 'all-skip parallel signing must not promote tags'
+  [[ ! -s "$trace_dir/docker-configs" ]] || fail 'all-skip parallel signing must not log in to registry'
+)
+
 cleanup_test_signing
 trap - EXIT
 eval "${TEST_SIGNING_TRAP#trap -- }" 2>/dev/null || true

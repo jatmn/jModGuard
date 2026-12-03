@@ -2754,10 +2754,10 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn in_flight_same_subject_audit_never_binds_to_the_younger_commit() {
-        // Every case owns its database and state, and each waits out the real
-        // audit match window, so the cases run together and the waits overlap.
+        // Every case owns its database and state and advances through the audit
+        // match window on paused Tokio time.
         let case = |completion: &'static str| async move {
             let directory = std::env::temp_dir()
                 .join(format!("in_flight_audit_{:032x}", rand::random::<u128>()));

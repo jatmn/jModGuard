@@ -696,7 +696,13 @@ async fn gateway_case(
                                 change.changed.store(true, Ordering::Relaxed);
                             }
                             match (after_removal, bot_without_kick_json) {
-                                (true, _) if bot_lookup_timeout => std::future::pending().await,
+                                (true, _) if bot_lookup_timeout => {
+                                    advance_rest_clock(
+                                        DISCORD_REST_TIMEOUT + Duration::from_secs(1),
+                                    )
+                                    .await;
+                                    std::future::pending().await
+                                }
                                 (true, _) if bot_lookup_error || target_during_bot_lookup => (
                                     403, r#"{"code":50013,"message":"Missing Permissions"}"#.into(),
                                 ),
@@ -845,12 +851,13 @@ async fn gateway_case(
         let removed_before_claim =
             event_kind == "during dispatch: new trap role removed before claim";
         let trigger_finished = Notify::new();
-        let trigger = async {
+        let refresh_entered = Arc::new(Notify::new());
+        let trigger = REFRESH_RULE_ENTERED.scope(Arc::clone(&refresh_entered), async {
             handler
                 .guild_member_update(ctx.clone(), None, None, update(&member))
                 .await;
             trigger_finished.notify_one();
-        };
+        });
         let contradict = async {
             let wait_for_request = if stalled_guild || stalled_primary {
                 30
@@ -863,6 +870,7 @@ async fn gateway_case(
             let mut latest = member.clone();
             match event_kind {
                 "role removal guild lookup stalled" => {
+                    advance_rest_clock(DISPATCH_EVIDENCE_WINDOW + Duration::from_secs(1)).await;
                     tokio::time::timeout(Duration::from_secs(15), trigger_finished.notified())
                         .await
                         .expect("stalled guild lookup must cancel dispatch");
@@ -870,7 +878,14 @@ async fn gateway_case(
                 }
                 "role removal primary lookup stalled" => {
                     let holders = hold_core_connections(&app).await;
+                    let refresh_wait = refresh_entered.notified();
+                    tokio::pin!(refresh_wait);
+                    refresh_wait.as_mut().enable();
                     pause.1.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), refresh_wait)
+                        .await
+                        .expect("stalled primary did not reach rule refresh");
+                    advance_rest_clock(DISPATCH_EVIDENCE_WINDOW + Duration::from_secs(1)).await;
                     let finished =
                         tokio::time::timeout(Duration::from_secs(15), trigger_finished.notified())
                             .await;
