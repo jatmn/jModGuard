@@ -4916,71 +4916,6 @@ async function seedTheme(browser, theme) {
   return script;
 }
 
-test('a fragment-only preview stays read-only on the round trip through Administration', { timeout: 60000 }, async t => {
-  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
-    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
-    return t.skip('Firefox or the built WebUI is unavailable');
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  const preview = 'fixture-preview';
-  const calls = [];
-  server = await serveBuiltApp(() => false, undefined, {}, (url, json, _res, req) => {
-    if (url.pathname !== '/api/me' && url.pathname !== '/api/updates') return false;
-    const token = req.headers['x-jmodguard-preview'];
-    const previewActive = token === preview;
-    calls.push([url.pathname, token]);
-    if (url.pathname === '/api/updates') {
-      if (previewActive) json({ error: 'preview is read-only' }, 403);
-      else json({ components: [] });
-    } else {
-      json({
-        user: { id: '42' }, guilds: [{ id: '10', name: 'Guild', access: previewActive ? 'dashboard' : 'manage' }],
-        is_bot_owner: !previewActive, preview: previewActive ? { profile: 'moderator', guild_id: '10' } : null,
-      });
-    }
-    return true;
-  });
-  browser = await launchFirefox();
-  await browser.send('script.addPreloadScript', {
-    functionDeclaration: '() => Object.defineProperty(window, "sessionStorage", { get() { throw new Error("storage disabled"); } })',
-  });
-  const address = server.address();
-  const origin = `http://${address.address}:${address.port}`;
-  const open = url => browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
-  const read = async (selector, resultExpression) => {
-    const { result } = await browser.send('script.evaluate', {
-      target: { context: browser.context }, awaitPromise: true, expression: `(async () => {
-        for (let i = 0; i < 100; i++) {
-          const element = document.querySelector(${JSON.stringify(selector)});
-          if (element) return ${resultExpression};
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-        return null;
-      })()`,
-    });
-    return result.value;
-  };
-  const dashboardHubs = 'command,analytics,records';
-  const hubs = () => read('#hub-nav', '[...element.querySelectorAll("[data-hub]")].map(hub => hub.dataset.hub).join(",")');
-  await open(`${origin}/#preview=${preview}`);
-  assert.equal(await hubs(), dashboardHubs);
-  await open(`${origin}/administration/index.html#preview=${preview}`);
-  const back = await read('#content section a', 'element.href');
-  assert.ok(back, 'the denied Administration page offers a workspace link');
-  await open(back);
-  assert.equal(await hubs(), dashboardHubs, 'return opens the same Dashboard-level navigation');
-  assert.ok(await read('#preview-banner', 'element.textContent'));
-  assert.equal(await read('#workspace-status', 'element.textContent'), 'Preview — changes disabled');
-  assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
-});
-
 test('browser Back and Forward restore workspace pages, servers and case links', { timeout: 90000 }, async t => {
   const missing = !firefoxBinary ? 'Firefox is not available' : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'WebUI not built' : null;
   if (missing) {
@@ -5109,6 +5044,71 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await wait(`${tab('settings')} && ${secondGuildQuery}`, 'a non-list URL restores its page and server');
   await browser.send('browsingContext.traverseHistory', { context: browser.context, delta: -1 });
   await wait("location.pathname === '/before-workspace'", 'Back can leave the workspace from its first entry');
+});
+
+test('a fragment-only preview stays read-only on the round trip through Administration', { timeout: 60000 }, async t => {
+  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
+    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
+    return t.skip('Firefox or the built WebUI is unavailable');
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  const preview = 'fixture-preview';
+  const calls = [];
+  server = await serveBuiltApp(() => false, undefined, {}, (url, json, _res, req) => {
+    if (url.pathname !== '/api/me' && url.pathname !== '/api/updates') return false;
+    const token = req.headers['x-jmodguard-preview'];
+    const previewActive = token === preview;
+    calls.push([url.pathname, token]);
+    if (url.pathname === '/api/updates') {
+      if (previewActive) json({ error: 'preview is read-only' }, 403);
+      else json({ components: [] });
+    } else {
+      json({
+        user: { id: '42' }, guilds: [{ id: '10', name: 'Guild', access: previewActive ? 'dashboard' : 'manage' }],
+        is_bot_owner: !previewActive, preview: previewActive ? { profile: 'moderator', guild_id: '10' } : null,
+      });
+    }
+    return true;
+  });
+  browser = await launchFirefox();
+  await browser.send('script.addPreloadScript', {
+    functionDeclaration: '() => Object.defineProperty(window, "sessionStorage", { get() { throw new Error("storage disabled"); } })',
+  });
+  const address = server.address();
+  const origin = `http://${address.address}:${address.port}`;
+  const open = url => browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
+  const read = async (selector, resultExpression) => {
+    const { result } = await browser.send('script.evaluate', {
+      target: { context: browser.context }, awaitPromise: true, expression: `(async () => {
+        for (let i = 0; i < 100; i++) {
+          const element = document.querySelector(${JSON.stringify(selector)});
+          if (element) return ${resultExpression};
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        return null;
+      })()`,
+    });
+    return result.value;
+  };
+  const dashboardHubs = 'command,analytics,records';
+  const hubs = () => read('#hub-nav', '[...element.querySelectorAll("[data-hub]")].map(hub => hub.dataset.hub).join(",")');
+  await open(`${origin}/#preview=${preview}`);
+  assert.equal(await hubs(), dashboardHubs);
+  await open(`${origin}/administration/index.html#preview=${preview}`);
+  const back = await read('#content section a', 'element.href');
+  assert.ok(back, 'the denied Administration page offers a workspace link');
+  await open(back);
+  assert.equal(await hubs(), dashboardHubs, 'return opens the same Dashboard-level navigation');
+  assert.ok(await read('#preview-banner', 'element.textContent'));
+  assert.equal(await read('#workspace-status', 'element.textContent'), 'Preview — changes disabled');
+  assert.deepEqual(calls, [['/api/me', preview], ['/api/updates', preview], ['/api/me', preview]]);
 });
 
 // Scrolls a tall workspace page, then records where the sticky rail and ribbon render.
