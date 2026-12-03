@@ -41,7 +41,8 @@ modified or used to establish provider-specific behavior.
 
 Use a new local SQLite path or an empty remote libSQL database, with matching bot/API
 binaries. Start the bot to initialize it, then the API. Core migration
-`0023_baseline.sql` creates the v0.2.0 schema and migrations 0024–0035 run after it.
+`0023_baseline.sql` creates the v0.2.0 schema. Migrations 0024–0033 follow,
+then 0035 takes core schema 33 (v0.2.3) directly to 35.
 Guild stores start from `0016_baseline.sql` at schema version 17 and run migrations
 0017–0024 after it. Existing installations at or past those baseline versions
 resume from their recorded version. For a recognized earlier database, upgrade
@@ -147,7 +148,7 @@ settings, selected cases, history, sources, evidence ownership, Bunny transfer
 progress, tenant settings, bounded latest-message snapshots and the bounded
 [member directory](MEMBERS.md). Initialize verifies and upgrades a matching earlier
 store atomically at bot startup. Ordinary opens require version 25. See
-[tenant runtime](TENANT-RUNTIME.md). Core is at migration 0034. Each opener refuses
+[tenant runtime](TENANT-RUNTIME.md). Core is at schema 35. Each opener refuses
 the other family. No records are moved by startup.
 Guild migration 0009 adds bounded latest-message snapshots with fixed 24-hour expiry
 and store-level capture health. Guild migration 0010 adds the member directory,
@@ -270,12 +271,12 @@ to core schema 33. The guild schema stays at 25.
 
 ## Server enrollment requests
 
-Migration 0034 stores pending server admin applications and denied server
+Migration 0035 stores pending server admin applications and denied server
 requests. A newly approved admin application becomes the grant for the existing
 server request. Existing server admin grants and pending or approved guild
-requests retain their identities. The bot applies the migration during the
-[paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to core schema
-34. The guild schema stays at 25.
+requests retain their identities. Databases from main builds at schema 34 keep
+their existing applications, denials, and rate windows when they upgrade to 35.
+Databases already at schema 35 skip the migration.
 
 
 ## System log destinations

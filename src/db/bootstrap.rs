@@ -232,11 +232,18 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                 let receipt_pages = u64::try_from(jobs)?
                     .saturating_mul(8)
                     .saturating_mul(tx.capacity_page_size()?);
+                // Builds on schema 34 already have the enrollment tables.
+                // Otherwise reserve the original DDL budgets for both steps.
+                let schema_growth = if version < 34 {
+                    2 * EMPTY_TABLES_MIGRATION_GROWTH
+                } else {
+                    EMPTY_TABLES_MIGRATION_GROWTH
+                };
                 u64::try_from(destinations)?
                     .saturating_mul(512)
                     .saturating_add(receipt_pages)
-                    .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
-            } else if matches!(target, 28 | 29 | 31 | 33 | 34) {
+                    .saturating_add(schema_growth)
+            } else if matches!(target, 28 | 29 | 31 | 33) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {

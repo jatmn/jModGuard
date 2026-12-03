@@ -265,6 +265,7 @@ fn bot_resumes_each_committed_schema_step_before_api_opens() {
 }
 
 const V0_2_1_CORE_VERSION: i64 = 26;
+const V0_2_3_CORE_VERSION: i64 = 33;
 
 fn replay_released_core(conn: &Connection, version: i64) {
     apply_historical_core(conn, 0, CORE_BASELINE_VERSION);
@@ -332,7 +333,11 @@ fn released_core_databases_upgrade_with_data_and_reopen() {
     drop(Db::open_with(options(&fresh, true)).unwrap());
     let expected = schema_dump(&Connection::open(&fresh).unwrap());
     cleanup_db(&fresh);
-    for released in [CORE_BASELINE_VERSION, V0_2_1_CORE_VERSION] {
+    for released in [
+        CORE_BASELINE_VERSION,
+        V0_2_1_CORE_VERSION,
+        V0_2_3_CORE_VERSION,
+    ] {
         let path = tmp_db_path("released_core_upgrade");
         let opts = options(&path, true);
         let conn = Connection::open(&path).unwrap();
@@ -416,11 +421,10 @@ fn pre_v0_2_0_core_is_refused_without_schema_or_data_changes() {
 }
 
 #[test]
-fn migrating_one_version_takes_only_baseline_and_migration_writer_locks() {
+fn v0_2_3_upgrade_uses_one_core_migration() {
     let path = tmp_db_path("migrate_skips_applied");
-    let prior = MIGRATIONS.len() - 1;
     let conn = Connection::open(&path).unwrap();
-    apply_core_steps(&conn, &MIGRATIONS[..prior]);
+    replay_released_core(&conn, V0_2_3_CORE_VERSION);
     drop(conn);
     let probe = Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
@@ -817,11 +821,50 @@ fn builtin_command_access_migration_drops_legacy_rows_and_is_idempotent() {
 
 #[test]
 fn system_log_migration_marks_legacy_destinations_inactive() {
-    let path = tmp_db_path("system_log_destinations");
-    let conn = Connection::open(&path).unwrap();
-    let before_system_logs = MIGRATIONS.partition_point(|(version, _)| *version <= 34);
-    apply_core_steps(&conn, &MIGRATIONS[..before_system_logs]);
-    write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, "34").unwrap();
+    let fresh = CoreMigrationFile::new("release_core_fresh");
+    drop(Db::open(fresh.path(), 2).unwrap());
+    let fresh = Connection::open(fresh.path()).unwrap();
+    for origin in [V0_2_3_CORE_VERSION, 34, 35] {
+        check_system_log_migration(origin, &fresh);
+    }
+}
+
+fn check_system_log_migration(origin: i64, fresh: &Connection) {
+    let fixture = CoreMigrationFile::new("system_log_destinations");
+    let path = fixture.path();
+    let conn = Connection::open(path).unwrap();
+    replay_released_core(&conn, V0_2_3_CORE_VERSION);
+    const REQUEST_ID: &str = "00000000000000000000000000000001";
+    if origin >= 34 {
+        apply_core_steps(
+            &conn,
+            &[(
+                34,
+                include_str!(
+                    "../test_fixtures/pre-v0.2.4/core/0034_server_enrollment_requests.sql"
+                ),
+            )],
+        );
+        conn.execute_rows(
+            "INSERT INTO server_admin_requests VALUES (7, ?1, 42, 0)",
+            params![REQUEST_ID],
+            1,
+        )
+        .unwrap();
+        conn.execute_rows(
+            "INSERT INTO server_enrollment_denials VALUES (7, 43, ?1)",
+            params![REQUEST_ID],
+            1,
+        )
+        .unwrap();
+        conn.execute_rows(
+            "INSERT INTO server_enrollment_rate_windows VALUES (7, '[100]')",
+            (),
+            1,
+        )
+        .unwrap();
+    }
+    write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, &origin.to_string()).unwrap();
     conn.execute_batch_bounded(
         "INSERT INTO guild_enrollments VALUES (42,'current',100,1);
          INSERT INTO log_channels VALUES
@@ -838,13 +881,24 @@ fn system_log_migration_marks_legacy_destinations_inactive() {
         64 * 1024 * 1024,
     )
     .unwrap();
+    if origin == 35 {
+        apply_core_steps(
+            &conn,
+            &[(
+                35,
+                include_str!("../test_fixtures/pre-v0.2.4/core/0035_system_log_destinations.sql"),
+            )],
+        );
+    }
     drop(conn);
 
-    assert!(is_schema_not_ready(
-        &Db::open_with(options(&path, false)).err().unwrap()
-    ));
-    drop(Db::open_with(options(&path, true)).unwrap());
-    let db = Db::open_with(options(&path, false)).unwrap();
+    if origin < CORE_SCHEMA_VERSION {
+        assert!(is_schema_not_ready(
+            &Db::open_with(options(path, false)).err().unwrap()
+        ));
+    }
+    drop(Db::open_with(options(path, true)).unwrap());
+    let db = Db::open_with(options(path, false)).unwrap();
     let rows = tokio_test_block_on(system_log_destinations(&db)).unwrap();
     assert_eq!(
         rows.iter()
@@ -870,6 +924,36 @@ fn system_log_migration_marks_legacy_destinations_inactive() {
         [("member_join".into(), 444)]
     );
     db.with_conn_sync(|conn| {
+        assert_eq!(user_version(conn), CORE_SCHEMA_VERSION);
+        assert_eq!(schema_dump(conn), schema_dump(fresh), "origin {origin}");
+        let retained = conn.query_row(
+            "SELECT (SELECT request_id FROM server_admin_requests
+                        WHERE user_id=7 AND origin_guild_id=42 AND denied=0),
+                    (SELECT request_id FROM server_enrollment_denials
+                        WHERE user_id=7 AND guild_id=43),
+                    (SELECT submission_times FROM server_enrollment_rate_windows WHERE user_id=7)",
+            (),
+            |r| {
+                Ok((
+                    r.get::<Option<String>>(0)?,
+                    r.get::<Option<String>>(1)?,
+                    r.get::<Option<String>>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            retained,
+            if origin >= 34 {
+                (
+                    Some(REQUEST_ID.into()),
+                    Some(REQUEST_ID.into()),
+                    Some("[100]".into()),
+                )
+            } else {
+                (None, None, None)
+            },
+            "origin {origin}"
+        );
         let (legacy, archive, audit, template): (i64, i64, String, String) = conn.query_row(
             "SELECT (SELECT COUNT(*) FROM log_channels WHERE event_type='system'),
                 (SELECT channel_id FROM legacy_global_log_channels WHERE event_type='system'),
@@ -906,6 +990,4 @@ fn system_log_migration_marks_legacy_destinations_inactive() {
         Ok(())
     })
     .unwrap();
-    drop(db);
-    cleanup_db(&path);
 }
