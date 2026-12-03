@@ -16581,8 +16581,16 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
 });
 
-test('Automod Rules workbench selects rules inline and compares Global vs Server overrides without dirtying drafts', async () => {
-  const h = harness(async () => response({}));
+test('Automod Rules workbench selects rules via keyboard, compares underlying values, handles onboarding expected state, and hides empty search', async () => {
+  const puts = [];
+  const h = harness(async (url, options) => {
+    if (options?.method === 'PUT') {
+      puts.push({ url, body: JSON.parse(options.body) });
+      return response({ config_patch: { kind: 'rule', id: 'onboarding_bot_trap', scope: 'guild', value: JSON.parse(options.body).data } });
+    }
+    return response({});
+  });
+  const trapEffective = { enabled: true, dry_run: false, params: { role_id: '555', join_window_minutes: 30, cleanup_window_minutes: 10 }, actions: [], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] };
   h.app.state.config = {
     enrollment_id: 'mem-wb-1',
     settings: { prefix: '!', bot_name: 'Guard' },
@@ -16591,9 +16599,17 @@ test('Automod Rules workbench selects rules inline and compares Global vs Server
         rule_id: 'mention_spam',
         name: 'Mention spam',
         description: 'Limits mentions',
-        effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }], whitelist_roles: [], whitelist_channels: [], whitelist_users: [], include_channels: [] },
-        guild_override: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }] },
-        global: { enabled: true, dry_run: true, params: { max_mentions: 8 }, actions: [{ at: 1, action: 'warn', duration_minutes: 0, delete_days: 0, reason: '' }] },
+        effective: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: true, reason: '' }], whitelist_roles: ['222'], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+        guild_override: { enabled: true, dry_run: false, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: true, reason: '' }], whitelist_roles: ['222'] },
+        global: { enabled: true, dry_run: true, params: { max_mentions: 5 }, actions: [{ at: 1, action: 'ban', duration_minutes: 0, delete_days: 0, purge_last_hour: false, reason: '' }], whitelist_roles: ['111'], whitelist_channels: [], whitelist_users: [], include_channels: [] },
+      },
+      {
+        rule_id: 'onboarding_bot_trap',
+        name: 'Onboarding bot trap',
+        description: 'Catches onboarding bots',
+        effective: trapEffective,
+        guild_override: trapEffective,
+        global: null,
       },
       {
         rule_id: 'invite',
@@ -16615,23 +16631,45 @@ test('Automod Rules workbench selects rules inline and compares Global vs Server
   assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Mention spam');
   assert.match(inspector().textContent, /#999888777666555444/, 'Discord preview shows routed automod channel');
 
-  // Switch to Global Diff tab inside the inline inspector.
+  // Switch to Global Diff tab inside the inline inspector: detects purge_last_hour, swapped role IDs, and labels matching fields.
   const diffTab = [...inspector().querySelectorAll('[role="tab"]')].find((b) => b.textContent === 'Global Diff');
   await fire(diffTab, 'click');
-  const diffText = inspector().querySelector('.sf-diff-table').textContent;
-  assert.match(diffText, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
+  const diffRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
+  assert.match(diffRows.Enabled, /Matches global/, 'equal field on a stored guild override says Matches global');
+  assert.match(diffRows.Mode, /Dry-run[\s\S]*Enforce[\s\S]*Override/);
+  assert.match(diffRows.Actions, /purge 1h[\s\S]*Override/, 'ban purge_last_hour difference is detected');
+  assert.match(diffRows.Exemptions, /111[\s\S]*222[\s\S]*Override/, 'swapped exemption role ID is detected');
   assert.equal(h.app.isDirty(), false, 'switching inspector view never marks drafts dirty');
 
-  // Filter rules by search without triggering dirty drafts.
+  // Keyboard-operable selection button switches to Onboarding bot trap, and Off sends expected state.
+  const trapSelectBtn = [...h.document.querySelectorAll('.rule-list-card button.sf-wb-select-btn')].find((b) => b.textContent === 'Onboarding bot trap');
+  assert.ok(trapSelectBtn, 'rule list exposes a focusable selection button');
+  assert.equal(trapSelectBtn.getAttribute('aria-pressed'), 'false');
+  await fire(trapSelectBtn, 'click');
+  assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Onboarding bot trap');
+  const offBtn = [...inspector().querySelectorAll('.sf-tri[aria-label="Onboarding bot trap inspector mode"] button')].find((b) => b.textContent === 'Off');
+  await fire(offBtn, 'click');
+  await settle();
+  assert.equal(puts.length, 1);
+  assert.deepEqual(puts[0].body.expected, trapEffective, 'onboarding trap inline toggle includes expected rule');
+  assert.equal(puts[0].body.data.enabled, false);
+
+  // Zero-match filter hides the inspector instead of leaving an unrelated rule editable.
   const search = h.document.querySelector('input[aria-label="Filter automod rules"]');
-  search.value = 'invite';
+  search.value = 'no-matching-rule-xyz';
   await fire(search, 'input');
   assert.equal(h.app.isDirty(), false, 'rule search never marks drafts dirty');
+  assert.equal(h.document.querySelectorAll('.rule-list-card').length, 0);
+  assert.equal(inspector(), null, 'zero-match search hides the inspector');
+
+  // Matching search shows only matching rule and updates inspector.
+  search.value = 'invite';
+  await fire(search, 'input');
   assert.equal(h.document.querySelectorAll('.rule-list-card').length, 1);
   assert.equal(inspector().querySelector('#sf-rule-inspector-title').textContent, 'Invite links');
 });
 
-test('Commands workbench filters and inspects Global vs Server override diffs cleanly', async () => {
+test('Commands workbench uses roles/grant_roles, shipped built-in baselines, and keyboard row selection', async () => {
   const h = harness(async () => response({}));
   h.app.state.config = {
     enrollment_id: 'mem-cmd-1',
@@ -16641,16 +16679,29 @@ test('Commands workbench filters and inspects Global vs Server override diffs cl
       {
         name: 'warn',
         scope: 'guild',
-        guild_override: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], allowed_roles: ['123'] },
-        global: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], allowed_roles: [] },
-        effective: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], allowed_roles: ['123'] },
+        builtin: true,
+        guild_override: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] },
+        global: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], roles: ['111'], grant_roles: [] },
+        default: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 0, aliases: [], roles: ['111'], grant_roles: [] },
+        effective: { name: 'warn', category: 'Moderation', description: 'Warn user', permission: 'Moderator', enabled: true, cooldown_secs: 10, aliases: ['w'], roles: ['222'], grant_roles: ['333'] },
+      },
+      {
+        name: 'softban',
+        scope: 'default',
+        builtin: true,
+        guild_override: null,
+        global: null,
+        default: { name: 'softban', category: 'Moderation', description: 'Softban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
+        effective: { name: 'softban', category: 'Moderation', description: 'Softban user', permission: 'BanMembers', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [] },
       },
       {
         name: 'ping',
         scope: 'global',
+        builtin: true,
         guild_override: null,
-        global: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], allowed_roles: [] },
-        effective: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], allowed_roles: [] },
+        global: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
+        default: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
+        effective: { name: 'ping', category: 'Utility', description: 'Check latency', permission: 'Everyone', enabled: true, cooldown_secs: 5, aliases: [], roles: [], grant_roles: [] },
       },
     ],
     log_channels: [],
@@ -16660,7 +16711,18 @@ test('Commands workbench filters and inspects Global vs Server override diffs cl
   await settle();
   const inspector = () => h.document.querySelector('.sf-wb-inspector');
   assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!warn');
-  assert.match(inspector().querySelector('.sf-diff-table').textContent, /0s[\s\S]*10s[\s\S]*Override/);
+  const warnRows = Object.fromEntries([...inspector().querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
+  assert.match(warnRows.Cooldown, /0s[\s\S]*10s[\s\S]*Override/);
+  assert.match(warnRows['Role restrictions'], /111[\s\S]*222[\s\S]*Override/, 'swapped role restriction ID flags Override');
+  assert.match(warnRows['Role grants'], /None[\s\S]*333[\s\S]*Override/, 'role grants are compared separately from restrictions');
+
+  // Keyboard selection button selects shipped built-in softban and shows shipped default baseline (not Server only).
+  const softbanBtn = [...h.document.querySelectorAll('.commands-table button.sf-wb-select-btn')].find((b) => b.textContent === 'softban');
+  assert.ok(softbanBtn, 'command row exposes focusable selection button');
+  await fire(softbanBtn, 'click');
+  assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!softban');
+  assert.match(inspector().textContent, /shipped default/);
+  assert.doesNotMatch(inspector().textContent, /Server only/);
 
   const filter = h.document.querySelector('select[aria-label="Filter commands by category"]');
   filter.value = 'Utility';
@@ -16670,7 +16732,7 @@ test('Commands workbench filters and inspects Global vs Server override diffs cl
   assert.equal(inspector().querySelector('#sf-cmd-inspector-title').textContent, '!ping');
 });
 
-test('Log Channels routing nav focuses one stream and restores All streams cleanly', async () => {
+test('Log Channels routing nav preserves focused stream across refreshes and restores All streams', async () => {
   const h = harness(async () => response({}));
   h.app.state.config = {
     enrollment_id: 'mem-log-1',
@@ -16691,6 +16753,13 @@ test('Log Channels routing nav focuses one stream and restores All streams clean
   await fire(navButtons[2], 'click');
   assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1, 'focuses selected stream');
   assert.match(h.document.querySelector('.log-channel-card').textContent, /Member join/i);
+
+  // A background receipt or save remounting Content keeps the focused stream selected.
+  h.app.renderTab();
+  await settle();
+  assert.equal(h.document.querySelectorAll('.log-channel-card').length, 1, 'focused stream survives renderTab remount');
+  assert.match(h.document.querySelector('.log-channel-card').textContent, /Member join/i);
+
   await fire(h.document.querySelectorAll('.sf-log-nav-btn')[0], 'click');
   assert.equal(h.document.querySelectorAll('.log-channel-card').length, 2, 'All streams restores full list');
 });

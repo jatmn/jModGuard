@@ -685,6 +685,7 @@ fn command_config_rows(
     // Built-in overrides are per server; in the global scope the "guild" rows are global.
     let none = std::collections::HashMap::new();
     let overrides = if guild_id == 0 { &none } else { guild_commands };
+    let baseline = crate::defaults::effective_command_registry(global_commands, &none);
     let effective = crate::defaults::effective_command_registry(global_commands, overrides);
     let mut names: Vec<String> = effective.keys().cloned().collect();
     names.sort();
@@ -712,6 +713,7 @@ fn command_config_rows(
                 "effective": def,
                 "guild_override": guild_row,
                 "global": global_row,
+                "default": baseline.get(&name),
                 "builtin": shipped.is_some(),
                 "system_admin_only": def.behavior.is_system_admin_only(),
                 "min_permission": shipped.map(|cmd| cmd.permission),

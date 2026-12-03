@@ -3242,6 +3242,7 @@ async function logout() {
   stopPrivateWatchers();
   ownerInfraCache = null;
   analyticsCache.clear();
+  clearWorkbenchViewState();
   state.guildId = null;
   ui.set({ edits: "clean" });
   if (isPreview()) {
@@ -3287,6 +3288,11 @@ function ownsConfigRead(request, guildId) {
 const pendingLogChannelActions = new Map();
 const logChannelPolls = new Map();
 const authLossCleanups = new Set();
+let focusedLogStream = { guildId: null, enrollmentId: null, event: "all" };
+
+function clearWorkbenchViewState() {
+  focusedLogStream = { guildId: null, enrollmentId: null, event: "all" };
+}
 
 const actionReconcileDelays = [1000, 1500, 2500, 5000, 10000, 20000, 40000, 80000, 120000, 150000];
 
@@ -3632,6 +3638,7 @@ function handleAuthLoss(error) {
   stopPrivateWatchers();
   ownerInfraCache = null;
   analyticsCache.clear();
+  clearWorkbenchViewState();
   if (currentPreviewToken()) {
     showPreviewUnavailable();
     return true;
@@ -5340,6 +5347,32 @@ function newMediaRuleDraft() {
   };
 }
 
+function canonicalIdList(list) {
+  return [...new Set((Array.isArray(list) ? list : []).map(String))].sort();
+}
+
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]));
+  }
+  return value ?? null;
+}
+
+function canonicalEqual(first, second) {
+  return JSON.stringify(canonicalValue(first)) === JSON.stringify(canonicalValue(second));
+}
+
+function canonicalRuleExemptions(rule) {
+  return {
+    whitelist_roles: canonicalIdList(rule?.whitelist_roles),
+    whitelist_channels: canonicalIdList(rule?.whitelist_channels),
+    whitelist_users: canonicalIdList(rule?.whitelist_users),
+    include_channels: canonicalIdList(rule?.include_channels),
+    skip_moderators: Boolean(rule?.skip_moderators),
+  };
+}
+
 function formatRuleSummaryFor(record) {
   const rule = record.effective || {};
   const trigger = RULE_TRIGGERS[record.rule_id];
@@ -5356,20 +5389,29 @@ function summarizeRuleActions(rule) {
   const list = rule?.actions ?? [];
   if (!list.length) return "None";
   return list.map((a) => {
-    const extra = a.action === "timeout" && a.duration_minutes ? ` (${a.duration_minutes}m)`
-      : a.action === "ban" && a.delete_days ? ` (delete ${a.delete_days}d)` : "";
-    return `Strike ${a.at ?? 1}: ${a.action}${extra}`;
+    const details = [];
+    if (a.action === "timeout" && a.duration_minutes) details.push(`${a.duration_minutes}m`);
+    if (a.action === "ban" && a.purge_last_hour) details.push("purge 1h");
+    if (a.action === "ban" && a.delete_days) details.push(`delete ${a.delete_days}d`);
+    if (a.reason) details.push(a.reason);
+    const suffix = details.length ? ` (${details.join(", ")})` : "";
+    return `Strike ${a.at ?? 1}: ${a.action}${suffix}`;
   }).join("; ");
 }
 
 function summarizeRuleExemptions(rule) {
   if (!rule) return "None";
   const parts = [];
-  if (rule.whitelist_roles?.length) parts.push(`${rule.whitelist_roles.length} roles`);
-  if (rule.whitelist_channels?.length) parts.push(`${rule.whitelist_channels.length} channels`);
-  if (rule.whitelist_users?.length) parts.push(`${rule.whitelist_users.length} users`);
-  if (rule.skip_moderators) parts.push("moderators");
-  return parts.length ? parts.join(", ") : "None";
+  const roles = canonicalIdList(rule.whitelist_roles);
+  const channels = canonicalIdList(rule.whitelist_channels);
+  const users = canonicalIdList(rule.whitelist_users);
+  const include = canonicalIdList(rule.include_channels);
+  if (roles.length) parts.push(`roles: ${roles.join(", ")}`);
+  if (channels.length) parts.push(`channels: ${channels.join(", ")}`);
+  if (users.length) parts.push(`users: ${users.join(", ")}`);
+  if (include.length) parts.push(`only channels: ${include.join(", ")}`);
+  if (rule.skip_moderators) parts.push("skip moderators");
+  return parts.length ? parts.join("; ") : "None";
 }
 
 function RuleWorkbenchInspector({ record }) {
@@ -5379,16 +5421,17 @@ function RuleWorkbenchInspector({ record }) {
   const glob = record.global || null;
   const mode = quickRuleState(record);
   const editable = canEditSettings() && !isPreview();
+  const canResetToGlobal = editable && record.guild_override && glob && (record.rule_id !== ONBOARDING_TRAP_RULE || canManageServer());
   const automodLog = (state.config?.log_channels ?? []).find((l) => l.event === "automod")?.effective;
   const logDest = automodLog && String(automodLog) !== "0" ? `#${automodLog}` : "Not routed";
   const summary = formatRuleSummaryFor(record);
   const actions = eff.actions ?? [];
   const diffRows = [
-    ["Enabled", glob ? (glob.enabled ? "On" : "Off") : "—", eff.enabled ? "On" : "Off"],
-    ["Mode", glob ? (glob.dry_run ? "Dry-run" : "Enforce") : "—", eff.dry_run ? "Dry-run" : "Enforce"],
-    ["Parameters", glob ? JSON.stringify(glob.params ?? {}) : "—", JSON.stringify(eff.params ?? {})],
-    ["Actions", glob ? summarizeRuleActions(glob) : "—", summarizeRuleActions(eff)],
-    ["Exemptions", glob ? summarizeRuleExemptions(glob) : "—", summarizeRuleExemptions(eff)],
+    ["Enabled", glob ? (glob.enabled ? "On" : "Off") : "—", eff.enabled ? "On" : "Off", glob != null && Boolean(glob.enabled) !== Boolean(eff.enabled)],
+    ["Mode", glob ? (glob.dry_run ? "Dry-run" : "Enforce") : "—", eff.dry_run ? "Dry-run" : "Enforce", glob != null && Boolean(glob.dry_run) !== Boolean(eff.dry_run)],
+    ["Parameters", glob ? JSON.stringify(canonicalValue(glob.params ?? {})) : "—", JSON.stringify(canonicalValue(eff.params ?? {})), glob != null && !canonicalEqual(glob.params ?? {}, eff.params ?? {})],
+    ["Actions", glob ? summarizeRuleActions(glob) : "—", summarizeRuleActions(eff), glob != null && !canonicalEqual(glob.actions ?? [], eff.actions ?? [])],
+    ["Exemptions", glob ? summarizeRuleExemptions(glob) : "—", summarizeRuleExemptions(eff), glob != null && !canonicalEqual(canonicalRuleExemptions(glob), canonicalRuleExemptions(eff))],
   ];
   return h(
     Paper,
@@ -5452,7 +5495,7 @@ function RuleWorkbenchInspector({ record }) {
         "div",
         { className: "row" },
         editable && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editRule(record) }, "Full editor"),
-        editable && record.guild_override && glob && h(
+        canResetToGlobal && h(
           ActionButton,
           {
             className: "btn btn-sm btn-outline",
@@ -5481,7 +5524,7 @@ function RuleWorkbenchInspector({ record }) {
                   h(
                     "li",
                     { key: idx, className: "sf-wb-step" },
-                    h("span", null, h("strong", null, `Strike ${step.at ?? idx + 1}`), ` — ${step.action}`, step.duration_minutes ? ` (${step.duration_minutes}m)` : "", step.reason ? `: ${step.reason}` : ""),
+                    h("span", null, h("strong", null, `Strike ${step.at ?? idx + 1}`), ` — ${step.action}`, step.duration_minutes ? ` (${step.duration_minutes}m)` : "", step.action === "ban" && step.purge_last_hour ? " (purge 1h)" : "", step.reason ? `: ${step.reason}` : ""),
                     h(Badge, { component: "span", className: `badge ${step.action === "ban" ? "badge-error" : step.action === "timeout" || step.action === "warn" ? "badge-warning" : ""}` }, step.action),
                   ),
                 ),
@@ -5510,15 +5553,15 @@ function RuleWorkbenchInspector({ record }) {
             h(
               "tbody",
               null,
-              ...diffRows.map(([label, globalVal, effVal]) => {
-                const changed = glob != null && globalVal !== effVal;
+              ...diffRows.map(([label, globalVal, effVal, changed]) => {
+                const statusLabel = glob == null ? "Server only" : changed ? "Override" : record.guild_override ? "Matches global" : "Inherited";
                 return h(
                   "tr",
                   { key: label, className: changed ? "sf-diff-changed" : "" },
                   h("th", { scope: "row" }, label),
                   h("td", { className: "muted mono" }, globalVal),
                   h("td", { className: "mono" }, effVal),
-                  h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, glob == null ? "Server only" : changed ? "Override" : "Inherited")),
+                  h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
                 );
               }),
             ),
@@ -5539,7 +5582,7 @@ function tabRules() {
     if (!needle) return true;
     return `${r.name} ${r.description || ""} ${r.rule_id}`.toLowerCase().includes(needle);
   });
-  const selected = filtered.find((r) => r.rule_id === selectedId) ?? filtered[0] ?? rules[0] ?? null;
+  const selected = filtered.length === 0 ? null : (filtered.find((r) => r.rule_id === selectedId) ?? filtered[0]);
   return h(
     "div",
     { className: "automod-rules" },
@@ -5657,7 +5700,22 @@ function ruleCard(r, options = {}) {
         h(
           "div",
           { className: "rule-heading" },
-          h("h3", { className: "card-title" }, r.name),
+          h(
+            "h3",
+            { className: "card-title" },
+            options.onSelect
+              ? h(
+                  UnstyledButton,
+                  {
+                    type: "button",
+                    className: "sf-wb-select-btn",
+                    "aria-pressed": options.selected ? "true" : "false",
+                    onClick: options.onSelect,
+                  },
+                  r.name,
+                )
+              : r.name,
+          ),
           h(
             "div",
             { className: "tag-group", "aria-label": "Rule status and source" },
@@ -7617,14 +7675,30 @@ function CommandEnabledCell({ record, canManage }) {
 function CommandWorkbenchInspector({ record, prefix, canManage }) {
   if (!record) return null;
   const eff = record.effective || {};
-  const glob = record.global || null;
+  const baseline = record.global ?? record.default ?? (record.builtin && !record.guild_override ? eff : null);
+  const hasOverride = Boolean(record.guild_override);
+  const baseAliases = canonicalIdList(baseline?.aliases);
+  const effAliases = canonicalIdList(eff.aliases);
+  const baseRoles = canonicalIdList(baseline?.roles);
+  const effRoles = canonicalIdList(eff.roles);
+  const baseGrants = canonicalIdList(baseline?.grant_roles);
+  const effGrants = canonicalIdList(eff.grant_roles);
+  const formatList = (list) => (list.length ? list.join(", ") : "None");
   const diffRows = [
-    ["State", glob ? (glob.enabled ? "Enabled" : "Disabled") : "—", eff.enabled ? "Enabled" : "Disabled"],
-    ["Permission", glob ? String(glob.permission ?? "—") : "—", String(eff.permission ?? "—")],
-    ["Cooldown", glob ? `${glob.cooldown_secs ?? 0}s` : "—", `${eff.cooldown_secs ?? 0}s`],
-    ["Aliases", glob ? ((glob.aliases ?? []).join(", ") || "None") : "—", (eff.aliases ?? []).join(", ") || "None"],
-    ["Allowed roles", glob ? `${(glob.allowed_roles ?? []).length}` : "—", `${(eff.allowed_roles ?? []).length}`],
+    ["State", baseline ? (baseline.enabled ? "Enabled" : "Disabled") : "—", eff.enabled ? "Enabled" : "Disabled", baseline != null && Boolean(baseline.enabled) !== Boolean(eff.enabled)],
+    ["Permission", baseline ? String(baseline.permission ?? "—") : "—", String(eff.permission ?? "—"), baseline != null && String(baseline.permission ?? "") !== String(eff.permission ?? "")],
+    ["Cooldown", baseline ? `${baseline.cooldown_secs ?? 0}s` : "—", `${eff.cooldown_secs ?? 0}s`, baseline != null && (baseline.cooldown_secs ?? 0) !== (eff.cooldown_secs ?? 0)],
+    ["Aliases", baseline ? formatList(baseAliases) : "—", formatList(effAliases), baseline != null && !canonicalEqual(baseAliases, effAliases)],
+    ["Role restrictions", baseline ? formatList(baseRoles) : "—", formatList(effRoles), baseline != null && !canonicalEqual(baseRoles, effRoles)],
+    ["Role grants", baseline ? formatList(baseGrants) : "—", formatList(effGrants), baseline != null && !canonicalEqual(baseGrants, effGrants)],
   ];
+  const sourceBadge = hasOverride
+    ? h(Badge, { component: "span", className: "badge" }, "server override")
+    : record.global
+      ? h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global")
+      : record.builtin || record.scope === "default"
+        ? h(Badge, { component: "span", className: "badge badge-info" }, "shipped default")
+        : h(Badge, { component: "span", className: "badge" }, "server only");
   return h(
     Paper,
     { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-wb-inspector", "aria-labelledby": "sf-cmd-inspector-title" },
@@ -7639,8 +7713,7 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
           "div",
           { className: "tag-group" },
           h(Badge, { component: "span", className: `badge ${eff.enabled ? "badge-success" : ""}` }, eff.enabled ? "Slash + Prefix" : "Disabled"),
-          record.guild_override && h(Badge, { component: "span", className: "badge" }, "server override"),
-          !record.guild_override && glob && h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global"),
+          sourceBadge,
         ),
       ),
       canManage && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editCommand(record) }, "Full editor"),
@@ -7657,15 +7730,21 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
         h(
           "tbody",
           null,
-          ...diffRows.map(([label, globalVal, effVal]) => {
-            const changed = glob != null && globalVal !== effVal;
+          ...diffRows.map(([label, globalVal, effVal, changed]) => {
+            const statusLabel = baseline == null
+              ? (record.builtin ? "Built-in override" : "Server only")
+              : changed
+                ? "Override"
+                : hasOverride
+                  ? "Matches global"
+                  : "Inherited";
             return h(
               "tr",
               { key: label, className: changed ? "sf-diff-changed" : "" },
               h("th", { scope: "row" }, label),
               h("td", { className: "muted mono" }, globalVal),
               h("td", { className: "mono" }, effVal),
-              h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, glob == null ? "Server only" : changed ? "Override" : "Inherited")),
+              h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
             );
           }),
         ),
@@ -7762,7 +7841,16 @@ function tabCommands() {
             h(
               "div",
               { className: "command-identity" },
-              h("strong", { className: "mono" }, d.name),
+              h(
+                UnstyledButton,
+                {
+                  type: "button",
+                  className: "sf-wb-select-btn mono",
+                  "aria-pressed": isSelected ? "true" : "false",
+                  onClick: () => setSelectedName(c.name),
+                },
+                h("strong", { className: "mono" }, d.name),
+              ),
               h(
                 "div",
                 { className: "tag-group" },
@@ -8935,9 +9023,24 @@ function TemplateCard({ record: t }) {
 }
 
 function tabLogChannels() {
-  const [selectedEvent, setSelectedEvent] = useState("all");
+  const guildId = state.guildId;
+  const enrollmentId = state.config?.enrollment_id ?? null;
+  const channels = state.config.log_channels.filter((lc) => lc.event !== "system");
+  const [selectedEvent, setSelectedEventState] = useState(() => {
+    if (
+      focusedLogStream.guildId === guildId
+      && focusedLogStream.enrollmentId === enrollmentId
+      && (focusedLogStream.event === "all" || channels.some((lc) => lc.event === focusedLogStream.event))
+    ) {
+      return focusedLogStream.event;
+    }
+    return "all";
+  });
+  const setSelectedEvent = (event) => {
+    focusedLogStream = { guildId, enrollmentId, event };
+    setSelectedEventState(event);
+  };
   useEffect(() => {
-    const guildId = state.guildId, enrollmentId = state.config?.enrollment_id;
     const visibility = () => {
       pauseLogChannelPolls(document.visibilityState !== "visible");
       resumeLogChannelPolls();
@@ -8949,8 +9052,7 @@ function tabLogChannels() {
       pauseLogChannelPolls(state.tab !== "logchannels" || state.guildId !== guildId ||
         state.config?.enrollment_id !== enrollmentId);
     };
-  }, [state.guildId, state.config?.enrollment_id]);
-  const channels = state.config.log_channels.filter((lc) => lc.event !== "system");
+  }, [guildId, enrollmentId]);
   const routedCount = channels.filter((lc) => lc.effective && String(lc.effective) !== "0").length;
   const visible = selectedEvent === "all" ? channels : channels.filter((lc) => lc.event === selectedEvent);
   return h(

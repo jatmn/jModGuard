@@ -37,7 +37,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
 .btn-square, .btn-circle, .info-tip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
-:is(.btn, .input, .select, .textarea, .checkbox, .toggle, .menu button, .info-tip-trigger, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.btn, .input, .select, .textarea, .checkbox, .toggle, .menu button, .info-tip-trigger, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hidden, [hidden] { display: none !important; }
 .w-full { width: 100%; }
 .bg-base-100 { background-color: var(--panel); }
@@ -999,6 +999,20 @@ svg.icon-neutral { color: var(--icon-neutral); }
 }
 .rule-list-card.sf-wb-selected { border-color: var(--accent) !important; background: color-mix(in oklab, var(--accent) 6%, var(--panel)); }
 .sf-wb-clickable { cursor: pointer; }
+.sf-wb-select-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target-min);
+  padding: 0 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.sf-wb-select-btn:hover:not(:disabled) { color: var(--accent); text-decoration: underline; }
 .sf-wb-steps { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .sf-wb-step { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); font-size: var(--ui-font-size-sm); }
 .sf-diff-table { width: 100%; font-size: var(--ui-font-size-sm); }
