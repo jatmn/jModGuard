@@ -358,6 +358,36 @@ done
 # Service builds cache intermediate builder stages through a dedicated :buildcache
 # registry tag only for confirmed public-repository non-manual builds; private trials,
 # unset visibility, manual historical builds, legacy layouts and WebUI never overwrite it.
+assert_only_inline_cache_to() {
+  local label="$1"
+  shift
+  local found_inline=0 i=0 next=""
+  local -a argv=("$@")
+  while (( i < ${#argv[@]} )); do
+    case "${argv[$i]}" in
+      --cache-to)
+        next="${argv[$((i + 1))]:-}"
+        if [[ "$next" == "type=inline" ]]; then
+          found_inline=1
+        else
+          fail "${label} must not export non-inline cache (${next})"
+        fi
+        (( i += 2 ))
+        continue
+        ;;
+      --cache-to=*)
+        next="${argv[$i]#--cache-to=}"
+        if [[ "$next" == "type=inline" ]]; then
+          found_inline=1
+        else
+          fail "${label} must not export non-inline cache (${next})"
+        fi
+        ;;
+    esac
+    (( i += 1 ))
+  done
+  (( found_inline == 1 )) || fail "${label} must use inline cache export"
+}
 for component in bot api; do
   image="ghcr.io/jatmn/jmodguard-${component}"
   for cache_mode in main release nightly; do
@@ -370,25 +400,15 @@ for component in bot api; do
       || fail "${component} (${cache_mode}) must export mode=max :buildcache"
   done
   readarray -d '' -t private_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=true build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" main)
-  contains_arg "type=inline" "${private_cache_args[@]}" \
-    || fail "${component} private build must use inline cache export"
-  grep_array private_cache_args -q 'mode=max' \
-    && fail "${component} private build must not export intermediate layers to :buildcache"
+  assert_only_inline_cache_to "${component} private build" "${private_cache_args[@]}"
   readarray -d '' -t unset_vis_cache_args < <(env -u JMODGUARD_REPOSITORY_PRIVATE bash -c 'JMODGUARD_PUBLISH_IMAGE_LIB=1 source "$1"; build_args "$2" "$3" "" . "" current "$4" main' _ "$root/scripts/publish-image.sh" "$component" "$HEAD_SHA" "$(staging_ref "$component")")
-  contains_arg "type=inline" "${unset_vis_cache_args[@]}" \
-    || fail "${component} build with unset visibility must fail closed to inline cache export"
-  grep_array unset_vis_cache_args -q 'mode=max' \
-    && fail "${component} build with unset visibility must not export intermediate layers to :buildcache"
+  assert_only_inline_cache_to "${component} build with unset visibility" "${unset_vis_cache_args[@]}"
   readarray -d '' -t manual_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=false build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")" manual)
   contains_arg "type=registry,ref=${image}:buildcache" "${manual_cache_args[@]}" \
     || fail "${component} manual build may still import :buildcache"
-  contains_arg "type=inline" "${manual_cache_args[@]}" \
-    || fail "${component} manual build must use inline cache export"
-  grep_array manual_cache_args -q 'mode=max' \
-    && fail "${component} manual build must not overwrite :buildcache"
+  assert_only_inline_cache_to "${component} manual build" "${manual_cache_args[@]}"
   readarray -d '' -t legacy_cache_args < <(JMODGUARD_REPOSITORY_PRIVATE=false build_args "$component" "$HEAD_SHA" "" . "" legacy "$(staging_ref "$component")" main)
-  contains_arg "type=inline" "${legacy_cache_args[@]}" \
-    || fail "${component} legacy build must use inline cache export"
+  assert_only_inline_cache_to "${component} legacy build" "${legacy_cache_args[@]}"
   grep_array legacy_cache_args -q ':buildcache' \
     && fail "${component} legacy build must not touch :buildcache"
 done
@@ -957,11 +977,15 @@ printf '%s\n' "$BUILD_LINE" | grep -q "$(staging_ref api "$BASE_SHA")" \
   || fail 'manual publication must build the planned SHA to staging even when compare would skip'
 
 for component in bot api webui; do
-  exercise_publish 0 0 manual '' '' "$component" 0 current "$BASE_SHA"
+  JMODGUARD_REPOSITORY_PRIVATE=false exercise_publish 0 0 manual '' '' "$component" 0 current "$BASE_SHA"
   printf '%s\n' "$BUILD_LINE" | grep -q "$(staging_ref "$component" "$BASE_SHA")" \
     || fail "manual SHA publication must still build ${component} to staging"
   grep_array CALLS -q "^verify ${component} " \
     || fail "manual SHA publication must verify ${component} before promotion"
+  [[ "$BUILD_LINE" == *"--cache-to type=inline"* ]] \
+    || fail "manual publish_component (${component}) must forward mode=manual and export inline cache only"
+  [[ "$BUILD_LINE" != *"--cache-to type=registry"* && "$BUILD_LINE" != *"--cache-to=type=registry"* ]] \
+    || fail "manual publish_component (${component}) must not export to registry :buildcache"
 done
 
 # A historical manual source predates the WebUI package and service launcher.
