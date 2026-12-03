@@ -5121,6 +5121,85 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
   }
 });
 
+test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
+  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
+    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
+    return t.skip('Firefox or the built WebUI is unavailable');
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
+  server = await serveBuiltApp(() => false, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      ...ANALYTICS_CONFIG,
+      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
+    });
+    return true;
+  });
+  browser = await launchFirefox(24);
+  for (const [width, height, checkPicker] of [[320, 640, false], [844, 390, false], [780, 275, true]]) {
+    await t.test(`${width}×${height}`, async () => {
+      await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
+      await browser.send('browsingContext.navigate', { context: browser.context,
+        url: `http://127.0.0.1:${server.address().port}/?stress=${width}`, wait: 'complete' });
+      const { type, result, exceptionDetails } = await browser.send('script.evaluate', {
+        target: { context: browser.context }, awaitPromise: true, expression: `(async () => {
+          const find = async selector => {
+            for (let i = 0; i < 180; i++) {
+              const node = document.querySelector(selector);
+              if (node) return node;
+              await new Promise(resolve => requestAnimationFrame(resolve));
+            }
+            throw new Error('Missing ' + selector);
+          };
+          const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const numericFont = parseFloat(getComputedStyle(document.documentElement).fontSize);
+          const hub = await find('[data-hub="config"]');
+          hub.click();
+          const content = await find('#content');
+          content.style.minHeight = '3000px';
+          await find('.sf-sub-bar');
+          const add = await find('.automod-rules .page-header-actions button');
+          if (${checkPicker}) {
+            const trigger = await find('#guild-select');
+            trigger.click();
+            const list = await find('#guild-select-list');
+            await frame();
+            list.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+            await frame();
+            const bounds = list.getBoundingClientRect();
+            const last = list.lastElementChild.querySelector('[role="option"]').getBoundingClientRect();
+            const fullOption = last.top >= bounds.top - 0.5 && last.bottom <= bounds.bottom + 0.5;
+            return JSON.stringify({ numericFont, dropdown: bounds.toJSON(), last: last.toJSON(), viewport: innerHeight, fullOption });
+          }
+          scrollTo(0, 1200);
+          await frame();
+          add.scrollIntoView({ block: 'start' });
+          await frame();
+          const button = add.getBoundingClientRect();
+          const hit = document.elementFromPoint(button.left + button.width / 2, button.top + button.height / 2);
+          return JSON.stringify({ numericFont, button: button.toJSON(), viewport: innerHeight, reachable: add.contains(hit) });
+        })()`,
+      });
+      assert.equal(type, 'success', exceptionDetails?.text);
+      const layout = JSON.parse(result.value);
+      assert.equal(layout.numericFont, 24);
+      if (checkPicker) {
+        assert.ok(layout.fullOption && layout.dropdown.bottom <= layout.viewport + 0.5, JSON.stringify(layout));
+      } else {
+        assert.ok(layout.reachable, JSON.stringify(layout));
+      }
+    });
+  }
+});
+
 // Measures the dashboard and the compact control sizes in the real layout engine (#590).
 const densityProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));

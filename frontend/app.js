@@ -236,6 +236,34 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   useEffect(() => {
     if (disabled && open) setOpen(false);
   }, [disabled, open]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const picker = pickerRef.current;
+    const list = listRef.current;
+    const viewport = picker.ownerDocument.documentElement;
+    const measure = () => {
+      const { top, bottom } = picker.getBoundingClientRect();
+      // The popup has a four-pixel gap from the trigger and the viewport edge.
+      const below = (viewport.clientHeight || window.innerHeight) - bottom - 8;
+      const above = top - 8;
+      const first = list.firstElementChild;
+      const borderAndPadding = 10;
+      const optionHeight = (first?.getBoundingClientRect().height ?? 0) + borderAndPadding;
+      const placeAbove = below < optionHeight && above > below;
+      list.toggleAttribute("data-picker-above", placeAbove);
+      list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
+    };
+    measure();
+    const observer = window.ResizeObserver && new window.ResizeObserver(measure);
+    observer?.observe(picker);
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure);
+    };
+  }, [open]);
   useEffect(() => {
     if (!open) return undefined;
     listRef.current.focus({ preventScroll: true });
@@ -2781,29 +2809,39 @@ function useWorkspaceNavOffsets(view, preview, showSubBar) {
   useLayoutEffect(() => {
     const workspace = main.current;
     if (!workspace) return;
-    const pageStyle = workspace.ownerDocument.documentElement.style;
-    const stack = [
-      [banner.current, "--sf-preview-bottom", workspace.style],
-      [ribbon.current, "--sf-ribbon-bottom", workspace.style],
-      [header.current, "--sf-hub-bottom", workspace.style],
-      [subBar.current, "--sf-nav-bottom", pageStyle],
-    ];
+    const viewport = workspace.ownerDocument.documentElement;
+    const rows = [banner.current, ribbon.current, header.current, subBar.current];
     const measure = () => {
-      // Each pinned row starts after the previous ones, even when controls wrap.
-      let bottom = 0;
-      for (const [row, property, style] of stack) {
-        bottom += row?.getBoundingClientRect().height ?? 0;
-        style.setProperty(property, `${bottom}px`);
-      }
+      const height = viewport.clientHeight || window.innerHeight;
+      // Reserve room to scroll and interact with content even when the bars wrap.
+      const limit = height - Math.min(height / 4, 96);
+      let bottom = rows[0]?.getBoundingClientRect().height ?? 0;
+      const pin = (row, eligible = true) => {
+        if (!row) return false;
+        const next = bottom + row.getBoundingClientRect().height;
+        const fits = eligible && next <= limit;
+        row.toggleAttribute("data-nav-scrolls", !fits);
+        if (fits) bottom = next;
+        return fits;
+      };
+      workspace.style.setProperty("--sf-preview-bottom", `${bottom}px`);
+      pin(rows[1]);
+      workspace.style.setProperty("--sf-ribbon-bottom", `${bottom}px`);
+      const headerPinned = pin(rows[2]);
+      workspace.style.setProperty("--sf-hub-bottom", `${bottom}px`);
+      pin(rows[3], headerPinned);
+      viewport.style.setProperty("--sf-nav-bottom", `${bottom}px`);
     };
     measure();
     const observer = window.ResizeObserver && new window.ResizeObserver(measure);
-    for (const [row] of stack) {
+    for (const row of rows) {
       if (row) observer?.observe(row, { box: "border-box" });
     }
+    window.addEventListener("resize", measure);
     return () => {
       observer?.disconnect();
-      pageStyle.removeProperty("--sf-nav-bottom");
+      window.removeEventListener("resize", measure);
+      viewport.style.removeProperty("--sf-nav-bottom");
     };
   }, [view, preview, showSubBar]);
   return { main, banner, ribbon, header, subBar };
