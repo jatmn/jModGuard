@@ -120,14 +120,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (32, include_str!("../migrations/0032_server_admins.sql")),
     (33, include_str!("../migrations/0033_system_admins.sql")),
-    (
-        34,
-        include_str!("../migrations/0034_server_enrollment_requests.sql"),
-    ),
-    (
-        35,
-        include_str!("../migrations/0035_system_log_destinations.sql"),
-    ),
+    (35, include_str!("../migrations/0035_v0_2_4_core.sql")),
 ];
 
 /// Completed core schema required by service startup and release observations.
