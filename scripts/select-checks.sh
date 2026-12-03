@@ -17,6 +17,8 @@ socket prints whether dependency inputs require a Socket scan.
 After --files --, every remaining argument is a path, whatever it looks like.
 PRs compare the event base/head with merge-base semantics. Pushes compare
 all commits in the event before/after range. Missing history selects all checks.
+When JMODGUARD_REQUIRE_DESCENDANT=1, head must be a descendant of base or all
+checks are selected.
 Selection reasons go to stderr; stdout is machine-readable.
 EOF
 }
@@ -189,7 +191,7 @@ classify() {
       add updater
       return
       ;;
-    scripts/publish-image-test.sh|scripts/prepare-publication.sh|scripts/prepare-publication-test.sh)
+    scripts/publish-image-test.sh|scripts/prepare-publication.sh|scripts/prepare-publication-test.sh|.release-please-manifest.json|release-please-config.json)
       add publish-tests
       return
       ;;
@@ -360,12 +362,19 @@ prove_diff() {
   [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
   git cat-file -e "${base}^{commit}" 2>/dev/null || return 1
   git cat-file -e "${head}^{commit}" 2>/dev/null || return 1
+  if [ "${JMODGUARD_REQUIRE_DESCENDANT:-0}" = 1 ]; then
+    git merge-base --is-ancestor "$base" "$head" 2>/dev/null || return 1
+  fi
   case "${GITHUB_EVENT_NAME:-}" in
     pull_request)
       base="$(git merge-base "$base" "$head")" || return 1
       echo "select-checks: full PR diff $base..$head" >&2 ;;
     push|merge_group)
-      echo "select-checks: complete event diff $base..$head" >&2 ;;
+      if [ "${JMODGUARD_REQUIRE_DESCENDANT:-0}" = 1 ]; then
+        echo "select-checks: validated ancestor diff $base..$head" >&2
+      else
+        echo "select-checks: complete event diff $base..$head" >&2
+      fi ;;
     *) return 1 ;;
   esac
   # Rename detection would hide the old path; treat a rename as delete + add.

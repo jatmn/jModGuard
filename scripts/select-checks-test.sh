@@ -5,6 +5,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 selector="$root/scripts/select-checks.sh"
+unset JMODGUARD_REQUIRE_DESCENDANT
 
 fail() {
   echo "select-checks-test: $*" >&2
@@ -129,14 +130,16 @@ expect "contracts" -- docs/INSTALL.md
 expect "contracts frontend $api_embed_groups supply-chain" -- frontend/app.js --odd.md
 expect "contracts updater publish-tests supply-chain" scripts/publish-image.sh
 expect_each "contracts publish-tests supply-chain" \
-  scripts/publish-image-test.sh scripts/prepare-publication.sh scripts/prepare-publication-test.sh
+  scripts/publish-image-test.sh scripts/prepare-publication.sh scripts/prepare-publication-test.sh \
+  .release-please-manifest.json release-please-config.json
+expect "$rust" .release-please-manifest.json CHANGELOG.md Cargo.lock Cargo.toml
 
 expect_scan() {
   local expected="$1"
   shift
   [[ "$(bash "$selector" socket --files "$@")" == "$expected" ]] || fail "dependency scan selection for $*"
 }
-for path in docs/INSTALL.md README.md frontend/app.js crates/api/src/lib.rs crates/bot/src/main.rs src/db.rs tools/webui/build.mjs; do
+for path in docs/INSTALL.md README.md frontend/app.js crates/api/src/lib.rs crates/bot/src/main.rs src/db.rs tools/webui/build.mjs .release-please-manifest.json release-please-config.json; do
   expect_scan false "$path"
 done
 for path in Cargo.lock crates/api/Cargo.toml tools/webui/package-lock.json tools/eslint/package.json docs/example/package.json .github/workflows/socket.yml .gitignore docs/example/.gitignore mystery.bin; do
@@ -209,6 +212,81 @@ git init -q --initial-branch=main "$scratch/repo"
   git commit -qm move-manifest
   JMODGUARD_DIFF_BASE="$manifest_head" JMODGUARD_DIFF_HEAD="$(git rev-parse HEAD)" GITHUB_EVENT_NAME=push \
     bash "$selector" socket >"$scratch/scan-rename"
+
+  # Release-source descendant validation narrows only when head is a descendant
+  # of the already-validated commit and fails closed otherwise.
+  validated="$(git rev-parse HEAD)"
+  echo "release notes" >CHANGELOG.md
+  echo '{".":"0.2.5"}' >.release-please-manifest.json
+  git add CHANGELOG.md .release-please-manifest.json
+  git commit -qm release-meta
+  release_meta="$(git rev-parse HEAD)"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-meta"
+
+  echo '[package]' >Cargo.toml
+  echo '# lock' >Cargo.lock
+  git add Cargo.toml Cargo.lock
+  git commit -qm release-cargo
+  release_cargo="$(git rev-parse HEAD)"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_cargo" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-cargo"
+
+  echo unknown >mystery.bin
+  git add mystery.bin
+  git commit -qm release-unclassified
+  release_unclassified="$(git rev-parse HEAD)"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_unclassified" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-unclassified"
+
+  # Non-descendant: earlier ancestor, sibling branch, and orphan branch.
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$base" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/non-descendant-ancestor"
+
+  git switch -qc sibling "$base"
+  mkdir -p docs
+  echo sibling >docs/sibling.md
+  git add docs/sibling.md
+  git commit -qm sibling
+  sibling="$(git rev-parse HEAD)"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$sibling" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/non-descendant-sibling"
+
+  git switch -q --orphan orphan-branch
+  echo orphan >README.md
+  git add README.md
+  git commit -qm orphan
+  orphan="$(git rev-parse HEAD)"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$orphan" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/non-descendant-orphan"
+
+  # Missing, invalid, or empty validated_sha must fail closed.
+  JMODGUARD_DIFF_BASE="" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-empty-base"
+  JMODGUARD_DIFF_BASE="${validated:0:12}" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-short-base"
+  JMODGUARD_DIFF_BASE="ffffffffffffffffffffffffffffffffffffffff" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-missing-base"
+
+  # Schedule, workflow_dispatch, and tag pushes must never narrow even for a descendant.
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=schedule GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-schedule"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF_TYPE=branch \
+    bash "$selector" plan >"$scratch/descendant-dispatch"
+  JMODGUARD_DIFF_BASE="$validated" JMODGUARD_DIFF_HEAD="$release_meta" \
+    JMODGUARD_REQUIRE_DESCENDANT=1 GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=tag \
+    bash "$selector" plan >"$scratch/descendant-tag"
 )
 for scan in missing history rename; do
   [[ "$(cat "$scratch/scan-$scan")" == true ]] || fail "scan $scan omitted dependency changes"
@@ -219,6 +297,16 @@ for event in pull_request push rename; do
 done
 [[ "$(cat "$scratch/empty")" == contracts ]] || fail 'proven empty diff should run contracts only'
 [[ "$(sort "$scratch/missing")" == "$(printf '%s\n' $all | sort)" ]] || fail 'missing history must run all'
+[[ "$(sort "$scratch/descendant-meta")" == "$(printf '%s\n' contracts publish-tests supply-chain | sort)" ]] \
+  || fail 'descendant release metadata diff should narrow to contracts, publish-tests, and supply-chain'
+[[ "$(sort "$scratch/descendant-cargo")" == "$(printf '%s\n' $rust | sort)" ]] \
+  || fail 'descendant real release diff with Cargo.toml/Cargo.lock should select all Rust checks and skip frontend/pullfrog/runner-tests'
+for full_case in descendant-unclassified non-descendant-ancestor non-descendant-sibling non-descendant-orphan \
+  descendant-empty-base descendant-short-base descendant-missing-base \
+  descendant-schedule descendant-dispatch descendant-tag; do
+  [[ "$(sort "$scratch/$full_case")" == "$(printf '%s\n' $all | sort)" ]] \
+    || fail "$full_case must fail closed to all groups"
+done
 for event in schedule workflow_dispatch; do
   [[ "$(GITHUB_EVENT_NAME="$event" bash "$selector" plan | sort)" == "$(printf '%s\n' $all | sort)" ]] || fail "$event must run all"
 done

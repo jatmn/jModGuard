@@ -61,7 +61,7 @@ assert.match(jobs.get("prepare-publication"), /release_sha: \$\{\{ steps\.prepar
 assert.match(publishBuild, /JMODGUARD_RELEASE_SHA: \$\{\{ needs\.prepare-publication\.outputs\.release_sha \}\}/);
 assert.match(publishPromote, /JMODGUARD_RELEASE_SHA: \$\{\{ needs\.prepare-publication\.outputs\.release_sha \}\}/);
 function stepScript(job, stepName) {
-  const block = job.match(new RegExp(`^      - name: ${stepName}\\n([\\s\\S]*?)(?=^      - |$(?![\\s\\S]))`, "m"))?.[1];
+  const block = job.match(new RegExp(`^(?:      - |        )name: ${stepName}\\n([\\s\\S]*?)(?=^      - |$(?![\\s\\S]))`, "m"))?.[1];
   assert.ok(block, "missing step: " + stepName);
   const body = block.match(/^        run: \|\n([\s\S]*)/m)?.[1];
   assert.ok(body, "missing run script: " + stepName);
@@ -463,39 +463,97 @@ try {
   fs.writeFileSync(path.join(repo, "crates/api/src/lib.rs"), "// Changed release source\n");
   git("add", "."); git("commit", "-qm", "release code");
   const release = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", head);
+  fs.writeFileSync(path.join(repo, "CHANGELOG.md"), "## 0.2.5\n");
+  fs.writeFileSync(path.join(repo, ".release-please-manifest.json"), '{".":"0.2.5"}\n');
+  git("add", "."); git("commit", "-qm", "release metadata");
+  const releaseMeta = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(repo, "mystery.bin"), "unclassified\n");
+  git("add", "."); git("commit", "-qm", "release unclassified");
+  const releaseUnclassified = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", base);
+  fs.writeFileSync(path.join(repo, "CHANGELOG.md"), "sibling\n");
+  git("add", "."); git("commit", "-qm", "sibling release");
+  const sibling = git("rev-parse", "HEAD");
   const context = {
-    github: { sha: head, event_name: "push", ref: "refs/heads/main", repository: "jatmn/jModGuard", run_attempt: 1,
+    github: { sha: head, event_name: "push", ref: "refs/heads/main", ref_type: "branch",
+      repository: "jatmn/jModGuard", run_attempt: 1,
       event: { before: base, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
-    inputs: { source_sha: "" },
+    inputs: { source_sha: "", validated_sha: "" },
     needs: { ci: { result: "success" }, release: { result: "success" },
       "prepare-publication": { result: "success", outputs: { release_sha: release } },
       "release-ci": { result: "success" } },
   };
-  function matrix() {
-    git("checkout", "-q", "--detach", binding(jobs.get("plan"), "ref", context));
+  function matrix(ctx = context) {
+    git("checkout", "-q", "--detach", binding(jobs.get("plan"), "ref", ctx));
     return JSON.parse(run("bash", [path.join(root, "scripts/select-checks.sh"), "matrix"], { cwd: repo, env: {
-      ...process.env, GITHUB_EVENT_NAME: "push", GITHUB_REF_TYPE: "branch",
-      JMODGUARD_DIFF_BASE: binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", context),
-      JMODGUARD_DIFF_HEAD: binding(jobs.get("plan"), "JMODGUARD_DIFF_HEAD", context),
+      ...process.env, GITHUB_EVENT_NAME: ctx.github.event_name, GITHUB_REF_TYPE: ctx.github.ref_type || "branch",
+      JMODGUARD_DIFF_BASE: binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", ctx),
+      JMODGUARD_DIFF_HEAD: binding(jobs.get("plan"), "JMODGUARD_DIFF_HEAD", ctx),
+      JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", ctx),
     } }));
   }
   context.needs["release-ci"].result = "failure";
   assert.equal(condition(publishBuild, context), false, "failed differing source must block publication");
   context.needs["release-ci"].result = "success";
   assert.deepEqual(matrix().include.map(item => item.groups), ["contracts"]);
+  assert.equal(binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", context), "0");
+  assert.equal(binding(jobs.get("checks"), "JMODGUARD_REQUIRE_DESCENDANT", context), "0");
   assert.ok(jobs.has("release-ci"), "differing release source requires validation");
   assert.match(jobs.get("release-ci"), /uses: \.\/\.github\/workflows\/ci\.yml/);
   assert.match(publishBuild, /needs: \[.*release-ci.*\]/);
   assert.match(publishPromote, /needs: \[.*release-ci.*\]/);
-  for (const source of [release, base]) {
+  // Guard against ternary fallthrough: an empty source_sha with an empty event
+  // base must never pick up validated_sha.
+  const noSourceCtx = {
+    ...context,
+    github: { ...context.github, event: { before: "", pull_request: { base: { sha: "" }, head: { sha: "" } } } },
+    inputs: { source_sha: "", validated_sha: head },
+  };
+  assert.equal(binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", noSourceCtx), "");
+  assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", noSourceCtx), "");
+
+  // release-ci must never pass validated_sha on schedule, workflow_dispatch, or tag pushes.
+  for (const [event_name, ref, ref_type] of [
+    ["schedule", "refs/heads/main", "branch"],
+    ["workflow_dispatch", "refs/heads/main", "branch"],
+    ["push", "refs/tags/v1.0.0", "tag"],
+  ]) {
+    const nonMainCtx = { ...context, github: { ...context.github, event_name, ref, ref_type } };
+    assert.equal(binding(jobs.get("release-ci"), "validated_sha", nonMainCtx), "",
+      `${event_name} (${ref}) must not pass validated_sha`);
+    // Even if ci.yml were called directly with validated_sha, ci.yml must drop it and run all lanes.
+    const directCtx = { ...nonMainCtx, inputs: { source_sha: releaseMeta, validated_sha: head } };
+    assert.equal(binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", directCtx), "");
+    assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", directCtx), "");
+    assert.equal(matrix(directCtx).include.length, 11, `${event_name} (${ref}) must run all eleven lanes`);
+  }
+
+  for (const [source, expectedLanes] of [
+    [release, ["quick", "rust-clippy", "rust-api", "rust-api-no-default", "rust-integration", "dylint", "supply-chain"]],
+    [releaseMeta, ["quick", "supply-chain"]],
+    [releaseUnclassified, null],
+    [base, null],
+    [sibling, null],
+  ]) {
     context.needs["prepare-publication"].outputs.release_sha = source;
     assert.ok(condition(jobs.get("release-ci"), context));
     context.inputs.source_sha = binding(jobs.get("release-ci"), "source_sha", context);
+    context.inputs.validated_sha = binding(jobs.get("release-ci"), "validated_sha", context);
     assert.equal(context.inputs.source_sha, source);
+    assert.equal(context.inputs.validated_sha, head);
     assert.equal(binding(jobs.get("checks"), "ref", context), source);
-    assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", context), "");
+    assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", context), head);
     assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_HEAD", context), source);
-    assert.equal(matrix().include.length, 11, "a different source requires all eleven lanes");
+    assert.equal(binding(jobs.get("checks"), "JMODGUARD_REQUIRE_DESCENDANT", context), "1");
+    const planMatrix = matrix();
+    if (expectedLanes) {
+      assert.deepEqual(planMatrix.include.map(item => item.lane), expectedLanes,
+        "descendant release source must select only affected lanes");
+    } else {
+      assert.equal(planMatrix.include.length, 11,
+        "non-descendant or unclassified release source must run all eleven lanes");
+    }
     assert.equal(git("rev-parse", "HEAD"), source);
     // The provider gate result is simulated; the production job guard must
     // withhold the entire bot/API/WebUI matrix for every unsuccessful R check.
@@ -513,6 +571,98 @@ try {
       }
     }
   }
+
+  // Missing or invalid validated_sha with a descendant source must fail closed to all lanes.
+  for (const badBase of ["", "not-a-sha", "f".repeat(40)]) {
+    const badCtx = { ...context, inputs: { source_sha: releaseMeta, validated_sha: badBase } };
+    assert.equal(matrix(badCtx).include.length, 11, `invalid validated_sha (${badBase}) must run all eleven lanes`);
+  }
+
+  // An older pinned release checkout (predating JMODGUARD_REQUIRE_DESCENDANT)
+  // must receive an empty JMODGUARD_DIFF_BASE from ci.yml itself in both plan
+  // and checks so the older selector/preflight cannot narrow on a reverse diff.
+  const selectStepScript = stepScript(jobs.get("plan"), "Select affected jobs");
+  const checksStepScript = stepScript(jobs.get("checks"), "Run selected checks");
+  const legacyRepo = path.join(scratch, "legacy-repo");
+  fs.mkdirSync(legacyRepo);
+  const legacyGit = (...args) => run("git", args, { cwd: legacyRepo });
+  legacyGit("init", "-q", "-b", "main");
+  legacyGit("config", "user.name", "CI fixture");
+  legacyGit("config", "user.email", "ci@example.invalid");
+  legacyGit("config", "commit.gpgsign", "false");
+  fs.mkdirSync(path.join(legacyRepo, "scripts"), { recursive: true });
+  // Pre-#1148-style selector that ignores JMODGUARD_REQUIRE_DESCENDANT and only
+  // falls back to all lanes when JMODGUARD_DIFF_BASE is empty.
+  fs.writeFileSync(path.join(legacyRepo, "scripts/select-checks.sh"), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_BASE_RECORD"
+if [ -z "\${JMODGUARD_DIFF_BASE:-}" ]; then
+  echo '{"include":[{"lane":"all-11-fallback","groups":"all"}]}'
+else
+  echo '{"include":[{"lane":"narrowed-bug","groups":"contracts"}]}'
+fi
+`);
+  fs.writeFileSync(path.join(legacyRepo, "scripts/ci-preflight.sh"), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_PREFLIGHT_BASE_RECORD"
+`);
+  legacyGit("add", "."); legacyGit("commit", "-qm", "older release source");
+  const legacyOlder = legacyGit("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(legacyRepo, "README.md"), "newer main\n");
+  legacyGit("add", "."); legacyGit("commit", "-qm", "newer validated main");
+  const legacyNewer = legacyGit("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(legacyRepo, "CHANGELOG.md"), "descendant release\n");
+  legacyGit("add", "."); legacyGit("commit", "-qm", "descendant release");
+  const legacyDescendant = legacyGit("rev-parse", "HEAD");
+
+  for (const [label, pinned, expectedBase, expectedLane] of [
+    ["older ancestor release", legacyOlder, "", "all-11-fallback"],
+    ["descendant release", legacyDescendant, legacyNewer, "narrowed-bug"],
+  ]) {
+    legacyGit("checkout", "-q", "--detach", pinned);
+    const legacyCtx = {
+      ...context,
+      github: { ...context.github, sha: legacyNewer, event: { before: legacyOlder, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
+      inputs: { source_sha: pinned, validated_sha: legacyNewer },
+    };
+    const ghOutput = path.join(scratch, `out-${label.replace(/\s+/g, "-")}`);
+    const ghSummary = path.join(scratch, `sum-${label.replace(/\s+/g, "-")}`);
+    const planBaseFile = path.join(scratch, `plan-base-${label.replace(/\s+/g, "-")}`);
+    const checksBaseFile = path.join(scratch, `checks-base-${label.replace(/\s+/g, "-")}`);
+    fs.writeFileSync(ghOutput, "");
+    fs.writeFileSync(ghSummary, "");
+    run("bash", ["-euo", "pipefail", "-c", selectStepScript], {
+      cwd: legacyRepo,
+      env: {
+        ...process.env,
+        GITHUB_OUTPUT: ghOutput,
+        GITHUB_STEP_SUMMARY: ghSummary,
+        LEGACY_BASE_RECORD: planBaseFile,
+        JMODGUARD_DIFF_BASE: binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", legacyCtx),
+        JMODGUARD_DIFF_HEAD: binding(jobs.get("plan"), "JMODGUARD_DIFF_HEAD", legacyCtx),
+        JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", legacyCtx),
+      },
+    });
+    assert.equal(fs.readFileSync(planBaseFile, "utf8"), expectedBase, `plan step must enforce ancestry for ${label}`);
+    const outLine = fs.readFileSync(ghOutput, "utf8").trim();
+    const parsed = JSON.parse(outLine.replace(/^matrix=/, ""));
+    assert.equal(parsed.include[0].lane, expectedLane, `plan matrix mismatch for ${label}`);
+
+    run("bash", ["-euo", "pipefail", "-c", checksStepScript], {
+      cwd: legacyRepo,
+      env: {
+        ...process.env,
+        CHECK_GROUPS: "contracts",
+        LEGACY_PREFLIGHT_BASE_RECORD: checksBaseFile,
+        JMODGUARD_DIFF_BASE: binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", legacyCtx),
+        JMODGUARD_DIFF_HEAD: binding(jobs.get("checks"), "JMODGUARD_DIFF_HEAD", legacyCtx),
+        JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("checks"), "JMODGUARD_REQUIRE_DESCENDANT", legacyCtx),
+      },
+    });
+    assert.equal(fs.readFileSync(checksBaseFile, "utf8"), expectedBase, `checks step must enforce ancestry for ${label}`);
+  }
+  context.inputs.source_sha = "";
+  context.inputs.validated_sha = "";
   for (const source of ["", head]) {
     context.needs["prepare-publication"].outputs.release_sha = source;
     assert.equal(condition(jobs.get("release-ci"), context), false);

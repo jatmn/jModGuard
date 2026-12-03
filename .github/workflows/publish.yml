@@ -109,8 +109,9 @@ jobs:
           retention-days: 90
 
   # Release Please can select a different commit from the event already checked.
-  # The immutable plan owns this source, including on retries; validate all gates
-  # at that exact commit because the triggering event's diff does not cover it.
+  # The immutable plan owns this source, including on retries; diff against the
+  # already-validated main commit when the release source is a descendant, and
+  # fall back to the full snapshot otherwise.
   release-ci:
     name: Validate release source
     needs: [ci, prepare-publication]
@@ -121,6 +122,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_sha: ${{ needs.prepare-publication.outputs.release_sha }}
+      validated_sha: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || '' }}
 
   publish-build:
     name: Publish build / ${{ matrix.component }}

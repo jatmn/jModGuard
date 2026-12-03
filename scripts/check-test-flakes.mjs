@@ -19,14 +19,37 @@ const rev = (ref) => {
     }
 };
 
+const isAncestor = (ancestor, descendant) => {
+    try {
+        git("merge-base", "--is-ancestor", ancestor, descendant);
+        return true;
+    } catch (error) {
+        if (error.status !== 1 && error.status !== 128) throw error;
+        return false;
+    }
+};
+
+const mergeBase = (a, b) => {
+    try {
+        return git("merge-base", a, b).trim();
+    } catch (error) {
+        if (error.status !== 1 && error.status !== 128) throw error;
+        return undefined;
+    }
+};
+
 function baseRevision() {
-    const eventBase = process.env.JMODGUARD_DIFF_BASE;
+    const head = rev("HEAD");
+    const rawEventBase = process.env.JMODGUARD_DIFF_BASE;
+    const eventBase = process.env.JMODGUARD_REQUIRE_DESCENDANT === "1" ?
+        (rawEventBase && /^[0-9a-f]{40}$/.test(rawEventBase) && head &&
+            rev(rawEventBase) && isAncestor(rawEventBase, head) ? rawEventBase : "") :
+        rawEventBase;
     const base = eventBase && !/^0+$/.test(eventBase) ?
         rev(eventBase) : rev(process.env.JMODGUARD_PREFLIGHT_BASE || "origin/main");
     if (eventBase && !/^0+$/.test(eventBase) && !base) {
         throw new Error("Cannot verify the CI base for the test flake checks");
     }
-    const head = rev("HEAD");
     if (base && process.env.GITHUB_EVENT_NAME === "pull_request" &&
         rev("HEAD^2") === process.env.JMODGUARD_DIFF_HEAD) {
         const mainParent = rev("HEAD^1");
@@ -35,11 +58,12 @@ function baseRevision() {
         const checkedOutMerge = head === process.env.GITHUB_SHA &&
             /^refs\/pull\/[1-9]\d*\/merge$/.test(process.env.GITHUB_REF ?? "");
         if (mainParent === base ||
-            checkedOutMerge && git("merge-base", base, mainParent).trim() === base) return mainParent;
+            checkedOutMerge && mergeBase(base, mainParent) === base) return mainParent;
     }
     if (base && eventBase && !/^0+$/.test(eventBase) &&
         process.env.GITHUB_EVENT_NAME !== "pull_request") return base;
-    if (base && base !== head) return git("merge-base", base, head).trim();
+    const common = base && base !== head ? mergeBase(base, head) : undefined;
+    if (common) return common;
     if (head && git("status", "--porcelain", "-z")) return head;
     return rev("HEAD^") || git("hash-object", "-t", "tree", "--stdin").trim();
 }

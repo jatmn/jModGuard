@@ -6,7 +6,12 @@ on:
   workflow_call:
     inputs:
       source_sha:
-        description: 'Pinned automatic release source; validates the full snapshot when supplied'
+        description: 'Pinned automatic release source to check out and validate'
+        required: false
+        default: ''
+        type: string
+      validated_sha:
+        description: 'Already-validated ancestor commit to diff source_sha against; falls back to the full snapshot unless source_sha is a descendant'
         required: false
         default: ''
         type: string
@@ -57,9 +62,18 @@ jobs:
       - id: select
         name: Select affected jobs
         env:
-          JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || '' }}
+          JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          JMODGUARD_REQUIRE_DESCENDANT: ${{ inputs.source_sha != '' && '1' || '0' }}
         run: |
+          if [ "$JMODGUARD_REQUIRE_DESCENDANT" = 1 ]; then
+            if ! [[ "$JMODGUARD_DIFF_BASE" =~ ^[0-9a-f]{40}$ && "$JMODGUARD_DIFF_HEAD" =~ ^[0-9a-f]{40}$ ]] \
+               || ! git cat-file -e "${JMODGUARD_DIFF_BASE}^{commit}" 2>/dev/null \
+               || ! git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null \
+               || ! git merge-base --is-ancestor "$JMODGUARD_DIFF_BASE" "$JMODGUARD_DIFF_HEAD" 2>/dev/null; then
+              JMODGUARD_DIFF_BASE=""
+            fi
+          fi
           matrix="$(bash scripts/select-checks.sh matrix)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           printf '### Selected checks\n\n    %s\n' "$matrix" >> "$GITHUB_STEP_SUMMARY"
@@ -134,9 +148,18 @@ jobs:
           # PR writes are merge-ref scoped; main cannot restore those entries.
           SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
           CHECK_GROUPS: ${{ matrix.groups }}
-          JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || '' }}
+          JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          JMODGUARD_REQUIRE_DESCENDANT: ${{ inputs.source_sha != '' && '1' || '0' }}
         run: |
+          if [ "$JMODGUARD_REQUIRE_DESCENDANT" = 1 ]; then
+            if ! [[ "$JMODGUARD_DIFF_BASE" =~ ^[0-9a-f]{40}$ && "$JMODGUARD_DIFF_HEAD" =~ ^[0-9a-f]{40}$ ]] \
+               || ! git cat-file -e "${JMODGUARD_DIFF_BASE}^{commit}" 2>/dev/null \
+               || ! git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null \
+               || ! git merge-base --is-ancestor "$JMODGUARD_DIFF_BASE" "$JMODGUARD_DIFF_HEAD" 2>/dev/null; then
+              JMODGUARD_DIFF_BASE=""
+            fi
+          fi
           if [ "$CHECK_GROUPS" = remote-database ]; then
             bash scripts/ci-remote-database.sh
           else

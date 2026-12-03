@@ -286,8 +286,13 @@ merging it. A release created by this action is published within the same truste
 workflow, since tags created with `GITHUB_TOKEN` do not trigger another run.
 The plan binds the action's release tag to its reported source SHA, which can
 differ from the workflow's triggering commit. When it differs, the same reusable
-CI workflow checks out that exact pinned source and runs every check group before
-any component can publish; the triggering commit's affected diff is not reused.
+CI workflow checks out that exact pinned source and validates the diff from the
+already-validated workflow commit (`github.sha`) to that release source,
+selecting only the check groups affected by changed paths (the triggering
+commit's earlier event diff is not reused). If the release source is not a
+descendant of the validated commit, if the run is scheduled or non-main, if
+history is missing, or if any changed path cannot be classified, validation fails
+closed and runs every check group before any component can publish.
 A failed, cancelled, or skipped source-validation gate blocks all three publishers.
 Same-source releases reuse the checks already passed. Retries skip Release Please,
 restore the original tag/source, and apply the same source-validation rule.

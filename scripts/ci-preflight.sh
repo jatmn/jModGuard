@@ -821,7 +821,9 @@ whitespace_check() {
   local merge_base
   if [[ "${JMODGUARD_DIFF_BASE:-}" =~ ^[0-9a-f]{40}$ && "${JMODGUARD_DIFF_HEAD:-}" =~ ^[0-9a-f]{40}$ ]] \
       && git cat-file -e "${JMODGUARD_DIFF_BASE}^{commit}" 2>/dev/null \
-      && git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null; then
+      && git cat-file -e "${JMODGUARD_DIFF_HEAD}^{commit}" 2>/dev/null \
+      && { [ "${JMODGUARD_REQUIRE_DESCENDANT:-0}" != 1 ] \
+           || git merge-base --is-ancestor "$JMODGUARD_DIFF_BASE" "$JMODGUARD_DIFF_HEAD" 2>/dev/null; }; then
     local range_base="$JMODGUARD_DIFF_BASE"
     if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
       range_base="$(git merge-base "$range_base" "$JMODGUARD_DIFF_HEAD")"
