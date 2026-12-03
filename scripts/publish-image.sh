@@ -26,12 +26,21 @@ run_docker() {
 run_cosign() { cosign "$@" || publish_fail "cosign failed: $*"; }
 
 retry_staging_push() {
-  local metadata_file="${@: -1}" attempt delay arg
+  local metadata_file="${@: -1}" attempt delay arg skip_next=0
   local -a build_only=()
-  # Build without pushing first and never retry that step, so a failed build
-  # fails once whatever its message says.
+  # Build without pushing or exporting remote cache first and never retry that
+  # step, so a failed build fails once whatever its message says.
   for arg in "${@:1:$#-2}"; do
-    [[ "$arg" == --push ]] || build_only+=("$arg")
+    if (( skip_next )); then
+      skip_next=0
+      continue
+    fi
+    case "$arg" in
+      --push) continue ;;
+      --cache-to) skip_next=1; continue ;;
+      --cache-to=*) continue ;;
+    esac
+    build_only+=("$arg")
   done
   docker "${build_only[@]}" || publish_fail 'docker failed: buildx build'
   # The push reuses that build's cache, so its failures are export or upload
@@ -347,17 +356,32 @@ build_args() {
   local channel="${5:-}"
   local layout="${6:-current}"
   local staging_ref="${7:?staging image reference is required}"
+  local mode="${8:-}"
   local image="ghcr.io/jatmn/jmodguard-${component}"
   local release_channel="${channel:-development}"
   local published_at
   published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local -a cache_args=(
+    --cache-from "type=registry,ref=${image}:latest"
+    --cache-to type=inline
+  )
+  if [[ "$component" != "webui" && "$layout" != "legacy" ]]; then
+    cache_args=(
+      --cache-from "type=registry,ref=${image}:buildcache"
+      --cache-from "type=registry,ref=${image}:latest"
+    )
+    if [[ "$mode" != "manual" && "${JMODGUARD_REPOSITORY_PRIVATE:-true}" == "false" ]]; then
+      cache_args+=(--cache-to "type=registry,ref=${image}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true")
+    else
+      cache_args+=(--cache-to type=inline)
+    fi
+  fi
   local -a args=(
     docker buildx build --builder default
     --file "${context}/Dockerfile.${component}"
     --platform linux/amd64 --provenance=false --sbom=false
     --push --progress plain
-    --cache-from "type=registry,ref=${image}:latest"
-    --cache-to type=inline
+    "${cache_args[@]}"
     --secret id=github_token,env=GITHUB_TOKEN
     --label "org.opencontainers.image.source=${REPOSITORY}"
     --label "org.opencontainers.image.revision=${sha}"
@@ -1418,7 +1442,7 @@ publish_component_build() {
   staging_ref="$(publish_staging_ref "$image" "$sha")"
   metadata_file="${scratch}/build-metadata.json"
   local -a build_cmd=()
-  readarray -d '' -t build_cmd < <(build_args "$component" "$sha" "$label" "$context" "$channel" "$layout" "$staging_ref")
+  readarray -d '' -t build_cmd < <(build_args "$component" "$sha" "$label" "$context" "$channel" "$layout" "$staging_ref" "$mode")
   [[ "${#build_cmd[@]}" -gt 1 ]] || publish_fail 'cannot construct image build arguments'
   # Keep the metadata destination last so the staging retry can reset it.
   build_cmd+=("--metadata-file" "$metadata_file")

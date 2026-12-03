@@ -16,6 +16,7 @@ async fn main() -> Result<()> {
 
     init_tracing(&cfg.log, "api");
     jmodguard::set_shutdown_context("api");
+    jmodguard::resources::set_build_commit(option_env!("JMODGUARD_BUILD_SHA"));
     jmodguard::resources::process_started_at_ms();
     if let Some(message) = jmodguard::launcher_child::refusal_message() {
         tracing::error!("{message}");

@@ -75,6 +75,7 @@ const promotedComponents = promoteScript.match(/for component in ([^;\n]+)/)[1].
 assert.deepEqual(matrixComponents, ["bot", "api", "webui"]);
 assert.deepEqual(requiredComponents, matrixComponents, "promotion must require every matrix build");
 assert.deepEqual(promotedComponents, matrixComponents, "promotion must cover every matrix build");
+assert.match(publishBuild, /^      JMODGUARD_REPOSITORY_PRIVATE: \$\{\{ toJSON\(github\.event\.repository\.private\) != 'false' \}\}$/m);
 const buildSteps = [...publishBuild.matchAll(/^      - ([\s\S]*?)(?=^      - |$(?![\s\S]))/gm)].map(match => match[1]);
 const recordStep = buildSteps.find(step => step.startsWith("name: Record successful component build"));
 const okStep = buildSteps.find(step => step.includes("publish-build-ok-${{ matrix.component }}"));

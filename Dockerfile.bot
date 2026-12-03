@@ -13,22 +13,56 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY rust-toolchain.toml ./
 RUN rustup show
-COPY Cargo.toml Cargo.lock LICENSE.md ./
-COPY src ./src
-COPY crates ./crates
-COPY deploy ./deploy
-COPY migrations ./migrations
+# Copy workspace manifests and vendored crates before application source so
+# dependency fetch and third-party compilation stay cached until manifests,
+# Cargo.lock, or vendor/ change.
+COPY Cargo.toml Cargo.lock ./
+COPY crates/runtime/Cargo.toml ./crates/runtime/Cargo.toml
+COPY crates/bot/Cargo.toml ./crates/bot/Cargo.toml
+COPY crates/api/Cargo.toml ./crates/api/Cargo.toml
+COPY crates/updater/Cargo.toml ./crates/updater/Cargo.toml
+COPY crates/integration-tests/Cargo.toml ./crates/integration-tests/Cargo.toml
 COPY vendor ./vendor
-COPY scripts/bootstrap-container.sh ./scripts/bootstrap-container.sh
+RUN mkdir -p src crates/runtime/src crates/bot/src crates/api/src crates/updater/src crates/integration-tests/src \
+    && printf '' > src/lib.rs \
+    && printf '' > crates/runtime/src/lib.rs \
+    && printf '' > crates/bot/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/bot/src/main.rs \
+    && printf '' > crates/api/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/api/src/main.rs \
+    && printf '' > crates/updater/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/updater/src/main.rs \
+    && printf '' > crates/integration-tests/src/lib.rs
 RUN --mount=type=secret,id=github_token,required=true \
     GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0=credential.helper \
     GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo password=$(cat /run/secrets/github_token); }; f' \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
     cargo fetch --locked
+# Precompile third-party dependencies using the exact package set of the final
+# build so feature unification stays identical across layers.
+RUN cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater \
+    && cargo clean --release -p jmodguard-runtime -p jmodguard -p jmodguard-updater -p jmodguard-bot
+# Compile workspace crates in dependency order so unchanged lower crates reuse
+# cached layers when only higher crates or SOURCE_SHA change.
+COPY crates/runtime/src ./crates/runtime/src
+RUN cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater \
+    && cargo clean --release -p jmodguard -p jmodguard-updater -p jmodguard-bot
+COPY src ./src
+COPY migrations ./migrations
+RUN cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater \
+    && cargo clean --release -p jmodguard-updater -p jmodguard-bot
+COPY deploy/update-signing.pub ./deploy/update-signing.pub
+COPY crates/updater/src ./crates/updater/src
+RUN cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater \
+    && cargo clean --release -p jmodguard-bot
+COPY crates/bot/src ./crates/bot/src
+RUN cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater --lib
 ARG SOURCE_SHA=unknown
-RUN JMODGUARD_BUILD_SHA=${SOURCE_SHA} CARGO_NET_GIT_FETCH_WITH_CLI=true \
-    cargo build --locked --release -p jmodguard-bot -p jmodguard-updater \
+COPY LICENSE.md ./
+COPY scripts/bootstrap-container.sh ./scripts/bootstrap-container.sh
+RUN JMODGUARD_BUILD_SHA=${SOURCE_SHA} \
+    cargo build --locked --offline --release -p jmodguard-bot -p jmodguard-updater --bins \
     && mkdir -p /app/release/bin /app/release/share/jmodguard \
     && cp target/release/jmodguard-bot target/release/jmodguard-launcher /app/release/bin/ \
     && cp scripts/bootstrap-container.sh /app/release/bin/jmodguard-bootstrap \

@@ -221,6 +221,7 @@ async fn main() -> Result<()> {
         );
     }
     jmodguard::set_shutdown_context("bot");
+    jmodguard::resources::set_build_commit(option_env!("JMODGUARD_BUILD_SHA"));
     jmodguard::resources::process_started_at_ms();
 
     // Liveness must accept before database retry. Platform probes hit this
