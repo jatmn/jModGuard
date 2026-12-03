@@ -19,14 +19,28 @@ const rev = (ref) => {
     }
 };
 
+const isAncestor = (ancestor, descendant) => {
+    try {
+        git("merge-base", "--is-ancestor", ancestor, descendant);
+        return true;
+    } catch (error) {
+        if (error.status !== 1 && error.status !== 128) throw error;
+        return false;
+    }
+};
+
 function baseRevision() {
-    const eventBase = process.env.JMODGUARD_DIFF_BASE;
+    const head = rev("HEAD");
+    const rawEventBase = process.env.JMODGUARD_DIFF_BASE;
+    const eventBase = process.env.JMODGUARD_REQUIRE_DESCENDANT === "1" ?
+        (rawEventBase && /^[0-9a-f]{40}$/.test(rawEventBase) && head &&
+            rev(rawEventBase) && isAncestor(rawEventBase, head) ? rawEventBase : "") :
+        rawEventBase;
     const base = eventBase && !/^0+$/.test(eventBase) ?
         rev(eventBase) : rev(process.env.JMODGUARD_PREFLIGHT_BASE || "origin/main");
     if (eventBase && !/^0+$/.test(eventBase) && !base) {
         throw new Error("Cannot verify the CI base for the test flake checks");
     }
-    const head = rev("HEAD");
     if (base && process.env.GITHUB_EVENT_NAME === "pull_request" &&
         rev("HEAD^2") === process.env.JMODGUARD_DIFF_HEAD) {
         const mainParent = rev("HEAD^1");

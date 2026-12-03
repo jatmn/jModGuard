@@ -37,6 +37,7 @@ function fixture(t) {
             JMODGUARD_DIFF_BASE: "",
             JMODGUARD_DIFF_HEAD: "",
             JMODGUARD_PREFLIGHT_BASE: "",
+            JMODGUARD_REQUIRE_DESCENDANT: "",
             ...options?.env,
         },
     });
@@ -201,4 +202,51 @@ console.log(${JSON.stringify(record(4, retry))});
     assert.match(result.stderr, /^src\/test.rs:5:1: retry in test retrying/m);
     assert.match(result.stderr, /^src\/test.rs:6:1: clock in test added/m);
     assert.doesNotMatch(result.stderr, /tests::legacy/);
+});
+
+test("JMODGUARD_REQUIRE_DESCENDANT=1 accepts an ancestor base and falls back for non-ancestor or missing bases", (t) => {
+    const { git, write, run } = fixture(t);
+    const asAuthor = (...args) => git("-c", "user.name=Fixture", "-c", "user.email=fixture", ...args);
+    const base = git("rev-parse", "HEAD");
+    write("src/service.rs", sample("1_001"));
+    asAuthor("commit", "-qam", "descendant raises timeout");
+    const descendant = git("rev-parse", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", descendant);
+
+    const againstAncestor = run("contracts", {
+        env: {
+            GITHUB_EVENT_NAME: "push",
+            JMODGUARD_DIFF_BASE: base,
+            JMODGUARD_DIFF_HEAD: descendant,
+            JMODGUARD_REQUIRE_DESCENDANT: "1",
+        },
+    });
+    assert.equal(againstAncestor.status, 1, againstAncestor.stderr);
+    assert.match(againstAncestor.stderr, /timeout increased/);
+
+    // Checking out an older commit when validated_sha is a newer descendant must
+    // not compare backwards against the newer commit (or throw on missing SHA).
+    write("src/service.rs", sample("900"));
+    asAuthor("commit", "-qam", "newer shrinks timeout");
+    const newer = git("rev-parse", "HEAD");
+    git("checkout", "-q", "--detach", base);
+    const nonAncestor = run("contracts", {
+        env: {
+            GITHUB_EVENT_NAME: "push",
+            JMODGUARD_DIFF_BASE: newer,
+            JMODGUARD_DIFF_HEAD: base,
+            JMODGUARD_REQUIRE_DESCENDANT: "1",
+        },
+    });
+    assert.equal(nonAncestor.status, 0, nonAncestor.stderr);
+
+    const missingBase = run("contracts", {
+        env: {
+            GITHUB_EVENT_NAME: "push",
+            JMODGUARD_DIFF_BASE: "f".repeat(40),
+            JMODGUARD_DIFF_HEAD: base,
+            JMODGUARD_REQUIRE_DESCENDANT: "1",
+        },
+    });
+    assert.equal(missingBase.status, 0, missingBase.stderr);
 });

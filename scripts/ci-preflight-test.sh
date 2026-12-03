@@ -275,7 +275,7 @@ case "$1" in
     exec "$CI_PREFLIGHT_TEST_REAL_NODE" -p 'process.env.CI_PREFLIGHT_TEST_NODE_MAJOR'
     ;;
   scripts/ci-workflow-test.mjs)
-    exec env -u JMODGUARD_DIFF_BASE -u JMODGUARD_DIFF_HEAD -u JMODGUARD_PREFLIGHT_BASE \
+    exec env -u JMODGUARD_DIFF_BASE -u JMODGUARD_DIFF_HEAD -u JMODGUARD_PREFLIGHT_BASE -u JMODGUARD_REQUIRE_DESCENDANT \
       PATH="$CI_PREFLIGHT_TEST_REAL_PATH" NODE_OPTIONS="--require=\"$CI_PREFLIGHT_TEST_NODE_PROBE\"" \
       "$CI_PREFLIGHT_TEST_REAL_NODE" "$CI_PREFLIGHT_TEST_ROOT/scripts/ci-workflow-test.mjs"
     ;;
@@ -328,7 +328,7 @@ run_fixture_preflight() {
     # The hosted event's revisions are for the checkout, not this repository.
     PATH="$fixture/bin:$PATH" CI_PREFLIGHT_TEST_NODE_MAJOR="$major" CI_PREFLIGHT_TEST_NODE_LOG="$node_log" \
       NODE_OPTIONS="--require=\"$fixture/node-noisy-preload.cjs\" --require=\"$CI_PREFLIGHT_TEST_NODE_PROBE\"" \
-      JMODGUARD_DIFF_BASE="$fixture_base" JMODGUARD_DIFF_HEAD="$fixture_base" \
+      JMODGUARD_DIFF_BASE="$fixture_base" JMODGUARD_DIFF_HEAD="$fixture_base" JMODGUARD_REQUIRE_DESCENDANT=0 \
       CI_PREFLIGHT_TEST_SPACED_FILE="$spaced_file" /bin/bash scripts/ci-preflight.sh "$@"
   ) >"$fixture/preflight.log" 2>&1; then
     cat "$fixture/preflight.log" >&2
