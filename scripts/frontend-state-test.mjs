@@ -3261,7 +3261,12 @@ function settingsHarness() {
 }
 
 test('settings patches send only changed fields to the selected server', async () => {
-  const { calls, inputs, save } = settingsHarness();
+  const { calls, inputs, nodes, save } = settingsHarness();
+  const settings = nodes.get('#content');
+  assert.equal(settings.querySelector('[name="retention_days"]'), null);
+  assert.ok(![...settings.querySelectorAll('label, [aria-label]')].some(label =>
+    /\b(?:chat|message(?: history)?) retention\b/i.test(label.getAttribute('aria-label') ?? label.textContent)),
+  'legacy retention values do not render an editable control');
   inputs[0].value = '?';
   await fire(save, 'click', {});
   const put = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/settings'));
