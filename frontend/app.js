@@ -19,9 +19,8 @@ import {
   sumSeries,
 } from "./charts.js";
 import {
-  clearListLocation, ListControls, ListEmptyRow, ListLoadProgress, ListSortHeading, readListLocation,
-  flushPendingListSearch, listLoadProgress, openFilteredList, readListPage, rememberListLocation, restoreListLocation,
-  SEARCH_DELAY_MS, setCaseListLocation, useListControls,
+  caseListQuery, filteredListQuery, flushPendingListSearch, listLinkKeys, listPageSize, ListControls, ListEmptyRow, ListLoadProgress,
+  ListSortHeading, listLoadProgress, readListLocation, readListPage, SEARCH_DELAY_MS, useListControls, workspaceHref,
 } from "./list-controls.js";
 import { ACTION_ICONS, DASHBOARD_ICONS, Icon, NAV_ICONS } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -347,16 +346,13 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
 }
 
 async function switchGuild(guildId, targetTab = state.tab) {
-  if (!canLeave()) return;
-  ui.set({ pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null, editor: null });
-  pendingCase = null;
+  if (restoringWorkspaceHistory || !canLeave()) return;
+  const previousGuild = state.guildId, previousTab = state.tab;
   state.guildId = guildId;
   state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : targetTab);
-  syncListLocation();
-  resetGuildConfig();
-  ui.set({ edits: "clean" });
-  persistWorkspace();
-  await loadWorkspaceConfig();
+  pendingCase = null;
+  writeWorkspaceLocation(workspaceQuery(), true);
+  await showWorkspacePage(previousGuild, previousTab);
 }
 
 async function selectServerFromRail(guildId) {
@@ -2773,8 +2769,23 @@ function Workspace({ appearance }) {
         event.returnValue = "";
       }
     };
+    // Focus the skip link's target without adding a fragment-only history entry.
+    const skipLink = document.querySelector(".skip-link");
+    const skipToContent = (event) => {
+      const content = document.getElementById("content");
+      if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.preventDefault();
+      content?.focus({ preventScroll: true });
+      content?.scrollIntoView();
+    };
     window.addEventListener("beforeunload", beforeUnload);
-    return () => window.removeEventListener("beforeunload", beforeUnload);
+    window.addEventListener("popstate", restoreWorkspaceHistory);
+    skipLink?.addEventListener("click", skipToContent);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      window.removeEventListener("popstate", restoreWorkspaceHistory);
+      skipLink?.removeEventListener("click", skipToContent);
+    };
   }, []);
   const tabLabels = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, label]) => [tab, label])));
   const allowedTabs = new Set(
@@ -3011,7 +3022,7 @@ function Workspace({ appearance }) {
                       UnstyledButton,
                       { component: "a",
                         id: "login-link", className: "btn btn-primary", href: authUrl("/login"),
-                        onClick: () => rememberListLocation(WORKSPACE_LISTS),
+                        onClick: rememberWorkspaceLocation,
                       },
                       "Continue with Discord",
                       h(Icon, { name: "external-link" }),
@@ -3045,9 +3056,7 @@ function Workspace({ appearance }) {
         Modal.Root,
         {
           opened: !!display.editor,
-          onClose: () => {
-            if (canLeave()) closeOverlay();
-          },
+          onClose: dismissOverlay,
           centered: true,
           size: "56rem",
           yOffset: "var(--dialog-gutter)",
@@ -3186,6 +3195,12 @@ function toast(message, kind = "info") {
 }
 function closeOverlay() {
   ui.set({ editor: null, edits: "clean" });
+}
+
+function dismissOverlay() {
+  if (restoringWorkspaceHistory || !canLeave()) return;
+  if (ui.getSnapshot().editor?.type === CaseView) clearCaseLocation(true);
+  closeOverlay();
 }
 function editRule(record) {
   if (record.rule_id === ONBOARDING_TRAP_RULE) {
@@ -3361,6 +3376,111 @@ function workspaceKey() {
   return `jmodguard.workspace:${apiBase()}:${state.me.user.id}`;
 }
 
+// OAuth still returns to the allowed origin. Only workspace query fields are restored.
+const savedWorkspaceLocation = "jmodguard.list-before-login";
+let workspaceHistoryIndex = null;
+let restoringWorkspaceHistory = false;
+
+function readWorkspaceLink(query) {
+  const { list, guild, caseId } = readListLocation(query);
+  if (WORKSPACE_LISTS.has(list)) return { tab: list, guild, caseId };
+  const tab = query.get("tab");
+  return { tab: tabAccess.has(tab) ? tab : null, guild, caseId: null };
+}
+
+function rememberWorkspaceLocation() {
+  const query = new URLSearchParams(location.search);
+  if (!readWorkspaceLink(query).tab) return;
+  try {
+    window.sessionStorage.setItem(savedWorkspaceLocation, location.search);
+  } catch (_) {}
+}
+
+function workspaceQueryAfterLogin() {
+  const query = new URLSearchParams(location.search);
+  try {
+    const remembered = new URLSearchParams(window.sessionStorage.getItem(savedWorkspaceLocation));
+    window.sessionStorage.removeItem(savedWorkspaceLocation);
+    if (readWorkspaceLink(query).tab) return query;
+    const { tab, guild } = readWorkspaceLink(remembered);
+    if (!tab || (isGuildTab(tab) && guild && !state.guilds.some((entry) => entry.id === guild))) return query;
+    const config = WORKSPACE_LISTS.get(tab);
+    const keys = config ? listLinkKeys(config) : ["tab", "guild"];
+    for (const key of keys) {
+      if (remembered.has(key)) query.set(key, remembered.get(key));
+    }
+  } catch (_) {}
+  return query;
+}
+
+function selectWorkspaceLink(query, saved = {}, enrollmentSelection) {
+  const { tab, guild, caseId } = readWorkspaceLink(query);
+  const available = state.guilds.filter((entry) => entry.enrolled !== false);
+  const guildTab = isGuildTab(tab);
+  const linkedGuilds = guildTab ? available : state.guilds;
+  const linkedGuild = tab && linkedGuilds.find((entry) => entry.id === guild);
+  const retainedEnrollment = state.guilds.find((entry) => entry.id === enrollmentSelection);
+  const savedGuilds = saved.tab === "server-enrollment" ? state.guilds : available;
+  state.guildId = linkedGuild?.id || retainedEnrollment?.id ||
+    savedGuilds.find((entry) => entry.id === saved.guildId)?.id || available[0]?.id || null;
+  state.tab = workspaceTab(tab ? (guildTab && guild && !linkedGuild ? null : tab)
+    : retainedEnrollment ? "server-enrollment" : saved.tab);
+  pendingCase = linkedGuild && state.tab === "cases" && caseId ? { guildId: guild, caseId } : null;
+}
+
+function workspaceQuery(destination = null, query = new URLSearchParams(location.search)) {
+  const { list, guild, caseId } = readListLocation(query);
+  const existingList = WORKSPACE_LISTS.get(list);
+  if (existingList && (list !== state.tab || guild !== state.guildId)) {
+    for (const key of listLinkKeys(existingList)) query.delete(key);
+  }
+  query.delete("tab");
+  query.delete("list");
+  query.delete("guild");
+  query.delete("case");
+  if (state.tab) {
+    const config = WORKSPACE_LISTS.get(state.tab);
+    query.set(config ? "list" : "tab", state.tab);
+    if (state.guildId) query.set("guild", state.guildId);
+    if (config && list === state.tab && guild === state.guildId && caseId) query.set("case", caseId);
+    if (destination && destination.get("list") === state.tab && destination.get("guild") === state.guildId) {
+      for (const [key, value] of destination) query.set(key, value);
+    }
+    // Preserve each entry’s page size even after another server changes the preference.
+    if (config && state.guildId) query.set("page_size", listPageSize(config, query.get("page_size")));
+  }
+  return query;
+}
+
+function writeWorkspaceLocation(query, push = false) {
+  const index = history.state?.workspaceIndex;
+  const previousIndex = Number.isSafeInteger(index) && index >= 0 ? index : 0;
+  const url = workspaceHref(query);
+  const currentUrl = location.pathname + location.search + location.hash;
+  // Query order alone is not a navigation.
+  const previousQuery = new URLSearchParams(location.search);
+  previousQuery.sort();
+  const nextQuery = new URLSearchParams(query);
+  nextQuery.sort();
+  const changesRoute = nextQuery.toString() !== previousQuery.toString();
+  if (push && changesRoute) {
+    workspaceHistoryIndex = previousIndex + 1;
+    history.pushState({ workspaceIndex: workspaceHistoryIndex }, "", url);
+  } else {
+    workspaceHistoryIndex = previousIndex;
+    if (index !== previousIndex || currentUrl !== url) {
+      history.replaceState({ ...history.state, workspaceIndex: workspaceHistoryIndex }, "", url);
+    }
+  }
+}
+
+function clearCaseLocation(push = false) {
+  const query = new URLSearchParams(location.search);
+  if (!readListLocation(query).caseId) return;
+  query.delete("case");
+  writeWorkspaceLocation(query, push);
+}
+
 function restoreWorkspace(enrollmentSelection) {
   let saved = {};
   try {
@@ -3368,26 +3488,32 @@ function restoreWorkspace(enrollmentSelection) {
   } catch (_) {
     /* Storage may be unavailable. */
   }
-  const available = state.guilds.filter((guild) => guild.enrolled !== false);
-  const { list, guild, caseId } = restoreListLocation(WORKSPACE_LISTS, available);
-  const linkedList = WORKSPACE_LISTS.has(list);
-  const linkedGuild = linkedList && available.find((g) => g.id === guild);
-  const retainedEnrollment = state.guilds.find((g) => g.id === enrollmentSelection);
-  const savedGuilds = saved.tab === "server-enrollment" ? state.guilds : available;
-  state.guildId = linkedGuild?.id || retainedEnrollment?.id ||
-    savedGuilds.find((g) => g.id === saved.guildId)?.id || available[0]?.id || null;
-  state.tab = workspaceTab(linkedList ? linkedGuild ? list : null
-    : retainedEnrollment ? "server-enrollment" : saved.tab);
-  if (linkedGuild && state.tab === "cases" && caseId) {
-    pendingCase = { guildId: guild, caseId };
-  }
-  syncListLocation();
+  const query = workspaceQueryAfterLogin();
+  selectWorkspaceLink(query, saved, enrollmentSelection);
+  writeWorkspaceLocation(workspaceQuery(null, query));
 }
 
-function syncListLocation() {
-  const { list, guild } = readListLocation();
-  const config = WORKSPACE_LISTS.get(list);
-  if (config && (list !== state.tab || guild !== state.guildId)) clearListLocation(config);
+function restoreWorkspaceHistory(event) {
+  const index = event.state?.workspaceIndex;
+  if (index === workspaceHistoryIndex) {
+    restoringWorkspaceHistory = false;
+    return;
+  }
+  if (ui.getSnapshot().view !== "main-view" || workspaceHistoryIndex === null || !Number.isSafeInteger(index) || index < 0) return;
+  if (!canLeave()) {
+    // popstate is delivered after traversal. Undo only the rejected traversal,
+    // leaving the current entry, drafts, and the forward stack intact.
+    restoringWorkspaceHistory = true;
+    history.go(workspaceHistoryIndex - index);
+    return;
+  }
+  flushSync(() => {
+    const previousGuild = state.guildId, previousTab = state.tab;
+    const query = new URLSearchParams(location.search);
+    selectWorkspaceLink(query);
+    writeWorkspaceLocation(workspaceQuery(null, query));
+    void showWorkspacePage(previousGuild, previousTab);
+  });
 }
 
 function persistWorkspace() {
@@ -3441,20 +3567,30 @@ async function handleEvent(handler, event, savedFields, group) {
   }
 }
 
-function navigate(tab) {
-  if (!canLeave()) return false;
-  ui.set({ view: "main-view", pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null });
-  state.tab = workspaceTab(tab);
-  syncListLocation();
-  if (state.tab === "cases" && pendingCase?.guildId === state.guildId) {
-    setCaseListLocation(state.guildId, pendingCase.caseId);
-  }
+async function showWorkspacePage(previousGuild, previousTab) {
+  if (state.guildId !== previousGuild) resetGuildConfig();
+  ui.set({
+    view: "main-view", pendingDrafts: null, drafts: {}, draftBaselines: {},
+    copySource: null, editor: null, edits: "clean",
+  });
   persistWorkspace();
   if (tabNeedsGuildConfig() && !state.config && state.configRead.activity !== "loading") {
-    void loadWorkspaceConfig();
-  } else {
+    await loadWorkspaceConfig();
+  } else if (state.tab !== previousTab || isGuildTab(state.tab)) {
     renderTab();
   }
+}
+
+function navigate(tab, destination) {
+  if (restoringWorkspaceHistory || !canLeave()) return false;
+  state.tab = workspaceTab(tab);
+  const query = workspaceQuery(destination);
+  if (state.tab !== "cases" || destination) {
+    const { caseId } = readListLocation(query);
+    pendingCase = caseId ? { guildId: state.guildId, caseId } : null;
+  }
+  writeWorkspaceLocation(query, true);
+  void showWorkspacePage(state.guildId);
   return true;
 }
 
@@ -10356,8 +10492,7 @@ function tabMembers() {
                       label: `Open case ${event.case_id}`,
                       onClick: () => {
                         if (!aliveHere()) return;
-                        pendingCase = { guildId, caseId: event.case_id };
-                        if (!navigate("cases")) pendingCase = null;
+                        navigate("cases", caseListQuery(guildId, event.case_id));
                       },
                     }),
                   )
@@ -10623,7 +10758,7 @@ let pendingMember = null;
 
 // Leave the case dialog for another view, asking first about an unsent note.
 function leaveCaseView(next) {
-  if (!canLeave()) return;
+  if (restoringWorkspaceHistory || !canLeave()) return;
   closeOverlay();
   next();
 }
@@ -10952,9 +11087,6 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     };
   }, [base, attempt]);
   const short = caseId.slice(0, 8);
-  const close = () => {
-    if (canLeave()) closeOverlay();
-  };
   const header = h(
     "header",
     { className: "case-header" },
@@ -10963,7 +11095,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
       { className: "case-title" },
       h("h2", { title: caseId }, `Case ${short}`),
       h(IconButton, { action: "copy", label: `Copy case ID ${caseId}`, onClick: () => navigator.clipboard.writeText(caseId) }),
-      h(IconButton, { action: "cancel", label: "Close case", className: "btn btn-sm btn-square btn-ghost case-close", onClick: close }),
+      h(IconButton, { action: "cancel", label: "Close case", className: "btn btn-sm btn-square btn-ghost case-close", onClick: dismissOverlay }),
     ),
     view.status === "ready"
       ? h(
@@ -11023,6 +11155,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
   const remove = async () => {
     if (!confirm("Remove this case record? This does not undo the Discord action.")) return;
     const result = await api(base, "DELETE");
+    clearCaseLocation();
     closeOverlay();
     toast(
       caseCleanupState(result?.cleanup_pending) === "pending"
@@ -11222,10 +11355,17 @@ function tabCases() {
       caseId: id,
       onRemoved: () => renderTab(),
       onFilter: (key, userId, name) => {
+        clearCaseLocation(true);
         if (name) rememberUser(userId, name);
         controls.replaceFilters({ [key]: userId });
       },
     });
+    const selectCase = (id) => {
+      if (restoringWorkspaceHistory || !canLeave()) return;
+      const destination = caseListQuery(guildId, id);
+      if (destination) writeWorkspaceLocation(workspaceQuery(destination), true);
+      open(id);
+    };
     const run = async () => {
       const current = ++request;
       listController?.abort();
@@ -11302,7 +11442,7 @@ function tabCases() {
                 className: "case-row",
                 // The whole row opens the case; its own controls keep their action.
                 onClick: (event) => {
-                  if (!event.target.closest("button, a, input, select, textarea")) open(id);
+                  if (!event.target.closest("button, a, input, select, textarea")) selectCase(id);
                 },
               },
               h(
@@ -11310,7 +11450,7 @@ function tabCases() {
                 {},
                 h("span", { className: "mono", title: id }, id.slice(0, 8)),
                 " ",
-                h(IconButton, { action: "view", label: `Open case ${id}`, onClick: () => open(id) }),
+                h(IconButton, { action: "view", label: `Open case ${id}`, onClick: () => selectCase(id) }),
               ),
               h("td", {}, c ? h(CaseBadge, { kind: "action", value: c.action }) : "Summary unavailable"),
               h("td", {}, c?.outcome ? h(CaseBadge, { kind: "outcome", value: c.outcome }) : ""),
@@ -12855,7 +12995,7 @@ function AuditRawDetails({ data }) {
 
 function AuditEventDetails({ record, guildId }) {
   const summary = auditEventSummary(record);
-  const openBan = () => openFilteredList(EVENTS_LIST, BANS_LIST, guildId, { subject: String(record.user_id) }, () => navigate("bans"));
+  const openBan = () => navigate("bans", filteredListQuery(BANS_LIST, guildId, { subject: String(record.user_id) }));
   return h(
     "div",
     { className: "audit-details" },

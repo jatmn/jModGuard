@@ -6,7 +6,6 @@ import { noAutofill } from "./no-autofill.js";
 const h = React.createElement;
 const SEARCH_LIMIT = 200;
 export const SEARCH_DELAY_MS = 300;
-const savedListLocation = "jmodguard.list-before-login";
 const commonKeys = ["q", "from", "to"];
 const PAGE_SIZES = ["50", "100", "250", "500", "1000", "all"];
 const REQUEST_PAGE_SIZE = 250;
@@ -44,76 +43,31 @@ export function flushPendingListSearch(list, guildId) {
   }
 }
 
-function listLocation(query) {
+export function workspaceHref(query) {
   const search = query.toString();
   return location.pathname + (search ? "?" + search : "") + location.hash;
 }
 
 function replaceListLocation(query) {
-  history.replaceState(history.state, "", listLocation(query));
+  history.replaceState(history.state, "", workspaceHref(query));
 }
 
-export function setCaseListLocation(guildId, caseId) {
-  if (!guildId || !validCaseId(caseId)) return;
-  const query = new URLSearchParams(location.search);
-  query.set("list", "cases");
-  query.set("guild", guildId);
-  query.set("case", caseId);
-  replaceListLocation(query);
+export function caseListQuery(guildId, caseId) {
+  if (!guildId || !validCaseId(caseId)) return null;
+  return new URLSearchParams({ list: "cases", guild: guildId, case: caseId });
 }
 
-// OAuth returns to the workspace root. Preserve a list link in this browser tab.
-export function rememberListLocation(configs) {
-  if (!configs.has(readListLocation().list)) return;
-  try {
-    window.sessionStorage.setItem(savedListLocation, location.search);
-  } catch (_) {}
+export function listLinkKeys(config) {
+  return ["list", "guild", "case", "sort", "dir", "page_size", ...filterKeys(config), ...legacyFilterKeys(config)];
 }
 
-export function restoreListLocation(configs, guilds) {
-  const current = readListLocation();
-  try {
-    const remembered = new URLSearchParams(window.sessionStorage.getItem(savedListLocation));
-    window.sessionStorage.removeItem(savedListLocation);
-    const { list, guild, caseId } = readListLocation(remembered);
-    const config = configs.get(list);
-    if (!current.list && config && guilds.some(({ id }) => id === guild)) {
-      const restored = new URLSearchParams(location.search);
-      for (const key of ["list", "guild", "sort", "dir", "page_size", ...filterKeys(config), ...legacyFilterKeys(config)]) {
-        if (remembered.has(key)) restored.set(key, remembered.get(key));
-      }
-      if (caseId) restored.set("case", caseId);
-      else restored.delete("case");
-      replaceListLocation(restored);
-      return { list, guild, caseId };
-    }
-  } catch (_) {}
-  return current;
-}
-
-export function clearListLocation(config) {
-  const query = new URLSearchParams(location.search);
-  if (query.get("list") !== config.list) return;
-  for (const key of ["list", "guild", "case", "sort", "dir", "page_size", ...filterKeys(config), ...legacyFilterKeys(config)]) {
-    query.delete(key);
-  }
-  replaceListLocation(query);
-}
-
-// Leave list `from` for list `config` with only these filters. The location is
-// restored when `open` declines, for example when the user keeps unsaved changes.
-export function openFilteredList(from, config, guildId, filters, open) {
-  const previous = location.search;
-  clearListLocation(from);
-  replaceListLocation(viewQuery(config, guildId, {
+export function filteredListQuery(config, guildId, filters) {
+  return viewQuery(config, guildId, {
     filters: { ...emptyFilters(config), ...filters },
     sort: config.defaultSort,
     dir: config.defaultDir,
-    pageSize: preferredPageSize(config),
-  }));
-  if (open()) return true;
-  replaceListLocation(new URLSearchParams(previous));
-  return false;
+    pageSize: listPageSize(config),
+  }, new URLSearchParams());
 }
 
 function boundedSearch(value) {
@@ -124,7 +78,8 @@ function pageSizePreference(config) {
   return `jmodguard.list-page-size.${config.list}`;
 }
 
-function preferredPageSize(config) {
+export function listPageSize(config, requested) {
+  if (PAGE_SIZES.includes(requested)) return requested;
   try {
     const stored = window.localStorage.getItem(pageSizePreference(config));
     if (PAGE_SIZES.includes(stored)) return stored;
@@ -135,8 +90,10 @@ function preferredPageSize(config) {
 function readView(config, guildId) {
   const query = new URLSearchParams(location.search);
   const filters = emptyFilters(config);
-  const initial = { filters, sort: config.defaultSort, dir: config.defaultDir, pageSize: preferredPageSize(config) };
-  if (query.get("list") !== config.list || query.get("guild") !== guildId) return initial;
+  const linked = query.get("list") === config.list && query.get("guild") === guildId;
+  const pageSize = listPageSize(config, linked ? query.get("page_size") : null);
+  const initial = { filters, sort: config.defaultSort, dir: config.defaultDir, pageSize };
+  if (!linked) return initial;
   for (const key of filterKeys(config)) filters[key] = query.get(key) || "";
   for (const [legacy, key] of Object.entries(config.legacyFilters ?? {})) {
     filters[key] ||= query.get(legacy) || "";
@@ -148,17 +105,15 @@ function readView(config, guildId) {
   }
   const sort = query.get("sort");
   const dir = query.get("dir");
-  const pageSize = query.get("page_size");
   return {
     filters,
     sort: config.columns.some((column) => column.key === sort) ? sort : initial.sort,
     dir: dir === "asc" || dir === "desc" ? dir : initial.dir,
-    pageSize: PAGE_SIZES.includes(pageSize) ? pageSize : initial.pageSize,
+    pageSize,
   };
 }
 
-function viewQuery(config, guildId, view) {
-  const query = new URLSearchParams(location.search);
+function viewQuery(config, guildId, view, query = new URLSearchParams(location.search)) {
   const link = readListLocation(query);
   // A case link belongs to the Cases list for its original server.
   if (link.list !== config.list || link.guild !== guildId || !link.caseId) query.delete("case");
@@ -236,7 +191,7 @@ export function useListControls(config, guildId, onChange, canChange = () => tru
     commit(withFilters(filters));
   };
   const filterLink = (filters) => ({
-    href: listLocation(viewQuery(config, guildId, withFilters(filters))),
+    href: workspaceHref(viewQuery(config, guildId, withFilters(filters))),
     onClick: (event) => {
       if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
