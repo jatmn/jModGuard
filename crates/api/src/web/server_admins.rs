@@ -232,6 +232,16 @@ pub async fn review_admin_request(
     commit(&app, actor, op).await
 }
 
+fn managed_guild_role(guild: &super::oauth::DiscordGuild) -> &'static str {
+    if guild.owner {
+        "owner"
+    } else if guild.administrator_permission() {
+        "administrator"
+    } else {
+        "manage_server"
+    }
+}
+
 pub async fn enrollments(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -310,6 +320,8 @@ pub async fn enrollments(
             "name": guild.name,
             "icon": guild.icon,
             "status": enrollment.status,
+            "role": managed_guild_role(guild),
+            "member_count": enrollment.member_count,
             "can_request": enrollment.can_request,
             "removal": enrollment.removal.as_ref().filter(|_| removal_supported),
         }));

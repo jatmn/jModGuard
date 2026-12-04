@@ -1209,11 +1209,9 @@ test("frontend uses in-app confirmation modals instead of native browser dialogs
   }
 });
 
-test("every static class token in frontend markup has a CSS rule (excluding #1128 TabServerEnrollment)", () => {
+test("every static class token in frontend markup has a CSS rule", () => {
   const defined = new Set();
   for (const [, cls] of (css + "\n" + controls).matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) defined.add(cls);
-  // TabServerEnrollment layout overhaul is tracked separately in #1128.
-  const enrollmentDeferred = new Set(["list", "list-row", "list-col-grow"]);
   const stripTemplates = (text) => {
     let out = "";
     let depth = 0;
@@ -1250,7 +1248,7 @@ test("every static class token in frontend markup has a CSS rule (excluding #112
         const raw = stripTemplates(m[1] ?? m[2] ?? m[3]);
         for (const tok of raw.split(/\s+/).filter(Boolean)) {
           if (tok.endsWith("-")) continue;
-          if (!defined.has(tok) && !enrollmentDeferred.has(tok)) {
+          if (!defined.has(tok)) {
             undefinedTokens.push(`${file}:${i + 1} .${tok}`);
           }
         }
@@ -1258,4 +1256,18 @@ test("every static class token in frontend markup has a CSS rule (excluding #112
     }
   }
   assert.deepEqual(undefinedTokens, [], `undefined frontend CSS classes: ${undefinedTokens.join(", ")}`);
+});
+
+test("Your servers enrollment rows and notices keep WCAG contrast in both themes", () => {
+  assert.equal(declaration(rule(".sf-enrollment-name"), "color"), "var(--text)");
+  assert.equal(declaration(rule(".sf-enrollment-meta"), "color"), "var(--muted)");
+  assert.equal(declaration(rule(".sf-enrollment-detail.err"), "color"), "var(--bad)");
+  assert.equal(declaration(rule(".sf-enrollment-filtered-empty"), "background"), "var(--panel2)");
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    assert.ok(contrast(colors["--muted"], colors["--panel"]) >= 4.5, `${theme} enrollment metadata on --panel`);
+    assert.ok(contrast(colors["--muted"], colors["--panel2"]) >= 4.5, `${theme} enrollment metadata on --panel2`);
+    assert.ok(contrast(colors["--bad"], colors["--panel"]) >= 4.5, `${theme} denied detail text on --panel`);
+    assert.ok(contrast(colors["--bad"], colors["--panel2"]) >= 4.5, `${theme} denied detail text on --panel2`);
+  }
 });

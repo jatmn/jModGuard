@@ -1219,3 +1219,38 @@ svg.icon-neutral { color: var(--icon-neutral); }
 @media (max-width: 960px) {
   .sf-workbench, .sf-workbench-logs { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Your servers enrollment directory (#1128) */
+.sf-enrollment-notices { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
+.sf-enrollment-notice { border-left: 3px solid var(--status-tone); flex-wrap: wrap; align-items: flex-start; }
+.sf-enrollment-notice > .icon { margin-top: .125rem; }
+.sf-enrollment-notice-copy { display: flex; flex-direction: column; gap: .125rem; flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
+.sf-enrollment-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .625rem; }
+.sf-enrollment-search { flex: 2 1 14rem; min-width: 0; }
+.sf-enrollment-sort { flex: 0 1 12.5rem; min-width: 9.5rem; }
+.sf-enrollment-count { font-size: .75rem; font-variant-numeric: tabular-nums; margin-inline-start: auto; white-space: nowrap; }
+.sf-enrollment-list { display: flex; flex-direction: column; }
+.sf-enrollment-row { align-items: center; gap: .75rem 1rem; padding: .75rem 1rem; }
+.sf-enrollment-identity { display: flex; align-items: center; gap: .75rem; flex: 1 1 16rem; min-width: 0; }
+.sf-enrollment-row .server-icon { width: 2.5rem; height: 2.5rem; border: 1px solid var(--shell-border); }
+.sf-enrollment-row .server-icon-letter { font-size: 1rem; }
+.sf-enrollment-main { gap: .25rem; }
+.sf-enrollment-head { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem .5rem; min-width: 0; }
+.sf-enrollment-name { font-size: .9375rem; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.sf-enrollment-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .375rem; font-size: var(--ui-font-size-sm); color: var(--muted); min-width: 0; }
+.sf-enrollment-meta-item { display: inline-flex; align-items: center; gap: .25rem; }
+.sf-enrollment-sep { color: var(--muted); }
+.sf-enrollment-detail { overflow-wrap: anywhere; }
+.sf-enrollment-detail.err { color: var(--bad); }
+.sf-enrollment-actions { margin-inline-start: auto; }
+.sf-enrollment-state { align-items: flex-start; gap: .5rem; }
+.sf-enrollment-state-head { display: flex; align-items: center; gap: .5rem; }
+.sf-enrollment-filtered-empty { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; padding: 1rem; border: 1px dashed var(--shell-border); border-radius: var(--radius-field); background: var(--panel2); }
+@media (max-width: 720px) {
+  .sf-enrollment-row { padding: .75rem; align-items: flex-start; }
+  .sf-enrollment-identity { flex: 1 1 100%; }
+  .sf-enrollment-actions { width: 100%; margin-inline-start: 0; }
+  .sf-enrollment-search { flex: 1 1 100%; }
+  .sf-enrollment-sort { flex: 1 1 100%; max-width: none; }
+  .sf-enrollment-count { margin-inline-start: 0; }
+}

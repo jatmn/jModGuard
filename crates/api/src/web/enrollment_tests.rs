@@ -10903,6 +10903,107 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
 }
 
 #[tokio::test]
+async fn server_enrollments_include_discord_role_and_active_member_count() {
+    let f = Fixture::new(false).await;
+    let app = &f.app;
+    let owner_guild = oauth::DiscordGuild {
+        id: "10".into(),
+        name: "Owner guild".into(),
+        icon: Some("owner-icon".into()),
+        owner: true,
+        permissions: Some(oauth::PermissionsField::Number(0)),
+    };
+    let admin_guild = oauth::DiscordGuild {
+        id: "20".into(),
+        name: "Admin guild".into(),
+        icon: None,
+        owner: false,
+        permissions: Some(oauth::PermissionsField::Number((1 << 3) | (1 << 5))),
+    };
+    let manage_guild = oauth::DiscordGuild {
+        id: "30".into(),
+        name: "Manage guild".into(),
+        icon: None,
+        owner: false,
+        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
+    };
+    let departed_guild = oauth::DiscordGuild {
+        id: "40".into(),
+        name: "Departed guild".into(),
+        icon: None,
+        owner: false,
+        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
+    };
+    let rejoined_guild = oauth::DiscordGuild {
+        id: "50".into(),
+        name: "Rejoined guild".into(),
+        icon: None,
+        owner: false,
+        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
+    };
+    let guilds = vec![
+        owner_guild,
+        admin_guild,
+        manage_guild,
+        departed_guild,
+        rejoined_guild,
+    ];
+    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    tests::seed_auth_caches(app, 42, guilds);
+
+    // Active enrolled guild with recorded join info -> member_count present.
+    f.enroll(10).await;
+    db::record_guild_join_info(
+        &app.db,
+        10,
+        "Owner guild",
+        Some("owner-icon"),
+        Some(142),
+        5_000,
+    )
+    .await
+    .unwrap();
+    // Active guild without join info -> member_count is null.
+    db::enroll_guild(&app.db, 20, 100).await.unwrap();
+    // Bot not invited -> member_count is null.
+    // Departed/inactive guild with stale join info -> member_count is null.
+    db::record_guild_join_info(&app.db, 40, "Departed guild", None, Some(99), 5_000)
+        .await
+        .unwrap();
+    // Rejoined active guild whose stored join info predates the current join -> member_count is null.
+    db::record_guild_join_info(&app.db, 50, "Rejoined guild", None, Some(77), 500)
+        .await
+        .unwrap();
+    db::enroll_guild(&app.db, 50, 1_000).await.unwrap();
+
+    let (status, profile) =
+        owner_router_request(&f, "POST", "/api/server-enrollments", "", &f.cookie).await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    let rows = profile["managed_servers"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+
+    assert_eq!(rows[0]["id"], "10");
+    assert_eq!(rows[0]["role"], "owner");
+    assert_eq!(rows[0]["member_count"], 142);
+
+    assert_eq!(rows[1]["id"], "20");
+    assert_eq!(rows[1]["role"], "administrator");
+    assert!(rows[1]["member_count"].is_null());
+
+    assert_eq!(rows[2]["id"], "30");
+    assert_eq!(rows[2]["role"], "manage_server");
+    assert!(rows[2]["member_count"].is_null());
+
+    assert_eq!(rows[3]["id"], "40");
+    assert_eq!(rows[3]["role"], "manage_server");
+    assert!(rows[3]["member_count"].is_null());
+
+    assert_eq!(rows[4]["id"], "50");
+    assert_eq!(rows[4]["role"], "manage_server");
+    assert!(rows[4]["member_count"].is_null());
+}
+
+#[tokio::test]
 async fn managed_server_removal_is_hidden_until_the_writer_supports_it() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut f = Fixture::new(false).await;
