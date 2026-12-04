@@ -202,9 +202,9 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   function measureDraftRenders() {
     const counts = new Map();
     const instrument = vm.runInContext(`(count) => {
-      const originalTextarea = Textarea, originalSelect = Select, originalServerPicker = ServerPicker;
-      Textarea = (props) => { count(props.draftKey); return originalTextarea(props); };
-      Select = (props) => { count(props.draftKey); return originalSelect(props); };
+      const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
+      FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
+      FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
       ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
     }`, context);
     instrument(key => counts.set(key, (counts.get(key) || 0) + 1));
@@ -5615,12 +5615,19 @@ const densityProbe = `(async () => {
   const probes = document.createElement('div');
   probes.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden';
   probes.innerHTML = '<button class="mantine-Button-root" data-size="md">B</button><button class="mantine-Button-root" data-size="sm">B</button><button class="mantine-Button-root" data-size="xs">B</button>' +
-    '<button class="mantine-ActionIcon-root" data-size="sm">B</button><input class="input"><select class="select"><option>x</option></select>' +
-    '<input type="checkbox" class="checkbox">';
+    '<button class="mantine-ActionIcon-root" data-size="sm">B</button>' +
+    '<div class="mantine-Input-wrapper" data-size="md"><input class="mantine-Input-input"></div>' +
+    '<div class="mantine-Input-wrapper" data-size="md"><select class="mantine-Input-input"><option>x</option></select></div>' +
+    '<div class="mantine-Checkbox-root"><input type="checkbox" class="mantine-Checkbox-input"></div>' +
+    '<div class="mantine-Switch-root"><span class="mantine-Switch-track" style="display:inline-flex"></span></div>';
   document.body.append(probes);
   await frame();
-  result.controls = Object.fromEntries(['btn', 'sm', 'xs', 'square', 'input', 'select', 'checkbox']
-    .map((name, index) => [name, rect(probes.children[index])]));
+  result.controls = Object.fromEntries(['btn', 'sm', 'xs', 'square', 'input', 'select', 'checkbox', 'switch']
+    .map((name, index) => {
+      const node = probes.children[index];
+      const target = node.querySelector('input, select, .mantine-Switch-track') ?? node;
+      return [name, rect(target)];
+    }));
   probes.remove();
   const trigger = document.querySelector('.tooltip-trigger');
   result.trigger = rect(trigger);
@@ -5671,7 +5678,7 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       assert.ok(Math.abs(m.bodyFont - 16 * ROOT_UI_SCALE * 0.875) <= 0.05, `${name}: body text (${m.bodyFont}px)`);
       assert.ok(m.bodyFont > 14 && m.bodyFont <= 16, `${name}: body text scaled slightly above 14px (${m.bodyFont}px)`);
       assert.ok(m.statFont > 20 && m.statFont <= 22, `${name}: stat numeral ${m.statFont}px`);
-      for (const control of ['sm', 'xs', 'square', 'checkbox'])
+      for (const control of ['sm', 'xs', 'square', 'checkbox', 'switch'])
         assert.ok(m.controls[control].height >= 24 && m.controls[control].width >= 24, `${name}: ${control} ${JSON.stringify(m.controls[control])}`);
       assert.ok(m.trigger.height >= 24 && m.trigger.width >= 24, `${name}: tooltip trigger ${JSON.stringify(m.trigger)}`);
       assert.ok(m.tabs >= 24, `${name}: navigation targets ${m.tabs}px`);
@@ -7691,15 +7698,16 @@ test('server switcher name truncation keeps open rows inside the list and reuses
     assert.match(rule('.server-picker-name'), declaration);
   assert.match(rule('.server-icon'), /width:\s*1\.25rem/);
   assert.match(rule('.server-icon'), /border-radius:\s*50%/);
-  assert.match(rule('.server-picker > .select'), /width:\s*100%/);
+  assert.match(rule('.server-picker-trigger'), /width:\s*100%/);
+  assert.match(rule('.server-picker-trigger'), /min-height:\s*var\(--compact-height\)/);
   assert.match(rule('.server-picker-list > li'), /flex-wrap:\s*nowrap/);
   assert.match(rule('.server-picker-list > li'), /(?:^|;)\s*min-width:\s*0/);
   for (const declaration of [/(?:^|;)\s*width:\s*100%/, /max-width:\s*100%/, /(?:^|;)\s*min-width:\s*0/, /display:\s*flex/])
     assert.match(rule('.server-picker-list [role=option]'), declaration);
   assert.match(rule('.server-icon'), /flex:\s*0 0 auto/);
-  // The trigger is the existing compact select control, not a new size scale.
+  // The trigger reuses the shared compact control height token, not a new size scale.
   const source = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf8');
-  assert.match(source, /className: "select select-sm w-full server-picker-trigger"/);
+  assert.match(source, /className: "w-full server-picker-trigger"/);
 });
 
 test('server switcher keyboard moves the active option, selects with Enter and closes with Escape', async () => {
@@ -17511,4 +17519,63 @@ test('DataTable and direct Mantine Table use Mantine striping and row borders wi
   assert.ok(diffTable.classList.contains('mantine-Table-table'));
   assert.equal(diffTable.classList.contains('table'), false);
   assert.equal(diffTable.querySelector('tbody tr').getAttribute('data-striped'), null, 'direct Table stays unstriped');
+});
+
+test('workspace form controls render Mantine TextInput, NativeSelect, Textarea, Switch, and Checkbox without daisy classes', async () => {
+  const { fetchImpl } = caseFixture();
+  const h = harness(fetchImpl);
+  const casesRoot = await casesView(h);
+  await settle();
+  const dateInput = casesRoot.querySelector('input[type="date"]');
+  assert.ok(dateInput, 'list filters retain native type="date" inputs');
+  assert.ok(dateInput.classList.contains('mantine-TextInput-input'), 'date filter uses Mantine TextInput');
+  assert.equal(dateInput.classList.contains('input'), false);
+  const filterSelect = casesRoot.querySelector('.list-filters select');
+  assert.ok(filterSelect.classList.contains('mantine-NativeSelect-input'), 'list filter uses Mantine NativeSelect');
+  assert.equal(filterSelect.classList.contains('select'), false);
+
+  h.app.state.config = {
+    enrollment_id: 'e1',
+    settings: { prefix: '!', bot_name: '' },
+    global_settings: { prefix: '!' },
+    rules: [],
+    commands: [],
+    log_channels: [{ event: 'message_delete', effective: '123456789012345678', ignore: { users: [], channels: [] } }],
+    badwords: [],
+    templates: [],
+  };
+  const modal = await h.app.editRule({
+    rule_id: 'custom:12345678',
+    name: 'Custom',
+    custom: true,
+    effective: {
+      name: 'Custom',
+      enabled: true,
+      dry_run: true,
+      skip_moderators: true,
+      log_automod: true,
+      open_case: false,
+      params: { kind: 'channel_content', links: true, attachments: false, gifs: false, stickers: false, allowed_domains: [] },
+      actions: [{ at: 1, action: 'warn', reason: '' }],
+      whitelist_roles: [],
+      whitelist_channels: [],
+      whitelist_users: [],
+      include_channels: [],
+    },
+  });
+  const switchInput = modal.querySelector('input[role="switch"]');
+  assert.ok(switchInput?.classList.contains('mantine-Switch-input'), 'rule toggles use Mantine Switch');
+  assert.equal(switchInput.classList.contains('toggle'), false);
+  const checkboxInput = modal.querySelector('.checkbox-group input[type="checkbox"]');
+  assert.ok(checkboxInput?.classList.contains('mantine-Checkbox-input'), 'rule checkboxes use Mantine Checkbox');
+  assert.equal(checkboxInput.classList.contains('checkbox'), false);
+  const textInput = modal.querySelector('input[type="text"]');
+  assert.ok(textInput?.classList.contains('mantine-TextInput-input'), 'rule text inputs use Mantine TextInput');
+  assert.equal(textInput.classList.contains('input'), false);
+
+  h.app.navigate('badwords');
+  await settle();
+  const textarea = h.document.querySelector('#content textarea');
+  assert.ok(textarea?.classList.contains('mantine-Textarea-input'), 'multiline fields use Mantine Textarea');
+  assert.equal(textarea.classList.contains('textarea'), false);
 });

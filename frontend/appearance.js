@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Box, MantineProvider, Notifications } from "../tools/webui/mantine.js";
+import { MantineProvider, NativeSelect, Notifications } from "../tools/webui/mantine.js";
 
 const colorSchemeManager = {
   get: fallback => fallback,
@@ -100,12 +100,37 @@ const webuiTheme = {
   components: {
     Paper: { defaultProps: { radius: "md" } },
     Input: {
+      defaultProps: { size: "md" },
       styles: (_theme, { variant, error, success }) => variant === "unstyled" ? {} : {
         wrapper: {
           "--input-bg": variant === "filled" ? "var(--panel2)" : "var(--input)",
           ...(error || success ? {} : { "--input-bd": variant === "filled" ? "transparent" : "var(--input-border)" }),
         },
       },
+    },
+    TextInput: { defaultProps: { size: "md" } },
+    Textarea: { defaultProps: { size: "md" } },
+    NativeSelect: { defaultProps: { size: "md" } },
+    Checkbox: {
+      defaultProps: { size: "md" },
+      vars: () => ({
+        root: {
+          "--checkbox-size": "var(--target-min)",
+          "--checkbox-color": "var(--accent)",
+          "--checkbox-icon-color": "var(--accent-text)",
+        },
+      }),
+    },
+    Switch: {
+      defaultProps: { size: "md", withThumbIndicator: false },
+      vars: () => ({
+        root: {
+          "--switch-height": "var(--target-min)",
+          "--switch-width": "2.5rem",
+          "--switch-thumb-size": ".875rem",
+          "--switch-color": "var(--accent)",
+        },
+      }),
     },
     Button: {
       defaultProps: { variant: "default", size: "md" },
@@ -298,8 +323,8 @@ export function useAppearance() {
 
 export function Appearance({ preference, setPreference }) {
   return React.createElement("label", { className: "theme-picker" }, "Appearance ",
-    React.createElement(Box, { component: "select",
-      className: "select select-sm", "aria-label": "Appearance", value: preference,
+    React.createElement(NativeSelect, {
+      size: "sm", "aria-label": "Appearance", value: preference,
       onChange: event => {
         const value = event.target.value;
         setPreference(value);

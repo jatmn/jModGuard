@@ -1,4 +1,4 @@
-import { Box, Button, Table, UnstyledButton } from "../tools/webui/mantine.js";
+import { Button, NativeSelect, Table, TextInput, UnstyledButton } from "../tools/webui/mantine.js";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -244,8 +244,8 @@ function ListField({ label, children }) {
 
 export function ListPageSize({ controls }) {
   return h(ListField, { label: "Rows per page" },
-    h(Box, { component: "select",
-      className: "select select-sm",
+    h(NativeSelect, {
+      size: "sm",
       value: controls.view.pageSize,
       onChange: (event) => controls.setPageSize(event.target.value),
     }, ...PAGE_SIZES.map((size) => h("option", { key: size, value: size }, size === "all" ? "All" : size))),
@@ -257,8 +257,8 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
   const { filters } = view;
   const { from: fromLabel = "From", to: toLabel = "To" } = config.dateLabels ?? {};
   const date = (key, label, bounds) => h(ListField, { label },
-    h(Box, noAutofill({ component: "input",
-      className: "input input-sm",
+    h(TextInput, noAutofill({
+      size: "sm",
       type: "date",
       value: filters[key],
       ...bounds,
@@ -266,8 +266,8 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     })),
   );
   const text = (key, label, placeholder, type = "text") => h(ListField, { key, label },
-    h(Box, noAutofill({ component: "input",
-      className: "input input-sm",
+    h(TextInput, noAutofill({
+      size: "sm",
       type,
       value: drafts[key] ?? filters[key],
       placeholder,
@@ -304,8 +304,8 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
       if (kind === "text") return text(key, label, placeholder);
       if (render) return h(ListField, { key, label }, render(filters[key], (value) => setFilter(key, value)));
       return h(ListField, { key, label },
-        h(Box, { component: "select",
-          className: "select select-sm",
+        h(NativeSelect, {
+          size: "sm",
           value: filters[key],
           onChange: (event) => setFilter(key, event.target.value),
         },

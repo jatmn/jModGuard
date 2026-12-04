@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { JSDOM } from "../tools/webui/node_modules/jsdom/lib/api.js";
 import React, { useEffect, useState } from "../tools/webui/node_modules/react/index.js";
 import { renderToStaticMarkup } from "../tools/webui/node_modules/react-dom/server.node.js";
-import { ActionIcon, Box, Button, MantineProvider, Notifications } from "../tools/webui/mantine.js";
+import { ActionIcon, Box, Button, MantineProvider, NativeSelect, Notifications } from "../tools/webui/mantine.js";
 
 const controls = readFileSync(new URL("../frontend/controls.css", import.meta.url), "utf8");
 const css = readFileSync(new URL("../frontend/style.css", import.meta.url), "utf8");
@@ -19,7 +19,7 @@ const webuiStyleEntry = readFileSync(new URL("../tools/webui/style.css", import.
 function loadAppearance(extraGlobals = {}) {
   const runnable = appearanceSource.replace(/^import .*;$/gm, "").replaceAll("export function", "function");
   return vm.runInNewContext(`${runnable}\n({ WebuiTheme, useAppearance, Appearance })`, {
-    React, useEffect, useState, Box, MantineProvider, Notifications, ...extraGlobals,
+    React, useEffect, useState, MantineProvider, NativeSelect, Notifications, ...extraGlobals,
   });
 }
 
@@ -141,7 +141,9 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     assert.ok(contrast(colors["--accent"], colors["--input"]) >= 3,
       `${theme} checked checkbox must contrast with its field background`);
     assert.ok(contrast(colors["--accent-text"], colors["--accent"]) >= 3,
-      `${theme} check mark must contrast with its checked background`);
+      `${theme} check mark and checked switch thumb must contrast with their checked background`);
+    assert.ok(contrast(colors["--muted"], colors["--panel2"]) >= 3,
+      `${theme} unchecked switch thumb must contrast with its track background`);
   });
 }
 
@@ -228,15 +230,44 @@ test("component borders use the contrast-tested theme colors", () => {
   const appearance = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
   assert.match(css, /--shell-border:\s*#[\da-fA-F]{6}/);
   assert.match(css, /border:\s*1px solid var\(--shell-border\)/);
-  assert.equal(declaration(rule(".input, .select, .textarea", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".mantine-Input-input", controls), "border"), "1px solid var(--input-bd, var(--input-border))");
   assert.equal(declaration(rule(".mantine-Button-root", controls), "border"), "var(--button-bd, 1px solid var(--input-border))");
   assert.match(appearance, /"--mantine-color-default-border":\s*"var\(--input-border\)"/);
-  assert.equal(declaration(rule(".toggle", controls), "border"), "1px solid var(--input-border)");
-  assert.equal(declaration(rule(".checkbox, .toggle", controls), "accent-color"), "var(--accent)");
+  assert.equal(declaration(rule(".mantine-Checkbox-input", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".mantine-Checkbox-root", controls), "--checkbox-color"), "var(--accent)");
+  assert.equal(declaration(rule(".mantine-Checkbox-root", controls), "--checkbox-icon-color"), "var(--accent-text)");
+  assert.equal(declaration(rule(".mantine-Switch-track", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".mantine-Switch-root", controls), "--switch-color"), "var(--accent)");
+  assert.equal(declaration(rule(".mantine-Switch-input:disabled", controls), "opacity"), "0");
+  assert.equal(declaration(rule(".mantine-Switch-input:disabled + .mantine-Switch-track", controls), "opacity"), ".65");
+  assert.equal(declaration(rule(".server-picker-trigger"), "border"), "1px solid var(--input-border)");
   const logHoverIdx = css.indexOf(".sf-log-nav-btn:hover:where(:not(:disabled))");
   const logActiveIdx = css.indexOf(".sf-log-nav-btn.sf-log-nav-active");
   assert.ok(logHoverIdx >= 0 && logActiveIdx > logHoverIdx, "active Log Channels nav rule must follow equal-specificity hover rule");
   assert.match(css, /\.sf-log-nav-btn:hover:where\(:not\(:disabled\)\)\s*\{[^}]*border-color:\s*var\(--shell-border\)/);
+});
+
+test("daisy-era form control classes are removed from frontend sources", () => {
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\b(?:input|select|textarea|toggle|checkbox)-(?:xs|sm|md|lg|xl|bordered|ghost|error)\b/, file);
+    if (file.endsWith(".css")) {
+      assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.(?:input|select|textarea|toggle|checkbox)(?=[^a-zA-Z0-9_-]|$)/, file);
+    }
+    if (file.endsWith(".js")) {
+      for (const [, literal] of source.matchAll(/className:\s*("[^"\n]*"|`[^`]*`)/g)) {
+        assert.doesNotMatch(literal, /(?:^|[\s"`])(?:input|select|textarea|toggle|checkbox)(?=$|[\s"`])/, `${file}: ${literal}`);
+      }
+    }
+    if (file.endsWith(".html")) {
+      for (const [, literal] of source.matchAll(/class="([^"]*)"/g)) {
+        assert.doesNotMatch(literal, /(?:^|\s)(?:input|select|textarea|toggle|checkbox)(?=$|\s)/, `${file}: ${literal}`);
+      }
+    }
+  }
 });
 
 test("daisy-era .btn classes are removed from frontend sources", () => {
@@ -521,10 +552,13 @@ test("the page uses the scale tokens instead of the old touch-sized values", () 
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
-  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".input", ".select", ".textarea", ".checkbox", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", "a", "summary"])
+  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".mantine-Input-input", ".mantine-Checkbox-input", ".server-picker-trigger", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", "a", "summary"])
     assert.ok(focus[1].split(/,\s*/).includes(control), `focus ring must cover ${control}`);
   assert.match(focus[2], /outline:\s*2px solid var\(--accent\)/);
   assert.match(focus[2], /outline-offset:\s*2px/);
+  const switchFocus = rule(".mantine-Switch-input:focus-visible + .mantine-Switch-track");
+  assert.match(switchFocus, /outline:\s*2px solid var\(--accent\)/);
+  assert.match(switchFocus, /outline-offset:\s*2px/);
   // No first-party rule removes the outline from a focused control.
   for (const [, selectors, body] of css.matchAll(/([^{}]*:focus(?:-visible|-within)?[^{}]*)\{([^}]*)\}/g))
     assert.doesNotMatch(body, /outline(?:-style)?:\s*(?:none|0)\b/, selectors.trim());
@@ -540,7 +574,11 @@ test("compact controls keep a visible focus ring with 3:1 contrast on every surf
 test("the smallest interactive controls keep 24px targets", () => {
   assert.equal(declaration(rule('.mantine-Button-root[data-size="xs"]', controls), "min-height"), "var(--target-min)");
   assert.equal(declaration(rule('.mantine-Button-root[data-size="sm"]', controls), "min-height"), "var(--compact-height)");
-  assert.equal(declaration(rule(".input, .select, .textarea", controls), "min-height"), "var(--control-height)");
+  assert.equal(declaration(rule(".mantine-Input-input", controls), "min-height"), "var(--input-height, var(--control-height))");
+  assert.equal(declaration(rule(".mantine-Checkbox-input", controls), "width"), "var(--checkbox-size, var(--target-min))");
+  assert.equal(declaration(rule(".mantine-Checkbox-input", controls), "height"), "var(--checkbox-size, var(--target-min))");
+  assert.equal(declaration(rule(".mantine-Switch-track", controls), "min-height"), "var(--switch-height, var(--target-min))");
+  assert.equal(declaration(rule(".server-picker-trigger"), "min-height"), "var(--compact-height)");
   assert.match(rule(".tooltip-trigger"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".mantine-ActionIcon-root, .tooltip-trigger"), /min-width:\s*var\(--target-min\)/);
   assert.match(rule("#tabs button"), /min-height:\s*var\(--target-min\)/);
@@ -549,7 +587,7 @@ test("the smallest interactive controls keep 24px targets", () => {
   for (const [, selectors, body] of (css + controls).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     // Only rules whose subject (the last compound selector) is the control itself.
     const subjects = selectors.split(",").map((part) => part.trim().split(/\s+|>/).filter(Boolean).at(-1) ?? "");
-    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|input|select|checkbox|tooltip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
+    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|mantine-Input-input|mantine-Checkbox-input|mantine-Switch-track|server-picker-trigger|tooltip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
     for (const [, property, value] of body.matchAll(/(?:^|;)\s*((?:min-)?(?:height|width)):\s*([\d.]+(?:px|rem))/g))
       assert.ok(px(value) >= 24, `${selectors.trim()} ${property}: ${value}`);
   }
