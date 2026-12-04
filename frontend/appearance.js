@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Box, MantineProvider } from "../tools/webui/mantine.js";
+import { Box, MantineProvider, Notifications } from "../tools/webui/mantine.js";
 
 const colorSchemeManager = {
   get: fallback => fallback,
@@ -135,6 +135,15 @@ const webuiTheme = {
         };
       },
     },
+    Tooltip: {
+      defaultProps: {
+        multiline: true,
+        interactive: true,
+        events: { hover: true, focus: true, touch: true },
+        transitionProps: { duration: 0 },
+        zIndex: 400,
+      },
+    },
   },
 };
 
@@ -220,14 +229,23 @@ function webuiColors() {
   };
 }
 
-export function WebuiTheme({ scheme, children }) {
+export function WebuiTheme({ scheme, notifications: showNotifications = true, notificationsLive = true, children }) {
   return React.createElement(MantineProvider, {
     theme: webuiTheme,
     defaultColorScheme: scheme,
     forceColorScheme: scheme,
     colorSchemeManager,
     cssVariablesResolver: webuiColors,
-  }, children);
+  },
+  showNotifications && React.createElement(Notifications, {
+    position: "bottom-right",
+    zIndex: 1000,
+    containerWidth: 440,
+    ...(notificationsLive
+      ? { role: "status", "aria-live": "polite", "aria-atomic": true }
+      : { "aria-live": "off" }),
+  }),
+  children);
 }
 
 // Preference and resolved theme differ while following the system.

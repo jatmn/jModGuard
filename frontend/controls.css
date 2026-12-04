@@ -136,7 +136,6 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
   border: 1px solid var(--shell-border);
   border-radius: var(--radius-field);
 }
-.toast { position: fixed; inset-block-end: 0; inset-inline-end: 0; }
 
 .table { width: 100%; text-align: start; border-collapse: collapse; }
 .table th { text-align: start; font-size: var(--ui-font-size-sm); color: var(--muted); }

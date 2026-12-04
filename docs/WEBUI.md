@@ -123,7 +123,8 @@ The public source install does not upload a separate frontend to Bunny; an opera
 | Dependency | Used for | Build decision |
 |---|---|---|
 | React and ReactDOM | Rendering and component lifecycle in the workspace and Administration | Both entry pages share one React runtime |
-| Mantine Core and Hooks | Theme, panels, buttons, status badges, editor dialogs, native field composition, tables, and Analytics controls | Bundle the used components and their CSS layers |
+| Mantine Core and Hooks | Theme, panels, buttons, status badges, editor dialogs, native field composition, tables, tooltips, and Analytics controls | Bundle the used components and their CSS layers |
+| Mantine Notifications | Transient status and error toast notifications across the workspace and Administration | Bundle the notifications host and its CSS layer |
 | esbuild, es-module-lexer and jsdom | Build, module checks, and React/DOM regression tests | Build and test only |
 
 `tools/webui/package.json` and its lockfile pin the exact versions.

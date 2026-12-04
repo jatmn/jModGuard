@@ -44,7 +44,9 @@ for (const [file, emitted] of Object.entries(bundle.metafile.outputs)) {
   for (const [name, contribution] of Object.entries(emitted.inputs)) {
     if (!name.includes("node_modules/") || !contribution.bytesInOutput) continue;
     let directory = path.dirname(path.join(root, name));
-    while (!fs.existsSync(path.join(directory, "package.json"))) directory = path.dirname(directory);
+    while (!fs.existsSync(path.join(directory, "package.json")) || !JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")).name) {
+      directory = path.dirname(directory);
+    }
     packages.add(directory);
   }
   const notices = [...packages].sort().map((directory) =>
@@ -52,6 +54,7 @@ for (const [file, emitted] of Object.entries(bundle.metafile.outputs)) {
   fs.appendFileSync(path.join(root, file), "\n" + projectNotice + "\n" + notices + "\n");
 }
 const mantine = fileURLToPath(import.meta.resolve("@mantine/core/styles.css"));
+const mantineNotifications = fileURLToPath(import.meta.resolve("@mantine/notifications/styles.layer.css"));
 const css = buildSync({
   absWorkingDir: root,
   entryPoints: [path.join(import.meta.dirname, "style.css")],
@@ -60,7 +63,10 @@ const css = buildSync({
   minify: true,
   metafile: true,
   legalComments: "inline",
-  banner: { css: projectNotice + "\n/*! @mantine/core\n" + licenseText(path.dirname(mantine)) + "\n*/" },
+  banner: {
+    css: projectNotice + "\n/*! @mantine/core\n" + licenseText(path.dirname(mantine)) +
+      "\n*/\n/*! @mantine/notifications\n" + licenseText(path.dirname(mantineNotifications)) + "\n*/",
+  },
 });
 // Build-only audit evidence: not included in published assets.
 fs.writeFileSync(path.join(root, "dist/webui-metafile.json"),

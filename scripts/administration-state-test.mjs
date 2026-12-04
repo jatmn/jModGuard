@@ -28,8 +28,10 @@ const source = fs.readFileSync(path.resolve(import.meta.dirname, "../frontend/ad
 const NOW_SECONDS = 1800000000;
 const pages = [];
 afterEach(() => {
+  mantine.notifications.clean();
   for (const { dom, roots } of pages.splice(0)) {
     globalThis.window = dom.window; globalThis.document = dom.window.document;
+    globalThis.AbortController = dom.window.AbortController; globalThis.AbortSignal = dom.window.AbortSignal;
     for (const root of roots) flushSync(() => root.unmount());
     dom.window.close();
   }

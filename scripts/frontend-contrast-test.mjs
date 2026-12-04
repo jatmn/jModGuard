@@ -257,7 +257,7 @@ test("the page uses the scale tokens instead of the old touch-sized values", () 
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
-  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".input", ".select", ".textarea", ".checkbox", ".menu button", ".info-tip-trigger", "a", "summary"])
+  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".input", ".select", ".textarea", ".checkbox", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", "a", "summary"])
     assert.ok(focus[1].split(/,\s*/).includes(control), `focus ring must cover ${control}`);
   assert.match(focus[2], /outline:\s*2px solid var\(--accent\)/);
   assert.match(focus[2], /outline-offset:\s*2px/);
@@ -277,15 +277,15 @@ test("the smallest interactive controls keep 24px targets", () => {
   assert.equal(declaration(rule('.mantine-Button-root[data-size="xs"]', controls), "min-height"), "var(--target-min)");
   assert.equal(declaration(rule('.mantine-Button-root[data-size="sm"]', controls), "min-height"), "var(--compact-height)");
   assert.equal(declaration(rule(".input, .select, .textarea", controls), "min-height"), "var(--control-height)");
-  assert.match(rule(".info-tip-trigger"), /min-height:\s*var\(--target-min\)/);
-  assert.match(rule(".mantine-ActionIcon-root, .info-tip-trigger"), /min-width:\s*var\(--target-min\)/);
+  assert.match(rule(".tooltip-trigger"), /min-height:\s*var\(--target-min\)/);
+  assert.match(rule(".mantine-ActionIcon-root, .tooltip-trigger"), /min-width:\s*var\(--target-min\)/);
   assert.match(rule("#tabs button"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".administration-badge"), /min-height:\s*var\(--target-min\)/);
   // No first-party rule pins a control below 24px.
   for (const [, selectors, body] of (css + controls).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     // Only rules whose subject (the last compound selector) is the control itself.
     const subjects = selectors.split(",").map((part) => part.trim().split(/\s+|>/).filter(Boolean).at(-1) ?? "");
-    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|input|select|checkbox|info-tip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
+    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|input|select|checkbox|tooltip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
     for (const [, property, value] of body.matchAll(/(?:^|;)\s*((?:min-)?(?:height|width)):\s*([\d.]+(?:px|rem))/g))
       assert.ok(px(value) >= 24, `${selectors.trim()} ${property}: ${value}`);
   }
@@ -318,8 +318,9 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       assert.ok(name && colors[name], `${property} must use a theme token, got ${declaration(body, property)}`);
       return colors[name];
     };
-    const tip = rule(".info-tip-text");
-    const trigger = rule(".info-tip-trigger");
+    const tip = rule(".mantine-Tooltip-tooltip");
+    const trigger = rule(".tooltip-trigger");
+    const notification = rule(".mantine-Notification-root");
     const preview = rule(".template-preview .discord-markdown");
     const subtext = rule(".template-preview .discord-markdown small");
     assert.equal(Number(declaration(subtext, "opacity") ?? 1), 1,
@@ -327,7 +328,9 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     const pairs = [
       ["tooltip text", color(tip, "color"), color(tip, "background")],
       ["tooltip trigger", color(trigger, "color"), colors["--panel"]],
-      ["tooltip trigger hover", color(trigger, "color"), color(rule(".info-tip-trigger:hover"), "background")],
+      ["tooltip trigger hover", color(trigger, "color"), color(rule(".tooltip-trigger:hover"), "background")],
+      ["notification text", color(rule(".mantine-Notification-description"), "color"), color(notification, "background")],
+      ["notification close button", color(rule(".mantine-Notification-closeButton"), "color"), color(notification, "background")],
       ["page title", colors["--text"], colors["--bg"]],
       ["page header detail", color(rule(".muted"), "color"), colors["--bg"]],
       ["stat label", color(rule(".stat-title"), "color"), colors["--panel"]],
