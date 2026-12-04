@@ -238,6 +238,8 @@ test("component borders use the contrast-tested theme colors", () => {
   assert.equal(declaration(rule(".mantine-Checkbox-root", controls), "--checkbox-icon-color"), "var(--accent-text)");
   assert.equal(declaration(rule(".mantine-Switch-track", controls), "border"), "1px solid var(--input-border)");
   assert.equal(declaration(rule(".mantine-Switch-root", controls), "--switch-color"), "var(--accent)");
+  assert.equal(declaration(rule(".mantine-Switch-input:disabled", controls), "opacity"), "0");
+  assert.equal(declaration(rule(".mantine-Switch-input:disabled + .mantine-Switch-track", controls), "opacity"), ".65");
   assert.equal(declaration(rule(".server-picker-trigger"), "border"), "1px solid var(--input-border)");
   const logHoverIdx = css.indexOf(".sf-log-nav-btn:hover:where(:not(:disabled))");
   const logActiveIdx = css.indexOf(".sf-log-nav-btn.sf-log-nav-active");

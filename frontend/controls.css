@@ -20,7 +20,7 @@ html { font-size: 106.25%; }
 a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; text-decoration: none; }
 .link { text-decoration: underline; text-underline-offset: .16em; }
 :where(button, select) { cursor: pointer; }
-:where(button, input, select, textarea):disabled { opacity: .65; }
+:where(button, input:not(.mantine-Switch-input), select, textarea):disabled { opacity: .65; }
 
 .mantine-Button-root {
   --button-height-md: var(--control-height);
@@ -135,6 +135,7 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
 .mantine-Switch-thumb { background-color: var(--muted); }
 .mantine-Switch-input:checked + .mantine-Switch-track { background-color: var(--accent); border-color: var(--accent); }
 .mantine-Switch-input:checked + .mantine-Switch-track > .mantine-Switch-thumb { background-color: var(--accent-text); }
+.mantine-Switch-input:disabled { opacity: 0; }
 .mantine-Switch-input:disabled + .mantine-Switch-track { opacity: .65; cursor: not-allowed; }
 :is(button, input, select, textarea):disabled { cursor: not-allowed; }
 
