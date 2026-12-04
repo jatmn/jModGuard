@@ -675,14 +675,21 @@ pub async fn preview_restore_archive(
     }
 
     let live_ev_backend = tenant.evidence_backend_kind().to_owned();
-    if verified.manifest.evidence.included
-        && verified.manifest.evidence.object_count > 0
-        && !tenant.evidence_enabled()
-    {
-        refusal_reasons.push(
-            "Archive includes private evidence objects, but this deployment has no configured evidence backend."
-                .to_owned(),
-        );
+    if verified.manifest.evidence.included && verified.manifest.evidence.object_count > 0 {
+        if !tenant.evidence_enabled() {
+            refusal_reasons.push(
+                "Archive includes private evidence objects, but this deployment has no configured evidence backend."
+                    .to_owned(),
+            );
+        } else if let (Some(archive_storage_id), Some(live_storage_id)) = (
+            verified.header.evidence_storage_id.as_deref(),
+            tenant.backup_evidence_storage_id().as_deref(),
+        ) && archive_storage_id != live_storage_id
+        {
+            refusal_reasons.push(format!(
+                "Archive evidence storage identity ({archive_storage_id}) does not match this deployment's configured evidence backend ({live_storage_id}). Configure the matching evidence resource alias before restoring."
+            ));
+        }
     } else if !verified.manifest.evidence.included {
         warnings.push(
             "This backup archive was created without private evidence objects; existing evidence files are not included in this archive."
@@ -731,6 +738,116 @@ pub async fn preview_restore_archive(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingRestoreJournal {
+    pub id: String,
+    pub started_at: i64,
+    pub pre_restore_path: std::path::PathBuf,
+    pub pre_restore_sha256: String,
+    pub status: String,
+}
+
+const PENDING_RESTORE_JOURNAL_FILE: &str = "pending-restore.json";
+
+/// Persistent directory for verified pre-restore recovery snapshots and the
+/// durable restore journal so an interrupted restore survives process restart.
+pub fn persistent_recovery_dir(db_path: &Path, log_dir: &Path) -> std::path::PathBuf {
+    let base = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if !log_dir.as_os_str().is_empty() {
+                log_dir
+            } else {
+                Path::new(".")
+            }
+        });
+    let dir = base.join("jmodguard-backup-recovery");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<()> {
+    use std::io::Write as _;
+    let tmp = dir.join("pending-restore.json.tmp");
+    let final_path = dir.join(PENDING_RESTORE_JOURNAL_FILE);
+    let bytes = serde_json::to_vec_pretty(journal)?;
+    let mut file = create_private_file(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &final_path)?;
+    Ok(())
+}
+
+fn clear_pending_journal(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE));
+}
+
+#[derive(Debug)]
+pub enum RestoreApplyError {
+    /// Refused before any live database or evidence mutation took place.
+    RejectedBeforeMutation(anyhow::Error),
+    /// Replay failed after mutation began, but automatic rollback from the
+    /// verified pre-restore snapshot succeeded and live data is confirmed intact.
+    RolledBack {
+        cause: String,
+        pre_restore_backup: Box<ExportArtifactSummary>,
+    },
+    /// Replay failed AND automatic rollback also failed; the deployment must
+    /// remain in maintenance mode until the owner recovers manually.
+    RollbackFailed {
+        cause: String,
+        rollback_error: String,
+        pre_restore_backup: Box<ExportArtifactSummary>,
+    },
+}
+
+impl RestoreApplyError {
+    pub fn pre_restore_backup(&self) -> Option<&ExportArtifactSummary> {
+        match self {
+            Self::RejectedBeforeMutation(_) => None,
+            Self::RolledBack {
+                pre_restore_backup, ..
+            }
+            | Self::RollbackFailed {
+                pre_restore_backup, ..
+            } => Some(pre_restore_backup.as_ref()),
+        }
+    }
+
+    pub fn requires_manual_recovery(&self) -> bool {
+        matches!(self, Self::RollbackFailed { .. })
+    }
+}
+
+impl std::fmt::Display for RestoreApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RejectedBeforeMutation(err) => write!(f, "{err:#}"),
+            Self::RolledBack { cause, .. } => write!(
+                f,
+                "restore failed ({cause}); automatic rollback from pre-restore backup succeeded and live data was restored"
+            ),
+            Self::RollbackFailed {
+                cause,
+                rollback_error,
+                ..
+            } => write!(
+                f,
+                "restore failed ({cause}) and automatic rollback also failed ({rollback_error}); deployment remains in maintenance mode — download the pre-restore backup for manual recovery"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RestoreApplyError {}
+
 #[derive(Debug, Clone)]
 pub struct RestoreApplyOutcome {
     pub pre_restore_backup: ExportArtifactSummary,
@@ -753,11 +870,16 @@ pub enum RestorePhase {
 
 /// Apply a verified archive to the live deployment during maintenance:
 /// 1. Re-validates the archive and compatibility before any live mutation.
-/// 2. Takes and verifies an automatic pre-restore backup to `pre_restore_path`.
-/// 3. Applies core, every guild store, and evidence from the archive.
-/// 4. Runs the normal core & guild migrate/bootstrap paths.
-/// 5. On ANY failure after the pre-restore backup, automatically replays the
-///    verified pre-restore backup and re-bootstraps so live DB & evidence are untouched.
+/// 2. Snapshots live `backup_audit_log` rows and live evidence keys.
+/// 3. Takes and verifies an automatic pre-restore backup to `pre_restore_path`
+///    and persists `pending-restore.json` before the first destructive write.
+/// 4. Applies core, every guild store, and evidence from the archive.
+/// 5. Runs the normal core & guild migrate/bootstrap paths, merges preserved
+///    audit history, and cleans up orphaned live-only evidence objects when
+///    restoring an archive that includes evidence.
+/// 6. On ANY failure after the pre-restore backup, automatically replays the
+///    verified pre-restore backup and re-bootstraps, returning typed status
+///    that always preserves the verified pre-restore backup summary.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_restore_to_deployment<F>(
     core: &Db,
@@ -768,32 +890,42 @@ pub async fn apply_restore_to_deployment<F>(
     default_prefix: &str,
     retention_days: u32,
     mut on_phase: F,
-) -> Result<RestoreApplyOutcome>
+) -> std::result::Result<RestoreApplyOutcome, RestoreApplyError>
 where
     F: FnMut(RestorePhase, &str),
 {
-    ensure!(
-        !core.is_read_only(),
-        "cannot apply restore directly on a read-only database handle"
-    );
+    if core.is_read_only() {
+        return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
+            "cannot apply restore directly on a read-only database handle"
+        )));
+    }
 
     // 1. Validate archive + compatibility BEFORE any live mutation.
     on_phase(
         RestorePhase::Validating,
         "Validating backup archive and schema compatibility",
     );
-    let preview = preview_restore_archive(core, tenant, archive_path, password).await?;
+    let preview = preview_restore_archive(core, tenant, archive_path, password)
+        .await
+        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
     if !preview.compatible {
-        bail!(
+        return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
             "{}",
             preview.refusal_reason.unwrap_or_else(|| {
                 "backup archive is not compatible with this deployment".to_owned()
             })
-        );
+        )));
     }
 
-    // Snapshot the set of existing evidence object keys before restore so rollback
-    // can also remove any newly-restored objects that were not present live.
+    // Preserve live backup/restore audit history (including the preview entry for
+    // this restore) so replay never rewinds the owner-visible audit log.
+    let preserved_audit = crate::db::list_backup_audit(core, crate::db::MAX_BACKUP_AUDIT_LIMIT)
+        .await
+        .unwrap_or_default();
+
+    // Snapshot the set of existing evidence object keys before restore so we can
+    // clean up newly written keys on rollback AND orphaned live-only keys on
+    // successful older restore (when the archive includes evidence).
     let mut pre_existing_evidence_keys: HashSet<String> = HashSet::new();
     for reg in tenant.configured_stores() {
         if let Ok((db, _)) = tenant.open_store_raw_for_backup(reg.id(), true).await
@@ -822,15 +954,32 @@ where
         },
     )
     .await
-    .context("automatic pre-restore backup failed; live deployment was left untouched")?;
+    .context("automatic pre-restore backup failed; live deployment was left untouched")
+    .map_err(RestoreApplyError::RejectedBeforeMutation)?;
 
     // Independently verify the pre-restore archive before touching any live data!
     let pre_path_verify = pre_restore_path.to_path_buf();
     tokio::task::spawn_blocking(move || verify_archive_file(&pre_path_verify, None))
-        .await?
+        .await
+        .map_err(|e| RestoreApplyError::RejectedBeforeMutation(e.into()))?
         .context(
             "automatic pre-restore backup verification failed; live deployment was left untouched",
-        )?;
+        )
+        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
+
+    // Persist durable recovery journal outside the replayed database before the
+    // first destructive DDL commit so a crash/restart recovers cleanly.
+    let journal_dir = pre_restore_path.parent().unwrap_or_else(|| Path::new("."));
+    let journal = PendingRestoreJournal {
+        id: format!("rst-{:016x}", rand::random::<u64>()),
+        started_at: chrono::Utc::now().timestamp(),
+        pre_restore_path: pre_restore_path.to_path_buf(),
+        pre_restore_sha256: pre_restore.archive_sha256.clone(),
+        status: "applying".to_owned(),
+    };
+    write_pending_journal(journal_dir, &journal)
+        .context("failed to persist restore recovery journal before apply")
+        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
 
     // 3. Apply archive to core, guild stores, and evidence, then migrate/bootstrap.
     let mut written_evidence_keys: Vec<String> = Vec::new();
@@ -841,6 +990,7 @@ where
         password,
         default_prefix,
         retention_days,
+        &preserved_audit,
         &mut written_evidence_keys,
         &mut on_phase,
     )
@@ -848,6 +998,32 @@ where
 
     match apply_result {
         Ok(evidence_restored) => {
+            // When restoring an archive that includes evidence, remove live-only
+            // evidence objects whose journal rows no longer exist after restore
+            // (the pre-restore backup still retains them for undo).
+            if preview.evidence.included && tenant.evidence_enabled() {
+                let mut restored_keys: HashSet<String> =
+                    written_evidence_keys.into_iter().collect();
+                for reg in tenant.configured_stores() {
+                    if let Ok((db, _)) = tenant.open_store_raw_for_backup(reg.id(), true).await
+                        && let Ok(conn) = db.connect()
+                        && let Ok(journal_rows) = list_available_evidence_journal(&conn).await
+                    {
+                        for item in journal_rows {
+                            restored_keys.insert(item.object_key);
+                        }
+                    }
+                }
+                for stale_key in pre_existing_evidence_keys.difference(&restored_keys) {
+                    if let Err(err) = tenant.delete_evidence_for_rollback(stale_key).await {
+                        tracing::warn!(
+                            object_key = %stale_key,
+                            "post-restore orphaned evidence cleanup deferred: {err:#}"
+                        );
+                    }
+                }
+            }
+            clear_pending_journal(journal_dir);
             on_phase(RestorePhase::Complete, "Restore and bootstrap completed");
             let mut guild_versions = BTreeMap::new();
             for s in &preview.guild_stores {
@@ -862,6 +1038,7 @@ where
             })
         }
         Err(apply_error) => {
+            let cause = format!("{apply_error:#}");
             on_phase(
                 RestorePhase::RollingBack,
                 "Restore failed; rolling back from verified pre-restore backup",
@@ -880,20 +1057,258 @@ where
                 None,
                 default_prefix,
                 retention_days,
+                &preserved_audit,
                 &mut rollback_keys,
                 &mut |_, _| {},
             )
             .await;
             match rollback_result {
-                Ok(_) => bail!(
-                    "restore failed ({apply_error:#}); automatic rollback from pre-restore backup succeeded and live data was restored"
-                ),
-                Err(rollback_error) => bail!(
-                    "restore failed ({apply_error:#}) and automatic rollback also failed ({rollback_error:#}); download the pre-restore backup for manual recovery"
-                ),
+                Ok(_) => {
+                    clear_pending_journal(journal_dir);
+                    Err(RestoreApplyError::RolledBack {
+                        cause,
+                        pre_restore_backup: Box::new(pre_restore),
+                    })
+                }
+                Err(rollback_error) => {
+                    let mut failed_journal = journal;
+                    failed_journal.status = "recovery_required".to_owned();
+                    let _ = write_pending_journal(journal_dir, &failed_journal);
+                    // Keep restore_fence armed so ordinary traffic never touches partial state.
+                    let _ = core.set_restore_fence(true).await;
+                    Err(RestoreApplyError::RollbackFailed {
+                        cause,
+                        rollback_error: format!("{rollback_error:#}"),
+                        pre_restore_backup: Box::new(pre_restore),
+                    })
+                }
             }
         }
     }
+}
+
+/// Pre-open crash recovery for bot startup: if `pending-restore.json` exists in
+/// `recovery_dir`, a previous process exited mid-replay (possibly after dropping
+/// `meta` or committing partial chunks). This verifies the persisted pre-restore
+/// backup, replays its core and guild-store SQL directly via raw libSQL handles
+/// before `Db::open_with` runs, and clears the journal only after replay succeeds.
+/// If recovery fails, startup fails closed so partial data is never served.
+pub async fn recover_interrupted_restore_before_open(
+    db_cfg: &crate::config::DbConfig,
+    stores_cfg: &crate::config::GuildStoresConfig,
+    recovery_dir: &Path,
+) -> Result<bool> {
+    let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
+    if !journal_path.exists() {
+        return Ok(false);
+    }
+    let raw = std::fs::read(&journal_path)
+        .with_context(|| format!("failed to read {}", journal_path.display()))?;
+    let journal: PendingRestoreJournal =
+        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    tracing::warn!(
+        restore_id = %journal.id,
+        status = %journal.status,
+        "detected interrupted database restore before DB open; replaying verified pre-restore snapshot"
+    );
+    let pre_path = journal.pre_restore_path.clone();
+    let expected_sha = journal.pre_restore_sha256.clone();
+    let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
+        .await?
+        .context("persisted pre-restore backup failed verification during startup recovery")?;
+    ensure!(
+        verified.archive_sha256 == expected_sha,
+        "persisted pre-restore backup checksum mismatch during startup recovery"
+    );
+
+    let core_remote = !db_cfg.url.trim().is_empty();
+    let core_raw = if core_remote {
+        libsql::Builder::new_remote(db_cfg.url.clone(), db_cfg.token.clone())
+            .connector(crate::remote_https::https_connector())
+            .build()
+            .await
+            .context("failed connecting to remote core DB for startup restore recovery")?
+    } else {
+        libsql::Builder::new_local(db_cfg.path.clone())
+            .build()
+            .await
+            .context("failed opening local core DB for startup restore recovery")?
+    };
+
+    // Map configured store IDs to raw connection specs.
+    let mut store_specs: HashMap<String, (std::path::PathBuf, String, String)> = HashMap::new();
+    for s in &stores_cfg.stores {
+        if !s.id.trim().is_empty() {
+            store_specs.insert(
+                s.id.clone(),
+                (s.path.clone(), s.url.clone(), s.token.clone()),
+            );
+        }
+    }
+    // Also support the default local shared guild store path (<core_stem>-guild.db).
+    let default_guild_path = db_cfg.path.with_file_name(format!(
+        "{}-guild.db",
+        db_cfg
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("jmodguard")
+    ));
+
+    let file = File::open(&journal.pre_restore_path)
+        .context("failed opening verified pre-restore archive")?;
+    let mut reader = ArchiveFrameReader::open(BufReader::with_capacity(128 * 1024, file), None)?;
+
+    struct RawRestoreTarget {
+        schema: DbSchemaPart,
+        _db: Option<libsql::Database>,
+        conn: libsql::Connection,
+        remote: bool,
+        sequences: Vec<(String, i64)>,
+    }
+    let mut active: Option<RawRestoreTarget> = None;
+
+    while let Some((tag, payload)) = reader.next_frame()? {
+        match tag {
+            TAG_HEADER | TAG_MANIFEST_FOOTER | TAG_EVIDENCE_META | TAG_EVIDENCE_CHUNK
+            | TAG_EVIDENCE_END => {}
+            TAG_DB_SCHEMA => {
+                let schema: DbSchemaPart = serde_json::from_slice(&payload)?;
+                let (guild_db, conn, remote) = match &schema.target {
+                    DbTarget::Core => (None, core_raw.connect()?, core_remote),
+                    DbTarget::GuildStore { store_id } => {
+                        if let Some((path, url, token)) = store_specs.get(store_id) {
+                            let is_remote = !url.trim().is_empty();
+                            let db = if is_remote {
+                                libsql::Builder::new_remote(url.clone(), token.clone())
+                                    .connector(crate::remote_https::https_connector())
+                                    .build()
+                                    .await?
+                            } else {
+                                libsql::Builder::new_local(path.clone()).build().await?
+                            };
+                            let c = db.connect()?;
+                            (Some(db), c, is_remote)
+                        } else if !core_remote && default_guild_path.exists() {
+                            let db = libsql::Builder::new_local(default_guild_path.clone())
+                                .build()
+                                .await?;
+                            let c = db.connect()?;
+                            (Some(db), c, false)
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                prepare_database_for_restore(&conn, remote, &schema).await?;
+                active = Some(RawRestoreTarget {
+                    schema,
+                    _db: guild_db,
+                    conn,
+                    remote,
+                    sequences: Vec::new(),
+                });
+            }
+            TAG_DB_ROW_BATCH => {
+                if let Some(a) = active.as_ref() {
+                    let batch: DbRowBatch = serde_json::from_slice(&payload)?;
+                    restore_row_batch(&a.conn, a.remote, &batch).await?;
+                }
+            }
+            TAG_DB_SEQUENCES => {
+                if let Some(a) = active.as_mut() {
+                    let seq: DbSequences = serde_json::from_slice(&payload)?;
+                    a.sequences = seq.sequences;
+                }
+            }
+            TAG_DB_PART_END => {
+                if let Some(a) = active.take() {
+                    finalize_database_restore(&a.conn, a.remote, &a.schema, &a.sequences).await?;
+                }
+            }
+            other => bail!("unexpected frame tag 0x{other:02x} during startup recovery"),
+        }
+    }
+
+    // Clear restore_fence in recovered core DB so normal startup bootstrap can open it.
+    let conn = core_raw.connect()?;
+    let _ = conn
+        .execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
+        .await;
+    clear_pending_journal(recovery_dir);
+    tracing::info!(
+        restore_id = %journal.id,
+        "startup recovery from verified pre-restore snapshot completed"
+    );
+    Ok(true)
+}
+
+/// Inspect `recovery_dir` during startup for an interrupted restore journal.
+/// If present, verifies the persisted pre-restore snapshot, replays it cleanly
+/// into core, guild stores, and evidence, runs normal post-restore bootstrap,
+/// and clears the journal before ordinary bot traffic begins.
+pub async fn recover_interrupted_restore_on_startup(
+    core: &Db,
+    tenant: &TenantRuntime,
+    recovery_dir: &Path,
+    default_prefix: &str,
+    retention_days: u32,
+) -> Result<bool> {
+    let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
+    if !journal_path.exists() {
+        return Ok(false);
+    }
+    let raw = std::fs::read(&journal_path)
+        .with_context(|| format!("failed to read {}", journal_path.display()))?;
+    let journal: PendingRestoreJournal =
+        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    tracing::warn!(
+        restore_id = %journal.id,
+        status = %journal.status,
+        "detected interrupted database restore on startup; recovering from verified pre-restore backup"
+    );
+    let pre_path = journal.pre_restore_path.clone();
+    let expected_sha = journal.pre_restore_sha256.clone();
+    let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
+        .await?
+        .context("persisted pre-restore backup failed verification during startup recovery")?;
+    ensure!(
+        verified.archive_sha256 == expected_sha,
+        "persisted pre-restore backup checksum mismatch during startup recovery"
+    );
+    let mut written = Vec::new();
+    apply_archive_contents(
+        core,
+        tenant,
+        &journal.pre_restore_path,
+        None,
+        default_prefix,
+        retention_days,
+        &[],
+        &mut written,
+        &mut |_, _| {},
+    )
+    .await
+    .context("startup recovery from pre-restore backup failed")?;
+    clear_pending_journal(recovery_dir);
+    let _ = crate::db::record_backup_audit(
+        core,
+        crate::db::BackupAuditInsert {
+            created_at: chrono::Utc::now().timestamp(),
+            actor_user_id: 0,
+            action: crate::db::BackupAuditAction::RestoreFailed,
+            core_schema_version: Some(CORE_SCHEMA_VERSION),
+            guild_schema_versions: BTreeMap::new(),
+            archive_checksum: Some(journal.pre_restore_sha256),
+            outcome: crate::db::BackupAuditOutcome::Failed,
+            detail: Some(format!(
+                "interrupted restore {} automatically recovered from pre-restore backup on startup",
+                journal.id
+            )),
+        },
+    )
+    .await;
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,6 +1319,7 @@ async fn apply_archive_contents<F>(
     password: Option<&str>,
     default_prefix: &str,
     retention_days: u32,
+    preserved_audit: &[crate::db::BackupAuditEntry],
     written_evidence_keys: &mut Vec<String>,
     on_phase: &mut F,
 ) -> Result<u64>
@@ -980,6 +1396,7 @@ where
                 let active = active_db
                     .take()
                     .context("db part end without active restore database")?;
+                let is_core = active.schema.target == DbTarget::Core;
                 finalize_database_restore(
                     &active.conn,
                     active.remote,
@@ -987,6 +1404,18 @@ where
                     &active.sequences,
                 )
                 .await?;
+                // Re-arm restore_fence immediately after core replay so a crash
+                // before bootstrap finishes still keeps ordinary writers fenced.
+                if is_core {
+                    let _ = active
+                        .conn
+                        .execute(
+                            "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (),
+                        )
+                        .await;
+                }
             }
             TAG_EVIDENCE_META => {
                 if evidence_restored == 0 {
@@ -1035,6 +1464,14 @@ where
     core.bootstrap_after_restore(default_prefix.to_owned(), retention_days)
         .await
         .context("post-restore core bootstrap failed")?;
+
+    // Merge preserved live backup/restore audit rows after bootstrap ensures
+    // `backup_audit_log` exists (including after restoring an older schema).
+    if !preserved_audit.is_empty() {
+        crate::db::merge_preserved_backup_audit(core, preserved_audit.to_vec())
+            .await
+            .context("failed to preserve backup audit history after restore")?;
+    }
 
     tenant.clear_handle_cache().await;
     for store_id in &restored_store_ids {

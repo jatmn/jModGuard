@@ -72,7 +72,18 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     bot_cfg.evidence.backend = "none".to_owned();
 
     let bot_state = jmodguard_bot::state::BotState::new(bot_cfg, bot_db.clone()).unwrap();
-    bot_state.activation.mark_lock_held(true);
+    // Claim a real production writer lease (starting the real renewal loop!).
+    assert!(
+        jmodguard_bot::activation::claim_writer_lease(
+            bot_state.cfg.bot.control_secret.as_str(),
+            &bot_state.db,
+            &bot_state.activation,
+            Some(&bot_state.tenant),
+        )
+        .await
+        .unwrap(),
+        "bot must hold a real claimed writer lease"
+    );
     let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot_state))
         .unwrap()
         .expect("bot control listener bound");
@@ -162,6 +173,7 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let archive_bytes_copy = archive_bytes.clone();
 
     // Mutate live DB on bot side.
     bot_db
@@ -258,6 +270,175 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .await
         .unwrap();
     assert_eq!(restored, 1);
+
+    // Verify the production lease format is space-delimited and normal CAS renewal
+    // succeeds right after restore!
+    let lease_row: Option<String> = bot_db
+        .with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let v = db::meta_string_conn(&tx, "active_bot_lease")?;
+            tx.finish_read()?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    let lease_val = lease_row.expect("active_bot_lease present after restore");
+    assert!(
+        lease_val.starts_with(&format!("{} ", bot_state.activation.instance())),
+        "active_bot_lease must remain space-delimited, got: {lease_val:?}"
+    );
+    assert!(
+        bot_state.activation.may_record(),
+        "bot must retain writer authority after restore"
+    );
+
+    // Explicitly exercise lease renewal while backup maintenance (restore_fence='1') is armed!
+    let lease_until_ms: i64 = lease_val.rsplit_once(' ').unwrap().1.parse().unwrap();
+    let probe_now_ms = lease_until_ms.saturating_sub(30_000);
+    bot_state.activation.set_backup_paused(true);
+    bot_db.set_restore_fence(true).await.unwrap();
+    let renewed = db::renew_active_bot_during_backup_maintenance(
+        &bot_db,
+        bot_state.activation.instance(),
+        probe_now_ms,
+    )
+    .await
+    .unwrap();
+    assert!(
+        renewed,
+        "backup maintenance lease renewal must succeed while restore_fence='1'"
+    );
+    bot_db.set_restore_fence(false).await.unwrap();
+    bot_state.activation.set_backup_paused(false);
+
+    // Now test a failed apply through the read-only API -> bot writer:
+    // the bot rolls back cleanly AND the read-only API still exposes the verified
+    // pre-restore snapshot for download!
+    let mut bad_reader = jmodguard::backup::crypto::ArchiveFrameReader::open(
+        std::io::BufReader::new(std::io::Cursor::new(&archive_bytes_copy)),
+        None,
+    )
+    .unwrap();
+    let mut bad_buf = Vec::new();
+    {
+        let mut bad_writer =
+            jmodguard::backup::crypto::ArchiveFrameWriter::new(&mut bad_buf, None).unwrap();
+        let mut part_hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut cur_target = None;
+        let mut extra = 0u64;
+        let mut new_shas = std::collections::BTreeMap::new();
+        while let Some((tag, payload)) = bad_reader.next_frame().unwrap() {
+            match tag {
+                jmodguard::backup::crypto::TAG_DB_SCHEMA => {
+                    let s: jmodguard::backup::format::DbSchemaPart =
+                        serde_json::from_slice(&payload).unwrap();
+                    cur_target = Some(s.target);
+                    extra = 0;
+                    part_hash = ring::digest::Context::new(&ring::digest::SHA256);
+                    part_hash.update(&[tag]);
+                    part_hash.update(&payload);
+                    bad_writer.write_frame(tag, &payload, true).unwrap();
+                }
+                jmodguard::backup::crypto::TAG_DB_ROW_BATCH => {
+                    let mut b: jmodguard::backup::format::DbRowBatch =
+                        serde_json::from_slice(&payload).unwrap();
+                    if b.target != jmodguard::backup::DbTarget::Core
+                        && b.table == "store_identity"
+                        && !b.rows.is_empty()
+                    {
+                        b.rows.push(b.rows[0].clone());
+                        extra += 1;
+                    }
+                    let bytes = bad_writer.write_json_frame(tag, &b, true).unwrap();
+                    part_hash.update(&[tag]);
+                    part_hash.update(&bytes);
+                }
+                jmodguard::backup::crypto::TAG_DB_SEQUENCES => {
+                    part_hash.update(&[tag]);
+                    part_hash.update(&payload);
+                    bad_writer.write_frame(tag, &payload, true).unwrap();
+                }
+                jmodguard::backup::crypto::TAG_DB_PART_END => {
+                    let mut summary: jmodguard::backup::format::DbPartSummary =
+                        serde_json::from_slice(&payload).unwrap();
+                    summary.row_count += extra;
+                    summary.part_sha256 =
+                        jmodguard::backup::crypto::digest_to_hex(part_hash.clone().finish());
+                    if let Some(t) = cur_target.take() {
+                        new_shas.insert(t, (summary.part_sha256.clone(), summary.row_count));
+                    }
+                    let _ = bad_writer.write_json_frame(tag, &summary, true).unwrap();
+                }
+                jmodguard::backup::crypto::TAG_MANIFEST_FOOTER => {
+                    let mut m: jmodguard::backup::ArchiveManifest =
+                        serde_json::from_slice(&payload).unwrap();
+                    if let Some((sha, rows)) = new_shas.get(&jmodguard::backup::DbTarget::Core) {
+                        m.core.part_sha256 = sha.clone();
+                        m.core.rows = *rows;
+                    }
+                    for gs in &mut m.guild_stores {
+                        if let Some((sha, rows)) = new_shas.get(&gs.target) {
+                            gs.part_sha256 = sha.clone();
+                            gs.rows = *rows;
+                        }
+                    }
+                    m.content_sha256 = bad_writer.current_content_sha256();
+                    let _ = bad_writer.write_json_frame(tag, &m, false).unwrap();
+                }
+                other => bad_writer.write_frame(other, &payload, true).unwrap(),
+            }
+        }
+        bad_writer.finish().unwrap();
+    }
+
+    let (st, body) = send(
+        &router,
+        "/api/owner/backups/restore/preview",
+        &owner_cookie,
+        "application/octet-stream",
+        bad_buf,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev2: Value = serde_json::from_slice(&body).unwrap();
+    let pid2 = prev2["preview_id"].as_str().unwrap().to_owned();
+    let phrase2 = prev2["preview"]["confirmation_phrase"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, body) = send(
+        &router,
+        "/api/owner/backups/restore/apply",
+        &owner_cookie,
+        "application/json",
+        serde_json::to_vec(&json!({ "preview_id": pid2, "confirmation": phrase2 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let fail_job_id = serde_json::from_slice::<Value>(&body).unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let failed_job = api_state
+        .backups
+        .wait_for_job_finished(&fail_job_id)
+        .await
+        .unwrap();
+    assert_eq!(failed_job.state, "failed");
+    let fail_pre_id = failed_job
+        .pre_restore_artifact
+        .expect("read-only API must register bot's pre-restore snapshot even after failed apply")
+        .id;
+    let (st, fail_pre_bytes) = send(
+        &router,
+        &format!("/api/owner/backups/{fail_pre_id}/download"),
+        &owner_cookie,
+        "",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(fail_pre_bytes.starts_with(b"JMGBAK01"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -500,6 +500,9 @@ pub enum ControlOp {
         offset: u64,
         data_b64: String,
     },
+    BackupStageAbort {
+        session_id: String,
+    },
     BackupStageApply {
         session_id: String,
         password_b64: Option<String>,
@@ -663,6 +666,7 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::BackupResumeWrites { .. }
         | ControlOp::BackupStageBegin { .. }
         | ControlOp::BackupStageChunk { .. }
+        | ControlOp::BackupStageAbort { .. }
         | ControlOp::BackupStageApply { .. }
         | ControlOp::BackupStagePoll { .. }
         | ControlOp::BackupStageReadArtifact { .. } => ControlActorNeed::Owner,
@@ -1847,6 +1851,7 @@ async fn apply_control_inner(
         | ControlOp::BackupResumeWrites { .. }
         | ControlOp::BackupStageBegin { .. }
         | ControlOp::BackupStageChunk { .. }
+        | ControlOp::BackupStageAbort { .. }
         | ControlOp::BackupStageApply { .. }
         | ControlOp::BackupStagePoll { .. }
         | ControlOp::BackupStageReadArtifact { .. } => {

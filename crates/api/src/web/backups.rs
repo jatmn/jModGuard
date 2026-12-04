@@ -678,21 +678,70 @@ async fn run_export_job(
 
     // Pause writes while exporting so core, guild stores, and evidence are consistent,
     // without setting maintenance_active (ordinary dashboard read traffic stays open).
-    let paused_via_bot = if app.has_writer() {
-        app.commit_actor(
-            actor_i64,
-            ControlOp::BackupPauseWrites { for_restore: false },
+    // Require a confirmed pause before snapshotting.
+    let mut paused_via_bot = false;
+    let mut fenced_locally = false;
+    let pause_result: Result<(), String> = if app.has_writer() {
+        match app
+            .commit_actor(
+                actor_i64,
+                ControlOp::BackupPauseWrites { for_restore: false },
+            )
+            .await
+        {
+            Ok(ControlReply::Saved { .. }) => {
+                paused_via_bot = true;
+                Ok(())
+            }
+            Ok(ControlReply::Failed { message, .. }) => {
+                Err(format!("bot writer refused backup write pause: {message}"))
+            }
+            Ok(_) => Err("bot writer did not confirm backup write pause".to_owned()),
+            Err(error) => Err(format!("could not pause bot writes for export: {error:#}")),
+        }
+    } else if !app.db.is_read_only() {
+        match app.db.set_restore_fence(true).await {
+            Ok(()) => {
+                fenced_locally = true;
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "could not pause local writes for export: {error:#}"
+            )),
+        }
+    } else {
+        Err(
+            "read-only API requires an active bot writer link to pause writes for export"
+                .to_owned(),
         )
-        .await
-        .is_ok()
-    } else {
-        false
     };
-    let fenced_locally = if !paused_via_bot && !app.db.is_read_only() {
-        app.db.set_restore_fence(true).await.is_ok()
-    } else {
-        false
-    };
+
+    if let Err(pause_error) = pause_result {
+        let finished_at = chrono::Utc::now().timestamp();
+        write_audit(
+            &app,
+            actor,
+            BackupAuditInsert {
+                created_at: finished_at,
+                actor_user_id: actor_i64,
+                action: BackupAuditAction::ExportCreated,
+                core_schema_version: Some(db::CORE_SCHEMA_VERSION),
+                guild_schema_versions: BTreeMap::new(),
+                archive_checksum: None,
+                outcome: BackupAuditOutcome::Failed,
+                detail: Some(pause_error.clone()),
+            },
+        )
+        .await;
+        app.backups.update_job(&job_id, |job| {
+            job.state = "failed".to_owned();
+            job.phase = "failed".to_owned();
+            job.message = "Backup export aborted because writes could not be paused.".to_owned();
+            job.finished_at = Some(finished_at);
+            job.error = Some(pause_error);
+        });
+        return;
+    }
 
     app.backups.update_job(&job_id, |job| {
         job.phase = "exporting".to_owned();
@@ -710,18 +759,35 @@ async fn run_export_job(
     )
     .await;
 
-    // Always resume writes before finishing!
+    // Always resume writes before finishing and record/surface any resume failure.
+    let mut resume_warning: Option<String> = None;
     if paused_via_bot {
-        let _ = app
+        match app
             .commit_actor(
                 actor_i64,
                 ControlOp::BackupResumeWrites {
                     reload_after_restore: false,
                 },
             )
-            .await;
-    } else if fenced_locally {
-        let _ = app.db.set_restore_fence(false).await;
+            .await
+        {
+            Ok(ControlReply::Saved { .. }) => {}
+            Ok(ControlReply::Failed { message, .. }) => {
+                tracing::error!("bot writer failed to resume writes after export: {message}");
+                resume_warning = Some(format!("write resume failed: {message}"));
+            }
+            Ok(_) => {
+                tracing::error!("bot writer did not confirm write resume after export");
+                resume_warning = Some("write resume was not confirmed by bot writer".to_owned());
+            }
+            Err(error) => {
+                tracing::error!("failed to resume bot writes after export: {error:#}");
+                resume_warning = Some(format!("write resume error: {error:#}"));
+            }
+        }
+    } else if fenced_locally && let Err(error) = app.db.set_restore_fence(false).await {
+        tracing::error!("failed to clear local restore fence after export: {error:#}");
+        resume_warning = Some(format!("failed to clear restore fence: {error:#}"));
     }
 
     let finished_at = chrono::Utc::now().timestamp();
@@ -730,6 +796,22 @@ async fn run_export_job(
             let record = format_artifact_record(artifact_id, "export", &summary);
             app.backups
                 .register_artifact(record.clone(), ArtifactStorage::LocalFile(dest_path));
+            let detail = match &resume_warning {
+                Some(warn) => format!(
+                    "size={} bytes, encrypted={}, evidence_included={}, evidence_objects={} ({warn})",
+                    summary.archive_bytes,
+                    summary.encrypted,
+                    summary.evidence_included,
+                    summary.evidence_objects
+                ),
+                None => format!(
+                    "size={} bytes, encrypted={}, evidence_included={}, evidence_objects={}",
+                    summary.archive_bytes,
+                    summary.encrypted,
+                    summary.evidence_included,
+                    summary.evidence_objects
+                ),
+            };
             write_audit(
                 &app,
                 actor,
@@ -741,20 +823,21 @@ async fn run_export_job(
                     guild_schema_versions: summary.guild_schema_versions.clone(),
                     archive_checksum: Some(summary.archive_sha256.clone()),
                     outcome: BackupAuditOutcome::Success,
-                    detail: Some(format!(
-                        "size={} bytes, encrypted={}, evidence_included={}, evidence_objects={}",
-                        summary.archive_bytes,
-                        summary.encrypted,
-                        summary.evidence_included,
-                        summary.evidence_objects
-                    )),
+                    detail: Some(detail),
                 },
             )
             .await;
             app.backups.update_job(&job_id, |job| {
                 job.state = "succeeded".to_owned();
                 job.phase = "complete".to_owned();
-                job.message = "Backup archive is ready to download.".to_owned();
+                job.message = match &resume_warning {
+                    Some(warn) => {
+                        format!(
+                            "Backup archive is ready, but write resume reported an error: {warn}"
+                        )
+                    }
+                    None => "Backup archive is ready to download.".to_owned(),
+                };
                 job.finished_at = Some(finished_at);
                 job.artifact = Some(record);
             });
@@ -1526,15 +1609,33 @@ pub async fn restore_apply(
     Ok(Json(json!({ "job": initial })))
 }
 
+enum RestoreJobOutcome {
+    Succeeded {
+        pre_restore: Option<BackupArtifactRecord>,
+    },
+    RolledBack {
+        message: String,
+        pre_restore: Option<BackupArtifactRecord>,
+    },
+    RecoveryRequired {
+        message: String,
+        pre_restore: Option<BackupArtifactRecord>,
+    },
+    Unknown {
+        message: String,
+        pre_restore: Option<BackupArtifactRecord>,
+    },
+}
+
 async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged: StagedPreview) {
-    let _guard = ActiveJobGuard {
+    let mut guard = ActiveJobGuard {
         app: Arc::clone(&app),
         clear_maintenance: true,
     };
     let actor_i64 = i64::try_from(actor).unwrap_or(0);
     let started_at = chrono::Utc::now().timestamp();
 
-    let result = if app.db.is_read_only() {
+    let outcome = if app.db.is_read_only() {
         run_restore_via_bot_writer(&app, &job_id, actor_i64, &staged).await
     } else {
         run_restore_directly(&app, &job_id, actor, started_at, &staged).await
@@ -1542,45 +1643,71 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
 
     let _ = std::fs::remove_file(&staged.path);
 
-    // Refresh API caches & read floors after restore before lifting maintenance!
-    app.tenant.clear_handle_cache().await;
-    let _ = app.poll_config_version().await;
-    app.backups.set_maintenance_active(false);
-
     let finished_at = chrono::Utc::now().timestamp();
-    match result {
-        Ok(pre_artifact) => {
+    match outcome {
+        RestoreJobOutcome::Succeeded { pre_restore } => {
+            // Refresh API caches & read floors after confirmed success before lifting maintenance.
+            app.tenant.clear_handle_cache().await;
+            let _ = app.poll_config_version().await;
+            app.backups.set_maintenance_active(false);
             app.backups.update_job(&job_id, |job| {
                 job.state = "succeeded".to_owned();
                 job.phase = "complete".to_owned();
                 job.message = "Database restore and post-restore bootstrap completed successfully."
                     .to_owned();
                 job.finished_at = Some(finished_at);
-                job.pre_restore_artifact = pre_artifact;
+                job.pre_restore_artifact = pre_restore;
             });
         }
-        Err(failure) => {
-            let (message, pre_artifact) = *failure;
+        RestoreJobOutcome::RolledBack {
+            message,
+            pre_restore,
+        } => {
+            app.tenant.clear_handle_cache().await;
+            let _ = app.poll_config_version().await;
+            app.backups.set_maintenance_active(false);
             app.backups.update_job(&job_id, |job| {
                 job.state = "failed".to_owned();
                 job.phase = "failed".to_owned();
-                job.message = "Database restore failed; live data was protected.".to_owned();
+                job.message = "Database restore failed; live data was verified intact.".to_owned();
                 job.finished_at = Some(finished_at);
                 job.error = Some(message);
-                job.pre_restore_artifact = pre_artifact;
+                job.pre_restore_artifact = pre_restore;
+            });
+        }
+        RestoreJobOutcome::RecoveryRequired {
+            message,
+            pre_restore,
+        } => {
+            // Keep API maintenance active so ordinary traffic remains 503 while
+            // the owner downloads the verified pre-restore backup for recovery.
+            guard.clear_maintenance = false;
+            app.backups.update_job(&job_id, |job| {
+                job.state = "recovery_required".to_owned();
+                job.phase = "recovery_required".to_owned();
+                job.message = "Restore and automatic rollback failed. Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
+                job.finished_at = Some(finished_at);
+                job.error = Some(message);
+                job.pre_restore_artifact = pre_restore;
+            });
+        }
+        RestoreJobOutcome::Unknown {
+            message,
+            pre_restore,
+        } => {
+            // Never clear maintenance while the bot writer's restore status is unconfirmed.
+            guard.clear_maintenance = false;
+            app.backups.update_job(&job_id, |job| {
+                job.state = "unknown".to_owned();
+                job.phase = "unknown".to_owned();
+                job.message = "Lost contact with bot writer during restore. Maintenance mode remains active until writer status is confirmed.".to_owned();
+                job.finished_at = Some(finished_at);
+                job.error = Some(message);
+                job.pre_restore_artifact = pre_restore;
             });
         }
     }
-
-    app.backups
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_job = None;
 }
-
-type RestoreRunResult =
-    Result<Option<BackupArtifactRecord>, Box<(String, Option<BackupArtifactRecord>)>>;
 
 async fn run_restore_directly(
     app: &Arc<ApiState>,
@@ -1588,19 +1715,21 @@ async fn run_restore_directly(
     actor: u64,
     started_at: i64,
     staged: &StagedPreview,
-) -> RestoreRunResult {
+) -> RestoreJobOutcome {
     let actor_i64 = i64::try_from(actor).unwrap_or(0);
     let pre_id = format!("pre-{:016x}", rand::random::<u64>());
     let pre_path = app.backups.root.join(format!("{pre_id}.jmgbak"));
 
     // Pause bot writer if connected, and arm durable restore_fence.
     let paused_bot = if app.has_writer() {
-        app.commit_actor(
-            actor_i64,
-            ControlOp::BackupPauseWrites { for_restore: true },
+        matches!(
+            app.commit_actor(
+                actor_i64,
+                ControlOp::BackupPauseWrites { for_restore: true }
+            )
+            .await,
+            Ok(ControlReply::Saved { .. })
         )
-        .await
-        .is_ok()
     } else {
         false
     };
@@ -1633,20 +1762,19 @@ async fn run_restore_directly(
     )
     .await;
 
-    let _ = app.db.set_restore_fence(false).await;
-    if paused_bot {
-        let _ = app
-            .commit_actor(
-                actor_i64,
-                ControlOp::BackupResumeWrites {
-                    reload_after_restore: true,
-                },
-            )
-            .await;
-    }
-
     match res {
         Ok(outcome) => {
+            let _ = app.db.set_restore_fence(false).await;
+            if paused_bot {
+                let _ = app
+                    .commit_actor(
+                        actor_i64,
+                        ControlOp::BackupResumeWrites {
+                            reload_after_restore: true,
+                        },
+                    )
+                    .await;
+            }
             let pre_record =
                 format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
             app.backups
@@ -1685,55 +1813,57 @@ async fn run_restore_directly(
                 },
             )
             .await;
-            Ok(Some(pre_record))
+            RestoreJobOutcome::Succeeded {
+                pre_restore: Some(pre_record),
+            }
         }
         Err(error) => {
-            let msg = format!("{error:#}");
-            let pre_record = if pre_path.exists() {
-                if let Ok((sha, bytes)) = sha256_file_hex(&pre_path) {
-                    let rec = BackupArtifactRecord {
-                        id: pre_id,
-                        kind: "pre_restore".to_owned(),
-                        filename: format!(
-                            "jmodguard-pre-restore-{}-{}.jmgbak",
-                            started_at,
-                            sha.get(..12).unwrap_or(&sha)
-                        ),
-                        created_at: chrono::Utc::now().to_rfc3339(),
-                        created_at_unix: started_at,
-                        archive_bytes: bytes,
-                        archive_sha256: sha,
-                        encrypted: false,
-                        core_schema_version: db::CORE_SCHEMA_VERSION,
-                        guild_schema_versions: BTreeMap::new(),
-                        evidence_included: true,
-                        evidence_objects: 0,
-                    };
-                    app.backups
-                        .register_artifact(rec.clone(), ArtifactStorage::LocalFile(pre_path));
-                    Some(rec)
-                } else {
-                    None
+            let msg = error.to_string();
+            let recovery_required = error.requires_manual_recovery();
+            let pre_record = error.pre_restore_backup().map(|summary| {
+                let rec = format_artifact_record(pre_id, "pre_restore", summary);
+                app.backups
+                    .register_artifact(rec.clone(), ArtifactStorage::LocalFile(pre_path));
+                rec
+            });
+            if recovery_required {
+                let _ = app.db.set_restore_fence(true).await;
+                RestoreJobOutcome::RecoveryRequired {
+                    message: msg,
+                    pre_restore: pre_record,
                 }
             } else {
-                None
-            };
-            write_audit(
-                app,
-                actor,
-                BackupAuditInsert {
-                    created_at: chrono::Utc::now().timestamp(),
-                    actor_user_id: actor_i64,
-                    action: BackupAuditAction::RestoreFailed,
-                    core_schema_version: Some(db::CORE_SCHEMA_VERSION),
-                    guild_schema_versions: BTreeMap::new(),
-                    archive_checksum: Some(staged.archive_sha256.clone()),
-                    outcome: BackupAuditOutcome::Failed,
-                    detail: Some(msg.clone()),
-                },
-            )
-            .await;
-            Err(Box::new((msg, pre_record)))
+                let _ = app.db.set_restore_fence(false).await;
+                if paused_bot {
+                    let _ = app
+                        .commit_actor(
+                            actor_i64,
+                            ControlOp::BackupResumeWrites {
+                                reload_after_restore: true,
+                            },
+                        )
+                        .await;
+                }
+                write_audit(
+                    app,
+                    actor,
+                    BackupAuditInsert {
+                        created_at: chrono::Utc::now().timestamp(),
+                        actor_user_id: actor_i64,
+                        action: BackupAuditAction::RestoreFailed,
+                        core_schema_version: Some(db::CORE_SCHEMA_VERSION),
+                        guild_schema_versions: BTreeMap::new(),
+                        archive_checksum: Some(staged.archive_sha256.clone()),
+                        outcome: BackupAuditOutcome::Failed,
+                        detail: Some(msg.clone()),
+                    },
+                )
+                .await;
+                RestoreJobOutcome::RolledBack {
+                    message: msg,
+                    pre_restore: pre_record,
+                }
+            }
         }
     }
 }
@@ -1743,7 +1873,7 @@ async fn run_restore_via_bot_writer(
     job_id: &str,
     actor_i64: i64,
     staged: &StagedPreview,
-) -> RestoreRunResult {
+) -> RestoreJobOutcome {
     let session_id = format!("stg-{:016x}", rand::random::<u64>());
     app.backups.update_job(job_id, |job| {
         job.phase = "staging_to_bot".to_owned();
@@ -1760,20 +1890,39 @@ async fn run_restore_via_bot_writer(
         )
         .await
     {
-        return Err(Box::new((
-            format!("failed to start bot restore staging: {err:#}"),
-            None,
-        )));
+        return RestoreJobOutcome::RolledBack {
+            message: format!("failed to start bot restore staging: {err:#}"),
+            pre_restore: None,
+        };
     }
 
-    let mut file = File::open(&staged.path)
-        .map_err(|e| Box::new((format!("failed reading staged archive: {e}"), None)))?;
+    let mut file = match File::open(&staged.path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = app
+                .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
+                .await;
+            return RestoreJobOutcome::RolledBack {
+                message: format!("failed reading staged archive: {e}"),
+                pre_restore: None,
+            };
+        }
+    };
     let mut offset = 0u64;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| Box::new((format!("failed reading staged archive: {e}"), None)))?;
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = app
+                    .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
+                    .await;
+                return RestoreJobOutcome::RolledBack {
+                    message: format!("failed reading staged archive: {e}"),
+                    pre_restore: None,
+                };
+            }
+        };
         if n == 0 {
             break;
         }
@@ -1789,10 +1938,13 @@ async fn run_restore_via_bot_writer(
             )
             .await
         {
-            return Err(Box::new((
-                format!("failed streaming backup chunk to bot: {err:#}"),
-                None,
-            )));
+            let _ = app
+                .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
+                .await;
+            return RestoreJobOutcome::RolledBack {
+                message: format!("failed streaming backup chunk to bot: {err:#}"),
+                pre_restore: None,
+            };
         }
         offset = offset.saturating_add(n as u64);
     }
@@ -1801,33 +1953,39 @@ async fn run_restore_via_bot_writer(
         .password
         .as_deref()
         .map(|p| base64_encode(p.as_bytes()));
-    let (_, apply_body) = app
+    let apply_reply = app
         .commit_json_actor(
             actor_i64,
             ControlOp::BackupStageApply {
-                session_id,
+                session_id: session_id.clone(),
                 password_b64,
                 actor_user_id: actor_i64,
             },
         )
-        .await
-        .map_err(|e| {
-            Box::new((
-                format!("failed starting restore on bot writer: {e:#}"),
-                None,
-            ))
-        })?;
-    let bot_job_id = apply_body["job_id"]
-        .as_str()
-        .ok_or_else(|| {
-            Box::new((
-                "bot writer did not return a restore job id".to_owned(),
-                None,
-            ))
-        })?
-        .to_owned();
+        .await;
+    let (_, apply_body) = match apply_reply {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = app
+                .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
+                .await;
+            return RestoreJobOutcome::RolledBack {
+                message: format!("failed starting restore on bot writer: {e:#}"),
+                pre_restore: None,
+            };
+        }
+    };
+    let Some(bot_job_id) = apply_body["job_id"].as_str().map(str::to_owned) else {
+        return RestoreJobOutcome::Unknown {
+            message: "bot writer did not return a restore job id".to_owned(),
+            pre_restore: None,
+        };
+    };
 
-    // Poll bot writer job until terminal state.
+    // Poll bot writer job until confirmed terminal state. Retry transient poll
+    // failures rather than lifting maintenance while the bot is still applying.
+    let mut consecutive_poll_errors = 0u32;
+    const MAX_POLL_ERRORS: u32 = 20;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let (_, poll) = match app
@@ -1839,12 +1997,19 @@ async fn run_restore_via_bot_writer(
             )
             .await
         {
-            Ok(res) => res,
+            Ok(res) => {
+                consecutive_poll_errors = 0;
+                res
+            }
             Err(err) => {
-                return Err(Box::new((
-                    format!("lost contact with bot restore job: {err:#}"),
-                    None,
-                )));
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= MAX_POLL_ERRORS {
+                    return RestoreJobOutcome::Unknown {
+                        message: format!("lost contact with bot restore job: {err:#}"),
+                        pre_restore: None,
+                    };
+                }
+                continue;
             }
         };
         let state = poll["state"].as_str().unwrap_or("running");
@@ -1855,7 +2020,7 @@ async fn run_restore_via_bot_writer(
             job.message = message.to_owned();
         });
 
-        if state == "succeeded" || state == "failed" {
+        if matches!(state, "succeeded" | "failed" | "recovery_required") {
             let pre_record = poll["pre_restore_artifact_id"]
                 .as_str()
                 .and_then(|bot_art_id| {
@@ -1871,14 +2036,23 @@ async fn run_restore_via_bot_writer(
                     );
                     Some(rec)
                 });
-            if state == "succeeded" {
-                return Ok(pre_record);
-            }
             let err_msg = poll["error"]
                 .as_str()
                 .unwrap_or("bot restore failed")
                 .to_owned();
-            return Err(Box::new((err_msg, pre_record)));
+            return match state {
+                "succeeded" => RestoreJobOutcome::Succeeded {
+                    pre_restore: pre_record,
+                },
+                "recovery_required" => RestoreJobOutcome::RecoveryRequired {
+                    message: err_msg,
+                    pre_restore: pre_record,
+                },
+                _ => RestoreJobOutcome::RolledBack {
+                    message: err_msg,
+                    pre_restore: pre_record,
+                },
+            };
         }
     }
 }

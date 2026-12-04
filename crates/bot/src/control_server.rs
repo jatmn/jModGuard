@@ -211,7 +211,10 @@ fn spawn_listener(
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(QUEUE);
     let results: Results = Arc::new(Mutex::new(HashMap::new()));
-    let backup_state = Arc::new(crate::backup_control::BotBackupState::default());
+    let backup_state = Arc::new(crate::backup_control::BotBackupState::for_deployment(
+        &app.cfg.db.path,
+        &app.cfg.log.directory,
+    ));
     let worker = Arc::clone(&app);
     let worker_results = Arc::clone(&results);
     let worker_backup = Arc::clone(&backup_state);

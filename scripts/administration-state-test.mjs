@@ -1175,6 +1175,64 @@ test("owner Database backups tab creates exports, previews restore with typed co
   assert.deepEqual(JSON.parse(applyCall.body), { preview_id: "prev-1", confirmation: "RESTORE BBBBBBBB" });
 });
 
+test("reloading Administration during restore maintenance establishes owner access via backups endpoint and downloads via native POST form", async () => {
+  const submittedForms = [];
+  const view = page(async (url) => {
+    if (url === "/api/updates") {
+      return response({ error: "maintenance in progress: database restore is running", code: "restore_maintenance" }, 503);
+    }
+    if (url === "/api/owner/backups") {
+      return response({
+        deployment: {
+          core_schema_family: "jmodguard-core-1",
+          core_schema_version: 36,
+          guild_schema_family: "jmodguard-guild-1",
+          guild_schema_version: 25,
+          remote_database: false,
+          evidence_backend: "local",
+          evidence_enabled: true,
+          configured_stores: [],
+          size_cap_bytes: 2 * 1024 * 1024 * 1024,
+          maintenance_active: true,
+        },
+        active_job: { id: "restore-live-1", kind: "restore", state: "running", phase: "applying_databases", message: "Restoring databases..." },
+        jobs: [],
+        artifacts: [{
+          id: "pre-1",
+          kind: "pre_restore",
+          filename: "jmodguard-pre-restore-1.jmgbak",
+          created_at: "2026-12-03T10:00:00Z",
+          created_at_unix: NOW_SECONDS - 10,
+          archive_bytes: 4096,
+          archive_sha256: "a".repeat(64),
+          encrypted: false,
+          core_schema_version: 36,
+          guild_schema_versions: {},
+          evidence_included: true,
+          evidence_objects: 0,
+        }],
+        audit: [],
+      });
+    }
+    return response({});
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.elements.get("admin-title").textContent, "Database backups");
+  assert.ok(view.elements.get("backups"), "Backups view must open during maintenance reload");
+  assert.match(textOf(view.elements.get("backup-status")), /Restoring databases/);
+
+  // Clicking Download submits a native POST form without fetching into a Blob.
+  const win = view.elements.get("content").ownerDocument.defaultView;
+  win.HTMLFormElement.prototype.submit = function submit() {
+    submittedForms.push({ method: this.method.toUpperCase(), action: this.action });
+  };
+  const dlBtn = find(view.elements.get("backup-artifacts"), el => el.getAttribute?.("data-download-id") === "pre-1");
+  assert.ok(dlBtn);
+  await fire(dlBtn, "click");
+  assert.deepEqual(submittedForms, [{ method: "POST", action: "https://ui.example.test/api/owner/backups/pre-1/download" }]);
+});
+
 // #588: the Administration page controls draw the shared SVG icon set.
 test("Administration page controls show colored SVG icons, never glyphs", async () => {
   const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record()])));

@@ -5,7 +5,7 @@ use crate::state::BotState;
 use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
     ExportArtifactSummary, RestorePhase, apply_restore_to_deployment, base64_decode, base64_encode,
-    deployment_archive_size_cap,
+    deployment_archive_size_cap, persistent_recovery_dir,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -13,11 +13,12 @@ use jmodguard::db::{
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_STAGED_SESSIONS: usize = 4;
+const STAGED_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_ARTIFACTS: usize = 6;
 const MAX_READ_CHUNK: usize = 96 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,6 +27,7 @@ struct StagedSession {
     path: PathBuf,
     total_bytes: u64,
     received_bytes: u64,
+    last_activity: Instant,
 }
 
 #[derive(Clone)]
@@ -47,39 +49,55 @@ struct StoredArtifact {
 }
 
 pub struct BotBackupState {
-    root: PathBuf,
+    staging_root: PathBuf,
+    recovery_root: PathBuf,
     staged: Mutex<HashMap<String, StagedSession>>,
     jobs: Mutex<HashMap<String, BotRestoreJob>>,
     active_restore: Mutex<Option<String>>,
     artifacts: Mutex<HashMap<String, StoredArtifact>>,
 }
 
-impl Default for BotBackupState {
-    fn default() -> Self {
-        let root = std::env::temp_dir().join(format!(
+impl BotBackupState {
+    pub fn for_deployment(db_path: &Path, log_dir: &Path) -> Self {
+        let staging_root = std::env::temp_dir().join(format!(
             "jmodguard-bot-backups-{}-{:016x}",
             std::process::id(),
             rand::random::<u64>()
         ));
-        let _ = std::fs::create_dir_all(&root);
+        let _ = std::fs::create_dir_all(&staging_root);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o700));
         }
+        let recovery_root = persistent_recovery_dir(db_path, log_dir);
         Self {
-            root,
+            staging_root,
+            recovery_root,
             staged: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             active_restore: Mutex::new(None),
             artifacts: Mutex::new(HashMap::new()),
         }
     }
+
+    fn register_artifact(&self, artifact_id: String, path: PathBuf, size: u64) {
+        let mut artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        while artifacts.len() >= MAX_ARTIFACTS {
+            if let Some(key) = artifacts.keys().next().cloned()
+                && let Some(old) = artifacts.remove(&key)
+            {
+                let _ = std::fs::remove_file(&old.path);
+            }
+        }
+        artifacts.insert(artifact_id, StoredArtifact { path, size });
+    }
 }
 
 impl Drop for BotBackupState {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        // Clean up ephemeral staging uploads; keep persistent recovery_root intact across restarts.
+        let _ = std::fs::remove_dir_all(&self.staging_root);
     }
 }
 
@@ -91,6 +109,7 @@ pub fn is_backup_control_op(op: &ControlOp) -> bool {
             | ControlOp::BackupResumeWrites { .. }
             | ControlOp::BackupStageBegin { .. }
             | ControlOp::BackupStageChunk { .. }
+            | ControlOp::BackupStageAbort { .. }
             | ControlOp::BackupStageApply { .. }
             | ControlOp::BackupStagePoll { .. }
             | ControlOp::BackupStageReadArtifact { .. }
@@ -109,6 +128,49 @@ async fn drain_bot_inflight(app: &BotState) {
     let deadline = Instant::now() + DRAIN_TIMEOUT;
     while app.activation.moderation_depth() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn prune_expired_staged(staged: &mut HashMap<String, StagedSession>, now: Instant) {
+    let expired: Vec<String> = staged
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.last_activity) >= STAGED_SESSION_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired {
+        if let Some(old) = staged.remove(&key) {
+            let _ = std::fs::remove_file(old.path);
+        }
+    }
+}
+
+async fn confirm_writer_lease_after_resume(app: &BotState) {
+    if app.db.leased_generation().is_some() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        match db::renew_active_bot(
+            &app.db,
+            app.activation.instance(),
+            now_ms,
+            deadline,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        {
+            Ok(true) => app.activation.refresh_authority_after_backup(),
+            Ok(false) => {
+                tracing::error!(
+                    "active-bot lease verification returned false after backup maintenance"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "active-bot lease verification failed after backup maintenance: {error:#}"
+                );
+            }
+        }
+    } else {
+        app.activation.refresh_authority_after_backup();
     }
 }
 
@@ -144,13 +206,17 @@ pub async fn handle_backup_control(
         ControlOp::BackupResumeWrites {
             reload_after_restore,
         } => {
-            let _ = app.db.set_restore_fence(false).await;
+            app.db
+                .set_restore_fence(false)
+                .await
+                .context("failed to clear core restore_fence on resume")?;
             if reload_after_restore {
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
                 jmodguard::set_process_ready(true);
             }
+            confirm_writer_lease_after_resume(app).await;
             app.activation.set_backup_paused(false);
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "paused": false }),
@@ -166,12 +232,16 @@ pub async fn handle_backup_control(
                 total_bytes > 0 && total_bytes <= cap,
                 "staged backup exceeds deployment size cap"
             );
+            let now = Instant::now();
             let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired_staged(&mut staged, now);
             ensure!(
                 staged.len() < MAX_STAGED_SESSIONS || staged.contains_key(&session_id),
                 "too many staged backup uploads"
             );
-            let path = state.root.join(format!("stage-{session_id}.jmgbak"));
+            let path = state
+                .staging_root
+                .join(format!("stage-{session_id}.jmgbak"));
             let mut opts = OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -186,6 +256,7 @@ pub async fn handle_backup_control(
                     path,
                     total_bytes,
                     received_bytes: 0,
+                    last_activity: now,
                 },
             );
             Ok(ControlReply::Saved {
@@ -212,8 +283,19 @@ pub async fn handle_backup_control(
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(&bytes)?;
             entry.received_bytes = entry.received_bytes.saturating_add(bytes.len() as u64);
+            entry.last_activity = Instant::now();
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "received_bytes": entry.received_bytes }),
+            })
+        }
+        ControlOp::BackupStageAbort { session_id } => {
+            ensure!(valid_id(&session_id), "invalid backup staging session id");
+            let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = staged.remove(&session_id) {
+                let _ = std::fs::remove_file(entry.path);
+            }
+            Ok(ControlReply::Saved {
+                body: serde_json::json!({ "aborted": true }),
             })
         }
         ControlOp::BackupStageApply {
@@ -342,12 +424,16 @@ pub async fn handle_backup_control(
 struct BotMaintenanceGuard {
     app: Arc<BotState>,
     state: Arc<BotBackupState>,
+    keep_maintenance: bool,
 }
 
 impl Drop for BotMaintenanceGuard {
     fn drop(&mut self) {
-        jmodguard::set_process_ready(true);
-        self.app.activation.set_backup_paused(false);
+        self.app.activation.set_backup_replay_active(false);
+        if !self.keep_maintenance {
+            jmodguard::set_process_ready(true);
+            self.app.activation.set_backup_paused(false);
+        }
         *self
             .state
             .active_restore
@@ -364,12 +450,13 @@ async fn run_bot_restore_job(
     password: Option<String>,
     actor_user_id: i64,
 ) {
-    let _guard = BotMaintenanceGuard {
+    let mut guard = BotMaintenanceGuard {
         app: Arc::clone(&app),
         state: Arc::clone(&state),
+        keep_maintenance: false,
     };
     let artifact_id = format!("pre-restore-{:016x}", rand::random::<u64>());
-    let pre_restore_path = state.root.join(format!("{artifact_id}.jmgbak"));
+    let pre_restore_path = state.recovery_root.join(format!("{artifact_id}.jmgbak"));
     let started_at = chrono::Utc::now().timestamp();
 
     // Enter maintenance: pause bot writes, drain moderation, mark process unready, arm restore_fence.
@@ -390,6 +477,16 @@ async fn run_bot_restore_job(
             .retention_days
             .unwrap_or_else(|| jmodguard::types::GuildSettings::default().retention_days),
         |phase, msg| {
+            // Mark replay active during destructive database mutation/rollback so the
+            // 5-second lease renewal loop never fails while `meta` is replaced.
+            let in_replay = matches!(
+                phase,
+                RestorePhase::ApplyingDatabases
+                    | RestorePhase::ApplyingEvidence
+                    | RestorePhase::Bootstrapping
+                    | RestorePhase::RollingBack
+            );
+            app.activation.set_backup_replay_active(in_replay);
             let phase_str = match phase {
                 RestorePhase::Validating => "validating",
                 RestorePhase::PreRestoreBackup => "pre_restore_backup",
@@ -408,37 +505,22 @@ async fn run_bot_restore_job(
     )
     .await;
 
+    app.activation.set_backup_replay_active(false);
     let _ = std::fs::remove_file(&staged_path);
-
-    // Ensure restore_fence is cleared and bot state is refreshed before resuming!
-    let _ = app.db.set_restore_fence(false).await;
-    app.tenant.clear_handle_cache().await;
-    let _ = app.tenant.raise_held_writer_epoch().await;
-    app.invalidate_configs();
-    jmodguard::set_process_ready(true);
-    app.activation.set_backup_paused(false);
 
     match result {
         Ok(outcome) => {
-            // Register verified pre-restore backup for owner download.
-            {
-                let mut artifacts = state.artifacts.lock().unwrap_or_else(|e| e.into_inner());
-                while artifacts.len() >= MAX_ARTIFACTS {
-                    if let Some(key) = artifacts.keys().next().cloned()
-                        && let Some(old) = artifacts.remove(&key)
-                    {
-                        let _ = std::fs::remove_file(&old.path);
-                    }
-                }
-                artifacts.insert(
-                    artifact_id.clone(),
-                    StoredArtifact {
-                        path: pre_restore_path,
-                        size: outcome.pre_restore_backup.archive_bytes,
-                    },
-                );
-            }
-            // Record durable restore_started + restore_succeeded audit entries in the restored DB.
+            let _ = app.db.set_restore_fence(false).await;
+            app.tenant.clear_handle_cache().await;
+            let _ = app.tenant.raise_held_writer_epoch().await;
+            app.invalidate_configs();
+            confirm_writer_lease_after_resume(&app).await;
+
+            state.register_artifact(
+                artifact_id.clone(),
+                pre_restore_path,
+                outcome.pre_restore_backup.archive_bytes,
+            );
             let _ = db::record_backup_audit(
                 &app.db,
                 BackupAuditInsert {
@@ -483,51 +565,65 @@ async fn run_bot_restore_job(
             }
         }
         Err(error) => {
-            let msg = format!("{error:#}");
-            let pre_exists = pre_restore_path.exists();
-            let pre_id = if pre_exists {
-                let size = std::fs::metadata(&pre_restore_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let mut artifacts = state.artifacts.lock().unwrap_or_else(|e| e.into_inner());
-                artifacts.insert(
+            let msg = error.to_string();
+            let recovery_required = error.requires_manual_recovery();
+            let pre_summary = error.pre_restore_backup().cloned();
+            let pre_id = pre_summary.as_ref().map(|summary| {
+                state.register_artifact(
                     artifact_id.clone(),
-                    StoredArtifact {
-                        path: pre_restore_path,
-                        size,
-                    },
+                    pre_restore_path.clone(),
+                    summary.archive_bytes,
                 );
-                Some(artifact_id)
+                artifact_id.clone()
+            });
+
+            if recovery_required {
+                // Keep bot in maintenance / unready / restore_fence armed!
+                guard.keep_maintenance = true;
+                let _ = app.db.set_restore_fence(true).await;
+                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = jobs.get_mut(&job_id) {
+                    job.state = "recovery_required".to_owned();
+                    job.phase = "recovery_required".to_owned();
+                    job.message = "Restore and automatic rollback failed. Bot remains in maintenance mode; download the pre-restore backup for manual recovery.".to_owned();
+                    job.error = Some(msg);
+                    job.pre_restore_artifact_id = pre_id;
+                    job.pre_restore_summary = pre_summary;
+                }
             } else {
-                None
-            };
-            let _ = db::record_backup_audit(
-                &app.db,
-                BackupAuditInsert {
-                    created_at: chrono::Utc::now().timestamp(),
-                    actor_user_id,
-                    action: BackupAuditAction::RestoreFailed,
-                    core_schema_version: Some(db::CORE_SCHEMA_VERSION),
-                    guild_schema_versions: BTreeMap::new(),
-                    archive_checksum: None,
-                    outcome: BackupAuditOutcome::Failed,
-                    detail: Some(msg.clone()),
-                },
-            )
-            .await;
-            let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = jobs.get_mut(&job_id) {
-                job.state = "failed".to_owned();
-                job.phase = "failed".to_owned();
-                job.message = "Restore failed; live database was protected.".to_owned();
-                job.error = Some(msg);
-                job.pre_restore_artifact_id = pre_id;
+                // Validation/pre-backup refused OR rollback confirmed live DB intact.
+                let _ = app.db.set_restore_fence(false).await;
+                app.tenant.clear_handle_cache().await;
+                let _ = app.tenant.raise_held_writer_epoch().await;
+                app.invalidate_configs();
+                confirm_writer_lease_after_resume(&app).await;
+
+                let _ = db::record_backup_audit(
+                    &app.db,
+                    BackupAuditInsert {
+                        created_at: chrono::Utc::now().timestamp(),
+                        actor_user_id,
+                        action: BackupAuditAction::RestoreFailed,
+                        core_schema_version: Some(db::CORE_SCHEMA_VERSION),
+                        guild_schema_versions: BTreeMap::new(),
+                        archive_checksum: None,
+                        outcome: BackupAuditOutcome::Failed,
+                        detail: Some(msg.clone()),
+                    },
+                )
+                .await;
+                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = jobs.get_mut(&job_id) {
+                    job.state = "failed".to_owned();
+                    job.phase = "failed".to_owned();
+                    job.message =
+                        "Restore failed; automatic rollback verified and live database was protected."
+                            .to_owned();
+                    job.error = Some(msg);
+                    job.pre_restore_artifact_id = pre_id;
+                    job.pre_restore_summary = pre_summary;
+                }
             }
         }
     }
-
-    *state
-        .active_restore
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
 }

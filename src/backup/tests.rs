@@ -903,8 +903,12 @@ async fn mid_apply_failure_rolls_back_and_leaves_live_db_and_evidence_untouched(
     .await
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("automatic rollback from pre-restore backup succeeded"),
-        "expected rollback confirmation, got: {err:#}"
+        matches!(err, RestoreApplyError::RolledBack { .. }),
+        "expected RolledBack error with verified pre-restore summary, got: {err}"
+    );
+    assert!(
+        err.pre_restore_backup().is_some(),
+        "failed apply must retain verified pre-restore summary"
     );
 
     // Live core row and live evidence bytes must be completely intact!
@@ -985,5 +989,251 @@ fn adaptive_error_classifier_handles_provider_limits() {
     assert_eq!(
         classify_adaptive_error(&anyhow::anyhow!("UNIQUE constraint failed: t.id")),
         None
+    );
+}
+
+#[tokio::test]
+async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_evidence() {
+    let dir = TempFixtureDir::new("audit-and-orphan-ev");
+    let (core, tenant) = open_fixture_deployment(&dir, true);
+
+    // Export an earlier baseline archive with zero evidence and no preview audit row yet.
+    let older_archive = dir.join("older.jmgbak");
+    export_deployment_to_file(&core, &tenant, &older_archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    // Capture new live-only evidence and write a restore_previewed audit row AFTER the backup.
+    let enrollment = crate::db::enroll_guild(&core, 919, 1_733_220_000_000)
+        .await
+        .unwrap()
+        .expect("enrolled");
+    let scope = tenant.activate(enrollment.clone()).await.unwrap().unwrap();
+    let RecordCase::Created(case_id) = tenant
+        .record_selected_case(enrollment.clone(), sample_case(55, "live only"))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Created case");
+    };
+    let live_only_bytes = b"live-only-evidence-must-be-cleaned-up".to_vec();
+    let src = dir.join("live-only.bin");
+    std::fs::write(&src, &live_only_bytes).unwrap();
+    let origin = EvidenceOrigin {
+        channel_id: 501,
+        message_id: 502,
+        attachment_id: 503,
+    };
+    let ev_id = crate::tenant::attachment_evidence_id(&origin).unwrap();
+    tenant
+        .capture_selected_attachment(
+            enrollment.clone(),
+            case_id.clone(),
+            origin,
+            live_only_bytes.len() as u64,
+            src,
+        )
+        .await
+        .unwrap();
+    let live_only_key = format!(
+        "evidence/{}/{}/{}/{}",
+        scope.guild_id(),
+        scope.enrollment().id,
+        case_id.as_str(),
+        ev_id.as_str()
+    );
+    crate::db::record_backup_audit(
+        &core,
+        crate::db::BackupAuditInsert {
+            created_at: 1_733_220_500,
+            actor_user_id: 42,
+            action: crate::db::BackupAuditAction::RestorePreviewed,
+            core_schema_version: Some(CORE_SCHEMA_VERSION),
+            guild_schema_versions: BTreeMap::new(),
+            archive_checksum: Some("a".repeat(64)),
+            outcome: crate::db::BackupAuditOutcome::Success,
+            detail: Some("preview must survive restore".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Restore the older archive.
+    let pre_path = dir.join("pre-orphan.jmgbak");
+    let outcome = apply_restore_to_deployment(
+        &core,
+        &tenant,
+        &older_archive,
+        &pre_path,
+        None,
+        "!",
+        30,
+        |_, _| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.pre_restore_backup.evidence_objects, 1,
+        "pre-restore backup retains live-only evidence for undo"
+    );
+
+    // Orphaned live-only evidence object must be deleted from private storage.
+    assert!(
+        tenant
+            .read_evidence_for_backup(
+                &live_only_key,
+                live_only_bytes.len() as u64,
+                &sha256_hex(&live_only_bytes),
+            )
+            .await
+            .is_err(),
+        "live-only evidence orphaned by older restore must be removed"
+    );
+
+    // Preserved restore_previewed audit row must still be present in backup_audit_log!
+    let audit = crate::db::list_backup_audit(&core, 20).await.unwrap();
+    assert!(
+        audit.iter().any(|e| {
+            e.action == crate::db::BackupAuditAction::RestorePreviewed
+                && e.detail.as_deref() == Some("preview must survive restore")
+        }),
+        "backup_audit_log history must survive restore: {audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply() {
+    let dir = TempFixtureDir::new("startup-recovery");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    {
+        let conn = core.raw_database().connect().unwrap();
+        conn.execute(
+            "INSERT INTO events (guild_id, event_type, data, created_at)
+             VALUES (4242, 'warn', '{\"survive\":\"crash\"}', '2026-12-03 10:00:00')",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Persist a verified pre-restore snapshot and durable pending-restore journal.
+    let recovery_dir = persistent_recovery_dir(core.path(), &dir.path);
+    let pre_path = recovery_dir.join("pre-restore-crash.jmgbak");
+    let pre = export_deployment_to_file(&core, &tenant, &pre_path, ExportOptions::default())
+        .await
+        .unwrap();
+    let journal = PendingRestoreJournal {
+        id: "crash-test-1".to_owned(),
+        started_at: 1_733_220_000,
+        pre_restore_path: pre_path.clone(),
+        pre_restore_sha256: pre.archive_sha256,
+        status: "applying".to_owned(),
+    };
+    std::fs::write(
+        recovery_dir.join("pending-restore.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+
+    // Simulate a crash mid-replay after dropping `meta` and `events`!
+    {
+        let conn = core.raw_database().connect().unwrap();
+        conn.execute("DROP TABLE meta", ()).await.unwrap();
+        conn.execute("DROP TABLE events", ()).await.unwrap();
+    }
+    let core_path = core.path().to_path_buf();
+    drop(tenant);
+    drop(core);
+
+    // Production startup recovery hook runs before Db::open_with and restores cleanly!
+    let db_cfg = DbConfig {
+        path: core_path.clone(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 4,
+    };
+    let recovered = recover_interrupted_restore_before_open(
+        &db_cfg,
+        &GuildStoresConfig::default(),
+        &recovery_dir,
+    )
+    .await
+    .unwrap();
+    assert!(recovered);
+    assert!(!recovery_dir.join("pending-restore.json").exists());
+
+    // Normal Db::open succeeds and original data is intact!
+    let reopened = Db::open(&core_path, 4).unwrap();
+    let restored_data: String = reopened
+        .with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let v: String =
+                tx.query_row("SELECT data FROM events WHERE guild_id = 4242", (), |r| {
+                    Ok(r.get(0)?)
+                })?;
+            tx.finish_read()?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored_data, r#"{"survive":"crash"}"#);
+}
+
+#[tokio::test]
+async fn preview_refuses_mismatched_evidence_storage_identity() {
+    let dir1 = TempFixtureDir::new("ev-id-src");
+    let (core1, tenant1) = open_fixture_deployment(&dir1, true);
+    let enrollment = crate::db::enroll_guild(&core1, 616, 1_733_220_000_000)
+        .await
+        .unwrap()
+        .expect("enrolled");
+    let _ = tenant1.activate(enrollment.clone()).await.unwrap().unwrap();
+    let RecordCase::Created(case_id) = tenant1
+        .record_selected_case(enrollment.clone(), sample_case(77, "ev-id"))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Created case");
+    };
+    let src_file = dir1.join("a.bin");
+    std::fs::write(&src_file, b"payload").unwrap();
+    tenant1
+        .capture_selected_attachment(
+            enrollment,
+            case_id,
+            EvidenceOrigin {
+                channel_id: 1,
+                message_id: 2,
+                attachment_id: 3,
+            },
+            7,
+            src_file,
+        )
+        .await
+        .unwrap();
+    let archive = dir1.join("with-ev.jmgbak");
+    export_deployment_to_file(&core1, &tenant1, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    // Open a second deployment with a distinct local evidence storage_id.
+    let dir2 = TempFixtureDir::new("ev-id-dst");
+    let (core2, tenant2) = open_fixture_deployment(&dir2, true);
+    assert_ne!(
+        tenant1.backup_evidence_storage_id(),
+        tenant2.backup_evidence_storage_id()
+    );
+    let preview = preview_restore_archive(&core2, &tenant2, &archive, None)
+        .await
+        .unwrap();
+    assert!(!preview.compatible);
+    assert!(
+        preview
+            .refusal_reason
+            .as_deref()
+            .unwrap()
+            .contains("evidence storage identity")
     );
 }

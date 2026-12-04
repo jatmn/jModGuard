@@ -13,8 +13,10 @@ pub use crypto::{
     base64_decode, base64_encode, peek_archive_encryption, sha256_file_hex, sha256_hex,
 };
 pub use engine::{
-    ExportOptions, RestoreApplyOutcome, RestorePhase, VerifiedArchive, apply_restore_to_deployment,
-    confirmation_phrase_for_checksum, export_deployment_to_file, preview_restore_archive,
+    ExportOptions, PendingRestoreJournal, RestoreApplyError, RestoreApplyOutcome, RestorePhase,
+    VerifiedArchive, apply_restore_to_deployment, confirmation_phrase_for_checksum,
+    export_deployment_to_file, persistent_recovery_dir, preview_restore_archive,
+    recover_interrupted_restore_before_open, recover_interrupted_restore_on_startup,
     verify_archive_file,
 };
 pub use format::{

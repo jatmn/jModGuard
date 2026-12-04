@@ -94,32 +94,18 @@ function scheduleBackupPoll(jobId) {
   }, 500);
 }
 
-async function downloadBackupArtifact(artifact) {
-  const headers = {};
-  if (previewToken) headers["x-jmodguard-preview"] = previewToken;
-  const response = await fetch(apiBase() + `/api/owner/backups/${encodeURIComponent(artifact.id)}/download`, {
-    method: "POST",
-    credentials: "include",
-    cache: "no-store",
-    headers,
-  });
-  if (!response.ok) {
-    const value = await response.json().catch(() => ({}));
-    throw new Error(value.error || `Download failed (${response.status})`);
-  }
-  const blob = typeof response.blob === "function" ? await response.blob() : new window.Blob([await response.arrayBuffer()]);
-  if (window.URL && typeof window.URL.createObjectURL === "function") {
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = artifact.filename || "jmodguard-backup.jmgbak";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
-  }
-  backupNotice(`Downloaded ${artifact.filename}.`, "good");
-  await refreshBackups();
+function downloadBackupArtifact(artifact) {
+  // Submit a native POST form so the browser sends Cookie + Origin headers and
+  // streams multi-GB Content-Disposition: attachment responses directly to disk
+  // without buffering the archive into JS Blob/ArrayBuffer memory.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = apiBase() + `/api/owner/backups/${encodeURIComponent(artifact.id)}/download`;
+  form.style.display = "none";
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+  backupNotice(`Download started for ${artifact.filename}.`, "good");
 }
 
 async function uploadBackupForPreview(file) {
@@ -326,7 +312,9 @@ function BackupsSection({ display }) {
                     type: "button",
                     size: "sm", variant: "default",
                     "data-download-id": art.id,
-                    onClick: () => downloadBackupArtifact(art).catch(err => backupNotice(`Download failed: ${err.message}`, "bad")),
+                    onClick: () => {
+                      try { downloadBackupArtifact(art); } catch (err) { backupNotice(`Download failed: ${err.message}`, "bad"); }
+                    },
                   }, "Download"))))))))),
 
     h(Paper, { component: "section", id: "backup-restore-card", withBorder: true, className: "sf-card administration-card" },
@@ -531,7 +519,12 @@ async function request(path, body) {
     ui.set({ access: "denied", freshness: "stale", signIn: "optional", snapshot: null });
     clearTimeout(refreshTimer);
   }
-  if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    const err = new Error(value.error || `Request failed (${response.status})`);
+    err.status = response.status;
+    err.code = value.code;
+    throw err;
+  }
   rateLimitUntil = 0;
   return value;
 }
@@ -777,6 +770,33 @@ function refresh() {
       ui.set({ freshness: "fresh", signIn: "optional" });
       notice(ui.getSnapshot().actionMessage || "Status refreshed. Release availability reflects the last successful release check.");
     } catch (error) {
+      if (error.status === 503 && error.code === "restore_maintenance") {
+        // Reloading Administration during restore maintenance: let the
+        // maintenance-safe owner backup endpoint establish access directly.
+        try {
+          const data = await request("/api/owner/backups", {});
+          if (document.visibilityState === "hidden") return;
+          ui.set({
+            access: "allowed",
+            section: "backups",
+            signIn: "optional",
+            freshness: "stale",
+            backups: data,
+          });
+          notice("Database restore maintenance is active. Showing Database backups status.", "warn");
+          if (data.active_job && data.active_job.state === "running") {
+            backupNotice(data.active_job.message || "Database restore in progress…", "warn");
+            scheduleBackupPoll(data.active_job.id);
+          } else if (data.deployment?.maintenance_active) {
+            backupNotice("Maintenance mode remains active; check the restore job status or download the pre-restore backup.", "bad");
+          }
+          return;
+        } catch (backupError) {
+          ui.set({ freshness: "stale" });
+          notice(`Status could not be refreshed: ${backupError.message}`, "bad");
+          return;
+        }
+      }
       ui.set({ freshness: "stale" });
       notice(`Status could not be refreshed: ${error.message}`, "bad");
     } finally {

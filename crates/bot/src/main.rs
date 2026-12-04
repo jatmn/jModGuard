@@ -250,6 +250,18 @@ async fn main() -> Result<()> {
 
     jmodguard::cgroup::spawn_container_usage_sampler();
 
+    let recovery_dir = jmodguard::backup::persistent_recovery_dir(&cfg.db.path, &cfg.log.directory);
+    if jmodguard::backup::recover_interrupted_restore_before_open(
+        &cfg.db,
+        &cfg.guild_stores,
+        &recovery_dir,
+    )
+    .await
+    .context("failed to recover interrupted database restore before startup")?
+    {
+        tracing::warn!("interrupted database restore was recovered before normal startup");
+    }
+
     let db = tokio::select! {
         db = jmodguard_bot::startup::open_database(&cfg) => db.with_context(|| {
             if cfg.is_remote_db() {

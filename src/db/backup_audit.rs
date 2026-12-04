@@ -224,3 +224,66 @@ pub async fn list_backup_audit(db: &Db, limit: u32) -> Result<Vec<BackupAuditEnt
     })
     .await
 }
+
+/// Merge previously recorded live `backup_audit_log` rows into a freshly
+/// restored core database so the owner-visible audit trail (including the
+/// current restore's preview entry) never rewinds across a restore.
+pub async fn merge_preserved_backup_audit(db: &Db, preserved: Vec<BackupAuditEntry>) -> Result<()> {
+    if preserved.is_empty() {
+        return Ok(());
+    }
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_immediate()?;
+        let mut existing = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT created_at, actor_user_id, action, archive_checksum, outcome, detail
+                 FROM backup_audit_log",
+            )?;
+            let rows = stmt
+                .query_map((), |row| {
+                    Ok((
+                        row.get::<i64>(0)?,
+                        row.get::<i64>(1)?,
+                        row.get::<String>(2)?,
+                        row.get::<Option<String>>(3)?,
+                        row.get::<String>(4)?,
+                        row.get::<Option<String>>(5)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for key in rows {
+                existing.insert(key);
+            }
+        }
+        // Re-insert oldest-first so auto-increment IDs reflect chronological order.
+        for entry in preserved.into_iter().rev() {
+            let key = (
+                entry.created_at,
+                entry.actor_user_id,
+                entry.action.as_str().to_owned(),
+                entry.archive_checksum.clone(),
+                entry.outcome.as_str().to_owned(),
+                entry.detail.clone(),
+            );
+            if existing.insert(key) {
+                let _ = insert_backup_audit_conn(
+                    &tx,
+                    &BackupAuditInsert {
+                        created_at: entry.created_at,
+                        actor_user_id: entry.actor_user_id,
+                        action: entry.action,
+                        core_schema_version: entry.core_schema_version,
+                        guild_schema_versions: entry.guild_schema_versions,
+                        archive_checksum: entry.archive_checksum,
+                        outcome: entry.outcome,
+                        detail: entry.detail,
+                    },
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}

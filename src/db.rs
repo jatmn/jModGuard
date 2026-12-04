@@ -720,7 +720,7 @@ impl Db {
                     write_meta_string_conn(
                         &tx,
                         "active_bot_lease",
-                        &format!("{owner}:{until_ms}"),
+                        &format!("{owner} {until_ms}"),
                     )?;
                     write_meta_string_conn(&tx, "active_bot_generation", &next_gen.to_string())?;
                     this.arm_writer_term(&owner, next_gen);
