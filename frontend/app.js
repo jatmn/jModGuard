@@ -605,7 +605,7 @@ function TabOwnerServers() {
     ),
     h(
       "div",
-      { className: "row", style: { marginBottom: "12px" } },
+      { className: "row", style: { marginBottom: ".75rem" } },
       installUrl &&
         h(Button, { component: "a",
           variant: "filled",
@@ -650,14 +650,14 @@ function TabOwnerServers() {
                 null,
                 h(
                   "div",
-                  { style: { display: "flex", alignItems: "center", gap: "8px" } },
+                  { style: { display: "flex", alignItems: "center", gap: ".5rem" } },
                   icon &&
                     h("img", {
                       src: icon,
                       alt: "",
                       width: 24,
                       height: 24,
-                      style: { borderRadius: "50%" },
+                      style: { width: "1.5rem", height: "1.5rem", borderRadius: "50%" },
                     }),
                   h("span", null, server.name || "Unknown server"),
                 ),
@@ -11617,7 +11617,7 @@ function tabCases() {
     }),
     h(
       "div",
-      { className: "row", style: { marginBottom: "12px" } },
+      { className: "row", style: { marginBottom: ".75rem" } },
       h(ActionButton, { variant: "default", onClick: () => handlers.current.run?.() }, "Refresh"),
       h(
         ActionButton,
@@ -11733,7 +11733,7 @@ function tabSettings() {
     return field(
       labelText,
       input,
-      hint ? h("p", { className: "muted", style: { margin: "4px 0 0", fontSize: "12px" } }, hint) : null,
+      hint ? h("p", { className: "muted", style: { margin: ".25rem 0 0", fontSize: ".75rem" } }, hint) : null,
       hasOv && allowInheritance
         ? h(
             ActionButton,
@@ -11741,7 +11741,7 @@ function tabSettings() {
               size: "sm",
               type: "button",
               savedFields: [input.props.draftKey],
-              style: { marginTop: "6px" },
+              style: { marginTop: ".375rem" },
               onClick: () => inheritField(overrideKey),
             },
             "Use global",
@@ -11988,7 +11988,7 @@ function tabSettings() {
           h("h3", { className: "card-title" }, "Global defaults (applies to all servers)"),
           h(
             "p",
-            { className: "muted", style: { marginBottom: "8px" } },
+            { className: "muted", style: { marginBottom: ".5rem" } },
             "Every server uses these until it sets its own value.",
           ),
           h(
@@ -12034,7 +12034,7 @@ function tabSettings() {
         h("h3", { className: "card-title" }, "Copy configuration from another server"),
         h(
           "p",
-          { className: "muted", style: { marginBottom: "8px" } },
+          { className: "muted", style: { marginBottom: ".5rem" } },
           "Replace part of this server's setup, or all of it, with another server you manage.",
         ),
         h("p", { className: "field-help" }, "Log channels are never copied."),
@@ -13148,7 +13148,7 @@ function tabEvents() {
     h("h2", null, "Audit log"),
     h(
       "div",
-      { className: "row", style: { marginBottom: "12px" } },
+      { className: "row", style: { marginBottom: ".75rem" } },
       h(ActionButton, { type: "button", variant: "default", onClick: result.refresh }, "Refresh"),
       h(LastUpdated, { result }),
     ),
@@ -13892,7 +13892,7 @@ function tabBans() {
     }),
     h(
       "div",
-      { className: "row", style: { marginBottom: "12px" } },
+      { className: "row", style: { marginBottom: ".75rem" } },
       canBanMembers() && h(
         ActionButton,
         { type: "button", variant: "filled", color: "red", onClick: () => leaveReasonEditor() && openBanDialog(guildId, result.refresh) },

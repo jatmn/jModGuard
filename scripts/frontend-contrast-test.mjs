@@ -425,10 +425,18 @@ test("declaration() matches property names literally", () => {
   assert.equal(declaration("--aXb: 1px;", "--a.b"), undefined);
   assert.equal(declaration("--a\\b: 2px;", "--a\\b"), "2px");
 });
+function rootScalePercent() {
+  const htmlRule = rule("html", controls);
+  const raw = declaration(htmlRule, "font-size");
+  const match = raw?.match(/^([\d.]+)%$/);
+  assert.ok(match, `expected html { font-size: <percent>%; } in controls.css, got ${raw}`);
+  return Number(match[1]);
+}
 function px(value) {
   const match = String(value).match(/^([\d.]+)(rem|px)$/);
   assert.ok(match, `expected a rem/px length, got ${value}`);
-  return Number(match[1]) * (match[2] === "rem" ? 16 : 1);
+  const rootPx = 16 * (rootScalePercent() / 100);
+  return Number(match[1]) * (match[2] === "rem" ? rootPx : 1);
 }
 function mediaBlock(query, source = css) {
   const start = source.indexOf(`@media ${query} {`);
@@ -459,16 +467,44 @@ test("public policies use readable dashboard colors in both system themes", () =
 });
 
 test("shared desktop scale keeps controls compact and readable in both themes", () => {
+  const percent = rootScalePercent();
+  assert.ok(percent > 100 && percent <= 112.5, `root percentage scale ${percent}% stays slightly above 100%`);
   const shared = rule(":root", controls);
   const value = (name) => px(declaration(shared, name));
-  assert.ok(value("--ui-font-size") >= 13 && value("--ui-font-size") <= 14);
-  assert.ok(value("--ui-font-size-sm") >= 12);
-  assert.ok(value("--control-height") >= 28 && value("--control-height") <= 32);
-  assert.ok(value("--compact-height") >= 24);
-  assert.equal(value("--target-min"), 24);
-  assert.ok(value("--card-p") <= 16);
-  assert.ok(value("--ui-gap") <= 12);
-  assert.ok(value("--stat-value-size") >= 16 && value("--stat-value-size") <= 22);
+  assert.ok(value("--ui-font-size") > 14 && value("--ui-font-size") <= 16);
+  assert.ok(value("--ui-font-size-sm") >= 13 && value("--ui-font-size-sm") <= 15);
+  assert.ok(value("--control-height") > 30 && value("--control-height") <= 34);
+  assert.ok(value("--compact-height") >= 24 && value("--compact-height") <= 28);
+  assert.ok(value("--target-min") >= 24);
+  assert.ok(value("--card-p") > 16 && value("--card-p") <= 18);
+  assert.ok(value("--ui-gap") > 12 && value("--ui-gap") <= 14);
+  assert.ok(value("--stat-value-size") > 20 && value("--stat-value-size") <= 23);
+  assert.match(declaration(shared, "--dialog-gutter"), /^[\d.]+rem$/);
+  const narrow = mediaBlock("(max-width: 720px), (pointer: coarse)", controls);
+  assert.match(declaration(narrow, "--dialog-gutter"), /^(?:min\([\d.]+rem,\s*\d+px\)|[\d.]+rem)$/);
+});
+
+test("global UI scale uses percentage root sizing and rem typography without hard-coded px font sizes", () => {
+  // Never pin html or :root font-size in px so browser default font size and zoom still scale proportionally.
+  for (const [label, source] of [["controls.css", controls], ["style.css", css]]) {
+    for (const [, selectors, body] of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (/\b(?:html|:root)\b/.test(selectors)) {
+        assert.doesNotMatch(body, /font-size:\s*[^;]*px\b/i, `${label} ${selectors.trim()} must not fix root font-size in px`);
+      }
+    }
+    assert.doesNotMatch(source, /font-size:\s*[^;]*\b\d+(?:\.\d+)?px\b/i, `${label} must use rem/tokens for font-size`);
+  }
+  for (const script of ["app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js"]) {
+    const source = readFileSync(new URL(`../frontend/${script}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /fontSize:\s*["'][^"']*px["']/, `${script} must not hard-code px fontSize`);
+  }
+  assert.match(declaration(rule(".server-icon"), "width"), /^[\d.]+rem$/);
+  assert.match(declaration(rule(".brand-mark"), "width"), /^[\d.]+rem$/);
+  // Layout caps and server rail geometry stay intact (#1122 owns rail expansion).
+  assert.equal(declaration(rule("#content"), "max-width"), "1440px");
+  assert.equal(declaration(rule(".sidebar"), "width"), "58px");
+  assert.equal(declaration(rule(".sf-srv-btn"), "width"), "36px");
+  assert.equal(declaration(rule(".sf-srv-btn .server-icon"), "width"), "24px");
 });
 
 test("the page uses the scale tokens instead of the old touch-sized values", () => {

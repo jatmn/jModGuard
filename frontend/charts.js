@@ -22,8 +22,9 @@ function useChartLayout(initialWidth) {
       const metrics = canvas?.measureText("0");
       const fontHeight = (metrics?.fontBoundingBoxAscent ?? 0) + (metrics?.fontBoundingBoxDescent ?? 0);
       const lineHeight = Math.ceil(Math.max(fontSize * 1.5, fontHeight));
+      // Leave a 1% margin for canvas-vs-SVG hinted glyph width differences at large/scaled font sizes.
       const measureLabel = canvas
-        ? (text) => Math.ceil(canvas.measureText(text).width)
+        ? (text) => Math.ceil(canvas.measureText(text).width * 1.01)
         : (text) => Math.ceil(text.length * fontSize * 0.65);
       setLayout((previous) => previous.width === width && previous.font === font
         ? previous : { width, font, gap: Math.ceil(fontSize / 3), lineHeight, fontHeight: fontHeight || lineHeight, measureLabel });

@@ -1,3 +1,4 @@
+html { font-size: 106.25%; }
 :root {
   --radius-field: .4375rem;
   --radius-box: .875rem;
@@ -9,10 +10,10 @@
   --card-p: 1rem;
   --ui-gap: .75rem;
   --stat-value-size: 1.25rem;
-  --dialog-gutter: 24px;
+  --dialog-gutter: 1.5rem;
 }
 @media (max-width: 720px), (pointer: coarse) {
-  :root { --control-height: 2.5rem; --compact-height: 2rem; --dialog-gutter: 12px; }
+  :root { --control-height: 2.5rem; --compact-height: 2rem; --dialog-gutter: min(.75rem, 12px); }
 }
 
 :where(h1, h2, h3, h4, p, figure, ul, ol, dl, dd, pre) { margin: 0; }
