@@ -40,7 +40,7 @@ body { background: var(--bg); }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
 .mantine-ActionIcon-root, .tooltip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
-:is(.mantine-Button-root, .mantine-ActionIcon-root, .mantine-Input-input, .mantine-Checkbox-input, .server-picker-trigger, .menu button, .tooltip-trigger, .mantine-Notification-closeButton, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-rail-toggle, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.mantine-Button-root, .mantine-ActionIcon-root, .mantine-Input-input, .mantine-Checkbox-input, .server-picker-trigger, .menu button, .tooltip-trigger, .mantine-Notification-closeButton, .table-scroll, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-rail-toggle, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mantine-Switch-input:focus-visible + .mantine-Switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hidden, [hidden] { display: none !important; }
 .w-full { width: 100%; }
