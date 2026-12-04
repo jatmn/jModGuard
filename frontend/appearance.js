@@ -132,7 +132,7 @@ function webuiColors() {
   };
 }
 
-export function WebuiTheme({ scheme, notifications: showNotifications = true, children }) {
+export function WebuiTheme({ scheme, notifications: showNotifications = true, notificationsLive = true, children }) {
   return React.createElement(MantineProvider, {
     theme: webuiTheme,
     defaultColorScheme: scheme,
@@ -144,9 +144,9 @@ export function WebuiTheme({ scheme, notifications: showNotifications = true, ch
     position: "bottom-right",
     zIndex: 1000,
     containerWidth: 440,
-    role: "status",
-    "aria-live": "polite",
-    "aria-atomic": true,
+    ...(notificationsLive
+      ? { role: "status", "aria-live": "polite", "aria-atomic": true }
+      : { "aria-live": "off" }),
   }),
   children);
 }

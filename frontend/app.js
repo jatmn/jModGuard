@@ -40,6 +40,7 @@ const ui = createState({
   previewAvailability: "unchecked",
   contentRevision: 0,
   editor: null,
+  modalToast: "",
   activity: "idle",
   edits: "clean",
   copySource: null,
@@ -2805,7 +2806,8 @@ function TelemetryRibbon({ display, ribbonRef }) {
 
 function App() {
   const appearance = useAppearance();
-  return h(WebuiTheme, { scheme: appearance.scheme }, h(Workspace, { appearance }));
+  const modalOpen = useStore(ui, snapshot => Boolean(snapshot.editor));
+  return h(WebuiTheme, { scheme: appearance.scheme, notificationsLive: !modalOpen }, h(Workspace, { appearance }));
 }
 
 function useWorkspaceNavOffsets(view, preview, showSubBar) {
@@ -3168,9 +3170,19 @@ function Workspace({ appearance }) {
         h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
         h(Modal.Content, {
           "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
-        }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor),
+        }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(ModalToastStatus)),
       ),
   );
+}
+function ModalToastStatus() {
+  const message = useStore(ui, snapshot => snapshot.modalToast);
+  return h("div", {
+    className: "sr-only",
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": true,
+    "data-modal-toast-status": "true",
+  }, message);
 }
 // Searches, filters, and controls with their own save or draft handling opt out.
 function trackDraft(event) {
@@ -3271,19 +3283,26 @@ function showPreviewUnavailable() {
 const TOAST_COLORS = { success: "var(--good)", error: "var(--bad)", info: "var(--accent)" };
 function toast(message, kind = "info") {
   const modalOpen = Boolean(ui.getSnapshot().editor);
+  const text = String(message);
   notifications.clean();
+  if (modalOpen) ui.set({ modalToast: text });
+  else if (ui.getSnapshot().modalToast) ui.set({ modalToast: "" });
   notifications.show({
     message,
     color: TOAST_COLORS[kind] || TOAST_COLORS.info,
     autoClose: kind === "error" ? 5000 : 2600,
     withBorder: true,
     withCloseButton: !modalOpen,
+    role: "group",
     "data-toast-kind": kind,
     closeButtonProps: { "aria-label": "Dismiss notification" },
+    onClose: () => {
+      if (ui.getSnapshot().modalToast === text) ui.set({ modalToast: "" });
+    },
   });
 }
 function closeOverlay() {
-  ui.set({ editor: null, edits: "clean" });
+  ui.set({ editor: null, edits: "clean", modalToast: "" });
 }
 
 function dismissOverlay() {

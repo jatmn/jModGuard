@@ -1257,6 +1257,7 @@ test('toast notifications use Mantine Notifications with tone colors, persistent
   const ok = h.toast();
   assert.ok(ok, 'Mantine notification renders');
   assert.ok(liveRegion.contains(ok), 'notification renders inside the persistent live region');
+  assert.equal(ok.getAttribute('role'), 'group', 'individual toast overrides Mantine default role="alert" so polite host controls priority');
   assert.equal(ok.textContent, 'Saved settings');
   assert.equal(ok.getAttribute('data-toast-kind'), 'success');
   assert.equal(ok.style.getPropertyValue('--notification-color'), 'var(--good)');
@@ -1264,16 +1265,26 @@ test('toast notifications use Mantine Notifications with tone colors, persistent
   assert.equal(h.timers.size, 1);
   assert.equal([...h.timers.values()][0].delay, 2600);
 
-  // While a configuration editor modal is open, toasts stay announced via the persistent live region
-  // and omit the close button outside the modal focus trap.
+  // While a configuration editor modal is open, a persistent live region is mounted inside
+  // the aria-modal dialog before validation runs, the global host mutes aria-live to avoid
+  // duplicate speech, and the toast omits the close button outside the modal focus trap.
   h.app.state.config = configuredDashboard();
   h.app.editCommand(null);
   await settle();
+  const modalDialog = h.document.querySelector('[aria-modal="true"]');
+  assert.ok(modalDialog, 'editor renders as aria-modal dialog');
+  const modalLive = modalDialog.querySelector('[data-modal-toast-status][role="status"][aria-live="polite"][aria-atomic="true"]');
+  assert.ok(modalLive, 'persistent status live region is mounted inside the modal before validation');
+  assert.equal(modalLive.textContent, '', 'modal live region starts empty before validation');
+  assert.equal(liveRegion.getAttribute('aria-live'), 'off', 'global host mutes aria-live while modal is open');
+
   h.app.toast('Write failed', 'error');
   await settle();
   const err = h.toast();
-  assert.ok(liveRegion.contains(err), 'modal error toast renders inside the persistent live region');
+  assert.ok(liveRegion.contains(err), 'visual modal error toast renders in notifications host');
+  assert.equal(err.getAttribute('role'), 'group');
   assert.equal(err.textContent, 'Write failed');
+  assert.equal(modalLive.textContent, 'Write failed', 'modal live region inside aria-modal announces editor validation error');
   assert.equal(err.getAttribute('data-toast-kind'), 'error');
   assert.equal(err.style.getPropertyValue('--notification-color'), 'var(--bad)');
   assert.equal(err.querySelector('.mantine-Notification-closeButton'), null, 'modal error toast omits unreachable dismiss button outside focus trap');
@@ -1284,12 +1295,14 @@ test('toast notifications use Mantine Notifications with tone colors, persistent
   await settle();
   const info = h.toast();
   assert.equal(info.textContent, 'Heads up');
+  assert.equal(modalLive.textContent, 'Heads up');
   assert.equal(info.getAttribute('data-toast-kind'), 'info');
   assert.equal(info.style.getPropertyValue('--notification-color'), 'var(--accent)');
   assert.equal(h.timers.size, 1);
   assert.equal([...h.timers.values()][0].delay, 2600);
   await [...h.timers.values()][0].fn();
   assert.equal(h.toast(), null, 'autoClose hides the notification');
+  assert.equal(modalLive.textContent, '', 'autoClose clears the modal live region');
 });
 
 const ANALYTICS_CONFIG = { settings: { prefix: '!', bot_name: '' }, rules: [{ rule_id: 'spam', name: 'Spam filter' }], commands: [], log_channels: [], badwords: [], enrollment_id: 'enroll-token' };
