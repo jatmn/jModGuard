@@ -1071,7 +1071,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 }
 /* At enlarged browser text sizes, stack the expanded rail above the workspace so the workspace never overflows horizontally. */
 @media (max-width: 42rem) {
-  .sf-body:has(> .sidebar.sf-rail-expanded) { flex-direction: column; }
+  .sf-body.sf-body-rail-expanded { flex-direction: column; }
   .sidebar.sf-rail-expanded { position: static; width: 100%; flex: 0 0 auto; height: auto; min-height: 0; flex-direction: column; align-items: stretch; padding: .625rem .75rem; border-right: 0; border-bottom: 1px solid var(--shell-border); overflow-x: hidden; overflow-y: visible; }
   .sidebar.sf-rail-expanded .sf-rail-head { width: 100%; justify-content: space-between; }
   .sidebar.sf-rail-expanded .sf-rail-div { width: 100%; height: 1px; }

@@ -2894,6 +2894,18 @@ function Workspace({ appearance }) {
   };
 
   useEffect(() => {
+    const onStorage = (event) => {
+      if (event.key === RAIL_EXPANDED_STORAGE_KEY) {
+        setRailExpanded(event.newValue === "true");
+      } else if (event.key === null) {
+        setRailExpanded(false);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
     const beforeUnload = (event) => {
       if ((ui.getSnapshot().edits === "dirty") || (ui.getSnapshot().activity === "busy")) {
         event.preventDefault();
@@ -2955,7 +2967,7 @@ function Workspace({ appearance }) {
           h(TelemetryRibbon, { display, ribbonRef: navigationRefs.ribbon }),
           h(
             "div",
-            { className: "sf-body" },
+            { className: `sf-body${railExpanded ? " sf-body-rail-expanded" : ""}` },
             h(
               "aside",
               {
