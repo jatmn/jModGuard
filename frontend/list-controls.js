@@ -153,25 +153,36 @@ export function useListControls(config, guildId, onChange, canChange = () => tru
   useEffect(() => cancelTexts, []);
   useEffect(() => {
     // Include a non-default saved preference in links copied before any interaction.
-    if (current.current.pageSize !== PAGE_SIZES[0] && guard.current()) {
+    if (current.current.pageSize !== PAGE_SIZES[0] && guard.current({ silent: true })) {
       replaceListLocation(viewQuery(config, guildId, current.current));
     }
   }, [config, guildId]);
 
-  const commit = (next) => {
-    if (!guard.current()) return false;
-    current.current = next;
-    setView(next);
-    replaceListLocation(viewQuery(config, guildId, next));
-    onChange();
+  const commit = (next, onCommitted) => {
+    const finish = () => {
+      current.current = next;
+      setView(next);
+      replaceListLocation(viewQuery(config, guildId, next));
+      onChange();
+      onCommitted?.();
+    };
+    const allowed = guard.current();
+    if (allowed && typeof allowed.then === "function") {
+      return allowed.then((ok) => {
+        if (ok) finish();
+        return ok;
+      });
+    }
+    if (!allowed) return false;
+    finish();
     return true;
   };
   const setPageSize = (pageSize) => {
     const previous = current.current;
     if (!PAGE_SIZES.includes(pageSize) || previous.pageSize === pageSize) return;
-    if (commit({ ...previous, pageSize })) {
+    commit({ ...previous, pageSize }, () => {
       try { window.localStorage.setItem(pageSizePreference(config), pageSize); } catch (_) {}
-    }
+    });
   };
   const setFilter = (key, value, reload = false) => {
     cancelText(key);

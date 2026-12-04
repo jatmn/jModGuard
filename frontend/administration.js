@@ -185,7 +185,8 @@ function action(label, component, callback, props = {}) {
 // Status badges and page controls draw the shared SVG icon set (frontend/icons.js), never glyphs.
 function badge(text, tone, meaning) {
   const { icon, intent } = ACTION_ICONS[meaning];
-  return h(Badge, { component: "span", className: `badge badge-soft administration-badge badge-${{ good: "success", warn: "warning", bad: "error", neutral: "neutral" }[tone]}` },
+  const toneClass = { good: "badge-success", warn: "badge-warning", bad: "badge-error", neutral: "" }[tone];
+  return h(Badge, { component: "span", className: `badge administration-badge${toneClass ? ` ${toneClass}` : ""}` },
     h(Icon, { name: icon, intent }), h("span", null, text));
 }
 
@@ -395,10 +396,10 @@ function AdministrationView({ appearance }) {
       h("div", { className: "administration-tools" }, h(Button, { id: "refresh-status", type: "button", size: "sm", variant: "default", disabled: (display.activity === "busy"),
         leftSection: h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }),
         onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, "Refresh status"), h(Appearance, appearance), h(Button, { component: "a", size: "sm", variant: "default", leftSection: h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), href: workspaceHref }, "Back to workspace"))),
-    h(Box, { component: "p", id: "update-status", className: `alert alert-soft administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`, role: "status", "aria-live": "polite" }, display.status.message),
+    h(Box, { component: "p", id: "update-status", className: `alert administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`.trim(), role: "status", "aria-live": "polite" }, display.status.message),
     h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h(Button, { component: "a", id: "sign-in-link", variant: "filled", href: login }, "Sign in with Discord")),
-    h("div", { id: "updates", className: display.access === "allowed" ? "" : "hidden" },
-      h("div", { className: "administration-overview" }, h("div", null, h("h2", null, "Component updates"), h("p", { className: "muted" }, "Check releases and manage the API, bot, and WebUI independently. Release discovery runs hourly."))),
+    h("div", { id: "updates", className: display.access === "allowed" ? "sf-stack" : "hidden" },
+      h("header", { className: "page-header administration-overview" }, h("h2", null, "Component updates"), h("span", { className: "page-header-detail muted" }, "Check releases and manage the API, bot, and WebUI independently. Release discovery runs hourly.")),
       h("p", { id: "automatic-state", className: "muted" }, display.snapshot?.unattended_enabled ? "Automatic installation policies are available." : "Automatic installation is disabled for this deployment. Hourly checks and Check now still work."),
       h("div", { id: "browser-version", className: "administration-browser" }, display.snapshot && h(React.Fragment, null,
         h("details", null, h("summary", null, "Browser version"), h("div", null, details)),

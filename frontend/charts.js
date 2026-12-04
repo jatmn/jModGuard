@@ -430,7 +430,7 @@ export function EnforcementChart({ points, metrics = ENFORCEMENT_METRICS }) {
       ...values.map((value, i) => {
         const barHeight = value > 0 ? Math.min(usable, Math.max(2, (value / max) * usable)) : 0;
         return barHeight
-          ? h("rect", { key: i, className: "an-bar", ...slots[i].bar, y: (baseline - barHeight).toFixed(2), height: barHeight.toFixed(2) })
+          ? h("rect", { key: i, className: "an-bar", rx: 1.5, ...slots[i].bar, y: (baseline - barHeight).toFixed(2), height: barHeight.toFixed(2) })
           : null;
       }),
     );
@@ -555,8 +555,8 @@ export function MembershipChart({ points }) {
       ...netLabels.map((text, i) => axisText(text, { key: i, className: "an-axis-net", x: width - padRight + labelGap, y: i === 0 ? inset : zero + half })),
       ...points.flatMap((p, i) => {
         const bars = [];
-        if (p.joins > 0) bars.push(h("rect", { key: `j${i}`, className: "an-bar an-joins", ...slots[i].bar, y: (zero - Math.max(1.5, yBar(p.joins))).toFixed(2), height: Math.max(1.5, yBar(p.joins)).toFixed(2) }));
-        if (p.leaves > 0) bars.push(h("rect", { key: `l${i}`, className: "an-bar an-leaves", ...slots[i].bar, y: zero.toFixed(2), height: Math.max(1.5, yBar(p.leaves)).toFixed(2) }));
+        if (p.joins > 0) bars.push(h("rect", { key: `j${i}`, className: "an-bar an-joins", rx: 1.5, ...slots[i].bar, y: (zero - Math.max(1.5, yBar(p.joins))).toFixed(2), height: Math.max(1.5, yBar(p.joins)).toFixed(2) }));
+        if (p.leaves > 0) bars.push(h("rect", { key: `l${i}`, className: "an-bar an-leaves", rx: 1.5, ...slots[i].bar, y: zero.toFixed(2), height: Math.max(1.5, yBar(p.leaves)).toFixed(2) }));
         return bars;
       }),
       points.length > 1
