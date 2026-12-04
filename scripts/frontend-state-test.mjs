@@ -1285,11 +1285,20 @@ test('toast notifications use Mantine Notifications with tone colors, persistent
   assert.equal(err.getAttribute('role'), 'group');
   assert.equal(err.textContent, 'Write failed');
   assert.equal(modalLive.textContent, 'Write failed', 'modal live region inside aria-modal announces editor validation error');
+  const firstAnnouncementNode = modalLive.firstElementChild;
+  assert.ok(firstAnnouncementNode, 'modal announcement renders as keyed child node');
   assert.equal(err.getAttribute('data-toast-kind'), 'error');
   assert.equal(err.style.getPropertyValue('--notification-color'), 'var(--bad)');
   assert.equal(err.querySelector('.mantine-Notification-closeButton'), null, 'modal error toast omits unreachable dismiss button outside focus trap');
   assert.equal(h.timers.size, 1);
   assert.equal([...h.timers.values()][0].delay, 5000);
+
+  // Consecutive identical validation errors replace the child node inside the same mounted live region.
+  h.app.toast('Write failed', 'error');
+  await settle();
+  assert.equal(modalLive.isConnected, true, 'persistent modal live region stays mounted');
+  assert.equal(modalLive.textContent, 'Write failed');
+  assert.notEqual(modalLive.firstElementChild, firstAnnouncementNode, 'repeated error replaces announcement child node for screen readers');
 
   h.app.toast('Heads up', 'info');
   await settle();

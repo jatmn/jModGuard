@@ -40,7 +40,7 @@ const ui = createState({
   previewAvailability: "unchecked",
   contentRevision: 0,
   editor: null,
-  modalToast: "",
+  modalToast: { message: "", seq: 0 },
   activity: "idle",
   edits: "clean",
   copySource: null,
@@ -3175,14 +3175,14 @@ function Workspace({ appearance }) {
   );
 }
 function ModalToastStatus() {
-  const message = useStore(ui, snapshot => snapshot.modalToast);
+  const { message, seq } = useStore(ui, snapshot => snapshot.modalToast);
   return h("div", {
     className: "sr-only",
     role: "status",
     "aria-live": "polite",
     "aria-atomic": true,
     "data-modal-toast-status": "true",
-  }, message);
+  }, message ? h("span", { key: seq }, message) : null);
 }
 // Searches, filters, and controls with their own save or draft handling opt out.
 function trackDraft(event) {
@@ -3281,12 +3281,14 @@ function showPreviewUnavailable() {
   ui.set({ view: "startup-view", previewAvailability: "unavailable", startupStatus: "This preview is no longer signed in. Return to the owner dashboard and launch a new preview." });
 }
 const TOAST_COLORS = { success: "var(--good)", error: "var(--bad)", info: "var(--accent)" };
+let modalToastSeq = 0;
 function toast(message, kind = "info") {
   const modalOpen = Boolean(ui.getSnapshot().editor);
   const text = String(message);
+  const seq = ++modalToastSeq;
   notifications.clean();
-  if (modalOpen) ui.set({ modalToast: text });
-  else if (ui.getSnapshot().modalToast) ui.set({ modalToast: "" });
+  if (modalOpen) ui.set({ modalToast: { message: text, seq } });
+  else if (ui.getSnapshot().modalToast.message) ui.set({ modalToast: { message: "", seq } });
   notifications.show({
     message,
     color: TOAST_COLORS[kind] || TOAST_COLORS.info,
@@ -3297,12 +3299,12 @@ function toast(message, kind = "info") {
     "data-toast-kind": kind,
     closeButtonProps: { "aria-label": "Dismiss notification" },
     onClose: () => {
-      if (ui.getSnapshot().modalToast === text) ui.set({ modalToast: "" });
+      if (ui.getSnapshot().modalToast.seq === seq) ui.set({ modalToast: { message: "", seq } });
     },
   });
 }
 function closeOverlay() {
-  ui.set({ editor: null, edits: "clean", modalToast: "" });
+  ui.set({ editor: null, edits: "clean", modalToast: { message: "", seq: ++modalToastSeq } });
 }
 
 function dismissOverlay() {
