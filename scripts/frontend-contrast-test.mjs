@@ -233,6 +233,9 @@ test("component borders use the contrast-tested theme colors", () => {
   assert.match(appearance, /"--mantine-color-default-border":\s*"var\(--input-border\)"/);
   assert.equal(declaration(rule(".toggle", controls), "border"), "1px solid var(--input-border)");
   assert.equal(declaration(rule(".checkbox, .toggle", controls), "accent-color"), "var(--accent)");
+  const logHoverIdx = css.indexOf(".sf-log-nav-btn:hover:where(:not(:disabled))");
+  const logActiveIdx = css.indexOf(".sf-log-nav-btn.sf-log-nav-active");
+  assert.ok(logHoverIdx >= 0 && logActiveIdx > logHoverIdx, "active Log Channels nav rule must follow equal-specificity hover rule");
   assert.match(css, /\.sf-log-nav-btn:hover:where\(:not\(:disabled\)\)\s*\{[^}]*border-color:\s*var\(--shell-border\)/);
 });
 
@@ -374,10 +377,13 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     assert.ok(contrast(redFillFg, redFillHover) >= 4.5, `${theme} destructive filled hover text: ${contrast(redFillFg, redFillHover).toFixed(2)}:1`);
 
     const redOut = emittedControlVars(Button, { variant: "outline", color: "red" }, "button");
-    const redOutBg = resolveCssColor(redOut["--button-bg"], colors) ?? panel;
-    const redOutHover = resolveCssColor(redOut["--button-hover"], colors) ?? panel;
+    const redOutBg = resolveCssColor(redOut["--button-bg"], colors);
+    const redOutHover = resolveCssColor(redOut["--button-hover"], colors);
     const redOutFg = resolveCssColor(redOut["--button-color"], colors);
     const redOutBd = resolveCssColor(redOut["--button-bd"], colors);
+    assert.ok(redOutBg && redOutBg !== panel, `${theme} destructive outline has non-transparent resting tint`);
+    assert.ok(redOutHover && redOutHover !== redOutBg && contrast(redOutHover, panel) > contrast(redOutBg, panel),
+      `${theme} destructive outline hover intensifies resting fill`);
     assert.ok(redOutBd && contrast(redOutBd, panel) >= 4.5, `${theme} destructive outline border vs --panel`);
     assert.ok(contrast(redOutFg, redOutBg) >= 4.5, `${theme} destructive outline text: ${contrast(redOutFg, redOutBg).toFixed(2)}:1`);
     assert.ok(contrast(redOutFg, redOutHover) >= 4.5, `${theme} destructive outline hover text: ${contrast(redOutFg, redOutHover).toFixed(2)}:1`);
@@ -385,10 +391,13 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     // Transparent link button stays underlined accent text.
     const linkVars = emittedControlVars(Button, { variant: "transparent" }, "button");
     assert.equal(linkVars["--button-bg"], "transparent");
+    assert.equal(declaration(rule('.mantine-Button-root[data-variant="transparent"]', controls), "text-decoration"), "underline");
     assert.ok(contrast(resolveCssColor(linkVars["--button-color"], colors), panel) >= 4.5,
       `${theme} link button text >= 4.5:1`);
 
-    // ActionIcon shares the same default/subtle button tokens.
+    // ActionIcon shares the same default/subtle button tokens and applies --ai-bg / --ai-hover in CSS.
+    assert.equal(declaration(rule(".mantine-ActionIcon-root"), "background-color"), "var(--ai-bg, var(--btn-bg))");
+    assert.equal(declaration(rule(".mantine-ActionIcon-root:hover:not(:disabled)"), "background-color"), "var(--ai-hover, var(--btn-hover))");
     const aiDef = emittedControlVars(ActionIcon, { variant: "default", "aria-label": "Edit" }, "ai");
     assert.equal(aiDef["--ai-bg"], defVars["--button-bg"]);
     assert.equal(aiDef["--ai-hover"], defVars["--button-hover"]);
