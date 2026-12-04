@@ -11,12 +11,13 @@ const colorSchemeManager = {
 
 function buttonVariantColors(variant = "default", color) {
   if (variant === "filled") {
-    if (color === "red") {
+    const status = { red: "--bad", green: "--good", yellow: "--warn" }[color];
+    if (status) {
       return {
-        bg: "var(--bad)",
-        hover: "color-mix(in oklab, var(--bad) 90%, var(--panel))",
+        bg: `var(${status})`,
+        hover: `color-mix(in oklab, var(${status}) 90%, var(--panel))`,
         color: "var(--panel)",
-        bd: "1px solid var(--bad)",
+        bd: `1px solid var(${status})`,
       };
     }
     return {
@@ -27,12 +28,13 @@ function buttonVariantColors(variant = "default", color) {
     };
   }
   if (variant === "outline") {
-    if (color === "red") {
+    const status = { red: "--bad", green: "--good", yellow: "--warn" }[color];
+    if (status) {
       return {
         bg: "transparent",
-        hover: "color-mix(in oklab, var(--bad) 8%, var(--panel))",
-        color: "var(--bad)",
-        bd: "1px solid var(--bad)",
+        hover: `color-mix(in oklab, var(${status}) 8%, var(--panel))`,
+        color: `var(${status})`,
+        bd: `1px solid var(${status})`,
       };
     }
     return {
@@ -67,11 +69,44 @@ function buttonVariantColors(variant = "default", color) {
 }
 
 const webuiTheme = {
-  fontFamily: 'Inter, "Segoe UI", system-ui, sans-serif',
+  fontFamily: "var(--font-sans)",
+  fontFamilyMonospace: "var(--font-mono)",
   defaultRadius: "sm",
+  radius: {
+    xs: "calc(var(--radius-field) * 0.5)",
+    sm: "var(--radius-field)",
+    md: "var(--radius-box)",
+    lg: "var(--radius-box)",
+    xl: "var(--radius-box)",
+  },
+  fontSizes: {
+    xs: "calc(var(--ui-font-size-sm) * 12 / 13)",
+    sm: "var(--ui-font-size-sm)",
+    md: "var(--ui-font-size)",
+    lg: "calc(var(--ui-font-size) * 18 / 14)",
+    xl: "var(--stat-value-size)",
+  },
+  lineHeights: {
+    md: "1.5",
+  },
+  spacing: {
+    xs: "calc(var(--ui-gap) * 0.5)",
+    sm: "var(--ui-gap)",
+    md: "var(--card-p)",
+    lg: "calc(var(--card-p) * 1.25)",
+    xl: "calc(var(--card-p) * 1.5)",
+  },
   respectReducedMotion: true,
   components: {
-    Paper: { defaultProps: { radius: "md" }, styles: { root: { "--paper-border-color": "var(--shell-border)" } } },
+    Paper: { defaultProps: { radius: "md" } },
+    Input: {
+      styles: (_theme, { variant, error, success }) => variant === "unstyled" ? {} : {
+        wrapper: {
+          "--input-bg": variant === "filled" ? "var(--panel2)" : "var(--input)",
+          ...(error || success ? {} : { "--input-bd": variant === "filled" ? "transparent" : "var(--input-border)" }),
+        },
+      },
+    },
     Button: {
       defaultProps: { variant: "default", size: "md" },
       vars: (_theme, { variant = "default", color }) => {
@@ -108,15 +143,77 @@ function webuiColors() {
     variables: {
       "--mantine-color-body": "var(--panel)",
       "--mantine-color-text": "var(--text)",
+      "--mantine-color-bright": "var(--text)",
       "--mantine-color-dimmed": "var(--muted)",
+      "--mantine-color-placeholder": "var(--muted)",
+      "--mantine-color-anchor": "var(--accent)",
       "--mantine-color-default": "var(--panel)",
       "--mantine-color-default-hover": "var(--panel2)",
       "--mantine-color-default-color": "var(--text)",
       "--mantine-color-default-border": "var(--input-border)",
       "--mantine-color-disabled": "var(--panel2)",
       "--mantine-color-disabled-color": "var(--muted)",
+      "--mantine-color-disabled-border": "var(--shell-border)",
+      "--mantine-color-error": "var(--bad)",
+      "--mantine-color-success": "var(--good)",
       "--mantine-primary-color-filled": "var(--accent)",
       "--mantine-primary-color-filled-hover": "var(--accent-hover)",
+      "--mantine-primary-color-contrast": "var(--accent-text)",
+      "--mantine-primary-color-light": "var(--selected)",
+      "--mantine-primary-color-light-hover": "var(--side-hover)",
+      "--mantine-primary-color-light-color": "var(--selected-text)",
+      "--mantine-color-blue-filled": "var(--accent)",
+      "--mantine-color-blue-filled-hover": "var(--accent-hover)",
+      "--mantine-color-blue-light": "var(--selected)",
+      "--mantine-color-blue-light-hover": "var(--side-hover)",
+      "--mantine-color-blue-light-color": "var(--selected-text)",
+      "--mantine-color-blue-outline": "var(--accent)",
+      "--mantine-color-blue-outline-hover": "var(--panel2)",
+      "--mantine-color-blue-text": "var(--accent)",
+      "--mantine-color-red-filled": "var(--bad)",
+      "--mantine-color-red-filled-hover": "color-mix(in oklab, var(--bad) 90%, var(--panel))",
+      "--mantine-color-red-light": "color-mix(in oklab, var(--bad) 12%, var(--panel))",
+      "--mantine-color-red-light-hover": "color-mix(in oklab, var(--bad) 18%, var(--panel))",
+      "--mantine-color-red-light-color": "var(--bad)",
+      "--mantine-color-red-outline": "var(--bad)",
+      "--mantine-color-red-outline-hover": "color-mix(in oklab, var(--bad) 8%, var(--panel))",
+      "--mantine-color-red-text": "var(--bad)",
+      "--mantine-color-green-filled": "var(--good)",
+      "--mantine-color-green-filled-hover": "color-mix(in oklab, var(--good) 90%, var(--panel))",
+      "--mantine-color-green-light": "color-mix(in oklab, var(--good) 12%, var(--panel))",
+      "--mantine-color-green-light-hover": "color-mix(in oklab, var(--good) 18%, var(--panel))",
+      "--mantine-color-green-light-color": "var(--good)",
+      "--mantine-color-green-outline": "var(--good)",
+      "--mantine-color-green-outline-hover": "color-mix(in oklab, var(--good) 8%, var(--panel))",
+      "--mantine-color-green-text": "var(--good)",
+      "--mantine-color-yellow-filled": "var(--warn)",
+      "--mantine-color-yellow-filled-hover": "color-mix(in oklab, var(--warn) 90%, var(--panel))",
+      "--mantine-color-yellow-light": "color-mix(in oklab, var(--warn) 12%, var(--panel))",
+      "--mantine-color-yellow-light-hover": "color-mix(in oklab, var(--warn) 18%, var(--panel))",
+      "--mantine-color-yellow-light-color": "var(--warn)",
+      "--mantine-color-yellow-outline": "var(--warn)",
+      "--mantine-color-yellow-outline-hover": "color-mix(in oklab, var(--warn) 8%, var(--panel))",
+      "--mantine-color-yellow-text": "var(--warn)",
+      "--mantine-color-gray-0": "var(--panel2)",
+      "--mantine-color-gray-1": "var(--panel2)",
+      "--mantine-color-gray-2": "var(--panel2)",
+      "--mantine-color-gray-3": "var(--shell-border)",
+      "--mantine-color-gray-4": "var(--input-border)",
+      "--mantine-color-gray-5": "var(--muted)",
+      "--mantine-color-gray-6": "var(--muted)",
+      "--mantine-color-gray-7": "var(--text)",
+      "--mantine-color-gray-8": "var(--text)",
+      "--mantine-color-gray-9": "var(--text)",
+      "--mantine-color-dark-0": "var(--text)",
+      "--mantine-color-dark-1": "var(--text)",
+      "--mantine-color-dark-2": "var(--muted)",
+      "--mantine-color-dark-3": "var(--muted)",
+      "--mantine-color-dark-4": "var(--shell-border)",
+      "--mantine-color-dark-5": "var(--panel2)",
+      "--mantine-color-dark-6": "var(--panel2)",
+      "--mantine-color-dark-7": "var(--panel)",
+      "--mantine-color-dark-8": "var(--bg)",
+      "--mantine-color-dark-9": "var(--bg)",
     },
     light: {},
     dark: {},
@@ -159,7 +256,10 @@ export function useAppearance() {
   }, []);
   useEffect(() => {
     document.documentElement.dataset.theme = scheme;
-    document.querySelector('meta[name="theme-color"]').content = scheme === "dark" ? "#101e33" : "#e0eeff";
+    document.documentElement.dataset.mantineColorScheme = scheme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    const sidebar = window.getComputedStyle(document.documentElement).getPropertyValue("--sidebar").trim();
+    if (meta && sidebar) meta.content = sidebar;
   }, [scheme]);
   return { preference, setPreference, scheme };
 }

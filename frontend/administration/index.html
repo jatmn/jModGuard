@@ -9,10 +9,14 @@
 // Apply the saved appearance before CSS paints, including on the sign-in screen.
 try {
   const theme = localStorage.getItem("jmodguard.theme");
-  document.documentElement.dataset.theme = theme === "dark" ||
+  const scheme = theme === "dark" ||
     (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+  document.documentElement.dataset.theme = scheme;
+  document.documentElement.dataset.mantineColorScheme = scheme;
 } catch (_) {
-  document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  const scheme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  document.documentElement.dataset.theme = scheme;
+  document.documentElement.dataset.mantineColorScheme = scheme;
 }
 </script>
   <link rel="stylesheet" href="/style.css">
