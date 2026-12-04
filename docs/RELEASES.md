@@ -47,7 +47,9 @@ release. Owner-pushed `v*` tags also publish after checks. Creating a GitHub Rel
 select its tag as `source` in an owner-dispatched **Publish** run on `main`.
 
 If a release was created before the action, preparation, or plan-artifact upload
-failed, a retry without that plan is refused. Recover with a fresh owner-dispatched
+failed, a retry without that plan is refused. First confirm that a successful
+CI run validated the tag's exact commit; a manual run validates current `main`, not
+the tag. Then recover with a fresh owner-dispatched
 **Publish** run on `main` using `source=refs/tags/<created-tag>`. An empty source only
 runs checks, and an ordinary main run cannot recreate that release's output.
 

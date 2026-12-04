@@ -209,7 +209,9 @@ that run; a mutable tag is not resolved again. An expired, unreadable or missing
 retry plan fails rather than silently changing the source. Release Please runs
 only on the first attempt; retries restore the plan without creating another release.
 If a release was created before the action, preparation, or artifact upload failed
-to retain its plan, start a fresh owner-dispatched **Publish** run on `main` with
+to retain its plan, first confirm that a successful CI run validated the tag's
+exact commit (the manual run validates current `main`, not the tag), then start a
+fresh owner-dispatched **Publish** run on `main` with
 `source=refs/tags/<created-tag>`. An empty source runs checks only; a later ordinary
 main run cannot recreate the already-consumed release output. Start a new run for
 a deliberate new selection. For each rebuilt component the publisher pushes only a
