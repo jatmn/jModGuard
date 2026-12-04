@@ -360,9 +360,13 @@ test("Mantine Modal shell, typography, close button, and footer keep Sentinel to
   assert.ok(px(declaration(titleRule, "font-size")) <= 20, "modal title stays within page heading scale");
   assert.equal(declaration(titleRule, "color"), "var(--text)");
 
-  const bodyHeadingRule = rule(".mantine-Modal-body :where(h3)");
+  const bodyHeadingRule = rule(".sf-modal-body :where(h3)");
   assert.match(declaration(bodyHeadingRule, "font-size"), /^[\d.]+rem$/);
   assert.equal(declaration(bodyHeadingRule, "color"), "var(--text)");
+
+  const shortViewport = mediaBlock("(max-height: 36rem)", css);
+  assert.match(shortViewport, /\.sf-modal-shell\s*\{[^}]*overflow:\s*auto;/);
+  assert.match(shortViewport, /\.sf-modal-body\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/);
 
   const closeRule = rule(".mantine-Modal-close");
   assert.equal(declaration(closeRule, "min-width"), "var(--target-min)");

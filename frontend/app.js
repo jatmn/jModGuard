@@ -3322,7 +3322,7 @@ function ModalDialogShell({
       ),
       headerSub,
     ),
-    h(Modal.Body, { className: bodyClassName || undefined }, children),
+    h("div", { className: `sf-modal-body ${bodyClassName}`.trim() }, children),
     footer ? h("footer", { className: `sf-modal-footer ${footerClassName}`.trim() }, footer) : null,
   );
 }

@@ -4070,13 +4070,13 @@ test('all six modal dialogs use Mantine Modal parts, sizes, and close/dirty-leav
     const header = dialog.querySelector('.mantine-Modal-header');
     const title = dialog.querySelector('.mantine-Modal-title');
     const closeBtn = dialog.querySelector('.mantine-Modal-close');
-    const body = dialog.querySelector('.mantine-Modal-body');
+    const body = dialog.querySelector('.sf-modal-body');
     const footer = dialog.querySelector('.sf-modal-footer');
-    assert.ok(header && title && closeBtn && body && footer, `${expectedTitle}: renders Mantine Header/Title/CloseButton/Body and shared footer`);
+    assert.ok(header && title && closeBtn && body && footer, `${expectedTitle}: renders Mantine Header/Title/CloseButton with shared body and footer`);
     assert.equal(title.localName, 'h2');
     assert.equal(title.textContent, expectedTitle);
     assert.equal(dialog.getAttribute('aria-labelledby'), title.id, `${expectedTitle}: aria-labelledby links Modal.Title`);
-    assert.equal(dialog.getAttribute('aria-describedby'), body.id, `${expectedTitle}: aria-describedby links Modal.Body`);
+    assert.equal(dialog.getAttribute('aria-describedby'), null, `${expectedTitle}: structured body is not wired as aria-describedby`);
     assert.equal(closeBtn.getAttribute('aria-label'), closeLabel);
     assert.equal(dialog.querySelector('.modal-box, .modal-action, .modal-overlay'), null, `${expectedTitle}: no retired daisy modal classes`);
     assert.equal(dialog.classList.contains('modal-overlay'), false);
@@ -6724,6 +6724,55 @@ test('the last case of a full page opens on screen and its file stacks on narrow
     const [subject, moderator] = m.cards;
     if (width < 720) assert.ok(moderator.top >= subject.bottom, `${width}px: Who cards stack`);
     else assert.equal(Math.round(moderator.top), Math.round(subject.top), `${width}px: Who cards sit side by side`);
+  }
+
+  // Enlarged text on short/narrow viewports: unified dialog scrolling keeps case content and footer actions reachable.
+  const enlargedBrowser = await launchFirefox(32);
+  try {
+    for (const [width, height] of [[360, 640], [667, 375]]) {
+      await enlargedBrowser.send('browsingContext.setViewport', { context: enlargedBrowser.context, viewport: { width, height } });
+      await enlargedBrowser.send('browsingContext.navigate', { context: enlargedBrowser.context, url, wait: 'complete' });
+      const { type, result, exceptionDetails } = await enlargedBrowser.send('script.evaluate', {
+        target: { context: enlargedBrowser.context },
+        awaitPromise: true,
+        expression: `(async () => {
+          const wait = () => new Promise(resolve => setTimeout(resolve, 50));
+          const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          for (let i = 0; i < 200 && !document.querySelector('#hub-nav [data-hub="records"]'); i++) await wait();
+          document.querySelector('#hub-nav [data-hub="records"]').click();
+          for (let i = 0; i < 200 && !document.querySelector('#tabs [data-tab="cases"]'); i++) await wait();
+          document.querySelector('#tabs [data-tab="cases"]').click();
+          for (let i = 0; i < 200 && document.querySelectorAll('tbody tr').length < 50; i++) await wait();
+          [...document.querySelectorAll('button[aria-label^="Open case"]')].at(-1).click();
+          for (let i = 0; i < 200 && !document.querySelector('.case-view .case-who'); i++) await wait();
+          await frame();
+          const shell = document.querySelector('.sf-modal-shell');
+          const body = shell.querySelector('.sf-modal-body');
+          const removeBtn = [...shell.querySelectorAll('.sf-modal-footer button')].find(b => b.textContent.includes('Remove case record'));
+          const shellRect = shell.getBoundingClientRect();
+          const bodyHeight = body.getBoundingClientRect().height;
+          shell.scrollTop = shell.scrollHeight;
+          await frame();
+          const removeRect = removeBtn.getBoundingClientRect();
+          return JSON.stringify({
+            viewport: { width: innerWidth, height: innerHeight },
+            shellRect: shellRect.toJSON(),
+            shellScrollHeight: shell.scrollHeight,
+            shellClientHeight: shell.clientHeight,
+            bodyHeight,
+            removeRect: removeRect.toJSON(),
+          });
+        })()`,
+      });
+      assert.equal(type, 'success', exceptionDetails?.text);
+      const m = JSON.parse(result.value);
+      assert.ok(m.bodyHeight >= 100, `${width}×${height} @32px: case body must remain readable (${JSON.stringify(m)})`);
+      assert.ok(m.shellScrollHeight > m.shellClientHeight, `${width}×${height} @32px: shell scrolls when dialog exceeds viewport`);
+      assert.ok(m.removeRect.bottom <= m.shellRect.bottom + 1 && m.removeRect.bottom <= m.viewport.height + 1,
+        `${width}×${height} @32px: Remove case record is reachable after scrolling (${JSON.stringify(m)})`);
+    }
+  } finally {
+    await enlargedBrowser.close();
   }
 });
 

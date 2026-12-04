@@ -279,10 +279,9 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .sf-modal-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; flex: 0 1 auto; min-width: 0; }
 .mantine-Modal-close { flex: 0 0 auto; margin-inline-start: 0; min-width: var(--target-min); min-height: var(--target-min); color: var(--text); background-color: var(--btn-subtle-bg); border: 1px solid var(--shell-border); border-radius: var(--radius-field); }
 .mantine-Modal-close:hover:not(:disabled) { background-color: var(--btn-hover); border-color: var(--input-border); }
-.mantine-Modal-body { flex: 1 1 auto; min-width: 0; min-height: 0; padding: 1rem 1.5rem; overflow: auto; }
-.mantine-Modal-body:where(:not(:only-child)) { padding-top: 1rem; }
-.mantine-Modal-body :where(h3) { font-size: .9375rem; line-height: 1.35; font-weight: 700; color: var(--text); }
-.mantine-Modal-body p { line-height: 1.5; }
+.sf-modal-body { flex: 1 1 auto; min-width: 0; min-height: 0; padding: 1rem 1.5rem; overflow: auto; }
+.sf-modal-body :where(h3) { font-size: .9375rem; line-height: 1.35; font-weight: 700; color: var(--text); }
+.sf-modal-body p { line-height: 1.5; }
 .sf-modal-footer { flex: 0 0 auto; display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: flex-end; gap: .5rem; padding: .75rem 1.5rem 1rem; border-top: 1px solid var(--shell-border); background: var(--panel); }
 .sf-modal-footer > .field { margin: 0 auto 0 0; flex: 1 1 13.75rem; }
 .sf-modal-footer > .field > .mantine-NativeSelect-root, .sf-modal-footer > .field > select { width: 100%; }
@@ -428,7 +427,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
   .dashboard-note { flex-direction: column; gap: .375rem; }
   .mantine-Modal-header { padding: min(.875rem, 10px) min(1.25rem, 12px); }
   .sf-modal-header-actions { order: 3; flex: 1 0 100%; }
-  .mantine-Modal-body { padding: min(1rem, 12px) min(1.25rem, 12px); }
+  .sf-modal-body { padding: min(1rem, 12px) min(1.25rem, 12px); }
   .sf-modal-footer { padding: min(.75rem, 10px) min(1.25rem, 12px); }
   .sf-modal-footer .mantine-Button-root { max-width: 100%; height: auto; }
   .sf-modal-footer .mantine-Button-label { white-space: normal; overflow: visible; }
@@ -436,6 +435,10 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
   .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
   .editor-footer { align-items: stretch; }
   .editor-footer .row { flex-wrap: wrap; }
+}
+@media (max-height: 36rem) {
+  .sf-modal-shell { overflow: auto; }
+  .sf-modal-body { flex: 0 0 auto; overflow: visible; }
 }
 
 /* Owner Updates shares the workspace palette and Mantine components. */
