@@ -3262,17 +3262,68 @@ function Workspace({ appearance }) {
           opened: !!display.editor,
           onClose: dismissOverlay,
           centered: true,
-          size: "56rem",
+          radius: "md",
+          size: modalSizeFor(display.editor),
           yOffset: "var(--dialog-gutter)",
           xOffset: "var(--dialog-gutter)",
           transitionProps: { duration: 0 },
-          classNames: { content: "modal-overlay" },
         },
         h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
         h(Modal.Content, {
           "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
         }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(ModalToastStatus)),
       ),
+  );
+}
+function modalSizeFor(editor) {
+  if (editor?.type === CaseView) return "60rem";
+  if (editor?.type === BanDialog) return "34rem";
+  return "56rem";
+}
+function ModalDialogShell({
+  className = "",
+  headerClassName = "",
+  eyebrow = null,
+  title,
+  titleProps = null,
+  titleExtra = null,
+  headerActions = null,
+  headerSub = null,
+  closeLabel = "Close",
+  bodyClassName = "",
+  footer = null,
+  footerClassName = "",
+  children,
+  ...rest
+}) {
+  const working = useContext(BusyContext);
+  return h(
+    "div",
+    { className: `sf-modal-shell ${className}`.trim(), ...rest },
+    h(
+      Modal.Header,
+      { className: headerClassName || undefined },
+      h(
+        "div",
+        { className: "sf-modal-header-main" },
+        h(
+          "div",
+          { className: "sf-modal-title-group" },
+          eyebrow ? h("span", { className: "eyebrow" }, eyebrow) : null,
+          h(
+            "div",
+            { className: "sf-modal-title-row" },
+            h(Modal.Title, titleProps, title),
+            titleExtra,
+          ),
+        ),
+        headerActions ? h("div", { className: "sf-modal-header-actions" }, headerActions) : null,
+        h(Modal.CloseButton, { "aria-label": closeLabel, title: closeLabel, disabled: working }),
+      ),
+      headerSub,
+    ),
+    h("div", { className: `sf-modal-body ${bodyClassName}`.trim() }, children),
+    footer ? h("footer", { className: `sf-modal-footer ${footerClassName}`.trim() }, footer) : null,
   );
 }
 function ModalToastStatus() {
@@ -6374,29 +6425,33 @@ function EditorSection({ title, hint, className = "", children }) {
 
 // Enabled and Dry-run sit in the header as toggles; their labels stay the
 // exact control names.
-function RuleEditorHeader({ title, enabled, dryRun, dryRunDisabled, enabledDisabled, disabled, requireChannels, hasChannels, onEnabled, onDryRun, dryRunRef }) {
+function RuleToggles({ enabled, dryRun, dryRunDisabled, enabledDisabled, disabled, requireChannels, hasChannels, onEnabled, onDryRun, dryRunRef }) {
+  return h(
+    "div",
+    { className: "rule-toggles" },
+    h(FieldSwitch, {
+      className: "toggle-label",
+      label: "Enabled",
+      ...(requireChannels ? { checked: enabled, disabled: !hasChannels } : { defaultChecked: enabled, disabled: disabled || enabledDisabled }),
+      onChange: (e) => onEnabled(e.target.checked),
+    }),
+    h(FieldSwitch, {
+      ref: dryRunRef,
+      className: "toggle-label",
+      label: "Dry-run (log only)",
+      defaultChecked: dryRun,
+      disabled: disabled || dryRunDisabled,
+      onChange: (e) => onDryRun(e.target.checked),
+    }),
+  );
+}
+
+function RuleEditorHeader({ title, ...toggleProps }) {
   return h(
     "div",
     { className: "editor-heading rule-editor-header" },
     h("div", { className: "rule-editor-title" }, h("span", { className: "eyebrow" }, "AUTOMOD RULE"), h("h3", { className: "sf-card-title" }, title)),
-    h(
-      "div",
-      { className: "rule-toggles" },
-      h(FieldSwitch, {
-        className: "toggle-label",
-        label: "Enabled",
-        ...(requireChannels ? { checked: enabled, disabled: !hasChannels } : { defaultChecked: enabled, disabled: disabled || enabledDisabled }),
-        onChange: (e) => onEnabled(e.target.checked),
-      }),
-      h(FieldSwitch, {
-        ref: dryRunRef,
-        className: "toggle-label",
-        label: "Dry-run (log only)",
-        defaultChecked: dryRun,
-        disabled: disabled || dryRunDisabled,
-        onChange: (e) => onDryRun(e.target.checked),
-      }),
-    ),
+    h(RuleToggles, toggleProps),
   );
 }
 
@@ -6839,24 +6894,72 @@ function CustomRuleEditor({ record: r, creating }) {
     rule.dry_run,
   );
   return h(
-    "div",
-    { className: "modal-box rule-editor", onInput: trackDraft },
-    h(RuleEditorHeader, {
+    ModalDialogShell,
+    {
+      className: "rule-editor",
+      onInput: trackDraft,
+      eyebrow: "AUTOMOD RULE",
       title: creating ? (preset ? r.name : "Add custom rule") : `Edit custom rule: ${r.name || r.rule_id}`,
-      enabled: rule.enabled,
-      requireChannels: preset,
-      hasChannels: rule.include_channels.length > 0,
-      dryRun: rule.dry_run,
-      dryRunDisabled: creating,
-      onEnabled: (on) => {
-        rule.enabled = on;
-        refresh();
-      },
-      onDryRun: (on) => {
-        rule.dry_run = on;
-        refresh();
-      },
-    }),
+      headerActions: h(RuleToggles, {
+        enabled: rule.enabled,
+        requireChannels: preset,
+        hasChannels: rule.include_channels.length > 0,
+        dryRun: rule.dry_run,
+        dryRunDisabled: creating,
+        onEnabled: (on) => {
+          rule.enabled = on;
+          refresh();
+        },
+        onDryRun: (on) => {
+          rule.dry_run = on;
+          refresh();
+        },
+      }),
+      footer: h(
+        React.Fragment,
+        null,
+        h(
+          ActionButton,
+          {
+            variant: "filled",
+            onClick: async () => {
+              if (!flushPendingIds(pending)) return;
+              const data = buildCustomRuleSaveBody(rule, creating);
+              const saved = await api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "PUT", { scope: "guild", data });
+              if (!applyConfigPatch(saved) && !(await loadConfig())) return;
+              const persisted = state.config.rules.find((record) => record.rule_id === r.rule_id)?.effective;
+              const removed = preset && persisted ? data.include_channels.length - persisted.include_channels.length : 0;
+              if (removed > 0) {
+                const channels = removed === 1 ? "1 unavailable channel" : `${removed} unavailable channels`;
+                const disabled = data.enabled && !persisted.enabled ? " The rule is now off." : "";
+                toast(`Rule saved. Removed ${channels}.${disabled}`);
+              } else {
+                toast("Rule saved", "success");
+              }
+              closeOverlay();
+              renderTab();
+            },
+          },
+          "Save",
+        ),
+        !creating
+          ? h(
+              ActionButton,
+              {
+                variant: "filled", color: "red",
+                onClick: async () => {
+                  await reloadAfter(() => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }), () => {
+                    toast("Rule deleted", "success");
+                    closeOverlay();
+                  });
+                },
+              },
+              "Delete",
+            )
+          : null,
+        h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+      ),
+    },
     h(RuleSummary, { text: summary }),
     h(
       EditorSection,
@@ -7086,50 +7189,6 @@ function CustomRuleEditor({ record: r, creating }) {
         kind === "honeypot_role" ? h("p", { className: "field-help" }, "For a hidden case, turn on Open a case and turn off Post to automod log.") : null,
       ),
     ),
-    h(
-      "div",
-      { className: "modal-action" },
-      h(
-        ActionButton,
-        {
-          variant: "filled",
-          onClick: async () => {
-            if (!flushPendingIds(pending)) return;
-            const data = buildCustomRuleSaveBody(rule, creating);
-            const saved = await api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "PUT", { scope: "guild", data });
-            if (!applyConfigPatch(saved) && !(await loadConfig())) return;
-            const persisted = state.config.rules.find((record) => record.rule_id === r.rule_id)?.effective;
-            const removed = preset && persisted ? data.include_channels.length - persisted.include_channels.length : 0;
-            if (removed > 0) {
-              const channels = removed === 1 ? "1 unavailable channel" : `${removed} unavailable channels`;
-              const disabled = data.enabled && !persisted.enabled ? " The rule is now off." : "";
-              toast(`Rule saved. Removed ${channels}.${disabled}`);
-            } else {
-              toast("Rule saved", "success");
-            }
-            closeOverlay();
-            renderTab();
-          },
-        },
-        "Save",
-      ),
-      !creating
-        ? h(
-            ActionButton,
-            {
-              variant: "filled", color: "red",
-              onClick: async () => {
-                await reloadAfter(() => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }), () => {
-                  toast("Rule deleted", "success");
-                  closeOverlay();
-                });
-              },
-            },
-            "Delete",
-          )
-        : null,
-      h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
-    ),
   );
 }
 
@@ -7175,19 +7234,56 @@ function OnboardingTrapEditor({ record }) {
     && Number(windowMinutes) === (expected.params?.join_window_minutes ?? 30);
   const lockLiveRemoval = managedRemoval && !matchesSavedLiveRemoval;
   return h(
-    "div",
-    { className: "modal-box rule-editor", onInput: trackDraft },
-    h(RuleEditorHeader, {
-      key: hasRole,
+    ModalDialogShell,
+    {
+      className: "rule-editor",
+      onInput: trackDraft,
+      eyebrow: "AUTOMOD RULE",
       title: record.name,
-      enabled: rule.enabled && hasRole,
-      dryRun: rule.dry_run,
-      disabled: !hasRole,
-      enabledDisabled: lockLiveRemoval && !rule.enabled && !rule.dry_run,
-      dryRunDisabled: lockLiveRemoval && rule.enabled && rule.dry_run,
-      onEnabled: (on) => { rule.enabled = on; refresh(); },
-      onDryRun: (on) => { rule.dry_run = on; refresh(); },
-    }),
+      headerActions: h(RuleToggles, {
+        key: hasRole,
+        enabled: rule.enabled && hasRole,
+        dryRun: rule.dry_run,
+        disabled: !hasRole,
+        enabledDisabled: lockLiveRemoval && !rule.enabled && !rule.dry_run,
+        dryRunDisabled: lockLiveRemoval && rule.enabled && rule.dry_run,
+        onEnabled: (on) => { rule.enabled = on; refresh(); },
+        onDryRun: (on) => { rule.dry_run = on; refresh(); },
+      }),
+      footer: h(
+        React.Fragment,
+        null,
+        h(ActionButton, {
+          variant: "filled",
+          onClick: async () => {
+            if (!flushPendingIds(pending)) return;
+            const roleId = roleIds[0] || null;
+            if (roleId === state.guildId) throw new Error("Choose a role other than @everyone");
+            if (canManageRemoval && (removalRoleIds.length > 5 || removalRoleIds.some((id) => id === state.guildId || id === roleId))) {
+              throw new Error("Choose up to five roles other than @everyone and the trap role to remove");
+            }
+            if (!/^\d+$/.test(windowMinutes) || Number(windowMinutes) > 1440) throw new Error("Enter a join window from 0 to 1440 minutes");
+            if (!/^\d+$/.test(cleanupMinutes) || Number(cleanupMinutes) > 60) throw new Error("Enter a cleanup window from 0 to 60 minutes");
+            const data = {
+              ...rule,
+              enabled: rule.enabled && roleId !== null,
+              params: {
+                ...rule.params,
+                role_id: roleId,
+                join_window_minutes: Number(windowMinutes),
+                cleanup_window_minutes: Number(cleanupMinutes),
+                ...(canManageRemoval ? { remove_role_ids: [...removalRoleIds] } : {}),
+              },
+            };
+            await reloadAfter(() => api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", { scope: "guild", data, expected }), () => {
+              toast("Rule saved", "success");
+              closeOverlay();
+            });
+          },
+        }, "Save"),
+        h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+      ),
+    },
     h(
       EditorSection,
       { title: "Trigger" },
@@ -7244,39 +7340,6 @@ function OnboardingTrapEditor({ record }) {
       h("p", { className: "field-help" }, "After a successful kick, delete tracked messages the member sent since joining within this window. Use 0 to leave their messages in place."),
     ),
     h("p", {}, h("a", { href: ONBOARDING_TRAP_GUIDE, className: "link" }, "Onboarding bot trap setup guide")),
-    h(
-      "div",
-      { className: "modal-action" },
-      h(ActionButton, {
-        variant: "filled",
-        onClick: async () => {
-          if (!flushPendingIds(pending)) return;
-          const roleId = roleIds[0] || null;
-          if (roleId === state.guildId) throw new Error("Choose a role other than @everyone");
-          if (canManageRemoval && (removalRoleIds.length > 5 || removalRoleIds.some((id) => id === state.guildId || id === roleId))) {
-            throw new Error("Choose up to five roles other than @everyone and the trap role to remove");
-          }
-          if (!/^\d+$/.test(windowMinutes) || Number(windowMinutes) > 1440) throw new Error("Enter a join window from 0 to 1440 minutes");
-          if (!/^\d+$/.test(cleanupMinutes) || Number(cleanupMinutes) > 60) throw new Error("Enter a cleanup window from 0 to 60 minutes");
-          const data = {
-            ...rule,
-            enabled: rule.enabled && roleId !== null,
-            params: {
-              ...rule.params,
-              role_id: roleId,
-              join_window_minutes: Number(windowMinutes),
-              cleanup_window_minutes: Number(cleanupMinutes),
-              ...(canManageRemoval ? { remove_role_ids: [...removalRoleIds] } : {}),
-            },
-          };
-          await reloadAfter(() => api(`/api/guilds/${state.guildId}/rules/${record.rule_id}`, "PUT", { scope: "guild", data, expected }), () => {
-            toast("Rule saved", "success");
-            closeOverlay();
-          });
-        },
-      }, "Save"),
-      h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
-    ),
   );
 }
 
@@ -7367,22 +7430,130 @@ function RuleEditor({ record: r }) {
         );
 
   return h(
-    "div",
-    { className: "modal-box rule-editor", onInput: trackDraft },
-    h(RuleEditorHeader, {
+    ModalDialogShell,
+    {
+      className: "rule-editor",
+      onInput: trackDraft,
+      eyebrow: "AUTOMOD RULE",
       title: `Edit rule: ${r.name}`,
-      enabled: rule.enabled,
-      dryRun,
-      dryRunRef,
-      onEnabled: (on) => {
-        rule.enabled = on;
-        refresh();
-      },
-      onDryRun: (on) => {
-        rule.dry_run = on;
-        setDryRun(on);
-      },
-    }),
+      headerActions: h(RuleToggles, {
+        enabled: rule.enabled,
+        dryRun,
+        dryRunRef,
+        onEnabled: (on) => {
+          rule.enabled = on;
+          refresh();
+        },
+        onDryRun: (on) => {
+          rule.dry_run = on;
+          setDryRun(on);
+        },
+      }),
+      footer: h(
+        React.Fragment,
+        null,
+        h(
+          ActionButton,
+          {
+            variant: "filled",
+            onClick: async () => {
+              let replaceVelocityLimit = false;
+              try {
+                if (spam) {
+                  // The header toggle is the source of truth, including scripted checks.
+                  const punish = !(dryRunRef.current?.checked ?? dryRun);
+                  setSpamRuleMode(rule, r.rule_id, punish, (key) => Number(values[key]), spamBan);
+                  if (!spamConfigured(r.rule_id, rule))
+                    throw new Error(
+                      "Channels must be 2–10 and window 1–600 seconds, all whole numbers. Images 1–10. Text length 1–2000.",
+                    );
+                } else if (r.rule_id !== "badword" && !knownSpam) {
+                  const params = {};
+                  // `rule` is the draft; compare limits with what the target scope stores.
+                  const persisted =
+                    (scopeSelRef.current?.value === "global" && state.guildId !== "0" ? r.global : r.effective)
+                      ?.params ?? {};
+                  const shown = r.effective?.params ?? {};
+                  for (const { key, label, max } of fields) {
+                    const raw = String(values[key] ?? "");
+                    const value = Number(raw);
+                    const validInteger = raw.trim() !== "" && Number.isSafeInteger(value) && value >= 0;
+                    if (max !== undefined) {
+                      // Keep an untouched limit or a restored legacy value outside the
+                      // accepted range. A valid input edit can replace a legacy value
+                      // even when both are displayed as the same number.
+                      if (raw === initialValues[key] && (!velocityLimitEdited.current || !validInteger || value > max)) {
+                        if (Object.hasOwn(shown, key)) params[key] = shown[key];
+                        continue;
+                      }
+                      replaceVelocityLimit = true;
+                    }
+                    const unchanged = max === undefined && value === persisted[key];
+                    if (raw.trim() === "" || Number.isNaN(value) || (!unchanged && !validInteger))
+                      throw new Error(`${label} must be a non-negative whole number.`);
+                    if (key === "window_secs" && (value < 1 || value > 600))
+                      throw new Error("Window must be 1–600 seconds.");
+                    if (max !== undefined && value > max)
+                      throw new Error(`${label} must be 0–${max}.`);
+                    params[key] = value;
+                  }
+                  if (r.rule_id === "invite") {
+                    params.allowlist_codes = String(values.allowlist_codes || "")
+                      .split(",")
+                      .map((code) => code.trim())
+                      .filter(Boolean);
+                  }
+                  rule.params = params;
+                }
+              } catch (e) {
+                toast("Invalid detection settings: " + e.message, "error");
+                return;
+              }
+              if (!flushPendingIds(pending)) return;
+              const scope = scopeSelRef.current.value;
+              const saved = await api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "PUT", {
+                scope,
+                data: rule,
+                clear_guild_override: scope === "global" && state.guildId !== "0",
+                ...(replaceVelocityLimit ? { replace_velocity_limit: true } : {}),
+              });
+              const savedLocally = applyConfigPatch(saved);
+              if (!savedLocally && !(await loadConfig())) return;
+              toast("Rule saved", "success");
+              closeOverlay();
+              renderTab();
+            },
+          },
+          "Save",
+        ),
+        h(
+          ActionButton,
+          {
+            variant: "filled", color: "red",
+            onClick: async () => {
+              await reloadAfter(
+                () => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }),
+                () => {
+                  toast("Rule reset", "success");
+                  closeOverlay();
+                },
+              );
+            },
+          },
+          "Reset to global",
+        ),
+        h(
+          ActionButton,
+          {
+            variant: "outline",
+            onClick: () => {
+              if (canLeave()) closeOverlay();
+            },
+          },
+          "Cancel",
+        ),
+      ),
+    },
     h(RuleSummary, { text: summary }),
     h(
       EditorSection,
@@ -7410,110 +7581,6 @@ function RuleEditor({ record: r }) {
       { title: "Scope", className: "rule-scope" },
       field("Applies to", scopeSel),
       h(RuleAdvanced, { rule, names, onChange: refresh, pending }),
-    ),
-    h(
-      "div",
-      { className: "modal-action" },
-      h(
-        ActionButton,
-        {
-          variant: "filled",
-          onClick: async () => {
-            let replaceVelocityLimit = false;
-            try {
-              if (spam) {
-                // The header toggle is the source of truth, including scripted checks.
-                const punish = !(dryRunRef.current?.checked ?? dryRun);
-                setSpamRuleMode(rule, r.rule_id, punish, (key) => Number(values[key]), spamBan);
-                if (!spamConfigured(r.rule_id, rule))
-                  throw new Error(
-                    "Channels must be 2–10 and window 1–600 seconds, all whole numbers. Images 1–10. Text length 1–2000.",
-                  );
-              } else if (r.rule_id !== "badword" && !knownSpam) {
-                const params = {};
-                // `rule` is the draft; compare limits with what the target scope stores.
-                const persisted =
-                  (scopeSelRef.current?.value === "global" && state.guildId !== "0" ? r.global : r.effective)
-                    ?.params ?? {};
-                const shown = r.effective?.params ?? {};
-                for (const { key, label, max } of fields) {
-                  const raw = String(values[key] ?? "");
-                  const value = Number(raw);
-                  const validInteger = raw.trim() !== "" && Number.isSafeInteger(value) && value >= 0;
-                  if (max !== undefined) {
-                    // Keep an untouched limit or a restored legacy value outside the
-                    // accepted range. A valid input edit can replace a legacy value
-                    // even when both are displayed as the same number.
-                    if (raw === initialValues[key] && (!velocityLimitEdited.current || !validInteger || value > max)) {
-                      if (Object.hasOwn(shown, key)) params[key] = shown[key];
-                      continue;
-                    }
-                    replaceVelocityLimit = true;
-                  }
-                  const unchanged = max === undefined && value === persisted[key];
-                  if (raw.trim() === "" || Number.isNaN(value) || (!unchanged && !validInteger))
-                    throw new Error(`${label} must be a non-negative whole number.`);
-                  if (key === "window_secs" && (value < 1 || value > 600))
-                    throw new Error("Window must be 1–600 seconds.");
-                  if (max !== undefined && value > max)
-                    throw new Error(`${label} must be 0–${max}.`);
-                  params[key] = value;
-                }
-                if (r.rule_id === "invite") {
-                  params.allowlist_codes = String(values.allowlist_codes || "")
-                    .split(",")
-                    .map((code) => code.trim())
-                    .filter(Boolean);
-                }
-                rule.params = params;
-              }
-            } catch (e) {
-              toast("Invalid detection settings: " + e.message, "error");
-              return;
-            }
-            if (!flushPendingIds(pending)) return;
-            const scope = scopeSelRef.current.value;
-            const saved = await api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "PUT", {
-              scope,
-              data: rule,
-              clear_guild_override: scope === "global" && state.guildId !== "0",
-              ...(replaceVelocityLimit ? { replace_velocity_limit: true } : {}),
-            });
-            const savedLocally = applyConfigPatch(saved);
-            if (!savedLocally && !(await loadConfig())) return;
-            toast("Rule saved", "success");
-            closeOverlay();
-            renderTab();
-          },
-        },
-        "Save",
-      ),
-      h(
-        ActionButton,
-        {
-          variant: "filled", color: "red",
-          onClick: async () => {
-            await reloadAfter(
-              () => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }),
-              () => {
-                toast("Rule reset", "success");
-                closeOverlay();
-              },
-            );
-          },
-        },
-        "Reset to global",
-      ),
-      h(
-        ActionButton,
-        {
-          variant: "outline",
-          onClick: () => {
-            if (canLeave()) closeOverlay();
-          },
-        },
-        "Cancel",
-      ),
     ),
   );
 }
@@ -8696,18 +8763,13 @@ function CommandEditor({ record: c }) {
       : h("p", { className: "field-help" }, spec ? "This built-in has no settings." : "This behavior has no form fields. Its saved settings are kept.");
 
   return h(
-    "div",
-    { className: "modal-box rule-editor command-editor", onInput: trackDraft },
-    h(
-      "div",
-      { className: "editor-heading rule-editor-header" },
-      h(
-        "div",
-        { className: "rule-editor-title" },
-        h("span", { className: "eyebrow" }, builtin ? "BUILT-IN COMMAND" : isPlan ? "CUSTOM COMMAND" : "COMMAND"),
-        h("h3", { className: "sf-card-title" }, isNew ? "New custom command" : `Edit command: ${c.name}`),
-      ),
-      h(
+    ModalDialogShell,
+    {
+      className: "rule-editor command-editor",
+      onInput: trackDraft,
+      eyebrow: builtin ? "BUILT-IN COMMAND" : isPlan ? "CUSTOM COMMAND" : "COMMAND",
+      title: isNew ? "New custom command" : `Edit command: ${c.name}`,
+      headerActions: h(
         "div",
         { className: "rule-toggles" },
         h(FieldSwitch, {
@@ -8720,7 +8782,90 @@ function CommandEditor({ record: c }) {
           },
         }),
       ),
-    ),
+      footer: h(
+        React.Fragment,
+        null,
+        field("Applies to", scopeSel),
+        h(
+          ActionButton,
+          {
+            variant: "filled",
+            hidden: fixed,
+            onClick: async () => {
+              data.name = String(data.name || "").trim().toLowerCase();
+              if (!data.name) return toast("Name required", "error");
+              // Typed role and channel IDs land in the data before it is checked.
+              if (!flushPendingIds(pending)) return;
+              const problem = commandFormError(data);
+              if (problem) return toast(problem, "error");
+              data.aliases = aliasText.value
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              // The server omits empty allowed roles; an untouched save sends the same shape.
+              const { grant_roles: grants, ...ungranted } = data;
+              const saved = grants.length && scopeSelRef.current.value !== "global" && state.guildId !== "0" ? data : ungranted;
+              await reloadAfter(
+                () =>
+                  isNew
+                    ? api(`/api/guilds/${state.guildId}/commands`, "POST", {
+                        scope: scopeSelRef.current.value,
+                        data: saved,
+                      })
+                    : api(`/api/guilds/${state.guildId}/commands/${encodeURIComponent(c.name)}`, "PUT", {
+                        scope: scopeSelRef.current.value,
+                        data: saved,
+                      }),
+                () => {
+                  toast("Command saved", "success");
+                  closeOverlay();
+                },
+              );
+            },
+          },
+          "Save",
+        ),
+        h(
+          ActionButton,
+          {
+            variant: "filled", color: "red",
+            // A built-in has nothing to delete until this server overrides it.
+            hidden: isNew || (builtin && (fixed || !c.guild_override)),
+            onClick: async () => {
+              if (!confirm(builtin ? `Reset ${c.name} to its default?` : `Delete command ${c.name}?`)) return;
+              // Prefer clearing a guild override (reset to global). Only delete the
+              // global row when there is no override and the caller is the bot owner.
+              const delScope = c.guild_override
+                ? "guild"
+                : c.scope === "global" && isBotOwner()
+                  ? "global"
+                  : "guild";
+              await reloadAfter(
+                () =>
+                  api(`/api/guilds/${state.guildId}/commands/${encodeURIComponent(c.name)}`, "DELETE", {
+                    scope: delScope,
+                  }),
+                () => {
+                  toast(builtin ? "Reset to default" : c.guild_override ? "Override cleared" : "Deleted", "success");
+                  closeOverlay();
+                },
+              );
+            },
+          },
+          builtin ? "Reset to default" : "Delete",
+        ),
+        h(
+          ActionButton,
+          {
+            variant: "outline",
+            onClick: () => {
+              if (canLeave()) closeOverlay();
+            },
+          },
+          "Cancel",
+        ),
+      ),
+    },
     h(RuleSummary, { text: commandSummaryText(globalTarget ? { ...data, grant_roles: [] } : data, names) }),
     fixed ? h("p", { className: "field-help" }, "Built-ins are changed one server at a time. Pick a server to edit this one.") : null,
     h(
@@ -8856,89 +9001,6 @@ function CommandEditor({ record: c }) {
             h("pre", { className: "mono raw-behavior", "aria-label": "Behavior as edited in this form (read-only)" }, JSON.stringify(data.behavior, null, 2)),
           )
         : null,
-    ),
-    h(
-      "div",
-      { className: "modal-action" },
-      field("Applies to", scopeSel),
-      h(
-        ActionButton,
-        {
-          variant: "filled",
-          hidden: fixed,
-          onClick: async () => {
-            data.name = String(data.name || "").trim().toLowerCase();
-            if (!data.name) return toast("Name required", "error");
-            // Typed role and channel IDs land in the data before it is checked.
-            if (!flushPendingIds(pending)) return;
-            const problem = commandFormError(data);
-            if (problem) return toast(problem, "error");
-            data.aliases = aliasText.value
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            // The server omits empty allowed roles; an untouched save sends the same shape.
-            const { grant_roles: grants, ...ungranted } = data;
-            const saved = grants.length && scopeSelRef.current.value !== "global" && state.guildId !== "0" ? data : ungranted;
-            await reloadAfter(
-              () =>
-                isNew
-                  ? api(`/api/guilds/${state.guildId}/commands`, "POST", {
-                      scope: scopeSelRef.current.value,
-                      data: saved,
-                    })
-                  : api(`/api/guilds/${state.guildId}/commands/${encodeURIComponent(c.name)}`, "PUT", {
-                      scope: scopeSelRef.current.value,
-                      data: saved,
-                    }),
-              () => {
-                toast("Command saved", "success");
-                closeOverlay();
-              },
-            );
-          },
-        },
-        "Save",
-      ),
-      h(
-        ActionButton,
-        {
-          variant: "filled", color: "red",
-          // A built-in has nothing to delete until this server overrides it.
-          hidden: isNew || (builtin && (fixed || !c.guild_override)),
-          onClick: async () => {
-            if (!confirm(builtin ? `Reset ${c.name} to its default?` : `Delete command ${c.name}?`)) return;
-            // Prefer clearing a guild override (reset to global). Only delete the
-            // global row when there is no override and the caller is the bot owner.
-            const delScope = c.guild_override
-              ? "guild"
-              : c.scope === "global" && isBotOwner()
-                ? "global"
-                : "guild";
-            await reloadAfter(
-              () =>
-                api(`/api/guilds/${state.guildId}/commands/${encodeURIComponent(c.name)}`, "DELETE", {
-                  scope: delScope,
-                }),
-              () => {
-                toast(builtin ? "Reset to default" : c.guild_override ? "Override cleared" : "Deleted", "success");
-                closeOverlay();
-              },
-            );
-          },
-        },
-        builtin ? "Reset to default" : "Delete",
-      ),
-      h(
-        ActionButton,
-        {
-          variant: "outline",
-          onClick: () => {
-            if (canLeave()) closeOverlay();
-          },
-        },
-        "Cancel",
-      ),
     ),
   );
 }
@@ -11234,17 +11296,15 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     };
   }, [base, attempt]);
   const short = caseId.slice(0, 8);
-  const header = h(
-    "header",
-    { className: "case-header" },
-    h(
-      "div",
-      { className: "case-title" },
-      h("h2", { title: caseId }, `Case ${short}`),
-      h(IconButton, { action: "copy", label: `Copy case ID ${caseId}`, onClick: () => navigator.clipboard.writeText(caseId) }),
-      h(IconButton, { action: "cancel", label: "Close case", variant: "subtle", className: "case-close", onClick: dismissOverlay }),
-    ),
-    view.status === "ready"
+  const shellProps = {
+    className: "case-view",
+    headerClassName: "case-header",
+    title: `Case ${short}`,
+    titleProps: { title: caseId },
+    titleExtra: h(IconButton, { action: "copy", label: `Copy case ID ${caseId}`, onClick: () => navigator.clipboard.writeText(caseId) }),
+    closeLabel: "Close case",
+    bodyClassName: "case-view-body",
+    headerSub: view.status === "ready"
       ? h(
           "div",
           { className: "case-tags" },
@@ -11254,12 +11314,11 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
           h(Badge, { component: "span", className: "badge badge-soft badge-sm" }, state.guilds.find((g) => g.id === guildId)?.name || "This server"),
         )
       : null,
-  );
+  };
   if (view.status !== "ready") {
     return h(
-      "div",
-      { className: "modal-box case-view", "aria-busy": view.status === "loading" },
-      header,
+      ModalDialogShell,
+      { ...shellProps, "aria-busy": view.status === "loading" },
       view.status === "loading"
         ? h("p", { className: "case-loading", role: "status", "aria-live": "polite" }, "Loading case…")
         : h(
@@ -11312,10 +11371,41 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     );
     onRemoved?.();
   };
+  const footer = !isPreview() && (canManageServer() || view.canDelete)
+    ? h(
+        React.Fragment,
+        null,
+        canManageServer()
+          ? h(
+              "div",
+              { className: "case-note-form" },
+              h(FieldTextarea, {
+                ref: noteRef,
+                rows: "2",
+                "aria-label": "Note",
+                placeholder: "Add a note for other moderators. Discord isn't changed.",
+              }),
+              h(ActionButton, { variant: "filled", size: "sm", type: "button", onClick: addNote }, "Add note"),
+            )
+          : null,
+        view.canDelete
+          ? h(
+              ActionButton,
+              {
+                type: "button",
+                size: "sm", className: "case-remove",
+                title: "Deletes jModGuard's private record only. Discord isn't changed.",
+                onClick: remove,
+              },
+              h(Icon, { name: ACTION_ICONS.remove.icon, intent: ACTION_ICONS.remove.intent }),
+              "Remove case record",
+            )
+          : null,
+      )
+    : null;
   return h(
-    "div",
-    { className: "modal-box case-view", onInput: trackDraft },
-    header,
+    ModalDialogShell,
+    { ...shellProps, onInput: trackDraft, footerClassName: "case-actions", footer },
     h(
       "section",
       { className: "case-section", "aria-label": "Who" },
@@ -11344,38 +11434,6 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
       h("h3", {}, "Evidence"),
       h(CaseEvidence, { guildId, caseId, texts, files: view.files, names, channels: view.channels }),
     ),
-    !isPreview() && (canManageServer() || view.canDelete)
-      ? h(
-          "div",
-          { className: "case-actions" },
-          canManageServer()
-            ? h(
-                "div",
-                { className: "case-note-form" },
-                h(FieldTextarea, {
-                  ref: noteRef,
-                  rows: "2",
-                  "aria-label": "Note",
-                  placeholder: "Add a note for other moderators. Discord isn't changed.",
-                }),
-                h(ActionButton, { variant: "filled", size: "sm", type: "button", onClick: addNote }, "Add note"),
-              )
-            : null,
-          view.canDelete
-            ? h(
-                ActionButton,
-                {
-                  type: "button",
-                  size: "sm", className: "case-remove",
-                  title: "Deletes jModGuard's private record only. Discord isn't changed.",
-                  onClick: remove,
-                },
-                h(Icon, { name: ACTION_ICONS.remove.icon, intent: ACTION_ICONS.remove.intent }),
-                "Remove case record",
-              )
-            : null,
-        )
-      : null,
   );
 }
 
@@ -13748,18 +13806,20 @@ function BanDialog({ guildId, onDone }) {
     else onDone();
   };
   return h(
-    "div",
-    { className: "modal-box ban-dialog" },
-    h(
-      "header",
-      { className: "case-header" },
-      h(
-        "div",
-        { className: "case-title" },
-        h("h2", null, "Ban a user"),
-        h(IconButton, { action: "cancel", label: "Close", variant: "subtle", className: "case-close", onClick: close }),
-      ),
-    ),
+    ModalDialogShell,
+    {
+      className: "ban-dialog",
+      title: "Ban a user",
+      closeLabel: "Close",
+      footer: receipt
+        ? h(ActionButton, { type: "button", size: "sm", onClick: closeOverlay }, "Close")
+        : h(
+            React.Fragment,
+            null,
+            h(ActionButton, { type: "button", variant: "filled", color: "red", disabled: !durationValid, onClick: submit }, h(Icon, { name: "hammer" }), "Ban user"),
+            h(ActionButton, { type: "button", variant: "default", onClick: close }, "Cancel"),
+          ),
+    },
     receipt
       ? h(
           "div",
@@ -13771,7 +13831,6 @@ function BanDialog({ guildId, onDone }) {
             banReceiptText(receipt),
           ),
           h("p", { className: "field-help" }, "Bot actions keeps this result."),
-          h("div", { className: "row" }, h(ActionButton, { type: "button", size: "sm", onClick: closeOverlay }, "Close")),
         )
       : h(
           "div",
@@ -13825,12 +13884,6 @@ function BanDialog({ guildId, onDone }) {
                 markDirty();
               },
             }),
-          ),
-          h(
-            "div",
-            { className: "row" },
-            h(ActionButton, { type: "button", variant: "filled", color: "red", disabled: !durationValid, onClick: submit }, h(Icon, { name: "hammer" }), "Ban user"),
-            h(ActionButton, { type: "button", variant: "default", onClick: close }, "Cancel"),
           ),
         ),
   );
