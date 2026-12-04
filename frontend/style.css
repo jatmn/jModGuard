@@ -178,8 +178,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 #content p { line-height: 1.5; }
 #content .card { border: 1px solid var(--shell-border); }
 #content .card-body { gap: .75rem; }
-/* Compact tables and stats. */
-.table :where(th, td) { padding-block: .375rem; padding-inline: .625rem; }
+/* Compact stats. */
 .stats .stat { padding: .5rem .75rem; row-gap: 2px; }
 .stat-title { color: var(--muted); font-size: .75rem; }
 .stat-value { font-size: var(--stat-value-size); line-height: 1.3; }
@@ -343,7 +342,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .reference-panel summary { cursor: pointer; font-weight: 650; }
 .reference-panel p { margin-top: 8px; }
 .template-variable-group h3 { margin: 12px 0 4px; font-size: var(--ui-font-size-sm); font-weight: 650; }
-.template-variable-group .table td:first-child, .template-variable-group .table td:last-child { overflow-wrap: anywhere; }
+.template-variable-group .mantine-Table-table td:first-child, .template-variable-group .mantine-Table-table td:last-child { overflow-wrap: anywhere; }
 .template-rendering-notes { margin-top: 12px; }
 .template-rendering-notes ul { margin: 8px 0 0; padding-left: 20px; list-style: disc; }
 .template-editor { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -447,7 +446,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .chart-font-probe { position: absolute; width: 1em; height: 1em; visibility: hidden; }
 
 #platform-analytics .table-scroll { margin-top: 12px; }
-#platform-analytics .table th, #platform-analytics .table td { white-space: nowrap; }
+#platform-analytics .mantine-Table-table th, #platform-analytics .mantine-Table-table td { white-space: nowrap; }
 
 .log-embed { border-left: 4px solid; border-radius: 4px; padding: 8px 12px; background: var(--hero); overflow-wrap: anywhere; }
 .log-embed-title { display: block; margin-bottom: 8px; }

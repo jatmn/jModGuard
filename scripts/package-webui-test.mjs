@@ -105,10 +105,13 @@ test("WebUI ships Mantine components without the retired UI libraries", () => {
 
 test("WebUI CSS retains used widgets and excludes unused component families", () => {
   const css = fs.readFileSync(path.join(repo, "dist/frontend/style.css"), "utf8");
-  for (const name of ["alert", "badge", "card", "checkbox", "hero", "input", "menu", "modal-overlay", "select", "stat", "table", "textarea", "toggle"]) {
+  for (const name of ["alert", "badge", "card", "checkbox", "hero", "input", "menu", "modal-overlay", "select", "stat", "textarea", "toggle"]) {
     assert.ok(new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), "missing " + name);
   }
   assert.ok(!/\.btn(?=[^a-zA-Z0-9_-])/.test(css), "retired daisy .btn must not be emitted");
+  assert.ok(!/\.table(?=[^a-zA-Z0-9_-])/.test(css), "retired daisy .table must not be emitted");
+  assert.ok(!/\.table-zebra(?=[^a-zA-Z0-9_-])/.test(css), "retired daisy .table-zebra must not be emitted");
+  assert.ok(css.includes(".table-scroll{"), "horizontal table scroll wrapper must stay emitted");
   for (const name of ["carousel", "chat", "countdown", "dock", "drawer", "rating", "timeline"]) {
     assert.ok(!new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), "unused " + name);
   }
@@ -118,7 +121,7 @@ test("WebUI CSS retains used widgets and excludes unused component families", ()
   // Selective imports keep unused Mantine component styles out of the release.
   const { css: metadata } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
   assert.ok(!Object.keys(metadata.inputs).some((name) => /@mantine\/core\/styles(?:\.layer)?\.css$/.test(name)));
-  for (const name of ["ActionIcon", "Button"]) {
+  for (const name of ["ActionIcon", "Button", "Table"]) {
     assert.ok(Object.keys(metadata.inputs).some((file) => file.endsWith(`/@mantine/core/styles/${name}.layer.css`)), "missing Mantine CSS " + name);
   }
   for (const name of ["bg-base-300", "text-secondary", "rounded-t-box", "rounded-selector"]) {

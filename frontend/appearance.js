@@ -144,6 +144,20 @@ const webuiTheme = {
         zIndex: 400,
       },
     },
+    Table: {
+      defaultProps: {
+        withRowBorders: true,
+        verticalSpacing: ".375rem",
+        horizontalSpacing: ".625rem",
+      },
+      vars: () => ({
+        table: {
+          "--table-border-color": "var(--shell-border)",
+          "--table-striped-color": "var(--panel2)",
+          "--table-hover-color": "var(--panel2)",
+        },
+      }),
+    },
   },
 };
 
