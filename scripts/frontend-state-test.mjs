@@ -5263,6 +5263,18 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   await click('[data-confirm-cancel]');
   await wait(`!${node('[data-confirm-dialog]')} && location.href === ${JSON.stringify(settingsUrl)}`, 'declining Back restores the current history entry');
   assert.equal(await read(`${setting}.value`), 'unsaved');
+  // Back -> Forward while prompt is pending -> Keep editing must release the guard so subsequent tab clicks work.
+  await read('history.back()');
+  await wait(`Boolean(${node('[data-confirm-dialog]')})`, 'Back opens confirmation before Forward');
+  await read('history.forward()');
+  await wait(`location.href === ${JSON.stringify(settingsUrl)} && Boolean(${node('[data-confirm-dialog]')})`, 'Forward returns to Settings while confirmation remains open');
+  await click('[data-confirm-cancel]');
+  await wait(`!${node('[data-confirm-dialog]')} && location.href === ${JSON.stringify(settingsUrl)}`, 'Keep editing after Forward keeps Settings without stalling');
+  assert.equal(await read(`${setting}.value`), 'unsaved');
+  await click('[data-hub="records"]');
+  await wait(`Boolean(${node('[data-confirm-dialog]')})`, 'next hub click after Back->Forward->Keep editing still opens its own discard prompt');
+  await click('[data-confirm-cancel]');
+  await wait(`!${node('[data-confirm-dialog]')}`, 'canceling the follow-up navigation prompt closes cleanly');
   await read('history.back()');
   await wait(`Boolean(${node('[data-confirm-dialog]')})`, 'second Back opens the in-app confirmation modal');
   await click('[data-confirm-accept]');
@@ -18362,4 +18374,79 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
     assert.notEqual(outcome.checks[theme].bg, outcome.checks[theme].fg, `${theme} dialog text contrasts with surface`);
   }
   assert.notEqual(outcome.checks.light.bg, outcome.checks.dark.bg, 'Light and Dark dialogs use distinct theme surfaces');
+
+  // Enlarged text (64px default font) on a 320x640 viewport: action labels wrap cleanly inside buttons and focused action is visible on open.
+  const enlarged = await launchFirefox(64);
+  try {
+    await enlarged.send('browsingContext.setViewport', { context: enlarged.context, viewport: { width: 320, height: 640 } });
+    await enlarged.send('browsingContext.navigate', { context: enlarged.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+    const enlargedRes = await enlarged.send('script.evaluate', {
+      target: { context: enlarged.context },
+      awaitPromise: true,
+      expression: `(async () => {
+        const wait = (fn, label) => new Promise((resolve, reject) => {
+          const start = Date.now();
+          const tick = () => {
+            const val = fn();
+            if (val) return resolve(val);
+            if (Date.now() - start > 5000) return reject(new Error('Timed out: ' + label));
+            setTimeout(tick, 25);
+          };
+          tick();
+        });
+        const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        (await wait(() => document.querySelector('#hub-nav [data-hub="config"]'), 'config hub')).click();
+        (await wait(() => document.querySelector('#tabs [data-tab="settings"]'), 'settings tab')).click();
+        const input = await wait(() => document.querySelector('#content input[type="text"]'), 'settings input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'dirty-enlarged');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(() => document.querySelector('#workspace-status')?.textContent === 'Unsaved changes', 'dirty status');
+        document.querySelector('#hub-nav [data-hub="command"]').click();
+        const modal = await wait(() => document.querySelector('[data-confirm-dialog]'), 'confirm modal 64px');
+        await wait(() => document.querySelector('[data-confirm-dialog] :focus'), 'confirm focus 64px');
+        await frame();
+        const modalRect = modal.getBoundingClientRect();
+        const focused = document.activeElement;
+        const focusedRect = focused.getBoundingClientRect();
+        const buttons = [...modal.querySelectorAll('.sf-confirm-footer button')].map((button) => {
+          const label = button.querySelector('.mantine-Button-label') || button;
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const textRect = range.getBoundingClientRect();
+          const btnRect = button.getBoundingClientRect();
+          return {
+            text: button.textContent.trim(),
+            btnRect: btnRect.toJSON(),
+            textRect: textRect.toJSON(),
+          };
+        });
+        return JSON.stringify({
+          viewport: { width: innerWidth, height: innerHeight },
+          modalRect: modalRect.toJSON(),
+          focusedText: focused.textContent.trim(),
+          focusedRect: focusedRect.toJSON(),
+          buttons,
+        });
+      })()`,
+    });
+    assert.ok(enlargedRes.result, `Firefox 64px script failed: ${JSON.stringify(enlargedRes.exceptionDetails)}`);
+    const m = JSON.parse(enlargedRes.result.value);
+    assert.equal(m.buttons.length, 2, JSON.stringify(m));
+    for (const b of m.buttons) {
+      assert.ok(b.btnRect.right <= m.modalRect.right + 1, `button fits inside dialog: ${JSON.stringify(b)}`);
+      assert.ok(
+        b.textRect.left >= b.btnRect.left - 1 && b.textRect.right <= b.btnRect.right + 1 &&
+        b.textRect.top >= b.btnRect.top - 1 && b.textRect.bottom <= b.btnRect.bottom + 1,
+        `label text bounds fit inside button without clipping: ${JSON.stringify(b)}`,
+      );
+    }
+    assert.equal(m.focusedText, 'Keep editing');
+    assert.ok(
+      m.focusedRect.top >= m.modalRect.top - 1 && m.focusedRect.bottom <= m.modalRect.bottom + 1 &&
+      m.focusedRect.top >= 0 && m.focusedRect.bottom <= m.viewport.height + 1,
+      `initially focused action is visible on open: ${JSON.stringify(m)}`,
+    );
+  } finally {
+    await enlarged.close();
+  }
 });

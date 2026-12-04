@@ -460,8 +460,12 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
   .sf-modal-footer { padding: min(.75rem, 10px) min(1.25rem, 12px); }
   .sf-modal-footer .mantine-Button-root { max-width: 100%; height: auto; }
   .sf-modal-footer .mantine-Button-label { white-space: normal; overflow: visible; }
-  .sf-confirm-footer .mantine-Button-root { max-width: 100%; height: auto; }
-  .sf-confirm-footer .mantine-Button-label { white-space: normal; overflow: visible; }
+  .sf-confirm-header { padding: min(.75rem, 10px) min(1.125rem, 12px); }
+  .sf-confirm-body { padding: min(.875rem, 10px) min(1.125rem, 12px); }
+  .sf-confirm-footer { padding: min(.75rem, 10px) min(1.125rem, 12px); }
+  .sf-confirm-footer .mantine-Button-root { max-width: 100%; min-width: 0; height: auto; --button-padding-x: min(.75rem, 12px); padding-inline: min(.75rem, 12px); padding-block: min(.375rem, 6px); }
+  .sf-confirm-footer .mantine-Button-inner { min-width: 0; overflow: visible; }
+  .sf-confirm-footer .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center; line-height: 1.25; }
   .editor-columns { grid-template-columns: minmax(0, 1fr); }
   .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
   .editor-footer { align-items: stretch; }

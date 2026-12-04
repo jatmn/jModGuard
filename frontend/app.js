@@ -105,6 +105,23 @@ function runAfterLeave(action) {
 }
 function ConfirmDialog() {
   const dialog = useStore(confirmUi, (snapshot) => snapshot.dialog);
+  const contentRef = useRef(null);
+  useEffect(() => {
+    if (!dialog) return;
+    const reveal = () => {
+      const rootEl = contentRef.current;
+      const target = rootEl?.querySelector("[data-autofocus='true']") || rootEl?.querySelector("[data-confirm-cancel='true']");
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "nearest" });
+      }
+    };
+    if (typeof window.requestAnimationFrame !== "function") {
+      reveal();
+      return;
+    }
+    const frame = window.requestAnimationFrame(reveal);
+    return () => window.cancelAnimationFrame?.(frame);
+  }, [dialog]);
   return h(
     Modal.Root,
     {
@@ -123,6 +140,7 @@ function ConfirmDialog() {
     h(
       Modal.Content,
       {
+        ref: contentRef,
         "data-confirm-dialog": "true",
       },
       h(
@@ -3856,6 +3874,7 @@ function workspaceKey() {
 const savedWorkspaceLocation = "jmodguard.list-before-login";
 let workspaceHistoryIndex = null;
 let restoringWorkspaceHistory = false;
+let pendingHistoryLeave = false;
 
 function readWorkspaceLink(query) {
   const { list, guild, caseId } = readListLocation(query);
@@ -3972,10 +3991,11 @@ function restoreWorkspace(enrollmentSelection) {
 function restoreWorkspaceHistory(event) {
   const index = event.state?.workspaceIndex;
   if (index === workspaceHistoryIndex) {
-    restoringWorkspaceHistory = false;
+    if (!pendingHistoryLeave) restoringWorkspaceHistory = false;
     return;
   }
   if (ui.getSnapshot().view !== "main-view" || workspaceHistoryIndex === null || !Number.isSafeInteger(index) || index < 0) return;
+  if (pendingHistoryLeave) return;
   const apply = () => {
     flushSync(() => {
       const previousGuild = state.guildId, previousTab = state.tab;
@@ -3985,14 +4005,18 @@ function restoreWorkspaceHistory(event) {
       void showWorkspacePage(previousGuild, previousTab);
     });
   };
-  const reject = (expectedIndex) => {
+  const reject = (expectedIndex, fromIndex) => {
+    if (!Number.isSafeInteger(fromIndex) || fromIndex === expectedIndex) {
+      restoringWorkspaceHistory = false;
+      return;
+    }
     // popstate is delivered after traversal. Undo only the rejected traversal,
     // leaving the current entry, drafts, and the forward stack intact.
     restoringWorkspaceHistory = true;
-    history.go(expectedIndex - index);
+    history.go(expectedIndex - fromIndex);
   };
   if (ui.getSnapshot().activity === "busy") {
-    reject(workspaceHistoryIndex);
+    reject(workspaceHistoryIndex, index);
     return;
   }
   if (ui.getSnapshot().edits !== "dirty") {
@@ -4001,12 +4025,16 @@ function restoreWorkspaceHistory(event) {
   }
   const expectedIndex = workspaceHistoryIndex;
   restoringWorkspaceHistory = true;
+  pendingHistoryLeave = true;
   confirmLeave().then((accepted) => {
+    pendingHistoryLeave = false;
+    const liveIndex = history.state?.workspaceIndex;
     if (!accepted) {
-      reject(expectedIndex);
+      reject(expectedIndex, liveIndex);
       return;
     }
     restoringWorkspaceHistory = false;
+    if (liveIndex === expectedIndex) return;
     apply();
   });
 }
