@@ -57,31 +57,85 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
 .mantine-Button-root .mantine-Button-section[data-position="left"] { margin-inline-end: .375rem; }
 .mantine-Button-root .mantine-Button-section[data-position="right"] { margin-inline-start: .375rem; }
 
-.input, .select, .textarea {
+.mantine-Input-wrapper {
+  --input-height-md: var(--control-height);
+  --input-height-sm: var(--compact-height);
+  --input-height-xs: var(--target-min);
+  --input-height: var(--control-height);
+  --input-radius: var(--radius-field);
+  --input-padding: .625rem;
+  --input-color: var(--text);
+  --input-bd-focus: var(--accent);
+}
+.mantine-Input-wrapper[data-size="sm"] { --input-height: var(--compact-height); --input-fz: var(--ui-font-size-sm); }
+.mantine-Input-wrapper[data-size="xs"] { --input-height: var(--target-min); --input-fz: var(--ui-font-size-sm); }
+.mantine-Input-wrapper:not([data-variant="unstyled"]):not([data-error]):not([data-success]) {
+  --input-bg: var(--input);
+  --input-bd: var(--input-border);
+}
+.mantine-Input-wrapper[data-error]:not([data-variant="unstyled"]) { --input-bd: var(--bad); }
+.mantine-Input-input {
   max-width: 100%;
-  min-height: var(--control-height);
-  padding: .125rem .625rem;
-  border: 1px solid var(--input-border);
-  border-radius: var(--radius-field);
+  height: var(--input-height, var(--control-height));
+  min-height: var(--input-height, var(--control-height));
+  border: 1px solid var(--input-bd, var(--input-border));
+  border-radius: var(--input-radius, var(--radius-field));
+  background-color: var(--input-bg, var(--input));
+  color: var(--input-color, var(--text));
+}
+.mantine-Textarea-input { height: auto; min-height: 4rem; padding-block: .375rem; }
+
+.mantine-Checkbox-root {
+  --checkbox-size-xs: var(--target-min);
+  --checkbox-size-sm: var(--target-min);
+  --checkbox-size-md: var(--target-min);
+  --checkbox-size: var(--target-min);
+  --checkbox-color: var(--accent);
+  --checkbox-icon-color: var(--accent-text);
+  --label-offset-start: .5rem;
+}
+.mantine-Checkbox-body, .mantine-Switch-body { align-items: center; }
+.mantine-Checkbox-input {
+  width: var(--checkbox-size, var(--target-min));
+  height: var(--checkbox-size, var(--target-min));
   background-color: var(--input);
-  color: var(--text);
+  border: 1px solid var(--input-border);
+  cursor: pointer;
 }
-.input-sm, .select-sm, .textarea-sm { min-height: var(--compact-height); font-size: var(--ui-font-size-sm); }
-.select:not(select) { display: inline-flex; align-items: center; gap: .375rem; }
-.select:not(select)::after {
-  content: "";
-  width: .375rem;
-  height: .375rem;
-  border-bottom: 1px solid currentColor;
-  border-inline-end: 1px solid currentColor;
-  transform: translateY(-.125rem) rotate(45deg);
+.mantine-Checkbox-input:checked { background-color: var(--accent); border-color: var(--accent); }
+.mantine-Checkbox-input:disabled { cursor: not-allowed; background-color: var(--panel2); border-color: var(--shell-border); }
+.mantine-Checkbox-label, .mantine-Switch-label { font-size: .75rem; font-weight: 650; color: var(--text); }
+
+.mantine-Switch-root {
+  --switch-height-xs: var(--target-min);
+  --switch-height-sm: var(--target-min);
+  --switch-height-md: var(--target-min);
+  --switch-height: var(--target-min);
+  --switch-width-xs: 2.5rem;
+  --switch-width-sm: 2.5rem;
+  --switch-width-md: 2.5rem;
+  --switch-width: 2.5rem;
+  --switch-thumb-size-xs: .875rem;
+  --switch-thumb-size-sm: .875rem;
+  --switch-thumb-size-md: .875rem;
+  --switch-thumb-size: .875rem;
+  --switch-track-label-padding-xs: .1875rem;
+  --switch-track-label-padding-sm: .1875rem;
+  --switch-track-label-padding-md: .1875rem;
+  --switch-track-label-padding: .1875rem;
+  --switch-color: var(--accent);
+  --label-offset-start: .5rem;
 }
-.textarea { min-height: 4rem; padding-block: .375rem; }
-.checkbox, .toggle { width: var(--target-min); height: var(--target-min); margin: 0; accent-color: var(--accent); flex: none; cursor: pointer; }
-.toggle { appearance: none; display: inline-grid; place-items: center start; height: var(--target-min); width: 2.5rem; padding: .1875rem; border: 1px solid var(--input-border); border-radius: 1rem; background: var(--panel2); }
-.toggle::before { content: ""; width: .875rem; height: .875rem; border-radius: 50%; background: var(--muted); }
-.toggle:checked { background: var(--accent); border-color: var(--accent); justify-items: end; }
-.toggle:checked::before { background: var(--accent-text); }
+.mantine-Switch-track {
+  min-height: var(--switch-height, var(--target-min));
+  min-width: var(--switch-width, 2.5rem);
+  border: 1px solid var(--input-border);
+  background-color: var(--panel2);
+}
+.mantine-Switch-thumb { background-color: var(--muted); }
+.mantine-Switch-input:checked + .mantine-Switch-track { background-color: var(--accent); border-color: var(--accent); }
+.mantine-Switch-input:checked + .mantine-Switch-track > .mantine-Switch-thumb { background-color: var(--accent-text); }
+.mantine-Switch-input:disabled + .mantine-Switch-track { opacity: .65; cursor: not-allowed; }
 :is(button, input, select, textarea):disabled { cursor: not-allowed; }
 
 .card { min-width: 0; background: var(--panel); border-radius: var(--radius-box); }

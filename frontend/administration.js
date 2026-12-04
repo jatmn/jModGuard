@@ -7,7 +7,7 @@ import { noAutofill } from "./no-autofill.js";
    authoritative. */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Box, Button, Paper } from "../tools/webui/mantine.js";
+import { Badge, Box, Button, NativeSelect, Paper, TextInput } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Access, snapshot freshness and mutation activity are independent dimensions.
@@ -297,7 +297,7 @@ function ComponentCard({ record, revision }) {
       h("fieldset", { className: "fieldset administration-policy", disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") },
         h("legend", { className: "fieldset-legend" }, "Release policy"),
         h("label", { className: "fieldset field" }, h("span", { className: "fieldset-legend" }, "Release channel"),
-          h(Box, { component: "select", className: "select select-sm", "aria-label": `${record.component} release channel`, value: channel,
+          h(NativeSelect, { size: "sm", "aria-label": `${record.component} release channel`, value: channel,
             onChange: event => {
               const value = event.target.value; setChannel(value);
               return mutate(record, "Save release channel", () => {
@@ -306,7 +306,7 @@ function ComponentCard({ record, revision }) {
               });
             } }, ...["latest", "stable", "nightly"].map(value => h("option", { key: value, value }, value === "latest" ? "Latest published build" : value === "stable" ? "Stable releases" : "Nightly releases")))),
         h("label", { className: "fieldset field" }, h("span", { className: "fieldset-legend" }, "Automatic installation"),
-          h(Box, { component: "select", className: "select select-sm", "aria-label": `${record.component} automatic installation cadence`, value: cadence,
+          h(NativeSelect, { size: "sm", "aria-label": `${record.component} automatic installation cadence`, value: cadence,
             onChange: event => {
               const value = event.target.value; setCadence(value);
               return mutate(record, "Save automatic installation", () => {
@@ -328,7 +328,7 @@ function AlertChannelCard({ revision }) {
       h("p", { className: "muted" }, "The bot posts here once when boot repair can't restore the recorded bot or API release."),
       !saved && h("p", { id: "alert-channel-unset", className: "muted" }, "No alert channel is set. Mismatches are logged and shown on the component cards."),
       h("label", { className: "fieldset field" }, h("span", { className: "fieldset-legend" }, "Alert channel ID"),
-        h(Box, noAutofill({ component: "input", id: "alert-channel-id", className: "input input-sm", inputMode: "numeric", value, disabled: blocked,
+        h(TextInput, noAutofill({ id: "alert-channel-id", size: "sm", inputMode: "numeric", value, disabled: blocked,
           onChange: event => setValue(event.target.value) }))),
       h("div", { className: "card-actions" },
         h(Button, { id: "save-alert-channel", type: "button", size: "sm", variant: "default", disabled: blocked || value.trim() === saved,

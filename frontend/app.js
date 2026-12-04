@@ -27,7 +27,7 @@ import { noAutofill } from "./no-autofill.js";
 import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext, useId } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ActionIcon, Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, Tooltip, UnstyledButton, notifications } from "../tools/webui/mantine.js";
+import { ActionIcon, Badge, Box, Button, Checkbox, FocusTrap, Modal, NativeSelect, Paper, Switch, Table, TextInput, Textarea, Tooltip, UnstyledButton, notifications } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
@@ -117,14 +117,22 @@ function useDraftControl({ draftKey, defaultValue, onChange, ...props }, multili
     },
   };
 }
-function Input(props) {
-  return h(Box, { component: "input", id: useContext(FieldId), ...noAutofill(useDraftControl(props)) });
+function FieldInput(props) {
+  return h(TextInput, { id: useContext(FieldId), ...noAutofill(useDraftControl(props)) });
 }
-function Textarea(props) {
-  return h(Box, { component: "textarea", id: useContext(FieldId), ...noAutofill(useDraftControl(props, true)) });
+function FieldTextarea(props) {
+  return h(Textarea, { id: useContext(FieldId), ...noAutofill(useDraftControl(props, true)) });
 }
-function Select(props) {
-  return h(Box, { component: "select", id: useContext(FieldId), ...useDraftControl(props) });
+function FieldSelect(props) {
+  return h(NativeSelect, { id: useContext(FieldId), ...useDraftControl(props) });
+}
+function FieldSwitch(props) {
+  const working = useContext(BusyContext);
+  return h(Switch, noAutofill({ ...props, disabled: working || props.disabled }));
+}
+function FieldCheckbox(props) {
+  const working = useContext(BusyContext);
+  return h(Checkbox, noAutofill({ ...props, disabled: working || props.disabled }));
 }
 function OwnerTools() {
   const profile = useRef(null);
@@ -173,8 +181,8 @@ function OwnerTools() {
       "View as…",
     ),
     canManageServer() && h(
-      Select,
-      { ref: profile, className: "select", "aria-label": "Preview profile" },
+      FieldSelect,
+      { ref: profile, "aria-label": "Preview profile" },
       h("option", { value: "administrator" }, "Administrator"),
       h("option", { value: "moderator" }, "Moderator (read-only)"),
       h("option", { value: "settings" }, "Settings"),
@@ -335,7 +343,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         ref: triggerRef,
         id: "guild-select",
         type: "button",
-        className: "select select-sm w-full server-picker-trigger",
+        className: "w-full server-picker-trigger",
         disabled,
         "aria-haspopup": "listbox",
         "aria-expanded": open ? "true" : "false",
@@ -703,12 +711,11 @@ function AccessGrantForm({ endpoint, grantedMessage, existingMessage, onGrant })
   return h(
     "div", { className: "row form-actions", "data-no-draft": true },
     h("label", null, "Discord user ID",
-      h(Box, { component: "input",
-        className: "input",
+      h(TextInput, noAutofill({
         inputMode: "numeric",
         value: userId,
         onChange: (event) => setUserId(event.target.value),
-      }),
+      })),
     ),
     h(ActionButton, {
       variant: "filled",
@@ -842,8 +849,8 @@ function SystemLogDestinationEditor({ row, refresh }) {
   };
   return h("div", { className: "row form-actions" },
     h("label", null, "Discord channel ID",
-      h(Box, { component: "input", className: "input", inputMode: "numeric",
-        value: channelId, onChange: (event) => setChannelId(event.target.value) }),
+      h(TextInput, noAutofill({ inputMode: "numeric",
+        value: channelId, onChange: (event) => setChannelId(event.target.value) })),
     ),
     h(ActionButton, { variant: "filled",
       disabled: !/^[1-9][0-9]{0,18}$/.test(channel) || (row.approved && row.channel_id === channel),
@@ -871,7 +878,7 @@ function TabSystemLogChannels() {
     result.data && h(Paper, { className: "card bg-base-100 card-border", "data-no-draft": true },
       h("div", { className: "card-body" },
         enrolled.length ? h("label", null, "Server",
-          h(Select, { className: "select", value: selected?.guild_id || "",
+          h(FieldSelect, { value: selected?.guild_id || "",
             onChange: (event) => setGuildId(event.target.value) },
             h("option", { value: "" }, "Choose a server"),
             enrolled.map((row) => h("option", { key: row.guild_id, value: row.guild_id }, serverLabel(row))),
@@ -1135,8 +1142,8 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
           }
         },
       },
-      h(Input, {
-        className: "input input-sm", type: "number", min: 0, max: 4294967295, step: 1, required: true,
+      h(FieldInput, {
+        size: "sm", type: "number", min: 0, max: 4294967295, step: 1, required: true,
         "aria-label": `Enrollment limit for ${admin.user_id}`, value: limit,
         onChange: (event) => {
           const value = event.target.value;
@@ -1721,17 +1728,17 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
     h(
       "div",
       { className: "pa-controls" },
-      h(Box, noAutofill({ component: "input",
+      h(TextInput, noAutofill({
+        size: "sm",
         type: "search",
-        className: "input input-sm",
         placeholder: "Filter by name or ID",
         "aria-label": "Filter servers",
         value: query,
         onChange: (event) => setQuery(event.target.value),
       })),
       h(
-        Box,
-        { component: "select", className: "select select-sm", "aria-label": "Server status", value: filter, onChange: (event) => setFilter(event.target.value) },
+        NativeSelect,
+        { size: "sm", "aria-label": "Server status", value: filter, onChange: (event) => setFilter(event.target.value) },
         ...PLATFORM_SERVER_FILTERS.map(([value, label]) => h("option", { key: value, value }, label)),
       ),
       h("span", { className: "pa-count muted", role: "status" }, `${shown.length} of ${rows.length} servers`),
@@ -5906,9 +5913,10 @@ function tabRules() {
     rules.length > 0 && h(
       "div",
       { className: "sf-wb-toolbar" },
-      h(Input, {
+      h(FieldInput, {
         type: "search",
-        className: "input input-sm sf-wb-search",
+        size: "sm",
+        className: "sf-wb-search",
         placeholder: "Filter rules by name or description…",
         "aria-label": "Filter automod rules",
         "data-search": true,
@@ -6283,30 +6291,20 @@ function RuleEditorHeader({ title, enabled, dryRun, dryRunDisabled, enabledDisab
     h(
       "div",
       { className: "rule-toggles" },
-      h(
-        "label",
-        { className: "toggle-label" },
-        h(Input, {
-          type: "checkbox",
-          className: "toggle toggle-sm",
-          ...(requireChannels ? { checked: enabled, disabled: !hasChannels } : { defaultChecked: enabled, disabled: disabled || enabledDisabled }),
-          onChange: (e) => onEnabled(e.target.checked),
-        }),
-        "Enabled",
-      ),
-      h(
-        "label",
-        { className: "toggle-label" },
-        h(Input, {
-          ref: dryRunRef,
-          type: "checkbox",
-          className: "toggle toggle-sm",
-          defaultChecked: dryRun,
-          disabled: disabled || dryRunDisabled,
-          onChange: (e) => onDryRun(e.target.checked),
-        }),
-        "Dry-run (log only)",
-      ),
+      h(FieldSwitch, {
+        className: "toggle-label",
+        label: "Enabled",
+        ...(requireChannels ? { checked: enabled, disabled: !hasChannels } : { defaultChecked: enabled, disabled: disabled || enabledDisabled }),
+        onChange: (e) => onEnabled(e.target.checked),
+      }),
+      h(FieldSwitch, {
+        ref: dryRunRef,
+        className: "toggle-label",
+        label: "Dry-run (log only)",
+        defaultChecked: dryRun,
+        disabled: disabled || dryRunDisabled,
+        onChange: (e) => onDryRun(e.target.checked),
+      }),
     ),
   );
 }
@@ -6324,9 +6322,9 @@ function TriggerSentence({ fields, values, onValue }) {
           Field,
           { className: "trigger-field" },
           h(Label, { className: "sr-only" }, f.label),
-          h(Input, {
+          h(FieldInput, {
             type: "number",
-            className: "input input-num",
+            className: "input-num",
             min: f.min ?? (f.key === "window_secs" ? 1 : 0),
             max: f.max ?? (f.key === "window_secs" ? 600 : Number.MAX_SAFE_INTEGER),
             step: 1,
@@ -6525,10 +6523,10 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
     return () => pending.delete(flush);
   }, [pending]);
   const textBox = (labelled) =>
-    h(Input, {
+    h(FieldInput, {
       type: "text",
       value: text,
-      className: "input input-sm",
+      size: "sm",
       "aria-label": labelled ? undefined : idLabel || `Add a ${noun} by ID`,
       placeholder:
         kind === "user" && names.status !== "unavailable"
@@ -6582,9 +6580,9 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
       h(Label, { className: "fieldset-legend" }, label),
       useSelect
         ? h(
-            Select,
+            FieldSelect,
             {
-              className: "select select-sm",
+              size: "sm",
               defaultValue: "",
               disabled: channelKinds !== null && options.length === 0,
               onChange: (e) => {
@@ -6659,20 +6657,15 @@ function RuleExceptions({ rule, names, rememberUser, onChange, pending }) {
   return h(
     EditorSection,
     { title: "Exceptions", hint: ruleNamesHint(names) || "The rule never acts on these." },
-    h(
-      "label",
-      { className: "toggle-label" },
-      h(Input, {
-        type: "checkbox",
-        className: "toggle toggle-sm",
-        defaultChecked: rule.skip_moderators,
-        onChange: (e) => {
-          rule.skip_moderators = e.target.checked;
-          onChange();
-        },
-      }),
-      "Skip moderators",
-    ),
+    h(FieldSwitch, {
+      className: "toggle-label",
+      label: "Skip moderators",
+      defaultChecked: rule.skip_moderators,
+      onChange: (e) => {
+        rule.skip_moderators = e.target.checked;
+        onChange();
+      },
+    }),
     h(
       "div",
       { className: "editor-columns" },
@@ -6780,13 +6773,13 @@ function CustomRuleEditor({ record: r, creating }) {
       h(
         "div",
         { className: "editor-columns" },
-        field("Name", h(Input, { type: "text", defaultValue: rule.name, className: "input input-sm", onInput: (e) => (rule.name = e.target.value) })),
+        field("Name", h(FieldInput, { type: "text", defaultValue: rule.name, size: "sm", onInput: (e) => (rule.name = e.target.value) })),
         !preset ? field(
           "Type",
           h(
-            Select,
+            FieldSelect,
             {
-              className: "select select-sm",
+              size: "sm",
               defaultValue: kind,
               onChange: (e) => {
                 const next = e.target.value;
@@ -6821,9 +6814,10 @@ function CustomRuleEditor({ record: r, creating }) {
       kind === "pattern"
         ? field(
             "Pattern",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
-              className: "input input-sm mono",
+              size: "sm",
+              className: "mono",
               defaultValue: rule.params.pattern || "",
               onInput: (e) => {
                 rule.params.pattern = e.target.value;
@@ -6836,9 +6830,9 @@ function CustomRuleEditor({ record: r, creating }) {
       kind === "word"
         ? field(
             "Words",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
-              className: "input input-sm",
+              size: "sm",
               defaultValue: (rule.params.words || []).join(","),
               onInput: (e) => {
                 rule.params.words = e.target.value.split(",").map((w) => w.trim()).filter(Boolean);
@@ -6859,24 +6853,20 @@ function CustomRuleEditor({ record: r, creating }) {
             ["attachments", "Attachments and images"],
             ["gifs", "GIF picker links"],
             ["stickers", "Stickers"],
-          ].map(([key, label]) => h(
-            "label",
-            { key, className: "checkbox-label" },
-            h(Input, {
-              type: "checkbox",
-              className: "checkbox",
-              checked: rule.params[key] === true,
-              onChange: (e) => { rule.params[key] = e.target.checked; refresh(); },
-            }),
+          ].map(([key, label]) => h(FieldCheckbox, {
+            key,
+            className: "checkbox-label",
             label,
-          )),
+            checked: rule.params[key] === true,
+            onChange: (e) => { rule.params[key] = e.target.checked; refresh(); },
+          })),
         ),
         h("p", { className: "field-help" }, "Links includes GIF picker links. To block just GIF picker links, turn Links off."),
         field(
           "Allowed domains",
-          h(Input, {
+          h(FieldInput, {
             type: "text",
-            className: "input input-sm",
+            size: "sm",
             defaultValue: (rule.params.allowed_domains || []).join(", "),
             onInput: (e) => {
               rule.params.allowed_domains = e.target.value.split(",").map((domain) => domain.trim()).filter(Boolean);
@@ -6943,9 +6933,9 @@ function CustomRuleEditor({ record: r, creating }) {
           null,
           field(
             "Reply text",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
-              className: "input input-sm",
+              size: "sm",
               maxLength: 2000,
               defaultValue: reply.template,
               onInput: (e) => setReply("template", e.target.value),
@@ -6954,9 +6944,9 @@ function CustomRuleEditor({ record: r, creating }) {
           ),
           field(
             "Delete reply after (seconds)",
-            h(Input, {
+            h(FieldInput, {
               type: "number",
-              className: "input input-sm",
+              size: "sm",
               min: 0,
               max: 300,
               defaultValue: reply.delete_after_seconds ?? 10,
@@ -6999,8 +6989,8 @@ function CustomRuleEditor({ record: r, creating }) {
         h(
           "div",
           { className: "row checkbox-group" },
-          !actions.some((action) => action.action === "log") ? h("label", { className: "checkbox-label" }, h(Input, { type: "checkbox", className: "checkbox", defaultChecked: rule.log_automod, onChange: (e) => (rule.log_automod = e.target.checked) }), "Post to automod log") : null,
-          h("label", { className: "checkbox-label" }, h(Input, { type: "checkbox", className: "checkbox", defaultChecked: rule.open_case, onChange: (e) => (rule.open_case = e.target.checked) }), "Open a case"),
+          !actions.some((action) => action.action === "log") ? h(FieldCheckbox, { className: "checkbox-label", label: "Post to automod log", defaultChecked: rule.log_automod, onChange: (e) => (rule.log_automod = e.target.checked) }) : null,
+          h(FieldCheckbox, { className: "checkbox-label", label: "Open a case", defaultChecked: rule.open_case, onChange: (e) => (rule.open_case = e.target.checked) }),
         ),
         kind === "honeypot_role" ? h("p", { className: "field-help" }, "For a hidden case, turn on Open a case and turn off Post to automod log.") : null,
       ),
@@ -7126,8 +7116,8 @@ function OnboardingTrapEditor({ record }) {
       rule.enabled && hasRole ? h(OnboardingTrapWarnings, { names, roleId: roleIds[0] }) : null,
       h(Field, {},
         h(Label, {}, "Join window (minutes)"),
-        h(Input, {
-          type: "number", className: "input", min: 0, max: 1440, step: 1, required: true,
+        h(FieldInput, {
+          type: "number", min: 0, max: 1440, step: 1, required: true,
           disabled: liveRemoval,
           value: windowMinutes, onChange: (event) => setWindowMinutes(event.target.value),
         }),
@@ -7148,15 +7138,15 @@ function OnboardingTrapEditor({ record }) {
       }) : h("p", { className: "field-help" }, "You need Manage Server to change or activate role removal."),
       h(Field, {},
         h(Label, {}, "Kick reason"),
-        h(Input, { className: "input", value: rule.actions[0].reason, onChange: (event) => {
+        h(FieldInput, { value: rule.actions[0].reason, onChange: (event) => {
           rule.actions[0].reason = event.target.value;
           refresh();
         } }),
       ),
       h(Field, {},
         h(Label, {}, "Recent-message cleanup (minutes)"),
-        h(Input, {
-          type: "number", className: "input", min: 0, max: 60, step: 1, required: true,
+        h(FieldInput, {
+          type: "number", min: 0, max: 60, step: 1, required: true,
           value: cleanupMinutes, onChange: (event) => setCleanupMinutes(event.target.value),
         }),
       ),
@@ -7311,11 +7301,11 @@ function RuleEditor({ record: r }) {
       r.rule_id === "invite"
         ? field(
             "Allowed invite codes (comma-separated)",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
               defaultValue: values.allowlist_codes,
               placeholder: "code-one, code-two",
-              className: "input input-sm",
+              size: "sm",
               onInput: (e) => setValue("allowlist_codes", e.target.value),
             }),
             h("p", { className: "field-help" }, "Invites with these codes are allowed."),
@@ -7596,9 +7586,8 @@ function ListTable({ title, rows, headings, renderRow, searchText, searchLabel, 
       ? h(
           "div",
           { className: "list-toolbar", "data-no-draft": true },
-          h(Input, {
+          h(FieldInput, {
             type: "search",
-            className: "input",
             "data-search": true,
             "aria-label": searchLabel,
             placeholder: searchLabel,
@@ -7607,10 +7596,9 @@ function ListTable({ title, rows, headings, renderRow, searchText, searchLabel, 
           }),
           ...filters.map((filter) =>
             h(
-              Select,
+              FieldSelect,
               {
                 key: filter.key,
-                className: "select",
                 "aria-label": filter.label,
                 value: picked[filter.key] || "",
                 onChange: (event) => setPicked({ ...picked, [filter.key]: event.target.value }),
@@ -7712,8 +7700,8 @@ function tabBadwords() {
           field(
             "Entry type",
             h(
-              Select,
-              { draftKey: "badwords:mode", defaultValue: "words", className: "select" },
+              FieldSelect,
+              { draftKey: "badwords:mode", defaultValue: "words" },
               h("option", { value: "words" }, "Words or phrases"),
               h("option", { value: "regex" }, "Advanced regex"),
             ),
@@ -7723,14 +7711,13 @@ function tabBadwords() {
         h(
           "div",
           { className: "list-entry" },
-          h(Textarea, {
+          h(FieldTextarea, {
             ref: patternRef,
             draftKey: "badwords:pattern",
             rows: 3,
             maxLength: mode === "regex" ? 512 : 4096,
             "aria-label": mode === "regex" ? "Advanced regex pattern" : "Words or phrases",
             placeholder: mode === "regex" ? "Advanced regex, e.g. (scam|pump and dump)" : "Words or phrases, separated by commas or newlines",
-            className: "textarea",
           }),
           h(
             "p",
@@ -7746,7 +7733,7 @@ function tabBadwords() {
           null,
           field(
             "Note (optional)",
-            h(Input, { ref: noteRef, draftKey: "badwords:note", type: "text", "data-note": true, className: "input" }),
+            h(FieldInput, { ref: noteRef, draftKey: "badwords:note", type: "text", "data-note": true }),
           ),
           h(
             ActionButton,
@@ -7848,13 +7835,12 @@ function tabBadwords() {
           h(
             ListFormSubmit,
             null,
-            h(Input, {
+            h(FieldInput, {
               ref: sampleRef,
               draftKey: "badwords:sample",
               type: "text",
               "aria-label": "Sample text",
               placeholder: "sample text to test, e.g. 5c@m 🅿🆁🅾🅼🅾",
-              className: "input",
             }),
             h(
               ActionButton,
@@ -7927,10 +7913,7 @@ function CommandEnabledCell({ record, canManage }) {
     : scope === "global" && !isBotOwner() ? "Only the bot owner can change a global command."
     : undefined;
   return h(Table.Td, {},
-    h(Input, {
-      type: "checkbox",
-      role: "switch",
-      className: "toggle toggle-sm",
+    h(FieldSwitch, {
       "aria-label": `Enable /${record.name}`,
       "data-no-draft": true,
       title: restriction,
@@ -8130,9 +8113,10 @@ function tabCommands() {
     visibleCommands.length > 0 && h(
       "div",
       { className: "sf-wb-toolbar" },
-      h(Input, {
+      h(FieldInput, {
         type: "search",
-        className: "input input-sm sf-wb-search",
+        size: "sm",
+        className: "sf-wb-search",
         placeholder: "Filter commands by name, alias, or description…",
         "aria-label": "Filter commands",
         "data-search": true,
@@ -8141,9 +8125,9 @@ function tabCommands() {
         onChange: (event) => setQuery(event.target.value),
       }),
       categories.length > 1 && h(
-        Select,
+        FieldSelect,
         {
-          className: "select select-sm",
+          size: "sm",
           "aria-label": "Filter commands by category",
           "data-no-draft": true,
           value: activeCategory,
@@ -8449,8 +8433,8 @@ function DeleteDaysSelect({ label, value, onChange }) {
     { className: "trigger-field" },
     h(Label, { className: "sr-only" }, label),
     h(
-      Select,
-      { className: "select select-sm", defaultValue: String(value || 0), onChange: (e) => onChange(Number(e.target.value)) },
+      FieldSelect,
+      { size: "sm", defaultValue: String(value || 0), onChange: (e) => onChange(Number(e.target.value)) },
       // A saved count outside Discord's 0-7 (from the old JSON box) stays visible as it is.
       [...new Set([0, 1, 2, 3, 4, 5, 6, 7, Number(value) || 0])].map((days) => h("option", { key: days, value: String(days) }, deleteDaysLabel(days))),
     ),
@@ -8462,9 +8446,9 @@ function NumberField({ label, value, unit, min, max, onChange, hidden }) {
     Field,
     { className: "trigger-field" },
     h(Label, { className: hidden ? "sr-only" : "escalation-label" }, label),
-    h(Input, {
+    h(FieldInput, {
       type: "number",
-      className: "input input-num",
+      className: "input-num",
       min,
       max,
       step: 1,
@@ -8499,13 +8483,13 @@ function CommandBehaviorField({ spec, params, onChange }) {
     const text = (value) => (value === "" ? "Not set" : spec.options.includes(value) ? value : `${value} (${spec.unlisted})`);
     return field(
       spec.label,
-      h(Select, { className: "select select-sm", defaultValue: current, onChange: (e) => set(e.target.value) }, options.map((value) => h("option", { key: value, value }, text(value)))),
+      h(FieldSelect, { size: "sm", defaultValue: current, onChange: (e) => set(e.target.value) }, options.map((value) => h("option", { key: value, value }, text(value)))),
       help,
     );
   }
   return field(
     spec.label,
-    h(Input, { type: "text", className: "input input-sm", defaultValue: params[spec.key] ?? "", onInput: (e) => set(e.target.value) }),
+    h(FieldInput, { type: "text", size: "sm", defaultValue: params[spec.key] ?? "", onInput: (e) => set(e.target.value) }),
     help,
   );
 }
@@ -8568,9 +8552,9 @@ function CommandEditor({ record: c }) {
   const spec = COMMAND_BEHAVIORS[kind];
   const steps = isPlan ? data.behavior.params.steps : [];
   const text = (key, props = {}) =>
-    h(Input, {
+    h(FieldInput, {
       type: "text",
-      className: "input input-sm",
+      size: "sm",
       defaultValue: data[key] ?? "",
       onInput: (e) => {
         data[key] = e.target.value;
@@ -8637,20 +8621,15 @@ function CommandEditor({ record: c }) {
       h(
         "div",
         { className: "rule-toggles" },
-        h(
-          "label",
-          { className: "toggle-label" },
-          h(Input, {
-            type: "checkbox",
-            className: "toggle toggle-sm",
-            defaultChecked: data.enabled,
-            onChange: (e) => {
-              data.enabled = e.target.checked;
-              refresh();
-            },
-          }),
-          "Enabled",
-        ),
+        h(FieldSwitch, {
+          className: "toggle-label",
+          label: "Enabled",
+          defaultChecked: data.enabled,
+          onChange: (e) => {
+            data.enabled = e.target.checked;
+            refresh();
+          },
+        }),
       ),
     ),
     h(RuleSummary, { text: commandSummaryText(globalTarget ? { ...data, grant_roles: [] } : data, names) }),
@@ -8668,9 +8647,9 @@ function CommandEditor({ record: c }) {
         ),
         field(
           "Aliases",
-          h(Input, {
+          h(FieldInput, {
             type: "text",
-            className: "input input-sm",
+            size: "sm",
             defaultValue: aliasText.value,
             placeholder: "e.g. b, yeet",
             onInput: (e) => (aliasText.value = e.target.value),
@@ -8687,8 +8666,8 @@ function CommandEditor({ record: c }) {
       doesSection,
       field(
         "Chat reply",
-        h(Textarea, {
-          className: "textarea textarea-sm",
+        h(FieldTextarea, {
+          size: "sm",
           rows: 2,
           defaultValue: data.response || "",
           placeholder: isPlan ? "Optional reply after the steps" : "Leave empty for generated text or “done”.",
@@ -8719,9 +8698,9 @@ function CommandEditor({ record: c }) {
         field(
           "Permission",
           h(
-            Select,
+            FieldSelect,
             {
-              className: "select select-sm",
+              size: "sm",
               defaultValue: data.permission,
               onChange: (e) => {
                 data.permission = e.target.value;
@@ -8767,9 +8746,9 @@ function CommandEditor({ record: c }) {
       field(
         "Log event",
         h(
-          Select,
+          FieldSelect,
           {
-            className: "select select-sm",
+            size: "sm",
             defaultValue: data.log_event || "",
             onChange: (e) => {
               data.log_event = e.target.value;
@@ -9280,10 +9259,10 @@ function TemplatePreview({ record: t }) {
 
 function TemplateCard({ record: t }) {
   const textRef = useRef(null);
-  const text = h(Textarea, {
+  const text = h(FieldTextarea, {
     ref: textRef,
     draftKey: `template:${t.event}:text`,
-    className: "mono template-input textarea",
+    className: "mono template-input",
     rows: 8,
     spellCheck: false,
     defaultValue: t.effective,
@@ -9463,30 +9442,27 @@ function LogChannelCard({ lc }) {
   const guildId = state.guildId;
   const enrollmentId = state.config.enrollment_id;
   const inputRef = useRef(null);
-  const input = h(Input, {
+  const input = h(FieldInput, {
     ref: inputRef,
     draftKey: `log:${lc.event}:channel`,
     type: "text",
     defaultValue: lc.effective && String(lc.effective) !== "0" ? String(lc.effective) : "",
     placeholder: "Channel ID, #mention or link",
-    className: "input",
   });
   const ignoredUsersRef = useRef(null);
-  const ignoredUsers = h(Textarea, {
+  const ignoredUsers = h(FieldTextarea, {
     ref: ignoredUsersRef,
     draftKey: `log:${lc.event}:users`,
     placeholder: "One Discord user or bot ID per line",
     rows: 2,
-    className: "textarea",
     defaultValue: (lc.ignore?.users || []).join("\n"),
   });
   const ignoredChannelsRef = useRef(null);
-  const ignoredChannels = h(Textarea, {
+  const ignoredChannels = h(FieldTextarea, {
     ref: ignoredChannelsRef,
     draftKey: `log:${lc.event}:channels`,
     placeholder: "One source channel ID per line",
     rows: 2,
-    className: "textarea",
     defaultValue: (lc.ignore?.channels || []).join("\n"),
   });
   const scopeSelRef = useRef(null);
@@ -11287,12 +11263,11 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
             ? h(
                 "div",
                 { className: "case-note-form" },
-                h(Textarea, {
+                h(FieldTextarea, {
                   ref: noteRef,
                   rows: "2",
                   "aria-label": "Note",
                   placeholder: "Add a note for other moderators. Discord isn't changed.",
-                  className: "textarea",
                 }),
                 h(ActionButton, { variant: "filled", size: "sm", type: "button", onClick: addNote }, "Add note"),
               )
@@ -11660,30 +11635,27 @@ function tabSettings() {
   const cfg = state.config;
   const ov = cfg.settings_override || {};
   const prefixRef = useRef(null);
-  const prefix = h(Input, {
+  const prefix = h(FieldInput, {
     ref: prefixRef,
     draftKey: "settings:prefix",
     type: "text",
     defaultValue: cfg.settings.prefix,
-    className: "input",
   });
   const botNameRef = useRef(null);
-  const botName = h(Input, {
+  const botName = h(FieldInput, {
     ref: botNameRef,
     draftKey: "settings:bot_name",
     type: "text",
     defaultValue: cfg.settings.bot_name,
-    className: "input",
   });
 
   const srcSelRef = useRef(null);
   const srcSel = h(
-    Select,
+    FieldSelect,
     {
       ref: srcSelRef,
       draftKey: "copy:source",
       defaultValue: "",
-      className: "select",
       onChange: (event) =>
         handleEvent(
           async () => {
@@ -11705,19 +11677,18 @@ function tabSettings() {
   );
   const sectionSelRef = useRef(null);
   const sectionSel = h(
-    Select,
-    { ref: sectionSelRef, className: "select", draftKey: "copy:section", defaultValue: "all" },
+    FieldSelect,
+    { ref: sectionSelRef, draftKey: "copy:section", defaultValue: "all" },
     ["all", "rules", "badwords", "commands", "templates", "settings"].map((s) =>
       h("option", { key: s, value: s }, s === "all" ? "everything" : s),
     ),
   );
   const globalPrefixRef = useRef(null);
-  const globalPrefix = h(Input, {
+  const globalPrefix = h(FieldInput, {
     ref: globalPrefixRef,
     draftKey: "global:prefix",
     type: "text",
     defaultValue: cfg.global_settings.prefix,
-    className: "input",
   });
 
   /** Clear one override field via API null (inherit parent). */
@@ -11865,13 +11836,12 @@ function tabSettings() {
   const [roleBaseline, setRoleBaseline] = useState(null);
   const [accessRoleSettings, setAccessRoleSettings] = useState(null);
   const roleInputRef = useRef(null);
-  const roleInput = h(Input, {
+  const roleInput = h(FieldInput, {
     ref: roleInputRef,
     draftKey: "settings:roles",
     defaultValue: roleBaseline ?? "",
     type: "text",
     placeholder: "role id, <@&id> mention, comma-separated",
-    className: "input",
   });
   const roleRevisions = useRef({ access: "", caseRemoval: "" });
   const caseRoleWriteGeneration = useRef(0);
@@ -12159,9 +12129,8 @@ function AccessRolesCard({ settings, revisions }) {
                 { key: row.key, className: "row form-row access-role-row" },
                 field(
                   "Role ID",
-                  h(Input, {
+                  h(FieldInput, {
                     type: "text",
-                    className: "input",
                     value: row.role_id,
                     placeholder: "Discord role (ID or <@&id> mention)",
                     onChange: (event) => update(row.key, { role_id: event.target.value }),
@@ -12170,9 +12139,8 @@ function AccessRolesCard({ settings, revisions }) {
                 field(
                   "Access",
                   h(
-                    Select,
+                    FieldSelect,
                     {
-                      className: "select",
                       value: row.level,
                       onChange: (event) => update(row.key, { level: event.target.value }),
                     },
@@ -12246,8 +12214,8 @@ function scopeSelect(
   onChange,
 ) {
   return h(
-    Select,
-    { ref, className: "select", draftKey, defaultValue: "guild", onChange },
+    FieldSelect,
+    { ref, draftKey, defaultValue: "guild", onChange },
     h("option", { value: "guild" }, guildLabel),
     allowGlobal && isBotOwner() && h("option", { value: "global" }, globalLabel),
   );
@@ -12264,9 +12232,9 @@ function BanOptions({ action, onChange }) {
       { className: "ban-behavior" },
       h(Label, { className: "sr-only" }, "Ban behavior"),
       h(
-        Select,
+        FieldSelect,
         {
-          className: "select select-sm",
+          size: "sm",
           defaultValue: selected,
           onChange: (event) => {
             const mode = event.target.value;
@@ -12303,8 +12271,8 @@ function RuleAction({ action, index, remove, onChange, strike = true, clearBan =
             Field,
             { className: "trigger-field" },
             h(Label, { className: "escalation-label" }, "Strike", h("span", { className: "sr-only" }, " count")),
-            h(Input, {
-              className: "input input-num",
+            h(FieldInput, {
+              className: "input-num",
               type: "number",
               min: 1,
               defaultValue: action.at,
@@ -12320,9 +12288,9 @@ function RuleAction({ action, index, remove, onChange, strike = true, clearBan =
         { className: "trigger-field" },
         h(Label, { className: "sr-only" }, "Action"),
         h(
-          Select,
+          FieldSelect,
           {
-            className: "select select-sm",
+            size: "sm",
             defaultValue: kind,
             onChange: (event) => {
               const next = event.target.value;
@@ -12345,8 +12313,8 @@ function RuleAction({ action, index, remove, onChange, strike = true, clearBan =
             Field,
             { className: "trigger-field" },
             h(Label, { className: "sr-only" }, "Timeout (minutes)"),
-            h(Input, {
-              className: "input input-num",
+            h(FieldInput, {
+              className: "input-num",
               type: "number",
               min: clearBan ? 1 : 0,
               defaultValue: action.duration_minutes ?? 0,
@@ -12367,8 +12335,8 @@ function RuleAction({ action, index, remove, onChange, strike = true, clearBan =
       Field,
       { className: "escalation-reason" },
       h(Label, { className: "escalation-label" }, "Reason", h("span", { className: "sr-only" }, " template")),
-      h(Input, {
-        className: "input input-sm",
+      h(FieldInput, {
+        size: "sm",
         type: "text",
         defaultValue: action.reason || "",
         placeholder: "Shown in logs (optional)",
@@ -12411,7 +12379,7 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
       Field,
       { className: "trigger-field" },
       sr("log event"),
-      h(Select, { className: "select select-sm", defaultValue: step.event || "", onChange: (e) => set("event")(e.target.value) }, logEventOptions(step.event || "", false)),
+      h(FieldSelect, { size: "sm", defaultValue: step.event || "", onChange: (e) => set("event")(e.target.value) }, logEventOptions(step.event || "", false)),
     );
   else if (type === "timeout")
     inline = h(NumberField, { label: `Step ${n} minutes`, hidden: true, value: step.minutes, unit: "min", min: 1, max: STEP_TIMEOUT_MAX, onChange: set("minutes") });
@@ -12427,9 +12395,10 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
         { className: "trigger-field" },
         sr("emoji"),
         h(
-          Select,
+          FieldSelect,
           {
-            className: "select select-sm emoji-select",
+            size: "sm",
+            className: "emoji-select",
             defaultValue: customEmoji ? "" : step.emoji,
             onChange: (e) => {
               const custom = e.target.value === "";
@@ -12446,7 +12415,7 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
             Field,
             { className: "trigger-field" },
             sr("other emoji"),
-            h(Input, { type: "text", className: "input input-sm input-num", defaultValue: step.emoji || "", placeholder: "Emoji", onInput: (e) => set("emoji")(e.target.value.trim()) }),
+            h(FieldInput, { type: "text", size: "sm", className: "input-num", defaultValue: step.emoji || "", placeholder: "Emoji", onInput: (e) => set("emoji")(e.target.value.trim()) }),
           )
         : null,
     );
@@ -12456,9 +12425,9 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
       Field,
       { className: "escalation-reason" },
       h(Label, { className: "escalation-label" }, "Message", h("span", { className: "sr-only" }, ` for step ${n}`)),
-      h(Input, {
+      h(FieldInput, {
         type: "text",
-        className: "input input-sm",
+        size: "sm",
         defaultValue: step.template || "",
         placeholder: type === "dm" ? "e.g. You were warned: {reason}" : type === "log" ? "e.g. {actor} ran {command}" : "e.g. Hi {user}!",
         onInput: (e) => set("template")(e.target.value),
@@ -12489,9 +12458,9 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
         { className: "trigger-field" },
         h(Label, { className: "escalation-label" }, `${n}.`, h("span", { className: "sr-only" }, ` Step ${n} action`)),
         h(
-          Select,
+          FieldSelect,
           {
-            className: "select select-sm",
+            size: "sm",
             defaultValue: type,
             onChange: (event) => {
               const next = planStepFor(event.target.value, step);
@@ -13250,7 +13219,7 @@ function tabKnownSpam() {
       h("div", { className: "card-body" },
         h("h3", { className: "card-title" }, "Add spam"),
         h("div", { className: "list-form-row" },
-          field("Entry type", h(Select, { className: "select", "data-no-draft": true, value: kind, onChange: (event) => setKind(event.target.value) },
+          field("Entry type", h(FieldSelect, { "data-no-draft": true, value: kind, onChange: (event) => setKind(event.target.value) },
             h("option", { value: "sample" }, "Full message sample"),
             h("option", { value: "url" }, "URL pattern"),
           )),
@@ -13258,11 +13227,11 @@ function tabKnownSpam() {
         ),
         sample
           ? h("div", { className: "list-entry" },
-              h(Textarea, { className: "textarea", draftKey: "known-spam:sample", rows: 5, maxLength: 4096, "aria-label": "Full sample message", placeholder: "Paste the entire confirmed spam message. No regex needed." }),
+              h(FieldTextarea, { draftKey: "known-spam:sample", rows: 5, maxLength: 4096, "aria-label": "Full sample message", placeholder: "Paste the entire confirmed spam message. No regex needed." }),
               h("p", { className: "field-help" }, "Matches the same whole message, even with case, accent, spacing or leetspeak changes. A reworded copy may not match."),
               h("p", { className: "field-help entry-count" }, "Up to 4096 bytes."))
           : h("div", { className: "list-entry" },
-              h(Input, { className: "input", draftKey: "known-spam:url", "data-url": true, maxLength: 512, "aria-label": "URL wildcard", placeholder: "tinyurl.com/*" }),
+              h(FieldInput, { draftKey: "known-spam:url", "data-url": true, maxLength: 512, "aria-label": "URL wildcard", placeholder: "tinyurl.com/*" }),
               h("p", { className: "field-help" }, "Use * as a wildcard, for example tinyurl.com/* or *.example.com/*."),
               h("p", { className: "field-help entry-count" }, "Up to 512 bytes."),
               h(GoodToKnow, {
@@ -13278,7 +13247,7 @@ function tabKnownSpam() {
                 ],
               })),
         h(ListFormSubmit, null,
-          field("Note (optional, up to 512 bytes)", h(Input, { className: "input", draftKey: "known-spam:note", "data-note": true, maxLength: 512 })),
+          field("Note (optional, up to 512 bytes)", h(FieldInput, { draftKey: "known-spam:note", "data-note": true, maxLength: 512 })),
           sample
             ? h(ActionButton, { variant: "filled", savedFields: ["known-spam:sample", "known-spam:note", "known-spam:scope"], onClick: () => add("sample") }, "Add sample")
             : h(ActionButton, { variant: "filled", savedFields: ["known-spam:url", "known-spam:note", "known-spam:scope"], onClick: () => add("url") }, "Add URL pattern"),
@@ -13373,14 +13342,14 @@ function tabKnownBadImages() {
         { className: "card-body" },
         h("h3", { className: "card-title" }, "Add an image"),
         h("div", { className: "list-entry" },
-          field("SHA-256 digest", h(Input, {
-            className: "input mono", draftKey: "known-bad:hash", "data-hash": true, maxLength: 64,
+          field("SHA-256 digest", h(FieldInput, {
+            className: "mono", draftKey: "known-bad:hash", "data-hash": true, maxLength: 64,
           })),
           h("p", { className: "field-help" }, "Copy it from an exact-image notice in your log channel."),
         ),
         h(ListFormSubmit, null,
-          field("Note (optional)", h(Input, {
-            className: "input", draftKey: "known-bad:note", "data-note": true, maxLength: 256,
+          field("Note (optional)", h(FieldInput, {
+            draftKey: "known-bad:note", "data-note": true, maxLength: 256,
           })),
           h(AddKnownBadImage, { guildId }),
         ),
@@ -13532,8 +13501,8 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
     return h(
       "div",
       { className: "ban-reason-editor" },
-      h(Box, noAutofill({ component: "textarea",
-        className: "textarea textarea-sm",
+      h(Textarea, noAutofill({
+        size: "sm",
         "aria-label": "jModGuard reason",
         maxLength: 512,
         rows: 2,
@@ -13732,9 +13701,8 @@ function BanDialog({ guildId, onDone }) {
           }),
           field(
             "Reason",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
-              className: "input",
               maxLength: 512,
               value: reason,
               placeholder: "Shown in Discord's audit log",
@@ -13747,8 +13715,8 @@ function BanDialog({ guildId, onDone }) {
           field(
             "Delete their messages from",
             h(
-              Select,
-              { className: "select", value: days, onChange: (event) => setDays(event.target.value) },
+              FieldSelect,
+              { value: days, onChange: (event) => setDays(event.target.value) },
               h("option", { value: "0" }, "Don't delete any"),
               h("option", { value: "1" }, "The last day"),
               h("option", { value: "3" }, "The last 3 days"),
@@ -13757,10 +13725,10 @@ function BanDialog({ guildId, onDone }) {
           ),
           field(
             "Unban after (minutes, optional)",
-            h(Input, {
+            h(FieldInput, {
               type: "text",
               inputMode: "numeric",
-              className: `input${durationValid ? "" : " input-error"}`,
+              error: !durationValid,
               value: duration,
               placeholder: "Leave empty for a permanent ban",
               onChange: (event) => {
@@ -14048,7 +14016,7 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
         { className: "deletion-controls" },
         field(
           "How did they prove they control this account?",
-          h(Select, { className: "select", value: method, onChange: (event) => setMethod(event.target.value) },
+          h(FieldSelect, { value: method, onChange: (event) => setMethod(event.target.value) },
             DELETION_METHODS.map(([value, label]) => h("option", { key: value, value }, label))),
         ),
         h(ActionButton, {
@@ -14178,8 +14146,8 @@ function TabDeletions() {
         { className: "card-body" },
         h("h3", { className: "card-title" }, "Record a request"),
         h("div", { className: "row form-row", "data-no-draft": true },
-          field("Requester's Discord user ID", h(Input, {
-            type: "text", className: "input", inputMode: "numeric", value: subject,
+          field("Requester's Discord user ID", h(FieldInput, {
+            type: "text", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
           })),
           h(ActionButton, { variant: "filled", disabled: !enrollment, onClick: record }, "Record request"),
@@ -14317,8 +14285,8 @@ function TabOwnerDeletions() {
         { className: "card-body" },
         h("h3", { className: "card-title" }, "Record a request for every server"),
         h("div", { className: "row form-row", "data-no-draft": true },
-          field("Requester's Discord user ID", h(Input, {
-            type: "text", className: "input", inputMode: "numeric", value: subject,
+          field("Requester's Discord user ID", h(FieldInput, {
+            type: "text", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
           })),
           h(ActionButton, { variant: "filled", onClick: record }, "Record request"),

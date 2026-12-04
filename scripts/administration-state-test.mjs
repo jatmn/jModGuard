@@ -1047,3 +1047,17 @@ test("Administration page controls show colored SVG icons, never glyphs", async 
   const back = find(view.elements.get("refresh-status").parentElement, (item) => item.localName === "a" && textOf(item) === "Back to workspace");
   assert.equal(find(back, (item) => item.localName === "svg")?.getAttribute("data-icon"), "arrow-left");
 });
+
+test("Administration form controls render Mantine NativeSelect and TextInput without daisy classes", async () => {
+  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record("bot")])));
+  const content = view.elements.get("content");
+  const selects = [...content.querySelectorAll("select")];
+  assert.ok(selects.length >= 3, "Appearance and release policy selects render");
+  for (const select of selects) {
+    assert.ok(select.classList.contains("mantine-NativeSelect-input"), select.getAttribute("aria-label"));
+    assert.equal(select.classList.contains("select"), false);
+  }
+  const alertInput = content.querySelector("input#alert-channel-id");
+  assert.ok(alertInput?.classList.contains("mantine-TextInput-input"));
+  assert.equal(alertInput.classList.contains("input"), false);
+});
