@@ -5400,10 +5400,11 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   });
   const guilds = [
     { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
-    { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Ellipsis Truncation Without Overflow', enrollment_status: 'pending' },
-    ...Array.from({ length: 10 }, (_, i) => ({
-      id: `2000000000000000${String(i + 12)}`,
-      name: `Guild ${i + 3}`,
+    { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
+    { id: '200000000000000012', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow West', enrollment_status: 'set_up' },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      id: `2000000000000000${String(i + 13)}`,
+      name: `Guild ${i + 4}`,
       enrollment_status: i % 2 === 0 ? 'set_up' : 'pending',
     })),
   ];
@@ -5481,8 +5482,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   const desktopCollapsed = await evalJson(measureRail);
   assert.equal(desktopCollapsed.expanded, false);
   assert.equal(desktopCollapsed.ariaExpanded, 'false');
-  assert.ok(desktopCollapsed.railIconWidth >= 31 && desktopCollapsed.railIconHeight >= 31, `expected >24px rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
-  assert.ok(desktopCollapsed.pickerIconWidth <= 22, `picker icon stays compact (got ${desktopCollapsed.pickerIconWidth})`);
+  assert.ok(desktopCollapsed.railIconWidth >= 32 * ROOT_UI_SCALE - 1 && desktopCollapsed.railIconHeight >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
+  assert.ok(desktopCollapsed.pickerIconWidth <= 20 * ROOT_UI_SCALE + 1, `picker icon stays compact (got ${desktopCollapsed.pickerIconWidth})`);
   assert.equal(desktopCollapsed.firstName, null);
   assert.equal(desktopCollapsed.pageOverflowX, false);
 
@@ -5517,6 +5518,7 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.ok(mobileExpanded.railBottom <= mobileExpanded.headerTop + 0.5, 'mobile expanded rail does not cover sticky header');
   assert.ok(mobileExpanded.guildsHeight <= 325, `mobile expanded server list height stays bounded (got ${mobileExpanded.guildsHeight})`);
   assert.ok(mobileExpanded.guildsScrollHeight > mobileExpanded.guildsHeight, '12 guilds scroll internally inside bounded mobile list');
+  assert.equal(mobileExpanded.longTruncated, false, 'mobile expanded server names wrap instead of clipping distinguishing suffixes');
   assert.equal(mobileExpanded.pageOverflowX, false, 'mobile expanded rail causes no horizontal overflow');
 
   // Scroll down on mobile while expanded: sticky header pins cleanly below ribbon.
@@ -5552,6 +5554,42 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.ok(mobileCollapsed.railBottom <= mobileCollapsed.headerTop + 0.5);
   assert.equal(mobileCollapsed.stored, 'false');
   assert.equal(mobileCollapsed.pageOverflowX, false);
+
+  // Enlarged browser default font (32px) at 721x800: expanding the rail stacks above the workspace without horizontal overflow or an oversized sticky hub header.
+  const largeBrowser = await launchFirefox(32);
+  try {
+    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 721, height: 800 } });
+    await largeBrowser.send('browsingContext.navigate', { context: largeBrowser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+    const evalLarge = async expression => {
+      const res = await largeBrowser.send('script.evaluate', { expression, target: { context: largeBrowser.context }, awaitPromise: true });
+      assert.equal(res.type, 'success', res.exceptionDetails?.text);
+      return JSON.parse(res.result.value);
+    };
+    await evalLarge(waitReady);
+    const largeExpanded = await evalLarge(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      document.querySelector('[data-rail-toggle]').click();
+      await frame();
+      const rail = document.querySelector('#server-rail');
+      const header = document.querySelector('.sf-hub-bar');
+      const longName = document.querySelectorAll('.sf-rail-guilds .sf-srv-name')[1];
+      return JSON.stringify({
+        expanded: rail.classList.contains('sf-rail-expanded'),
+        position: getComputedStyle(rail).position,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        headerHeight: header.getBoundingClientRect().height,
+        longTruncated: longName ? longName.scrollWidth > longName.clientWidth : true,
+      });
+    })()`);
+    assert.equal(largeExpanded.expanded, true);
+    assert.equal(largeExpanded.position, 'static', 'enlarged-text expanded rail stacks instead of crowding workspace');
+    assert.ok(largeExpanded.scrollWidth <= largeExpanded.innerWidth + 0.5, `enlarged-text expanded rail causes no horizontal overflow (${largeExpanded.scrollWidth} > ${largeExpanded.innerWidth})`);
+    assert.ok(largeExpanded.headerHeight < 800, `sticky hub header fits inside 800px viewport (got ${largeExpanded.headerHeight})`);
+    assert.equal(largeExpanded.longTruncated, false, 'stacked enlarged-text rail wraps long server names without clipping');
+  } finally {
+    await largeBrowser.close();
+  }
 });
 
 test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {

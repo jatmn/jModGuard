@@ -56,7 +56,7 @@ body { background: var(--bg); }
 #main-view { display: flex; flex-direction: column; min-height: 100dvh; width: 100%; }
 .sf-body { display: flex; align-items: stretch; flex: 1; min-height: 0; width: 100%; }
 .sidebar { border-right: 1px solid var(--shell-border); position: relative; width: 4.25rem; flex: 0 0 4.25rem; min-height: 0; background: var(--sidebar); color: var(--side-text); padding: .625rem .375rem; display: flex; flex-direction: column; align-items: center; gap: .5rem; overflow: visible; }
-.sidebar.sf-rail-expanded { width: 14.5rem; flex: 0 0 14.5rem; align-items: stretch; padding: .625rem .5rem; }
+.sidebar.sf-rail-expanded { width: min(14.5rem, 34vw); flex: 0 0 min(14.5rem, 34vw); align-items: stretch; padding: .625rem .5rem; }
 .brand { display: flex; align-items: center; justify-content: center; gap: .5rem; min-width: 0; font-size: 1rem; font-weight: 750; letter-spacing: -.0375rem; padding: 0; }
 .brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; flex-shrink: 0; background: var(--selected); color: var(--selected-text); border: 1px solid var(--side-border); border-radius: .625rem; font-size: var(--ui-font-size); font-weight: 800; letter-spacing: -.0625rem; }
 .sf-brand-name { color: var(--side-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1062,6 +1062,21 @@ svg.icon-neutral { color: var(--icon-neutral); }
   .sidebar.sf-rail-expanded .sf-rail-div { width: 100%; height: 1px; }
   .sidebar.sf-rail-expanded .sf-rail-guilds { flex-direction: column; flex-wrap: nowrap; align-items: stretch; width: 100%; max-height: min(18rem, 45dvh); overflow-y: auto; overflow-x: hidden; }
   .sidebar.sf-rail-expanded .sf-rail-bottom { flex-direction: column; align-items: stretch; width: 100%; margin-top: 0; margin-inline-start: 0; padding-top: .5rem; padding-inline-start: 0; border-top: 1px solid var(--side-border); border-inline-start: 0; }
+  .sidebar.sf-rail-expanded .sf-srv-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+}
+/* Touch devices with coarse pointers cannot inspect native title tooltips; wrap expanded server names so shared prefixes stay distinguishable. */
+@media (pointer: coarse) {
+  .sidebar.sf-rail-expanded .sf-srv-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+}
+/* At enlarged browser text sizes, stack the expanded rail above the workspace so the workspace never overflows horizontally. */
+@media (max-width: 42rem) {
+  .sf-body:has(> .sidebar.sf-rail-expanded) { flex-direction: column; }
+  .sidebar.sf-rail-expanded { position: static; width: 100%; flex: 0 0 auto; height: auto; min-height: 0; flex-direction: column; align-items: stretch; padding: .625rem .75rem; border-right: 0; border-bottom: 1px solid var(--shell-border); overflow-x: hidden; overflow-y: visible; }
+  .sidebar.sf-rail-expanded .sf-rail-head { width: 100%; justify-content: space-between; }
+  .sidebar.sf-rail-expanded .sf-rail-div { width: 100%; height: 1px; }
+  .sidebar.sf-rail-expanded .sf-rail-guilds { flex-direction: column; flex-wrap: nowrap; align-items: stretch; width: 100%; max-height: min(18rem, 45dvh); overflow-y: auto; overflow-x: hidden; }
+  .sidebar.sf-rail-expanded .sf-rail-bottom { flex-direction: column; align-items: stretch; width: 100%; margin-top: 0; margin-inline-start: 0; padding-top: .5rem; padding-inline-start: 0; border-top: 1px solid var(--side-border); border-inline-start: 0; }
+  .sidebar.sf-rail-expanded .sf-srv-name { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 }
 
 
