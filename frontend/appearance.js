@@ -9,6 +9,63 @@ const colorSchemeManager = {
   unsubscribe() {},
 };
 
+function buttonVariantColors(variant = "default", color) {
+  if (variant === "filled") {
+    if (color === "red") {
+      return {
+        bg: "var(--bad)",
+        hover: "color-mix(in oklab, var(--bad) 90%, var(--panel))",
+        color: "var(--panel)",
+        bd: "1px solid var(--bad)",
+      };
+    }
+    return {
+      bg: "var(--accent)",
+      hover: "var(--accent-hover)",
+      color: "var(--accent-text)",
+      bd: "1px solid var(--accent)",
+    };
+  }
+  if (variant === "outline") {
+    if (color === "red") {
+      return {
+        bg: "transparent",
+        hover: "color-mix(in oklab, var(--bad) 8%, var(--panel))",
+        color: "var(--bad)",
+        bd: "1px solid var(--bad)",
+      };
+    }
+    return {
+      bg: "transparent",
+      hover: "var(--panel2)",
+      color: "var(--text)",
+      bd: "1px solid var(--input-border)",
+    };
+  }
+  if (variant === "subtle") {
+    return {
+      bg: "transparent",
+      hover: "var(--panel2)",
+      color: "var(--text)",
+      bd: "1px solid transparent",
+    };
+  }
+  if (variant === "transparent") {
+    return {
+      bg: "transparent",
+      hover: "transparent",
+      color: "var(--accent)",
+      bd: "1px solid transparent",
+    };
+  }
+  return {
+    bg: "var(--panel)",
+    hover: "var(--panel2)",
+    color: "var(--text)",
+    bd: "1px solid var(--input-border)",
+  };
+}
+
 const webuiTheme = {
   fontFamily: 'Inter, "Segoe UI", system-ui, sans-serif',
   defaultRadius: "sm",
@@ -16,7 +73,32 @@ const webuiTheme = {
   components: {
     Paper: { defaultProps: { radius: "md" }, styles: { root: { "--paper-border-color": "var(--shell-border)" } } },
     Button: {
-      styles: (_theme, { variant }) => variant === "default" ? {} : { root: { "--button-color": "var(--accent-text)" } },
+      defaultProps: { variant: "default", size: "md" },
+      vars: (_theme, { variant = "default", color }) => {
+        const { bg, hover, color: fg, bd } = buttonVariantColors(variant, color);
+        return {
+          root: {
+            "--button-bg": bg,
+            "--button-hover": hover,
+            "--button-color": fg,
+            "--button-bd": bd,
+          },
+        };
+      },
+    },
+    ActionIcon: {
+      defaultProps: { variant: "default", size: "sm" },
+      vars: (_theme, { variant = "default", color }) => {
+        const { bg, hover, color: fg, bd } = buttonVariantColors(variant, color);
+        return {
+          root: {
+            "--ai-bg": bg,
+            "--ai-hover": hover,
+            "--ai-color": fg,
+            "--ai-bd": bd,
+          },
+        };
+      },
     },
   },
 };
@@ -29,7 +111,10 @@ function webuiColors() {
       "--mantine-color-dimmed": "var(--muted)",
       "--mantine-color-default": "var(--panel)",
       "--mantine-color-default-hover": "var(--panel2)",
-      "--mantine-color-default-border": "var(--shell-border)",
+      "--mantine-color-default-color": "var(--text)",
+      "--mantine-color-default-border": "var(--input-border)",
+      "--mantine-color-disabled": "var(--panel2)",
+      "--mantine-color-disabled-color": "var(--muted)",
       "--mantine-primary-color-filled": "var(--accent)",
       "--mantine-primary-color-filled-hover": "var(--accent-hover)",
     },

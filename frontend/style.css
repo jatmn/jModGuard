@@ -36,9 +36,9 @@ html { scroll-padding-block-start: var(--sf-nav-bottom, 0px); }
 html, body { margin: 0; min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
 body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size); line-height: 1.5; }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
-.btn-square, .btn-circle, .info-tip-trigger { min-width: var(--target-min); }
+.mantine-ActionIcon-root, .info-tip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
-:is(.btn, .input, .select, .textarea, .checkbox, .toggle, .menu button, .info-tip-trigger, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.mantine-Button-root, .mantine-ActionIcon-root, .input, .select, .textarea, .checkbox, .toggle, .menu button, .info-tip-trigger, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hidden, [hidden] { display: none !important; }
 .w-full { width: 100%; }
 .bg-base-100 { background-color: var(--panel); }
@@ -89,7 +89,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .checkbox-label { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 650; color: var(--text); }
 .checkbox-group { margin-bottom: 12px; }
 /* Icon row actions: square buttons rendering one stroke icon (see IconButton in app.js). */
-.btn-icon svg { width: 1rem; height: 1rem; display: block; }
+.mantine-ActionIcon-root svg { width: 1rem; height: 1rem; display: block; }
 .standalone-action { margin-bottom: 10px; }
 .field { margin-bottom: 12px; min-width: 0; }
 .fieldset.field { padding: 0; gap: 0; }
@@ -227,8 +227,11 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 
 .getting-started { border-left: 4px solid var(--accent) !important; }
 .setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.btn.setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; gap: 8px; padding: 8px 10px; border-color: var(--shell-border); border-radius: 8px; text-align: left; font-weight: inherit; }
-.setup-link > span:nth-child(2) { flex: 1; min-width: 0; }
+.setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; padding: 8px 10px; border-color: var(--shell-border); border-radius: 8px; text-align: left; font-weight: inherit; }
+.setup-link:hover:not(:disabled) { background-color: var(--panel2); }
+.setup-link .mantine-Button-inner, .setup-link .mantine-Button-label { width: 100%; align-items: flex-start; justify-content: flex-start; white-space: normal; overflow: visible; }
+.setup-link .mantine-Button-label { gap: 8px; }
+.setup-link .mantine-Button-label > span:nth-child(2) { flex: 1; min-width: 0; }
 .setup-link strong, .setup-link span span { display: block; }
 .setup-link span span { color: var(--muted); font-size: .8125rem; margin-top: 2px; line-height: 1.4; }
 .setup-number { color: var(--accent); font-size: .8125rem; font-weight: 750; }
@@ -271,7 +274,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .escalation-remove { margin-left: auto; }
 .escalation-reason { display: flex; align-items: center; gap: 8px; }
 .escalation-reason .input { flex: 1; min-width: 0; }
-.editor-section > .btn { align-self: flex-start; }
+.editor-section > .mantine-Button-root { align-self: flex-start; }
 .rule-scope .select { width: min(20rem, 100%); }
 .ban-options { display: inline-flex; align-items: center; gap: 4px; }
 .id-picker .fieldset { padding: 0; gap: 4px; }
@@ -293,7 +296,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .list-entry .good-to-know { margin: 2px 0 0; }
 .list-form-submit { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px 16px; }
 .list-form-submit > .field, .list-form-submit > .input { flex: 1 1 16rem; }
-.list-form-submit > .btn { margin-inline-start: auto; }
+.list-form-submit > .mantine-Button-root { margin-inline-start: auto; }
 .list-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
 .list-toolbar > .input { flex: 2 1 14rem; width: auto; }
 .list-toolbar > .select { flex: 1 1 10rem; width: auto; }
@@ -424,7 +427,8 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .administration-technical .administration-detail, .administration-browser .administration-detail { margin-top: 8px; }
 .administration-technical .administration-detail span, .administration-browser .administration-detail span { font-family: ui-monospace, monospace; font-size: 12px; }
 .administration-actions { justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
-.administration-actions .btn { height: auto; min-height: var(--control-height); white-space: normal; }
+.administration-actions .mantine-Button-root { height: auto; min-height: var(--control-height); white-space: normal; }
+.administration-actions .mantine-Button-root .mantine-Button-label { white-space: normal; }
 .administration-policy { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; padding: 10px 0 0; border: 0; border-top: 1px solid var(--shell-border); min-width: 0; }
 .administration-policy legend { padding-right: 8px; font-size: 12px; color: var(--muted); }
 .administration-policy .field { margin: 0; }
@@ -475,12 +479,12 @@ svg.icon-analytics { color: var(--icon-analytics); }
 svg.icon-members { color: var(--icon-members); }
 svg.icon-neutral { color: var(--icon-neutral); }
 /* A busy or disabled control greys its icon with its label, as before. */
-.btn:is(:disabled, [aria-disabled="true"]) svg.icon { color: inherit; }
+:is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon { color: inherit; }
 /* Compact icon row actions (#590 desktop scale): a 24px square on the card surface; hover
    tints the square and outlines it; keyboard focus keeps a 2px ring. */
-.btn.btn-icon { height: var(--target-min); background-color: var(--panel); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
-.btn.btn-icon:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--text); }
-.btn.btn-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mantine-ActionIcon-root { --ai-size-xs: var(--target-min); --ai-size-sm: var(--target-min); --ai-size-md: var(--control-height); height: var(--target-min); background-color: var(--ai-bg, var(--panel)); border: var(--ai-bd, 1px solid var(--input-border)); border-radius: var(--radius-field); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
+.mantine-ActionIcon-root:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--text); }
+.mantine-ActionIcon-root:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Sidebar items and the sidebar's own buttons: the icon sits on its own --panel tile, so it keeps
    its meaning color and contrast on the default, hover, and inverted active rows, and in the
    narrow scrolling bar. */
@@ -644,6 +648,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .list-pagination { margin-block: 12px; }
 .list-filter-chips { flex-basis: 100%; }
 .list-filter-chips button { height: auto; overflow-wrap: anywhere; white-space: normal; }
+.list-filter-chips .mantine-Button-inner, .list-filter-chips .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 
 /* ==== Cases (#624): list rows and the case file dialog ==== */
 .case-row { cursor: pointer; }
@@ -675,7 +680,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-id-line { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .case-id-line code { overflow-wrap: anywhere; }
 .case-person-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-.case-person-links .btn-link { padding-inline: 0; }
+.case-person-links .mantine-Button-root { padding-inline: 0; }
 .case-reason { white-space: pre-wrap; overflow-wrap: anywhere; }
 .case-timeline { margin: 0; padding: 0; list-style: none; }
 .case-timeline > li { position: relative; display: grid; grid-template-columns: 1.75rem minmax(0, 1fr); gap: 10px; padding-bottom: 14px; }
@@ -724,7 +729,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .ban-moderator-rule { font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
 .id-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding-inline-start: 6px; border: 1px solid var(--shell-border); border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: .6875rem; line-height: 1.4; }
 .id-chip code { overflow-wrap: anywhere; }
-.id-chip .btn { border-radius: 999px; }
+.id-chip .mantine-ActionIcon-root { border-radius: 999px; }
 .ban-reason-cell { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px; min-width: 10rem; max-width: 28rem; }
 .ban-reason { display: -webkit-box; flex: 1 1 12rem; min-width: 0; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .ban-reason-open { display: block; -webkit-line-clamp: unset; line-clamp: none; }
@@ -743,7 +748,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .br-value { font-size: .9375rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .br-unavailable { color: var(--muted); font-weight: 500; }
 .br-section { border-top: 1px solid var(--shell-border); padding-top: 6px; font-size: .75rem; }
-.br-link { min-height: 0; height: auto; padding: 0; vertical-align: baseline; }
+.mantine-Button-root.br-link { min-height: 0; height: auto; padding: 0; vertical-align: baseline; }
 .br-chart { display: block; margin: 0; min-width: 0; }
 .br-chart-empty p { margin: 0; padding: 8px 0; font-size: .75rem; }
 .br-line { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }

@@ -7,7 +7,7 @@ import { noAutofill } from "./no-autofill.js";
    authoritative. */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Box, Button, Paper, UnstyledButton } from "../tools/webui/mantine.js";
+import { Badge, Box, Button, Paper } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Access, snapshot freshness and mutation activity are independent dimensions.
@@ -177,7 +177,7 @@ async function mutate(record, label, callback) {
 }
 
 function action(label, component, callback, props = {}) {
-  return h(UnstyledButton, { type: "button", className: "btn btn-sm", ...props,
+  return h(Button, { type: "button", size: "sm", variant: "default", ...props,
     onClick: () => mutate(ui.getSnapshot().snapshot.components.find(item => item.component === component), label,
       () => callback(ui.getSnapshot().snapshot.components.find(item => item.component === component))) }, label);
 }
@@ -331,7 +331,7 @@ function AlertChannelCard({ revision }) {
         h(Box, noAutofill({ component: "input", id: "alert-channel-id", className: "input input-sm", inputMode: "numeric", value, disabled: blocked,
           onChange: event => setValue(event.target.value) }))),
       h("div", { className: "card-actions" },
-        h(UnstyledButton, { id: "save-alert-channel", type: "button", className: "btn btn-sm", disabled: blocked || value.trim() === saved,
+        h(Button, { id: "save-alert-channel", type: "button", size: "sm", variant: "default", disabled: blocked || value.trim() === saved,
           onClick: () => mutate({ component: "alerts" }, "Save alert channel",
             () => request("/api/updates/alert-channel", { channel_id: value.trim() })) }, "Save alert channel"))));
 }
@@ -392,18 +392,18 @@ function AdministrationView({ appearance }) {
   return h(React.Fragment, null,
     h("header", { className: "administration-header" },
       h("div", null, h("span", { className: "eyebrow" }, "OWNER ADMINISTRATION"), h("h1", { id: "admin-title" }, "Updates")),
-      h("div", { className: "administration-tools" }, h(Button, { id: "refresh-status", type: "button", size: "xs", variant: "default", disabled: (display.activity === "busy"),
+      h("div", { className: "administration-tools" }, h(Button, { id: "refresh-status", type: "button", size: "sm", variant: "default", disabled: (display.activity === "busy"),
         leftSection: h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }),
-        onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, "Refresh status"), h(Appearance, appearance), h(UnstyledButton, { component: "a", className: "btn btn-sm", href: workspaceHref }, h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), "Back to workspace"))),
+        onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, "Refresh status"), h(Appearance, appearance), h(Button, { component: "a", size: "sm", variant: "default", leftSection: h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), href: workspaceHref }, "Back to workspace"))),
     h(Box, { component: "p", id: "update-status", className: `alert alert-soft administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`, role: "status", "aria-live": "polite" }, display.status.message),
-    h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h(UnstyledButton, { component: "a", id: "sign-in-link", className: "btn btn-primary", href: login }, "Sign in with Discord")),
+    h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h(Button, { component: "a", id: "sign-in-link", variant: "filled", href: login }, "Sign in with Discord")),
     h("div", { id: "updates", className: display.access === "allowed" ? "" : "hidden" },
       h("div", { className: "administration-overview" }, h("div", null, h("h2", null, "Component updates"), h("p", { className: "muted" }, "Check releases and manage the API, bot, and WebUI independently. Release discovery runs hourly."))),
       h("p", { id: "automatic-state", className: "muted" }, display.snapshot?.unattended_enabled ? "Automatic installation policies are available." : "Automatic installation is disabled for this deployment. Hourly checks and Check now still work."),
       h("div", { id: "browser-version", className: "administration-browser" }, display.snapshot && h(React.Fragment, null,
         h("details", null, h("summary", null, "Browser version"), h("div", null, details)),
         differentWeb && badge("A different WebUI version is installed. Reload this page to load it.", "warn", "retry"),
-        differentWeb && h(UnstyledButton, { className: "btn btn-sm", type: "button", disabled: (display.activity === "busy"), onClick: () => window.location.reload() }, "Reload page"))),
+        differentWeb && h(Button, { size: "sm", variant: "default", type: "button", disabled: (display.activity === "busy"), onClick: () => window.location.reload() }, "Reload page"))),
       h("div", { id: "update-cards", className: "administration-grid" }, display.snapshot?.components.map(record => h(ComponentCard, { key: record.component, record, revision: ui.getSnapshot().policyRevision }))),
       display.snapshot && h(AlertChannelCard, { revision: ui.getSnapshot().policyRevision })));
 }

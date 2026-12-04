@@ -27,7 +27,7 @@ import { noAutofill } from "./no-autofill.js";
 import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext, useId } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
+import { ActionIcon, Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
@@ -66,7 +66,7 @@ function Label(props) {
 function DraftCard({ group, children, ...props }) {
   return h(DraftGroup.Provider, { value: group }, h(Paper, props, children));
 }
-function ActionButton({ onClick, savedFields, disabled, component = UnstyledButton, ...props }) {
+function ActionButton({ onClick, savedFields, disabled, component = Button, ...props }) {
   const working = useContext(BusyContext);
   const group = useContext(DraftGroup);
   return h(component, {
@@ -77,14 +77,14 @@ function ActionButton({ onClick, savedFields, disabled, component = UnstyledButt
 }
 
 // Row and record actions are compact icon buttons (#582, #588): the shared icon set in
-// frontend/icons.js gives each action one icon and one fixed color, sized by the .btn-icon
-// rules in frontend/style.css. The accessible name and hover tooltip come from the label,
-// and ActionButton keeps the shared busy/disabled path.
-function IconButton({ action, label, className = "btn btn-sm btn-square", ...props }) {
+// frontend/icons.js gives each action one icon and one fixed color, sized by the
+// .mantine-ActionIcon-root rules in frontend/style.css. The accessible name and hover
+// tooltip come from the label, and ActionButton keeps the shared busy/disabled path.
+function IconButton({ action, label, variant = "default", size = "sm", ...props }) {
   const { icon, intent } = ACTION_ICONS[action];
   return h(
     ActionButton,
-    { className: `${className} btn-icon`, "aria-label": label, title: label, ...props },
+    { component: ActionIcon, variant, size, "aria-label": label, title: label, ...props },
     h(Icon, { name: icon, intent }),
   );
 }
@@ -137,7 +137,7 @@ function OwnerTools() {
       h(
         ActionButton,
         {
-          className: "btn btn-sm",
+          size: "sm",
           onClick: async () => {
             try {
               await api("/api/preview", "DELETE");
@@ -154,11 +154,11 @@ function OwnerTools() {
   return h(
     "div",
     { id: "owner-tools", className: "owner-tools" },
-    h(UnstyledButton, { component: "a", className: "btn btn-sm", href: "/administration/index.html" }, h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }), "Administration"),
+    h(Button, { component: "a", size: "sm", variant: "default", href: "/administration/index.html" }, h(Icon, { name: NAV_ICONS["administration"].icon, intent: NAV_ICONS["administration"].intent, className: "nav-icon" }), "Administration"),
     canManageServer() && h(
       ActionButton,
       {
-        className: "btn btn-sm",
+        size: "sm",
         onClick: async () => {
           const launched = await api("/api/preview", "POST", {
             guild_id: String(state.guildId),
@@ -609,16 +609,16 @@ function TabOwnerServers() {
       "div",
       { className: "row", style: { marginBottom: "12px" } },
       installUrl &&
-        h(UnstyledButton, { component: "a",
-          className: "btn btn-primary",
+        h(Button, { component: "a",
+          variant: "filled",
           href: installUrl,
           target: "_blank",
           rel: "noreferrer noopener",
           "aria-label": "Add server (opens Discord in a new tab)",
         }, "Add server"),
-      h(ActionButton, { className: "btn", onClick: () => result.refresh() }, "Refresh"),
+      h(ActionButton, { variant: "default", onClick: () => result.refresh() }, "Refresh"),
       owner && h(ActionButton, {
-        className: "btn",
+        variant: "default",
         onClick: () => navigate("server-admins"),
       }, "Manage server access"),
       h(LastUpdated, { result }),
@@ -713,7 +713,7 @@ function AccessGrantForm({ endpoint, grantedMessage, existingMessage, onGrant })
       }),
     ),
     h(ActionButton, {
-      className: "btn btn-primary",
+      variant: "filled",
       disabled: !/^[1-9]\d{0,18}$/.test(userId.trim()),
       onClick: async () => {
         const result = await api(endpoint, "POST", { user_id: userId.trim() });
@@ -742,9 +742,9 @@ function EnrollmentReviewButtons({ requestId, path, blocked, refresh, label }) {
   };
   return h("div", { className: "row form-actions" },
     h(ActionButton, {
-      className: "btn btn-sm", disabled: blocked, onClick: () => review("approve"),
+      size: "sm", disabled: blocked, onClick: () => review("approve"),
     }, "Approve"),
-    h(ActionButton, { className: "btn btn-sm", onClick: () => review("deny") }, "Deny"),
+    h(ActionButton, { size: "sm", onClick: () => review("deny") }, "Deny"),
   );
 }
 
@@ -798,7 +798,7 @@ function TabSystemAdmins() {
   const admins = grants.data?.admins || [];
   return h("section", null,
     pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
-      h(ActionButton, { className: "btn btn-sm", onClick: grants.refresh }, "Refresh")),
+      h(ActionButton, { size: "sm", onClick: grants.refresh }, "Refresh")),
     h(AccessGrantForm, {
       endpoint: "/api/system-admins/grant",
       grantedMessage: "System admin access granted.",
@@ -812,7 +812,7 @@ function TabSystemAdmins() {
       h("li", { key: admin.grant_id, className: "list-row" },
         h("span", null, `Discord user ${admin.user_id}`),
         h(ActionButton, {
-          className: "btn btn-sm",
+          size: "sm",
           onClick: async () => {
             if (!confirm(`Revoke system admin access for Discord user ${admin.user_id}?`)) return;
             const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
@@ -847,11 +847,11 @@ function SystemLogDestinationEditor({ row, refresh }) {
       h(Box, { component: "input", className: "input", inputMode: "numeric",
         value: channelId, onChange: (event) => setChannelId(event.target.value) }),
     ),
-    h(ActionButton, { className: "btn btn-primary",
+    h(ActionButton, { variant: "filled",
       disabled: !/^[1-9][0-9]{0,18}$/.test(channel) || (row.approved && row.channel_id === channel),
       onClick: () => save(channel),
     }, "Approve channel"),
-    row.channel_id && h(ActionButton, { className: "btn", onClick: () => save(null) },
+    row.channel_id && h(ActionButton, { variant: "default", onClick: () => save(null) },
       "Remove destination"),
   );
 }
@@ -866,7 +866,7 @@ function TabSystemLogChannels() {
   const configured = destinations.filter((row) => row.channel_id);
   return h("section", null,
     pageHeader("System log channels", "Approve a Discord text or announcement channel where the bot can view the channel, send messages, and embed links.",
-      h(ActionButton, { className: "btn btn-sm", onClick: result.refresh }, "Refresh")),
+      h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh")),
     h("p", null, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
     result.loading && h("p", { role: "status" }, "Loading system log destinations…"),
     result.error && h("p", { role: "alert" }, result.error.message),
@@ -899,7 +899,7 @@ function TabServerApprovals() {
   const pending = useCachedApiRead("/api/server-enrollments/pending", "requests", { cache: false });
   return h("section", null,
     pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
-      h(ActionButton, { className: "btn btn-sm", onClick: pending.refresh }, "Refresh")),
+      h(ActionButton, { size: "sm", onClick: pending.refresh }, "Refresh")),
     h(ServerAdminGrantForm, { onGrant: pending.refresh }),
     h(ServerAdminApplications, { result: pending }),
     h(ServerEnrollmentApprovals, { result: pending }),
@@ -997,11 +997,11 @@ function TabServerEnrollment() {
             h("p", null, MANAGED_SERVER_STATUS[status], detail && ` · ${detail}`)),
           !result.error && h("div", { className: "row" },
             maySubmit && guild.can_request && h(ActionButton, {
-              className: "btn btn-sm btn-primary",
+              variant: "filled", size: "sm",
               onClick: () => requestEnrollment(guild.id),
             }, "Request enrollment"),
             approved && request.needs_install && h(ActionButton, {
-              className: "btn btn-sm",
+              size: "sm",
               onClick: async () => {
                 const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
                   request_id: request.request_id,
@@ -1010,7 +1010,7 @@ function TabServerEnrollment() {
               },
             }, "Invite bot"),
             approved && !request.needs_install && h(ActionButton, {
-              className: "btn btn-sm",
+              size: "sm",
               onClick: async () => {
                 await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
                 await refresh();
@@ -1018,13 +1018,13 @@ function TabServerEnrollment() {
               },
             }, "Finish enrollment"),
             guild.removal && h(ActionButton, {
-              className: "btn btn-sm btn-outline",
+              variant: "outline", size: "sm",
               onClick: () => removeEnrollment(guild),
             }, "Remove from system"),
           ),
         );
       })),
-      h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh"),
+      h(ActionButton, { size: "sm", onClick: refresh }, "Refresh"),
     ),
   );
 }
@@ -1071,7 +1071,7 @@ function TabServerAdmins() {
   };
   return h("div", null,
     pageHeader("Server admins", "Review server access and set enrollment limits.",
-      h(ActionButton, { className: "btn btn-sm", onClick: refresh }, "Refresh")),
+      h(ActionButton, { size: "sm", onClick: refresh }, "Refresh")),
     h(ServerAdminGrantForm, { onGrant: refresh }),
     h(ServerAdminApplications, { result: pending, onReview: result.refresh }),
     result.loading ? h("p", { role: "status" }, "Loading server admins…")
@@ -1145,11 +1145,11 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
           setLimitDraft(parseEnrollmentLimit(value) === admin.server_limit ? null : value);
         },
       }),
-      h(ActionButton, { className: "btn btn-sm", type: "submit",
+      h(ActionButton, { size: "sm", type: "submit",
         disabled: !Array.isArray(admin.guilds) || !validLimit || limitValue === admin.server_limit }, "Save limit")),
     ),
     h("td", null, h(ActionButton, {
-      className: "btn btn-sm btn-error btn-outline", type: "button",
+      variant: "outline", color: "red", size: "sm", type: "button",
       onClick: () => confirm(`Revoke this server admin grant for Discord user ${admin.user_id}?`) &&
         change("", "DELETE", {}, "Server admin access revoked."),
     }, "Revoke grant")),
@@ -1430,7 +1430,7 @@ function UsageCard({ database: initial, stale, revision }) {
         h(
           "div",
           { className: "du-detail-actions" },
-          h(ActionButton, { className: "btn btn-sm", disabled: detailRead.kind === "loading", onClick: () => { showBreakdown(); } }, "Show current breakdown"),
+          h(ActionButton, { size: "sm", disabled: detailRead.kind === "loading", onClick: () => { showBreakdown(); } }, "Show current breakdown"),
           detailRead.kind === "failed" && h("span", { className: "err", role: "status" }, `Breakdown unavailable: ${detailRead.message}`),
         ),
       ),
@@ -1496,7 +1496,7 @@ function DatabaseUsage() {
     pageHeader(
       "Database Usage",
       snapshot ? `Response ${usageAge(snapshot.generated_at) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
-      h(ActionButton, { id: "refresh-usage", className: "btn btn-sm", onClick: () => { refresh(); } }, "Refresh"),
+      h(ActionButton, { id: "refresh-usage", size: "sm", onClick: () => { refresh(); } }, "Refresh"),
       h(InfoTip, { id: "usage-help", label: "About database usage" }, USAGE_HELP),
     ),
     view.error &&
@@ -1867,7 +1867,7 @@ function PlatformAnalytics() {
       "Platform analytics",
       `All servers · last ${rangeLabel} (UTC)`,
       h(RangeSelector, { value: days, onChange: setDays }),
-      h(ActionButton, { id: "refresh-platform-analytics", className: "btn btn-sm", onClick: () => {
+      h(ActionButton, { id: "refresh-platform-analytics", size: "sm", onClick: () => {
         result.refresh();
         if (!legacy) directory.refresh();
       } }, "Refresh"),
@@ -2260,7 +2260,7 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
         { className: "br-section" },
         h("h4", { className: "du-metric-label" }, "Disk"),
         ...resourceFacts(diskRows(current?.disk)),
-        h("p", { className: "du-metric-caption" }, "Database size: ", h(UnstyledButton, { type: "button", className: "btn btn-xs btn-link br-link", onClick: () => navigate("usage") }, "Database Usage")),
+        h("p", { className: "du-metric-caption" }, "Database size: ", h(Button, { type: "button", variant: "transparent", size: "xs", className: "br-link", onClick: () => navigate("usage") }, "Database Usage")),
       ),
       h(
         "div",
@@ -2587,7 +2587,7 @@ function BotResources() {
       "Bot Resources",
       snapshot ? `Bot and API · ${rangeLabel} (UTC) · response ${formatDuration(Math.max(0, Date.now() - snapshot.generated_at_ms)) ?? "just now"} old` : "Bot and API",
       h(ResourceRangeSelector, { value: range, onChange: setRange }),
-      h(ActionButton, { id: "refresh-resources", className: "btn btn-sm", onClick: () => result.refresh() }, "Refresh"),
+      h(ActionButton, { id: "refresh-resources", size: "sm", onClick: () => result.refresh() }, "Refresh"),
       h(InfoTip, { id: "resources-help", label: "About these figures" }, RESOURCES_HELP),
     ),
     note,
@@ -2767,38 +2767,38 @@ function TelemetryRibbon({ display, ribbonRef }) {
     ),
     cfg && prefix != null && tabAllowed("settings") && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("settings") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("settings") },
       h("span", { className: "sf-ribbon-k" }, "Prefix"),
       h("strong", { className: "mono" }, prefix),
     ),
     cfg && tabAllowed("rules") && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("rules") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("rules") },
       h("span", { className: "sf-ribbon-k" }, "Shields"),
       h("strong", { className: "mono" }, `${rulesOn}/${rules.length}`),
       rulesDry > 0 && h("span", { className: "sf-ribbon-warn" }, `${rulesDry} dry`),
     ),
     cfg && tabAllowed("commands") && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("commands") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("commands") },
       h("span", { className: "sf-ribbon-k" }, "Commands"),
       h("strong", { className: "mono" }, `${commandsOn}/${commands.length}`),
     ),
     cfg && tabAllowed("logchannels") && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("logchannels") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("logchannels") },
       h("span", { className: "sf-ribbon-k" }, "Logs"),
       h("strong", { className: "mono" }, String(chans)),
     ),
     isBotOwner() && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("resources") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("resources") },
       h(Icon, { name: NAV_ICONS.resources.icon, intent: NAV_ICONS.resources.intent }),
       "Resources",
     ),
     isBotOwner() && h(
       ActionButton,
-      { className: "sf-ribbon-link", onClick: () => navigate("usage") },
+      { component: UnstyledButton, className: "sf-ribbon-link", onClick: () => navigate("usage") },
       h(Icon, { name: NAV_ICONS.usage.icon, intent: NAV_ICONS.usage.intent }),
       "DB Usage",
     ),
@@ -2941,6 +2941,7 @@ function Workspace({ appearance }) {
                   return h(
                     ActionButton,
                     {
+                      component: UnstyledButton,
                       key: guild.id,
                       className: `sf-srv-btn${selected ? " sf-srv-active" : ""}`,
                       "aria-label": guild.name,
@@ -2962,6 +2963,7 @@ function Workspace({ appearance }) {
                 h(
                   ActionButton,
                   {
+                    component: UnstyledButton,
                     className: `sf-srv-btn${activeHubId === "fleet" ? " sf-srv-active" : ""}`,
                     "data-rail-fleet": "true",
                     "aria-label": "Fleet and server access",
@@ -2994,7 +2996,7 @@ function Workspace({ appearance }) {
                   ),
                   display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
                     "Some server access checks could not finish. ",
-                    h(ActionButton, { className: "btn btn-xs", onClick: async () => {
+                    h(ActionButton, { size: "xs", onClick: async () => {
                       if (canLeave()) await init();
                     } }, "Retry server discovery"),
                   ),
@@ -3008,6 +3010,7 @@ function Workspace({ appearance }) {
                     return h(
                       ActionButton,
                       {
+                        component: UnstyledButton,
                         key: hub.id,
                         "data-hub": hub.id,
                         "data-tab": singleTab,
@@ -3038,7 +3041,7 @@ function Workspace({ appearance }) {
                       ),
                       h(
                         ActionButton,
-                        { id: "logout-btn", className: "btn btn-sm btn-ghost", onClick: logout },
+                        { id: "logout-btn", variant: "subtle", size: "sm", onClick: logout },
                         h(Icon, { name: NAV_ICONS["sign-out"].icon, intent: NAV_ICONS["sign-out"].intent, className: "nav-icon" }),
                         "Sign out",
                       ),
@@ -3059,8 +3062,9 @@ function Workspace({ appearance }) {
                       h(
                         ActionButton,
                         {
+                          component: UnstyledButton,
                           "data-tab": tab,
-                          className: display.tab === tab ? "active menu-active btn-active" : "",
+                          className: display.tab === tab ? "active menu-active" : "",
                           "aria-current": display.tab === tab ? "page" : undefined,
                           onClick: () => navigate(tab),
                         },
@@ -3120,9 +3124,9 @@ function Workspace({ appearance }) {
                       h("div", { className: "sf-login-pillar" }, h("strong", null, "Configuration"), h("span", null, "Automod rules, slash commands, templates, and log routing.")),
                     ),
                     h(
-                      UnstyledButton,
+                      Button,
                       { component: "a",
-                        id: "login-link", className: "btn btn-primary", href: authUrl("/login"),
+                        id: "login-link", variant: "filled", href: authUrl("/login"),
                         onClick: rememberWorkspaceLocation,
                       },
                       "Continue with Discord",
@@ -3138,10 +3142,10 @@ function Workspace({ appearance }) {
                     h("p", { id: "startup-status", role: "status" }, display.startupStatus),
                     display.previewAvailability === "unavailable" &&
                       h(
-                        UnstyledButton,
+                        Button,
                         { component: "a",
                           id: "preview-return-link",
-                          className: "btn btn-primary",
+                          variant: "filled",
                           href: "/",
                           onClick: returnFromPreview,
                         },
@@ -3248,7 +3252,7 @@ function Content() {
         h(
           ActionButton,
           {
-            className: "btn btn-primary",
+            variant: "filled",
             onClick: enrollmentUnavailable() && canRequestServerEnrollment()
               ? () => navigate("server-enrollment")
               : loadWorkspaceConfig,
@@ -4961,7 +4965,7 @@ function DashboardTelemetryBento({ guildId }) {
         "div",
         { className: "row" },
         h(Badge, { component: "span", className: "badge badge-info" }, "Last 30 days (UTC)"),
-        tabAllowed("analytics") && h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("analytics") }, "Full analytics"),
+        tabAllowed("analytics") && h(ActionButton, { size: "sm", onClick: () => navigate("analytics") }, "Full analytics"),
       ),
     ),
     data
@@ -4991,7 +4995,7 @@ function ActiveShieldsCard({ rules }) {
         "div",
         { className: "row" },
         h(Badge, { component: "span", className: `badge ${liveCount > 0 ? "badge-success" : ""}` }, `${liveCount}/${visible.length} live`),
-        tabAllowed("rules") && h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("rules") }, "All rules"),
+        tabAllowed("rules") && h(ActionButton, { size: "sm", onClick: () => navigate("rules") }, "All rules"),
       ),
     ),
     visible.length === 0
@@ -5029,6 +5033,7 @@ function ActiveShieldsCard({ rules }) {
                         h(
                           ActionButton,
                           {
+                            component: UnstyledButton,
                             key: target,
                             type: "button",
                             className: mode === target ? `sf-tri-${target}` : "",
@@ -5115,9 +5120,9 @@ function OwnerInfraStrip({ guildId }) {
       h(
         "div",
         { className: "row" },
-        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("platform-analytics") }, "Platform analytics"),
-        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("resources") }, "Bot Resources"),
-        h(ActionButton, { className: "btn btn-sm", onClick: () => navigate("usage") }, "Database Usage"),
+        h(ActionButton, { size: "sm", onClick: () => navigate("platform-analytics") }, "Platform analytics"),
+        h(ActionButton, { size: "sm", onClick: () => navigate("resources") }, "Bot Resources"),
+        h(ActionButton, { size: "sm", onClick: () => navigate("usage") }, "Database Usage"),
       ),
     ),
     h(
@@ -5185,8 +5190,8 @@ function tabDashboard() {
     pageHeader(
       "Command Center",
       g?.name,
-      tabAllowed("rules") && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => navigate("rules") }, "Review protection"),
-      h(ActionButton, { className: "btn btn-sm btn-outline", onClick: () => navigate("events") }, "View audit log"),
+      tabAllowed("rules") && h(ActionButton, { variant: "filled", size: "sm", onClick: () => navigate("rules") }, "Review protection"),
+      h(ActionButton, { variant: "outline", size: "sm", onClick: () => navigate("events") }, "View audit log"),
     ),
     setupLinks.length > 0 && !setupComplete(cfg) &&
       h(
@@ -5202,7 +5207,7 @@ function tabDashboard() {
             ...setupLinks.map(([number, title, description, tab]) =>
               h(
                 ActionButton,
-                { className: "btn setup-link", onClick: () => navigate(tab) },
+                { className: "setup-link", onClick: () => navigate(tab) },
                 h("span", { className: "setup-number" }, number),
                 h("span", {}, h("strong", {}, title), h("span", {}, description)),
                 h(Icon, { name: NAV_ICONS[tab].icon, intent: NAV_ICONS[tab].intent }),
@@ -5225,7 +5230,7 @@ function tabDashboard() {
         { className: "row dashboard-overview-head" },
         h("h3", { className: "card-title", id: "dashboard-overview" }, "Overview"),
         h(LastUpdated, { result }),
-        h(ActionButton, { id: "refresh-dashboard", className: "btn btn-sm", onClick: () => result.refresh() }, "Refresh"),
+        h(ActionButton, { id: "refresh-dashboard", size: "sm", onClick: () => result.refresh() }, "Refresh"),
       ),
       h(
         Paper,
@@ -5732,6 +5737,7 @@ function RuleWorkbenchInspector({ record }) {
           h(
             ActionButton,
             {
+              component: UnstyledButton,
               key: target,
               type: "button",
               className: mode === target ? `sf-tri-${target}` : "",
@@ -5751,6 +5757,7 @@ function RuleWorkbenchInspector({ record }) {
         "div",
         { className: "sf-tri", role: "tablist", "aria-label": "Rule inspector view" },
         h(ActionButton, {
+          component: UnstyledButton,
           type: "button",
           role: "tab",
           className: pane === "preview" ? "sf-tri-on" : "",
@@ -5758,6 +5765,7 @@ function RuleWorkbenchInspector({ record }) {
           onClick: () => setPane("preview"),
         }, "Summary & Preview"),
         h(ActionButton, {
+          component: UnstyledButton,
           type: "button",
           role: "tab",
           className: pane === "diff" ? "sf-tri-dry" : "",
@@ -5768,11 +5776,11 @@ function RuleWorkbenchInspector({ record }) {
       h(
         "div",
         { className: "row" },
-        editable && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editRule(record) }, "Full editor"),
+        editable && h(ActionButton, { variant: "filled", size: "sm", onClick: () => editRule(record) }, "Full editor"),
         canResetToGlobal && h(
           ActionButton,
           {
-            className: "btn btn-sm btn-outline",
+            variant: "outline", size: "sm",
             onClick: async () => {
               const reqGuildId = state.guildId;
               const reqEnrollmentId = state.config?.enrollment_id ?? null;
@@ -5901,8 +5909,8 @@ function tabRules() {
       canEditSettings() && h(
         ActionButton,
         {
-          component: Button,
-          size: "xs",
+          variant: "filled",
+          size: "sm",
           onClick: () => ui.set({ editor: h(CustomRuleEditor, { record: newCustomRuleDraft(), creating: true }) }),
         },
         "Add custom rule",
@@ -5910,8 +5918,7 @@ function tabRules() {
       canEditSettings() && state.guildId && state.guildId !== "0" && h(
         ActionButton,
         {
-          component: Button,
-          size: "xs",
+          size: "sm",
           variant: "default",
           onClick: () => ui.set({ editor: h(CustomRuleEditor, { record: newMediaRuleDraft(), creating: true }) }),
         },
@@ -5946,6 +5953,7 @@ function tabRules() {
           h(
             ActionButton,
             {
+              component: UnstyledButton,
               key: value,
               type: "button",
               className: modeFilter === value ? "sf-tri-on" : "",
@@ -6431,7 +6439,7 @@ function PickerChip({ kind, id, names, onRemove }) {
     h("span", { className: "picker-chip-text" }, text),
     h(
       ActionButton,
-      { type: "button", className: "picker-chip-remove", "aria-label": `Remove ${text}`, title: `Remove ${text}`, onClick: onRemove },
+      { component: UnstyledButton, type: "button", className: "picker-chip-remove", "aria-label": `Remove ${text}`, title: `Remove ${text}`, onClick: onRemove },
       h(Icon, { name: "x-circle" }),
     ),
   );
@@ -6637,7 +6645,7 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
                   { key: member.user_id },
                   h(
                     ActionButton,
-                    { type: "button", onClick: () => choose(member) },
+                    { component: UnstyledButton, type: "button", onClick: () => choose(member) },
                     member.display_name,
                     h("span", { className: "muted" }, member.user_id),
                   ),
@@ -6949,7 +6957,7 @@ function CustomRuleEditor({ record: r, creating }) {
               const direction = offset < 0 ? "up" : "down";
               return h(ActionButton, {
                 key: direction,
-                className: "btn btn-sm",
+                size: "sm",
                 disabled: next < 0 || next >= actions.length,
                 "aria-label": `Move action ${index + 1} ${direction}`,
                 onClick: () => {
@@ -6989,7 +6997,7 @@ function CustomRuleEditor({ record: r, creating }) {
         ) : null,
       )),
       unusedActions.length ? h(ActionButton, {
-        className: "btn btn-sm btn-outline",
+        variant: "outline", size: "sm",
         onClick: () => {
           const kind = unusedActions[0];
           actions.push({ at: 1, action: kind, ...(kind === "timeout" ? { duration_minutes: 60 } : {}) });
@@ -7033,7 +7041,7 @@ function CustomRuleEditor({ record: r, creating }) {
       h(
         ActionButton,
         {
-          className: "btn btn-primary",
+          variant: "filled",
           onClick: async () => {
             if (!flushPendingIds(pending)) return;
             const data = buildCustomRuleSaveBody(rule, creating);
@@ -7058,7 +7066,7 @@ function CustomRuleEditor({ record: r, creating }) {
         ? h(
             ActionButton,
             {
-              className: "btn btn-error",
+              variant: "filled", color: "red",
               onClick: async () => {
                 await reloadAfter(() => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }), () => {
                   toast("Rule deleted", "success");
@@ -7069,7 +7077,7 @@ function CustomRuleEditor({ record: r, creating }) {
             "Delete",
           )
         : null,
-      h(ActionButton, { className: "btn btn-outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+      h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
     ),
   );
 }
@@ -7189,7 +7197,7 @@ function OnboardingTrapEditor({ record }) {
       "div",
       { className: "modal-action" },
       h(ActionButton, {
-        className: "btn btn-primary",
+        variant: "filled",
         onClick: async () => {
           if (!flushPendingIds(pending)) return;
           const roleId = roleIds[0] || null;
@@ -7216,7 +7224,7 @@ function OnboardingTrapEditor({ record }) {
           });
         },
       }, "Save"),
-      h(ActionButton, { className: "btn btn-outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+      h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
     ),
   );
 }
@@ -7290,7 +7298,7 @@ function RuleEditor({ record: r }) {
           h(
             ActionButton,
             {
-              className: "btn btn-sm",
+              size: "sm",
               onClick: () => {
                 rule.actions.push({
                   at: rule.actions.length + 1,
@@ -7358,7 +7366,7 @@ function RuleEditor({ record: r }) {
       h(
         ActionButton,
         {
-          className: "btn btn-primary",
+          variant: "filled",
           onClick: async () => {
             let replaceVelocityLimit = false;
             try {
@@ -7432,7 +7440,7 @@ function RuleEditor({ record: r }) {
       h(
         ActionButton,
         {
-          className: "btn btn-error",
+          variant: "filled", color: "red",
           onClick: async () => {
             await reloadAfter(
               () => api(`/api/guilds/${state.guildId}/rules/${r.rule_id}`, "DELETE", { scope: "guild" }),
@@ -7448,7 +7456,7 @@ function RuleEditor({ record: r }) {
       h(
         ActionButton,
         {
-          className: "btn btn-outline",
+          variant: "outline",
           onClick: () => {
             if (canLeave()) closeOverlay();
           },
@@ -7582,7 +7590,7 @@ function RuleStatusCard({ record, trigger }) {
           : record.global
             ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
             : null,
-        canEditSettings() && h(ActionButton, { className: "btn", onClick: () => editRule(record) }, "Edit actions & exemptions"),
+        canEditSettings() && h(ActionButton, { variant: "default", onClick: () => editRule(record) }, "Edit actions & exemptions"),
       ),
     ),
   );
@@ -7773,7 +7781,7 @@ function tabBadwords() {
           h(
             ActionButton,
             {
-              className: "btn btn-primary",
+              variant: "filled",
               onClick: async () => {
                 if (!patternRef.current.value.trim()) return toast("Enter words, phrases or an advanced regex", "error");
                 await reloadAfter(
@@ -7881,7 +7889,7 @@ function tabBadwords() {
             h(
               ActionButton,
               {
-                className: "btn",
+                variant: "default",
                 onClick: async () => {
                   const sample = sampleRef.current.value;
                   if (!sample) return toast("Enter sample text", "error");
@@ -8049,7 +8057,7 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
           sourceBadge,
         ),
       ),
-      canManage && h(ActionButton, { className: "btn btn-sm btn-primary", onClick: () => editCommand(record) }, "Full editor"),
+      canManage && h(ActionButton, { variant: "filled", size: "sm", onClick: () => editCommand(record) }, "Full editor"),
     ),
     eff.description && h("p", { className: "muted" }, eff.description),
     h("div", { className: "sf-sub-heading" }, "Global vs. server override diff"),
@@ -8136,7 +8144,7 @@ function tabCommands() {
       canManage &&
         h(
           ActionButton,
-          { className: "btn btn-primary", onClick: () => editCommand(null) },
+          { variant: "filled", onClick: () => editCommand(null) },
           "+ New custom command",
         ),
     ),
@@ -8631,7 +8639,7 @@ function CommandEditor({ record: c }) {
         h(
           ActionButton,
           {
-            className: "btn btn-sm",
+            size: "sm",
             onClick: () => {
               steps.push({ type: "reply", template: "" });
               structural();
@@ -8818,7 +8826,7 @@ function CommandEditor({ record: c }) {
       h(
         ActionButton,
         {
-          className: "btn btn-primary",
+          variant: "filled",
           hidden: fixed,
           onClick: async () => {
             data.name = String(data.name || "").trim().toLowerCase();
@@ -8857,7 +8865,7 @@ function CommandEditor({ record: c }) {
       h(
         ActionButton,
         {
-          className: "btn btn-error",
+          variant: "filled", color: "red",
           // A built-in has nothing to delete until this server overrides it.
           hidden: isNew || (builtin && (fixed || !c.guild_override)),
           onClick: async () => {
@@ -8886,7 +8894,7 @@ function CommandEditor({ record: c }) {
       h(
         ActionButton,
         {
-          className: "btn btn-outline",
+          variant: "outline",
           onClick: () => {
             if (canLeave()) closeOverlay();
           },
@@ -9161,11 +9169,13 @@ function TemplateVariableChips({ event, textRef, draftKey, group, defaultValue }
     h("span", { className: "muted" }, "Insert:"),
     ...templateEventVariables(event).map((v) =>
       h(
-        UnstyledButton,
+        Button,
         {
           key: v.name,
           type: "button",
-          className: `btn btn-xs template-var-chip${v.gap ? " template-var-optional" : ""}`,
+          size: "xs",
+          variant: "default",
+          className: `template-var-chip${v.gap ? " template-var-optional" : ""}`,
           disabled: working,
           title: v.gap ? `${v.meaning}. Not always filled in: ${v.gap}` : v.meaning,
           onClick: () => insertTemplateVariable(textRef.current, draftKey, group, defaultValue, v.name),
@@ -9344,7 +9354,7 @@ function TemplateCard({ record: t }) {
           h(
             ActionButton,
             {
-              className: "btn btn-primary btn-sm",
+              variant: "filled", size: "sm",
               onClick: async () => {
                 await reloadAfter(
                   () =>
@@ -9361,7 +9371,7 @@ function TemplateCard({ record: t }) {
           h(
             ActionButton,
             {
-              className: "btn btn-sm",
+              size: "sm",
               onClick: async () => {
                 await reloadAfter(
                   () =>
@@ -9417,7 +9427,7 @@ function tabLogChannels() {
       h(
         ActionButton,
         {
-          className: "btn",
+          variant: "default",
           onClick: async () => {
             if (!canLeave()) return;
             if (await loadConfig()) renderTab();
@@ -9443,6 +9453,7 @@ function tabLogChannels() {
         h(
           ActionButton,
           {
+            component: UnstyledButton,
             type: "button",
             className: `sf-log-nav-btn${activeEvent === "all" ? " sf-log-nav-active" : ""}`,
             "aria-pressed": activeEvent === "all" ? "true" : "false",
@@ -9457,6 +9468,7 @@ function tabLogChannels() {
           return h(
             ActionButton,
             {
+              component: UnstyledButton,
               key: lc.event,
               type: "button",
               className: `sf-log-nav-btn${active ? " sf-log-nav-active" : ""}`,
@@ -9548,7 +9560,7 @@ function LogChannelCard({ lc }) {
           h(
             ActionButton,
             {
-              className: "btn btn-sm btn-primary",
+              variant: "filled", size: "sm",
               savedFields: [`log:${lc.event}:channel`],
               onClick: async () => {
                 const v = parseSnowflake(inputRef.current.value);
@@ -9569,7 +9581,7 @@ function LogChannelCard({ lc }) {
           h(
             ActionButton,
             {
-              className: "btn btn-sm",
+              size: "sm",
               savedFields: [`log:${lc.event}:channel`],
               onClick: async () => {
                 const job = await submitBotAction(
@@ -9608,7 +9620,7 @@ function LogChannelCard({ lc }) {
         h(
           ActionButton,
           {
-            className: "btn btn-sm",
+            size: "sm",
             savedFields: [`log:${lc.event}:users`, `log:${lc.event}:channels`],
             onClick: async () => {
               const users = ignoredUsersRef.current.value
@@ -10114,7 +10126,7 @@ function tabMembers() {
         return h(
           ActionButton,
           {
-            className: "btn btn-sm",
+            size: "sm",
             disabled: disabled,
             onClick: async () => {
               if (!latestStatus?.run_id) return;
@@ -10613,7 +10625,7 @@ function tabMembers() {
             h(
               ActionButton,
               {
-                className: "btn btn-sm",
+                size: "sm",
                 onClick: async () => {
                   setDetailParts([...parts]);
                   await appendPage();
@@ -10732,15 +10744,15 @@ function tabMembers() {
         h(
           "div",
           { className: "row" },
-          h(ActionButton, { className: "btn", onClick: () => handlers.current.refresh?.() }, "Refresh"),
+          h(ActionButton, { variant: "default", onClick: () => handlers.current.refresh?.() }, "Refresh"),
           h(
             ActionButton,
-            { className: "btn", disabled: pagination.first, onClick: () => handlers.current.first?.() },
+            { variant: "default", disabled: pagination.first, onClick: () => handlers.current.first?.() },
             "First page",
           ),
           h(
             ActionButton,
-            { className: "btn", disabled: pagination.next, onClick: () => handlers.current.next?.() },
+            { variant: "default", disabled: pagination.next, onClick: () => handlers.current.next?.() },
             "Next page",
           ),
           h("span", { className: "muted", "aria-live": "polite" }, pagination.label),
@@ -10917,7 +10929,7 @@ function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterK
           ActionButton,
           {
             type: "button",
-            className: "btn btn-sm btn-link",
+            variant: "transparent", size: "sm",
             onClick: () =>
               leaveCaseView(() => {
                 pendingMember = { guildId, userId: id };
@@ -10930,7 +10942,7 @@ function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterK
           ? h(
               ActionButton,
               // Shows all of this member's cases: the link replaces any other list filters.
-              { type: "button", className: "btn btn-sm btn-link", onClick: () => leaveCaseView(() => onFilter(filterKey, id, person.name)) },
+              { type: "button", variant: "transparent", size: "sm", onClick: () => leaveCaseView(() => onFilter(filterKey, id, person.name)) },
               role === "Subject" ? "Their other cases" : "Their other actions",
             )
           : null,
@@ -11196,7 +11208,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
       { className: "case-title" },
       h("h2", { title: caseId }, `Case ${short}`),
       h(IconButton, { action: "copy", label: `Copy case ID ${caseId}`, onClick: () => navigator.clipboard.writeText(caseId) }),
-      h(IconButton, { action: "cancel", label: "Close case", className: "btn btn-sm btn-square btn-ghost case-close", onClick: dismissOverlay }),
+      h(IconButton, { action: "cancel", label: "Close case", variant: "subtle", className: "case-close", onClick: dismissOverlay }),
     ),
     view.status === "ready"
       ? h(
@@ -11220,7 +11232,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
             "div",
             { className: "case-error", role: "alert" },
             h("p", { className: "err" }, `Could not load this case: ${view.message}`),
-            h(ActionButton, { type: "button", className: "btn btn-sm", onClick: () => setAttempt((n) => n + 1) }, "Try again"),
+            h(ActionButton, { type: "button", size: "sm", onClick: () => setAttempt((n) => n + 1) }, "Try again"),
           ),
     );
   }
@@ -11313,7 +11325,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
                   placeholder: "Add a note for other moderators. Discord isn't changed.",
                   className: "textarea",
                 }),
-                h(ActionButton, { className: "btn btn-sm btn-primary", type: "button", onClick: addNote }, "Add note"),
+                h(ActionButton, { variant: "filled", size: "sm", type: "button", onClick: addNote }, "Add note"),
               )
             : null,
           view.canDelete
@@ -11321,7 +11333,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
                 ActionButton,
                 {
                   type: "button",
-                  className: "btn btn-sm case-remove",
+                  size: "sm", className: "case-remove",
                   title: "Deletes jModGuard's private record only. Discord isn't changed.",
                   onClick: remove,
                 },
@@ -11637,21 +11649,21 @@ function tabCases() {
     h(
       "div",
       { className: "row", style: { marginBottom: "12px" } },
-      h(ActionButton, { className: "btn", onClick: () => handlers.current.run?.() }, "Refresh"),
+      h(ActionButton, { variant: "default", onClick: () => handlers.current.run?.() }, "Refresh"),
       h(
         ActionButton,
-        { className: "btn", disabled: pagination.first, onClick: () => handlers.current.first?.() },
+        { variant: "default", disabled: pagination.first, onClick: () => handlers.current.first?.() },
         "First page",
       ),
       h(
         ActionButton,
-        { className: "btn", disabled: pagination.next, onClick: () => handlers.current.next?.() },
+        { variant: "default", disabled: pagination.next, onClick: () => handlers.current.next?.() },
         "Next page",
       ),
       h(
         ActionButton,
         {
-          className: "btn",
+          variant: "default",
           style: { display: canDelete ? "" : "none" },
           onClick: () => handlers.current.recovery?.(),
         },
@@ -11757,7 +11769,7 @@ function tabSettings() {
         ? h(
             ActionButton,
             {
-              className: "btn btn-sm",
+              size: "sm",
               type: "button",
               savedFields: [input.props.draftKey],
               style: { marginTop: "6px" },
@@ -11820,7 +11832,7 @@ function tabSettings() {
           h(
             ActionButton,
             {
-              className: "btn btn-primary",
+              variant: "filled",
               onClick: async () => {
                 // Tri-state body: omit unchanged, null clears override, value sets.
                 // Only send fields the operator actually changed — always sending
@@ -11859,7 +11871,7 @@ function tabSettings() {
           h(
             ActionButton,
             {
-              className: "btn",
+              variant: "default",
               savedFields: [],
               onClick: async () => {
                 await reloadAfter(
@@ -11968,7 +11980,7 @@ function tabSettings() {
           h(
             ActionButton,
             {
-              className: "btn",
+              variant: "default",
               onClick: async () => {
                 const revision = roleRevisions.current.caseRemoval;
                 let recovered = false;
@@ -12022,7 +12034,7 @@ function tabSettings() {
             h(
               ActionButton,
               {
-                className: "btn",
+                variant: "default",
                 onClick: async () => {
                   const raw = String(globalPrefixRef.current.value ?? "").trim();
                   if (raw === "") {
@@ -12065,7 +12077,7 @@ function tabSettings() {
           h(
             ActionButton,
             {
-              className: "btn btn-primary",
+              variant: "filled",
               onClick: async () => {
                 if (!ui.getSnapshot().copySource || ui.getSnapshot().copySource.guildId !== srcSelRef.current.value)
                   return toast("Select a source server to load its current configuration", "error");
@@ -12214,7 +12226,7 @@ function AccessRolesCard({ settings, revisions }) {
               h(
                 ActionButton,
                 {
-                  className: "btn",
+                  variant: "default",
                   type: "button",
                   disabled: rows.length >= 32,
                   onClick: () => changeRows([...rows, ...accessRoleRows([{ role_id: "", level: "dashboard" }])]),
@@ -12224,7 +12236,7 @@ function AccessRolesCard({ settings, revisions }) {
               h(
                 ActionButton,
                 {
-                  className: "btn btn-primary",
+                  variant: "filled",
                   onClick: async () => {
                     const roles = rows.map((row) => {
                       const id = parseSnowflake(String(row.role_id).trim());
@@ -12380,7 +12392,7 @@ function RuleAction({ action, index, remove, onChange, strike = true, clearBan =
         : null,
       kind === "ban" ? h(BanOptions, { action, onChange }) : null,
       remove
-        ? h(IconButton, { action: "remove", label: `Remove action ${index + 1}`, className: "btn btn-sm btn-square escalation-remove", onClick: remove })
+        ? h(IconButton, { action: "remove", label: `Remove action ${index + 1}`, className: "escalation-remove", onClick: remove })
         : null,
     ),
     h(
@@ -12528,7 +12540,7 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
       ),
       // Keyed by type so a new type's inputs start from its own values.
       h(React.Fragment, { key: type }, inline),
-      h(IconButton, { action: "remove", label: `Remove step ${n}`, className: "btn btn-sm btn-square escalation-remove", onClick: remove }),
+      h(IconButton, { action: "remove", label: `Remove step ${n}`, className: "escalation-remove", onClick: remove }),
     ),
     below ? h(React.Fragment, { key: type }, below) : null,
   );
@@ -12963,8 +12975,8 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
   const offset = Math.min(requestedOffset, lastOffset);
   const end = Math.min(offset + TABLE_WINDOW_SIZE, rows.length);
   // Keep the navigation buttons focusable at the ends of the table.
-  const move = (label, available, next) => h(UnstyledButton, {
-    type: "button", className: "btn btn-sm", "aria-disabled": !available,
+  const move = (label, available, next) => h(Button, {
+    type: "button", size: "sm", variant: "default", "aria-disabled": !available,
     onClick: () => { if (available && canMove()) setOffset(next); },
   }, label);
   return h(React.Fragment, null,
@@ -13102,7 +13114,7 @@ function AuditEventDetails({ record, guildId }) {
     { className: "audit-details" },
     h("span", { className: summary ? null : "muted" }, summary ? summary.text : "No readable summary for this event."),
     summary?.banId != null && record.user_id
-      ? h(UnstyledButton, { type: "button", className: "btn btn-xs btn-link", onClick: openBan }, "View ban")
+      ? h(Button, { type: "button", variant: "transparent", size: "xs", onClick: openBan }, "View ban")
       : null,
     isBotOwner() && record.data ? h(AuditRawDetails, { data: record.data }) : null,
   );
@@ -13152,13 +13164,13 @@ function tabEvents() {
     h(
       "div",
       { className: "row", style: { marginBottom: "12px" } },
-      h(ActionButton, { type: "button", className: "btn", onClick: result.refresh }, "Refresh"),
+      h(ActionButton, { type: "button", variant: "default", onClick: result.refresh }, "Refresh"),
       h(LastUpdated, { result }),
     ),
     h(ListControls, { controls, filterOptions: { event: eventTypes } }),
     h("div", { className: "row list-pagination" },
-      h(ActionButton, { type: "button", className: "btn", disabled: !after || result.loading, onClick: () => setAfter("") }, "First page"),
-      h(ActionButton, { type: "button", className: "btn", disabled: !next || !!fallback, onClick: () => setAfter(next) }, "Next page"),
+      h(ActionButton, { type: "button", variant: "default", disabled: !after || result.loading, onClick: () => setAfter("") }, "First page"),
+      h(ActionButton, { type: "button", variant: "default", disabled: !next || !!fallback, onClick: () => setAfter(next) }, "Next page"),
     ),
     result.progress !== null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
     h(PagedTable, {
@@ -13283,8 +13295,8 @@ function tabKnownSpam() {
         h(ListFormSubmit, null,
           field("Note (optional, up to 512 bytes)", h(Input, { className: "input", draftKey: "known-spam:note", "data-note": true, maxLength: 512 })),
           sample
-            ? h(ActionButton, { className: "btn btn-primary", savedFields: ["known-spam:sample", "known-spam:note", "known-spam:scope"], onClick: () => add("sample") }, "Add sample")
-            : h(ActionButton, { className: "btn btn-primary", savedFields: ["known-spam:url", "known-spam:note", "known-spam:scope"], onClick: () => add("url") }, "Add URL pattern"),
+            ? h(ActionButton, { variant: "filled", savedFields: ["known-spam:sample", "known-spam:note", "known-spam:scope"], onClick: () => add("sample") }, "Add sample")
+            : h(ActionButton, { variant: "filled", savedFields: ["known-spam:url", "known-spam:note", "known-spam:scope"], onClick: () => add("url") }, "Add URL pattern"),
         ),
         h(KnownSpamAddError, { draftKey: sample ? "known-spam:sample" : "known-spam:url" }),
       ),
@@ -13335,7 +13347,7 @@ function knownBadTrigger(rule) {
 function AddKnownBadImage({ guildId }) {
   const validHash = useStore(ui, ({ drafts }) => /^[a-fA-F0-9]{64}$/.test(drafts["known-bad:hash"]?.value ?? ""));
   return h(ActionButton, {
-    className: "btn btn-primary",
+    variant: "filled",
     disabled: !validHash,
     savedFields: ["known-bad:hash", "known-bad:note"],
     onClick: async () => {
@@ -13447,7 +13459,8 @@ function IdChip({ id, label }) {
     h(IconButton, {
       action: "copy",
       label: `Copy ${label} ID ${id}`,
-      className: "btn btn-xs btn-square btn-ghost",
+      variant: "subtle",
+      size: "xs",
       onClick: async () => {
         try {
           await navigator.clipboard.writeText(id);
@@ -13555,7 +13568,7 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
           ActionButton,
           {
             type: "button",
-            className: "btn btn-sm btn-primary",
+            variant: "filled", size: "sm",
             disabled: !draft.trim(),
             onClick: async () => {
               const result = await api(`/api/guilds/${guildId}/bans/${record.id}/reason`, "PUT", { reason: draft.trim() });
@@ -13566,7 +13579,7 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
           },
           "Save reason",
         ),
-        h(ActionButton, { type: "button", className: "btn btn-sm", onClick: onClose }, "Cancel"),
+        h(ActionButton, { type: "button", size: "sm", onClick: onClose }, "Cancel"),
       ),
     );
   }
@@ -13591,7 +13604,8 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
       ? h(IconButton, {
           action: "edit",
           label: "Edit reason",
-          className: "btn btn-xs btn-square btn-ghost",
+          variant: "subtle",
+          size: "xs",
           onClick: () => onEdit(current || ""),
         })
       : null,
@@ -13700,7 +13714,7 @@ function BanDialog({ guildId, onDone }) {
         "div",
         { className: "case-title" },
         h("h2", null, "Ban a user"),
-        h(IconButton, { action: "cancel", label: "Close", className: "btn btn-sm btn-square btn-ghost case-close", onClick: close }),
+        h(IconButton, { action: "cancel", label: "Close", variant: "subtle", className: "case-close", onClick: close }),
       ),
     ),
     receipt
@@ -13714,7 +13728,7 @@ function BanDialog({ guildId, onDone }) {
             banReceiptText(receipt),
           ),
           h("p", { className: "field-help" }, "Bot actions keeps this result."),
-          h("div", { className: "row" }, h(ActionButton, { type: "button", className: "btn btn-sm", onClick: closeOverlay }, "Close")),
+          h("div", { className: "row" }, h(ActionButton, { type: "button", size: "sm", onClick: closeOverlay }, "Close")),
         )
       : h(
           "div",
@@ -13773,8 +13787,8 @@ function BanDialog({ guildId, onDone }) {
           h(
             "div",
             { className: "row" },
-            h(ActionButton, { type: "button", className: "btn btn-error", disabled: !durationValid, onClick: submit }, h(Icon, { name: "hammer" }), "Ban user"),
-            h(ActionButton, { type: "button", className: "btn", onClick: close }, "Cancel"),
+            h(ActionButton, { type: "button", variant: "filled", color: "red", disabled: !durationValid, onClick: submit }, h(Icon, { name: "hammer" }), "Ban user"),
+            h(ActionButton, { type: "button", variant: "default", onClick: close }, "Cancel"),
           ),
         ),
   );
@@ -13896,17 +13910,17 @@ function tabBans() {
       { className: "row", style: { marginBottom: "12px" } },
       canBanMembers() && h(
         ActionButton,
-        { type: "button", className: "btn btn-error", onClick: () => leaveReasonEditor() && openBanDialog(guildId, result.refresh) },
+        { type: "button", variant: "filled", color: "red", onClick: () => leaveReasonEditor() && openBanDialog(guildId, result.refresh) },
         h(Icon, { name: "hammer" }),
         "Ban user",
       ),
-      h(ActionButton, { type: "button", className: "btn", onClick: result.refresh }, "Refresh"),
+      h(ActionButton, { type: "button", variant: "default", onClick: result.refresh }, "Refresh"),
       h(LastUpdated, { result }),
     ),
     h(ListControls, { controls, filterOptions: { actor: result.accessFailed ? {} : moderators } }),
     h("div", { className: "row list-pagination" },
-      h(ActionButton, { type: "button", className: "btn", disabled: !after || result.loading, onClick: () => changePage("") }, "First page"),
-      h(ActionButton, { type: "button", className: "btn", disabled: !next || !!fallback, onClick: () => changePage(next) }, "Next page"),
+      h(ActionButton, { type: "button", variant: "default", disabled: !after || result.loading, onClick: () => changePage("") }, "First page"),
+      h(ActionButton, { type: "button", variant: "default", disabled: !next || !!fallback, onClick: () => changePage(next) }, "Next page"),
       Number.isInteger(result.data?.total)
         ? h("span", { className: "muted", role: "status" }, `${result.data.total.toLocaleString()} matching bans`)
         : null,
@@ -14035,7 +14049,7 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
   if (isPreview()) return h("span", { className: "muted" }, "Read-only preview");
   const id = request.request_id;
   const cancel = h(ActionButton, {
-    className: "btn btn-sm btn-ghost",
+    variant: "subtle", size: "sm",
     onClick: async () => {
       if (!confirm("Cancel this request? It is deleted with the Discord ID it holds.")) return;
       await call(id, "", "DELETE");
@@ -14053,7 +14067,7 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
             DELETION_METHODS.map(([value, label]) => h("option", { key: value, value }, label))),
         ),
         h(ActionButton, {
-          className: "btn btn-sm btn-primary",
+          variant: "filled", size: "sm",
           onClick: async () => {
             await call(id, "/verify", "POST", { method });
             toast("Request verified", "success");
@@ -14065,10 +14079,10 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
       return h(
         "div",
         { className: "deletion-controls" },
-        h(ActionButton, { className: "btn btn-sm", onClick: () => onPreview(id) }, "Preview what will be removed"),
+        h(ActionButton, { size: "sm", onClick: () => onPreview(id) }, "Preview what will be removed"),
         preview && h(DeletionPreview, { preview }),
         h(ActionButton, {
-          className: "btn btn-sm btn-error",
+          variant: "filled", color: "red", size: "sm",
           disabled: !preview,
           onClick: async () => {
             if (!confirm(`Erase this account's data in ${where}? Discord moderation actions are not changed. This cannot be undone.`)) return;
@@ -14084,7 +14098,7 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
         return h("span", { className: "muted" }, "Waiting for every server to finish.");
       }
       return h(ActionButton, {
-        className: "btn btn-sm btn-primary",
+        variant: "filled", size: "sm",
         onClick: async () => {
           await call(id, "/retry", "POST");
           toast("Erasure resumed", "success");
@@ -14098,7 +14112,7 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
         h("summary", null, "Result for the requester"),
         h("pre", { className: "deletion-result-text" }, text),
         h(ActionButton, {
-          className: "btn btn-sm",
+          size: "sm",
           onClick: async () => {
             await navigator.clipboard.writeText(text);
             toast("Result copied", "success");
@@ -14183,11 +14197,11 @@ function TabDeletions() {
             type: "text", className: "input", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
           })),
-          h(ActionButton, { className: "btn btn-primary", disabled: !enrollment, onClick: record }, "Record request"),
+          h(ActionButton, { variant: "filled", disabled: !enrollment, onClick: record }, "Record request"),
         ),
       ),
     ),
-    h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
+    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
       DataTable,
       { headings: ["Recorded", "Request", "Status", "Next step"] },
@@ -14322,17 +14336,17 @@ function TabOwnerDeletions() {
             type: "text", className: "input", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
           })),
-          h(ActionButton, { className: "btn btn-primary", onClick: record }, "Record request"),
+          h(ActionButton, { variant: "filled", onClick: record }, "Record request"),
         ),
         pendingCreate && h(
           "p",
           { className: "muted" },
           `Record request finishes request ${deletionReference(pendingCreate.id)} for account ${pendingCreate.subject}. `,
-          h(UnstyledButton, { type: "button", className: "btn btn-xs btn-ghost", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
+          h(Button, { type: "button", variant: "subtle", size: "xs", onClick: () => setPendingCreate(null) }, "Start a new request instead"),
         ),
       ),
     ),
-    h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
+    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
       DataTable,
       { headings: ["Request", "Servers", "Next step"] },
@@ -14396,7 +14410,7 @@ function TabOwnerDeletions() {
                 }), ` ${count} server${count === 1 ? "" : "s"}`)),
               missing.length > 0 && h("p", { className: "err" }, `Not recorded in ${missing.length} server${missing.length === 1 ? "" : "s"}: ${missing.join(", ")}.${stillOpen(lead) ? "" : " Record a new request to cover them."}`),
               missing.length > 0 && stillOpen(lead) && !isPreview() && h(ActionButton, {
-                className: "btn btn-sm",
+                size: "sm",
                 onClick: async () => {
                   try {
                     await recordIn(group.request_id, lead.subject_id);
@@ -14442,7 +14456,7 @@ function tabActions() {
         "Force-cancel clears a stuck log-channel request so you can save again. It doesn't undo anything in Discord.",
       ],
     }),
-    h(ActionButton, { className: "btn standalone-action", onClick: result.refresh }, "Refresh"),
+    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
       DataTable,
       { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
