@@ -185,19 +185,19 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     const fn = app[name]; app[name] = (...args) => {
       fixtureContent.remove();
       flushSync(() => { vm.runInContext('ui.set({ view: "main-view" });', context); fn(...args); });
-      return document.querySelector('.modal-overlay');
+      return document.querySelector('.mantine-Modal-content');
     };
   }
   for (const name of ['editRule', 'editCommand']) {
     const fn = app[name]; app[name] = async (...args) => {
       fixtureContent.remove();
       flushSync(() => { vm.runInContext('ui.set({ view: "main-view" });', context); fn(...args); }); await settle();
-      return document.querySelector('.modal-overlay');
+      return document.querySelector('.mantine-Modal-content');
     };
   }
   const nodes = { get: selector => document.querySelector(selector) };
   const toastNode = () => [...document.querySelectorAll('.mantine-Notification-root')].at(-1) ?? null;
-  const collect = () => Array.from(document.querySelectorAll('#content *, .modal-overlay *, #owner-tools *, .test-panel *'));
+  const collect = () => Array.from(document.querySelectorAll('#content *, .mantine-Modal-content *, #owner-tools *, .test-panel *'));
   const elements = { find: predicate => collect().find(predicate), filter: predicate => collect().filter(predicate), some: predicate => collect().some(predicate), [Symbol.iterator]: function* () { yield* collect(); } };
   function measureDraftRenders() {
     const counts = new Map();
@@ -288,7 +288,7 @@ test('Commands fields tell password managers to ignore them', async () => {
   const panel = h.document.querySelector('#content');
   assertPasswordManagerHints(panel, 'input[type="checkbox"]');
   await fire(findNode(panel, n => n.localName === 'button' && n.textContent === '+ New custom command'), 'click');
-  assertPasswordManagerHints(h.document.querySelector('.modal-overlay'), 'input[placeholder="command name"]', 'textarea');
+  assertPasswordManagerHints(h.document.querySelector('.mantine-Modal-content'), 'input[placeholder="command name"]', 'textarea');
 });
 
 test('Settings fields tell password managers to ignore them', async () => {
@@ -4022,8 +4022,8 @@ for (const kind of ['rule', 'command']) {
       if (kind === 'rule') await app.editRule({ name: 'Flood', rule_id: 'flood', effective: { params: {}, actions: [{ at: 1, action: 'warn' }] } });
       else await app.editCommand(null);
       assert.equal(app.isDirty(), false, 'opening the editor does not modify it');
-      const panel = elements.find(n => n.classList.contains('modal-box'));
-      assert.equal(Boolean(panel?.closest('.modal-overlay[role=dialog]')), true,
+      const panel = elements.find(n => n.classList.contains('sf-modal-shell'));
+      assert.equal(Boolean(panel?.closest('.mantine-Modal-content[role=dialog]')), true,
         'the editor is placed inside the accessible dialog');
       const button = action === 'add'
         ? elements.find(n => n.localName === 'button' && (n.textContent === '+ add step' || n.textContent === '+ add action'))
@@ -4034,6 +4034,112 @@ for (const kind of ['rule', 'command']) {
     });
   }
 }
+
+test('all six modal dialogs use Mantine Modal parts, sizes, and close/dirty-leave semantics', async () => {
+  const confirms = [];
+  let allowLeave = false;
+  const caseId = 'a'.repeat(32);
+  const h = harness(async (url) => {
+    const pathname = new URL(url, 'https://ui.example.test').pathname;
+    if (pathname.endsWith('/server-names')) return response({ roles: [{ id: '22', name: 'Trap' }], channels: [] });
+    if (pathname.endsWith('/cases')) return response({ cases: [caseId], names: {}, summaries: { [caseId]: { action: 'ban', outcome: 'succeeded', subject_id: '10', actor_id: '20', occurred_at_ms: 1790000000000 } } });
+    if (pathname.endsWith(`/cases/${caseId}/history`)) return response({ history: [], names: {} });
+    if (pathname.endsWith(`/cases/${caseId}/evidence`)) return response({ evidence: [] });
+    if (pathname.endsWith(`/cases/${caseId}`)) return response({ id: caseId, case: { action: 'ban', outcome: 'succeeded', subject_id: '10', actor_id: '20', occurred_at_ms: 1790000000000, reason: 'Test' }, can_delete: true, names: {} });
+    if (pathname.endsWith('/bans')) return response({ bans: [], names: {} });
+    return response({ settings: {}, rules: [], commands: [], log_channels: [], badwords: [] });
+  }, new Map(), new Map(), (message) => {
+    confirms.push(message);
+    return allowLeave;
+  });
+  h.app.state.config = {
+    enrollment_id: 'membership',
+    rules: [],
+    commands: [],
+    badwords: [],
+    templates: [],
+    log_channels: [],
+  };
+
+  const verifyModal = (expectedTitle, expectedSize, closeLabel = 'Close') => {
+    const dialog = h.document.querySelector('.mantine-Modal-content');
+    assert.ok(dialog, `${expectedTitle}: dialog mounted`);
+    assert.equal(dialog.getAttribute('role'), 'dialog');
+    assert.equal(dialog.getAttribute('aria-modal'), 'true');
+    assert.equal(dialog.closest('.mantine-Modal-root').style.getPropertyValue('--modal-size'), expectedSize, `${expectedTitle}: size`);
+    const header = dialog.querySelector('.mantine-Modal-header');
+    const title = dialog.querySelector('.mantine-Modal-title');
+    const closeBtn = dialog.querySelector('.mantine-Modal-close');
+    const body = dialog.querySelector('.mantine-Modal-body');
+    const footer = dialog.querySelector('.sf-modal-footer');
+    assert.ok(header && title && closeBtn && body && footer, `${expectedTitle}: renders Mantine Header/Title/CloseButton/Body and shared footer`);
+    assert.equal(title.localName, 'h2');
+    assert.equal(title.textContent, expectedTitle);
+    assert.equal(dialog.getAttribute('aria-labelledby'), title.id, `${expectedTitle}: aria-labelledby links Modal.Title`);
+    assert.equal(dialog.getAttribute('aria-describedby'), body.id, `${expectedTitle}: aria-describedby links Modal.Body`);
+    assert.equal(closeBtn.getAttribute('aria-label'), closeLabel);
+    assert.equal(dialog.querySelector('.modal-box, .modal-action, .modal-overlay'), null, `${expectedTitle}: no retired daisy modal classes`);
+    assert.equal(dialog.classList.contains('modal-overlay'), false);
+    return { dialog, closeBtn };
+  };
+
+  // 1. RuleEditor: clean close via Modal.CloseButton and dirty close prompt.
+  await h.app.editRule({ name: 'Flood', rule_id: 'flood', effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } });
+  let { closeBtn } = verifyModal('Edit rule: Flood', '56rem');
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null, 'clean RuleEditor closes on CloseButton');
+
+  await h.app.editRule({ name: 'Flood', rule_id: 'flood', effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } });
+  ({ closeBtn } = verifyModal('Edit rule: Flood', '56rem'));
+  h.app.markDirty();
+  allowLeave = false;
+  await fire(closeBtn, 'click');
+  assert.ok(h.document.querySelector('.mantine-Modal-content'), 'dirty RuleEditor stays open when leave is declined');
+  assert.equal(confirms.length, 1);
+  allowLeave = true;
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null, 'dirty RuleEditor closes when leave is confirmed');
+
+  // 2. CustomRuleEditor: Escape respects dirty-leave and closes clean dialog.
+  await h.app.editRule({ name: 'Custom spam', rule_id: 'custom:0123456789abcdef', effective: { name: 'Custom spam', enabled: true, dry_run: true, params: { kind: 'pattern', pattern: 'x' }, actions: [{ at: 1, action: 'delete' }] } });
+  const { dialog: customDialog } = verifyModal('Edit custom rule: Custom spam', '56rem');
+  assert.ok(customDialog.querySelector('[data-autofocus="true"]'), 'FocusTrap.InitialFocus is mounted inside Modal.Content');
+  h.app.markDirty();
+  allowLeave = false;
+  await fire(customDialog, 'keydown', { key: 'Escape' });
+  assert.ok(h.document.querySelector('.mantine-Modal-content'), 'dirty CustomRuleEditor stays open on Escape when leave is declined');
+  allowLeave = true;
+  await fire(customDialog, 'keydown', { key: 'Escape' });
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null, 'dirty CustomRuleEditor closes on Escape when leave is confirmed');
+
+  // 3. OnboardingTrapEditor.
+  await h.app.editRule({ name: 'Onboarding bot trap', rule_id: 'onboarding_bot_trap', effective: { enabled: false, dry_run: true, params: { role_id: null, join_window_minutes: 30, cleanup_window_minutes: 0 }, actions: [{ at: 1, action: 'kick', reason: 'Trap' }] } });
+  ({ closeBtn } = verifyModal('Onboarding bot trap', '56rem'));
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+
+  // 4. CommandEditor.
+  await h.app.editCommand(null);
+  ({ closeBtn } = verifyModal('New custom command', '56rem'));
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+
+  // 5. CaseView (60rem, Close case label).
+  const casesRoot = await casesView(h);
+  await settle();
+  await fire(findNode(casesRoot, n => n.getAttribute?.('aria-label') === `Open case ${caseId}`), 'click');
+  await settle();
+  ({ closeBtn } = verifyModal(`Case ${caseId.slice(0, 8)}`, '60rem', 'Close case'));
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+
+  // 6. BanDialog (34rem).
+  const bansRoot = await bansView(h);
+  await fire(findNode(bansRoot, n => n.localName === 'button' && n.textContent === 'Ban user'), 'click');
+  ({ closeBtn } = verifyModal('Ban a user', '34rem'));
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+});
 
 async function ruleSaveHarness({ scope = 'global', override = false, legacyAck = false } = {}) {
   const calls = [];
@@ -4071,7 +4177,7 @@ async function ruleSaveHarness({ scope = 'global', override = false, legacyAck =
   h.app.navigate('rules');
   await h.app.editRule(h.app.state.config.rules[0]);
   const content = h.nodes.get('#content');
-  const modal = h.document.querySelector('.modal-overlay');
+  const modal = h.document.querySelector('.mantine-Modal-content');
   const scopeInput = findNode(modal, (n) => n.localName === 'select' && Array.from(n.children).some((c) => c.getAttribute("value") === 'global'));
   scopeInput.value = scope;
   const enabled = findNode(modal, (n) => n.getAttribute("type") === 'checkbox');
@@ -4181,7 +4287,7 @@ test('a refused command save retains its checkbox value for the next save', asyn
   h.app.navigate('commands');
   await h.app.editCommand(null);
   const content = h.nodes.get('#content');
-  const modal = h.document.querySelector('.modal-overlay');
+  const modal = h.document.querySelector('.mantine-Modal-content');
   const name = findNode(modal, (n) => n.getAttribute("placeholder") === 'command name');
   name.value = 'hello';
   await fire(name, 'input');
@@ -5760,10 +5866,10 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
           hub.click();
           const add = await find('.automod-rules .page-header-actions button');
           add.click();
-          const modal = await find('.modal-box');
+          const modal = await find('.mantine-Modal-content');
           await frame();
           const modalRect = modal.getBoundingClientRect();
-          const actions = [...modal.querySelectorAll('.modal-action button')].filter(b => !b.hidden && b.offsetParent).map(button => {
+          const actions = [...modal.querySelectorAll('.sf-modal-footer button')].filter(b => !b.hidden && b.offsetParent).map(button => {
             const rect = button.getBoundingClientRect();
             const label = button.querySelector('.mantine-Button-label') ?? button;
             return {
@@ -8899,7 +9005,7 @@ test('custom rule rename updates the card heading after save without reloading',
   const heading = () => h.document.querySelector('#content .rule-heading h3').textContent;
   assert.equal(heading(), 'Original name');
   await fire(findNode(h.nodes.get('#content'), n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
-  const modal = h.document.querySelector('.modal-overlay');
+  const modal = h.document.querySelector('.mantine-Modal-content');
   const nameField = [...modal.querySelectorAll('.field')].find(n => n.querySelector('label')?.textContent === 'Name');
   const name = nameField.querySelector('input');
   name.value = 'Renamed rule';
@@ -8910,11 +9016,11 @@ test('custom rule rename updates the card heading after save without reloading',
   assert.equal(heading(), 'Original name');
   acknowledge(response({ ok: true, config_patch: { kind: 'rule', id, scope: 'guild', value: calls[0].body.data } }));
   await settle();
-  assert.equal(h.document.querySelector('.modal-overlay'), null);
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
   assert.equal(heading(), 'Renamed rule');
   assert.equal(calls.length, 1, 'the acknowledged patch must not need a configuration reload');
   await fire(findNode(h.nodes.get('#content'), n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
-  assert.equal(h.document.querySelector('.modal-overlay h3').textContent, 'Edit custom rule: Renamed rule');
+  assert.equal(h.document.querySelector('.mantine-Modal-content .mantine-Modal-title').textContent, 'Edit custom rule: Renamed rule');
 });
 
 test('honeypot switch shows the kick action that save submits', async () => {
@@ -8993,7 +9099,7 @@ test('built-in onboarding trap starts off, warns on unsafe setup, and saves a gu
   const edit = async () => {
     await fire(findNode(card, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
     await settle();
-    return h.document.querySelector('.modal-overlay');
+    return h.document.querySelector('.mantine-Modal-content');
   };
   const save = (modal) => fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
   let modal = await edit();
@@ -9067,7 +9173,7 @@ test('delegated settings can edit cleanup while onboarding role removal stays lo
     const card = h.nodes.get('#content');
     await fire(findNode(card, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
     await settle();
-    const modal = h.document.querySelector('.modal-overlay');
+    const modal = h.document.querySelector('.mantine-Modal-content');
     assert.match(textOf(modal), /Manage Server to change or activate role removal/);
     assert.ok(![...modal.querySelectorAll('label')].some(label => textOf(label) === 'Roles to remove before kicking'));
     assert.equal(pickerLabelled(modal, 'Enabled').disabled, !enabled && !dryRun);
@@ -9179,7 +9285,7 @@ test('No links or media preset requires channels and saves ordered actions and r
   h.app.navigate('rules');
   const button = (root, text) => findNode(root, n => n.localName === 'button' && textOf(n) === text);
   await fire(button(h.nodes.get('#content'), 'No links or media'), 'click');
-  const modal = h.nodes.get('.modal-overlay');
+  const modal = h.nodes.get('.mantine-Modal-content');
   const control = (text) => findNode(modal, n => n.localName === 'label' && textOf(n) === text).control;
   const enabled = control('Enabled');
   assert.equal(enabled.checked, false);
@@ -9263,7 +9369,7 @@ test('No links or media reports removed channels and uses the saved disabled sta
   h.app.state.config = { enrollment_id: 'membership', rules: [record] };
   const modal = await h.app.editRule(record);
   await fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
-  assert.equal(h.nodes.get('.modal-overlay'), null);
+  assert.equal(h.nodes.get('.mantine-Modal-content'), null);
   assert.equal(h.app.state.config.rules[0].effective.enabled, false);
   assert.deepEqual(Array.from(h.app.state.config.rules[0].effective.include_channels), []);
   assert.equal(h.toast().textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
@@ -9720,7 +9826,7 @@ test('untouched rule reload recovers reordered nested parameters', async () => {
   await fire(first.elements.find(n=>n.localName==='button' && n.textContent==='Cancel'),'click');
   await first.app.editRule(initial);
   first.failures.lost = true;
-  const params = findNode(first.document.querySelector('.modal-overlay'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
+  const params = findNode(first.document.querySelector('.mantine-Modal-content'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
   params.value = '12'; await fire(params,'input');
   await fire(first.elements.find(n=>n.localName==='button' && n.textContent==='Save'),'click');
   const original = first.calls.find(c=>c.method==='PUT');
@@ -9771,7 +9877,7 @@ test('global rule retry after detection edits preserves a newer guild override',
   const h = await ruleSaveHarness({scope:'global', override:true});
   h.app.state.config.enrollment_id = 'abcdef0123456789abcdef0123456789';
   h.failures.lost = true;
-  const params = findNode(h.document.querySelector('.modal-overlay'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
+  const params = findNode(h.document.querySelector('.mantine-Modal-content'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
   params.value = '12'; await fire(params,'input'); await fire(h.save,'click');
   const first = h.calls.find(c=>c.method==='PUT');
   assert.equal(first.body.scope,'global');
@@ -10656,7 +10762,7 @@ test('Badwords setup reaches existing rule enable escalation exemptions without 
   h.app.state.config = {badwords: [], rules: [rule]}; h.app.state.tab = 'badwords'; h.app.renderTab();
   const settings = [...h.document.querySelectorAll('button')].find(n => n.textContent === 'Edit actions & exemptions');
   assert.ok(settings); await fire(settings, 'click');
-  const modal = h.document.querySelector('.modal-overlay');
+  const modal = h.document.querySelector('.mantine-Modal-content');
   for (const text of ['Enabled', 'Dry-run', 'Actions', 'Skip roles', 'Skip moderators']) assert.ok(modal.textContent.includes(text));
   assert.doesNotMatch(modal.textContent, /Parameters \(JSON\)/);
   const other = await h.app.editRule({...rule, rule_id: 'mention_spam'});
@@ -10820,7 +10926,7 @@ test('Badwords rule saves enable actions and exemptions through the setup path',
   h.app.state.config = {enrollment_id: 'membership', badwords: [], rules: [rule]};
   h.app.state.tab = 'badwords'; h.app.renderTab();
   await fire([...h.document.querySelectorAll('button')].find(n => n.textContent === 'Edit actions & exemptions'), 'click');
-  const modal = h.document.querySelector('.modal-overlay');
+  const modal = h.document.querySelector('.mantine-Modal-content');
   await fire(modal.querySelector('input[type="checkbox"]'), 'change', {target: {checked: true}});
   await chooseOption(modal.querySelector('.escalation-step select'), 'Timeout');
   const roles = findNode(modal, n => n.localName === 'label' && textOf(n).startsWith('Skip roles')).control;
@@ -10832,7 +10938,7 @@ test('Badwords rule saves enable actions and exemptions through the setup path',
   assert.deepEqual(submitted.data.whitelist_roles, ['9007199254740993']);
   assert.deepEqual(submitted.data.params, {});
   assert.equal(h.app.state.tab, 'badwords');
-  assert.equal(h.document.querySelector('.modal-overlay'), null);
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
 });
 
 // #622: Badwords, Known spam and Known-bad images share one page pattern.
@@ -12275,7 +12381,7 @@ test('Case view opens the last row of a full page and renders required reads bef
   await fire(findNode(root, n => n.getAttribute?.('aria-label') === `Open case ${last}`), 'click', {});
   const dialog = caseDialog(h);
   assert.ok(dialog, 'the dialog opens at once');
-  assert.equal(h.document.querySelector('.modal-overlay').getAttribute('aria-label'), `Case ${last.slice(0, 8)}`);
+  assert.equal(h.document.querySelector('.mantine-Modal-content').getAttribute('aria-label'), `Case ${last.slice(0, 8)}`);
   assert.match(dialog.querySelector('[role="status"]').textContent, /Loading case/);
   assert.equal(h.app.isBusy(), false, 'opening a case does not grey out the page');
   // The three required reads start before any answers.

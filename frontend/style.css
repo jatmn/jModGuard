@@ -40,7 +40,7 @@ body { background: var(--bg); }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
 .mantine-ActionIcon-root, .tooltip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
-:is(.mantine-Button-root, .mantine-ActionIcon-root, .mantine-Input-input, .mantine-Checkbox-input, .server-picker-trigger, .menu button, .tooltip-trigger, .mantine-Notification-closeButton, .table-scroll, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-rail-toggle, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:is(.mantine-Button-root, .mantine-ActionIcon-root, .mantine-CloseButton-root, .mantine-Input-input, .mantine-Checkbox-input, .server-picker-trigger, .menu button, .tooltip-trigger, .mantine-Notification-closeButton, .table-scroll, a, summary, .sf-hub-pill, .sf-srv-btn, .sf-rail-toggle, .sf-ribbon-link, .sf-tri button, .sf-log-nav-btn, .sf-wb-select-btn):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mantine-Switch-input:focus-visible + .mantine-Switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .hidden, [hidden] { display: none !important; }
 .w-full { width: 100%; }
@@ -269,19 +269,30 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .dashboard-note strong { flex-shrink: 0; }
 .dashboard-note p { color: var(--muted); }
 
-.modal-overlay { border: 1px solid var(--shell-border); overflow: hidden; }
-.modal-overlay:has(.case-view) { flex-basis: min(60rem, 100%); }
-.modal-overlay:has(.ban-dialog) { flex-basis: min(34rem, 100%); }
-.modal-box { padding: 1.5rem; min-width: 0; max-height: calc(100dvh - 2 * var(--dialog-gutter) - 2px); overflow: auto; }
-.modal-action { display: flex; justify-content: flex-end; margin-top: 1rem; }
+.mantine-Modal-content { display: flex; flex-direction: column; border: 1px solid var(--shell-border); background: var(--panel); color: var(--text); overflow: hidden; }
+.sf-modal-shell { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; max-height: calc(100dvh - 2 * var(--dialog-gutter) - 2px); overflow: hidden; }
+.mantine-Modal-header { position: static; flex: 0 0 auto; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: .5rem; min-height: 0; padding: 1rem 1.5rem; border-bottom: 1px solid var(--shell-border); background: var(--panel); z-index: auto; }
+.sf-modal-header-main { display: flex; align-items: flex-start; gap: .5rem .75rem; width: 100%; min-width: 0; flex-wrap: wrap; }
+.sf-modal-title-group { display: flex; flex-direction: column; gap: .125rem; flex: 1 1 0; min-width: 0; }
+.sf-modal-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; min-width: 0; }
+.mantine-Modal-title { margin: 0; font-size: 1.125rem; line-height: 1.3; font-weight: 750; letter-spacing: -.01em; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.sf-modal-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; flex: 0 1 auto; min-width: 0; }
+.mantine-Modal-close { flex: 0 0 auto; margin-inline-start: 0; min-width: var(--target-min); min-height: var(--target-min); color: var(--text); background-color: var(--btn-subtle-bg); border: 1px solid var(--shell-border); border-radius: var(--radius-field); }
+.mantine-Modal-close:hover:not(:disabled) { background-color: var(--btn-hover); border-color: var(--input-border); }
+.mantine-Modal-body { flex: 1 1 auto; min-width: 0; min-height: 0; padding: 1rem 1.5rem; overflow: auto; }
+.mantine-Modal-body:where(:not(:only-child)) { padding-top: 1rem; }
+.mantine-Modal-body :where(h3) { font-size: .9375rem; line-height: 1.35; font-weight: 700; color: var(--text); }
+.mantine-Modal-body p { line-height: 1.5; }
+.sf-modal-footer { flex: 0 0 auto; display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: flex-end; gap: .5rem; padding: .75rem 1.5rem 1rem; border-top: 1px solid var(--shell-border); background: var(--panel); }
+.sf-modal-footer > .field { margin: 0 auto 0 0; flex: 1 1 13.75rem; }
+.sf-modal-footer > .field > .mantine-NativeSelect-root, .sf-modal-footer > .field > select { width: 100%; }
 .editor-heading { margin-bottom: 1rem; }
 .editor-heading h3 { margin: .25rem 0 .375rem; }
 .rule-editor .mantine-Textarea-input { min-height: 10rem; line-height: 1.65; }
 /* Automod rule editor (#621): header toggles, live summary, then compact sections. */
-.rule-editor { padding-bottom: 0; }
 .rule-editor-header { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: .625rem; }
 .rule-editor-header h3 { margin: .125rem 0 0; }
-.rule-toggles { display: flex; gap: 1rem; flex-wrap: wrap; padding-top: .25rem; }
+.rule-toggles { display: flex; gap: .5rem 1rem; flex-wrap: wrap; align-items: center; padding-top: .125rem; }
 .toggle-label { display: inline-flex; align-items: center; gap: .5rem; font-size: .75rem; font-weight: 650; color: var(--text); }
 .rule-summary { margin: 0 0 .75rem; padding: .5rem .75rem; border: 1px solid var(--hero-border); border-left: 3px solid var(--accent); border-radius: .5rem; background: var(--hero); font-weight: 600; line-height: 1.45; }
 .editor-section { padding: .625rem .75rem; margin-block: .5rem; display: flex; flex-direction: column; gap: .5rem; }
@@ -346,16 +357,11 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .editor-advanced > summary { cursor: pointer; font-weight: 650; font-size: var(--ui-font-size-sm); }
 .editor-advanced[open] > summary { margin-bottom: .5rem; }
 .editor-advanced > * + * { margin-top: .5rem; }
-.modal-action { flex-wrap: wrap; align-items: flex-end; gap: .5rem; padding-top: .75rem; border-top: 1px solid var(--shell-border); }
-/* The rule editor keeps Save, Reset and Cancel in view while its sections scroll. */
 /* Command editor (#623): the #621 layout with compact step rows. */
 .command-editor .mantine-Textarea-input { min-height: 3.5rem; }
 .command-step .id-picker { margin: 0; }
 .emoji-select { width: auto; }
 .raw-behavior { margin: 0; max-height: 14rem; overflow: auto; padding: .5rem .625rem; border: 1px solid var(--shell-border); border-radius: .5rem; background: var(--panel2); font-size: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.rule-editor > .modal-action { position: sticky; bottom: 0; z-index: 1; margin-top: .25rem; padding-bottom: 1rem; background: var(--panel); }
-.modal-action > .field { margin: 0 auto 0 0; flex: 1 1 13.75rem; }
-.modal-action > .field > .mantine-NativeSelect-root, .modal-action > .field > select { width: 100%; }
 
 .commands-table { width: 100%; }
 .commands-table th { background: var(--panel2); padding-block: .5rem; color: var(--muted); font-size: .75rem; }
@@ -420,9 +426,12 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 }
 @media (max-width: 720px) {
   .dashboard-note { flex-direction: column; gap: .375rem; }
-  .modal-box { padding: min(1.25rem, 12px); }
-  .modal-action .mantine-Button-root { max-width: 100%; height: auto; }
-  .modal-action .mantine-Button-label { white-space: normal; overflow: visible; }
+  .mantine-Modal-header { padding: min(.875rem, 10px) min(1.25rem, 12px); }
+  .sf-modal-header-actions { order: 3; flex: 1 0 100%; }
+  .mantine-Modal-body { padding: min(1rem, 12px) min(1.25rem, 12px); }
+  .sf-modal-footer { padding: min(.75rem, 10px) min(1.25rem, 12px); }
+  .sf-modal-footer .mantine-Button-root { max-width: 100%; height: auto; }
+  .sf-modal-footer .mantine-Button-label { white-space: normal; overflow: visible; }
   .editor-columns { grid-template-columns: minmax(0, 1fr); }
   .template-workspace, .ignore-fields, .routing-fields { grid-template-columns: minmax(0, 1fr); }
   .editor-footer { align-items: stretch; }
@@ -685,14 +694,9 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-avatar { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 1.5rem; height: 1.5rem; border-radius: 999px; background: var(--selected); color: var(--selected-text); font-size: .75rem; font-weight: 700; }
 .case-avatar-lg { width: 2.5rem; height: 2.5rem; font-size: 1rem; }
 .case-avatar .icon { width: 1.25rem; height: 1.25rem; }
-.modal-box.case-view { display: flex; flex-direction: column; gap: 1rem; padding-bottom: 0; }
-.case-header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding-bottom: .75rem; border-bottom: 1px solid var(--shell-border); }
-.case-title { display: flex; flex: 1 1 100%; align-items: center; gap: .5rem; min-width: 0; }
-.case-header h2 { margin: 0; font-size: 1.125rem; }
-.case-header .case-tags { flex: 1 1 100%; }
+.case-view-body { display: flex; flex-direction: column; gap: 1rem; }
 .case-tags { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; }
-.case-close { margin-inline-start: auto; }
-.case-loading, .case-error { margin: 0 0 1rem; }
+.case-loading, .case-error { margin: 0; }
 .case-error { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
 .case-error .err { margin: 0; }
 .case-section > h3 { margin: 0 0 .5rem; color: var(--muted); font-size: .75rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
@@ -728,7 +732,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .case-file img, .case-file-placeholder { display: flex; align-items: center; justify-content: center; width: 100%; height: 7.5rem; border-radius: .375rem; background: var(--panel2); object-fit: cover; }
 .case-file-placeholder .icon { width: 2rem; height: 2rem; }
 .case-file-meta { display: flex; align-items: center; justify-content: space-between; gap: .375rem; font-size: var(--ui-font-size-sm); }
-.case-actions { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: flex-end; gap: .5rem 1rem; padding: .75rem 0 1rem; border-top: 1px solid var(--shell-border); background: var(--panel); }
+.case-actions { gap: .5rem 1rem; }
 .case-note-form { display: flex; flex: 1 1 20rem; align-items: flex-end; gap: .5rem; min-width: 0; }
 .case-note-form .mantine-Textarea-root { flex: 1 1 auto; min-width: 0; }
 .case-note-form .mantine-Textarea-input { min-height: 2.5rem; }
@@ -763,10 +767,10 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .ban-reason-editor { display: flex; flex-direction: column; gap: .375rem; min-width: 14rem; }
 .ban-reason-editor .mantine-Textarea-root { width: 100%; }
 .ban-reason-editor .field-help { margin: 0; }
-.modal-box.ban-dialog { display: flex; flex-direction: column; gap: 1rem; }
 .ban-form { display: flex; flex-direction: column; gap: .25rem; }
 .ban-form .mantine-InputWrapper-root { width: 100%; }
 .ban-receipt p { margin: 0 0 .5rem; }
+.ban-receipt p:last-child { margin-bottom: 0; }
 /* ==== end Bans (#625) ==== */
 
 /* ==== Bot Resources (#652): process cards and time lines with gaps for missing samples ==== */

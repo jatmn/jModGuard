@@ -337,6 +337,59 @@ test("daisy-era card, hero, bg-base, rounded-box and text-warning classes are re
   }
 });
 
+test("daisy-era .modal-box, .modal-action, and .modal-overlay classes are removed from frontend sources", () => {
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\bmodal-(?:box|action|overlay)\b/, file);
+  }
+});
+
+test("Mantine Modal shell, typography, close button, and footer keep Sentinel tokens, targets, and contrast", () => {
+  assert.equal(declaration(rule(".mantine-Modal-content"), "border"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".mantine-Modal-content"), "background"), "var(--panel)");
+  assert.equal(declaration(rule(".mantine-Modal-header"), "border-bottom"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".mantine-Modal-header"), "background"), "var(--panel)");
+  assert.equal(declaration(rule(".sf-modal-footer"), "border-top"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".sf-modal-footer"), "background"), "var(--panel)");
+
+  const titleRule = rule(".mantine-Modal-title");
+  assert.match(declaration(titleRule, "font-size"), /^[\d.]+rem$/);
+  assert.ok(px(declaration(titleRule, "font-size")) <= 20, "modal title stays within page heading scale");
+  assert.equal(declaration(titleRule, "color"), "var(--text)");
+
+  const bodyHeadingRule = rule(".mantine-Modal-body :where(h3)");
+  assert.match(declaration(bodyHeadingRule, "font-size"), /^[\d.]+rem$/);
+  assert.equal(declaration(bodyHeadingRule, "color"), "var(--text)");
+
+  const closeRule = rule(".mantine-Modal-close");
+  assert.equal(declaration(closeRule, "min-width"), "var(--target-min)");
+  assert.equal(declaration(closeRule, "min-height"), "var(--target-min)");
+  const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
+  assert.ok(focus[1].split(/,\s*/).includes(".mantine-CloseButton-root"), "shared :focus-visible ring covers .mantine-CloseButton-root");
+
+  const narrow = mediaBlock("(max-width: 720px)", css.slice(css.indexOf("@media (max-width: 1100px)")));
+  assert.match(narrow, /\.sf-modal-footer \.mantine-Button-root\s*\{[^}]*max-width:\s*100%;[^}]*height:\s*auto;/);
+  assert.match(narrow, /\.sf-modal-footer \.mantine-Button-label\s*\{[^}]*white-space:\s*normal;[^}]*overflow:\s*visible;/);
+
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    for (const [label, fg, bg, floor] of [
+      ["modal title on panel", colors["--text"], colors["--panel"], 4.5],
+      ["modal close icon on rest", colors["--text"], colors["--btn-subtle-bg"], 4.5],
+      ["modal close icon on hover", colors["--text"], colors["--btn-hover"], 4.5],
+      ["modal close border on panel", colors["--shell-border"], colors["--panel"], 3],
+      ["modal close hover border on hover", colors["--input-border"], colors["--btn-hover"], 3],
+      ["modal border on panel", colors["--shell-border"], colors["--panel"], 3],
+    ]) {
+      const ratio = contrast(fg, bg);
+      assert.ok(ratio >= floor, `${theme} ${label}: ${ratio.toFixed(2)}:1 (need >= ${floor}:1)`);
+    }
+  }
+});
+
 test("Mantine Table maps stripe, hover, border and header tokens to Sentinel palette", () => {
   const appearance = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
   assert.match(appearance, /"--table-border-color":\s*"var\(--shell-border\)"/);
