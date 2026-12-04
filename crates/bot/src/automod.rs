@@ -2362,6 +2362,7 @@ async fn execute_live<'a>(
                                             target.id,
                                             rule,
                                             &discord_reason,
+                                            pending_ban.token(),
                                         ),
                                     )
                                     .await,

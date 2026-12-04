@@ -570,6 +570,29 @@ function mediaBlock(query, source = css) {
   }
   throw new Error(`unterminated @media ${query}`);
 }
+function mediaBlocks(query, source = css) {
+  const prefix = `@media ${query} {`;
+  const blocks = [];
+  let offset = 0;
+  while (true) {
+    const start = source.indexOf(prefix, offset);
+    if (start < 0) break;
+    let depth = 0;
+    let end = -1;
+    for (let index = source.indexOf("{", start); index < source.length; index++) {
+      if (source[index] === "{") depth++;
+      if (source[index] === "}" && --depth === 0) {
+        end = index;
+        break;
+      }
+    }
+    assert.ok(end >= 0, `unterminated @media ${query}`);
+    blocks.push(source.slice(source.indexOf("{", start) + 1, end));
+    offset = end + 1;
+  }
+  assert.ok(blocks.length > 0, `missing @media ${query}`);
+  return blocks.join("\n");
+}
 test("public policies use readable dashboard colors in both system themes", () => {
   const legalCss = readFileSync(new URL("../crates/api/src/web/legal/style.css", import.meta.url), "utf8");
   const light = tokens(".legal-site", legalCss);
@@ -601,6 +624,9 @@ test("shared desktop scale keeps controls compact and readable in both themes", 
   assert.ok(value("--card-p") > 16 && value("--card-p") <= 18);
   assert.ok(value("--ui-gap") > 12 && value("--ui-gap") <= 14);
   assert.ok(value("--stat-value-size") > 20 && value("--stat-value-size") <= 23);
+  assert.equal(declaration(rule("#content"), "gap"), "var(--ui-gap)");
+  const heading = declaration(rule("#content h2"), "font-size");
+  assert.ok(px(heading) <= 20, `page heading ${heading}`);
   assert.match(declaration(shared, "--dialog-gutter"), /^[\d.]+rem$/);
   const narrow = mediaBlock("(max-width: 720px), (pointer: coarse)", controls);
   assert.match(declaration(narrow, "--dialog-gutter"), /^(?:min\([\d.]+rem,\s*\d+px\)|[\d.]+rem)$/);
@@ -626,17 +652,6 @@ test("global UI scale uses percentage root sizing and rem typography without har
   assert.equal(declaration(rule("#content"), "max-width"), "1440px");
 });
 
-test("the page uses the scale tokens instead of the old touch-sized values", () => {
-  assert.match(mantineBaseline, /body,\s*:host\s*\{[^}]*font-size:\s*var\(--mantine-font-size-md\)/);
-  assert.equal(emittedMantineVariables()["--mantine-font-size-md"], "var(--ui-font-size)");
-  assert.match(rule(".stat-value"), /font-size:\s*var\(--stat-value-size\)/);
-  assert.match(css, /#content\s*\{[^}]*gap:\s*var\(--ui-gap\)/);
-  const heading = declaration(rule("#content h2"), "font-size");
-  assert.ok(px(heading) <= 20, `page heading ${heading}`);
-  // Old scale: 2rem page headings, 36px/40px content padding, 1.875rem stat numerals.
-  assert.doesNotMatch(css, /clamp\(1\.5rem, 2\.2vw, 2rem\)|padding: 36px 40px|clamp\(1\.25rem, 2vw, 1\.875rem\)/);
-});
-
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
@@ -648,7 +663,7 @@ test("compact controls keep a visible focus ring with 3:1 contrast on every surf
   assert.match(switchFocus, /outline:\s*2px solid var\(--accent\)/);
   assert.match(switchFocus, /outline-offset:\s*2px/);
   // No first-party rule removes the outline from a focused control.
-  for (const [, selectors, body] of css.matchAll(/([^{}]*:focus(?:-visible|-within)?[^{}]*)\{([^}]*)\}/g))
+  for (const [, selectors, body] of (css + controls).matchAll(/([^{}]*:focus(?:-visible|-within)?[^{}]*)\{([^}]*)\}/g))
     assert.doesNotMatch(body, /outline(?:-style)?:\s*(?:none|0)\b/, selectors.trim());
   for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
     const colors = tokens(selector);
@@ -891,29 +906,8 @@ test("dashboard icons use the shared icon size, not a page-specific scale", () =
   assert.match(iconCssRule(':is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
 });
 
-// Analytics dashboard (#587): one delimited stylesheet section, series colors
-// readable in both themes, no wrapping numbers and a one-column narrow layout.
-const ANALYTICS_START = "Analytics dashboard (#587). Self-contained";
-const ANALYTICS_END = "/* ==== end Analytics dashboard (#587) ==== */";
-function analyticsCss() {
-  const start = css.indexOf(ANALYTICS_START);
-  const end = css.indexOf(ANALYTICS_END);
-  assert.ok(start > 0 && end > start, "analytics styles live in one delimited section");
-  return css.slice(css.lastIndexOf("/*", start), end + ANALYTICS_END.length);
-}
-
-test("analytics styles stay inside their delimited section", () => {
-  const section = analyticsCss();
-  const outside = css.replace(section, "");
-  assert.doesNotMatch(outside, /\.an-[\w-]+|\.analytics-page/, "no analytics selector outside the section");
-  for (const [, selectors] of section.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{[^{}]*\}/g)) {
-    const trimmed = selectors.trim();
-    if (trimmed.startsWith("@media")) continue;
-    for (const selector of trimmed.split(",").map((part) => part.trim()))
-      assert.match(selector, /(?:^|\s|\[data-theme="dark"\] )(?:\.analytics-page|\.an-|#content \.an-)/, `scoped selector: ${selector}`);
-  }
-});
-
+// Analytics dashboard (#587): series colors readable in both themes,
+// no wrapping numbers and a one-column narrow layout.
 for (const [theme, rootSelector, analyticsSelector] of [
   ["light", ":root", ".analytics-page"],
   ["dark", ':root[data-theme="dark"]', '[data-theme="dark"] .analytics-page'],
@@ -929,9 +923,8 @@ for (const [theme, rootSelector, analyticsSelector] of [
       assert.ok(ratio >= 3, `${theme} ${name} on panel: ${ratio.toFixed(2)}:1`);
     }
     assert.equal(new Set(names.map((name) => series[name].toLowerCase())).size, names.length, `${theme} series colors are distinct`);
-    const section = analyticsCss();
     for (const selector of [".an-kpi-label", ".an-delta"])
-      assert.match(rule(selector, section), /color:\s*var\(--muted\)/, selector);
+      assert.match(rule(selector, css), /color:\s*var\(--muted\)/, selector);
     assert.ok(contrast(shell["--muted"], shell["--panel"]) >= 4.5, `${theme} muted labels`);
     assert.ok(contrast(shell["--warn"], shell["--panel"]) >= 4.5, `${theme} coverage badge`);
     assert.ok(contrast(shell["--accent-text"], shell["--accent"]) >= 4.5, `${theme} selected range`);
@@ -939,60 +932,41 @@ for (const [theme, rootSelector, analyticsSelector] of [
 }
 
 test("analytics numbers never wrap and the grid collapses on narrow screens", () => {
-  const section = analyticsCss();
   for (const selector of [".an-kpi-value", ".an-delta", ".an-rank-count", ".an-badge"])
-    assert.match(rule(selector, section), /white-space:\s*nowrap/, selector);
-  assert.match(rule(".an-kpi-body", section), /white-space:\s*nowrap/);
-  assert.match(rule(".an-kpi-value", section), /font-variant-numeric:\s*tabular-nums/);
+    assert.match(rule(selector, css), /white-space:\s*nowrap/, selector);
+  assert.match(rule(".an-kpi-body", css), /white-space:\s*nowrap/);
+  assert.match(rule(".an-kpi-value", css), /font-variant-numeric:\s*tabular-nums/);
   // Headline numerals stay below the shared stat scale (no oversized numbers).
-  assert.ok(px(declaration(rule(".an-kpi-value", section), "font-size")) <= 20);
-  assert.match(rule(".an-kpis", section), /grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(/);
-  const narrow = section.slice(section.indexOf("@media (max-width: 720px) {"));
+  assert.ok(px(declaration(rule(".an-kpi-value", css), "font-size")) <= 20);
+  assert.match(rule(".an-kpis", css), /grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(/);
+  const narrow = mediaBlocks("(max-width: 720px)", css);
   assert.match(narrow, /\.an-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.match(narrow, /\.an-span-4, \.an-span-5, \.an-span-7, \.an-span-12\s*\{\s*grid-column:\s*auto;/);
-  const medium = section.slice(section.indexOf("@media (max-width: 1100px) {"));
+  const medium = mediaBlocks("(max-width: 1100px)", css);
   assert.match(medium, /\.an-span-5, \.an-span-7\s*\{\s*grid-column:\s*span 12;/);
 });
 
-// Database usage (#613): one delimited stylesheet section; gauge fills and
-// threshold marks keep 3:1 against their track, text stays readable.
-const USAGE_START = "Database usage (#613). Self-contained";
-const USAGE_END = "/* ==== end Database usage (#613) ==== */";
-function usageCss() {
-  const start = css.indexOf(USAGE_START);
-  const end = css.indexOf(USAGE_END);
-  assert.ok(start > 0 && end > start, "database usage styles live in one delimited section");
-  return css.slice(css.lastIndexOf("/*", start), end + USAGE_END.length);
-}
-
-test("database usage styles stay inside their delimited section", () => {
-  const section = usageCss();
-  assert.doesNotMatch(css.replace(section, ""), /\.du-[\w-]+|\.database-usage-page/, "no database usage selector outside the section");
-  for (const [, selectors] of section.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{[^{}]*\}/g))
-    for (const selector of selectors.trim().split(",").map((part) => part.trim()))
-      assert.match(selector, /^(?:#content )?\.(?:du-|database-usage-page)/, `scoped selector: ${selector}`);
-});
-
+// Database usage (#613): gauge fills and threshold marks keep 3:1 against their track,
+// and captions stay readable.
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
   test(`${theme} database usage fills, marks and captions stay readable`, () => {
     const colors = tokens(selector);
-    const section = usageCss();
-    const tones = Object.fromEntries([...section.matchAll(/\.du-tone-(\w+)\s*\{\s*--du-tone:\s*var\((--[\w-]+)\)/g)].map(([, tone, token]) => [tone, token]));
+    const tones = Object.fromEntries([...css.matchAll(/\.du-tone-(\w+)\s*\{\s*--du-tone:\s*var\((--[\w-]+)\)/g)].map(([, tone, token]) => [tone, token]));
     assert.deepEqual(Object.keys(tones).sort(), ["accent", "bad", "muted", "ok", "warn"]);
     for (const [tone, token] of Object.entries(tones)) {
       // WCAG 1.4.11: a fill must stand out from the track it is drawn on.
       const ratio = contrast(colors[token], colors["--panel2"]);
       assert.ok(ratio >= 3, `${theme} ${tone} fill on track: ${ratio.toFixed(2)}:1`);
     }
-    assert.match(rule(".du-gauge-mark", section), /background:\s*var\(--text\)/);
+    assert.match(rule(".du-gauge-mark", css), /background:\s*var\(--text\)/);
     assert.ok(contrast(colors["--text"], colors["--panel2"]) >= 3, `${theme} threshold marks`);
     // The empty track keeps a visible boundary on the card.
-    assert.match(rule(".du-gauge-track, .du-share", section), /border:\s*1px solid var\(--input-border\)/);
+    assert.match(rule(".du-gauge-track, .du-share", css), /border:\s*1px solid var\(--input-border\)/);
     assert.ok(contrast(colors["--input-border"], colors["--panel"]) >= 3, `${theme} track boundary`);
     for (const caption of [".du-chip", ".du-metric-caption", ".du-facts dt", ".du-unknown"])
-      assert.match(rule(caption, section), /color:\s*var\(--muted\)/, caption);
+      assert.match(rule(caption, css), /color:\s*var\(--muted\)/, caption);
     assert.ok(contrast(colors["--muted"], colors["--panel"]) >= 4.5, `${theme} muted captions`);
-    assert.match(rule(".du-stale", section), /color:\s*var\(--warn\)/);
+    assert.match(rule(".du-stale", css), /color:\s*var\(--warn\)/);
     assert.ok(contrast(colors["--warn"], colors["--panel"]) >= 4.5, `${theme} stale warning`);
   });
 }

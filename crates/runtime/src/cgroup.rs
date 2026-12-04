@@ -2045,22 +2045,145 @@ mod tests {
     }
 
     #[test]
-    fn reader_source_reads_host_memory_only_for_the_v1_limit() {
-        let source = include_str!("cgroup.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let meminfo = ["/proc/", "meminfo"].concat();
-        let host_stat = ["/proc/", "stat"].concat();
-        assert!(
-            !source.contains(&meminfo),
-            "host memory is read only through host_memory_total"
+    fn host_memory_is_consulted_only_for_numeric_v1_limits_and_host_proc_is_never_reported() {
+        // Host /proc/meminfo and /proc/stat must never fabricate container memory or CPU readings.
+        let empty_cgroup = temp_tree();
+        let proc = temp_tree();
+        write_files(
+            &proc.path,
+            &[
+                ("meminfo", "MemTotal:       33554432 kB\nMemFree: 1024 kB\n"),
+                ("stat", "cpu  100 200 300 400\n"),
+                ("self/cgroup", "0::/\n"),
+                (
+                    "self/mountinfo",
+                    &format!("{}\n", v2_mount_line("/", &empty_cgroup.path)),
+                ),
+            ],
         );
-        assert!(
-            !source.contains(&host_stat),
-            "host processor file must not be read"
+        assert_eq!(
+            read_proc_cgroup(&proc.path, &empty_cgroup.path),
+            CgroupReading::default(),
+            "host /proc/meminfo and /proc/stat must not synthesize cgroup counters"
         );
-        // One read of `MemTotal`, whose only consumer is the v1 limit check.
-        assert_eq!(production.matches("\"meminfo\"").count(), 1);
-        assert_eq!(production.matches("host_memory_total(").count(), 2);
+        assert_eq!(
+            read_proc_cpu_limit(&proc.path, &empty_cgroup.path),
+            None,
+            "host /proc/stat must not synthesize a cgroup CPU quota"
+        );
+
+        // cgroup v2 never consults host_total, even when memory.max exceeds host memory.
+        for (max, expected) in [
+            ("max\n", MemoryLimit::Unlimited),
+            ("536870912\n", MemoryLimit::Bytes(512 << 20)),
+            ("68719476736\n", MemoryLimit::Bytes(64 * GIB)),
+        ] {
+            let v2 = temp_tree();
+            write_files(
+                &v2.path,
+                &[
+                    ("memory.current", "1000\n"),
+                    ("memory.stat", "inactive_file 100\n"),
+                    ("memory.max", max),
+                ],
+            );
+            let calls = AtomicU64::new(0);
+            let dirs = [CgroupDir {
+                path: v2.path.clone(),
+                mount: v2.path.clone(),
+            }];
+            let reading = read_resolved_cgroup(
+                &dirs,
+                &[],
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(32 * GIB)
+                },
+                None,
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "v2 limit {max:?} must not consult host memory"
+            );
+            let memory = reading.counters.memory.unwrap();
+            assert_eq!(memory.program_bytes, 900);
+            assert_eq!(memory.limit, expected);
+        }
+
+        // cgroup v1 sentinel / max / absent limits do not consult host_total.
+        for limit in [None, Some("max\n"), Some(V1_SENTINEL)] {
+            let v1 = temp_tree();
+            let mut files = vec![
+                ("memory.usage_in_bytes", "1000\n"),
+                ("memory.stat", "inactive_file 100\n"),
+            ];
+            if let Some(limit) = limit {
+                files.push(("memory.limit_in_bytes", limit));
+            }
+            write_files(&v1.path, &files);
+            let calls = AtomicU64::new(0);
+            let dirs = [CgroupDir {
+                path: v1.path.clone(),
+                mount: v1.path.clone(),
+            }];
+            let reading = read_resolved_cgroup(
+                &dirs,
+                &[],
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(32 * GIB)
+                },
+                None,
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "v1 non-numeric/sentinel limit {limit:?} must not consult host memory"
+            );
+            assert_eq!(
+                reading.counters.memory.unwrap().limit,
+                MemoryLimit::Unlimited
+            );
+        }
+
+        // A numeric v1 limit below the sentinel consults host_total once only to classify Unlimited vs Bytes.
+        for (limit, expected) in [
+            ("536870912\n", MemoryLimit::Bytes(512 << 20)),
+            ("34359738368\n", MemoryLimit::Unlimited),
+        ] {
+            let v1 = temp_tree();
+            write_files(
+                &v1.path,
+                &[
+                    ("memory.usage_in_bytes", "1000\n"),
+                    ("memory.stat", "inactive_file 100\n"),
+                    ("memory.limit_in_bytes", limit),
+                ],
+            );
+            let calls = AtomicU64::new(0);
+            let dirs = [CgroupDir {
+                path: v1.path.clone(),
+                mount: v1.path.clone(),
+            }];
+            let reading = read_resolved_cgroup(
+                &dirs,
+                &[],
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(32 * GIB)
+                },
+                None,
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "v1 numeric limit {limit:?} consults host memory once"
+            );
+            let memory = reading.counters.memory.unwrap();
+            assert_eq!(memory.program_bytes, 900);
+            assert_eq!(memory.limit, expected);
+        }
     }
 
     #[test]

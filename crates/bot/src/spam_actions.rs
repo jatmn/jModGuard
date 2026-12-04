@@ -927,6 +927,7 @@ async fn punish_proven_match(
                                     chrono::Utc::now().timestamp_millis(),
                                 );
                             }
+                            let ban_token = pending_ban.token();
                             if let Some(outcome) = dispatch_spam_ban(
                                 app,
                                 enrollment.clone(),
@@ -942,6 +943,7 @@ async fn punish_proven_match(
                                     UserId::new(found.author),
                                     ban_action,
                                     &discord_reason,
+                                    ban_token,
                                 ),
                             )
                             .await

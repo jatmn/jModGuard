@@ -1814,25 +1814,18 @@ function TabPlatformAnalytics() {
 
 function PlatformAnalytics() {
   const [days, setDays] = useState(30);
-  const [legacy, setLegacy] = useState(false);
-  const historyPath = `/api/platform/analytics?days=${days}`;
-  const result = useApiRead(legacy ? historyPath : `${historyPath}&include_members=false`, { retainData: true });
-  const directory = useApiRead(legacy ? null : "/api/platform/analytics/members", { retainData: true });
-  const splitMissing = !legacy && directory.error?.status === 404;
-  useEffect(() => {
-    if (splitMissing) setLegacy(true);
-  }, [splitMissing]);
+  const result = useApiRead(`/api/platform/analytics?days=${days}&include_members=false`, { retainData: true });
+  const directory = useApiRead("/api/platform/analytics/members", { retainData: true });
   const snapshot = result.data;
-  const checkingLegacy = splitMissing || (!legacy && directory.loading && result.error?.status === 400);
-  const historyError = checkingLegacy ? null : result.error;
+  const historyError = result.error;
   const loading = !snapshot && !historyError;
   const failed = !snapshot && Boolean(historyError);
   const rangeLabel = `${days} days`;
   const series = snapshot?.series;
   const points = React.useMemo(() => toTrendPoints(series), [series]);
   const previous = snapshot?.previous ?? null;
-  const members = legacy ? snapshot?.members : directory.error?.status === 403 ? null : directory.data;
-  const membersLoading = !members && (legacy ? loading : splitMissing || (directory.loading && !directory.error));
+  const members = directory.error?.status === 403 ? null : directory.data;
+  const membersLoading = !members && directory.loading && !directory.error;
   const snapshotGuildIds = Array.isArray(members?.snapshot_guild_ids) ? new Set(members.snapshot_guild_ids) : null;
   const rows = platformRows(snapshot, members, membersLoading, snapshotGuildIds);
   const activeRows = rows.filter(row => row.active);
@@ -1862,7 +1855,7 @@ function PlatformAnalytics() {
     snapshot ? render() : h("p", { className: "an-empty muted", "aria-busy": loading ? "true" : "false" }, failed ? "Unavailable" : "Loading…");
   const rank = (title, id, props) => analyticsPanel(title, id, body(() => h(RankList, props)), "an-span-4");
   const memberStatus = !membersLoading && members?.status !== "complete" ? platformMemberStatus(members) : "";
-  const memberWarning = directory.error && !splitMissing
+  const memberWarning = directory.error
     ? members
       ? `Member totals refresh failed. ${directory.error.message}. Showing the last successful response (stale). ${memberStatus}`.trim()
       : `Member totals unavailable. ${directory.error.message}`
@@ -1877,7 +1870,7 @@ function PlatformAnalytics() {
       h(RangeSelector, { value: days, onChange: setDays }),
       h(ActionButton, { id: "refresh-platform-analytics", size: "sm", onClick: () => {
         result.refresh();
-        if (!legacy) directory.refresh();
+        directory.refresh();
       } }, "Refresh"),
       helpTooltip("About these figures", PLATFORM_HELP),
     ),
@@ -5353,7 +5346,7 @@ function tabDashboard() {
       ),
       h(
         Paper,
-        { withBorder: true, className: "stats w-full dashboard-stats" },
+        { withBorder: true, className: "stats w-full dashboard-stats", "data-testid": "dashboard-stats" },
         // One row each for protection, moderation activity and server configuration.
         stat("Rules enabled", `${rulesOn} / ${rules.length}`, "rules-enabled"),
         stat("Rules in dry-run", rulesDry, "rules-dry-run"),
@@ -5387,9 +5380,9 @@ function stat(label, value, icon) {
   const tile = icon && DASHBOARD_ICONS[icon];
   return h(
     "div",
-    { className: "stat" },
-    h("div", { className: "stat-title" }, tile && h(Icon, { name: tile.icon, intent: tile.intent }), ...[label].flat()),
-    h("div", { className: "stat-value" }, value),
+    { className: "stat", "data-testid": "dashboard-stat" },
+    h("div", { className: "stat-title", "data-testid": "dashboard-stat-label" }, tile && h(Icon, { name: tile.icon, intent: tile.intent }), ...[label].flat()),
+    h("div", { className: "stat-value", "data-testid": "dashboard-stat-value" }, value),
   );
 }
 

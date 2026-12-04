@@ -604,83 +604,444 @@ async fn ignored_user_skips_member_rejoin_note() {
     assert!(sink.messages.lock().unwrap().is_empty());
 }
 
-#[test]
-fn maybe_emit_defers_rejoin_enrichment_to_log_admission() {
-    let src = include_str!("../member_rejoin.rs");
-    let start = src
-        .find("pub(crate) async fn maybe_emit_member_rejoin")
-        .expect("maybe_emit_member_rejoin");
-    let body = &src[start..start + 700];
-    assert!(
-        !body.contains("enrich_member_rejoin_vars("),
-        "rejoin enrichment must run only after log delivery admission"
-    );
-    assert!(body.contains("emit_member_event"));
-}
+#[tokio::test]
+async fn maybe_emit_defers_rejoin_enrichment_to_log_admission() {
+    use std::sync::atomic::AtomicBool;
 
-#[test]
-fn rejected_departure_keeps_rejoin_delivery_guard() {
-    let src = include_str!("../handlers.rs");
-    let start = src
-        .find("let departed = crate::member_directory::observe_departure")
-        .expect("departure observation");
-    let body = &src[start..start + 900];
-    let verify = body
-        .find("NeedsVerification")
-        .expect("stale removal must be rejected");
-    let clear = body
-        .find("rejoin_note_deliveries")
-        .expect("applied departures clear delivery state");
+    const GUILD: i64 = 10;
+    const SUBJECT: u64 = 42;
+    let probe = Arc::new(db::StartupProbe::default());
+    let _probe = db::enter_startup_probe(Some(probe.clone()));
+    let f = Fixture::new();
     assert!(
-        verify < clear,
-        "rejected departures must not release in-flight rejoin delivery"
+        db::claim_active_bot(
+            &f.app.db,
+            f.app.activation.instance(),
+            jmodguard::control::now_ms(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
     );
-    assert!(body.contains("MemberDepartureDecision::Applied(_))"));
-}
+    f.app.activation.mark_lock_held(true);
+    let enrollment = db::enroll_guild(&f.app.db, GUILD, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app.tenant.activate(enrollment.clone()).await.unwrap();
+    let _ = ready_directory(&f.app, &enrollment).await;
+    record_application(
+        &f.app,
+        Some(enrollment),
+        CaseAction::Kick,
+        CaseOutcome::Succeeded,
+        SUBJECT,
+        Some(1),
+        Some("prior case".into()),
+        CaseEvidence::Unavailable,
+    )
+    .await
+    .unwrap();
+    let http = Arc::new(
+        serenity::http::HttpBuilder::new("fixture")
+            .proxy("http://127.0.0.1:1")
+            .ratelimiter_disabled(true)
+            .build(),
+    );
+    let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+        http,
+        Arc::new(serenity::cache::Cache::new()),
+    )
+    .await;
+    let enrollment_statements = || {
+        probe
+            .primary_labels()
+            .iter()
+            .filter(|label| label.starts_with("db/enrollments:"))
+            .map(|label| probe.primary_statements(label))
+            .sum::<u64>()
+    };
 
-#[test]
-fn guild_member_addition_retries_rejoin_without_double_posting() {
-    let source = include_str!("../handlers.rs");
-    let (_, additions) = source
-        .split_once("async fn guild_member_addition")
-        .expect("guild_member_addition");
-    let (body, _) = additions
-        .split_once("async fn guild_member_removal")
-        .expect("guild_member_removal");
-    let reserve = body
-        .find("begin_in_flight")
-        .expect("join handler must reserve rejoin delivery");
-    let emit = body
-        .find("maybe_emit_member_rejoin")
-        .expect("join handler must emit the rejoin note");
-    assert!(
-        reserve < emit,
-        "reservation must occur before the awaited rejoin emission"
-    );
-    assert!(
-        body.contains("in_flight.complete"),
-        "join handler must record successful rejoin delivery"
+    // Unconfigured log channel must exit before running rejoin enrichment.
+    let before_unconfigured = enrollment_statements();
+    assert_eq!(
+        maybe_emit_member_rejoin(&f.app, &ctx, GuildId::new(GUILD as u64), &user(SUBJECT)).await,
+        MemberRejoinEmitOutcome::Retry
     );
     assert_eq!(
-        body.matches("maybe_emit_member_rejoin").count(),
+        enrollment_statements() - before_unconfigured,
+        0,
+        "unconfigured channel must not run rejoin enrichment"
+    );
+
+    // A configured channel that excludes the user via log filters must also exit before enrichment.
+    db::upsert_log_channel(&f.app.db, GUILD, "member_rejoin", 200)
+        .await
+        .unwrap();
+    f.app
+        .db
+        .with_conn(|conn| {
+            conn.execute_bounded(
+                "INSERT INTO log_filters(guild_id,event_type,data) VALUES(10,'member_rejoin',?1)",
+                db::params![r#"{"users":["42"],"channels":[]}"#],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.app.invalidate_configs();
+    let before_filtered = enrollment_statements();
+    assert_eq!(
+        maybe_emit_member_rejoin(&f.app, &ctx, GuildId::new(GUILD as u64), &user(SUBJECT)).await,
+        MemberRejoinEmitOutcome::Retry
+    );
+    assert_eq!(
+        enrollment_statements() - before_filtered,
+        0,
+        "filtered user must not run rejoin enrichment"
+    );
+
+    // Once admitted, enrichment runs and delivers the prior-case note.
+    f.app
+        .db
+        .with_conn(|conn| {
+            conn.execute_bounded(
+                "DELETE FROM log_filters WHERE guild_id = 10 AND event_type = 'member_rejoin'",
+                (),
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.app.invalidate_configs();
+    let sink = Sink::default();
+    let before_admitted = enrollment_statements();
+    let (delivery, _) = crate::logging::emit_member_event_to(
+        &f.app,
+        &sink,
+        GuildId::new(GUILD as u64),
+        "member_rejoin",
+        &user(SUBJECT),
+        BTreeMap::new(),
+        None,
+    )
+    .await;
+    assert_eq!(delivery, Delivery::Sent);
+    assert!(
+        enrollment_statements() > before_admitted,
+        "admitted rejoin delivery must enrich from the enrolled guild store"
+    );
+    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert!(sink.messages.lock().unwrap()[0].1.contains("prior case"));
+}
+
+#[tokio::test]
+async fn rejected_departure_keeps_rejoin_delivery_guard() {
+    use serenity::client::EventHandler;
+    use std::sync::atomic::AtomicBool;
+
+    const GUILD: i64 = 10;
+    const USER: i64 = 42;
+    let f = Fixture::new();
+    assert!(
+        db::claim_active_bot(
+            &f.app.db,
+            f.app.activation.instance(),
+            jmodguard::control::now_ms(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
+    );
+    f.app.activation.mark_lock_held(true);
+    f.app.activation.note_discord_connected();
+    let enrollment = db::enroll_guild(&f.app.db, GUILD, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app.tenant.activate(enrollment.clone()).await.unwrap();
+    let (store, scope) = ready_directory(&f.app, &enrollment).await;
+    store
+        .observe_member(
+            scope.clone(),
+            MemberObservation {
+                user_id: USER,
+                username: Some(Some("member".into())),
+                global_name: None,
+                nickname: None,
+                joined_at_ms: Some(3_000),
+                observed_at_ms: 3_000,
+                is_join: true,
+            },
+        )
+        .await
+        .unwrap();
+    let (stay, _) =
+        crate::member_directory::current_rejoin_note(&f.app, GUILD as u64, USER as u64).await;
+    let stay_id = stay.expect("saved stay");
+    let in_flight = f
+        .app
+        .rejoin_note_deliveries
+        .begin_in_flight(GUILD as u64, USER as u64, &stay_id)
+        .expect("reserve in-flight rejoin delivery");
+
+    let handler = crate::handlers::Handler {
+        app: Arc::clone(&f.app),
+    };
+    let http = Arc::new(
+        serenity::http::HttpBuilder::new("fixture")
+            .proxy("http://127.0.0.1:1")
+            .ratelimiter_disabled(true)
+            .build(),
+    );
+    let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+        http,
+        Arc::new(serenity::cache::Cache::new()),
+    )
+    .await;
+    let member_with_joined = |joined_at: &str| -> serenity::model::guild::Member {
+        serde_json::from_value(serde_json::json!({
+            "guild_id": GUILD.to_string(),
+            "user": user(USER as u64),
+            "roles": [],
+            "joined_at": joined_at,
+            "deaf": false,
+            "mute": false,
+            "flags": 0
+        }))
+        .unwrap()
+    };
+
+    // A stale removal whose joined_at disagrees with the saved stay triggers NeedsVerification
+    // and must NOT release the in-flight rejoin delivery guard.
+    handler
+        .guild_member_removal(
+            ctx.clone(),
+            GuildId::new(GUILD as u64),
+            user(USER as u64),
+            Some(member_with_joined("1970-01-01T00:00:01Z")),
+        )
+        .await;
+    assert!(
+        !f.app
+            .rejoin_note_deliveries
+            .begin_attempt(GUILD as u64, USER as u64, &stay_id),
+        "rejected stale departure must not release in-flight rejoin delivery"
+    );
+    let queued = store
+        .next_member_target_check(scope, i64::MAX)
+        .await
+        .unwrap()
+        .expect("stale removal queues targeted verification");
+    assert_eq!(queued.user_id, USER);
+    assert_eq!(queued.reason, "mismatched_departure");
+
+    // Once the rejoin delivery settles, a matching applied departure clears delivery state.
+    in_flight.complete(true);
+    assert!(
+        !f.app
+            .rejoin_note_deliveries
+            .begin_attempt(GUILD as u64, USER as u64, &stay_id),
+        "settled delivery blocks duplicate attempt before departure"
+    );
+    handler
+        .guild_member_removal(
+            ctx,
+            GuildId::new(GUILD as u64),
+            user(USER as u64),
+            Some(member_with_joined("1970-01-01T00:00:03Z")),
+        )
+        .await;
+    assert!(
+        f.app
+            .rejoin_note_deliveries
+            .begin_attempt(GUILD as u64, USER as u64, &stay_id),
+        "applied departure must clear rejoin delivery state"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_guild_member_addition_does_not_double_post_rejoin_note() {
+    use hyper::service::{make_service_fn, service_fn};
+    use hyper::{Body, Request, Response, Server};
+    use serenity::client::EventHandler;
+    use std::convert::Infallible;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    const GUILD: i64 = 10;
+    const USER: i64 = 42;
+    // Allow two concurrent log admissions so the second join handler reaches the
+    // rejoin in-flight guard while the first rejoin HTTP request is still active.
+    let f = Fixture::with_log_limits(2, 5);
+    assert!(
+        db::claim_active_bot(
+            &f.app.db,
+            f.app.activation.instance(),
+            jmodguard::control::now_ms(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
+    );
+    f.app.activation.mark_lock_held(true);
+    f.app.activation.note_discord_connected();
+    let enrollment = db::enroll_guild(&f.app.db, GUILD, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    f.app.tenant.activate(enrollment.clone()).await.unwrap();
+    let (store, scope) = ready_directory(&f.app, &enrollment).await;
+    record_application(
+        &f.app,
+        Some(enrollment),
+        CaseAction::Kick,
+        CaseOutcome::Succeeded,
+        USER as u64,
+        Some(1),
+        Some("prior case for concurrent rejoin".into()),
+        CaseEvidence::Unavailable,
+    )
+    .await
+    .unwrap();
+    store
+        .observe_member(
+            scope.clone(),
+            MemberObservation {
+                user_id: USER,
+                username: Some(Some("member".into())),
+                global_name: None,
+                nickname: None,
+                joined_at_ms: Some(1_000),
+                observed_at_ms: 1_000,
+                is_join: true,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .depart_member(scope.clone(), USER, 2_000)
+        .await
+        .unwrap();
+    db::upsert_log_channel(&f.app.db, GUILD, "member_rejoin", 999)
+        .await
+        .unwrap();
+    f.app.invalidate_configs();
+    let member: serenity::model::guild::Member = serde_json::from_value(serde_json::json!({
+        "guild_id": GUILD.to_string(),
+        "user": user(USER as u64),
+        "roles": [],
+        "joined_at": "1970-01-01T00:00:03Z",
+        "deaf": false,
+        "mute": false,
+        "flags": 0
+    }))
+    .unwrap();
+    let handler = Arc::new(crate::handlers::Handler {
+        app: Arc::clone(&f.app),
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let server = Server::bind(&([127, 0, 0, 1], 0).into());
+    let http = Arc::new(
+        serenity::http::HttpBuilder::new("fixture")
+            .proxy(format!("http://{}", server.local_addr()))
+            .ratelimiter_disabled(true)
+            .build(),
+    );
+    let ctx = crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+        http,
+        Arc::new(serenity::cache::Cache::new()),
+    )
+    .await;
+    let started_tx = Arc::clone(&first_started);
+    let release_rx = Arc::clone(&release_first);
+    let server = tokio::spawn(server.serve(make_service_fn(move |_| {
+        let captured = Arc::clone(&captured);
+        let started_tx = Arc::clone(&started_tx);
+        let release_rx = Arc::clone(&release_rx);
+        async move {
+            Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                let captured = Arc::clone(&captured);
+                let started_tx = Arc::clone(&started_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = hyper::body::to_bytes(body).await.unwrap();
+                    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let call_index = {
+                        let mut calls = captured.lock().unwrap();
+                        calls.push((parts.method, parts.uri.path().to_owned(), payload));
+                        calls.len()
+                    };
+                    if call_index == 1 {
+                        started_tx.notify_one();
+                        release_rx.notified().await;
+                    }
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"id":"1000","channel_id":"999","author":{"id":"1","username":"fixture","discriminator":"0","avatar":null},"content":"fixture","timestamp":"2026-01-01T00:00:00Z","tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0}"#,
+                            ))
+                            .unwrap(),
+                    )
+                }
+            }))
+        }
+    })));
+
+    let mut first_task = {
+        let handler = Arc::clone(&handler);
+        let ctx = ctx.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handler.guild_member_addition(ctx, member).await })
+    };
+    let wait_for_post = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = first_started.notified() => Ok(()),
+            res = &mut first_task => Err(res),
+        }
+    })
+    .await;
+    match wait_for_post {
+        Ok(Ok(())) => {}
+        Ok(Err(res)) => {
+            server.abort();
+            panic!("first guild_member_addition exited before posting rejoin note: {res:?}");
+        }
+        Err(_) => {
+            first_task.abort();
+            server.abort();
+            panic!("timed out waiting for first guild_member_addition to post rejoin note");
+        }
+    }
+    // While the first rejoin post is in flight, a second addition for the same stay must not post again.
+    handler.guild_member_addition(ctx, member).await;
+    release_first.notify_one();
+    first_task.await.unwrap();
+
+    let pending_after = store.has_pending_rejoin_note(scope, USER).await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    assert!(
+        !pending_after,
+        "settled rejoin delivery must clear durable receipt"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
         1,
-        "join handler must not double-post the prior-case note"
+        "concurrent join events for the same stay must post only once"
     );
     assert!(
-        body.contains("pending_redelivery"),
-        "stale join events must still retry an undelivered rejoin note"
-    );
-    assert!(
-        body.contains("membership_refresh || retry_undelivered || durable_pending"),
-        "fresh stays, durable receipts, or failed-delivery retries may emit rejoin notes"
-    );
-    assert!(
-        body.contains("clear_pending_rejoin_note"),
-        "settled rejoin delivery must clear the durable receipt"
-    );
-    assert!(
-        body.contains("retain_current_stay") && body.matches("current_rejoin_note").count() == 1,
-        "in-memory retries must key to the current stay"
+        crate::logging::tests::log_text(&requests[0].2)
+            .contains("prior case for concurrent rejoin")
     );
 }
 
@@ -1014,11 +1375,15 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_log_limits(1, 1)
+    }
+
+    fn with_log_limits(discord_concurrency: usize, discord_timeout_secs: u64) -> Self {
         let path =
             std::env::temp_dir().join(format!("member_rejoin_{:032x}.db", rand::random::<u128>()));
         let mut cfg = BotProcessConfig::default();
-        cfg.log.discord_concurrency = 1;
-        cfg.log.discord_timeout_secs = 1;
+        cfg.log.discord_concurrency = discord_concurrency;
+        cfg.log.discord_timeout_secs = discord_timeout_secs;
         Self {
             app: BotState::new(cfg, Db::open(&path, 2).unwrap()).unwrap(),
             path,

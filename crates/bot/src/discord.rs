@@ -23,6 +23,7 @@ pub(crate) async fn automod_ban(
     user_id: serenity::model::id::UserId,
     action: &crate::types::ActionDef,
     reason: &str,
+    _attempt: crate::member_directory::BanAttemptToken,
 ) -> Result<(), Box<serenity::Error>> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("X-Audit-Log-Reason", audit_reason_header(reason));
@@ -39,6 +40,21 @@ pub(crate) async fn automod_ban(
         .into_bytes(),
     ));
     http.request(request).await.map(|_| ()).map_err(Box::new)
+}
+
+/// Ban Member with a day deletion window after [`crate::member_directory::begin_ban_attempt`].
+pub(crate) async fn ban_with_reason(
+    http: &serenity::http::Http,
+    guild_id: serenity::model::id::GuildId,
+    user_id: serenity::model::id::UserId,
+    dmd: u8,
+    reason: &str,
+    _attempt: crate::member_directory::BanAttemptToken,
+) -> Result<(), Box<serenity::Error>> {
+    guild_id
+        .ban_with_reason(http, user_id, dmd, reason)
+        .await
+        .map_err(Box::new)
 }
 
 fn audit_reason_header(reason: &str) -> reqwest::header::HeaderValue {
