@@ -13,7 +13,7 @@ assert.ok(publishValidate, "missing Publish validation job");
 const combined = workflow + "\n" + publication.replace(publishValidate[0], "");
 const jobs = new Map([...combined.matchAll(/^  ([a-z][a-z-]*):\n([\s\S]*?)(?=^  [a-z][a-z-]*:\n|$(?![\s\S]))/gm)]
   .map(match => [match[1], match[2]]));
-for (const name of ["plan", "checks", "ci", "release", "prepare-publication", "publish-build", "publish-promote"]) {
+for (const name of ["plan", "checks", "ci", "reuse-pr-ci", "release", "prepare-publication", "publish-build", "publish-promote"]) {
   assert.ok(jobs.has(name), "missing job: " + name);
 }
 const publishBuild = jobs.get("publish-build");
@@ -43,8 +43,10 @@ assert.deepEqual(jobNeeds(jobs.get("prepare-publication")), ["release"]);
 assert.deepEqual(jobNeeds(publishBuild), ["prepare-publication"], "builds must not wait for Validate or release-ci");
 assert.doesNotMatch(jobs.get("prepare-publication"), /needs\.ci\./);
 assert.doesNotMatch(publishBuild, /needs\.(?:ci|release-ci)\./);
-assert.deepEqual(jobNeeds(publishPromote), ["ci", "release", "prepare-publication", "release-ci", "publish-build"]);
-assert.deepEqual(jobNeeds(jobs.get("release-ci")), ["ci", "prepare-publication"]);
+assert.deepEqual(jobNeeds(publishPromote), ["reuse-pr-ci", "ci", "release", "prepare-publication", "release-ci", "publish-build"]);
+assert.deepEqual(jobNeeds(jobs.get("release-ci")), ["reuse-pr-ci", "ci", "prepare-publication"]);
+assert.deepEqual(jobNeeds(publishValidate[1]), ["reuse-pr-ci"]);
+assert.equal(/^    needs:/m.test(jobs.get("reuse-pr-ci")), false, "PR validation reuse must not wait for other jobs");
 assert.match(jobs.get("prepare-publication"), /github\.actor_id == '12479882'/);
 assert.match(jobs.get("prepare-publication"), /github\.triggering_actor == 'jatmn'/);
 assert.match(publishBuild, /needs\.prepare-publication\.result == 'success'/);
@@ -151,8 +153,8 @@ assert.doesNotMatch(publication, /secrets: inherit/);
 // Evaluate the actual workflow guards and bindings using only their JS-compatible
 // expression subset. This is a local workflow contract, not a hosted Actions run.
 function expression(text, context) {
-  return Function("github", "needs", "inputs", "vars", "always", `return (${text.replace(/needs\.([a-z-]+)/g, 'needs["$1"]')});`)(
-    context.github, context.needs, context.inputs, context.vars ?? {}, () => true);
+  return Function("github", "needs", "inputs", "vars", "always", "cancelled", `return (${text.replace(/needs\.([a-z-]+)/g, 'needs["$1"]')});`)(
+    context.github, context.needs, context.inputs, context.vars ?? {}, () => true, () => context.cancelled === true);
 }
 function condition(job, context) {
   const match = job.match(/^    if: (?:>-\n([\s\S]*?)(?=^    \S)|([^\n]+))/m);
@@ -182,6 +184,7 @@ const mainPush = {
     sha: "a".repeat(40), run_attempt: 1, event: { repository: { private: false } },
   },
   needs: {
+    "reuse-pr-ci": { result: "success", outputs: { reused: "false", run_id: "" } },
     release: { result: "success" }, "prepare-publication": { result: "success", outputs: { release_sha: "" } },
     "release-ci": { result: "skipped" }, "publish-build": { result: "success" },
   },
@@ -226,6 +229,78 @@ for (const [field, value] of [["repository", "fork/jModGuard"], ["event_name", "
 for (const prepareResult of ["failure", "cancelled", "skipped"]) {
   const ctx = { ...mainPush, needs: { ...mainPush.needs, "prepare-publication": { result: prepareResult, outputs: {} } } };
   assert.equal(condition(publishBuild, ctx), false, `build must wait for a pinned source (${prepareResult})`);
+}
+
+// Ordinary main pushes may skip Validate only when reuse-pr-ci succeeded and
+// reported a verified PR CI run; every other route runs the full Validate, and
+// signing/promotion accepts nothing weaker than one of those two.
+const reusePrCi = jobs.get("reuse-pr-ci");
+const withReuse = (ctx, result, reused, ci) => ({
+  ...ctx,
+  needs: { ...ctx.needs, "reuse-pr-ci": { result, outputs: { reused, run_id: reused === "true" ? "47" : "" } },
+    ...(ci === undefined ? {} : { ci: { result: ci } }) },
+});
+assert.equal(condition(reusePrCi, mainPush), true, "main push must try to reuse its PR validation");
+for (const [label, github] of [
+  ["schedule", { event_name: "schedule" }],
+  ["workflow_dispatch", { event_name: "workflow_dispatch", actor: "jatmn", triggering_actor: "jatmn", actor_id: "12479882" }],
+  ["tag push", { ref: "refs/tags/v1.0.0", ref_type: "tag" }],
+  ["feature push", { ref: "refs/heads/feature" }],
+  ["pull_request", { event_name: "pull_request", ref: "refs/pull/1/merge" }],
+  ["fork", { repository: "fork/jModGuard" }],
+  ["unenabled private repository", { event: { repository: { private: true } } }],
+]) {
+  assert.equal(condition(reusePrCi, { ...mainPush, github: { ...mainPush.github, ...github } }), false,
+    `${label} must not reuse PR validation`);
+}
+assert.equal(condition(reusePrCi, { ...mainPush, github: { ...mainPush.github, event: { repository: { private: true } } },
+  vars: { JMODGUARD_ENABLE_PRIVATE_CI: "true" } }), true, "enabled private repository may reuse PR validation");
+assert.match(reusePrCi, /^    permissions:\n      contents: read\n      actions: read\n      pull-requests: read\n(?!      )/m);
+assert.doesNotMatch(reusePrCi, /secrets\.|: write/);
+assert.match(reusePrCi, /^      reused: \$\{\{ steps\.reuse\.outputs\.reused \}\}$/m);
+assert.match(reusePrCi, /^      run_id: \$\{\{ steps\.reuse\.outputs\.run_id \}\}$/m);
+assert.match(reusePrCi, /^        id: reuse\n(?:        [^\n]+\n)*?        run: bash scripts\/reuse-pr-validation\.sh$/m);
+assert.match(reusePrCi, /^          persist-credentials: false$/m);
+assert.match(reusePrCi, /^          fetch-depth: 0$/m);
+assert.doesNotMatch(reusePrCi, /continue-on-error/);
+const reuseCtx = { ...mainPush, github: { ...mainPush.github, token: "t", event: { ...mainPush.github.event, before: "b".repeat(40), forced: false } } };
+assert.equal(binding(reusePrCi, "JMODGUARD_PUSH_BEFORE", reuseCtx), "b".repeat(40));
+assert.equal(binding(reusePrCi, "JMODGUARD_PUSH_FORCED", reuseCtx), false);
+assert.equal(binding(reusePrCi, "GH_TOKEN", reuseCtx), "t");
+for (const result of ["success", "failure", "cancelled", "skipped"]) {
+  for (const reused of ["true", "false", ""]) {
+    const skip = result === "success" && reused === "true";
+    assert.equal(condition(publishValidate[1], withReuse(mainPush, result, reused)), !skip,
+      `reuse-pr-ci ${result} with reused='${reused}' must ${skip ? "skip" : "run"} Validate`);
+  }
+}
+assert.equal(condition(publishValidate[1], { ...withReuse(mainPush, "failure", "false"), cancelled: true }), false,
+  "a cancelled run must not start Validate");
+const releaseCi = jobs.get("release-ci");
+const otherSource = { ...mainPush.needs["prepare-publication"], outputs: { release_sha: "b".repeat(40) } };
+for (const [ci, result, reused, allowed] of [
+  ["success", "success", "false", true],
+  ["success", "skipped", "", true],
+  ["success", "failure", "", true],
+  ["skipped", "success", "true", true],
+  ["skipped", "success", "false", false],
+  ["skipped", "success", "", false],
+  ["skipped", "failure", "true", false],
+  ["skipped", "cancelled", "true", false],
+  ["skipped", "skipped", "", false],
+  ["failure", "success", "true", false],
+  ["cancelled", "success", "true", false],
+  ["failure", "failure", "false", false],
+]) {
+  const ctx = withReuse(mainPush, result, reused, ci);
+  const label = `Validate ${ci} with reuse-pr-ci ${result}/reused='${reused}'`;
+  assert.equal(condition(publishPromote, ctx), allowed, `${label} must ${allowed ? "allow" : "block"} promotion`);
+  const releaseCtx = { ...ctx, needs: { ...ctx.needs, "prepare-publication": otherSource } };
+  assert.equal(condition(releaseCi, releaseCtx), allowed, `${label} must ${allowed ? "allow" : "block"} release-source validation`);
+  assert.equal(condition(publishPromote, { ...releaseCtx, needs: { ...releaseCtx.needs, "release-ci": { result: "skipped" } } }), false,
+    `${label} must not promote a differing release source without release-ci`);
+  assert.equal(condition(publishPromote, { ...releaseCtx, needs: { ...releaseCtx.needs, "release-ci": { result: "success" } } }), allowed,
+    `${label} with a validated release source must ${allowed ? "allow" : "block"} promotion`);
 }
 
 function binding(job, key, context) {
@@ -276,6 +351,7 @@ const scheduledPublish = {
     repository: "jatmn/jModGuard", event: { repository: { private: false } },
     event_name: "schedule", ref: "refs/heads/main",
   },
+  needs: { "reuse-pr-ci": { result: "skipped", outputs: {} } },
 };
 assert.match(publication, /^  schedule:\n    - cron: (['"]?)[0-5]?\d (?:[01]?\d|2[0-3]) \* \* \*\1(?:[ \t]+#.*)?$/m,
   "Publish must have a daily schedule");
@@ -316,10 +392,27 @@ for (const [event, ref, expected] of [
   ["pull_request", "refs/pull/353/merge", "READ_WRITE"],
   ["push", "refs/heads/main", "READ_WRITE"],
   ["push", "refs/heads/feature", "READ_ONLY"],
-  ["schedule", "refs/heads/main", "READ_ONLY"],
+  ["schedule", "refs/heads/main", "READ_WRITE"],
+  ["schedule", "refs/heads/feature", "READ_ONLY"],
   ["workflow_dispatch", "refs/heads/main", "READ_ONLY"],
+  ["push", "refs/tags/v1.0.0", "READ_ONLY"],
 ]) {
   assert.equal(Function("github", `return (${cacheMode});`)({ event_name: event, ref }), expected);
+}
+// Main pushes that reuse PR validation run no Rust jobs, so Nightly must also
+// refresh the shared dependency baseline that PR CI restores.
+const saveIf = jobs.get("checks").match(/^          save-if: \$\{\{ (.+) \}\}$/m)?.[1];
+assert.ok(saveIf, "missing dependency cache save rule");
+for (const [event, ref, expected] of [
+  ["pull_request", "refs/pull/353/merge", false],
+  ["push", "refs/heads/main", true],
+  ["push", "refs/heads/feature", false],
+  ["push", "refs/tags/v1.0.0", false],
+  ["schedule", "refs/heads/main", true],
+  ["workflow_dispatch", "refs/heads/main", false],
+]) {
+  assert.equal(Function("github", `return (${saveIf});`)({ event_name: event, ref }), expected,
+    `${event} ${ref} dependency cache save`);
 }
 for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot", "rust-integration", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
   const evaluate = (key, block = jobs.get("checks"), github = {}) => {
@@ -547,7 +640,8 @@ try {
       repository: "jatmn/jModGuard", run_attempt: 1,
       event: { before: base, repository: { private: false }, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
     inputs: { source_sha: "", validated_sha: "" },
-    needs: { ci: { result: "success" }, release: { result: "success" },
+    needs: { "reuse-pr-ci": { result: "success", outputs: { reused: "false" } },
+      ci: { result: "success" }, release: { result: "success" },
       "prepare-publication": { result: "success", outputs: { release_sha: release } },
       "release-ci": { result: "success" } },
   };
@@ -560,6 +654,55 @@ try {
       JMODGUARD_REQUIRE_DESCENDANT: binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", ctx),
     } }));
   }
+  // PR CI records the tree it tested and the exact selection bindings, so a
+  // later main push can prove it would select no more checks on that tree.
+  const planJob = jobs.get("plan");
+  const planSteps = [...planJob.matchAll(/^      - ([\s\S]*?)(?=^      - |$(?![\s\S]))/gm)].map(match => match[1]);
+  const recordAt = planSteps.findIndex(step => step.startsWith("name: Record validated tree"));
+  const uploadAt = planSteps.findIndex(step => step.startsWith("name: Retain validated tree evidence"));
+  const selectAt = planSteps.findIndex(step => step.startsWith("id: select"));
+  assert.ok(selectAt >= 0 && selectAt < recordAt && recordAt < uploadAt, "evidence must follow selection, then upload");
+  for (const step of [planSteps[recordAt], planSteps[uploadAt]]) {
+    assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, "evidence is recorded only for PR runs");
+    assert.match(step, /^        continue-on-error: true$/m, "missing evidence must not fail PR CI");
+  }
+  const upload = planSteps[uploadAt];
+  assert.match(upload, /^        uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\.0\.2$/m);
+  assert.match(upload, /^          name: ci-validated-tree$/m);
+  assert.match(upload, /^          path: \$\{\{ runner\.temp \}\}\/ci-validated-tree\/evidence\.json$/m);
+  assert.match(upload, /^          overwrite: true$/m);
+  assert.match(upload, /^          if-no-files-found: error$/m);
+  assert.match(upload, /^          retention-days: 30$/m);
+  const bindingText = (step, key) => step.match(new RegExp(`^          ${key}: (.+)$`, "m"))?.[1];
+  for (const key of ["JMODGUARD_DIFF_BASE", "JMODGUARD_DIFF_HEAD"]) {
+    assert.ok(bindingText(planSteps[recordAt], key), `evidence must record ${key}`);
+    assert.equal(bindingText(planSteps[recordAt], key), bindingText(planSteps[selectAt], key),
+      `evidence ${key} must be the selection's binding`);
+  }
+  assert.equal(bindingText(planSteps[recordAt], "JMODGUARD_VALIDATED_SHA"), "${{ github.sha }}");
+  assert.doesNotMatch(stepScript(planJob, "Record validated tree"), /\$\{\{/, "evidence values arrive through env");
+  const prCtx = {
+    ...context,
+    github: { ...context.github, event_name: "pull_request", ref: "refs/pull/7/merge", sha: release,
+      event: { before: "", repository: { private: false }, pull_request: { base: { sha: base }, head: { sha: head } } } },
+    inputs: { source_sha: "", validated_sha: "" },
+  };
+  git("checkout", "-q", "--detach", release);
+  const runnerTemp = path.join(scratch, "evidence-runner");
+  fs.mkdirSync(runnerTemp);
+  run("bash", ["-euo", "pipefail", "-c", stepScript(planJob, "Record validated tree")], { cwd: repo, env: {
+    ...process.env, RUNNER_TEMP: runnerTemp,
+    JMODGUARD_VALIDATED_SHA: binding(planSteps[recordAt], "JMODGUARD_VALIDATED_SHA", prCtx),
+    JMODGUARD_DIFF_BASE: binding(planSteps[recordAt], "JMODGUARD_DIFF_BASE", prCtx),
+    JMODGUARD_DIFF_HEAD: binding(planSteps[recordAt], "JMODGUARD_DIFF_HEAD", prCtx),
+  } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(runnerTemp, "ci-validated-tree/evidence.json"), "utf8")), {
+    schema: 1, event: "pull_request", sha: release, tree: git("rev-parse", `${release}^{tree}`),
+    diff_base: base, diff_head: head,
+  });
+  assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_BASE", prCtx), base);
+  assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_HEAD", prCtx), head);
+
   context.needs["release-ci"].result = "failure";
   context.needs["publish-build"] = { result: "success", outputs: {} };
   assert.equal(condition(publishBuild, context), true, "differing source builds while release-ci validates it");

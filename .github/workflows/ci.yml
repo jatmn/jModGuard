@@ -77,6 +77,33 @@ jobs:
           matrix="$(bash scripts/select-checks.sh matrix)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           printf '### Selected checks\n\n    %s\n' "$matrix" >> "$GITHUB_STEP_SUMMARY"
+      # Publish reuses this run for the merged main push only when these
+      # bindings and the tested tree match it (scripts/reuse-pr-validation.sh).
+      # Evidence is optional: Publish runs full validation without it.
+      - name: Record validated tree
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          JMODGUARD_VALIDATED_SHA: ${{ github.sha }}
+          JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
+          JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          dir="${RUNNER_TEMP}/ci-validated-tree"
+          mkdir -p "$dir"
+          JMODGUARD_VALIDATED_TREE="$(git rev-parse --verify "${JMODGUARD_VALIDATED_SHA}^{tree}")" \
+            node -e 'const e = process.env; console.log(JSON.stringify({ schema: 1, event: "pull_request",
+              sha: e.JMODGUARD_VALIDATED_SHA, tree: e.JMODGUARD_VALIDATED_TREE,
+              diff_base: e.JMODGUARD_DIFF_BASE, diff_head: e.JMODGUARD_DIFF_HEAD }))' > "$dir/evidence.json"
+      - name: Retain validated tree evidence
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-validated-tree
+          path: ${{ runner.temp }}/ci-validated-tree/evidence.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 30
 
   checks:
     name: Checks / ${{ matrix.lane }}
@@ -121,7 +148,8 @@ jobs:
           shared-key: ${{ startsWith(matrix.lane, 'rust-') && 'rust' || matrix.lane }}
           cache-targets: ${{ startsWith(matrix.lane, 'rust-') || matrix.lane == 'dylint' || matrix.lane == 'remote-database' }}
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          # Main pushes that reuse PR validation skip these jobs; Nightly keeps the baseline fresh.
+          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
       - name: Cache pinned lint and audit tools
         if: matrix.lane == 'dylint' || matrix.lane == 'supply-chain'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -146,7 +174,7 @@ jobs:
           RUSTC_WRAPPER: ${{ startsWith(matrix.lane, 'rust-') && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: 'true'
           # PR writes are merge-ref scoped; main cannot restore those entries.
-          SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+          SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'pull_request' || ((github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
           CHECK_GROUPS: ${{ matrix.groups }}
           JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
