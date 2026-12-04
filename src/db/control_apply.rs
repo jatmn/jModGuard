@@ -902,22 +902,27 @@ pub async fn apply_control(
     apply_control_as(db, tenant, op, instance, 0).await
 }
 
-pub async fn apply_control_as(
-    db: &Db,
-    tenant: Option<&TenantRuntime>,
+/// Boxed so callers in other crates link to this crate's single compiled
+/// state machine instead of instantiating every write path themselves.
+#[inline(never)]
+pub fn apply_control_as<'a>(
+    db: &'a Db,
+    tenant: Option<&'a TenantRuntime>,
     op: ControlOp,
-    instance: Option<&str>,
+    instance: Option<&'a str>,
     actor: i64,
-) -> Result<ControlReply> {
-    let _fence = instance.map(|owner| {
-        let previous = db.leased_owner();
-        db.arm_lease_owner(owner);
-        LeaseFence { db, previous }
-    });
-    match apply_control_inner(db, tenant, op, (actor > 0).then_some(actor)).await {
-        Err(error) if lease_rejected(&error) => Ok(ControlReply::Waiting),
-        other => other,
-    }
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ControlReply>> + Send + 'a>> {
+    Box::pin(async move {
+        let _fence = instance.map(|owner| {
+            let previous = db.leased_owner();
+            db.arm_lease_owner(owner);
+            LeaseFence { db, previous }
+        });
+        match apply_control_inner(db, tenant, op, (actor > 0).then_some(actor)).await {
+            Err(error) if lease_rejected(&error) => Ok(ControlReply::Waiting),
+            other => other,
+        }
+    })
 }
 
 fn lease_rejected(error: &anyhow::Error) -> bool {
