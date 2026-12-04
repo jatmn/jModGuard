@@ -6837,7 +6837,7 @@ async fn owner_routes_reject_a_discord_administrator() {
         "/api/service-upgrade",
         "/api/preview",
     ];
-    let registered: std::collections::BTreeSet<_> = registered_sessioned_routes(&f.app)
+    let registered: std::collections::BTreeSet<_> = registered_routes(&f.app)
         .into_iter()
         .filter(|path| {
             owner_prefixes.iter().any(|prefix| path.starts_with(prefix))

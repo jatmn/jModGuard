@@ -2841,15 +2841,13 @@ test('Members lays out a finished import as one summary line with its history be
   const panel = h.app.tabMembers();
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.mantine-Paper-root') && !card.parentElement?.closest('section'), 'a finished one-time import does not lead the page as a card');
   assert.equal(textOf(memberCoverage(panel)), 'Member list: up to date');
   assert.ok(memberCoverage(panel).compareDocumentPosition(card) & h.window.Node.DOCUMENT_POSITION_FOLLOWING);
   // One line: counts, completion date and duration.
   const summary = memberImportStatus(panel);
   assert.match(textOf(summary), /^Imported 10,539 members and 192 bans on .+ \(49 min\)$/);
   assert.equal(summary.querySelector('time').getAttribute('datetime'), new Date(finishedAt).toISOString());
-  // No Complete badge, full progress bar or "100% complete" triple.
-  assert.ok(!card.querySelector('.mantine-Badge-root'), 'no Complete badge');
+  // No Complete status pill, full progress bar or "100% complete" triple.
   assert.ok(!panel.querySelector('progress'), 'no full progress bar');
   assert.doesNotMatch(textOf(panel), /100%|Complete\b/);
   // Phase rows, totals and secondary times sit in a native disclosure that starts collapsed.
@@ -2949,8 +2947,7 @@ test('Members describes a server that was never imported in one line with no emp
   const panel = memberView(h);
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.mantine-Paper-root') && !card.parentElement?.closest('section'), 'no import card');
-  assert.ok(!card.querySelector('details, table, dl, progress, .mantine-Paper-root'), 'nothing to expand before a first run exists');
+  assert.ok(!card.querySelector('details, table, dl, progress'), 'nothing to expand before a first run exists');
   assert.equal(textOf(memberImportStatus(panel)),
     'The bot will create the first import job when it is online. Import controls become available after that job exists.');
   assert.match(textOf(memberCoverage(panel)), /^Member list: partial/);

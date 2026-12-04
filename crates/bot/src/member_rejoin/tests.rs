@@ -996,13 +996,24 @@ async fn concurrent_guild_member_addition_does_not_double_post_rejoin_note() {
         }
     })));
 
-    let first_task = {
+    let mut first_task = {
         let handler = Arc::clone(&handler);
         let ctx = ctx.clone();
         let member = member.clone();
         tokio::spawn(async move { handler.guild_member_addition(ctx, member).await })
     };
-    first_started.notified().await;
+    tokio::select! {
+        _ = first_started.notified() => {}
+        res = &mut first_task => {
+            server.abort();
+            panic!("first guild_member_addition exited before posting rejoin note: {res:?}");
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+            first_task.abort();
+            server.abort();
+            panic!("timed out waiting for first guild_member_addition to post rejoin note");
+        }
+    }
     // While the first rejoin post is in flight, a second addition for the same stay must not post again.
     handler.guild_member_addition(ctx, member).await;
     release_first.notify_one();

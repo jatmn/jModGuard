@@ -2115,8 +2115,22 @@ impl<S: Clone + Send + Sync + 'static> RouteBuilder<S> {
 }
 
 #[cfg(test)]
-fn registered_sessioned_routes(app: &Arc<ApiState>) -> Vec<&'static str> {
-    sessioned_route_builder(app).into_paths()
+fn registered_routes(app: &Arc<ApiState>) -> Vec<&'static str> {
+    let mut paths = outer_route_builder().into_paths();
+    paths.extend(sessioned_route_builder(app).into_paths());
+    paths
+}
+
+fn outer_route_builder() -> RouteBuilder<Arc<ApiState>> {
+    RouteBuilder::new()
+        .route("/health", get(health))
+        .route("/health/", get(health))
+        .route("/ready", get(ready))
+        .route("/ready/", get(ready))
+        .route("/privacy", get(legal::privacy))
+        .route("/terms", get(legal::terms))
+        .route("/api/legal", get(legal::details))
+        .route("/api/legal/style.css", get(legal::stylesheet))
 }
 
 fn sessioned_route_builder(app: &Arc<ApiState>) -> RouteBuilder<Arc<ApiState>> {
@@ -2546,20 +2560,9 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         sessioned
     };
 
-    uncacheable_response_headers(
-        Router::new()
-            .route("/health", get(health))
-            .route("/health/", get(health))
-            .route("/ready", get(ready))
-            .route("/ready/", get(ready))
-            .route("/privacy", get(legal::privacy))
-            .route("/terms", get(legal::terms))
-            .route("/api/legal", get(legal::details))
-            .route("/api/legal/style.css", get(legal::stylesheet))
-            .merge(sessioned),
-    )
-    .layer(axum::middleware::from_fn(resources::count_request))
-    .with_state(app.clone())
+    uncacheable_response_headers(outer_route_builder().into_router().merge(sessioned))
+        .layer(axum::middleware::from_fn(resources::count_request))
+        .with_state(app.clone())
 }
 
 /// Membership admission failures contain no database diagnostics or tenant data.
