@@ -94,14 +94,13 @@ test("WebUI ships Mantine components without the retired UI libraries", () => {
   for (const output of Object.values(js.outputs)) {
     for (const [input, { bytesInOutput }] of Object.entries(output.inputs)) {
       if (!bytesInOutput) continue;
-      // Mantine ScrollArea retains a ref helper from @floating-ui/react.
-      assert.doesNotMatch(input, /node_modules\/@floating-ui\/(?:core|dom|react-dom)\//);
       emitted.add(input);
     }
   }
-  for (const name of ["ActionIcon", "Badge", "Button", "Modal", "NativeSelect", "Paper", "Progress", "Table", "UnstyledButton"]) {
+  for (const name of ["ActionIcon", "Badge", "Button", "Modal", "NativeSelect", "Notification", "Paper", "Progress", "Table", "Tooltip", "UnstyledButton"]) {
     assert.ok([...emitted].some((file) => file.includes(`/@mantine/core/esm/components/${name}/`)), name);
   }
+  assert.ok([...emitted].some((file) => file.includes("/@mantine/notifications/esm/Notifications.mjs")), "Notifications");
 });
 
 test("WebUI CSS retains used widgets and excludes unused component families", () => {

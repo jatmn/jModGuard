@@ -13,7 +13,6 @@ import path from 'node:path';
 
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
 import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId } from '../tools/webui/node_modules/react/index.js';
-import * as mantine from '../tools/webui/mantine.js';
 
 
 // Node's WebSocket dispatches with the global Event; keep Node's before jsdom replaces it.
@@ -22,6 +21,9 @@ const bootDom = new JSDOM('<html><body></body></html>', {pretendToBeVisual: true
 activate(bootDom.window);
 const { createRoot: reactRoot } = await import('../tools/webui/node_modules/react-dom/client.js');
 const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.js');
+const { config: transitionConfig } = (await import('../tools/webui/node_modules/react-transition-group/cjs/index.js')).default;
+transitionConfig.disabled = true;
+const mantine = await import('../tools/webui/mantine.js');
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
@@ -41,13 +43,15 @@ const pages = [];
 after(() => bootDom.window.close());
 function activate(window) {
   globalThis.window = window; globalThis.document = window.document;
-  for (const name of ['HTMLElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
+  for (const name of ['AbortController', 'AbortSignal', 'HTMLElement', 'HTMLAnchorElement', 'HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'Element', 'Node', 'NodeFilter', 'MutationObserver', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[name] = window[name];
+  Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true });
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   globalThis.getComputedStyle = window.getComputedStyle.bind(window);
   globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window);
   globalThis.cancelAnimationFrame = window.cancelAnimationFrame.bind(window);
 }
 afterEach(async () => {
+  mantine.notifications.clean();
   for (const { dom, roots } of pages.splice(0)) {
     activate(dom.window);
     for (const root of roots) flushSync(() => root.unmount());
@@ -65,12 +69,22 @@ function fire(element, type, props = {}) {
     element.checked = !desired;
     type = 'click';
   }
-  const EventType = type === 'click' ? window.MouseEvent : type.startsWith('key') ? window.KeyboardEvent : window.Event;
-  flushSync(() => element.dispatchEvent(new EventType(type, { bubbles: true, cancelable: true, ...props })));
+  const EventType = type === 'click' || type.startsWith('mouse') ? window.MouseEvent : type.startsWith('key') ? window.KeyboardEvent : window.Event;
+  const bubbles = !['mouseenter', 'mouseleave'].includes(type);
+  flushSync(() => element.dispatchEvent(new EventType(type, { bubbles, cancelable: true, ...props })));
   return settle();
+}
+async function openTooltip(trigger) {
+  await fire(trigger, 'focusin');
+  const id = trigger.getAttribute('aria-describedby');
+  assert.ok(id, 'focused tooltip trigger must set aria-describedby');
+  const tip = trigger.ownerDocument.getElementById(id);
+  assert.ok(tip, 'aria-describedby must reference the mounted tooltip');
+  return tip;
 }
 function fixtureClockEpoch() { return Date.UTC(2026, 10, 18, 12); }
 function harness(fetchImpl = async () => {}, storage = new Map(), session = new Map(), confirm = () => true, timerImpl = null, asyncRoot = false) {
+  mantine.notifications.clean();
   const dom = new JSDOM('<!doctype html><html><head><meta name="theme-color"></head><body><div id="app"></div><main id="content"></main></body></html>', {url:'https://ui.example.test', pretendToBeVisual: true});
   const win = dom.window, document = win.document;
   activate(win);
@@ -148,7 +162,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
     confirm, crypto: {randomUUID}, navigator: win.navigator,
   });
-  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
+  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
   app.state.me = { user: { id: '123456789012345678' } };
   app.state.guilds = [{ id: '987654321098765432', name: 'First' }, { id: '987654321098765433', name: 'Second' }];
   for (const guild of app.state.guilds) Object.assign(guild, { access: 'manage', can_ban_members: true, can_delete_cases: true });
@@ -157,7 +171,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   function mount(Component, props) {
     const container = document.createElement('div'); container.className = 'test-panel'; fixtureContent.append(container);
     const Theme = vm.runInContext('WebuiTheme', context);
-    createRoot(container).render(React.createElement(Theme, {scheme: document.documentElement.dataset.theme || 'light'},
+    createRoot(container).render(React.createElement(Theme, {scheme: document.documentElement.dataset.theme || 'light', notifications: false},
       React.createElement(Component, props)));
     return container;
   }
@@ -182,6 +196,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     };
   }
   const nodes = { get: selector => document.querySelector(selector) };
+  const toastNode = () => [...document.querySelectorAll('.mantine-Notification-root')].at(-1) ?? null;
   const collect = () => Array.from(document.querySelectorAll('#content *, .modal-overlay *, #owner-tools *, .test-panel *'));
   const elements = { find: predicate => collect().find(predicate), filter: predicate => collect().filter(predicate), some: predicate => collect().some(predicate), [Symbol.iterator]: function* () { yield* collect(); } };
   function measureDraftRenders() {
@@ -235,7 +250,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   }
   vm.runInContext('root.render(h(App));', context);
   pages.push({dom, roots});
-  return { app, mount, elements, nodes, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
+  return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
 }
 
 const response = (data) => ({ ok: true, text: async () => JSON.stringify(data) });
@@ -1146,11 +1161,11 @@ test('dashboard distinguishes an unset bot nickname from unavailable settings', 
 });
 
 test('dashboard count explainer is an accessible, keyboard-reachable tooltip', async () => {
-  const { app } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
+  const { app, document } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
   app.state.config = configuredDashboard();
   const dashboard = app.tabDashboard();
   await settle();
-  const trigger = dashboard.querySelector('.info-tip-trigger');
+  const trigger = dashboard.querySelector('.tooltip-trigger');
   assert.ok(Boolean(trigger), 'expected an info tooltip trigger');
   assert.equal(trigger.tagName, 'BUTTON');
   assert.equal(trigger.getAttribute('type'), 'button');
@@ -1158,53 +1173,50 @@ test('dashboard count explainer is an accessible, keyboard-reachable tooltip', a
   assert.equal(trigger.getAttribute('aria-label'), 'About these counts');
   // The trigger sits with the stat it explains.
   assert.match(trigger.closest('.stat').querySelector('.stat-title').textContent, /^Moderation records/);
-  const tip = dashboard.querySelector(`#${trigger.getAttribute('aria-describedby')}`);
-  assert.ok(Boolean(tip), 'aria-describedby must reference the tooltip text');
+  assert.equal(trigger.getAttribute('aria-describedby'), null, 'closed until hover or focus');
+  assert.equal(document.querySelector('[role="tooltip"]'), null, 'hidden until hover or focus');
+  const tip = await openTooltip(trigger);
   assert.equal(tip.getAttribute('role'), 'tooltip');
   assert.equal(tip.textContent,
     'Moderation records exclude routine history and older plan summaries whose action type was not recorded. Those summaries remain in the Audit Log.');
-  assert.equal(tip.hidden, true, 'hidden until hover or focus');
-  await fire(trigger, 'focusin');
-  assert.equal(tip.hidden, false, 'focus shows the explainer');
-  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
   await fire(trigger, 'keydown', { key: 'Escape' });
-  assert.equal(tip.hidden, true, 'Escape dismisses the explainer');
-  await fire(trigger.parentElement, 'mouseover');
-  assert.equal(tip.hidden, false, 'hover shows the explainer');
-  await fire(trigger.parentElement, 'mouseout');
-  assert.equal(tip.hidden, true);
+  assert.equal(document.querySelector('[role="tooltip"]'), null, 'Escape dismisses the explainer');
+  assert.equal(trigger.getAttribute('aria-describedby'), null);
+  await fire(trigger, 'mouseenter');
+  const hovered = document.getElementById(trigger.getAttribute('aria-describedby'));
+  assert.ok(Boolean(hovered), 'hover shows the explainer');
+  assert.equal(hovered.getAttribute('role'), 'tooltip');
+  await fire(trigger, 'mouseleave');
+  assert.equal(document.querySelector('[role="tooltip"]'), null);
 });
 
 test('count tooltip stays open while the pointer moves from the trigger onto its text', async () => {
-  const { app } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
+  const { app, document } = harness(async () => response({ events: 7, warns: 2, bans: 1, cases: 4 }));
   app.state.config = configuredDashboard();
   const dashboard = app.tabDashboard();
   await settle();
-  const trigger = dashboard.querySelector('.info-tip-trigger');
-  const tip = dashboard.querySelector(`#${trigger.getAttribute('aria-describedby')}`);
+  const trigger = dashboard.querySelector('.tooltip-trigger');
   const outside = trigger.closest('.stat').querySelector('.stat-value');
-  await fire(trigger, 'mouseover', { relatedTarget: outside });
-  assert.equal(tip.hidden, false, 'hovering the trigger shows the text');
-  // The text, and the bridge drawn over the gap above it, are inside the hover area.
-  await fire(trigger, 'mouseout', { relatedTarget: tip });
-  await fire(tip, 'mouseover', { relatedTarget: trigger });
-  assert.equal(tip.hidden, false, 'moving onto the text keeps it open');
-  await fire(tip, 'mouseout', { relatedTarget: outside });
-  await fire(outside, 'mouseover', { relatedTarget: tip });
-  assert.equal(tip.hidden, true, 'leaving the text and trigger hides it');
-  // CSS: the text sits below a gap; a transparent ::before on the text covers that gap and its border.
+  trigger.getBoundingClientRect = () => ({ left: 100, top: 200, right: 124, bottom: 224, width: 24, height: 24, x: 100, y: 200 });
+  await fire(trigger, 'mouseenter', { relatedTarget: outside, clientX: 112, clientY: 212 });
+  const tip = document.getElementById(trigger.getAttribute('aria-describedby'));
+  assert.ok(Boolean(tip), 'hovering the trigger shows the text');
+  assert.ok(tip.hasAttribute('data-interactive'), 'interactive tooltip enables pointer-over-content');
+  const above = parseFloat(tip.style.top || '0') < 200;
+  tip.getBoundingClientRect = () => above
+    ? { left: 60, top: 130, right: 260, bottom: 195, width: 200, height: 65, x: 60, y: 130 }
+    : { left: 60, top: 229, right: 260, bottom: 294, width: 200, height: 65, x: 60, y: 229 };
+  const gapY = above ? 198 : 226;
+  const insideY = above ? 170 : 250;
+  await fire(trigger, 'mouseleave', { relatedTarget: tip, clientX: 112, clientY: gapY });
+  await fire(document.body, 'mousemove', { clientX: 112, clientY: gapY });
+  await fire(tip, 'mouseenter', { relatedTarget: trigger, clientX: 112, clientY: insideY });
+  assert.equal(tip.isConnected, true, 'moving onto the text keeps it open');
+  await fire(tip, 'mouseleave', { relatedTarget: outside, clientX: 400, clientY: 400 });
+  await fire(document.body, 'mousemove', { clientX: 400, clientY: 400 });
+  assert.equal(document.querySelector('[role="tooltip"]'), null, 'leaving the text and trigger hides it');
   const css = fs.readFileSync(new URL('../frontend/style.css', import.meta.url), 'utf8');
-  const text = css.match(/^\.info-tip-text \{([^}]*)\}/m)?.[1] ?? '';
-  const gap = Number(text.match(/top:\s*calc\(100% \+ (\d+)px\)/)?.[1]);
-  const border = Number(text.match(/border:\s*(\d+)px/)?.[1] ?? 0);
-  assert.ok(gap > 0, 'the text keeps its visual spacing below the trigger');
-  const bridge = css.match(/^\.info-tip-text::before \{([^}]*)\}/m)?.[1] ?? '';
-  assert.match(bridge, /content:\s*""/, 'expected a bridge over the gap');
-  assert.match(bridge, /position:\s*absolute/);
-  assert.match(bridge, /bottom:\s*100%/);
-  assert.match(bridge, /inset-inline:\s*0/);
-  assert.doesNotMatch(bridge, /pointer-events:\s*none/);
-  assert.ok(Number(bridge.match(/height:\s*(\d+)px/)?.[1]) >= gap + border, 'the bridge spans the gap and border');
+  assert.doesNotMatch(css, /\.info-tip\b|\.info-tip-text\b|\.info-tip-trigger\b/);
 });
 
 test('hover-opened count tooltip closes on Escape wherever focus is and drops its listener', async () => {
@@ -1212,18 +1224,72 @@ test('hover-opened count tooltip closes on Escape wherever focus is and drops it
   h.app.state.config = configuredDashboard();
   const dashboard = h.app.tabDashboard();
   await settle();
-  const trigger = dashboard.querySelector('.info-tip-trigger');
-  const tip = dashboard.querySelector(`#${trigger.getAttribute('aria-describedby')}`);
+  const trigger = dashboard.querySelector('.tooltip-trigger');
   assert.equal(h.documentListeners.has('keydown'), false, 'no listener while closed');
-  await fire(trigger.parentElement, 'mouseover');
-  assert.equal(tip.hidden, false);
+  await fire(trigger, 'mouseenter');
+  const tip = h.document.getElementById(trigger.getAttribute('aria-describedby'));
+  assert.ok(Boolean(tip));
   assert.notEqual(h.document.activeElement, trigger, 'focus stays elsewhere');
   await fire(h.document.body, 'keydown', { key: 'a' });
-  assert.equal(tip.hidden, false, 'other keys leave it open');
+  assert.equal(tip.isConnected, true, 'other keys leave it open');
   await fire(h.document.body, 'keydown', { key: 'Escape' });
-  assert.equal(tip.hidden, true, 'Escape dismisses hover-opened text');
-  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(h.document.querySelector('[role="tooltip"]'), null, 'Escape dismisses hover-opened text');
+  assert.equal(trigger.getAttribute('aria-describedby'), null);
   assert.equal(h.documentListeners.has('keydown'), false, 'closing removes the document listener');
+});
+
+test('toast notifications use Mantine Notifications with tone colors, persistent live region, modal focus safety, and autoClose timings', async () => {
+  const h = harness();
+  const liveRegion = h.document.querySelector('.mantine-Notifications-root[data-position="bottom-right"]');
+  assert.ok(liveRegion, 'persistent live region must be mounted before first toast');
+  assert.equal(liveRegion.getAttribute('role'), 'status');
+  assert.equal(liveRegion.getAttribute('aria-live'), 'polite');
+  assert.equal(liveRegion.getAttribute('aria-atomic'), 'true');
+  assert.equal(liveRegion.textContent.trim(), '', 'live region starts empty before first toast');
+  assert.equal(h.toast(), null);
+  const css = fs.readFileSync(new URL('../frontend/style.css', import.meta.url), 'utf8');
+  const controlsCss = fs.readFileSync(new URL('../frontend/controls.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /#toast\b/);
+  assert.doesNotMatch(controlsCss, /\.toast\b/);
+
+  h.app.toast('Saved settings', 'success');
+  await settle();
+  const ok = h.toast();
+  assert.ok(ok, 'Mantine notification renders');
+  assert.ok(liveRegion.contains(ok), 'notification renders inside the persistent live region');
+  assert.equal(ok.textContent, 'Saved settings');
+  assert.equal(ok.getAttribute('data-toast-kind'), 'success');
+  assert.equal(ok.style.getPropertyValue('--notification-color'), 'var(--good)');
+  assert.ok(ok.querySelector('.mantine-Notification-closeButton'), 'non-modal toast includes dismiss button');
+  assert.equal(h.timers.size, 1);
+  assert.equal([...h.timers.values()][0].delay, 2600);
+
+  // While a configuration editor modal is open, toasts stay announced via the persistent live region
+  // and omit the close button outside the modal focus trap.
+  h.app.state.config = configuredDashboard();
+  h.app.editCommand(null);
+  await settle();
+  h.app.toast('Write failed', 'error');
+  await settle();
+  const err = h.toast();
+  assert.ok(liveRegion.contains(err), 'modal error toast renders inside the persistent live region');
+  assert.equal(err.textContent, 'Write failed');
+  assert.equal(err.getAttribute('data-toast-kind'), 'error');
+  assert.equal(err.style.getPropertyValue('--notification-color'), 'var(--bad)');
+  assert.equal(err.querySelector('.mantine-Notification-closeButton'), null, 'modal error toast omits unreachable dismiss button outside focus trap');
+  assert.equal(h.timers.size, 1);
+  assert.equal([...h.timers.values()][0].delay, 5000);
+
+  h.app.toast('Heads up', 'info');
+  await settle();
+  const info = h.toast();
+  assert.equal(info.textContent, 'Heads up');
+  assert.equal(info.getAttribute('data-toast-kind'), 'info');
+  assert.equal(info.style.getPropertyValue('--notification-color'), 'var(--accent)');
+  assert.equal(h.timers.size, 1);
+  assert.equal([...h.timers.values()][0].delay, 2600);
+  await [...h.timers.values()][0].fn();
+  assert.equal(h.toast(), null, 'autoClose hides the notification');
 });
 
 const ANALYTICS_CONFIG = { settings: { prefix: '!', bot_name: '' }, rules: [{ rule_id: 'spam', name: 'Spam filter' }], commands: [], log_channels: [], badwords: [], enrollment_id: 'enroll-token' };
@@ -1265,11 +1331,13 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   assert.equal(header.querySelector('h2').textContent, 'Analytics');
   assert.match(header.querySelector('.page-header-detail').textContent, /First · last 30 days \(UTC\)/);
   // The explanation lives in the collapsible info tip, not a paragraph on the page.
-  const tip = header.querySelector('.info-tip-trigger');
+  const tip = header.querySelector('.tooltip-trigger');
   assert.equal(tip.getAttribute('aria-label'), 'About these trends');
-  assert.match(panel.querySelector('#analytics-help').textContent, /never added up/);
+  const tipBody = await openTooltip(tip);
+  assert.match(tipBody.textContent, /never added up/);
   // Unverified Members may be recovering on its own, so the tip defers to the Members page instead of demanding Reconcile.
-  assert.match(panel.querySelector('#analytics-help').textContent, /Open Members to see recovery progress, retry timing, and available controls/);
+  assert.match(tipBody.textContent, /Open Members to see recovery progress, retry timing, and available controls/);
+  await fire(tip, 'keydown', { key: 'Escape' });
   assert.equal([...panel.querySelectorAll('.dashboard-note strong')].some((n) => n.textContent === 'About these trends'), false);
   // Range selector: labelled group of pressed-state buttons.
   const range = panel.querySelector('[aria-label="Analytics date range"]');
@@ -2072,15 +2140,13 @@ test('Members uses saved identity, keeps large IDs exact and labels partial impo
   assert.match(textOf(panel), /Member list: partial/);
   assert.equal(memberCoverage(panel).querySelector('.badge').textContent, 'partial');
   // The explanation is reachable from the keyboard, not only by hovering the badge.
-  const trigger = memberCoverage(panel).querySelector('.info-tip-trigger');
+  const trigger = memberCoverage(panel).querySelector('.tooltip-trigger');
   assert.ok(trigger, 'expected an info button beside the partial badge');
   assert.equal(trigger.tagName, 'BUTTON');
   assert.notEqual(trigger.tabIndex, -1, 'keyboard focusable');
-  const tip = panel.querySelector(`#${trigger.getAttribute('aria-describedby')}`);
+  assert.equal(trigger.getAttribute('aria-describedby'), null);
+  const tip = await openTooltip(trigger);
   assert.equal(tip.textContent, 'Results stay partial until the import finishes. Older join or ban dates may be missing.');
-  assert.equal(tip.hidden, true);
-  await fire(trigger, 'focusin');
-  assert.equal(tip.hidden, false, 'focus shows the explanation');
   // Opening the explanation must not re-announce the status line.
   assert.equal(trigger.closest('[aria-live]')?.getAttribute('aria-live'), 'off');
   assert.match(textOf(panel), /Unknown/);
@@ -2823,7 +2889,9 @@ test('Members keeps a running import compact but visible outside Details', async
   assert.match(textOf(card).replace(textOf(details), ''), /Elapsed: 10 minutes · Remaining: Unknown/);
   assert.equal(details.contains(findNode(card, n => n.localName === 'button' && textOf(n) === 'Pause')), false);
   assert.match(textOf(memberCoverage(panel)), /^Member list: partial/);
-  assert.match(textOf(memberCoverage(panel).querySelector('[role="tooltip"]')), /^Results stay partial until the import finishes/);
+  const coverageTip = await openTooltip(memberCoverage(panel).querySelector('.tooltip-trigger'));
+  assert.match(textOf(coverageTip), /^Results stay partial until the import finishes/);
+  await fire(memberCoverage(panel).querySelector('.tooltip-trigger'), 'keydown', { key: 'Escape' });
   assert.match(textOf(details), /4,200 records saved in this run · approximately 10,000 members estimated/);
   details.open = true;
   await runMemberPoll(h);
@@ -3258,7 +3326,7 @@ test('failed refresh clears stale settings and exposes a retryable error', async
 });
 
 test('async actions block duplicate submissions and release after errors', async () => {
-  const { app, nodes } = harness();
+  const { app, toast } = harness();
   let reject;
   let calls = 0;
   const run = () => { calls++; return new Promise((_, fail) => { reject = fail; }); };
@@ -3270,7 +3338,7 @@ test('async actions block duplicate submissions and release after errors', async
   await pending;
   assert.equal(app.isBusy(), false);
   await settle();
-  assert.equal(nodes.get('#toast').textContent, 'save refused');
+  assert.equal(toast().textContent, 'save refused');
 });
 
 function settingsHarness() {
@@ -3378,7 +3446,7 @@ test('legacy role reads keep each card paired with its own revision', async () =
   await fire(accessInput, 'input');
   await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save access roles'), 'click');
   assert.equal(calls.find(c => c.method === 'PUT' && c.url.endsWith('/access-roles')).body.revision, 'revision-1');
-  assert.match(h.nodes.get('#toast').textContent, /tenant settings changed/);
+  assert.match(h.toast().textContent, /tenant settings changed/);
 });
 
 for (const [status, code] of [[503, 'unavailable'], [401, 'auth_lost'], [403, 'guild_access_denied'], [409, 'guild_enrollment_changed']]) {
@@ -3522,7 +3590,7 @@ for (const failRead of [false, true]) {
     if (failRead) {
       assert.equal(userField().value, oldUser);
       assert.equal(h.app.isDirty(), true);
-      assert.match(h.nodes.get('#toast').textContent, /current configuration unavailable/);
+      assert.match(h.toast().textContent, /current configuration unavailable/);
       assert.equal([...h.session.keys()].filter(k => k.includes(':save:')).length, 1);
       unavailable = false;
       await fire(save(), 'click');
@@ -3575,7 +3643,7 @@ for (const failRead of [false, true]) {
     if (failRead) {
       assert.equal(input.value, '2');
       assert.equal(h.app.isDirty(), true);
-      assert.match(h.nodes.get('#toast').textContent, /current roles unavailable/);
+      assert.match(h.toast().textContent, /current roles unavailable/);
       assert.equal([...h.session.keys()].filter(k => k.includes(':save:')).length, 1);
       unavailable = false;
       await fire(save, 'click');
@@ -3614,7 +3682,7 @@ test('queued log-channel receipts reconcile without a configuration refresh', as
   await h.app.reconcileQueuedLogChannel(pending);
   assert.equal(h.app.state.config.log_channels[0].effective, '222');
   assert.equal(h.app.state.config.log_channels[0].pending_action, null);
-  assert.equal(h.nodes.get('#toast').textContent, 'Log channel saved');
+  assert.equal(h.toast().textContent, 'Log channel saved');
 });
 
 test('targeted log-channel watcher spans the default action lifetime and dispatch timeout', () => {
@@ -3753,7 +3821,7 @@ test('failed queued clears restore the authoritative mapping', async () => {
   await h.app.reconcileQueuedLogChannel(pending);
   assert.equal(h.app.state.config.log_channels[0].effective, '111');
   assert.equal(h.app.state.config.log_channels[0].pending_action, null);
-  assert.match(h.nodes.get('#toast').textContent, /failed: invalid_channel/);
+  assert.match(h.toast().textContent, /failed: invalid_channel/);
 });
 
 test('failed queued sets preserve authoritative null mappings', async () => {
@@ -3855,7 +3923,7 @@ test('case-delete-role save rejects invalid IDs instead of clearing roles', asyn
   roleInput.value = 'moderators';
   await fire(saveRoles, 'click', {});
   assert.equal(calls.filter(c => c.method === 'PUT' && c.url.endsWith('/case-delete-roles')).length, 0);
-  assert.match(h.nodes.get('#toast').textContent, /digits, mentions, or channel URLs/);
+  assert.match(h.toast().textContent, /digits, mentions, or channel URLs/);
 });
 
 test('settings keep clear-to-inherit and empty nickname distinct', async () => {
@@ -4032,8 +4100,8 @@ test('a refused rule PUT retains the checkbox draft and never deletes an overrid
   await fire(h.save, 'click', {});
   assert.deepEqual(h.calls.map((c) => c.method), ['PUT']);
   assert.equal(h.modal.isConnected, true);
-  assert.match(h.nodes.get('#toast').textContent, /write refused/);
-  assertAccessible(h.nodes.get('#toast'));
+  assert.match(h.toast().textContent, /write refused/);
+  assertAccessible(h.toast());
   assert.equal(h.app.state.config.rules[0].effective.enabled, true);
   assert.equal(h.app.isBusy(), false);
   h.failures.put = false;
@@ -4052,7 +4120,7 @@ test('a successful global rule save acknowledges both atomic effects without a c
   assert.equal(h.app.state.config.rules[0].guild_override, null);
   assert.equal(h.app.state.config.rules[0].effective.enabled, false);
   assert.equal(h.modal.isConnected, false);
-  assert.equal(h.nodes.get('#toast').textContent, 'Rule saved');
+  assert.equal(h.toast().textContent, 'Rule saved');
 });
 
 test('a rule save without config_patch reloads authoritative configuration', async () => {
@@ -4064,7 +4132,7 @@ test('a rule save without config_patch reloads authoritative configuration', asy
   assert.equal(h.app.state.config.rules[0].guild_override.enabled, false);
   assert.equal(h.app.state.config.rules[0].effective.enabled, false);
   assert.equal(h.modal.isConnected, false);
-  assert.equal(h.nodes.get('#toast').textContent, 'Rule saved');
+  assert.equal(h.toast().textContent, 'Rule saved');
 });
 
 test('a guild-only rule save does not run global override cleanup', async () => {
@@ -4156,7 +4224,7 @@ test('configuration reload discards live template drafts for a replacement membe
   assert.equal(h.app.state.config.enrollment_id, 'replacement');
   assert.equal(h.app.isDirty(), false);
   assert.equal(h.document.querySelectorAll('textarea')[1].value, 'Saved leave');
-  assert.match(h.nodes.get('#toast').textContent, /Bot membership changed/);
+  assert.match(h.toast().textContent, /Bot membership changed/);
 });
 
 test('an async action cannot restore drafts into a replacement membership', async () => {
@@ -4262,8 +4330,8 @@ test('pending save preserves the draft and retry queries the result', async () =
   await fire(add(), 'click');
   assert.equal(h.document.querySelector('textarea').value, 'pending');
   assert.equal(h.app.isDirty(), true);
-  assert.match(h.nodes.get('#toast').textContent, /accepted and still pending/);
-  assert.doesNotMatch(h.nodes.get('#toast').textContent, /added|failed/i);
+  assert.match(h.toast().textContent, /accepted and still pending/);
+  assert.doesNotMatch(h.toast().textContent, /added|failed/i);
   assert.equal(h.session.size, 1);
   await fire(add(), 'click');
   assert.equal(h.app.state.config.badwords.length, 1);
@@ -4359,8 +4427,8 @@ test('lost action acknowledgment reuses request and membership across reload', a
   assert.equal(JSON.parse(calls[0].body).request_id, JSON.parse(calls[1].body).request_id);
   assert.equal(calls[1].headers['x-jmodguard-enrollment'],'membership');
   assert.equal(session.size,0);
-  assert.match(next.nodes.get('#toast').textContent,/queued/);
-  assert.doesNotMatch(next.nodes.get('#toast').textContent,/completed|Unbanned/);
+  assert.match(next.toast().textContent,/queued/);
+  assert.doesNotMatch(next.toast().textContent,/completed|Unbanned/);
 });
 
 test('saved action cannot move to replacement membership; clearing never submits', async () => {
@@ -4408,7 +4476,7 @@ test('actions refresh only on demand and cancellation includes membership', asyn
   const h=harness(async(url,opts)=>{calls.push({url,opts});return response(opts.method==='DELETE'?{ok:true}:[queuedAction()]);});
   h.app.state.config={enrollment_id:'membership'};
   h.app.tabActions();
-  await new Promise(resolve=>setImmediate(resolve));
+  await settle();
   assert.equal(calls.length,1);
   assert.equal(calls[0].opts.method,'POST');
   assert.equal(calls[0].opts.headers['x-jmodguard-enrollment'],'membership');
@@ -4444,7 +4512,7 @@ test('claimed and stuck log-channel actions expose recovery cancel', async () =>
   );
   h.app.state.config = { enrollment_id: 'membership' };
   h.app.tabActions();
-  await new Promise((resolve) => setImmediate(resolve));
+  await settle();
   const controls = h.elements.filter((n) => n.localName === 'button' && (n.getAttribute('aria-label') === 'Cancel' || n.getAttribute('aria-label') === 'Force cancel'));
   assert.deepEqual(controls.map((n) => n.getAttribute('aria-label')), ['Cancel', 'Force cancel', 'Force cancel']);
   await fire(controls[0], 'click', {});
@@ -5474,13 +5542,13 @@ const densityProbe = `(async () => {
   result.controls = Object.fromEntries(['btn', 'sm', 'xs', 'square', 'input', 'select', 'checkbox']
     .map((name, index) => [name, rect(probes.children[index])]));
   probes.remove();
-  const trigger = document.querySelector('.info-tip-trigger');
+  const trigger = document.querySelector('.tooltip-trigger');
   result.trigger = rect(trigger);
   trigger.focus();
   await frame();
   const style = getComputedStyle(trigger);
   const tip = document.getElementById(trigger.getAttribute('aria-describedby'));
-  Object.assign(result, { outline: style.outlineStyle + ' ' + style.outlineWidth, tipShown: !tip.hidden, tip: rect(tip), width: innerWidth });
+  Object.assign(result, { outline: style.outlineStyle + ' ' + style.outlineWidth, tipShown: Boolean(tip && !tip.hidden), tip: tip ? rect(tip) : { width: 0 }, width: innerWidth });
   return JSON.stringify(result);
 })()`;
 
@@ -6083,15 +6151,15 @@ const memberHelpProbe = `(async () => {
   // A reload reopens the saved tab, so Members may already show the explanation; the click
   // then remounts it. Wait for that render before looking, not at the page it replaces.
   await frame();
-  for (let i = 0; i < 200 && !document.querySelector('#member-coverage-help'); i++) await wait();
+  for (let i = 0; i < 200 && !document.querySelector('[aria-label="About partial results"]'); i++) await wait();
   await frame();
-  const trigger = document.querySelector('[aria-describedby="member-coverage-help"]');
-  const tip = document.getElementById('member-coverage-help');
+  const trigger = document.querySelector('[aria-label="About partial results"]');
   const before = document.documentElement.scrollWidth;
   trigger.focus();
   await frame();
+  const tip = document.getElementById(trigger.getAttribute('aria-describedby'));
   const { left, right } = tip.getBoundingClientRect();
-  return JSON.stringify({ shown: !tip.hidden, text: tip.textContent, left, right, viewport: document.documentElement.clientWidth,
+  return JSON.stringify({ shown: Boolean(tip && !tip.hidden), text: tip.textContent, left, right, viewport: document.documentElement.clientWidth,
     before, after: document.documentElement.scrollWidth, trigger: trigger.getBoundingClientRect().left });
 })()`;
 
@@ -6239,7 +6307,7 @@ test('image test UI rejects invalid thresholds before the API request', async ()
   const modal=await h.app.editRule({name:'Images',rule_id:'attachment_flood',effective:{enabled:true,params:{min_channels:1},actions:[]}});
   await fire(findNode(modal,n=>n.textContent === 'Save'), 'click', {});
   assert.equal(sent,0);
-  assert.match(h.nodes.get('#toast').textContent,/Channels must be/);
+  assert.match(h.toast().textContent,/Channels must be/);
 });
 
 
@@ -7402,7 +7470,7 @@ test('global rules take exception IDs without server name reads', async () => {
   roles.value = '111, oops'; await fire(roles, 'input');
   await fire(save, 'click');
   assert.equal(saved, undefined, 'an invalid leftover ID blocks the save');
-  assert.match(h.nodes.get('#toast').textContent, /Fix the ID fields/);
+  assert.match(h.toast().textContent, /Fix the ID fields/);
   roles.value = '111, <@&222>'; await fire(roles, 'input');
   await fire(save, 'click');
   assert.deepEqual(saved.whitelist_users, ['9007199254740997']);
@@ -7696,7 +7764,7 @@ test('server switcher falls back to the letter avatar when an icon fails to load
 
 test('failed copy-source load reports the error and leaves copy unavailable', async () => {
   let writes = 0;
-  const { app, elements, nodes } = harness(async (url, opts) => {
+  const { app, elements, toast } = harness(async (url, opts) => {
     if (url.endsWith('/copy')) writes++;
     throw new Error('Source unavailable');
   });
@@ -7705,12 +7773,12 @@ test('failed copy-source load reports the error and leaves copy unavailable', as
   app.tabSettings();
   const source = elements.find(n => n.localName === 'select' && Array.from(n.options).some(option => option.textContent === 'Select a source server'));
   await chooseOption(source, 'Second');
-  assert.match(nodes.get('#toast').textContent, /Source unavailable/);
+  assert.match(toast().textContent, /Source unavailable/);
   const copy = elements.find(n => n.localName === 'button' && n.textContent === 'Copy');
   assert.equal(copy.disabled, false);
   await fire(copy, 'click', {});
   assert.equal(writes, 0);
-  assert.match(nodes.get('#toast').textContent, /Select a source server/);
+  assert.match(toast().textContent, /Select a source server/);
 });
 
 function assertAccessible(node) {
@@ -7964,7 +8032,7 @@ test('built-in commands save per-server overrides within their permission floor 
   assert.ok(removal, 'reset sends a delete');
   assert.match(removal.url, /\/commands\/setname$/);
   assert.equal(removal.body.scope, 'guild');
-  assert.match(h.nodes.get('#toast').textContent, /Reset to default/);
+  assert.match(h.toast().textContent, /Reset to default/);
 
   // The global view cannot change built-ins: they are per server.
   h.app.state.guildId = '0';
@@ -8194,7 +8262,7 @@ test('saved edge values stay visible, and removing a step or typing a role ID ke
   assert.equal(event.selectedOptions[0].textContent, 'Choose an event…');
   assert.ok(labelled(step(2), 'Step 3 other emoji'), 'an empty emoji opens the Other box');
   await fire(commandSave(modal), 'click');
-  assert.match(h.nodes.get('#toast').textContent, /Step 2: choose a log event\./);
+  assert.match(h.toast().textContent, /Step 2: choose a log event\./);
   await chooseOption(event, 'Member join');
   await typeValue(labelled(step(2), 'Step 3 other emoji'), '🦊');
   // Remove the wait step; the steps after it keep their own values and names.
@@ -8221,17 +8289,17 @@ test('command form errors keep the editor open with accessible messages until fi
     await fire(commandSave(modal), 'click');
     assert.equal(writes.length, 0, value);
     assert.equal(modal.isConnected, true);
-    assert.match(h.nodes.get('#toast').textContent, message);
-    assertAccessible(h.nodes.get('#toast'));
+    assert.match(h.toast().textContent, message);
+    assertAccessible(h.toast());
   }
   await typeValue(labelled(modal, 'Cooldown'), '-1');
   await typeValue(length, '0');
   await fire(commandSave(modal), 'click');
-  assert.match(h.nodes.get('#toast').textContent, /Cooldown must be a whole number/);
+  assert.match(h.toast().textContent, /Cooldown must be a whole number/);
   await typeValue(labelled(modal, 'Cooldown'), '5');
   await fire(commandSave(modal), 'click');
   assert.equal(writes.length, 1);
-  assert.match(h.nodes.get('#toast').textContent, /command write refused/);
+  assert.match(h.toast().textContent, /command write refused/);
   assert.equal(length.value, '0', 'a refused save keeps the typed value');
   await fire(commandSave(modal), 'click');
   assert.equal(modal.isConnected, false);
@@ -8243,14 +8311,14 @@ test('command form errors keep the editor open with accessible messages until fi
   await typeValue(labelled(editor, 'Name'), 'roles');
   await chooseOption(editor.querySelector('.command-step select'), 'Add role');
   await fire(commandSave(editor), 'click');
-  assert.match(plan.h.nodes.get('#toast').textContent, /Step 1: choose a role\./);
+  assert.match(plan.h.toast().textContent, /Step 1: choose a role\./);
   await chooseOption(editor.querySelector('.command-step select'), 'Timeout');
   await typeValue(labelled(editor, 'Step 1 minutes'), '0');
   await fire(commandSave(editor), 'click');
-  assert.match(plan.h.nodes.get('#toast').textContent, /Step 1: timeout must be 1 to 40320 minutes\./);
+  assert.match(plan.h.toast().textContent, /Step 1: timeout must be 1 to 40320 minutes\./);
   await typeValue(labelled(editor, 'Name'), '');
   await fire(commandSave(editor), 'click');
-  assert.match(plan.h.nodes.get('#toast').textContent, /Name required/);
+  assert.match(plan.h.toast().textContent, /Name required/);
   assert.equal(plan.writes.length, 0);
 });
 
@@ -8847,7 +8915,7 @@ test('No links or media reports removed channels and uses the saved disabled sta
   assert.equal(h.nodes.get('.modal-overlay'), null);
   assert.equal(h.app.state.config.rules[0].effective.enabled, false);
   assert.deepEqual(Array.from(h.app.state.config.rules[0].effective.include_channels), []);
-  assert.equal(h.nodes.get('#toast').textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
+  assert.equal(h.toast().textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
 });
 
 for (const failure of [
@@ -9273,7 +9341,7 @@ for (const recovering of [false, true]) test(`role save with a pending initial r
     assert.equal(session.size, 0);
     assert.equal(input().value, '2');
     assert.equal(h.app.isDirty(), true);
-    assert.match(h.nodes.get('#toast').textContent, /roles.*load/i);
+    assert.match(h.toast().textContent, /roles.*load/i);
   }
   resolveInitialRead(response({ roles: [], case_delete_roles: ['1'], revision: originalRevision })); await settle();
   if (recovering) {
@@ -10316,7 +10384,8 @@ test('Community pages keep explanatory text short and move details into collapse
   h.app.state.config = ANALYTICS_CONFIG;
   const panel = h.app.tabAnalytics();
   await settle();
-  const lines = [...panel.querySelectorAll('#analytics-help .info-tip-line')].map((line) => line.textContent);
+  const tip = await openTooltip(panel.querySelector('.tooltip-trigger'));
+  const lines = [...tip.querySelectorAll('.tooltip-line')].map((line) => line.textContent);
   assert.ok(lines.length > 1, 'the tooltip is split into lines');
   for (const line of lines) assert.ok(line.split(/\s+/).length <= 20, line);
 });
@@ -12128,7 +12197,7 @@ test('Case view keeps a saved note as saved when the timeline refresh fails', as
   findNode(caseDialog(h), n => n.localName === 'textarea').value = 'Saved anyway.';
   await fire(findNode(caseDialog(h), n => n.localName === 'button' && n.textContent === 'Add note'), 'click', {});
   await settle();
-  assert.match(h.nodes.get('#toast').textContent, /Note added\. Reopen the case/);
+  assert.match(h.toast().textContent, /Note added\. Reopen the case/);
   assert.equal(findNode(caseDialog(h), n => n.localName === 'textarea').value, '');
 });
 
@@ -14226,9 +14295,11 @@ test('Database Usage shows size, limit share, next threshold, health and freshne
   const header = h.nodes.get('#content .page-header');
   assert.equal(header.querySelector('h2').textContent, 'Database Usage');
   assert.match(header.querySelector('.page-header-detail').textContent, /^Response just now · catalog available$/);
-  assert.deepEqual([...h.nodes.get('#usage-help').querySelectorAll('.info-tip-line')].map((line) => line.textContent).slice(0, 2),
+  const usageTip = await openTooltip(header.querySelector('.tooltip-trigger'));
+  assert.deepEqual([...usageTip.querySelectorAll('.tooltip-line')].map((line) => line.textContent).slice(0, 2),
     ['Each database has its own 1,000 MB limit.', 'Cleanup speeds up at 700 MB, snapshot capture pauses at 800 MB and growth stops at 900 MB.']);
-  assert.match(h.nodes.get('#usage-help').textContent, /Unknown sizes never count as free space/);
+  assert.match(usageTip.textContent, /Unknown sizes never count as free space/);
+  await fire(header.querySelector('.tooltip-trigger'), 'keydown', { key: 'Escape' });
   const [core, guild, unknown] = usageCards(h);
 
   assert.equal(core.querySelector('.du-title').textContent, 'Core database');
@@ -14500,7 +14571,9 @@ test('Platform analytics shows every metric together with changes, names, icons 
   assert.equal(page.querySelector('[role="group"][aria-label="Trend metric"]'), null);
   assert.equal(page.querySelector('.stat'), null);
   assert.doesNotMatch(textOf(page), /Fleet-wide moderation and membership trends|Per-server rows show guild IDs/);
-  assert.match(h.nodes.get('#platform-analytics-help').textContent, /previous period of the same length/);
+  const platformTip = await openTooltip(page.querySelector('.page-header .tooltip-trigger'));
+  assert.match(platformTip.textContent, /previous period of the same length/);
+  await fire(page.querySelector('.page-header .tooltip-trigger'), 'keydown', { key: 'Escape' });
   // One-line member note for partial totals.
   const status = h.nodes.get('#platform-members-status');
   assert.match(status.textContent, /^Member totals are partial\. Member totals cover 2 of 3 servers; the rest were unavailable\. 1 counted server has incomplete member-directory coverage\.$/);
@@ -16513,8 +16586,8 @@ test('fleet deletions never report completion or success for servers that did no
   await fire(input, 'input');
   await fire([...h.document.querySelectorAll('#content button')].find((n) => n.textContent === 'Record request'), 'click');
   await settle();
-  assert.match(h.nodes.get('#toast').textContent, /1 server\(s\) did not accept this step/);
-  assert.doesNotMatch(h.nodes.get('#toast').textContent, /Request recorded/);
+  assert.match(h.toast().textContent, /1 server\(s\) did not accept this step/);
+  assert.doesNotMatch(h.toast().textContent, /Request recorded/);
 });
 
 test('a partly finished fleet request confirms only previewed servers and keeps each stop reason', async () => {

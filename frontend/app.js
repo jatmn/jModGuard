@@ -27,7 +27,7 @@ import { noAutofill } from "./no-autofill.js";
 import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext, useId } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ActionIcon, Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
+import { ActionIcon, Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, Tooltip, UnstyledButton, notifications } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
@@ -40,7 +40,6 @@ const ui = createState({
   previewAvailability: "unchecked",
   contentRevision: 0,
   editor: null,
-  notification: null,
   activity: "idle",
   edits: "clean",
   copySource: null,
@@ -50,8 +49,6 @@ const ui = createState({
   pendingDrafts: null
 });
 const root = createRoot(document.getElementById("app"));
-
-let toastTimer;
 
 // The shared busy policy belongs to the application; React owns the controls.
 const DraftGroup = createContext(null);
@@ -1497,7 +1494,7 @@ function DatabaseUsage() {
       "Database Usage",
       snapshot ? `Response ${usageAge(snapshot.generated_at) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
       h(ActionButton, { id: "refresh-usage", size: "sm", onClick: () => { refresh(); } }, "Refresh"),
-      h(InfoTip, { id: "usage-help", label: "About database usage" }, USAGE_HELP),
+      helpTooltip("About database usage", USAGE_HELP),
     ),
     view.error &&
       h(
@@ -1871,7 +1868,7 @@ function PlatformAnalytics() {
         result.refresh();
         if (!legacy) directory.refresh();
       } }, "Refresh"),
-      h(InfoTip, { id: "platform-analytics-help", label: "About these figures" }, PLATFORM_HELP),
+      helpTooltip("About these figures", PLATFORM_HELP),
     ),
     historyError && h(Box, { component: "p", id: "platform-analytics-status", className: "alert alert-soft alert-warning", role: "status" },
       snapshot
@@ -2588,7 +2585,7 @@ function BotResources() {
       snapshot ? `Bot and API · ${rangeLabel} (UTC) · response ${formatDuration(Math.max(0, Date.now() - snapshot.generated_at_ms)) ?? "just now"} old` : "Bot and API",
       h(ResourceRangeSelector, { value: range, onChange: setRange }),
       h(ActionButton, { id: "refresh-resources", size: "sm", onClick: () => result.refresh() }, "Refresh"),
-      h(InfoTip, { id: "resources-help", label: "About these figures" }, RESOURCES_HELP),
+      helpTooltip("About these figures", RESOURCES_HELP),
     ),
     note,
     !snapshot && !result.error && h("p", { className: "muted", role: "status", "aria-busy": "true" }, "Loading Bot Resources…"),
@@ -2709,7 +2706,7 @@ function PolicyLinks() {
 }
 
 // Keep the workspace snapshot stable while only field values or baselines change.
-const WORKSPACE_FIELDS = ["view", "startupStatus", "previewAvailability", "contentRevision", "editor", "notification", "activity", "edits"];
+const WORKSPACE_FIELDS = ["view", "startupStatus", "previewAvailability", "contentRevision", "editor", "activity", "edits"];
 const WORKSPACE_STATE_FIELDS = ["me", "guilds", "guildId", "tab", "config"];
 let workspaceSnapshot;
 function selectWorkspace(snapshot) {
@@ -3155,7 +3152,6 @@ function Workspace({ appearance }) {
             ),
           ),
         ),
-    (!display.editor || display.view !== "main-view") && h(Notification),
     display.view === "main-view" &&
       h(
         Modal.Root,
@@ -3172,24 +3168,8 @@ function Workspace({ appearance }) {
         h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
         h(Modal.Content, {
           "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
-        }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(Notification)),
+        }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor),
       ),
-  );
-}
-function Notification() {
-  return h(
-    "div",
-    {
-      id: "toast",
-      role: "status",
-      "aria-live": "polite",
-      "aria-atomic": true,
-      className: `toast toast-end toast-bottom ${ui.getSnapshot().notification?.kind || ""}`,
-      hidden: !ui.getSnapshot().notification,
-    },
-    ui.getSnapshot().notification && h(Box, { component: "div",
-      className: `alert alert-soft ${ui.getSnapshot().notification.kind === "error" ? "alert-error" : ui.getSnapshot().notification.kind === "success" ? "alert-success" : ""}`,
-    }, ui.getSnapshot().notification.message),
   );
 }
 // Searches, filters, and controls with their own save or draft handling opt out.
@@ -3288,15 +3268,19 @@ function setStartupStatus(text) {
 function showPreviewUnavailable() {
   ui.set({ view: "startup-view", previewAvailability: "unavailable", startupStatus: "This preview is no longer signed in. Return to the owner dashboard and launch a new preview." });
 }
+const TOAST_COLORS = { success: "var(--good)", error: "var(--bad)", info: "var(--accent)" };
 function toast(message, kind = "info") {
-  ui.set({ notification: { message, kind } });
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(
-    () => {
-      ui.set({ notification: null });
-    },
-    kind === "error" ? 5000 : 2600,
-  );
+  const modalOpen = Boolean(ui.getSnapshot().editor);
+  notifications.clean();
+  notifications.show({
+    message,
+    color: TOAST_COLORS[kind] || TOAST_COLORS.info,
+    autoClose: kind === "error" ? 5000 : 2600,
+    withBorder: true,
+    withCloseButton: !modalOpen,
+    "data-toast-kind": kind,
+    closeButtonProps: { "aria-label": "Dismiss notification" },
+  });
 }
 function closeOverlay() {
   ui.set({ editor: null, edits: "clean" });
@@ -4792,60 +4776,25 @@ function pageHeader(title, detail, ...actions) {
   );
 }
 
-// Explanatory text behind a keyboard-focusable info button. The text is the
-// button's accessible description; it shows on hover or focus. The pointer can
-// move onto the text (it sits inside the hover area), and Escape hides it
-// wherever focus is, so hover-opened text is dismissible too (WCAG 1.4.13).
-// The text starts at the button, so a button partway along a line on a narrow
-// screen would push it past the edge; it shifts back inside before it paints.
-function InfoTip({ id, label, children }) {
-  const [open, setOpen] = useState(false);
-  const tipRef = useRef(null);
-  useLayoutEffect(() => {
-    const tip = tipRef.current;
-    if (!open || !tip) return;
-    tip.style.transform = "";
-    const { left, right, width } = tip.getBoundingClientRect();
-    if (!width) return;
-    const margin = 8;
-    const viewport = document.documentElement.clientWidth;
-    const shift = right > viewport - margin ? Math.max(viewport - margin - right, margin - left) : left < margin ? margin - left : 0;
-    if (shift) tip.style.transform = `translateX(${shift}px)`;
-  }, [open]);
-  useEffect(() => {
-    if (!open) return undefined;
-    const dismiss = (event) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("keydown", dismiss);
-    return () => document.removeEventListener("keydown", dismiss);
-  }, [open]);
+// Explanatory text behind a keyboard-focusable info button using Mantine Tooltip.
+// Hover, keyboard focus, pointer-over-content and Escape dismiss are handled by
+// Tooltip's shared WCAG 1.4.13 defaults in frontend/appearance.js.
+function helpTooltip(label, content) {
+  // An array is one short idea per line (#620).
+  const body = Array.isArray(content)
+    ? h(React.Fragment, null, ...content.map((line, index) => h("span", { key: index, className: "tooltip-line" }, line)))
+    : content;
   return h(
-    "span",
-    {
-      className: "info-tip",
-      onMouseEnter: () => setOpen(true),
-      onMouseLeave: () => setOpen(false),
-    },
+    Tooltip,
+    { label: body },
     h(
       UnstyledButton,
       {
         type: "button",
-        className: "info-tip-trigger",
+        className: "tooltip-trigger",
         "aria-label": label,
-        "aria-describedby": id,
-        "aria-expanded": open,
-        onFocus: () => setOpen(true),
-        onBlur: () => setOpen(false),
-        onClick: () => setOpen(true),
       },
       h("span", { "aria-hidden": "true" }, "ⓘ"),
-    ),
-    h(
-      "span",
-      { id, ref: tipRef, role: "tooltip", className: "info-tip-text", hidden: !open },
-      // An array is one short idea per line (#620).
-      Array.isArray(children) ? children.map((line, index) => h("span", { key: index, className: "info-tip-line" }, line)) : children,
     ),
   );
 }
@@ -5241,7 +5190,7 @@ function tabDashboard() {
         stat("Commands enabled", `${commandsOn} / ${commands.length}`, "commands-enabled"),
         stat("Log channels", chans, "log-channels"),
         stat(
-          ["Moderation records", h(InfoTip, { id: "moderation-counts-help", label: "About these counts" }, MODERATION_COUNTS_HELP)],
+          ["Moderation records", helpTooltip("About these counts", MODERATION_COUNTS_HELP)],
           count("events"),
           "moderation-records",
         ),
@@ -5459,7 +5408,7 @@ function tabAnalytics() {
       "Analytics",
       g ? `${g.name} · last ${rangeLabel} (UTC)` : `Last ${rangeLabel} (UTC)`,
       h(RangeSelector, { value: days, onChange: setDays }),
-      h(InfoTip, { id: "analytics-help", label: "About these trends" }, ANALYTICS_HELP),
+      helpTooltip("About these trends", ANALYTICS_HELP),
     ),
     failed
       ? h(
@@ -8731,7 +8680,7 @@ function CommandEditor({ record: c }) {
           "p",
           { className: "field-help" },
           "Sent after it runs. ",
-          h(InfoTip, { id: "command-reply-help", label: "Reply variables" }, [
+          helpTooltip("Reply variables", [
             "{target} {reason}: who it acted on and why.",
             "{user} {actor} {guild} {channel}: who ran it and where.",
             "{minutes} {duration} {count} {seconds}: the amounts used.",
@@ -10233,9 +10182,8 @@ function tabMembers() {
                 h(
                   "span",
                   { key: "help", "aria-live": "off" },
-                  h(
-                    InfoTip,
-                    { id: "member-coverage-help", label: "About partial results" },
+                  helpTooltip(
+                    "About partial results",
                     "Results stay partial until the import finishes. Older join or ban dates may be missing.",
                   ),
                 ),
@@ -12284,7 +12232,6 @@ function scopeSelect(
   );
 }
 function BanOptions({ action, onChange }) {
-  const id = React.useId();
   // An existing day count stays selectable until the editor closes.
   const [legacyDays] = useState(() => action.delete_days || 0);
   const selected = action.purge_last_hour ? "purge" : action.delete_days ? "legacy" : "ban";
@@ -12312,7 +12259,7 @@ function BanOptions({ action, onChange }) {
         legacyDays > 0 && h("option", { value: "legacy" }, `Delete ${legacyDays} day(s)`),
       ),
     ),
-    h(InfoTip, { id: `ban-help-${id}`, label: "About ban behavior" }, [
+    helpTooltip("About ban behavior", [
       "Keep messages: their earlier messages stay.",
       "Delete last hour: Discord removes their messages from the past hour, server-wide.",
       "Dry-run never bans or deletes.",
