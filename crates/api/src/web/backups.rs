@@ -181,6 +181,7 @@ pub struct BackupManager {
     maintenance_active: AtomicBool,
     size_cap_override: std::sync::Mutex<Option<u64>>,
     inner: std::sync::Mutex<ManagerInner>,
+    job_notify: tokio::sync::Notify,
 }
 
 impl Default for BackupManager {
@@ -201,6 +202,7 @@ impl Default for BackupManager {
             maintenance_active: AtomicBool::new(false),
             size_cap_override: std::sync::Mutex::new(None),
             inner: std::sync::Mutex::new(ManagerInner::default()),
+            job_notify: tokio::sync::Notify::new(),
         }
     }
 }
@@ -281,6 +283,30 @@ impl BackupManager {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = inner.jobs.get_mut(id) {
             update(job);
+        }
+        drop(inner);
+        self.job_notify.notify_waiters();
+    }
+
+    /// Wait without sleep polling until a background backup/restore job reaches
+    /// a terminal state (`succeeded` or `failed`).
+    pub async fn wait_for_job_finished(&self, id: &str) -> Option<BackupJobSnapshot> {
+        loop {
+            let notified = self.job_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .jobs
+                .get(id)
+                .cloned();
+            match current {
+                Some(job) if job.state != "running" => return Some(job),
+                None => return None,
+                Some(_) => notified.await,
+            }
         }
     }
 
@@ -1963,7 +1989,7 @@ mod tests {
         (status, headers, bytes)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn backup_routes_enforce_owner_origin_and_preview_denial() {
         let t = setup_test_api().await;
         let origin = "https://panel.example.test";
@@ -2065,7 +2091,7 @@ mod tests {
                 actor_id: 42,
                 guild_id: 10,
                 profile: crate::web::preview::PreviewProfile::Administrator,
-                expires: Instant::now() + Duration::from_secs(300),
+                expires: tokio::time::Instant::now().into_std() + Duration::from_secs(300),
             },
         );
         let (st, _, _) = send_req(
@@ -2124,28 +2150,27 @@ mod tests {
         let start_json: Value = serde_json::from_slice(&body).unwrap();
         let job_id = start_json["job"]["id"].as_str().unwrap().to_owned();
 
-        // Poll until succeeded.
-        let artifact_id = loop {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let (st, _, b) = send_req(
-                &t.router,
-                "POST",
-                &format!("/api/owner/backups/jobs/{job_id}"),
-                Some(&t.owner_cookie),
-                Some(origin),
-                None,
-                "",
-                Vec::new(),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK);
-            let j: Value = serde_json::from_slice(&b).unwrap();
-            let state = j["job"]["state"].as_str().unwrap();
-            if state == "succeeded" {
-                break j["job"]["artifact"]["id"].as_str().unwrap().to_owned();
-            }
-            assert_ne!(state, "failed", "export failed: {j}");
-        };
+        // Wait on job completion signal, then verify HTTP poll route returns succeeded.
+        let done_export = t.app.backups.wait_for_job_finished(&job_id).await.unwrap();
+        assert_eq!(
+            done_export.state, "succeeded",
+            "export failed: {done_export:?}"
+        );
+        let (st, _, b) = send_req(
+            &t.router,
+            "POST",
+            &format!("/api/owner/backups/jobs/{job_id}"),
+            Some(&t.owner_cookie),
+            Some(origin),
+            None,
+            "",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let j: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(j["job"]["state"], "succeeded");
+        let artifact_id = j["job"]["artifact"]["id"].as_str().unwrap().to_owned();
 
         // 2. Stream download & verify checksum header + uncacheable headers.
         let (st, headers, archive_bytes) = send_req(
@@ -2246,30 +2271,34 @@ mod tests {
         let apply_json: Value = serde_json::from_slice(&body).unwrap();
         let restore_job_id = apply_json["job"]["id"].as_str().unwrap().to_owned();
 
-        let pre_restore_id = loop {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let (st, _, b) = send_req(
-                &t.router,
-                "POST",
-                &format!("/api/owner/backups/jobs/{restore_job_id}"),
-                Some(&t.owner_cookie),
-                Some(origin),
-                None,
-                "",
-                Vec::new(),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK);
-            let j: Value = serde_json::from_slice(&b).unwrap();
-            let state = j["job"]["state"].as_str().unwrap();
-            if state == "succeeded" {
-                break j["job"]["pre_restore_artifact"]["id"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-            }
-            assert_ne!(state, "failed", "restore failed: {j}");
-        };
+        let done_restore = t
+            .app
+            .backups
+            .wait_for_job_finished(&restore_job_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            done_restore.state, "succeeded",
+            "restore failed: {done_restore:?}"
+        );
+        let (st, _, b) = send_req(
+            &t.router,
+            "POST",
+            &format!("/api/owner/backups/jobs/{restore_job_id}"),
+            Some(&t.owner_cookie),
+            Some(origin),
+            None,
+            "",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let j: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(j["job"]["state"], "succeeded");
+        let pre_restore_id = j["job"]["pre_restore_artifact"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         // Pre-restore backup is downloadable.
         let (st, _, pre_bytes) = send_req(

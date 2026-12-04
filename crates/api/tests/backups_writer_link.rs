@@ -9,7 +9,6 @@ use jmodguard::db::{self, SqlExecutor};
 use jmodguard_api::web::state::ApiState;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::Duration;
 use tower::ServiceExt;
 use tower_sessions::{MemoryStore, Session};
 
@@ -129,22 +128,26 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .as_str()
         .unwrap()
         .to_owned();
-    let art_id = loop {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let (_, b) = send(
-            &router,
-            &format!("/api/owner/backups/jobs/{job_id}"),
-            &owner_cookie,
-            "",
-            Vec::new(),
-        )
-        .await;
-        let j: Value = serde_json::from_slice(&b).unwrap();
-        if j["job"]["state"] == "succeeded" {
-            break j["job"]["artifact"]["id"].as_str().unwrap().to_owned();
-        }
-        assert_ne!(j["job"]["state"], "failed", "dual export failed: {j}");
-    };
+    let done_export = api_state
+        .backups
+        .wait_for_job_finished(&job_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        done_export.state, "succeeded",
+        "dual export failed: {done_export:?}"
+    );
+    let (_, b) = send(
+        &router,
+        &format!("/api/owner/backups/jobs/{job_id}"),
+        &owner_cookie,
+        "",
+        Vec::new(),
+    )
+    .await;
+    let j: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(j["job"]["state"], "succeeded");
+    let art_id = j["job"]["artifact"]["id"].as_str().unwrap().to_owned();
     assert!(
         !bot_state.activation.is_backup_paused(),
         "bot writes must resume after export"
@@ -201,25 +204,29 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
         .as_str()
         .unwrap()
         .to_owned();
-    let pre_id = loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let (_, b) = send(
-            &router,
-            &format!("/api/owner/backups/jobs/{rjob_id}"),
-            &owner_cookie,
-            "",
-            Vec::new(),
-        )
-        .await;
-        let j: Value = serde_json::from_slice(&b).unwrap();
-        if j["job"]["state"] == "succeeded" {
-            break j["job"]["pre_restore_artifact"]["id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-        }
-        assert_ne!(j["job"]["state"], "failed", "dual restore failed: {j}");
-    };
+    let done_restore = api_state
+        .backups
+        .wait_for_job_finished(&rjob_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        done_restore.state, "succeeded",
+        "dual restore failed: {done_restore:?}"
+    );
+    let (_, b) = send(
+        &router,
+        &format!("/api/owner/backups/jobs/{rjob_id}"),
+        &owner_cookie,
+        "",
+        Vec::new(),
+    )
+    .await;
+    let j: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(j["job"]["state"], "succeeded");
+    let pre_id = j["job"]["pre_restore_artifact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Bot resumed writes & API lifted maintenance & bot pre-restore backup streams through API!
     assert!(!bot_state.activation.is_backup_paused());
