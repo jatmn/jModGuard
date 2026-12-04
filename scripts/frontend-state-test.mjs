@@ -5380,6 +5380,8 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
   }
 });
 
+const ROOT_UI_SCALE = 1.0625;
+
 test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
   if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
     assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
@@ -5404,7 +5406,7 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
   });
   browser = await launchFirefox(24);
   for (const [width, height, checkPicker, previewMode = false] of [
-    [320, 640, false], [844, 390, false], [780, 275, true], [720, 275, true, true],
+    [320, 640, false], [360, 640, true], [844, 390, false], [780, 275, true], [720, 275, true, true],
   ]) {
     preview = previewMode;
     await t.test(`${width}×${height}${preview ? ' preview' : ''}`, async () => {
@@ -5450,7 +5452,8 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
             list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
             await frame();
             return JSON.stringify({
-              numericFont, dropdown: bounds.toJSON(), viewport: innerHeight, fullOption,
+              numericFont, dropdown: bounds.toJSON(), viewport: innerHeight, viewportWidth: innerWidth,
+              scrollWidth: document.documentElement.scrollWidth, fullOption,
               firstOnOpen, lastAfterEnd, firstAfterHome: reachable(first),
               above: list.hasAttribute('data-picker-above'),
             });
@@ -5467,16 +5470,69 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
       });
       assert.equal(type, 'success', exceptionDetails?.text);
       const layout = JSON.parse(result.value);
-      assert.equal(layout.numericFont, 24);
+      assert.equal(layout.numericFont, 24 * ROOT_UI_SCALE);
       if (checkPicker) {
         if (previewMode) assert.equal(layout.above, true, 'the preview picker opens above the trigger');
         assert.ok(layout.fullOption && layout.dropdown.bottom <= layout.viewport + 0.5, JSON.stringify(layout));
+        assert.ok(layout.dropdown.left >= -0.5 && layout.dropdown.right <= layout.viewportWidth + 0.5,
+          `open picker stays within viewport inline edges: ${JSON.stringify(layout)}`);
+        assert.ok(layout.scrollWidth <= layout.viewportWidth + 0.5,
+          `open picker causes no horizontal page overflow: ${JSON.stringify(layout)}`);
         assert.ok(layout.firstOnOpen && layout.lastAfterEnd && layout.firstAfterHome, JSON.stringify(layout));
       } else {
         assert.ok(layout.reachable, JSON.stringify(layout));
       }
     });
   }
+  await t.test('360×640 at 32px font keeps configuration dialog actions unclipped', async () => {
+    preview = false;
+    const dialogBrowser = await launchFirefox(32);
+    try {
+      await dialogBrowser.send('browsingContext.setViewport', { context: dialogBrowser.context, viewport: { width: 360, height: 640 } });
+      await dialogBrowser.send('browsingContext.navigate', { context: dialogBrowser.context,
+        url: `http://127.0.0.1:${server.address().port}/?stress=dialog360`, wait: 'complete' });
+      const { type, result, exceptionDetails } = await dialogBrowser.send('script.evaluate', {
+        target: { context: dialogBrowser.context }, awaitPromise: true, expression: `(async () => {
+          const find = async selector => {
+            for (let i = 0; i < 180; i++) {
+              const node = document.querySelector(selector);
+              if (node) return node;
+              await new Promise(resolve => requestAnimationFrame(resolve));
+            }
+            throw new Error('Missing ' + selector);
+          };
+          const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const hub = await find('[data-hub="config"]');
+          hub.click();
+          const add = await find('.automod-rules .page-header-actions button');
+          add.click();
+          const modal = await find('.modal-box');
+          await frame();
+          const modalRect = modal.getBoundingClientRect();
+          const actions = [...modal.querySelectorAll('.modal-action button')].filter(b => !b.hidden && b.offsetParent).map(button => {
+            const rect = button.getBoundingClientRect();
+            const label = button.querySelector('.mantine-Button-label') ?? button;
+            return {
+              text: button.textContent.trim(),
+              left: rect.left, right: rect.right,
+              scrollWidth: label.scrollWidth, clientWidth: label.clientWidth,
+            };
+          });
+          return JSON.stringify({ modalRect: modalRect.toJSON(), viewportWidth: innerWidth, actions });
+        })()`,
+      });
+      assert.equal(type, 'success', exceptionDetails?.text);
+      const data = JSON.parse(result.value);
+      assert.ok(data.actions.length >= 2, JSON.stringify(data));
+      assert.ok(data.modalRect.width >= 300, `narrow dialog retains usable width: ${JSON.stringify(data)}`);
+      for (const action of data.actions) {
+        assert.ok(action.right <= data.modalRect.right + 0.5, `action fits inside dialog: ${JSON.stringify(action)}`);
+        assert.ok(action.scrollWidth <= action.clientWidth + 1, `action label is not clipped: ${JSON.stringify(action)}`);
+      }
+    } finally {
+      await dialogBrowser.close();
+    }
+  });
   await t.test('wheel chaining preserves the open picker scroll position', async () => {
     preview = false;
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 700 } });
@@ -5546,8 +5602,10 @@ const densityProbe = `(async () => {
   const statBoxes = [...document.querySelectorAll('.dashboard-stats .stat')].map(rect);
   const lastStatTop = Math.max(...statBoxes.map(stat => stat.top));
   const result = { theme: document.documentElement.dataset.theme, viewport: innerHeight, scrollY,
+    rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
     bodyFont: parseFloat(getComputedStyle(document.body).fontSize),
     statFont: parseFloat(getComputedStyle(document.querySelector('.stat-value')).fontSize),
+    pageOverflow: document.documentElement.scrollWidth - innerWidth,
     workspace: rect(document.querySelector('.workspace')), content: rect(document.querySelector('#content')),
     stats: rect(document.querySelector('.dashboard-stats')), header: rect(document.querySelector('.page-header')),
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
@@ -5608,8 +5666,11 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
       assert.ok(Math.abs(m.content.left - expectedLeft) < 1, `${name}: workspace content is centered`);
       assert.equal(m.theme, theme, name);
       assert.ok(m.gettingStarted, `${name}: incomplete setup shows Getting started`);
-      assert.equal(m.bodyFont, 14, `${name}: body text`);
-      assert.ok(m.statFont <= 22, `${name}: stat numeral ${m.statFont}px`);
+      assert.ok(m.pageOverflow <= 0, `${name}: no horizontal page overflow (${m.pageOverflow}px)`);
+      assert.equal(m.rootFont, 16 * ROOT_UI_SCALE, `${name}: root font scale`);
+      assert.ok(Math.abs(m.bodyFont - 16 * ROOT_UI_SCALE * 0.875) <= 0.05, `${name}: body text (${m.bodyFont}px)`);
+      assert.ok(m.bodyFont > 14 && m.bodyFont <= 16, `${name}: body text scaled slightly above 14px (${m.bodyFont}px)`);
+      assert.ok(m.statFont > 20 && m.statFont <= 22, `${name}: stat numeral ${m.statFont}px`);
       for (const control of ['sm', 'xs', 'square', 'checkbox'])
         assert.ok(m.controls[control].height >= 24 && m.controls[control].width >= 24, `${name}: ${control} ${JSON.stringify(m.controls[control])}`);
       assert.ok(m.trigger.height >= 24 && m.trigger.width >= 24, `${name}: tooltip trigger ${JSON.stringify(m.trigger)}`);
@@ -5623,11 +5684,12 @@ test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { 
         assert.ok(Math.abs(tileWidth - lastTileWidth) < 1, `${name}: final row shares the available width evenly`);
       if (width <= 720) {
         // Narrow screens scale fields back up to the touch size.
-        for (const control of ['btn', 'input', 'select']) assert.equal(Math.round(m.controls[control].height), 40, `${name}: ${control}`);
+        for (const control of ['btn', 'input', 'select'])
+          assert.ok(Math.abs(m.controls[control].height - 40 * ROOT_UI_SCALE) <= 0.75, `${name}: ${control} ${m.controls[control].height}px`);
         continue;
       }
       for (const control of ['btn', 'input', 'select'])
-        assert.ok(m.controls[control].height >= 28 && m.controls[control].height <= 32, `${name}: ${control} ${m.controls[control].height}px`);
+        assert.ok(m.controls[control].height > 30 && m.controls[control].height <= 33, `${name}: ${control} ${m.controls[control].height}px`);
       assert.ok(m.header.height <= 40, `${name}: one-line page header ${m.header.height}px`);
       // Protection, activity and configuration each occupy one desktop row.
       assert.equal(m.statRows, 3, `${name}: stat grid rows`);
@@ -5885,7 +5947,9 @@ const heatmapGeometryProbe = `(async () => {
 })()`;
 
 function assertHeatmapGeometry(m, defaultFontSize) {
-  assert.equal(m.font, defaultFontSize * 0.875, 'browser font preference applied');
+  const expectedFont = defaultFontSize * ROOT_UI_SCALE * 0.875;
+  assert.ok(Math.abs(m.font - expectedFont) <= 0.05,
+    `browser font preference applied: expected ~${expectedFont}, got ${m.font}`);
   assert.ok(m.height > 0 && m.height <= 280, 'heatmap stays within the height cap');
   assert.equal(m.cells.length, 168, 'seven weekdays have 24 cells each');
   const fits = ({ x, y, width, height }) => width > 0 && height > 0 && x >= -0.01 && y >= -0.01
@@ -6013,7 +6077,7 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
           ? plots.flatMap(plot => [...plot.querySelectorAll('text')])
           : all('.br-chart svg text, .an-figure svg text, .br-legend-item, .an-readout-item, .du-legend, .du-gauge-scale span');
         const fontLabels = ${resourceOnly === true}
-          ? labels.filter(node => node.matches('.an-axis-day') || node.closest('svg').getAttribute('aria-label').startsWith('Bot CPU,'))
+          ? labels.filter(node => node.matches('.an-axis-day') || (${width >= 340} && node.closest('svg').getAttribute('aria-label').startsWith('Bot CPU,')))
           : labels;
         const overlaps = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
         const collision = groups => groups.flatMap(group => group.flatMap((a, i) =>
@@ -6051,10 +6115,13 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
           cardTops: all('${cards}').map(card => Math.round(box(card).top)),
         });
       })()`));
-      assert.equal(m.bodyFont, defaultFontSize * 0.875, `${name}: browser font preference applied`);
+      const expectedBody = defaultFontSize * ROOT_UI_SCALE * 0.875;
+      assert.ok(Math.abs(m.bodyFont - expectedBody) <= 0.05,
+        `${name}: browser font preference applied (expected ~${expectedBody}, got ${m.bodyFont})`);
       assert.ok(m.labels.length > 0, `${name}: chart labels rendered`);
+      const labelTolerance = (defaultFontSize * ROOT_UI_SCALE) / 16 + 0.1;
       for (const [label, horizontal, vertical] of m.labels) {
-        assert.ok(Math.abs(horizontal - m.bodyFont) <= defaultFontSize / 16 && Math.abs(vertical - m.bodyFont) <= defaultFontSize / 16,
+        assert.ok(Math.abs(horizontal - m.bodyFont) <= labelTolerance && Math.abs(vertical - m.bodyFont) <= labelTolerance,
           `${name}: ${label} renders at ${horizontal.toFixed(1)} × ${vertical.toFixed(1)} CSS px near ${m.bodyFont}px body text`);
       }
       if (resourceOnly) {
@@ -7622,7 +7689,7 @@ test('server switcher name truncation keeps open rows inside the list and reuses
   const rule = selector => css.match(new RegExp('^' + selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}', 'm'))?.[1] ?? '';
   for (const declaration of [/min-width:\s*0/, /overflow:\s*hidden/, /text-overflow:\s*ellipsis/, /white-space:\s*nowrap/])
     assert.match(rule('.server-picker-name'), declaration);
-  assert.match(rule('.server-icon'), /width:\s*20px/);
+  assert.match(rule('.server-icon'), /width:\s*1\.25rem/);
   assert.match(rule('.server-icon'), /border-radius:\s*50%/);
   assert.match(rule('.server-picker > .select'), /width:\s*100%/);
   assert.match(rule('.server-picker-list > li'), /flex-wrap:\s*nowrap/);

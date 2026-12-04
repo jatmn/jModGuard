@@ -151,7 +151,7 @@ trapping and restoration, Escape, and outside dismissal. Workspace editors
 use explicit native label associations and native browser input and select
 behavior within Mantine components.
 
-The sidebar **Your server** switcher uses a first-party listbox to display a 20px
+The sidebar **Your server** switcher uses a first-party listbox to display a 1.25rem (~21px)
 Discord CDN icon or letter avatar for each server. Long names truncate with
 the full name available as a tooltip. Arrow keys, Home and End move the active
 option. Enter or Space selects it. Escape returns focus to the trigger. Tab or
@@ -160,11 +160,14 @@ Selecting another server checks for unsaved changes and reloads its
 configuration. Rule editor member search displays matches in a short list of
 buttons, and role and channel pickers use native selects.
 
-Both themes share one desktop scale with 14px body text, 30px default controls,
-24px compact controls, 16px card padding, 12px section gaps and 20px stat numerals.
-`--target-min` keeps icon buttons and info tooltip triggers at least 24px, and
-controls share a visible focus ring. On narrow or touch screens, default fields
-grow to 40px.
+Both themes share one root-scaled desktop scale (`html { font-size: 106.25%; }`,
+scaling proportionally with browser default font size and zoom) with ~15px
+(`.875rem`) body text, ~32px (`1.875rem`) default controls, ~25.5px (`1.5rem`)
+compact controls, 17px (`1rem`) card padding, ~13px (`.75rem`) section gaps and
+~21px (`1.25rem`) stat numerals at a 16px browser default. `--target-min` keeps
+icon buttons and info tooltip triggers at least 24px, and controls share a
+visible focus ring. On narrow or touch screens, default fields grow to `2.5rem`
+(~42.5px at default browser text size).
 Workspace tabs open with a single header line instead of hero cards; status
 panels for loading, server discovery and configuration errors keep a compact
 hero. The Dashboard
