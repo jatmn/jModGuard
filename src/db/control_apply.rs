@@ -481,6 +481,41 @@ pub enum ControlOp {
         id: String,
         error: String,
     },
+    /// Owner-only database backup and restore coordination operations.
+    RecordBackupAudit {
+        entry: BackupAuditInsert,
+    },
+    BackupPauseWrites {
+        for_restore: bool,
+    },
+    BackupResumeWrites {
+        reload_after_restore: bool,
+    },
+    BackupStageBegin {
+        session_id: String,
+        total_bytes: u64,
+    },
+    BackupStageChunk {
+        session_id: String,
+        offset: u64,
+        data_b64: String,
+    },
+    BackupStageAbort {
+        session_id: String,
+    },
+    BackupStageApply {
+        session_id: String,
+        password_b64: Option<String>,
+        actor_user_id: i64,
+    },
+    BackupStagePoll {
+        job_id: String,
+    },
+    BackupStageReadArtifact {
+        artifact_id: String,
+        offset: u64,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -626,6 +661,15 @@ pub fn control_actor_need(op: &ControlOp) -> ControlActorNeed {
         | ControlOp::JoinUpgrade { .. }
         | ControlOp::AcknowledgeUpgrade { .. }
         | ControlOp::RecordUpgradeError { .. } => ControlActorNeed::Process,
+        ControlOp::RecordBackupAudit { .. }
+        | ControlOp::BackupPauseWrites { .. }
+        | ControlOp::BackupResumeWrites { .. }
+        | ControlOp::BackupStageBegin { .. }
+        | ControlOp::BackupStageChunk { .. }
+        | ControlOp::BackupStageAbort { .. }
+        | ControlOp::BackupStageApply { .. }
+        | ControlOp::BackupStagePoll { .. }
+        | ControlOp::BackupStageReadArtifact { .. } => ControlActorNeed::Owner,
     }
 }
 
@@ -1795,6 +1839,23 @@ async fn apply_control_inner(
                 .abort_upgrade(&id)
                 .await?;
             saved_null()
+        }
+        ControlOp::RecordBackupAudit { entry } => {
+            let id = record_backup_audit(db, entry).await?;
+            Ok(ControlReply::Saved {
+                body: serde_json::json!({ "id": id }),
+            })
+        }
+        // Bot-coordinated backup pause/restore operations are handled by the bot control server.
+        ControlOp::BackupPauseWrites { .. }
+        | ControlOp::BackupResumeWrites { .. }
+        | ControlOp::BackupStageBegin { .. }
+        | ControlOp::BackupStageChunk { .. }
+        | ControlOp::BackupStageAbort { .. }
+        | ControlOp::BackupStageApply { .. }
+        | ControlOp::BackupStagePoll { .. }
+        | ControlOp::BackupStageReadArtifact { .. } => {
+            anyhow::bail!("backup control operation requires the bot writer process")
         }
         // The bot launcher applies these under its own fence. The bot process
         // is stopped for part of a paired upgrade, so it never takes them.

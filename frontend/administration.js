@@ -7,13 +7,14 @@ import { noAutofill } from "./no-autofill.js";
    authoritative. */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Badge, Box, Button, NativeSelect, Paper, TextInput } from "../tools/webui/mantine.js";
+import { Badge, Box, Button, Checkbox, NativeSelect, Paper, Table, TextInput } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Access, snapshot freshness and mutation activity are independent dimensions.
 /** @typedef {"checking" | "allowed" | "denied"} OwnerAccess */
 /** @typedef {"fresh" | "stale"} SnapshotFreshness */
 const ui = createState({
+  section: "updates",
   snapshot: null,
   status: { message: "Checking your access and release state…", tone: "neutral" },
   activity: "idle",
@@ -21,7 +22,12 @@ const ui = createState({
   access: "checking",
   signIn: "optional",
   actionMessage: "",
-  policyRevision: 0
+  policyRevision: 0,
+  backups: null,
+  backupStatus: { message: "", tone: "neutral" },
+  backupBusy: false,
+  backupPreview: null,
+  backupUnlockId: null,
 });
 const root = createRoot(document.getElementById("content"));
 
@@ -29,8 +35,416 @@ let refreshFlight = { kind: "idle" };
 
 let rateLimitUntil = 0;
 let refreshTimer;
+let backupPollTimer;
 
 function notice(message, tone = "neutral") { ui.set({ status: { message, tone } }); }
+function backupNotice(message, tone = "neutral") { ui.set({ backupStatus: { message, tone } }); }
+
+function formatBytes(bytes) {
+  if (bytes == null || !Number.isFinite(bytes)) return "unknown";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function shortChecksum(hash) {
+  if (!hash) return "—";
+  return hash.length > 16 ? `${hash.slice(0, 12)}…` : hash;
+}
+
+async function refreshBackups() {
+  try {
+    const data = await request("/api/owner/backups", {});
+    ui.set({ backups: data });
+    if (data.active_job && data.active_job.state === "running") {
+      backupNotice(data.active_job.message || "Backup operation in progress…", "warn");
+      scheduleBackupPoll(data.active_job.id);
+    }
+    return data;
+  } catch (error) {
+    backupNotice(`Backups could not be loaded: ${error.message}`, "bad");
+    return null;
+  }
+}
+
+function scheduleBackupPoll(jobId) {
+  clearTimeout(backupPollTimer);
+  backupPollTimer = setTimeout(async () => {
+    try {
+      const res = await request(`/api/owner/backups/jobs/${encodeURIComponent(jobId)}`, {});
+      const job = res.job;
+      if (!job) return;
+      if (job.state === "running") {
+        backupNotice(job.message || `Running (${job.phase})…`, "warn");
+        scheduleBackupPoll(jobId);
+      } else {
+        ui.set({ backupBusy: false });
+        if (job.state === "succeeded") {
+          backupNotice(job.message || "Backup operation completed.", "good");
+        } else {
+          backupNotice(job.error || job.message || "Backup operation failed.", "bad");
+        }
+        await refreshBackups();
+      }
+    } catch (error) {
+      ui.set({ backupBusy: false });
+      backupNotice(`Backup job status check failed: ${error.message}`, "bad");
+    }
+  }, 500);
+}
+
+function downloadBackupArtifact(artifact) {
+  // Submit a native POST form so the browser sends Cookie + Origin headers and
+  // streams multi-GB Content-Disposition: attachment responses directly to disk
+  // without buffering the archive into JS Blob/ArrayBuffer memory.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = apiBase() + `/api/owner/backups/${encodeURIComponent(artifact.id)}/download`;
+  form.style.display = "none";
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+  backupNotice(`Download started for ${artifact.filename}.`, "good");
+}
+
+async function uploadBackupForPreview(file) {
+  const headers = { "Content-Type": "application/octet-stream" };
+  if (previewToken) headers["x-jmodguard-preview"] = previewToken;
+  const response = await fetch(apiBase() + "/api/owner/backups/restore/preview", {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    headers,
+    body: file,
+  });
+  const value = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(value.error || `Upload failed (${response.status})`);
+  return value;
+}
+
+function BackupsSection({ display }) {
+  const [includeEvidence, setIncludeEvidence] = useState(true);
+  const [exportPassword, setExportPassword] = useState("");
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+
+  const data = display.backups;
+  const busy = display.backupBusy || Boolean(data?.active_job && data.active_job.state === "running");
+  const preview = display.backupPreview;
+  const unlockId = display.backupUnlockId;
+
+  async function onCreateBackup() {
+    if (busy) return;
+    ui.set({ backupBusy: true });
+    const password = exportPassword;
+    setExportPassword("");
+    backupNotice("Starting backup export…");
+    try {
+      const payload = { include_evidence: includeEvidence };
+      if (password) payload.password = password;
+      const res = await request("/api/owner/backups/export", payload);
+      if (res.job?.id) {
+        backupNotice(res.job.message || "Backup export running…", "warn");
+        scheduleBackupPoll(res.job.id);
+      } else {
+        ui.set({ backupBusy: false });
+        await refreshBackups();
+      }
+    } catch (error) {
+      ui.set({ backupBusy: false });
+      backupNotice(`Backup export failed: ${error.message}`, "bad");
+    }
+  }
+
+  async function onUploadPreview() {
+    if (busy || !selectedFile) return;
+    ui.set({ backupBusy: true, backupPreview: null, backupUnlockId: null });
+    setConfirmation("");
+    backupNotice("Uploading and validating backup archive…");
+    try {
+      const res = await uploadBackupForPreview(selectedFile);
+      if (res.needs_password) {
+        ui.set({ backupUnlockId: res.preview_id, backupBusy: false });
+        backupNotice("This backup archive is encrypted. Enter the archive password to validate and preview it.", "warn");
+      } else {
+        ui.set({ backupPreview: { preview_id: res.preview_id, ...res.preview }, backupBusy: false });
+        backupNotice(res.preview?.compatible
+          ? "Backup validated. Review the dry-run preview and warnings before confirming restore."
+          : `Backup refused: ${res.preview?.refusal_reason || "incompatible archive"}`,
+        res.preview?.compatible ? "good" : "bad");
+        await refreshBackups();
+      }
+    } catch (error) {
+      ui.set({ backupBusy: false });
+      backupNotice(`Preview failed: ${error.message}`, "bad");
+    }
+  }
+
+  async function onUnlockPreview() {
+    if (busy || !unlockId || !unlockPassword) return;
+    const password = unlockPassword;
+    setUnlockPassword("");
+    ui.set({ backupBusy: true });
+    backupNotice("Decrypting and validating backup archive…");
+    try {
+      const res = await request("/api/owner/backups/restore/unlock", { preview_id: unlockId, password });
+      ui.set({ backupUnlockId: null, backupPreview: { preview_id: res.preview_id, ...res.preview }, backupBusy: false });
+      backupNotice(res.preview?.compatible
+        ? "Encrypted backup unlocked and validated. Review the dry-run preview before confirming restore."
+        : `Backup refused: ${res.preview?.refusal_reason || "incompatible archive"}`,
+      res.preview?.compatible ? "good" : "bad");
+      await refreshBackups();
+    } catch (error) {
+      ui.set({ backupBusy: false });
+      backupNotice(`Unlock failed: ${error.message}`, "bad");
+    }
+  }
+
+  async function onCancelPreview() {
+    const id = preview?.preview_id || unlockId;
+    if (!id) return;
+    setConfirmation("");
+    setUnlockPassword("");
+    ui.set({ backupPreview: null, backupUnlockId: null });
+    try {
+      await request("/api/owner/backups/restore/cancel", { preview_id: id });
+      backupNotice("Restore preview cancelled.", "neutral");
+      await refreshBackups();
+    } catch (error) {
+      backupNotice(`Cancel failed: ${error.message}`, "bad");
+    }
+  }
+
+  async function onApplyRestore() {
+    if (busy || !preview?.compatible || confirmation.trim() !== preview.confirmation_phrase) return;
+    ui.set({ backupBusy: true });
+    const phrase = confirmation.trim();
+    const id = preview.preview_id;
+    setConfirmation("");
+    backupNotice("Entering maintenance window and starting restore…", "warn");
+    try {
+      const res = await request("/api/owner/backups/restore/apply", { preview_id: id, confirmation: phrase });
+      ui.set({ backupPreview: null });
+      if (res.job?.id) {
+        backupNotice(res.job.message || "Restore running in maintenance mode…", "warn");
+        scheduleBackupPoll(res.job.id);
+      } else {
+        ui.set({ backupBusy: false });
+        await refreshBackups();
+      }
+    } catch (error) {
+      ui.set({ backupBusy: false });
+      backupNotice(`Restore could not start: ${error.message}`, "bad");
+    }
+  }
+
+  const deployment = data?.deployment;
+  const artifacts = data?.artifacts || [];
+  const audit = data?.audit || [];
+  const confirmReady = Boolean(preview?.compatible && confirmation.trim() === preview.confirmation_phrase && !busy);
+
+  return h("div", { id: "backups", className: "administration-backups" },
+    display.backupStatus.message && h(Box, {
+      component: "p",
+      id: "backup-status",
+      className: `alert administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.backupStatus.tone]}`,
+      role: "status",
+      "aria-live": "polite",
+    }, display.backupStatus.message),
+
+    h(Paper, { component: "section", id: "backup-export-card", withBorder: true, className: "sf-card administration-card" },
+      h("div", { className: "sf-card-body" },
+        h("div", { className: "administration-card-heading" },
+          h("div", null,
+            h("h2", { className: "sf-card-title" }, "Create & download backup"),
+            h("p", { className: "muted" }, "Exports a complete logical backup of core, every configured guild store, and private evidence (by default). Secrets and database tokens are never packed into the archive.")),
+          deployment && badge(deployment.remote_database ? "Remote libSQL" : "Local SQLite", "neutral", "update")),
+        deployment && h("div", { className: "administration-info" },
+          h("p", { className: "administration-detail" }, h("strong", null, "Core schema: "), h("span", null, `${deployment.core_schema_family} v${deployment.core_schema_version}`)),
+          h("p", { className: "administration-detail" }, h("strong", null, "Guild stores: "), h("span", null, `${deployment.configured_stores.length} configured (${deployment.guild_schema_family} v${deployment.guild_schema_version})`)),
+          h("p", { className: "administration-detail" }, h("strong", null, "Evidence backend: "), h("span", null, deployment.evidence_backend)),
+          h("p", { className: "administration-detail" }, h("strong", null, "Archive size cap: "), h("span", null, formatBytes(deployment.size_cap_bytes)))),
+        h(Checkbox, {
+          id: "backup-include-evidence",
+          label: "Include private evidence objects (recommended — required for a complete restore)",
+          checked: includeEvidence,
+          disabled: busy,
+          onChange: event => setIncludeEvidence(event.target.checked),
+        }),
+        h("label", { className: "fieldset field" },
+          h("span", { className: "fieldset-legend" }, "Optional archive password (off by default)"),
+          h(TextInput, noAutofill({
+            id: "backup-export-password",
+            type: "password",
+            size: "sm",
+            placeholder: "Leave blank for an unencrypted archive",
+            value: exportPassword,
+            disabled: busy,
+            onChange: event => setExportPassword(event.target.value),
+          }))),
+        h("div", { className: "sf-card-actions administration-actions" },
+          h(Button, {
+            id: "backup-create-btn",
+            type: "button",
+            size: "xs",
+            disabled: busy,
+            onClick: onCreateBackup,
+          }, busy ? "Working…" : "Create backup")),
+        h("div", { id: "backup-artifacts" },
+          h("h3", { className: "backup-subheading" }, "Available backups & pre-restore snapshots"),
+          artifacts.length === 0
+            ? h("p", { className: "muted" }, "No backups have been created during this API session yet.")
+            : h(Table, { className: "backup-table" },
+                h("thead", null, h("tr", null,
+                  h("th", null, "Type"),
+                  h("th", null, "Created"),
+                  h("th", null, "Size"),
+                  h("th", null, "SHA-256"),
+                  h("th", null, "Action"))),
+                h("tbody", null, artifacts.map(art => h("tr", { key: art.id },
+                  h("td", null, art.kind === "pre_restore" ? "Pre-restore snapshot" : "Manual export", art.encrypted ? " (encrypted)" : ""),
+                  h("td", null, age(art.created_at_unix)),
+                  h("td", null, formatBytes(art.archive_bytes)),
+                  h("td", null, h("code", null, shortChecksum(art.archive_sha256))),
+                  h("td", null, h(Button, {
+                    type: "button",
+                    size: "sm", variant: "default",
+                    "data-download-id": art.id,
+                    onClick: () => {
+                      try { downloadBackupArtifact(art); } catch (err) { backupNotice(`Download failed: ${err.message}`, "bad"); }
+                    },
+                  }, "Download"))))))))),
+
+    h(Paper, { component: "section", id: "backup-restore-card", withBorder: true, className: "sf-card administration-card" },
+      h("div", { className: "sf-card-body" },
+        h("div", { className: "administration-card-heading" },
+          h("div", null,
+            h("h2", { className: "sf-card-title" }, "Restore from backup"),
+            h("p", { className: "muted" }, "Validates integrity and schema compatibility, shows a dry-run preview, requires typed confirmation, creates an automatic downloadable pre-restore backup, and pauses writes during apply.")),
+          badge("Replaces every hosted server", "warn", "attention")),
+        h("p", { className: "alert alert-warning administration-notice" },
+          "Instance-wide restore replaces EVERY hosted Discord server on this deployment, not just one. Credentials and tokens stay in your deployment configuration."),
+        h("label", { className: "fieldset field" },
+          h("span", { className: "fieldset-legend" }, "Backup archive (.jmgbak)"),
+          h("input", {
+            id: "backup-restore-file",
+            type: "file",
+            accept: ".jmgbak,application/octet-stream",
+            disabled: busy,
+            onChange: event => setSelectedFile(event.target.files?.[0] || null),
+          })),
+        h("div", { className: "sf-card-actions administration-actions" },
+          h(Button, {
+            id: "backup-preview-btn",
+            type: "button",
+            size: "xs",
+            variant: "default",
+            disabled: busy || !selectedFile,
+            onClick: onUploadPreview,
+          }, "Upload & preview restore")),
+
+        unlockId && h("div", { id: "backup-unlock-panel", className: "backup-subpanel" },
+          h("h3", { className: "backup-subheading" }, "Unlock encrypted backup"),
+          h("label", { className: "fieldset field" },
+            h("span", { className: "fieldset-legend" }, "Archive password"),
+            h(TextInput, noAutofill({
+              id: "backup-unlock-password",
+              type: "password",
+              size: "sm",
+              value: unlockPassword,
+              disabled: busy,
+              onChange: event => setUnlockPassword(event.target.value),
+            }))),
+          h("div", { className: "sf-card-actions administration-actions" },
+            h(Button, { id: "backup-unlock-btn", type: "button", size: "xs", disabled: busy || !unlockPassword, onClick: onUnlockPreview }, "Unlock & preview"),
+            h(Button, { id: "backup-cancel-unlock-btn", type: "button", size: "sm", variant: "default", disabled: busy, onClick: onCancelPreview }, "Cancel"))),
+
+        preview && h("div", { id: "backup-preview-panel", className: "backup-subpanel" },
+          h("div", { className: "administration-card-heading" },
+            h("h3", { className: "backup-subheading" }, "Dry-run restore preview"),
+            badge(preview.compatible ? "Compatible" : "Incompatible — refused", preview.compatible ? "good" : "bad", preview.compatible ? "approve" : "attention")),
+          !preview.compatible && h("p", { id: "backup-refusal-reason", className: "alert alert-error administration-notice" }, preview.refusal_reason),
+          h("div", { className: "administration-info" },
+            h("p", { className: "administration-detail" }, h("strong", null, "Archive SHA-256: "), h("span", null, preview.archive_sha256)),
+            h("p", { className: "administration-detail" }, h("strong", null, "Archive release / size: "), h("span", null, `v${preview.release_version} · ${formatBytes(preview.archive_bytes)}`))),
+          h(Table, { className: "backup-table" },
+            h("thead", null, h("tr", null,
+              h("th", null, "Dataset"),
+              h("th", null, "Archive schema"),
+              h("th", null, "Live schema"),
+              h("th", null, "Archive rows / objects"),
+              h("th", null, "Live rows"))),
+            h("tbody", null,
+              h("tr", null,
+                h("td", null, "Core database"),
+                h("td", null, `${preview.core.archive_family} v${preview.core.archive_version}${preview.core.will_migrate ? " (will migrate)" : ""}`),
+                h("td", null, `v${preview.core.live_version}`),
+                h("td", null, String(preview.core.archive_rows)),
+                h("td", null, String(preview.core.live_rows))),
+              ...(preview.guild_stores || []).map(store => h("tr", { key: store.store_id },
+                h("td", null, `Guild store ${store.store_id.slice(0, 8)}…`),
+                h("td", null, `${store.archive_family} v${store.archive_version}${store.will_migrate ? " (will migrate)" : ""}`),
+                h("td", null, store.live_version != null ? `v${store.live_version}` : "unmatched"),
+                h("td", null, String(store.archive_rows)),
+                h("td", null, store.live_rows != null ? String(store.live_rows) : "—"))),
+              h("tr", null,
+                h("td", null, "Private evidence"),
+                h("td", null, preview.evidence.included ? "Included" : "Not included"),
+                h("td", null, preview.evidence.live_backend),
+                h("td", null, `${preview.evidence.object_count} (${formatBytes(preview.evidence.total_bytes)})`),
+                h("td", null, "—")))),
+          h("ul", { className: "backup-warnings" }, (preview.warnings || []).map((w, idx) => h("li", { key: idx }, w))),
+          preview.compatible && h("div", { className: "backup-confirm-box" },
+            h("p", null, "To confirm this destructive instance-wide restore, type ", h("code", { id: "backup-confirm-phrase" }, preview.confirmation_phrase), " below:"),
+            h(TextInput, noAutofill({
+              id: "backup-confirm-input",
+              "aria-label": "Restore confirmation phrase",
+              size: "sm",
+              placeholder: preview.confirmation_phrase,
+              value: confirmation,
+              disabled: busy,
+              onChange: event => setConfirmation(event.target.value),
+            }))),
+          h("div", { className: "sf-card-actions administration-actions" },
+            preview.compatible && h(Button, {
+              id: "backup-apply-btn",
+              type: "button",
+              size: "xs",
+              color: "red",
+              disabled: !confirmReady,
+              onClick: onApplyRestore,
+            }, "Apply restore"),
+            h(Button, {
+              id: "backup-cancel-preview-btn",
+              type: "button",
+              size: "sm", variant: "default",
+              disabled: busy,
+              onClick: onCancelPreview,
+            }, "Cancel preview"))))),
+
+    h(Paper, { component: "section", id: "backup-audit-card", withBorder: true, className: "sf-card administration-card" },
+      h("div", { className: "sf-card-body" },
+        h("h2", { className: "sf-card-title" }, "Backup & restore audit log"),
+        audit.length === 0
+          ? h("p", { className: "muted" }, "No backup or restore activity has been recorded yet.")
+          : h(Table, { id: "backup-audit-table", className: "backup-table" },
+              h("thead", null, h("tr", null,
+                h("th", null, "When"),
+                h("th", null, "Actor"),
+                h("th", null, "Action"),
+                h("th", null, "Outcome"),
+                h("th", null, "Checksum"),
+                h("th", null, "Detail"))),
+              h("tbody", { id: "backup-audit-rows" }, audit.map(entry => h("tr", { key: entry.id },
+                h("td", null, age(entry.created_at)),
+                h("td", null, String(entry.actor_user_id)),
+                h("td", null, entry.action),
+                h("td", null, entry.outcome),
+                h("td", null, h("code", null, shortChecksum(entry.archive_checksum))),
+                h("td", null, entry.detail || "—"))))))));
+}
 function restorePolicySelections() { ui.set({ policyRevision: ui.getSnapshot().policyRevision + 1 }); }
 function applicationPending(record) {
   // A launcher failure changes the shared state but leaves a service request active.
@@ -105,7 +519,12 @@ async function request(path, body) {
     ui.set({ access: "denied", freshness: "stale", signIn: "optional", snapshot: null });
     clearTimeout(refreshTimer);
   }
-  if (!response.ok) throw new Error(value.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    const err = new Error(value.error || `Request failed (${response.status})`);
+    err.status = response.status;
+    err.code = value.code;
+    throw err;
+  }
   rateLimitUntil = 0;
   return value;
 }
@@ -351,6 +770,33 @@ function refresh() {
       ui.set({ freshness: "fresh", signIn: "optional" });
       notice(ui.getSnapshot().actionMessage || "Status refreshed. Release availability reflects the last successful release check.");
     } catch (error) {
+      if (error.status === 503 && error.code === "restore_maintenance") {
+        // Reloading Administration during restore maintenance: let the
+        // maintenance-safe owner backup endpoint establish access directly.
+        try {
+          const data = await request("/api/owner/backups", {});
+          if (document.visibilityState === "hidden") return;
+          ui.set({
+            access: "allowed",
+            section: "backups",
+            signIn: "optional",
+            freshness: "stale",
+            backups: data,
+          });
+          notice("Database restore maintenance is active. Showing Database backups status.", "warn");
+          if (data.active_job && data.active_job.state === "running") {
+            backupNotice(data.active_job.message || "Database restore in progress…", "warn");
+            scheduleBackupPoll(data.active_job.id);
+          } else if (data.deployment?.maintenance_active) {
+            backupNotice("Maintenance mode remains active; check the restore job status or download the pre-restore backup.", "bad");
+          }
+          return;
+        } catch (backupError) {
+          ui.set({ freshness: "stale" });
+          notice(`Status could not be refreshed: ${backupError.message}`, "bad");
+          return;
+        }
+      }
       ui.set({ freshness: "stale" });
       notice(`Status could not be refreshed: ${error.message}`, "bad");
     } finally {
@@ -374,7 +820,7 @@ function AdministrationView({ appearance }) {
       if (document.visibilityState !== "hidden" && ui.getSnapshot().access !== "denied") refresh();
     };
     document.addEventListener("visibilitychange", visible);
-    return () => { document.removeEventListener("visibilitychange", visible); clearTimeout(refreshTimer); };
+    return () => { document.removeEventListener("visibilitychange", visible); clearTimeout(refreshTimer); clearTimeout(backupPollTimer); };
   }, []);
   if (display.access === "denied" && display.signIn !== "required") return h(Paper, { component: "section", withBorder: true, className: "sf-card" },
     h("div", { className: "sf-card-body" },
@@ -390,15 +836,39 @@ function AdministrationView({ appearance }) {
   line(details, "Loaded WebUI SHA", loaded); line(details, "Storage-observed SHA", installedWeb);
   const base = apiBase();
   const login = base ? `${base}/login?return_to=${encodeURIComponent(window.location.origin)}` : "/login?return_to=%2Fadministration%2Findex.html";
+  const onBackups = display.section === "backups";
   return h(React.Fragment, null,
     h("header", { className: "administration-header" },
-      h("div", null, h("span", { className: "eyebrow" }, "OWNER ADMINISTRATION"), h("h1", { id: "admin-title" }, "Updates")),
-      h("div", { className: "administration-tools" }, h(Button, { id: "refresh-status", type: "button", size: "sm", variant: "default", disabled: (display.activity === "busy"),
-        leftSection: h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }),
-        onClick: () => { if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); } } }, "Refresh status"), h(Appearance, appearance), h(Button, { component: "a", size: "sm", variant: "default", leftSection: h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), href: workspaceHref }, "Back to workspace"))),
+      h("div", null, h("span", { className: "eyebrow" }, "OWNER ADMINISTRATION"), h("h1", { id: "admin-title" }, onBackups ? "Database backups" : "Updates")),
+      h("div", { className: "administration-tools" },
+        display.access === "allowed" && h("nav", { className: "administration-tabs", "aria-label": "Administration sections" },
+          h(Button, {
+            id: "admin-tab-updates",
+            type: "button",
+            size: "sm",
+            variant: onBackups ? "default" : "filled",
+            "aria-pressed": !onBackups,
+            onClick: () => ui.set({ section: "updates" }),
+          }, "Updates"),
+          h(Button, {
+            id: "admin-tab-backups",
+            type: "button",
+            size: "sm",
+            variant: onBackups ? "filled" : "default",
+            "aria-pressed": onBackups,
+            onClick: () => { ui.set({ section: "backups" }); refreshBackups(); },
+          }, "Database backups")),
+        h(Button, { id: "refresh-status", type: "button", size: "sm", variant: "default", disabled: (display.activity === "busy"),
+          leftSection: h(Icon, { name: ACTION_ICONS.retry.icon, intent: ACTION_ICONS.retry.intent }),
+          onClick: () => {
+            if (onBackups) return refreshBackups();
+            if (ui.getSnapshot().activity !== "busy") { ui.set({ actionMessage: "" }); return refresh(); }
+          } }, "Refresh status"),
+        h(Appearance, appearance),
+        h(Button, { component: "a", size: "sm", variant: "default", leftSection: h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), href: workspaceHref }, "Back to workspace"))),
     h(Box, { component: "p", id: "update-status", className: `alert administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`.trim(), role: "status", "aria-live": "polite" }, display.status.message),
     h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h(Button, { component: "a", id: "sign-in-link", variant: "filled", href: login }, "Sign in with Discord")),
-    h("div", { id: "updates", className: display.access === "allowed" ? "sf-stack" : "hidden" },
+    h("div", { id: "updates", className: display.access === "allowed" && !onBackups ? "sf-stack" : "hidden" },
       h("header", { className: "page-header administration-overview" }, h("h2", null, "Component updates"), h("span", { className: "page-header-detail muted" }, "Check releases and manage the API, bot, and WebUI independently. Release discovery runs hourly.")),
       h("p", { id: "automatic-state", className: "muted" }, display.snapshot?.unattended_enabled ? "Automatic installation policies are available." : "Automatic installation is disabled for this deployment. Hourly checks and Check now still work."),
       h("div", { id: "browser-version", className: "administration-browser" }, display.snapshot && h(React.Fragment, null,
@@ -406,7 +876,8 @@ function AdministrationView({ appearance }) {
         differentWeb && badge("A different WebUI version is installed. Reload this page to load it.", "warn", "retry"),
         differentWeb && h(Button, { size: "sm", variant: "default", type: "button", disabled: (display.activity === "busy"), onClick: () => window.location.reload() }, "Reload page"))),
       h("div", { id: "update-cards", className: "administration-grid" }, display.snapshot?.components.map(record => h(ComponentCard, { key: record.component, record, revision: ui.getSnapshot().policyRevision }))),
-      display.snapshot && h(AlertChannelCard, { revision: ui.getSnapshot().policyRevision })));
+      display.snapshot && h(AlertChannelCard, { revision: ui.getSnapshot().policyRevision })),
+    display.access === "allowed" && onBackups && h(BackupsSection, { display }));
 }
 
 root.render(h(Administration));

@@ -101,6 +101,7 @@ pub struct Activation {
     in_flight: std::sync::atomic::AtomicUsize,
     moderation_depth: std::sync::atomic::AtomicUsize,
     recovery: AtomicU8,
+    backup_paused: AtomicBool,
     #[cfg(test)]
     recovery_finished: tokio::sync::Notify,
     #[cfg(test)]
@@ -174,6 +175,7 @@ impl Activation {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             moderation_depth: std::sync::atomic::AtomicUsize::new(0),
             recovery: AtomicU8::new(RecoveryState::Idle as u8),
+            backup_paused: AtomicBool::new(false),
             #[cfg(test)]
             recovery_finished: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -322,18 +324,40 @@ impl Activation {
         self.allows_rule_trigger()
     }
 
+    pub fn is_backup_paused(&self) -> bool {
+        self.backup_paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_backup_paused(&self, paused: bool) {
+        self.backup_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn refresh_authority_after_backup(&self) {
+        self.note_authority(Instant::now());
+    }
+
+    /// True when this process holds a valid active writer lease and is not cut off,
+    /// independent of the temporary backup write pause.
+    pub fn has_writer_authority(&self) -> bool {
+        self.lease_held() && !self.recording_cut_off() && self.authority_current()
+    }
+
     pub fn allows_rule_trigger(&self) -> bool {
         self.lease_held()
             && self.gateway.load(Ordering::Acquire) == GatewayState::Ready as u8
             && !self.is_shutting_down()
+            && !self.is_backup_paused()
             && self.authority_current()
     }
 
-    /// In-flight work may still record until cut-off, lease loss, or the
-    /// confirmed authority deadline.
+    /// In-flight work may still record until cut-off, lease loss, backup pause,
+    /// or the confirmed authority deadline.
     /// New intake uses [`Self::allows_rule_trigger`] and stops at shutdown.
     pub fn may_record(&self) -> bool {
-        self.lease_held() && !self.recording_cut_off() && self.authority_current()
+        self.lease_held()
+            && !self.recording_cut_off()
+            && !self.is_backup_paused()
+            && self.authority_current()
     }
 
     pub fn hold_rule(self: &Arc<Self>) -> RuleHold {
@@ -663,6 +687,17 @@ fn spawn_renewal_every(
                         Err(anyhow::anyhow!("active-bot lease renewal failed: connection reset"))
                     } else if stall {
                         std::future::pending::<anyhow::Result<bool>>().await
+                    } else if activation.is_backup_paused() {
+                        // This bot armed `restore_fence` for its own backup export
+                        // or restore replay. `meta` stays in place throughout replay,
+                        // so every renewal tick genuinely verifies owner+generation
+                        // and extends the database lease while keeping other writers fenced.
+                        db::renew_active_bot_during_backup_maintenance(
+                            &db,
+                            activation.instance(),
+                            activation.now_ms(),
+                        )
+                        .await
                     } else {
                         let db_deadline = std::time::Instant::now()
                             + deadline.saturating_duration_since(Instant::now());

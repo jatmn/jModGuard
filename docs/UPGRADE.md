@@ -45,21 +45,30 @@ Read the release notes for:
 
 Both `jmodguard-bot` and `jmodguard-api` can hold the shared DB open.
 
-**Cold copy (safest):**
+**In-app backup (local SQLite and Bunny Database):**
+
+Use **Administration → Database backups** (`/administration/index.html`) as the
+configured bot owner to create and download a complete logical backup archive
+(core, every configured guild store, and private evidence by default) before
+upgrading. Keep the previous binaries or container image tags with that archive
+so rollback across a schema change remains possible.
+
+**Cold copy (local SQLite alternative):**
 
 1. Stop **both** processes.
 2. Copy `jmodguard.db` plus `jmodguard.db-wal` / `jmodguard.db-shm` if present.
 3. Copy every configured local guild database and its WAL/SHM files, plus the private evidence roots, while both processes remain stopped.
 4. Keep the previous binaries or container image tags until you verify the upgrade.
 
-**Hot copy:** use SQLite online backup or
+**Hot copy (local SQLite):** use SQLite online backup or
 `sqlite3 jmodguard.db "VACUUM INTO 'jmodguard-backup.db'"` — do not file-copy
 the `.db` while either process is writing. See [CONFIGURATION.md](CONFIGURATION.md).
 
-For Bunny Database, the local file-copy procedure does not apply. An
-operator-controlled recovery method must pass a live drill; `bsql .dump` alone is
-insufficient for the jModGuard schema. Do not perform a production upgrade
-until a complete restore drill for your databases and evidence passes.
+For Bunny Database, local file copies do not apply and `bsql .dump` alone is
+insufficient for the jModGuard schema. Use **Administration → Database backups**
+(in-place maintenance restore writes into the same database with an automatic
+pre-restore backup and rollback on failure; swapping to a fresh Bunny database
+is a manual operator step) and verify a complete restore drill before production.
 
 ## 3. Build or pull the new artifacts
 

@@ -391,6 +391,133 @@ impl LocalEvidenceStore {
         &self.storage_id
     }
 
+    fn key_paths(&self, object_key: &str, create: bool) -> Result<[PathBuf; 3]> {
+        let key = Path::new(object_key);
+        ensure!(
+            object_key.starts_with("evidence/")
+                && key.components().all(|c| matches!(c, Component::Normal(_))),
+            "invalid derived object key"
+        );
+        let mut parent = self.root.clone();
+        let mut parent_state = ParentPath::Present;
+        for part in key.parent().context("missing object parent")?.components() {
+            parent.push(part.as_os_str());
+            if create {
+                directory(&parent, true)?;
+            } else if parent_state == ParentPath::Present {
+                match fs::symlink_metadata(&parent) {
+                    Ok(_) => directory(&parent, false)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        parent_state = ParentPath::Missing
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let base = self.root.join(key);
+        let paths = [
+            base.with_extension("data"),
+            base.with_extension("complete"),
+            base.with_extension("complete-tmp"),
+        ];
+        for path in &paths {
+            regular(path)?;
+        }
+        Ok(paths)
+    }
+
+    /// Read a journal-listed evidence object under the resource OS lock,
+    /// verifying exact length and SHA-256 against the journal record.
+    pub fn read_object_for_backup(
+        &self,
+        object_key: &str,
+        expected_bytes: u64,
+        expected_sha: &str,
+    ) -> Result<Vec<u8>> {
+        let _lock = self.lock()?;
+        self.verify()?;
+        let [data, complete, _] = self.key_paths(object_key, false)?;
+        let Some(receipt) = small_file(&complete)? else {
+            anyhow::bail!("evidence completion receipt is missing for {object_key}");
+        };
+        let mut lines = receipt.lines();
+        let size = lines
+            .next()
+            .context("invalid completion receipt")?
+            .parse::<u64>()?;
+        let hash = lines.next().context("missing completion checksum")?;
+        ensure!(
+            lines.next().is_none() && size == expected_bytes && hash == expected_sha,
+            "evidence completion receipt mismatch for {object_key}"
+        );
+        ensure!(regular(&data)?, "missing evidence data for {object_key}");
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(usize::try_from(expected_bytes)?)?;
+        let mut file = File::open(&data)?;
+        let actual = self.stream(&mut file, &mut buf, expected_bytes)?;
+        ensure!(
+            actual == expected_sha,
+            "stored evidence checksum mismatch for {object_key}"
+        );
+        Ok(buf)
+    }
+
+    /// Restore an archived evidence object atomically under the resource OS lock,
+    /// writing `.data` + `.complete` with private 0600 permissions and verifying SHA-256.
+    pub fn restore_object_from_backup(
+        &self,
+        object_key: &str,
+        bytes: &[u8],
+        expected_sha: &str,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        self.verify()?;
+        let [data, complete, temp] = self.key_paths(object_key, true)?;
+        let data_tmp = data.with_extension("data-tmp");
+        if regular(&data_tmp)? {
+            fs::remove_file(&data_tmp)?;
+        }
+        if regular(&temp)? {
+            fs::remove_file(&temp)?;
+        }
+        let expected_len = u64::try_from(bytes.len())?;
+        let digest = {
+            let mut cursor = std::io::Cursor::new(bytes);
+            let mut file = new_file(&data_tmp)?;
+            let digest = self.stream(&mut cursor, &mut file, expected_len)?;
+            file.sync_all()?;
+            digest
+        };
+        if digest != expected_sha {
+            let _ = fs::remove_file(&data_tmp);
+            anyhow::bail!("restored evidence checksum mismatch for {object_key}");
+        }
+        fs::rename(&data_tmp, &data)?;
+        sync_parent(&data)?;
+        let mut receipt = new_file(&temp)?;
+        writeln!(receipt, "{expected_len}\n{digest}")?;
+        receipt.sync_all()?;
+        drop(receipt);
+        fs::rename(&temp, &complete)?;
+        sync_parent(&complete)?;
+        Ok(())
+    }
+
+    /// Remove a local evidence object during restore rollback if it did not exist
+    /// in the pre-restore snapshot.
+    pub fn delete_object_for_backup_rollback(&self, object_key: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        self.verify()?;
+        let [data, complete, temp] = self.key_paths(object_key, false)?;
+        for path in [complete, data, temp] {
+            if regular(&path)? {
+                fs::remove_file(&path)?;
+                let _ = sync_parent(&path);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn capture<R: Read + Send + 'static>(
         &self,
         store: GuildDataStore,

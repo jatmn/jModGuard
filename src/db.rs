@@ -35,6 +35,8 @@ use primary_outage::{Admission, PrimaryBackoff, PrimaryOutageGate, PrimaryOutage
 
 mod access_marks;
 pub use access_marks::*;
+mod backup_audit;
+pub use backup_audit::*;
 mod bot_actions;
 pub use bot_actions::*;
 mod member_sync_pace;
@@ -121,6 +123,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (32, include_str!("../migrations/0032_server_admins.sql")),
     (33, include_str!("../migrations/0033_system_admins.sql")),
     (35, include_str!("../migrations/0035_v0_2_4_core.sql")),
+    (36, include_str!("../migrations/0036_backup_audit.sql")),
 ];
 
 /// Completed core schema required by service startup and release observations.
@@ -160,7 +163,10 @@ const BOT_LOCAL_BUSY_TIMEOUT_MS: u32 = 5_000;
 pub const MAX_RETENTION_DAYS: u32 = 100_000;
 
 /// Identifies this fresh schema lineage; versions only have meaning within it.
-const SCHEMA_FAMILY: &str = "jmodguard-core-1";
+pub const CORE_SCHEMA_FAMILY: &str = "jmodguard-core-1";
+const SCHEMA_FAMILY: &str = CORE_SCHEMA_FAMILY;
+pub const CORE_MIN_SUPPORTED_VERSION: i64 = CORE_BASELINE_VERSION;
+pub const GUILD_MIN_SUPPORTED_VERSION: i64 = GUILD_BASELINE_VERSION;
 
 #[derive(Debug)]
 pub struct UnsupportedSchema(pub String);
@@ -599,6 +605,156 @@ impl Db {
     }
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub(crate) fn raw_database(&self) -> Arc<libsql::Database> {
+        Arc::clone(&self._database)
+    }
+
+    /// Arm or clear the durable core `meta.restore_fence` barrier.
+    /// Uses a raw connection so clearing succeeds while ordinary fenced
+    /// writes are blocked.
+    pub async fn set_restore_fence(&self, active: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self.read_only,
+            "cannot modify restore fence on a read-only database"
+        );
+        let db = Arc::clone(&self._database);
+        let value = if active { "1" } else { "0" };
+        let conn = db.connect().context("connect for restore fence")?;
+        if !self.remote {
+            let _ = conn.execute("PRAGMA busy_timeout=5000", ()).await;
+        }
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('restore_fence', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            libsql::params![value],
+        )
+        .await
+        .context("update restore_fence")?;
+        Ok(())
+    }
+
+    /// True when core `meta.restore_fence` is currently armed (`'1'`).
+    pub async fn is_restore_fenced(&self) -> Result<bool> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let value = meta_string_conn(&tx, "restore_fence")?;
+            tx.finish_read()?;
+            Ok(value.as_deref() == Some("1"))
+        })
+        .await
+    }
+
+    /// Run the normal core migrate/bootstrap path on a freshly restored core
+    /// database (migrations, terminal defaults, global seed, settings heal,
+    /// bootstrap-complete marker, and writer-lease continuity when armed).
+    pub async fn bootstrap_after_restore(
+        &self,
+        default_prefix: String,
+        retention_days: u32,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.read_only,
+            "cannot run post-restore bootstrap on a read-only database"
+        );
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let opts_defaults = GuildSettings {
+                prefix: default_prefix.clone(),
+                bot_name: GuildSettings::default().bot_name,
+                retention_days,
+            };
+            let mut held = CloseBootstrap::connect(&this._database, &this.runtime)?;
+            let bootstrap = held.configure(this.remote, false, PoolScope::Core)?;
+            // Verify live writer-lease ownership BEFORE clearing restore_fence so
+            // bootstrap can never overwrite a competing writer's claim.
+            let armed_term = {
+                let lease = this
+                    .lease_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                lease
+                    .owner
+                    .clone()
+                    .and_then(|owner| lease.generation.map(|generation| (owner, generation)))
+            };
+            {
+                let tx = bootstrap.transaction_primary_write()?;
+                let has_meta: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+                    (),
+                    |r| Ok(r.get(0)?),
+                )?;
+                if has_meta != 0 {
+                    if let Some((ref owner, expected_gen)) = armed_term {
+                        let stored_lease = meta_string_conn(&tx, "active_bot_lease")?;
+                        let stored_gen = meta_string_conn(&tx, "active_bot_generation")?
+                            .and_then(|v| v.parse::<i64>().ok());
+                        anyhow::ensure!(
+                            stored_lease
+                                .as_deref()
+                                .is_some_and(|v| v.starts_with(&format!("{owner} ")))
+                                && stored_gen == Some(expected_gen),
+                            "active-bot writer lease ownership changed during restore; refusing post-restore bootstrap"
+                        );
+                    }
+                    tx.execute_batch_bounded(
+                        "DELETE FROM meta WHERE key = 'restore_fence'",
+                        tx.capacity_page_size()?.saturating_mul(1024),
+                    )?;
+                }
+                tx.commit()?;
+            }
+            if migrate_open_fence(bootstrap)? == ApiBootstrapFence::Required {
+                clear_bootstrap_complete(bootstrap)?;
+            }
+            migrate_conn(bootstrap).context("post-restore core migration")?;
+            write_terminal_defaults_meta(bootstrap, &opts_defaults)
+                .context("post-restore terminal defaults")?;
+            seed_globals_conn(bootstrap, &default_prefix, retention_days, &opts_defaults)
+                .context("post-restore seed globals")?;
+            heal_default_guild_settings_conn(bootstrap, &opts_defaults)
+                .context("post-restore heal guild settings")?;
+            {
+                let tx = bootstrap.transaction_immediate()?;
+                write_meta_string_conn(
+                    &tx,
+                    META_BOOTSTRAP_COMPLETE,
+                    &CORE_SCHEMA_VERSION.to_string(),
+                )?;
+                // Re-verify armed writer-lease ownership and extend its TTL in-place
+                // without ever overwriting another writer's claim or generation.
+                if let Some((ref owner, expected_gen)) = armed_term {
+                    let stored_lease = meta_string_conn(&tx, "active_bot_lease")?;
+                    let stored_gen = meta_string_conn(&tx, "active_bot_generation")?
+                        .and_then(|v| v.parse::<i64>().ok());
+                    anyhow::ensure!(
+                        stored_lease
+                            .as_deref()
+                            .is_some_and(|v| v.starts_with(&format!("{owner} ")))
+                            && stored_gen == Some(expected_gen),
+                        "active-bot writer lease ownership changed during post-restore bootstrap"
+                    );
+                    let until_ms = chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_add(ACTIVE_BOT_LEASE_TTL_MS);
+                    write_meta_string_conn(
+                        &tx,
+                        "active_bot_lease",
+                        &format!("{owner} {until_ms}"),
+                    )?;
+                }
+                let _ = bump_config_version_with_revision_conn(&tx)?;
+                tx.commit()?;
+            }
+            // Verify API readiness barrier passes cleanly.
+            let _ = read_bootstrap_defaults_primary(bootstrap)
+                .context("post-restore API readiness verification")?;
+            Ok(())
+        })
+        .await
+        .context("post-restore bootstrap task failed")?
     }
 
     /// Treat later commits from this pool as belonging to `owner`. A commit is

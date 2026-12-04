@@ -1207,6 +1207,184 @@ impl TenantRuntime {
         !matches!(self.evidence_backend(), EvidenceBackend::Unavailable(_))
     }
 
+    pub fn configured_stores(&self) -> Vec<StoreRegistration> {
+        self.inner
+            .credentials
+            .iter()
+            .map(|entry| entry.registration.clone())
+            .collect()
+    }
+
+    pub fn evidence_backend_kind(&self) -> &'static str {
+        match self.evidence_backend() {
+            EvidenceBackend::Unavailable(_) => "none",
+            #[cfg(unix)]
+            EvidenceBackend::Local(_) => "local",
+            #[cfg(unix)]
+            EvidenceBackend::Bunny(_) => "bunny",
+        }
+    }
+
+    pub fn backup_evidence_storage_id(&self) -> Option<String> {
+        match self.evidence_backend() {
+            EvidenceBackend::Unavailable(_) => None,
+            #[cfg(unix)]
+            EvidenceBackend::Local(store) => Some(store.storage_id().as_str().to_owned()),
+            #[cfg(unix)]
+            EvidenceBackend::Bunny(store) => Some(store.storage_id().as_str().to_owned()),
+        }
+    }
+
+    /// Clear cached guild-store handles (e.g. after a restore replaces schemas).
+    pub async fn clear_handle_cache(&self) {
+        let mut cache = self.inner.handles.lock().await;
+        cache.order.clear();
+        cache.map.clear();
+    }
+
+    /// Open a direct raw libSQL handle to a configured guild store for backup
+    /// export or restore without relying on interactive pool permits or current
+    /// schema assertions. Credentials never leave `TenantRuntime`.
+    pub(crate) async fn open_store_raw_for_backup(
+        &self,
+        store_id: &StoreId,
+        read_only: bool,
+    ) -> Result<(libsql::Database, bool)> {
+        let resolved = self
+            .inner
+            .credentials
+            .iter()
+            .find(|known| known.registration.id() == store_id)
+            .ok_or(TenantError::Offline)?;
+        let options = resolved.options.clone();
+        let remote = !options.url.trim().is_empty();
+        let db = if remote {
+            let connector = crate::remote_https::https_connector();
+            libsql::Builder::new_remote(options.url, options.token)
+                .connector(connector)
+                .build()
+                .await
+                .context("failed to connect to remote guild store for backup")?
+        } else {
+            let mut builder = libsql::Builder::new_local(options.path);
+            if read_only {
+                builder = builder.flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY);
+            }
+            builder
+                .build()
+                .await
+                .context("failed to open local guild store for backup")?
+        };
+        Ok((db, remote))
+    }
+
+    /// Run the normal guild-store migration and identity/trigger verification
+    /// path on a freshly restored store, then refresh the cached handle.
+    pub async fn migrate_store_after_restore(&self, store_id: &StoreId) -> Result<()> {
+        let resolved = self
+            .inner
+            .credentials
+            .iter()
+            .find(|known| known.registration.id() == store_id)
+            .ok_or(TenantError::Offline)?;
+        {
+            let mut cache = self.inner.handles.lock().await;
+            cache.order.retain(|stored| stored != store_id.as_str());
+            cache.map.remove(store_id.as_str());
+        }
+        let mut options = resolved.options.clone();
+        options.read_only = false;
+        let expected = resolved.registration.clone();
+        let core = self.core.clone();
+        let handle = crate::db::run_cancellable_db_work(move || {
+            let store = GuildDataStore::initialize(options, expected)?;
+            Ok(store.with_core_write_fence(core))
+        })
+        .await?;
+        self.ensure_writer_epoch(&handle).await?;
+        let mut cache = self.inner.handles.lock().await;
+        cache.publish(store_id.as_str(), handle, self.inner.max_handles);
+        Ok(())
+    }
+
+    /// Read a journal-listed evidence object directly from the configured
+    /// backend for backup export, verifying length and SHA-256.
+    pub async fn read_evidence_for_backup(
+        &self,
+        object_key: &str,
+        expected_bytes: u64,
+        expected_sha: &str,
+    ) -> Result<Vec<u8>> {
+        match self.evidence_backend() {
+            EvidenceBackend::Unavailable(_) => {
+                anyhow::bail!("evidence backend is not configured")
+            }
+            #[cfg(unix)]
+            EvidenceBackend::Local(backend) => {
+                let key = object_key.to_owned();
+                let sha = expected_sha.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    backend.read_object_for_backup(&key, expected_bytes, &sha)
+                })
+                .await?
+            }
+            #[cfg(unix)]
+            EvidenceBackend::Bunny(backend) => {
+                backend
+                    .read_object_for_backup(object_key, expected_bytes, expected_sha)
+                    .await
+            }
+        }
+    }
+
+    /// Restore an archived evidence object into the configured backend,
+    /// verifying its SHA-256 digest.
+    pub async fn restore_evidence_from_backup(
+        &self,
+        object_key: &str,
+        bytes: Vec<u8>,
+        expected_sha: &str,
+    ) -> Result<()> {
+        match self.evidence_backend() {
+            EvidenceBackend::Unavailable(_) => {
+                anyhow::bail!("evidence backend is not configured")
+            }
+            #[cfg(unix)]
+            EvidenceBackend::Local(backend) => {
+                let key = object_key.to_owned();
+                let sha = expected_sha.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    backend.restore_object_from_backup(&key, &bytes, &sha)
+                })
+                .await?
+            }
+            #[cfg(unix)]
+            EvidenceBackend::Bunny(backend) => {
+                backend
+                    .restore_object_from_backup(object_key, bytes, expected_sha)
+                    .await
+            }
+        }
+    }
+
+    /// Remove an evidence object during restore rollback if it did not exist
+    /// before the restore attempt.
+    pub async fn delete_evidence_for_rollback(&self, object_key: &str) -> Result<()> {
+        match self.evidence_backend() {
+            EvidenceBackend::Unavailable(_) => Ok(()),
+            #[cfg(unix)]
+            EvidenceBackend::Local(backend) => {
+                let key = object_key.to_owned();
+                tokio::task::spawn_blocking(move || backend.delete_object_for_backup_rollback(&key))
+                    .await?
+            }
+            #[cfg(unix)]
+            EvidenceBackend::Bunny(backend) => {
+                backend.delete_object_for_backup_rollback(object_key).await
+            }
+        }
+    }
+
     fn evidence_backend(&self) -> EvidenceBackend {
         self.inner.evidence.read().clone()
     }

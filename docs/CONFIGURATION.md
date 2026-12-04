@@ -290,13 +290,44 @@ and default templates. Servers inherit these until you override them.
 
 ## Backups
 
-For a local deployment, the whole configuration lives in `jmodguard.db`,
-shared by **both** `jmodguard-bot` and `jmodguard-api`. Either process can hold
-WAL connections open.
+The configured bot owner (`bot.owner_id`) can export and restore complete
+deployment backups from **Administration → Database backups** (`/administration/index.html`).
 
-**Cold copy (preferred for restores):** stop **both** the bot and the API,
+- **One logical archive format** covers both local SQLite and remote libSQL
+  (including Bunny Database): the core database (`jmodguard-core-1`), every
+  configured guild store (`jmodguard-guild-1`), and private evidence objects
+  walked from the evidence ownership journal. Evidence is included by default
+  (with an opt-out); including evidence is required for a complete restore.
+- **No credentials in archives:** tokens, OAuth secrets, database URLs/tokens,
+  and the writer control secret stay in `config.toml` / environment variables
+  and are never packed into the backup archive.
+- **Optional encryption:** the owner may set an optional archive password at
+  export time (PBKDF2-HMAC-SHA256 + streaming AES-256-GCM; off by default).
+  Passwords are never persisted or logged.
+- **Write pause and maintenance:** exports pause writes briefly so core, guild
+  stores, and evidence are consistent without blocking ordinary read traffic.
+  Restores validate checksums and schema compatibility, require a dry-run
+  preview and exact typed confirmation, enter a maintenance window (pausing bot
+  writes/action queue and returning `503` on non-backup API routes), create and
+  verify an automatic downloadable pre-restore backup first, apply chunked
+  transactional restores, run normal post-restore migration/bootstrap, and
+  automatically roll back to the pre-restore backup on any failure.
+- **Schema compatibility and rollback warnings:** an older supported same-family
+  backup restores and migrates forward through normal bootstrap. Newer-than-binary
+  or foreign-family archives are refused without rewriting schema markers.
+  Restoring replaces **every** hosted server on the deployment and can reintroduce
+  data removed by earlier deletion or erasure jobs. Rolling back across a schema
+  change still requires matching older binaries and a pre-upgrade backup.
+
+### Local SQLite file copies
+
+For a local deployment, you can also take offline SQLite copies alongside
+in-app backups:
+
+**Cold copy (preferred for offline restores):** stop **both** the bot and the API,
 then copy `jmodguard.db` plus `jmodguard.db-wal` / `jmodguard.db-shm` if
-present, then start both again.
+present, every local guild database and its WAL/SHM files, and the private
+evidence root, then start both again.
 
 **Hot copy:** use SQLite's online backup API or
 `sqlite3 jmodguard.db "VACUUM INTO 'jmodguard-backup.db'"` while the
@@ -305,10 +336,15 @@ is still writing.
 
 ### Bunny Database
 
-Bunny's internal snapshots are not an operator-controlled backup. The current
-`bsql .dump` output also omits schema objects required by jModGuard, so it is
-not a complete recovery path. Operators must verify their own complete backup and
-restore procedure before production; the application provides no archive processor.
+Bunny's internal snapshots are not an operator-controlled backup, and `bsql .dump`
+omits schema objects required by jModGuard (standalone indexes, triggers, views,
+and safe BLOB/generated-column handling). Use **Administration → Database backups**
+for complete logical export and in-place maintenance restore over libSQL using
+`db.url` and `db.token` (export needs only read access; restore requires a
+full-access token on the bot writer). The application never holds a Bunny
+management key: swapping to a brand-new Bunny database (creating the database,
+minting tokens, updating `db.url` / `db.token`, and restarting) remains a manual
+operator procedure. Always verify a complete restore drill before production.
 
 ### Discord log delivery
 

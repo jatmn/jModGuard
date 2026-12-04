@@ -243,7 +243,7 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                     .saturating_mul(512)
                     .saturating_add(receipt_pages)
                     .saturating_add(schema_growth)
-            } else if matches!(target, 28 | 29 | 31 | 33) {
+            } else if matches!(target, 28 | 29 | 31 | 33 | 36) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {
@@ -901,6 +901,47 @@ pub async fn renew_active_bot(
         "active-bot lease renewal completed too late"
     );
     Ok(renewed)
+}
+
+/// Renew an already-armed active-bot lease while this exact bot instance holds
+/// backup/restore maintenance (`restore_fence = '1'`). Still requires exact
+/// owner + generation match so a displaced writer never renews.
+pub async fn renew_active_bot_during_backup_maintenance(
+    db: &Db,
+    instance: &str,
+    now_ms: i64,
+) -> Result<bool> {
+    anyhow::ensure!(valid_bot_instance(instance), "invalid active-bot instance");
+    let generation = {
+        let lease = db.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+        lease
+            .generation
+            .filter(|generation| *generation > 0 && lease.owner.as_deref() == Some(instance))
+    };
+    let Some(generation) = generation else {
+        return Ok(false);
+    };
+    let raw = db.raw_database();
+    let conn = raw.connect().context("connect for backup lease renewal")?;
+    let expires = now_ms.saturating_add(ACTIVE_BOT_LEASE_TTL_MS);
+    let updated = conn
+        .execute(
+            "UPDATE meta
+             SET value = ?2 || max(CAST(substr(value, 34) AS INTEGER), CAST(substr(?1, 34) AS INTEGER))
+             WHERE key = 'active_bot_lease'
+               AND substr(value, 1, 33) = ?2
+               AND CAST(substr(value, 34) AS INTEGER) > ?3
+               AND (SELECT value FROM meta WHERE key = 'active_bot_generation') = ?4",
+            libsql::params![
+                format!("{instance} {expires}"),
+                format!("{instance} "),
+                now_ms,
+                generation.to_string(),
+            ],
+        )
+        .await
+        .context("backup maintenance lease renewal failed")?;
+    Ok(updated == 1)
 }
 
 /// Drop the lease only when this instance still owns the row.

@@ -568,7 +568,13 @@ do not prove that the action queue is working.
 ## Operating constraints
 
 - Bunny Database is Public Preview. Internal snapshots are not an
-  operator backup. Verify a complete database and evidence restore drill before production.
+  operator backup, and `bsql .dump` omits required schema objects. Use
+  **Administration → Database backups** for logical export and in-place
+  maintenance restore over libSQL (export needs read access; restore requires
+  the bot writer's full-access token and takes an automatic pre-restore backup
+  with rollback on failure). The app never holds a Bunny management key;
+  swapping to a newly created Bunny database remains a manual operator step.
+  Verify a complete database and evidence restore drill before production.
 - One bot replica. One API replica (in-memory sessions). Sticky sessions
   are enabled on the API Magic Container endpoint **after** it exists, not
   on the add-endpoint screen. Prefer cookie `jmodguard_session` when the

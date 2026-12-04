@@ -2,6 +2,7 @@
 
 pub mod access_roles;
 pub mod api;
+pub mod backups;
 pub mod bunny_costs;
 pub mod cases;
 pub mod deletions;
@@ -1924,8 +1925,10 @@ async fn health() -> &'static str {
     "ok"
 }
 
-async fn ready() -> impl IntoResponse {
-    if crate::process_ready() {
+async fn ready(
+    axum::extract::State(app): axum::extract::State<Arc<ApiState>>,
+) -> impl IntoResponse {
+    if crate::process_ready() && !app.backups.is_maintenance_active() {
         (StatusCode::OK, "ready")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "not ready")
@@ -2234,6 +2237,36 @@ fn sessioned_route_builder(app: &Arc<ApiState>) -> RouteBuilder<Arc<ApiState>> {
             axum::routing::post(server_admins::finish),
         )
         .route("/api/updates", get_post(updates::status))
+        .route("/api/owner/backups", axum::routing::post(backups::overview))
+        .route(
+            "/api/owner/backups/export",
+            axum::routing::post(backups::start_export),
+        )
+        .route(
+            "/api/owner/backups/{id}/download",
+            axum::routing::post(backups::download),
+        )
+        .route(
+            "/api/owner/backups/jobs/{id}",
+            axum::routing::post(backups::poll_job),
+        )
+        .route(
+            "/api/owner/backups/restore/preview",
+            axum::routing::post(backups::restore_preview)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/owner/backups/restore/unlock",
+            axum::routing::post(backups::restore_unlock),
+        )
+        .route(
+            "/api/owner/backups/restore/apply",
+            axum::routing::post(backups::restore_apply),
+        )
+        .route(
+            "/api/owner/backups/restore/cancel",
+            axum::routing::post(backups::restore_cancel),
+        )
         .route("/api/database-usage", axum::routing::post(usage::overview))
         .route("/api/owner/resources", get_post(resources::overview))
         .route(
@@ -2528,6 +2561,10 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             preview::middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            backups::maintenance_middleware,
         ));
 
     // CORS is a browser credential policy for the SPA/API. Process liveness

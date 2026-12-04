@@ -3,7 +3,8 @@ use super::guild_stores::{GuildPlacement, StoreId, StorePolicy, StoreRegistratio
 use super::write_budget::BoundedWrites;
 use super::*;
 
-const FAMILY: &str = "jmodguard-guild-1";
+pub const GUILD_SCHEMA_FAMILY: &str = "jmodguard-guild-1";
+const FAMILY: &str = GUILD_SCHEMA_FAMILY;
 pub const SCHEMA_VERSION: i64 = match i64::from_str_radix(
     include_str!("../../migrations/guild/current_version.txt").trim_ascii(),
     10,

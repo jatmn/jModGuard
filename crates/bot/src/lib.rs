@@ -10,6 +10,7 @@ pub mod activation;
 pub mod activity_log;
 pub mod automod;
 pub(crate) mod automod_delete_marks;
+pub mod backup_control;
 pub mod boot_mismatch_alert;
 pub mod cases;
 pub mod commands;
