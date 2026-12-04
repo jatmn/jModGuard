@@ -66,7 +66,7 @@ async fn tls_control_record_cannot_start_delete_confirmation() {
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.clone()],
-            PrivatePkcs8KeyDer::from(key.key_pair.serialize_der()).into(),
+            PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
         )
         .unwrap();
     server.send_tls13_tickets = 0;
