@@ -1,13 +1,14 @@
 /* jModGuard shell and shared pale-blue / navy theme tokens. */
 :root {
   color-scheme: light;
-  --bg: #f0f7ff; --panel: #ffffff; --panel2: #e8f2ff; --shell-border: #cddff2;
+  --bg: #f0f7ff; --panel: #ffffff; --panel2: #e8f2ff; --shell-border: #6f89a6;
   --text: #183553; --muted: #526c87; --accent: #2266c2; --accent-hover: #194f9a;
-  --accent-text: #ffffff; --input: #f8fbff; --input-border: #728da9;
+  --accent-text: #ffffff; --input: #f8fbff; --input-border: #536f8f;
+  --btn-bg: #ddebfa; --btn-hover: #c7dff9; --btn-subtle-bg: #eef5ff;
   --sidebar: #e0eeff; --side-text: #23456a; --side-muted: #4c6b90;
-  --side-panel: #edf5ff; --side-border: #b5cde9; --side-hover: #cddfff;
+  --side-panel: #edf5ff; --side-border: #597596; --side-hover: #cddfff;
   --selected: #bdd9ff; --selected-text: #173f72;
-  --hero: #dcecff; --hero-border: #b7d3f4; --hero-text: #3b5e86;
+  --hero: #dcecff; --hero-border: #5f7fa6; --hero-text: #3b5e86;
   --good: #236a48;
   --warn: #845600;
   --bad: #ad344a;
@@ -19,18 +20,19 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0d1727; --panel: #142238; --panel2: #1c2e48; --shell-border: #2b405d;
-  --text: #e2eeff; --muted: #a1b7d2; --accent: #8bc1ff; --accent-hover: #add3ff;
-  --accent-text: #102b4d; --input: #101e32; --input-border: #7899bd;
-  --sidebar: #101e33; --side-text: #e2eeff; --side-muted: #a1b9d8;
-  --side-panel: #172a44; --side-border: #385579; --side-hover: #233c5d;
-  --selected: #284f7d; --selected-text: #dcecff;
-  --hero: #1a3455; --hero-border: #315680; --hero-text: #b2cbea;
-  --good: #91d8b0;
-  --warn: #f2ce80;
-  --bad: #ffa4b5;
-  --overlay: #040b18cc;
-  --welcome-glow: #244a76;
+  --bg: #070b12; --panel: #152236; --panel2: #213452; --shell-border: #6f89a8;
+  --text: #e8f1ff; --muted: #adc2dc; --accent: #8ec4ff; --accent-hover: #b3d8ff;
+  --accent-text: #081b33; --input: #080e18; --input-border: #8dadcf;
+  --btn-bg: #263c5e; --btn-hover: #32507d; --btn-subtle-bg: #1b2c46;
+  --sidebar: #0e1726; --side-text: #e8f1ff; --side-muted: #adc5e0;
+  --side-panel: #192942; --side-border: #89acd4; --side-hover: #264166;
+  --selected: #225594; --selected-text: #f2f8ff;
+  --hero: #1b365c; --hero-border: #729ed1; --hero-text: #c4dbf5;
+  --good: #8ee2b5;
+  --warn: #f6d27d;
+  --bad: #ffa3b5;
+  --overlay: #020712d4;
+  --welcome-glow: #1d416e;
 }
 html { scroll-padding-block-start: var(--sf-nav-bottom, 0px); }
 html, body { min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
@@ -188,8 +190,8 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .page-header-detail { min-width: 0; overflow-wrap: anywhere; font-size: var(--ui-font-size-sm); }
 .page-header-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
 /* Info tooltip: focusable trigger paired with Mantine Tooltip (WCAG 1.4.13). */
-.tooltip-trigger { min-height: var(--target-min); display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--accent); font-size: .8125rem; line-height: 1; cursor: help; }
-.tooltip-trigger:hover { background: var(--panel2); }
+.tooltip-trigger { min-height: var(--target-min); display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--accent); font-size: .8125rem; line-height: 1; cursor: help; }
+.tooltip-trigger:hover { background: var(--panel2); border-color: var(--shell-border); }
 .mantine-Tooltip-tooltip { --tooltip-bg: var(--panel); --tooltip-color: var(--text); max-width: min(20rem, 80vw); padding: 8px 10px; border: 1px solid var(--shell-border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: var(--ui-font-size-sm); font-weight: 400; line-height: 1.45; text-align: start; box-shadow: 0 6px 18px #0000002e; }
 /* Collapsed one-idea-per-line notes under a page or card intro (#620). */
 .good-to-know { margin: 0 0 12px; font-size: var(--ui-font-size-sm); color: var(--muted); }
@@ -225,7 +227,7 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 .getting-started { border-left: 4px solid var(--accent) !important; }
 .setup-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .setup-link { background-color: var(--input); color: var(--text); height: auto; align-items: flex-start; justify-content: flex-start; padding: 8px 10px; border-color: var(--shell-border); border-radius: 8px; text-align: left; font-weight: inherit; }
-.setup-link:hover:not(:disabled) { background-color: var(--panel2); }
+.setup-link:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--input-border); }
 .setup-link .mantine-Button-inner, .setup-link .mantine-Button-label { width: 100%; align-items: flex-start; justify-content: flex-start; white-space: normal; overflow: visible; }
 .setup-link .mantine-Button-label { gap: 8px; }
 .setup-link .mantine-Button-label > span:nth-child(2) { flex: 1; min-width: 0; }
@@ -479,8 +481,8 @@ svg.icon-neutral { color: var(--icon-neutral); }
 :is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon { color: inherit; }
 /* Compact icon row actions (#590 desktop scale): a 24px square on the card surface; hover
    tints the square and outlines it; keyboard focus keeps a 2px ring. */
-.mantine-ActionIcon-root { --ai-size-xs: var(--target-min); --ai-size-sm: var(--target-min); --ai-size-md: var(--control-height); height: var(--target-min); background-color: var(--ai-bg, var(--panel)); border: var(--ai-bd, 1px solid var(--input-border)); border-radius: var(--radius-field); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
-.mantine-ActionIcon-root:hover:not(:disabled) { background-color: var(--panel2); border-color: var(--text); }
+.mantine-ActionIcon-root { --ai-size-xs: var(--target-min); --ai-size-sm: var(--target-min); --ai-size-md: var(--control-height); height: var(--target-min); background-color: var(--ai-bg, var(--btn-bg)); border: var(--ai-bd, 1px solid var(--input-border)); border-radius: var(--radius-field); min-width: var(--target-min, 1.5rem); min-height: var(--target-min, 1.5rem); }
+.mantine-ActionIcon-root:hover:not(:disabled) { background-color: var(--ai-hover, var(--btn-hover)); border-color: var(--text); }
 .mantine-ActionIcon-root:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* Sidebar items and the sidebar's own buttons: the icon sits on its own --panel tile, so it keeps
    its meaning color and contrast on the default, hover, and inverted active rows, and in the
@@ -498,7 +500,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   --an-heat: var(--accent); --an-heat-empty: var(--panel2);
 }
 [data-theme="dark"] .analytics-page {
-  --an-warns: #fbbf24; --an-bans: #f87171; --an-spam: #c4b5fd; --an-mod: #8bc1ff;
+  --an-warns: #fbbf24; --an-bans: #f87171; --an-spam: #c4b5fd; --an-mod: #8ec4ff;
   --an-timeouts: #5eead4; --an-joins: #86efac; --an-leaves: #fda4af; --an-net: var(--text);
   --an-heat: var(--accent); --an-heat-empty: var(--panel2);
 }
@@ -791,14 +793,14 @@ svg.icon-neutral { color: var(--icon-neutral); }
   gap: 5px;
   min-height: var(--target-min);
   padding: 0 6px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-field);
   background: transparent;
   color: var(--side-text);
   font-size: .75rem;
   cursor: pointer;
 }
-.sf-ribbon-link:hover:not(:disabled) { background: var(--side-hover); }
+.sf-ribbon-link:hover:not(:disabled) { background: var(--side-hover); border-color: var(--side-border); }
 .sf-ribbon-k { color: var(--side-muted); font-size: .6875rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
 .sf-ribbon-warn { color: var(--warn); font-weight: 650; }
 .sf-ribbon-right { margin-inline-start: auto; color: var(--side-muted); }
@@ -1036,7 +1038,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   text-align: start;
   cursor: pointer;
 }
-.sf-log-nav-btn:hover:not(:disabled) { background: var(--panel2); }
+.sf-log-nav-btn:hover:where(:not(:disabled)) { background: var(--panel2); border-color: var(--shell-border); }
 .sf-log-nav-btn.sf-log-nav-active { background: var(--selected); color: var(--selected-text); border-color: var(--side-border); font-weight: 650; }
 .sf-log-nav-dest { font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 8rem; }
 .sf-log-nav-active .sf-log-nav-dest { color: var(--selected-text); }

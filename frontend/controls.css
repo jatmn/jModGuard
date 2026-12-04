@@ -45,9 +45,12 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
   font-size: var(--ui-font-size-sm);
   font-weight: 650;
   line-height: 1.2;
+  transition: background-color .12s ease, border-color .12s ease;
 }
 .mantine-Button-root[data-size="sm"] { min-height: var(--compact-height); }
 .mantine-Button-root[data-size="xs"] { min-height: var(--target-min); }
+.mantine-Button-root:where([data-variant="default"]):hover:where(:not([data-loading], :disabled, [data-disabled])) { border-color: var(--text); }
+.mantine-Button-root:where([data-variant="subtle"]):hover:where(:not([data-loading], :disabled, [data-disabled])) { border-color: var(--input-border); }
 .mantine-Button-root[data-variant="transparent"] { text-decoration: underline; text-underline-offset: .16em; }
 .mantine-Button-root .mantine-Button-label { gap: .375rem; }
 .mantine-Button-root .mantine-Button-section[data-position="left"] { margin-inline-end: .375rem; }
