@@ -107,7 +107,11 @@ switch (env.JSON_MODE) {
   case "timeline": {
     if (!Array.isArray(data)) fail("timeline is malformed");
     if (data.length >= 100) fail("timeline is too long to check in one page");
-    if (data.some(event => event?.event === "base_ref_changed")) fail(`pull request #${env.NUMBER} changed its base branch`);
+    // Manual retargets (base_ref_changed) and GitHub's automatic stacked-PR
+    // retargets (automatic_base_change_succeeded/failed) both count.
+    if (data.some(event => typeof event?.event !== "string" || /base_(?:ref_)?change/.test(event.event))) {
+      fail(`pull request #${env.NUMBER} changed its base branch`);
+    }
     break;
   }
   case "runs": {

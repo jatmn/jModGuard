@@ -399,6 +399,16 @@ setup_match 1 "$p1" "$squash" "$base"
 write_timeline '[{"event":"base_ref_changed"},{"event":"merged"}]'
 check 'PR changed its base branch' false "$squash" "$base" 'changed its base branch'
 
+for event in automatic_base_change_succeeded automatic_base_change_failed; do
+  setup_match 1 "$p1" "$squash" "$base"
+  write_timeline "[{\"event\":\"$event\"},{\"event\":\"merged\"}]"
+  check "PR base changed automatically ($event)" false "$squash" "$base" 'changed its base branch'
+done
+
+setup_match 1 "$p1" "$squash" "$base"
+write_timeline '[{"event":"committed"},{"sha":"no event name"}]'
+check 'timeline entry without an event name' false "$squash" "$base" 'changed its base branch'
+
 setup_match 1 "$p1" "$squash" "$base"
 rm -f "$scratch/api/timeline.json"
 check 'PR timeline unavailable' false "$squash" "$base" 'cannot read the timeline of PR #1'

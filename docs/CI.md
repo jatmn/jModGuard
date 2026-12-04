@@ -195,7 +195,8 @@ the push is not forced; exactly one merged same-repository (non-fork) PR targeti
 `main` has the pushed commit as its merge commit; merging that PR head into the
 push's previous main commit reproduces the pushed tree cleanly, and every pushed
 path is one the PR changed, with a clean whitespace check over the pushed range;
-the PR's head branch has never had another PR and the PR never changed its base,
+the PR's head branch has never had another PR and the PR never changed its base
+(manually or by GitHub's automatic stacked-PR retarget),
 so every run on that branch tested a merge into `main` with `main`'s workflow; and
 a successful `pull_request` run of `ci.yml` for that head and branch has a
 successful **CI passed** job and an available `ci-validated-tree` artifact (kept
