@@ -902,6 +902,8 @@ if should_run publish-tests; then
   echo 'ci-preflight: bash scripts/publish-image-test.sh'
   bash scripts/publish-image-test.sh
   bash scripts/prepare-publication-test.sh
+  echo 'ci-preflight: bash scripts/reuse-pr-validation-test.sh'
+  bash scripts/reuse-pr-validation-test.sh
 fi
 
 if should_run bootstrap; then

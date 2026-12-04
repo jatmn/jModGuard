@@ -250,7 +250,9 @@ configuration, or when affected scope cannot be established; `--affected` select
 it by itself for CI orchestration and unclassified paths. It also remains
 available for an explicit complete check; see `docs/CI.md`. Do not run it for an
 ordinary change.
-The Publish workflow calls the same checks before publishing verified images. Pullfrog
+The Publish workflow calls the same checks before publishing verified images; an
+ordinary main push may instead reuse its merged PR's successful CI run on the identical
+tree (`scripts/reuse-pr-validation.sh`, see `docs/CI.md`). Pullfrog
 retains its owner-command workflow (`docs/PULLFROG.md`); Socket Security remains
 a separate manifest scan (`.github/workflows/socket.yml`). Set the
 repository Actions secret `SOCKET_SECURITY_API_KEY` to a Socket API key before

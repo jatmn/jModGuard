@@ -69,8 +69,9 @@ superseded runs; trusted publication runs queue without replacement or cancellat
 Rust caches reduce repeated downloads/compilation. PRs do not save the shared
 Rust target cache; GitHub isolates fork/PR caches from default-branch writes.
 Compiler-cache writes from PRs stay in that PR's merge-ref scope, which main and
-other PRs cannot restore. Main pushes populate the shared compiler baseline;
-scheduled/manual/tag validations use it read-only. Compiler-cache statistics
+other PRs cannot restore. Main pushes and the daily scheduled run populate the
+shared dependency and compiler baselines (the schedule keeps them fresh when main
+pushes reuse PR validation); manual/tag validations use them read-only. Compiler-cache statistics
 are included in each Rust job's log and summary.
 Cache entries contain no credentials.
 
@@ -188,11 +189,27 @@ They never publish images. Checkout does not persist credentials. A read-only
 workflow token authenticates the repository's Cargo Git patch while private.
 Pullfrog keeps its separate owner identity/command checks.
 
+An ordinary main push can reuse the CI run of the PR it merged instead of
+repeating it. **Reuse PR validation** accepts that run only if all of these hold:
+the push is not forced; exactly one merged same-repository (non-fork) PR targeting
+`main` has the pushed commit as its merge commit; merging that PR head into the
+push's previous main commit reproduces the pushed tree cleanly, and every pushed
+path is one the PR changed; and a successful `pull_request` run of `ci.yml` for
+that head has a successful **CI passed** job and an available `ci-validated-tree`
+artifact (kept 30 days). That artifact must record the same tree, that previous
+main commit as its diff base, and the PR head. The PR run then selected the same
+or more checks on the same files. Otherwise, including any API, Git or artifact
+error, Publish runs the full **Validate**. Squash, merge-commit and rebase merges
+can all qualify. If `main` moved after the PR's last CI run, the PR's diff base
+differs, so Validate runs; using **Update branch** before merging lets the merge
+reuse the updated run. Schedules, tags and manual runs always run full validation.
+
 After successful checks, trusted main pushes publish changed components. Release
 Please, source pinning and the component image builds run beside those checks;
 builds push only unsigned staging references. **Promote images**, which signs
 and moves every publication tag, still requires the checks (and release-source
-validation when it applies) to succeed in the same run. Staging references are
+validation when it applies) to succeed in the same run, or Validate to be skipped
+only because that verified PR run was reused. Staging references are
 not deleted afterwards, including when a later check fails, and a public bot or
 API build still refreshes its `:buildcache` tag (never signed or promoted). Owner
 pushes of `v*` tags publish release images. A daily schedule runs full validation
@@ -303,7 +320,8 @@ failure is real, fix it on `main` and release again.
 The plan binds the action's release tag to its reported source SHA, which can
 differ from the workflow's triggering commit. When it differs, the same reusable
 CI workflow checks out that exact pinned source and validates the diff from the
-already-validated workflow commit (`github.sha`) to that release source,
+already-validated workflow commit (`github.sha`, checked by Validate or the reused
+PR run) to that release source,
 selecting only the check groups affected by changed paths (the triggering
 commit's earlier event diff is not reused). If the release source is not a
 descendant of the validated commit, if the run is scheduled or non-main, if

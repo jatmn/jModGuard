@@ -131,6 +131,7 @@ expect "contracts frontend $api_embed_groups supply-chain" -- frontend/app.js --
 expect "contracts updater publish-tests supply-chain" scripts/publish-image.sh
 expect_each "contracts publish-tests supply-chain" \
   scripts/publish-image-test.sh scripts/prepare-publication.sh scripts/prepare-publication-test.sh \
+  scripts/reuse-pr-validation.sh scripts/reuse-pr-validation-test.sh \
   .release-please-manifest.json release-please-config.json
 expect "$rust" .release-please-manifest.json CHANGELOG.md Cargo.lock Cargo.toml
 

@@ -28,9 +28,44 @@ env:
   GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
 
 jobs:
+  # An ordinary main push whose merged PR already passed CI on the identical
+  # tree, from this push's previous main commit, reuses that run instead of
+  # repeating it. Any doubt or failure here runs the full Validate.
+  reuse-pr-ci:
+    name: Reuse PR validation
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      github.repository == 'jatmn/jModGuard'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+      run_id: ${{ steps.reuse.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the merged PR's CI run
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          JMODGUARD_PUSH_BEFORE: ${{ github.event.before }}
+          JMODGUARD_PUSH_FORCED: ${{ github.event.forced }}
+        run: bash scripts/reuse-pr-validation.sh
+
   ci:
     name: Validate
+    needs: reuse-pr-ci
     if: >-
+      !cancelled() &&
+      (needs.reuse-pr-ci.result != 'success' || needs.reuse-pr-ci.outputs.reused != 'true') &&
       (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
       github.repository == 'jatmn/jModGuard' &&
       (github.event_name != 'workflow_dispatch' ||
@@ -119,9 +154,12 @@ jobs:
   # fall back to the full snapshot otherwise.
   release-ci:
     name: Validate release source
-    needs: [ci, prepare-publication]
+    needs: [reuse-pr-ci, ci, prepare-publication]
     if: >-
-      always() && needs.ci.result == 'success' && needs.prepare-publication.result == 'success' &&
+      always() && needs.prepare-publication.result == 'success' &&
+      (needs.ci.result == 'success' ||
+       (needs.ci.result == 'skipped' && needs.reuse-pr-ci.result == 'success' &&
+        needs.reuse-pr-ci.outputs.reused == 'true')) &&
       needs.prepare-publication.outputs.release_sha != '' &&
       needs.prepare-publication.outputs.release_sha != github.sha
     uses: ./.github/workflows/ci.yml
@@ -200,9 +238,14 @@ jobs:
 
   publish-promote:
     name: Promote images
-    needs: [ci, release, prepare-publication, release-ci, publish-build]
+    needs: [reuse-pr-ci, ci, release, prepare-publication, release-ci, publish-build]
+    # Validate passed in this run, or was skipped only because reuse-pr-ci
+    # verified the merged PR's CI run on this exact tree.
     if: >-
-      always() && needs.ci.result == 'success' && needs.prepare-publication.result == 'success' &&
+      always() && needs.prepare-publication.result == 'success' &&
+      (needs.ci.result == 'success' ||
+       (needs.ci.result == 'skipped' && needs.reuse-pr-ci.result == 'success' &&
+        needs.reuse-pr-ci.outputs.reused == 'true')) &&
       needs.publish-build.result == 'success' &&
       github.repository == 'jatmn/jModGuard' && github.event_name != 'pull_request' &&
       (needs.release-ci.result == 'success' ||

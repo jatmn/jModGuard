@@ -191,7 +191,7 @@ classify() {
       add updater
       return
       ;;
-    scripts/publish-image-test.sh|scripts/prepare-publication.sh|scripts/prepare-publication-test.sh|.release-please-manifest.json|release-please-config.json)
+    scripts/publish-image-test.sh|scripts/prepare-publication.sh|scripts/prepare-publication-test.sh|scripts/reuse-pr-validation.sh|scripts/reuse-pr-validation-test.sh|.release-please-manifest.json|release-please-config.json)
       add publish-tests
       return
       ;;
