@@ -1,0 +1,256 @@
+//! Dual-process integration test: read-only API coordinates backup write pause,
+//! chunked restore staging, maintenance restore, and pre-restore download with
+//! a real bot writer listener over `WriterLink`.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use jmodguard::config::ApiProcessConfig;
+use jmodguard::db::{self, SqlExecutor};
+use jmodguard_api::web::state::ApiState;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+use tower_sessions::{MemoryStore, Session};
+
+async fn send(
+    router: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("origin", "https://panel.example.test");
+    if !content_type.is_empty() {
+        b = b.header("content-type", content_type);
+    }
+    let resp = router
+        .clone()
+        .oneshot(b.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let st = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap()
+        .to_vec();
+    (st, bytes)
+}
+
+#[tokio::test]
+async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_writer() {
+    let dir = std::env::temp_dir().join(format!(
+        "jmg-dual-backup-test-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("core.db");
+    let bot_db = db::Db::open(&db_path, 4).unwrap();
+    bot_db
+        .with_conn(|conn| {
+            let tx = conn.transaction_immediate()?;
+            tx.execute_batch_bounded(
+                "INSERT INTO events (guild_id, event_type, data, created_at)
+                 VALUES (5050, 'warn', '{\"dual\":\"initial\"}', '2026-12-03 10:00:00')",
+                64 * 1024,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let secret = "b".repeat(48);
+    let mut bot_cfg = jmodguard_bot::config::BotProcessConfig::default();
+    bot_cfg.bot.owner_id = 42;
+    bot_cfg.bot.control_bind = "127.0.0.1:0".to_owned();
+    bot_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret.clone());
+    bot_cfg.db.path = db_path.clone();
+    bot_cfg.evidence.backend = "none".to_owned();
+
+    let bot_state = jmodguard_bot::state::BotState::new(bot_cfg, bot_db.clone()).unwrap();
+    bot_state.activation.mark_lock_held(true);
+    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot_state))
+        .unwrap()
+        .expect("bot control listener bound");
+
+    let api_db = db::Db::open_with(db::DbOpenOptions {
+        path: db_path.clone(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 4,
+        migrate: false,
+        read_only: true,
+        default_prefix: "!".to_owned(),
+        retention_days: 30,
+    })
+    .unwrap();
+    assert!(api_db.is_read_only());
+
+    let mut api_cfg = ApiProcessConfig::default();
+    api_cfg.bot.owner_id = 42;
+    api_cfg.bot.control_target = bound.to_string();
+    api_cfg.bot.control_secret = jmodguard::config::ControlSecret::new(secret);
+    api_cfg.db.path = db_path;
+    api_cfg.web.base_url = "https://panel.example.test".to_owned();
+    api_cfg.evidence.backend = "none".to_owned();
+
+    let api_state = ApiState::new(api_cfg, api_db).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let session = Session::new(None, store.clone(), None);
+    session.insert("discord_user_id", 42u64).await.unwrap();
+    session.insert("access_token", "tok").await.unwrap();
+    session.insert("refresh_token", "ref").await.unwrap();
+    session.save().await.unwrap();
+    let owner_cookie = format!("jmodguard_session={}", session.id().unwrap());
+    api_state.install_session_store((*store).clone());
+    let router = jmodguard_api::web::router(Arc::clone(&api_state));
+
+    // 1. Export from read-only API (pauses bot writes via WriterLink, reads, resumes).
+    let (st, body) = send(
+        &router,
+        "/api/owner/backups/export",
+        &owner_cookie,
+        "application/json",
+        br#"{"include_evidence":false}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "export: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let job_id = serde_json::from_slice::<Value>(&body).unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let art_id = loop {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (_, b) = send(
+            &router,
+            &format!("/api/owner/backups/jobs/{job_id}"),
+            &owner_cookie,
+            "",
+            Vec::new(),
+        )
+        .await;
+        let j: Value = serde_json::from_slice(&b).unwrap();
+        if j["job"]["state"] == "succeeded" {
+            break j["job"]["artifact"]["id"].as_str().unwrap().to_owned();
+        }
+        assert_ne!(j["job"]["state"], "failed", "dual export failed: {j}");
+    };
+    assert!(
+        !bot_state.activation.is_backup_paused(),
+        "bot writes must resume after export"
+    );
+
+    let (st, archive_bytes) = send(
+        &router,
+        &format!("/api/owner/backups/{art_id}/download"),
+        &owner_cookie,
+        "",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Mutate live DB on bot side.
+    bot_db
+        .with_conn(|conn| {
+            let tx = conn.transaction_immediate()?;
+            tx.execute_batch_bounded("DELETE FROM events WHERE guild_id = 5050", 64 * 1024)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // 2. Preview + apply restore through read-only API -> bot writer!
+    let (st, body) = send(
+        &router,
+        "/api/owner/backups/restore/preview",
+        &owner_cookie,
+        "application/octet-stream",
+        archive_bytes,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prev: Value = serde_json::from_slice(&body).unwrap();
+    let pid = prev["preview_id"].as_str().unwrap().to_owned();
+    let phrase = prev["preview"]["confirmation_phrase"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st, body) = send(
+        &router,
+        "/api/owner/backups/restore/apply",
+        &owner_cookie,
+        "application/json",
+        serde_json::to_vec(&json!({ "preview_id": pid, "confirmation": phrase })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rjob_id = serde_json::from_slice::<Value>(&body).unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pre_id = loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (_, b) = send(
+            &router,
+            &format!("/api/owner/backups/jobs/{rjob_id}"),
+            &owner_cookie,
+            "",
+            Vec::new(),
+        )
+        .await;
+        let j: Value = serde_json::from_slice(&b).unwrap();
+        if j["job"]["state"] == "succeeded" {
+            break j["job"]["pre_restore_artifact"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
+        assert_ne!(j["job"]["state"], "failed", "dual restore failed: {j}");
+    };
+
+    // Bot resumed writes & API lifted maintenance & bot pre-restore backup streams through API!
+    assert!(!bot_state.activation.is_backup_paused());
+    assert!(!api_state.backups.is_maintenance_active());
+    let (st, pre_bytes) = send(
+        &router,
+        &format!("/api/owner/backups/{pre_id}/download"),
+        &owner_cookie,
+        "",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pre_bytes.starts_with(b"JMGBAK01"));
+
+    // Original event is restored on live DB!
+    let restored: i64 = api_state
+        .db
+        .with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let n: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM events WHERE guild_id = 5050",
+                (),
+                |r| Ok(r.get(0)?),
+            )?;
+            tx.finish_read()?;
+            Ok(n)
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

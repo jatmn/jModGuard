@@ -177,8 +177,11 @@ case/evidence records or credentials are copied into these tables; historical gu
 and membership are unchanged. This is not the final tenant schema or removal/purge mechanism.
 
 Start matching bot/API binaries with bot migration first. Version10 and version11 binaries reject version12;
-rollback needs the pre-upgrade database and matching binaries. No backup automation, live
-Bunny validation or distributed consistency certification is supplied. The local
+rollback needs the pre-upgrade database and matching binaries. Owner-triggered
+logical backup export and maintenance restore are available in **Administration →
+Database backups** (walking the evidence journal and preserving guild-store
+triggers, indexes, and identity stamps); scheduled backup automation, live
+Bunny validation, and distributed consistency certification remain separate. The local
 SQLite [member-directory sizing fixtures](MEMBERS.md#storage-sizing) estimate
 stored bytes only.
 Local tests cover separate schema rejection, identity replacement after open, conflicting

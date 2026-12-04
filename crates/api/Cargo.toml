@@ -20,6 +20,7 @@ axum = { version = "0.8", features = ["json"] }
 base64 = "0.23.1"
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
+http-body = "1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset", "form"] }
 ring = { version = "0.17", default-features = false, features = ["std"] }

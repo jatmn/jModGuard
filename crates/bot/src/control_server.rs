@@ -211,8 +211,10 @@ fn spawn_listener(
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(QUEUE);
     let results: Results = Arc::new(Mutex::new(HashMap::new()));
+    let backup_state = Arc::new(crate::backup_control::BotBackupState::default());
     let worker = Arc::clone(&app);
     let worker_results = Arc::clone(&results);
+    let worker_backup = Arc::clone(&backup_state);
     tokio::spawn(async move {
         let now_ms = || {
             #[cfg(test)]
@@ -222,14 +224,22 @@ fn spawn_listener(
             control::now_ms()
         };
         while let Some(job) = rx.recv().await {
-            while worker.activation.moderation_depth() > 0 && worker.activation.may_record() {
-                #[cfg(test)]
-                if let Some(waiting) = hooks.waiting_for_moderation.take() {
-                    let _ = waiting.send(());
+            let is_backup_op = crate::backup_control::is_backup_control_op(&job.op);
+            if !is_backup_op {
+                while worker.activation.moderation_depth() > 0 && worker.activation.may_record() {
+                    #[cfg(test)]
+                    if let Some(waiting) = hooks.waiting_for_moderation.take() {
+                        let _ = waiting.send(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let reply = if !worker.activation.may_record() {
+            let writer_ok = if is_backup_op {
+                worker.activation.has_writer_authority()
+            } else {
+                worker.activation.may_record()
+            };
+            let reply = if !writer_ok {
                 not_the_writer()
             } else if now_ms() > job.expires_ms {
                 ControlReply::Failed {
@@ -238,7 +248,12 @@ fn spawn_listener(
                 }
             } else {
                 let decision = authorize_write(&worker, &job).await;
-                if !worker.activation.may_record() {
+                let writer_still_ok = if is_backup_op {
+                    worker.activation.has_writer_authority()
+                } else {
+                    worker.activation.may_record()
+                };
+                if !writer_still_ok {
                     not_the_writer()
                 } else if now_ms() > job.expires_ms {
                     ControlReply::Failed {
@@ -247,6 +262,18 @@ fn spawn_listener(
                     }
                 } else if let Some(rejected) = reject_unauthorized_control(decision) {
                     rejected
+                } else if is_backup_op {
+                    match crate::backup_control::handle_backup_control(
+                        &worker,
+                        &worker_backup,
+                        job.op,
+                    )
+                    .await
+                    {
+                        Ok(ControlReply::Waiting) => not_the_writer(),
+                        Ok(reply) => reply,
+                        Err(error) => control::failure_reply(&error),
+                    }
                 } else {
                     match db::apply_control_as(
                         &worker.db,
@@ -463,10 +490,20 @@ fn handle(
             ),
         }
     }
-    let Some(_hold) = activation.hold_control() else {
-        forget(results, &request_id);
-        let _ = reply(stream, &not_the_writer());
-        return;
+    let _hold = if crate::backup_control::is_backup_control_op(&op) {
+        if !activation.has_writer_authority() {
+            forget(results, &request_id);
+            let _ = reply(stream, &not_the_writer());
+            return;
+        }
+        None
+    } else {
+        let Some(hold) = activation.hold_control() else {
+            forget(results, &request_id);
+            let _ = reply(stream, &not_the_writer());
+            return;
+        };
+        Some(hold)
     };
     let (send, recv) = std::sync::mpsc::channel();
     if tx

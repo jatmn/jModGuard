@@ -243,7 +243,7 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                     .saturating_mul(512)
                     .saturating_add(receipt_pages)
                     .saturating_add(schema_growth)
-            } else if matches!(target, 28 | 29 | 31 | 33) {
+            } else if matches!(target, 28 | 29 | 31 | 33 | 36) {
                 // Empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {

@@ -421,7 +421,7 @@ fn pre_v0_2_0_core_is_refused_without_schema_or_data_changes() {
 }
 
 #[test]
-fn v0_2_3_upgrade_uses_one_core_migration() {
+fn v0_2_3_upgrade_skips_applied_migrations() {
     let path = tmp_db_path("migrate_skips_applied");
     let conn = Connection::open(&path).unwrap();
     replay_released_core(&conn, V0_2_3_CORE_VERSION);
@@ -430,10 +430,14 @@ fn v0_2_3_upgrade_uses_one_core_migration() {
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
     let mut conn = Connection::open(&path).unwrap();
     migrate_conn(&mut conn).unwrap();
+    let pending = MIGRATIONS
+        .iter()
+        .filter(|(version, _)| *version > V0_2_3_CORE_VERSION)
+        .count();
     assert_eq!(
         probe.immediate(),
-        2,
-        "baseline read plus the one pending migration"
+        1 + pending as u64,
+        "baseline read plus only the pending migrations after v0.2.3"
     );
     assert_eq!(
         conn.query_row("PRAGMA user_version", (), |r| Ok(r.get::<i64>(0)?))

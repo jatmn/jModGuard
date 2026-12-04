@@ -298,3 +298,16 @@ guild ignore filters no longer apply to system logs.
 The bot applies this migration during the
 [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to core schema
 35. The guild schema stays at 25.
+
+## Owner database backup audit log
+
+Migration 0036 adds `backup_audit_log` in core to record owner-visible audit
+entries for **Administration → Database backups** exports, downloads, dry-run
+restore previews, restore starts, completions, failures, and cancellations.
+Audit rows record actor ID, timestamp, schema versions, archive SHA-256
+checksum, outcome, and bounded sanitized detail; archive contents, passwords,
+credentials, and moderation/member payloads are never stored in audit rows.
+The bot applies this migration during the
+[paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to core schema
+36. The guild schema stays at 25. Rollback across this schema hop still requires
+matching older binaries and a pre-upgrade backup.

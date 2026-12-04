@@ -350,8 +350,8 @@ done
 for component in bot api webui; do
   readarray -d '' -t schema_args < <(build_args "$component" "$HEAD_SHA" "" . "" current "$(staging_ref "$component")")
   for field in min-schema max-schema result-schema; do
-    contains_arg "io.jmodguard.${field}=35" "${schema_args[@]}" \
-      || fail "${component} must advertise current schema 35 (${field})"
+    contains_arg "io.jmodguard.${field}=36" "${schema_args[@]}" \
+      || fail "${component} must advertise current schema 36 (${field})"
   done
 done
 

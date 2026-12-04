@@ -52,8 +52,10 @@ WebUI image using the [WebUI guide](WEBUI.md). Build the source assets with the 
 5. Open the WebUI and log in as the configured bot owner. **Administration** uses
    the existing session. For Bunny image updates and required launcher/provider
    configuration, follow [BUNNY-UPDATES.md](BUNNY-UPDATES.md).
-6. Verify an operator-controlled backup and restore procedure before production.
-   The application does not provide automatic archive or backup-copy cleanup.
+6. Verify a complete backup and restore drill before production using
+   **Administration → Database backups** (see [CONFIGURATION.md](CONFIGURATION.md#backups)).
+   The application does not provide scheduled backup automation or automatic
+   cleanup of previously downloaded backup archives.
 
 7. Open **Members** in the guild dashboard to see the automatic initial import
    and its progress. The bot fetches the roster itself in pages of 100 at least

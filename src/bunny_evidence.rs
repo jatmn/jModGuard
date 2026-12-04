@@ -313,6 +313,122 @@ impl BunnyEvidenceStore {
         &self.storage_id
     }
 
+    /// Read a journal-listed object directly from Bunny Storage for backup export,
+    /// verifying exact length and SHA-256 without relying on zone listing.
+    pub async fn read_object_for_backup(
+        &self,
+        object_key: &str,
+        expected_bytes: u64,
+        expected_sha: &str,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            object_key.starts_with("evidence/")
+                && !object_key.contains("..")
+                && !object_key.contains('\\'),
+            "invalid derived object key"
+        );
+        self.verify_resource().await?;
+        self.timed(async {
+            let mut response = self
+                .send(self.request(Method::GET, object_key, Body::empty())?)
+                .await?;
+            ensure!(
+                response.status() == StatusCode::OK,
+                "stored evidence unavailable"
+            );
+            let mut received = Vec::new();
+            let mut digest = Digest::new(&SHA256);
+            while let Some(chunk) = response.body_mut().data().await {
+                let chunk = chunk.map_err(|_| anyhow::anyhow!("evidence read interrupted"))?;
+                ensure!(
+                    received.len() as u64 + chunk.len() as u64 <= expected_bytes,
+                    "stored evidence exceeds reservation"
+                );
+                digest.update(&chunk);
+                received.extend_from_slice(&chunk);
+            }
+            ensure!(
+                received.len() as u64 == expected_bytes
+                    && digest_hex(digest.finish()) == expected_sha,
+                "stored evidence checksum or size mismatch"
+            );
+            Ok(received)
+        })
+        .await
+    }
+
+    /// Restore an archived evidence object to Bunny Storage using HTTP PUT with
+    /// the uppercase SHA-256 `Checksum` header, then verify readback.
+    pub async fn restore_object_from_backup(
+        &self,
+        object_key: &str,
+        bytes: Vec<u8>,
+        expected_sha: &str,
+    ) -> Result<()> {
+        ensure!(
+            object_key.starts_with("evidence/")
+                && !object_key.contains("..")
+                && !object_key.contains('\\'),
+            "invalid derived object key"
+        );
+        let actual_sha = digest_hex(ring::digest::digest(&SHA256, &bytes));
+        ensure!(
+            actual_sha == expected_sha,
+            "archived evidence checksum mismatch before restore"
+        );
+        self.verify_resource().await?;
+        let expected_len = u64::try_from(bytes.len())?;
+        let mut request = self.request(Method::PUT, object_key, Body::from(bytes))?;
+        request
+            .headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(expected_len));
+        request.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        request.headers_mut().insert(
+            "Checksum",
+            HeaderValue::from_str(&expected_sha.to_ascii_uppercase())?,
+        );
+        self.timed(async {
+            let response = self.send(request).await?;
+            ensure!(
+                response.status() == StatusCode::CREATED || response.status() == StatusCode::OK,
+                "Bunny evidence restore PUT was not acknowledged"
+            );
+            Ok(())
+        })
+        .await?;
+        let _ = self
+            .read_object_for_backup(object_key, expected_len, expected_sha)
+            .await?;
+        Ok(())
+    }
+
+    /// Remove a Bunny Storage object during restore rollback.
+    pub async fn delete_object_for_backup_rollback(&self, object_key: &str) -> Result<()> {
+        ensure!(
+            object_key.starts_with("evidence/")
+                && !object_key.contains("..")
+                && !object_key.contains('\\'),
+            "invalid derived object key"
+        );
+        self.verify_resource().await?;
+        self.timed(async {
+            let response = self
+                .send(self.request(Method::DELETE, object_key, Body::empty())?)
+                .await?;
+            ensure!(
+                response.status() == StatusCode::OK
+                    || response.status() == StatusCode::NO_CONTENT
+                    || response.status() == StatusCode::NOT_FOUND,
+                "Bunny evidence rollback delete failed"
+            );
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn capture<R: AsyncRead + AsyncSeek + Unpin + Send + 'static>(
         &self,
         store: GuildDataStore,

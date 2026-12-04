@@ -311,6 +311,7 @@ pub struct ApiState {
     pub(super) member_roles: std::sync::Mutex<MemberRolesCache>,
     pub preview: DashMap<String, crate::web::preview::PreviewGrant>,
     pub usage_cache: crate::web::usage::UsageCache,
+    pub backups: crate::web::backups::BackupManager,
     pub(super) bunny_costs: super::bunny_costs::Cache,
     pub resource_cache: crate::web::resources::ResourceCache,
     pub analytics_cache: AnalyticsCache,
@@ -371,6 +372,7 @@ impl ApiState {
             member_roles: std::sync::Mutex::new(std::collections::HashMap::new()),
             preview: DashMap::new(),
             usage_cache: crate::web::usage::UsageCache::default(),
+            backups: crate::web::backups::BackupManager::default(),
             bunny_costs: super::bunny_costs::Cache::default(),
             resource_cache: crate::web::resources::ResourceCache::default(),
             analytics_cache: AnalyticsCache::default(),
@@ -493,6 +495,10 @@ impl ApiState {
 
     pub async fn commit(&self, op: db::ControlOp) -> Result<db::ControlReply> {
         self.commit_actor(0, op).await
+    }
+
+    pub(super) fn has_writer(&self) -> bool {
+        self.writer.is_some()
     }
 
     pub(super) async fn server_enrollment_removal_supported(&self) -> bool {

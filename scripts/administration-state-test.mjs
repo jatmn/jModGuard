@@ -1014,9 +1014,9 @@ test("owner saves the boot repair alert channel as a string ID through the API",
   assert.ok(view.elements.get("alert-channel-unset"));
 });
 
-// #613: Administration is for update processing only. Database Usage and Platform
-// analytics moved to the workspace Owner section.
-test("Administration offers only Updates and never reads usage or platform analytics", async () => {
+// #613 / #1129: Administration hosts Updates and Database backups only.
+// Database Usage and Platform analytics stay in the workspace Owner section.
+test("Administration offers Updates and Database backups and never reads usage or platform analytics", async () => {
   const calls = [];
   const view = await ready(async (url) => {
     calls.push(url);
@@ -1024,11 +1024,155 @@ test("Administration offers only Updates and never reads usage or platform analy
   });
   const body = view.elements.get("content");
   assert.equal(view.elements.get("admin-title").textContent, "Updates");
-  assert.equal(body.querySelector("nav"), null, "no Administration page navigation remains");
+  assert.ok(view.elements.get("admin-tab-updates"));
+  assert.ok(view.elements.get("admin-tab-backups"));
   for (const id of ["show-updates", "show-database-usage", "show-analytics", "database-usage", "platform-analytics"])
     assert.equal(view.elements.get(id), null, id);
   assert.doesNotMatch(textOf(body), /Database Usage|Analytics/);
   assert.deepEqual([...new Set(calls)], ["/api/updates"]);
+});
+
+test("owner Database backups tab creates exports, previews restore with typed confirmation, unlocks encrypted archives, and displays audit log", async () => {
+  const calls = [];
+  let jobPolls = 0;
+  const backupOverview = {
+    deployment: {
+      core_schema_family: "jmodguard-core-1",
+      core_schema_version: 36,
+      guild_schema_family: "jmodguard-guild-1",
+      guild_schema_version: 25,
+      remote_database: false,
+      evidence_backend: "local",
+      evidence_enabled: true,
+      configured_stores: [{ store_id: "0123456789abcdef0123456789abcdef", policy: { kind: "shared" }, schema_version: 25 }],
+      size_cap_bytes: 4 * 1024 * 1024 * 1024,
+      maintenance_active: false,
+    },
+    active_job: null,
+    jobs: [],
+    artifacts: [{
+      id: "bak-1",
+      kind: "export",
+      filename: "jmodguard-backup-1-abcdef123456.jmgbak",
+      created_at: "2026-12-03T10:00:00Z",
+      created_at_unix: NOW_SECONDS - 60,
+      archive_bytes: 2048,
+      archive_sha256: "a".repeat(64),
+      encrypted: false,
+      core_schema_version: 36,
+      guild_schema_versions: { "0123456789abcdef0123456789abcdef": 25 },
+      evidence_included: true,
+      evidence_objects: 2,
+    }],
+    audit: [{
+      id: 1,
+      created_at: NOW_SECONDS - 30,
+      actor_user_id: "42",
+      action: "export_created",
+      core_schema_version: 36,
+      guild_schema_versions: {},
+      archive_checksum: "a".repeat(64),
+      outcome: "success",
+      detail: "size=2048 bytes",
+    }],
+  };
+
+  const view = await ready(async (url, options = {}) => {
+    calls.push({ url, body: options.body });
+    if (url === "/api/owner/backups") return response(backupOverview);
+    if (url === "/api/owner/backups/export") {
+      return response({ job: { id: "job-exp-1", kind: "export", state: "running", phase: "exporting", message: "Exporting..." } });
+    }
+    if (url === "/api/owner/backups/jobs/job-exp-1") {
+      jobPolls++;
+      return response({ job: { id: "job-exp-1", kind: "export", state: "succeeded", phase: "complete", message: "Backup archive is ready to download." } });
+    }
+    if (url === "/api/owner/backups/restore/preview") {
+      return response({ preview_id: "prev-1", encrypted: true, needs_password: true, archive_sha256: "b".repeat(64), archive_bytes: 1024 });
+    }
+    if (url === "/api/owner/backups/restore/unlock") {
+      return response({
+        preview_id: "prev-1",
+        encrypted: true,
+        needs_password: false,
+        preview: {
+          archive_sha256: "b".repeat(64),
+          content_sha256: "c".repeat(64),
+          archive_bytes: 1024,
+          encrypted: true,
+          product: "jmodguard",
+          release_version: "0.2.4",
+          created_at: "2026-12-03T10:00:00Z",
+          created_at_unix: NOW_SECONDS - 100,
+          compatible: true,
+          refusal_reason: null,
+          confirmation_phrase: "RESTORE BBBBBBBB",
+          core: { archive_family: "jmodguard-core-1", archive_version: 35, live_version: 36, will_migrate: true, tables: 10, indexes: 10, triggers: 0, views: 0, archive_rows: 42, live_rows: 50, part_sha256: "d".repeat(64) },
+          guild_stores: [{ store_id: "0123456789abcdef0123456789abcdef", policy: { kind: "shared" }, archive_family: "jmodguard-guild-1", archive_version: 25, live_version: 25, will_migrate: false, matched_live_store: true, tables: 20, indexes: 20, triggers: 40, views: 0, archive_rows: 10, live_rows: 12, part_sha256: "e".repeat(64) }],
+          evidence: { included: true, object_count: 1, total_bytes: 512, live_backend: "local", part_sha256: "f".repeat(64) },
+          warnings: ["Restoring this backup replaces EVERY hosted Discord server on this deployment, not just one."],
+        },
+      });
+    }
+    if (url === "/api/owner/backups/restore/apply") {
+      return response({ job: { id: "job-res-1", kind: "restore", state: "running", phase: "entering_maintenance", message: "Entering maintenance..." } });
+    }
+    if (url === "/api/owner/backups/jobs/job-res-1") {
+      return response({ job: { id: "job-res-1", kind: "restore", state: "succeeded", phase: "complete", message: "Restore completed." } });
+    }
+    return response(state([record()]));
+  });
+
+  const setReactProp = (element, event) =>
+    flushSync(() => element[Object.keys(element).find(k => k.startsWith("__reactProps"))].onChange(event));
+
+  // Switch to Database backups tab.
+  await fire(view.elements.get("admin-tab-backups"), "click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.elements.get("admin-title").textContent, "Database backups");
+  assert.ok(view.elements.get("backups"));
+  assert.equal(view.elements.get("backup-include-evidence").checked, true);
+  assert.match(textOf(view.elements.get("backup-audit-rows")), /export_created/);
+
+  // Create encrypted backup and confirm password field is cleared immediately.
+  const expPass = view.elements.get("backup-export-password");
+  setReactProp(expPass, { target: { value: "my-archive-pass" } });
+  await fire(view.elements.get("backup-create-btn"), "click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.elements.get("backup-export-password").value, "", "export password must be cleared immediately");
+  const exportCall = calls.find(c => c.url === "/api/owner/backups/export");
+  assert.deepEqual(JSON.parse(exportCall.body), { include_evidence: true, password: "my-archive-pass" });
+
+  // Run scheduled backup poll timer to completion.
+  const pollTimers = [...view.timers.values()].filter(t => t.delay === 500);
+  assert.ok(pollTimers.length > 0);
+  await pollTimers.at(-1).callback();
+  assert.equal(jobPolls, 1);
+
+  // Select file -> preview -> encrypted unlock -> typed confirmation gates Apply button!
+  setReactProp(view.elements.get("backup-restore-file"), { target: { files: [new Uint8Array([1, 2, 3])] } });
+  await fire(view.elements.get("backup-preview-btn"), "click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(view.elements.get("backup-unlock-panel"), "encrypted archive must prompt for unlock password");
+
+  setReactProp(view.elements.get("backup-unlock-password"), { target: { value: "unlock-pass" } });
+  await fire(view.elements.get("backup-unlock-btn"), "click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(view.elements.get("backup-preview-panel"), "preview panel must appear after unlock");
+  assert.match(textOf(view.elements.get("backup-preview-panel")), /EVERY hosted Discord server/);
+  assert.equal(view.elements.get("backup-apply-btn").disabled, true, "Apply must stay disabled until exact typed confirmation");
+
+  // Wrong confirmation keeps Apply disabled.
+  setReactProp(view.elements.get("backup-confirm-input"), { target: { value: "RESTORE WRONG" } });
+  assert.equal(view.elements.get("backup-apply-btn").disabled, true);
+
+  // Exact typed confirmation enables Apply and submits restore.
+  setReactProp(view.elements.get("backup-confirm-input"), { target: { value: "RESTORE BBBBBBBB" } });
+  assert.equal(view.elements.get("backup-apply-btn").disabled, false);
+  await fire(view.elements.get("backup-apply-btn"), "click");
+  await new Promise(resolve => setImmediate(resolve));
+  const applyCall = calls.find(c => c.url === "/api/owner/backups/restore/apply");
+  assert.deepEqual(JSON.parse(applyCall.body), { preview_id: "prev-1", confirmation: "RESTORE BBBBBBBB" });
 });
 
 // #588: the Administration page controls draw the shared SVG icon set.
