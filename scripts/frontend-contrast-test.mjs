@@ -207,22 +207,24 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
   });
 }
 
-test("page notices use soft status alerts", () => {
-  // A solid alert paints the status color as the background; ours are tuned as text colors.
+test("page notices use soft status alerts and dead daisyUI modifiers are removed", () => {
+  // .alert always paints a soft tinted surface; dead daisyUI modifiers stay unused.
+  assert.match(rule(".alert", controls), /color-mix\(in oklab, var\(--status-tone\) 8%, var\(--panel\)\)/);
+  assert.match(rule(".badge", controls), /color-mix\(in oklab, var\(--status-tone\) 12%, var\(--panel\)\)/);
   for (const page of ["app.js", "administration.js"]) {
     const source = readFileSync(new URL(`../frontend/${page}`, import.meta.url), "utf8");
     const notices = [...source.matchAll(/className:\s*("[^"\n]*"|`[^`]*`)/g)]
       .map(([, literal]) => literal)
       .filter((literal) => /(?:^|[\s"`])alert\s/.test(literal));
     assert.ok(notices.length > 0, `${page} has no alert class lists`);
-    for (const className of notices)
-      assert.match(className, /\balert-soft\b/, `${page}: ${className}`);
-    // A class list kept in a variable or helper is still a literal somewhere.
-    const solid = [...source.matchAll(/"[^"\n]*"|'[^'\n]*'|`[^`]*`/g)]
-      .map(([literal]) => literal)
-      .filter((literal) => /(?:^|[\s"'`])alert\s(?:.*\s)?alert-(?:warning|info|error|success)\b/.test(literal));
-    for (const literal of solid)
-      assert.match(literal, /\balert-soft\b/, `${page}: ${literal}`);
+  }
+  const deadModifiers = /\b(?:alert-soft|badge-soft|badge-sm|badge-neutral|menu-sm|toggle-sm|toast-end|toast-bottom)\b/;
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, deadModifiers, `${file} contains retired daisyUI modifier`);
   }
 });
 
@@ -1186,4 +1188,74 @@ test("server rail enlarges icons in rem units while preserving compact picker ic
       assert.ok(ratio >= floor, `${theme} ${label}: ${ratio.toFixed(2)}:1 (need >= ${floor}:1)`);
     }
   }
+});
+
+test("frontend uses in-app confirmation modals instead of native browser dialogs", () => {
+  for (const file of ["app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js", "icons.js", "state.js"]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\b(?:window\.)?(?:confirm|alert|prompt)\s*\(/, `${file} must not call native browser dialogs`);
+  }
+  const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
+  assert.ok(focus[1].split(/,\s*/).includes(".mantine-CloseButton-root"), "shared :focus-visible ring covers .mantine-CloseButton-root");
+  assert.equal(declaration(rule(".sf-confirm-dialog"), "background"), "var(--panel)");
+  assert.equal(declaration(rule(".sf-confirm-dialog"), "border"), "1px solid var(--shell-border)");
+  assert.equal(declaration(rule(".sf-confirm-title"), "color"), "var(--text)");
+  assert.equal(declaration(rule(".sf-confirm-message"), "color"), "var(--text)");
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    assert.ok(contrast(colors["--text"], colors["--panel"]) >= 4.5, `${theme} confirm dialog text on --panel`);
+    assert.ok(contrast(colors["--shell-border"], colors["--panel"]) >= 3, `${theme} confirm dialog border on --panel`);
+    assert.ok(contrast(colors["--text"], colors["--panel2"]) >= 4.5, `${theme} Sentinel list alternating row text`);
+  }
+});
+
+test("every static class token in frontend markup has a CSS rule (excluding #1128 TabServerEnrollment)", () => {
+  const defined = new Set();
+  for (const [, cls] of (css + "\n" + controls).matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)) defined.add(cls);
+  // TabServerEnrollment layout overhaul is tracked separately in #1128.
+  const enrollmentDeferred = new Set(["list", "list-row", "list-col-grow"]);
+  const stripTemplates = (text) => {
+    let out = "";
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "$" && text[i + 1] === "{") {
+        depth++;
+        out += " ";
+        i++;
+      } else if (depth > 0 && text[i] === "{") {
+        depth++;
+      } else if (depth > 0 && text[i] === "}") {
+        depth--;
+      } else if (depth === 0) {
+        out += text[i];
+      }
+    }
+    return out;
+  };
+  const files = [
+    "app.js", "administration.js", "charts.js", "list-controls.js", "appearance.js", "icons.js",
+    "index.html", "administration/index.html",
+  ];
+  const undefinedTokens = [];
+  for (const file of files) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    const lines = source.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const matches = [
+        ...line.matchAll(/className:\s*(?:"([^"]*)"|`([^`]*)`|'([^']*)')/g),
+        ...line.matchAll(/class="([^"]*)"/g),
+      ];
+      for (const m of matches) {
+        const raw = stripTemplates(m[1] ?? m[2] ?? m[3]);
+        for (const tok of raw.split(/\s+/).filter(Boolean)) {
+          if (tok.endsWith("-")) continue;
+          if (!defined.has(tok) && !enrollmentDeferred.has(tok)) {
+            undefinedTokens.push(`${file}:${i + 1} .${tok}`);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(undefinedTokens, [], `undefined frontend CSS classes: ${undefinedTokens.join(", ")}`);
 });

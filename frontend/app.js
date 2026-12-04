@@ -49,6 +49,125 @@ const ui = createState({
   draftBaselines: {},
   pendingDrafts: null
 });
+const confirmUi = createState({ dialog: null });
+let pendingConfirm = null;
+let leaveDiscardSeq = 0;
+function resolveConfirm(accepted) {
+  const current = pendingConfirm;
+  pendingConfirm = null;
+  confirmUi.set({ dialog: null });
+  current?.(Boolean(accepted));
+}
+function confirmAction(message, options = {}) {
+  if (pendingConfirm) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    pendingConfirm = resolve;
+    confirmUi.set({
+      dialog: {
+        title: options.title || "Confirm action",
+        message: String(message),
+        confirmLabel: options.confirmLabel || "Confirm",
+        cancelLabel: options.cancelLabel || "Cancel",
+        destructive: Boolean(options.destructive),
+      },
+    });
+  });
+}
+function confirmLeave() {
+  return confirmAction("Discard unsaved changes?", {
+    title: "Discard unsaved changes",
+    confirmLabel: "Discard changes",
+    cancelLabel: "Keep editing",
+    destructive: true,
+  }).then((accepted) => {
+    if (accepted) leaveDiscardSeq += 1;
+    return accepted;
+  });
+}
+function afterAllowed(result, next) {
+  if (result && typeof result.then === "function") {
+    return result.then((ok) => {
+      if (ok) next();
+      return ok;
+    });
+  }
+  if (!result) return false;
+  next();
+  return true;
+}
+function runAfterLeave(action) {
+  if (ui.getSnapshot().activity === "busy") return false;
+  if (ui.getSnapshot().edits !== "dirty") {
+    action();
+    return true;
+  }
+  return afterAllowed(confirmLeave(), action);
+}
+function ConfirmDialog() {
+  const dialog = useStore(confirmUi, (snapshot) => snapshot.dialog);
+  return h(
+    Modal.Root,
+    {
+      opened: Boolean(dialog),
+      onClose: () => resolveConfirm(false),
+      centered: true,
+      radius: "md",
+      size: "28rem",
+      zIndex: 350,
+      yOffset: "var(--dialog-gutter)",
+      xOffset: "var(--dialog-gutter)",
+      transitionProps: { duration: 0 },
+      classNames: { content: "sf-confirm-dialog" },
+    },
+    h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
+    h(
+      Modal.Content,
+      {
+        "data-confirm-dialog": "true",
+      },
+      h(
+        Modal.Header,
+        { className: "sf-confirm-header" },
+        h(Modal.Title, { className: "sf-confirm-title" }, dialog?.title || "Confirm action"),
+        h(Modal.CloseButton, { "aria-label": "Close confirmation" }),
+      ),
+      h(
+        Modal.Body,
+        { className: "sf-confirm-body" },
+        h("p", { className: "sf-confirm-message" }, dialog?.message || ""),
+      ),
+      h(
+        "footer",
+        { className: "sf-confirm-footer" },
+        h(
+          Button,
+          {
+            type: "button",
+            variant: "default",
+            size: "sm",
+            "data-confirm-cancel": "true",
+            "data-autofocus": dialog?.destructive ? "true" : undefined,
+            onClick: () => resolveConfirm(false),
+          },
+          dialog?.cancelLabel || "Cancel",
+        ),
+        h(
+          Button,
+          {
+            type: "button",
+            variant: "filled",
+            color: dialog?.destructive ? "red" : undefined,
+            size: "sm",
+            "data-confirm-accept": "true",
+            "data-autofocus": !dialog?.destructive ? "true" : undefined,
+            onClick: () => resolveConfirm(true),
+          },
+          dialog?.confirmLabel || "Confirm",
+        ),
+      ),
+    ),
+  );
+}
 const root = createRoot(document.getElementById("app"));
 
 // The shared busy policy belongs to the application; React owns the controls.
@@ -375,7 +494,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         id: "guild-select-list",
         role: "listbox",
         tabIndex: -1,
-        className: "menu menu-sm server-picker-list",
+        className: "menu server-picker-list",
         "aria-labelledby": "guild-select-label",
         "aria-activedescendant": open && guilds[active] ? optionId(guilds[active]) : undefined,
         hidden: !open,
@@ -407,7 +526,8 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
 }
 
 async function switchGuild(guildId, targetTab = state.tab) {
-  if (restoringWorkspaceHistory || !canLeave()) return;
+  if (restoringWorkspaceHistory || ui.getSnapshot().activity === "busy") return;
+  if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
   const previousGuild = state.guildId, previousTab = state.tab;
   state.guildId = guildId;
   state.tab = workspaceTab(selectedGuild()?.enrolled === false ? "server-enrollment" : targetTab);
@@ -432,7 +552,7 @@ function directoryStatusLabel(server, receipt) {
     if (botActionPhase(receipt) === "active") return ["Removing…", "badge-warning"];
     return [`Removal ${receipt.state}`, "badge-error"];
   }
-  if (!server.active) return ["Departed", "badge-neutral"];
+  if (!server.active) return ["Departed", ""];
   return server.name ? ["Active", "badge-success"] : ["Active (details pending)", "badge-success"];
 }
 
@@ -558,9 +678,10 @@ function TabOwnerServers() {
     if (!server.active) return;
     const label = server.name || `server ${server.guild_id}`;
     if (
-      !confirm(
+      !(await confirmAction(
         `Remove the bot from ${label}? It will leave immediately and stop moderating that server. Someone must add it again for the bot to return.`,
-      )
+        { title: "Remove bot from server", confirmLabel: "Remove bot", destructive: true },
+      ))
     )
       return;
     if (!server.enrollment_id) {
@@ -608,103 +729,111 @@ function TabOwnerServers() {
   return h(
     "div",
     null,
-    h("h2", null, "Bot servers"),
-    h(
-      "p",
-      { className: "muted" },
+    pageHeader(
+      "Bot servers",
       "Every server the bot is in or has left, who added it and when.",
-    ),
-    h(
-      "div",
-      { className: "row", style: { marginBottom: ".75rem" } },
       installUrl &&
         h(Button, { component: "a",
           variant: "filled",
+          size: "sm",
           href: installUrl,
           target: "_blank",
           rel: "noreferrer noopener",
           "aria-label": "Add server (opens Discord in a new tab)",
         }, "Add server"),
-      h(ActionButton, { variant: "default", onClick: () => result.refresh() }, "Refresh"),
+      h(ActionButton, { variant: "default", size: "sm", onClick: () => result.refresh() }, "Refresh"),
       owner && h(ActionButton, {
         variant: "default",
+        size: "sm",
         onClick: () => navigate("server-admins"),
       }, "Manage server access"),
-      h(LastUpdated, { result }),
     ),
-    installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
     h(
-      DataTable,
-      { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", ...(owner ? ["Manage"] : [])] },
-      result.loading || result.error || !servers.length
-        ? h(
-            Table.Tr,
-            null,
-            h(
-              Table.Td,
-              { colSpan: owner ? 7 : 6, className: result.error ? "err" : result.loading ? "" : "muted" },
-              result.loading
-                ? "Loading…"
-                : result.error
-                  ? "Could not load the directory: " + result.error.message
-                  : "No servers yet. The bot appears here when someone adds it to a server.",
-            ),
-          )
-        : servers.map((server) => {
-            const [status, statusClass] = directoryStatusLabel(server, receipts[server.guild_id]);
-            const icon = serverIconUrl(server);
-            return h(
-              Table.Tr,
-              { key: server.guild_id },
-              h(
-                Table.Td,
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(
+          "div",
+          { className: "row" },
+          installUrl && h("p", { className: "muted" }, "After adding a server in Discord, refresh this list to see it."),
+          h(LastUpdated, { result }),
+        ),
+        h(
+          DataTable,
+          { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", ...(owner ? ["Manage"] : [])] },
+          result.loading || result.error || !servers.length
+            ? h(
+                Table.Tr,
                 null,
                 h(
-                  "div",
-                  { style: { display: "flex", alignItems: "center", gap: ".5rem" } },
-                  icon &&
-                    h("img", {
-                      src: icon,
-                      alt: "",
-                      width: 24,
-                      height: 24,
-                      style: { width: "1.5rem", height: "1.5rem", borderRadius: "50%" },
-                    }),
-                  h("span", null, server.name || "Unknown server"),
+                  Table.Td,
+                  { colSpan: owner ? 7 : 6, className: result.error ? "err" : result.loading ? "" : "muted" },
+                  result.loading
+                    ? "Loading…"
+                    : result.error
+                      ? "Could not load the directory: " + result.error.message
+                      : "No servers yet. The bot appears here when someone adds it to a server.",
                 ),
-              ),
-              h(Table.Td, { className: "mono" }, server.guild_id),
-              h(
-                Table.Td,
-                null,
-                server.added_by
-                  ? `${server.added_by_name || "Unknown name"} (${server.added_by})`
-                  : "Unknown",
-              ),
-              h(
-                Table.Td,
-                null,
-                server.member_count == null ? "Unknown" : Number(server.member_count).toLocaleString(),
-              ),
-              h(Table.Td, null, directoryTime(server.joined_at_ns)),
-              h(
-                Table.Td,
-                null,
-                h(Badge, { component: "span", className: `badge badge-soft badge-sm ${statusClass}` }, status),
-              ),
-              owner && h(
-                Table.Td,
-                null,
-                server.active &&
-                  h(IconButton, {
-                    action: "leave",
-                    label: "Remove",
-                    disabled: Boolean(receipts[server.guild_id]),
-                    onClick: () => requestRemoval(server),
-                  }),
-              ),
-            );
-          }),
+              )
+            : servers.map((server) => {
+                const [status, statusClass] = directoryStatusLabel(server, receipts[server.guild_id]);
+                const icon = serverIconUrl(server);
+                return h(
+                  Table.Tr,
+                  { key: server.guild_id },
+                  h(
+                    Table.Td,
+                    null,
+                    h(
+                      "div",
+                      { style: { display: "flex", alignItems: "center", gap: ".5rem" } },
+                      icon &&
+                        h("img", {
+                          src: icon,
+                          alt: "",
+                          width: 24,
+                          height: 24,
+                          style: { width: "1.5rem", height: "1.5rem", borderRadius: "50%" },
+                        }),
+                      h("span", null, server.name || "Unknown server"),
+                    ),
+                  ),
+                  h(Table.Td, { className: "mono" }, server.guild_id),
+                  h(
+                    Table.Td,
+                    null,
+                    server.added_by
+                      ? `${server.added_by_name || "Unknown name"} (${server.added_by})`
+                      : "Unknown",
+                  ),
+                  h(
+                    Table.Td,
+                    null,
+                    server.member_count == null ? "Unknown" : Number(server.member_count).toLocaleString(),
+                  ),
+                  h(Table.Td, null, directoryTime(server.joined_at_ns)),
+                  h(
+                    Table.Td,
+                    null,
+                    h(Badge, { component: "span", className: `badge${statusClass ? ` ${statusClass}` : ""}` }, status),
+                  ),
+                  owner && h(
+                    Table.Td,
+                    null,
+                    server.active &&
+                      h(IconButton, {
+                        action: "leave",
+                        label: "Remove",
+                        disabled: Boolean(receipts[server.guild_id]),
+                        onClick: () => requestRemoval(server),
+                      }),
+                  ),
+                );
+              }),
+        ),
+      ),
     ),
   );
 }
@@ -759,78 +888,114 @@ function EnrollmentReviewButtons({ requestId, path, blocked, refresh, label }) {
 function ServerAdminApplications({ result, onReview }) {
   const applications = result.error ? [] : result.data?.admin_requests || [];
   if (!applications.length) return null;
-  return h("section", null,
-    h("h3", null, "Server admin requests"),
-    h("ul", { className: "list" }, ...applications.map((application) =>
-      h("li", { key: application.request_id, className: "list-row" },
-        h("span", null, `Discord user ${application.user_id}`),
-        h(EnrollmentReviewButtons, {
-          requestId: application.request_id,
-          path: `/api/server-admin-requests/${application.user_id}`,
-          refresh: () => { result.refresh(); onReview?.(); },
-          label: "Server admin request",
-        }),
-      ),
-    )),
+  return h(
+    SentinelCard,
+    { component: "section" },
+    h(
+      "div",
+      { className: "sf-card-body" },
+      h("h3", { className: "sf-card-title" }, "Server admin requests"),
+      h("ul", { className: "sf-list" }, ...applications.map((application) =>
+        h("li", { key: application.request_id, className: "sf-list-row" },
+          h("div", { className: "sf-list-main" }, h("span", null, `Discord user ${application.user_id}`)),
+          h("div", { className: "sf-list-actions" },
+            h(EnrollmentReviewButtons, {
+              requestId: application.request_id,
+              path: `/api/server-admin-requests/${application.user_id}`,
+              refresh: () => { result.refresh(); onReview?.(); },
+              label: "Server admin request",
+            }),
+          ),
+        ),
+      )),
+    ),
   );
 }
 
 function ServerEnrollmentApprovals({ result, onApprove }) {
   const requests = result.error ? [] : result.data?.requests || [];
   return h(
-    "section", null,
-    h("h3", null, "Enrollment requests"),
-    result.error && h("p", { role: "alert" }, result.error.message),
-    result.loading && h("p", { role: "status" }, "Loading enrollment requests…"),
-    !result.loading && !result.error && !requests.length && h("p", null, "No requests awaiting approval."),
-    requests.length > 0 && h("ul", { className: "list" }, ...requests.map((request) =>
-      h("li", { key: request.request_id, className: "list-row" },
-        h("div", null,
-          h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
-          request.needs_admin_approval && h("p", { className: "muted" }, "Approve the server admin request first."),
+    SentinelCard,
+    { component: "section" },
+    h(
+      "div",
+      { className: "sf-card-body" },
+      h("h3", { className: "sf-card-title" }, "Enrollment requests"),
+      result.error && h("p", { className: "err", role: "alert" }, result.error.message),
+      result.loading && h("p", { className: "muted", role: "status" }, "Loading enrollment requests…"),
+      !result.loading && !result.error && !requests.length && h("p", { className: "muted" }, "No requests awaiting approval."),
+      requests.length > 0 && h("ul", { className: "sf-list" }, ...requests.map((request) =>
+        h("li", { key: request.request_id, className: "sf-list-row" },
+          h("div", { className: "sf-list-main" },
+            h("span", null, `${request.guild_name} (${request.guild_id}) · Discord user ${request.user_id}`),
+            request.needs_admin_approval && h("p", { className: "muted" }, "Approve the server admin request first."),
+          ),
+          h("div", { className: "sf-list-actions" },
+            h(EnrollmentReviewButtons, {
+              requestId: request.request_id,
+              path: `/api/server-enrollments/${request.guild_id}`,
+              blocked: request.needs_admin_approval,
+              refresh: () => { result.refresh(); onApprove?.(); },
+              label: "Server enrollment",
+            }),
+          ),
         ),
-        h(EnrollmentReviewButtons, {
-          requestId: request.request_id,
-          path: `/api/server-enrollments/${request.guild_id}`,
-          blocked: request.needs_admin_approval,
-          refresh: () => { result.refresh(); onApprove?.(); },
-          label: "Server enrollment",
-        }),
-      ),
-    )),
+      )),
+    ),
   );
 }
 
 function TabSystemAdmins() {
   const grants = useCachedApiRead("/api/system-admins", "admins", { cache: false });
   const admins = grants.data?.admins || [];
-  return h("section", null,
+  return h("div", null,
     pageHeader("System admins", "Delegate server admin grants and enrollment approvals.",
       h(ActionButton, { size: "sm", onClick: grants.refresh }, "Refresh")),
-    h(AccessGrantForm, {
-      endpoint: "/api/system-admins/grant",
-      grantedMessage: "System admin access granted.",
-      existingMessage: "That system admin already has access.",
-      onGrant: grants.refresh,
-    }),
-    grants.loading && h("p", { role: "status" }, "Loading system admins…"),
-    grants.error && h("p", { role: "alert" }, grants.error.message),
-    !grants.loading && !grants.error && !admins.length && h("p", null, "No system admins."),
-    admins.length > 0 && h("ul", { className: "list" }, admins.map((admin) =>
-      h("li", { key: admin.grant_id, className: "list-row" },
-        h("span", null, `Discord user ${admin.user_id}`),
-        h(ActionButton, {
-          size: "sm",
-          onClick: async () => {
-            if (!confirm(`Revoke system admin access for Discord user ${admin.user_id}?`)) return;
-            const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
-            grants.refresh();
-            if (result.changed) toast("System admin access revoked.", "success");
-            else toast("That grant changed. Review the refreshed list.");
-          },
-        }, "Revoke access"),
+    h(SentinelCard, { component: "section" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Grant system admin access"),
+        h(AccessGrantForm, {
+          endpoint: "/api/system-admins/grant",
+          grantedMessage: "System admin access granted.",
+          existingMessage: "That system admin already has access.",
+          onGrant: grants.refresh,
+        }),
       ),
-    )),
+    ),
+    h(SentinelCard, { component: "section" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Current system admins"),
+        grants.loading && h("p", { className: "muted", role: "status" }, "Loading system admins…"),
+        grants.error && h("p", { className: "err", role: "alert" }, grants.error.message),
+        !grants.loading && !grants.error && !admins.length && h("p", { className: "muted" }, "No system admins."),
+        admins.length > 0 && h("ul", { className: "sf-list" }, admins.map((admin) =>
+          h("li", { key: admin.grant_id, className: "sf-list-row" },
+            h("div", { className: "sf-list-main" }, h("span", null, `Discord user ${admin.user_id}`)),
+            h("div", { className: "sf-list-actions" },
+              h(ActionButton, {
+                size: "sm",
+                variant: "outline",
+                color: "red",
+                onClick: async () => {
+                  if (
+                    !(await confirmAction(`Revoke system admin access for Discord user ${admin.user_id}?`, {
+                      title: "Revoke system admin",
+                      confirmLabel: "Revoke access",
+                      destructive: true,
+                    }))
+                  )
+                    return;
+                  const result = await api(`/api/system-admins/${admin.user_id}`, "DELETE", { grant_id: admin.grant_id });
+                  grants.refresh();
+                  if (result.changed) toast("System admin access revoked.", "success");
+                  else toast("That grant changed. Review the refreshed list.");
+                },
+              }, "Revoke access"),
+            ),
+          ),
+        )),
+      ),
+    ),
   );
 }
 
@@ -872,32 +1037,42 @@ function TabSystemLogChannels() {
   const selected = enrolled.find((row) => row.guild_id === guildId);
   const serverLabel = (row) => row.guild_name ? `${row.guild_name} (${row.guild_id})` : row.guild_id;
   const configured = destinations.filter((row) => row.channel_id);
-  return h("section", null,
+  return h("div", null,
     pageHeader("System log channels", "Approve a Discord text or announcement channel where the bot can view the channel, send messages, and embed links.",
       h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh")),
-    h("p", null, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
-    result.loading && h("p", { role: "status" }, "Loading system log destinations…"),
-    result.error && h("p", { role: "alert" }, result.error.message),
-    result.data && h(SentinelCard, { "data-no-draft": true },
+    h("p", { className: "muted" }, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
+    result.loading && h("p", { className: "muted", role: "status" }, "Loading system log destinations…"),
+    result.error && h("p", { className: "err", role: "alert" }, result.error.message),
+    result.data && h(SentinelCard, { component: "section", "data-no-draft": true },
       h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Configure destination"),
         enrolled.length ? h("label", null, "Server",
           h(FieldSelect, { value: selected?.guild_id || "",
             onChange: (event) => setGuildId(event.target.value) },
             h("option", { value: "" }, "Choose a server"),
             enrolled.map((row) => h("option", { key: row.guild_id, value: row.guild_id }, serverLabel(row))),
           ),
-        ) : h("p", null, "The bot has no active servers."),
+        ) : h("p", { className: "muted" }, "The bot has no active servers."),
         selected && h(SystemLogDestinationEditor, {
           key: JSON.stringify([selected.enrollment.id, selected.channel_id, selected.approved]),
           row: selected, refresh: result.refresh,
         }),
-        h("h3", null, "Saved destinations"),
-        configured.length ? h("ul", { className: "list" }, configured.map((row) =>
-          h("li", { key: row.guild_id, className: "list-row" },
-            h("span", null, `${serverLabel(row)} · Channel ${row.channel_id}`),
-            h("span", null, row.approved ? "Approved" : row.enrollment ? "Needs approval" : "Inactive server"),
+      ),
+    ),
+    result.data && h(SentinelCard, { component: "section" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Saved destinations"),
+        configured.length ? h("ul", { className: "sf-list" }, configured.map((row) =>
+          h("li", { key: row.guild_id, className: "sf-list-row" },
+            h("div", { className: "sf-list-main" }, h("span", null, `${serverLabel(row)} · Channel ${row.channel_id}`)),
+            h("div", { className: "sf-list-actions" },
+              h(Badge, {
+                component: "span",
+                className: `badge${row.approved ? " badge-success" : row.enrollment ? " badge-warning" : ""}`,
+              }, row.approved ? "Approved" : row.enrollment ? "Needs approval" : "Inactive server"),
+            ),
           ),
-        )) : h("p", null, "No saved destinations."),
+        )) : h("p", { className: "muted" }, "No saved destinations."),
       ),
     ),
   );
@@ -905,10 +1080,15 @@ function TabSystemLogChannels() {
 
 function TabServerApprovals() {
   const pending = useCachedApiRead("/api/server-enrollments/pending", "requests", { cache: false });
-  return h("section", null,
+  return h("div", null,
     pageHeader("Server approvals", "Grant server admin access and review new enrollments.",
       h(ActionButton, { size: "sm", onClick: pending.refresh }, "Refresh")),
-    h(ServerAdminGrantForm, { onGrant: pending.refresh }),
+    h(SentinelCard, { component: "section" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Grant server admin access"),
+        h(ServerAdminGrantForm, { onGrant: pending.refresh }),
+      ),
+    ),
     h(ServerAdminApplications, { result: pending }),
     h(ServerEnrollmentApprovals, { result: pending }),
   );
@@ -966,7 +1146,13 @@ function TabServerEnrollment() {
     toast("Enrollment request sent.", "success");
   };
   const removeEnrollment = async (guild) => {
-    if (!confirm(`Remove ${guild.name} from the system? This ends dashboard access. The bot stays installed and continues moderation. Saved configuration and retained data are kept, and removing the server is recorded in the Audit Log.`)) return;
+    if (
+      !(await confirmAction(
+        `Remove ${guild.name} from the system? This ends dashboard access. The bot stays installed and continues moderation. Saved configuration and retained data are kept, and removing the server is recorded in the Audit Log.`,
+        { title: "Remove server from system", confirmLabel: "Remove server", destructive: true },
+      ))
+    )
+      return;
     await api(`/api/server-enrollments/${guild.id}`, "DELETE", guild.removal);
     await refresh();
     toast("Server enrollment removed.", "success");
@@ -1080,22 +1266,32 @@ function TabServerAdmins() {
   return h("div", null,
     pageHeader("Server admins", "Review server access and set enrollment limits.",
       h(ActionButton, { size: "sm", onClick: refresh }, "Refresh")),
-    h(ServerAdminGrantForm, { onGrant: refresh }),
+    h(SentinelCard, { component: "section" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Grant server admin access"),
+        h(ServerAdminGrantForm, { onGrant: refresh }),
+      ),
+    ),
     h(ServerAdminApplications, { result: pending, onReview: result.refresh }),
-    result.loading ? h("p", { role: "status" }, "Loading server admins…")
-      : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
-      : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
-      : h(PagedTable, {
-        headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
-        rows: admins,
-        renderRow: (admin) => h(ServerAdminRow, {
-          key: admin.grant_id,
-          admin,
-          refresh,
-          limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
-          setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
-        }),
-      }),
+    h(SentinelCard, { component: "section", className: "sf-data-card" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Granted server admins"),
+        result.loading ? h("p", { className: "muted", role: "status" }, "Loading server admins…")
+          : result.error ? h("p", { className: "err", role: "alert" }, "Could not load server admins. " + result.error.message)
+          : !admins?.length ? h("p", { className: "muted" }, "No server admins have been granted access.")
+          : h(PagedTable, {
+            headings: ["Discord user ID", "Servers", "Enrollment limit", "Access"],
+            rows: admins,
+            renderRow: (admin) => h(ServerAdminRow, {
+              key: admin.grant_id,
+              admin,
+              refresh,
+              limit: limitDrafts.get(admin.grant_id) ?? String(admin.server_limit),
+              setLimitDraft: (value) => updateLimitDraft(admin.grant_id, value),
+            }),
+          }),
+      ),
+    ),
     h(ServerEnrollmentApprovals, { result: pending, onApprove: result.refresh }),
   );
 }
@@ -1118,7 +1314,7 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
   return h(Table.Tr, null,
     h(Table.Th, { scope: "row", className: "mono" }, admin.user_id),
     h(Table.Td, null, !Array.isArray(admin.guilds) ? "Server details unavailable"
-      : admin.guilds.length ? h("ul", null, admin.guilds.map((guild) => {
+      : admin.guilds.length ? h("ul", { className: "sf-inline-list" }, admin.guilds.map((guild) => {
       const name = guild.guild_name || `Server ${guild.guild_id}`;
       const status = {
         pending: "Pending approval", active: "Active", ended: "Membership ended",
@@ -1129,9 +1325,17 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
         h("span", null, name, guild.guild_name && h("small", { className: "muted" }, ` (${guild.guild_id})`), ` · ${status}`),
         h(IconButton, {
           action: "remove", label, type: "button",
-          onClick: () => confirm(`${label} for Discord user ${admin.user_id}?`) && change(
-            `/servers/${guild.guild_id}`, "DELETE", { request_id: guild.request_id }, "Server access revoked.",
-          ),
+          onClick: async () => {
+            if (
+              !(await confirmAction(`${label} for Discord user ${admin.user_id}?`, {
+                title: "Revoke server access",
+                confirmLabel: "Revoke access",
+                destructive: true,
+              }))
+            )
+              return;
+            await change(`/servers/${guild.guild_id}`, "DELETE", { request_id: guild.request_id }, "Server access revoked.");
+          },
         }),
       );
     })) : "No servers"),
@@ -1158,8 +1362,17 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
     ),
     h(Table.Td, null, h(ActionButton, {
       variant: "outline", color: "red", size: "sm", type: "button",
-      onClick: () => confirm(`Revoke this server admin grant for Discord user ${admin.user_id}?`) &&
-        change("", "DELETE", {}, "Server admin access revoked."),
+      onClick: async () => {
+        if (
+          !(await confirmAction(`Revoke this server admin grant for Discord user ${admin.user_id}?`, {
+            title: "Revoke server admin grant",
+            confirmLabel: "Revoke grant",
+            destructive: true,
+          }))
+        )
+          return;
+        await change("", "DELETE", {}, "Server admin access revoked.");
+      },
     }, "Revoke grant")),
   );
 }
@@ -1416,7 +1629,7 @@ function UsageCard({ database: initial, stale, revision }) {
         "header",
         { className: "du-head" },
         h("h3", { id: headingId, className: "du-title" }, title),
-        h(Badge, { component: "span", className: `badge badge-soft badge-sm badge-${health.tone} du-health`, title: health.state }, health.label),
+        h(Badge, { component: "span", className: `badge${health.tone !== "neutral" ? ` badge-${health.tone}` : ""} du-health`, title: health.state }, health.label),
         h("span", { className: "du-chip", title: `Measured: ${stamp(measurement.sampled_at)}. Last successful sample: ${stamp(measurement.last_success_at)}.` }, freshness),
       ),
       oldSample && h("p", { className: "du-stale" }, "Stale: the latest usage refresh failed. These figures are not a current capacity sample."),
@@ -1500,7 +1713,7 @@ function DatabaseUsage() {
   // Keep chart-page on chart roots for embedded clients still using the previous stylesheet.
   return h(
     "div",
-    { className: "contents chart-page database-usage-page" },
+    { className: "contents chart-page" },
     pageHeader(
       "Database Usage",
       snapshot ? `Response ${usageAge(snapshot.generated_at) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
@@ -1510,7 +1723,7 @@ function DatabaseUsage() {
     view.error &&
       h(
         Box,
-        { component: "p", id: "usage-status", className: "alert alert-soft alert-warning", role: "status" },
+        { component: "p", id: "usage-status", className: "alert alert-warning", role: "status" },
         snapshot
           ? `Usage refresh failed: ${view.error.message}. The figures below are from the last successful response.`
           : `Database usage unavailable: ${view.error.message}`,
@@ -1782,7 +1995,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
                         h("span", { className: "pa-server-name" }, row.name || "Unknown server"),
                         h("span", { className: "pa-server-id mono" }, row.guild_id),
                       ),
-                      !row.active && h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral" }, "Departed"),
+                      !row.active && h(Badge, { component: "span", className: "badge" }, "Departed"),
                     ),
                   ),
                   h(
@@ -1863,7 +2076,7 @@ function PlatformAnalytics() {
   const memberNote = [memberWarning || memberStatus, fleetWarning].filter(Boolean).join(" ");
   return h(
     "div",
-    { className: "contents chart-page analytics-page platform-page" },
+    { className: "contents chart-page analytics-page" },
     pageHeader(
       "Platform analytics",
       `All servers · last ${rangeLabel} (UTC)`,
@@ -1874,17 +2087,17 @@ function PlatformAnalytics() {
       } }, "Refresh"),
       helpTooltip("About these figures", PLATFORM_HELP),
     ),
-    historyError && h(Box, { component: "p", id: "platform-analytics-status", className: "alert alert-soft alert-warning", role: "status" },
+    historyError && h(Box, { component: "p", id: "platform-analytics-status", className: "alert alert-warning", role: "status" },
       snapshot
         ? `Platform analytics refresh failed: ${historyError.message}. Showing the last successful response (stale).`
         : `Platform analytics unavailable: ${historyError.message}`),
-    memberNote && h("p", { id: "platform-members-status", className: memberWarning ? "alert alert-soft alert-warning" : "an-note muted", role: "status" }, memberNote),
+    memberNote && h("p", { id: "platform-members-status", className: memberWarning ? "alert alert-warning" : "an-note muted", role: "status" }, memberNote),
     h(
       "div",
       { id: "platform-analytics", className: "contents" },
       h(
-        "section",
-        { className: "an-kpis", "aria-label": `Fleet totals for the last ${rangeLabel}` },
+        SentinelCard,
+        { component: "section", className: "an-kpis", "aria-label": `Fleet totals for the last ${rangeLabel}` },
         h(KpiTile, { label: "Servers", value: snapshot?.servers ?? 0, loading, unavailable: failed, rangeLabel }),
         h(KpiTile, { label: "Members", value: members?.current ?? 0, loading: membersLoading, unavailable: membersUnavailable, badge: memberBadge, rangeLabel }),
         h(KpiTile, {
@@ -2137,7 +2350,7 @@ function MemoryBillingPanel({ snapshot, nowMs }) {
     h(Table.Td, null, resourceValue(hostingCost(hourly, 1))),
     h(Table.Td, null, resourceValue(hostingCost(hourly, ESTIMATE_HOURS_30_DAYS))),
   );
-  return analyticsPanel("Local memory block estimate", "resources-memory-billing", h("div", null,
+  return analyticsPanel("Local memory block estimate", "resources-memory-billing", h("div", { className: "sf-stack" },
     h("dl", { className: "du-facts" },
       ...memoryRows.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, resourceValue(value)))),
     ),
@@ -2235,7 +2448,7 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
         "header",
         { className: "du-head" },
         h("h3", { id: headingId, className: "du-title" }, title),
-        h(Badge, { component: "span", className: `badge badge-soft badge-sm badge-${badge.tone} du-health` }, badge.label),
+        h(Badge, { component: "span", className: `badge${badge.tone !== "neutral" ? ` badge-${badge.tone}` : ""} du-health` }, badge.label),
         h("span", { className: "du-chip", title: formatInstant(current?.sampled_at_ms) ?? "Not sampled" }, sampled),
       ),
       freshness === "stale" && h("p", { className: "du-stale" }, `Stale: older than ${formatDuration(current?.stale_after_ms) ?? "two sample intervals"}. These are not current values.`),
@@ -2420,7 +2633,7 @@ function BunnyCdnPanel({ provider }) {
     })),
   );
   const countries = new Intl.DisplayNames("en", { type: "region" });
-  return analyticsPanel("CDN month-to-date usage", "resources-bunny-cdn", h("div", null,
+  return analyticsPanel("CDN month-to-date usage", "resources-bunny-cdn", h("div", { className: "sf-stack" },
     h("p", { className: "an-note muted" },
       `${provider.month} (UTC). `,
       updated && h(React.Fragment, null, "Updated ",
@@ -2471,7 +2684,7 @@ function BunnyCostPanel({ provider }) {
     const max = bunnyCpuFormat.format(cpu.max);
     cpuAverage = min === max ? min : `${min}–${max}`;
   }
-  return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("div", null,
+  return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("div", { className: "sf-stack" },
     h("p", { className: "an-note muted" },
       `${provider.month} (UTC). Bunny’s monthly figure is the authoritative Magic Containers projection. Partial estimates cover CPU, RAM, egress, and allocated volumes when available.`,
     ),
@@ -2567,11 +2780,11 @@ function BotResources() {
     ? `History could not be prepared. ${apiHistory ? "Trends are from the last successful read (stale)." : "Current API values are live."}`
     : "History is unavailable: the database could not be read. Current API values are live.";
   const note = result.error
-    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot
+    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-warning", role: "status" }, snapshot
         ? `Refresh failed: ${result.error.message}. Showing the last successful response (stale).`
         : `Bot Resources unavailable: ${result.error.message}`)
     : snapshot && snapshot.history_status !== "available"
-    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-soft alert-warning", role: "status" }, snapshot.history_status === "stale"
+    ? h(Box, { component: "p", id: "resources-status", className: "alert alert-warning", role: "status" }, snapshot.history_status === "stale"
         ? "History could not be refreshed; trends are from the last successful read (stale)."
         : unavailableHistory)
     : null;
@@ -2583,7 +2796,7 @@ function BotResources() {
     h(Table.Tr, { key: name }, h(Table.Th, { scope: "row" }, label), ...[botHistory, apiHistory].map((history, i) => h(Table.Td, { key: i }, resourceValue(format(rangeRate(history, name))))));
   return h(
     "div",
-    { className: "contents chart-page analytics-page resources-page" },
+    { className: "contents chart-page analytics-page" },
     pageHeader(
       "Bot Resources",
       snapshot ? `Bot and API · ${rangeLabel} (UTC) · response ${formatDuration(Math.max(0, Date.now() - snapshot.generated_at_ms)) ?? "just now"} old` : "Bot and API",
@@ -2612,8 +2825,8 @@ function BotResources() {
         "resources-bot-activity",
         panelBody(() => [
           h(
-            "section",
-            { key: "tiles", className: "an-kpis", "aria-label": "Bot activity" },
+            SentinelCard,
+            { key: "tiles", component: "section", className: "an-kpis", "aria-label": "Bot activity" },
             resourceTile("Gateway/min", formatRate(rangeRate(botHistory, "gateway_events")), "Gateway events per minute"),
             resourceTile("REST requests/min", formatRate(rangeRate(botHistory, "discord_rest")), "Logical Discord REST requests per minute, including log deliveries. Retries count once."),
             resourceTile("Discord 429s", rangeTotal(botHistory, "discord_429") == null ? null : formatExact(rangeTotal(botHistory, "discord_429"))),
@@ -2638,8 +2851,8 @@ function BotResources() {
         "resources-api-activity",
         panelBody(() => [
           h(
-            "section",
-            { key: "tiles", className: "an-kpis", "aria-label": "API activity" },
+            SentinelCard,
+            { key: "tiles", component: "section", className: "an-kpis", "aria-label": "API activity" },
             resourceTile("Requests/min", formatRate(rangeRate(apiHistory, "api_requests"))),
             resourceTile("p50 latency", latency(apiHistory?.p50_ms), "p50 latency (upper bound of its bucket)"),
             resourceTile("p95 latency", latency(apiHistory?.p95_ms), "p95 latency (upper bound of its bucket)"),
@@ -2809,8 +3022,9 @@ function TelemetryRibbon({ display, ribbonRef }) {
 
 function App() {
   const appearance = useAppearance();
-  const modalOpen = useStore(ui, snapshot => Boolean(snapshot.editor));
-  return h(WebuiTheme, { scheme: appearance.scheme, notificationsLive: !modalOpen }, h(Workspace, { appearance }));
+  const editorOpen = useStore(ui, snapshot => Boolean(snapshot.editor));
+  const confirmOpen = useStore(confirmUi, snapshot => Boolean(snapshot.dialog));
+  return h(WebuiTheme, { scheme: appearance.scheme, notificationsLive: !editorOpen && !confirmOpen }, h(Workspace, { appearance }));
 }
 
 function useWorkspaceNavOffsets(view, preview, showSubBar) {
@@ -2880,6 +3094,7 @@ function writeRailExpanded(expanded) {
 
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
+  const confirmOpen = useStore(confirmUi, snapshot => Boolean(snapshot.dialog));
   const [railExpanded, setRailExpanded] = useState(readRailExpanded);
   const toggleRailExpanded = () => {
     setRailExpanded((prev) => {
@@ -2953,7 +3168,7 @@ function Workspace({ appearance }) {
     preview &&
       h(
         Box,
-        { ref: navigationRefs.banner, component: "div", id: "preview-banner", className: "preview-banner alert alert-soft alert-warning", role: "status" },
+        { ref: navigationRefs.banner, component: "div", id: "preview-banner", className: "preview-banner alert alert-warning", role: "status" },
         "Preview — changes disabled",
       ),
     display.view === "main-view"
@@ -3090,7 +3305,7 @@ function Workspace({ appearance }) {
                   display.me?.role_discovery_incomplete && h("p", { className: "muted", role: "status" },
                     "Some server access checks could not finish. ",
                     h(ActionButton, { size: "xs", onClick: async () => {
-                      if (canLeave()) await init();
+                      if (await canLeave()) await init();
                     } }, "Retry server discovery"),
                   ),
                 ),
@@ -3254,6 +3469,8 @@ function Workspace({ appearance }) {
         {
           opened: !!display.editor,
           onClose: dismissOverlay,
+          closeOnEscape: !confirmOpen,
+          closeOnClickOutside: !confirmOpen,
           centered: true,
           radius: "md",
           size: modalSizeFor(display.editor),
@@ -3266,6 +3483,7 @@ function Workspace({ appearance }) {
           "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
         }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(ModalToastStatus)),
       ),
+    h(ConfirmDialog),
   );
 }
 function modalSizeFor(editor) {
@@ -3453,9 +3671,11 @@ function closeOverlay() {
 }
 
 function dismissOverlay() {
-  if (restoringWorkspaceHistory || !canLeave()) return;
-  if (ui.getSnapshot().editor?.type === CaseView) clearCaseLocation(true);
-  closeOverlay();
+  if (restoringWorkspaceHistory) return;
+  runAfterLeave(() => {
+    if (ui.getSnapshot().editor?.type === CaseView) clearCaseLocation(true);
+    closeOverlay();
+  });
 }
 function editRule(record) {
   if (record.rule_id === ONBOARDING_TRAP_RULE) {
@@ -3508,7 +3728,8 @@ async function init() {
   }
 }
 async function logout() {
-  if (!canLeave()) return;
+  if (ui.getSnapshot().activity === "busy") return;
+  if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
   stopPrivateWatchers();
   ownerInfraCache = null;
   analyticsCache.clear();
@@ -3755,19 +3976,38 @@ function restoreWorkspaceHistory(event) {
     return;
   }
   if (ui.getSnapshot().view !== "main-view" || workspaceHistoryIndex === null || !Number.isSafeInteger(index) || index < 0) return;
-  if (!canLeave()) {
+  const apply = () => {
+    flushSync(() => {
+      const previousGuild = state.guildId, previousTab = state.tab;
+      const query = new URLSearchParams(location.search);
+      selectWorkspaceLink(query);
+      writeWorkspaceLocation(workspaceQuery(null, query));
+      void showWorkspacePage(previousGuild, previousTab);
+    });
+  };
+  const reject = (expectedIndex) => {
     // popstate is delivered after traversal. Undo only the rejected traversal,
     // leaving the current entry, drafts, and the forward stack intact.
     restoringWorkspaceHistory = true;
-    history.go(workspaceHistoryIndex - index);
+    history.go(expectedIndex - index);
+  };
+  if (ui.getSnapshot().activity === "busy") {
+    reject(workspaceHistoryIndex);
     return;
   }
-  flushSync(() => {
-    const previousGuild = state.guildId, previousTab = state.tab;
-    const query = new URLSearchParams(location.search);
-    selectWorkspaceLink(query);
-    writeWorkspaceLocation(workspaceQuery(null, query));
-    void showWorkspacePage(previousGuild, previousTab);
+  if (ui.getSnapshot().edits !== "dirty") {
+    apply();
+    return;
+  }
+  const expectedIndex = workspaceHistoryIndex;
+  restoringWorkspaceHistory = true;
+  confirmLeave().then((accepted) => {
+    if (!accepted) {
+      reject(expectedIndex);
+      return;
+    }
+    restoringWorkspaceHistory = false;
+    apply();
   });
 }
 
@@ -3780,7 +4020,9 @@ function persistWorkspace() {
 }
 
 function canLeave() {
-  return ui.getSnapshot().activity !== "busy" && (ui.getSnapshot().edits !== "dirty" || confirm("Discard unsaved changes?"));
+  if (ui.getSnapshot().activity === "busy") return Promise.resolve(false);
+  if (ui.getSnapshot().edits !== "dirty") return Promise.resolve(true);
+  return confirmLeave();
 }
 
 function markDirty() {
@@ -3807,13 +4049,16 @@ async function handleEvent(handler, event, savedFields, group) {
   if ((ui.getSnapshot().activity === "busy")) return;
   const guildId = state.guildId, tab = state.tab, enrollmentId = state.config?.enrollment_id ?? ui.getSnapshot().pendingDrafts?.enrollmentId;
   const revision = ui.getSnapshot().contentRevision;
+  const discardSeq = leaveDiscardSeq;
   const drafts = captureDrafts(savedFields, group);
   try {
     const result = handler(event);
     if (result && typeof result.then === "function") {
       setBusy(true);
       await result;
-      if (revision !== ui.getSnapshot().contentRevision) retainDrafts(guildId, tab, drafts, enrollmentId);
+      if (revision !== ui.getSnapshot().contentRevision && discardSeq === leaveDiscardSeq) {
+        retainDrafts(guildId, tab, drafts, enrollmentId);
+      }
     }
   } catch (e) {
     reportApiError(e);
@@ -3837,16 +4082,17 @@ async function showWorkspacePage(previousGuild, previousTab) {
 }
 
 function navigate(tab, destination) {
-  if (restoringWorkspaceHistory || !canLeave()) return false;
-  state.tab = workspaceTab(tab);
-  const query = workspaceQuery(destination);
-  if (state.tab !== "cases" || destination) {
-    const { caseId } = readListLocation(query);
-    pendingCase = caseId ? { guildId: state.guildId, caseId } : null;
-  }
-  writeWorkspaceLocation(query, true);
-  void showWorkspacePage(state.guildId);
-  return true;
+  if (restoringWorkspaceHistory) return false;
+  return runAfterLeave(() => {
+    state.tab = workspaceTab(tab);
+    const query = workspaceQuery(destination);
+    if (state.tab !== "cases" || destination) {
+      const { caseId } = readListLocation(query);
+      pendingCase = caseId ? { guildId: state.guildId, caseId } : null;
+    }
+    writeWorkspaceLocation(query, true);
+    void showWorkspacePage(state.guildId);
+  });
 }
 
 function isBotOwner() {
@@ -4219,7 +4465,12 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
   }
   if (!saved || !/^[0-9a-f]{64}$/.test(saved.id) || saved.enrollment !== enrollment ||
     (roleSave && typeof saved.revision !== "string")) {
-    if (confirm("This saved request belongs to an earlier page membership. Check its outcome before clearing it. Clear the saved request without submitting another save?")) {
+    if (
+      await confirmAction(
+        "This saved request belongs to an earlier page membership. Check its outcome before clearing it. Clear the saved request without submitting another save?",
+        { title: "Clear saved request", confirmLabel: "Clear request", destructive: true },
+      )
+    ) {
       window.sessionStorage.removeItem(key);
     }
     throw new Error("Saved request was not submitted. Reload and review this server before saving again.");
@@ -4244,7 +4495,13 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
     if (saveFailureState(error) === "expired") {
       try { window.sessionStorage.removeItem(key); } catch (_) { /* Keep lookup-only behavior if storage fails. */ }
     }
-    if (saveFailureState(error) === "unknown" && confirm("The earlier save may already have completed, but its result is unavailable. Have you checked the current configuration and want to clear this saved request? This will not submit another save.")) {
+    if (
+      saveFailureState(error) === "unknown" &&
+      (await confirmAction(
+        "The earlier save may already have completed, but its result is unavailable. Have you checked the current configuration and want to clear this saved request? This will not submit another save.",
+        { title: "Clear saved request", confirmLabel: "Clear request", destructive: true },
+      ))
+    ) {
       window.sessionStorage.removeItem(key);
       throw new Error("Saved request cleared. Review the current configuration before saving again.");
     }
@@ -4349,8 +4606,9 @@ async function submitBotAction(path, method, body) {
   }
   if (!saved || typeof saved.request_id !== "string" || saved.enrollment_id !== enrollmentId) {
     if (
-      confirm(
+      await confirmAction(
         "This saved request belongs to an earlier bot membership. Check Discord for its outcome. Clear the saved request without submitting another action?",
+        { title: "Clear saved request", confirmLabel: "Clear request", destructive: true },
       )
     ) {
       window.sessionStorage.removeItem(key);
@@ -4368,9 +4626,10 @@ async function submitBotAction(path, method, body) {
       ((error.status === 410 && error.code === "action_request_expired") ||
         (error.status === 400 && error.code === "action_request_invalid") ||
         (error.status === 409 && error.code === "action_enrollment_changed")) &&
-      confirm(
+      (await confirmAction(
         "The earlier action may already have run, and its result may no longer be listed. Have you checked Bot actions and Discord, and want to clear this saved request? This will not submit another action.",
-      )
+        { title: "Clear saved request", confirmLabel: "Clear request", destructive: true },
+      ))
     ) {
       window.sessionStorage.removeItem(key);
       throw new Error(
@@ -5339,7 +5598,7 @@ function tabDashboard() {
       { className: "dashboard-section", "aria-labelledby": "dashboard-overview" },
       h(
         "div",
-        { className: "row dashboard-overview-head" },
+        { className: "sf-bento-head" },
         h("h3", { className: "sf-card-title", id: "dashboard-overview" }, "Overview"),
         h(LastUpdated, { result }),
         h(ActionButton, { id: "refresh-dashboard", size: "sm", onClick: () => result.refresh() }, "Refresh"),
@@ -5507,8 +5766,8 @@ function runningNetShape(points) {
 
 function analyticsPanel(title, id, body, className = "", control = null) {
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: `an-panel ${className}`, "aria-labelledby": id },
+    SentinelCard,
+    { component: "section", className: className ? `an-panel ${className}` : "an-panel", "aria-labelledby": id },
     h("header", { className: "an-panel-header" }, h("h3", { className: "an-panel-title", id }, title), control),
     body,
   );
@@ -5582,8 +5841,8 @@ function tabAnalytics() {
         )
       : null,
     h(
-      Paper,
-      { component: "section", withBorder: true, className: "an-kpis", "aria-label": `Totals for the last ${rangeLabel}` },
+      SentinelCard,
+      { component: "section", className: "an-kpis", "aria-label": `Totals for the last ${rangeLabel}` },
       h(KpiTile, {
         label: "Members",
         value: members?.current ?? 0,
@@ -6539,7 +6798,7 @@ function PickerChip({ kind, id, names, onRemove }) {
   const text = known != null ? (kind === "role" ? `@${known}` : kind === "channel" ? `#${known}` : known) : `${kind === "role" ? "Role" : kind === "channel" ? "Channel" : "User"} ${id}`;
   return h(
     "li",
-    { className: "badge badge-soft picker-chip", title: id },
+    { className: "badge picker-chip", title: id },
     kind === "role" ? h("span", { className: "role-dot", style: roleColor(role) ? { background: roleColor(role) } : null, "aria-hidden": "true" }) : null,
     kind === "channel" ? h(Icon, { name: channel?.kind === "voice" || channel?.kind === "stage" ? "volume" : "hash", intent: "neutral" }) : null,
     kind === "user" ? h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, (Array.from(String(known || "?"))[0] || "?").toUpperCase()) : null,
@@ -6744,7 +7003,7 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
     results
       ? h(
           "ul",
-          { className: "menu menu-sm picker-results", "aria-label": `Matching ${noun}s` },
+          { className: "menu picker-results", "aria-label": `Matching ${noun}s` },
           results.length
             ? results.map((member) =>
                 h(
@@ -6950,7 +7209,7 @@ function CustomRuleEditor({ record: r, creating }) {
               "Delete",
             )
           : null,
-        h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+        h(ActionButton, { variant: "outline", onClick: () => runAfterLeave(closeOverlay) }, "Cancel"),
       ),
     },
     h(RuleSummary, { text: summary }),
@@ -7274,7 +7533,7 @@ function OnboardingTrapEditor({ record }) {
             });
           },
         }, "Save"),
-        h(ActionButton, { variant: "outline", onClick: () => canLeave() && closeOverlay() }, "Cancel"),
+        h(ActionButton, { variant: "outline", onClick: () => runAfterLeave(closeOverlay) }, "Cancel"),
       ),
     },
     h(
@@ -7540,7 +7799,7 @@ function RuleEditor({ record: r }) {
           {
             variant: "outline",
             onClick: () => {
-              if (canLeave()) closeOverlay();
+              runAfterLeave(closeOverlay);
             },
           },
           "Cancel",
@@ -7697,9 +7956,9 @@ function RuleStatusCard({ record, trigger }) {
         "div",
         { className: "list-status-actions" },
         record.guild_override
-          ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral override-tag" }, "server override")
+          ? h(Badge, { component: "span", className: "badge override-tag" }, "server override")
           : record.global
-            ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
+            ? h(Badge, { component: "span", className: "badge badge-primary scope-tag" }, "global")
             : null,
         canEditSettings() && h(ActionButton, { variant: "default", onClick: () => editRule(record) }, "Edit actions & exemptions"),
       ),
@@ -7820,14 +8079,13 @@ function tabBadwords() {
   return h(
     "div",
     { className: "list-page" },
-    h("h2", {}, "Badwords (bypass-resistant)"),
-    h("p", { className: "muted" }, "Block words and phrases in your server's messages."),
+    pageHeader("Badwords (bypass-resistant)", "Block words and phrases in your server's messages."),
     h(
       "ul",
       { className: "tag-group", "aria-label": "Words and phrases handle automatically" },
       h("li", { className: "muted" }, "Words and phrases handle automatically:"),
       ...BADWORD_AUTO_HANDLED.map(([label, title]) =>
-        h("li", { key: label, className: "badge badge-soft badge-sm badge-neutral", title }, label),
+        h("li", { key: label, className: "badge", title }, label),
       ),
     ),
     h(GoodToKnow, {
@@ -7936,7 +8194,7 @@ function tabBadwords() {
             w.valid === false
               ? h(
                   Badge,
-                  { component: "span", className: "badge badge-soft badge-sm badge-error", title: w.error || "failed compile limits" },
+                  { component: "span", className: "badge badge-error", title: w.error || "failed compile limits" },
                   "not enforced",
                 )
               : null,
@@ -8035,7 +8293,7 @@ function BadwordTestResult({ result }) {
               "li",
               { key: index },
               h("span", { className: "mono" }, match.label),
-              h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-neutral" }, BADWORD_MATCH_SOURCES[match.source] || match.source),
+              h(Badge, { component: "span", className: "badge" }, BADWORD_MATCH_SOURCES[match.source] || match.source),
             ),
           ),
         )
@@ -8052,7 +8310,7 @@ function CommandEnabledCell({ record, canManage }) {
   const enabled = record.effective.enabled;
   if (!canManage) {
     return h(Table.Td, {},
-      h(Badge, { component: "span", className: `badge badge-soft badge-sm ${enabled ? "badge-success" : "badge-error"}` },
+      h(Badge, { component: "span", className: `badge ${enabled ? "badge-success" : "badge-error"}` },
         enabled ? "enabled" : "disabled"),
     );
   }
@@ -8239,20 +8497,18 @@ function tabCommands() {
   return h(
     "div",
     {},
-    h(
-      "div",
-      { className: "row title-row" },
-      h("h2", {}, "Commands"),
+    pageHeader(
+      "Commands",
+      "Change command replies, who can use them, and their cooldowns. Built-ins keep their name and behavior.",
       canManage &&
         h(
           ActionButton,
-          { variant: "filled", onClick: () => editCommand(null) },
+          { variant: "filled", size: "sm", onClick: () => editCommand(null) },
           "+ New custom command",
         ),
     ),
     !canManage &&
       h("p", { className: "muted" }, "Editing commands needs Manage Server: allowed roles change who can use a command, and plans can grant roles and run moderation actions."),
-    h("p", { className: "muted" }, "Change command replies, who can use them, and their cooldowns. Built-ins keep their name and behavior."),
     h(GoodToKnow, {
       items: [
         "Custom commands can run several steps: reply, DM, log, change roles, timeout, kick or ban.",
@@ -8314,12 +8570,12 @@ function tabCommands() {
                 c.guild_override
                   ? h(
                       Badge,
-                      { component: "span", className: "badge badge-soft badge-sm badge-neutral override-tag" },
+                      { component: "span", className: "badge override-tag" },
                       "server override",
                     )
                   : null,
                 c.scope === "global"
-                  ? h(Badge, { component: "span", className: "badge badge-soft badge-sm badge-primary scope-tag" }, "global")
+                  ? h(Badge, { component: "span", className: "badge badge-primary scope-tag" }, "global")
                   : null,
               ),
             ),
@@ -8348,15 +8604,21 @@ function tabCommands() {
     ),
     selected && h(CommandWorkbenchInspector, { key: selected.name, record: selected, prefix, canManage }),
     systemCommands.length > 0 && h(
-      "section", { "aria-labelledby": "system-admin-commands" },
-      h("h3", { id: "system-admin-commands" }, "System admin only"),
-      h("p", { className: "muted" }, "Available to system admins in approved servers."),
-      h("ul", {}, systemCommands.map(({ effective }) =>
-        h("li", { key: effective.name },
-          h("code", {}, [effective.name, ...effective.aliases].map((name) => `${prefix}${name}`).join(", ")),
-          ` — ${effective.description}`,
-        ),
-      )),
+      SentinelCard, { component: "section", "aria-labelledby": "system-admin-commands" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { id: "system-admin-commands", className: "sf-card-title" }, "System admin only"),
+        h("p", { className: "muted" }, "Available to system admins in approved servers."),
+        h("ul", { className: "sf-list" }, systemCommands.map(({ effective }) =>
+          h("li", { key: effective.name, className: "sf-list-row" },
+            h("div", { className: "sf-list-main" },
+              h("span", null,
+                h("code", {}, [effective.name, ...effective.aliases].map((name) => `${prefix}${name}`).join(", ")),
+                ` — ${effective.description}`,
+              ),
+            ),
+          ),
+        )),
+      ),
     ),
   );
 }
@@ -8825,7 +9087,14 @@ function CommandEditor({ record: c }) {
             // A built-in has nothing to delete until this server overrides it.
             hidden: isNew || (builtin && (fixed || !c.guild_override)),
             onClick: async () => {
-              if (!confirm(builtin ? `Reset ${c.name} to its default?` : `Delete command ${c.name}?`)) return;
+              if (
+                !(await confirmAction(builtin ? `Reset ${c.name} to its default?` : `Delete command ${c.name}?`, {
+                  title: builtin ? "Reset command" : "Delete command",
+                  confirmLabel: builtin ? "Reset to default" : "Delete command",
+                  destructive: true,
+                }))
+              )
+                return;
               // Prefer clearing a guild override (reset to global). Only delete the
               // global row when there is no override and the caller is the bot owner.
               const delScope = c.guild_override
@@ -8852,7 +9121,7 @@ function CommandEditor({ record: c }) {
           {
             variant: "outline",
             onClick: () => {
-              if (canLeave()) closeOverlay();
+              runAfterLeave(closeOverlay);
             },
           },
           "Cancel",
@@ -9185,10 +9454,8 @@ function tabTemplates() {
   return h(
     "div",
     {},
-    h("h2", {}, "Event templates"),
-    h(
-      "p",
-      { className: "muted" },
+    pageHeader(
+      "Event templates",
       "Customize the messages sent to your log channels. Edit a template, review the sample, then save it for the selected scope.",
     ),
     h(
@@ -9513,23 +9780,22 @@ function tabLogChannels() {
   return h(
     "div",
     {},
-    h(
-      "div",
-      { className: "row title-row" },
-      h("h2", {}, "Log channels"),
+    pageHeader(
+      "Log channels",
+      "Pick a channel in this server for each kind of event report.",
       h(
         ActionButton,
         {
           variant: "default",
+          size: "sm",
           onClick: async () => {
-            if (!canLeave()) return;
+            if (!(await canLeave())) return;
             if (await loadConfig()) renderTab();
           },
         },
         "Refresh configuration",
       ),
     ),
-    h("p", { className: "muted" }, "Pick a channel in this server for each kind of event report."),
     h(GoodToKnow, {
       items: [
         "Paste a channel ID, #mention or channel link.",
@@ -9632,7 +9898,7 @@ function LogChannelCard({ lc }) {
         lc.pending_action
           ? h(
               Badge,
-              { component: "span", className: "badge badge-soft badge-sm badge-warning" },
+              { component: "span", className: "badge badge-warning" },
               ["pending", "claimed", "running"].includes(lc.pending_action.state)
                 ? "queued"
                 : lc.pending_action.state,
@@ -10077,7 +10343,7 @@ function tabMembers() {
           h(
             "p",
             { role: "status", className: "row" },
-            h(Badge, { component: "span", className: `badge badge-soft ${statusTone}` }, statusLabel),
+            h(Badge, { component: "span", className: `badge${statusTone ? ` ${statusTone}` : ""}` }, statusLabel),
             h(
               "span",
               null,
@@ -10091,7 +10357,7 @@ function tabMembers() {
         notes.push(
           h(
             Box,
-            { component: "p", className: "alert alert-soft alert-warning" },
+            { component: "p", className: "alert alert-warning" },
             "Import metadata is unavailable. Controls are disabled until the saved job is restored or repaired.",
           ),
         );
@@ -10222,9 +10488,10 @@ function tabMembers() {
               if (!latestStatus?.run_id) return;
               if (
                 operation === "reconcile" &&
-                !confirm(
+                !(await confirmAction(
                   "Request a full current-member and current-ban reconciliation from Discord? This can take a while.",
-                )
+                  { title: "Reconcile member directory", confirmLabel: "Start reconciliation" },
+                ))
               )
                 return;
               let job;
@@ -10298,7 +10565,7 @@ function tabMembers() {
             )
           : h(
               "div",
-              { id: "member-coverage-notice", className: reconciling ? "muted" : "alert alert-soft alert-warning alert-wrap", role: "status" },
+              { id: "member-coverage-notice", className: reconciling ? "muted" : "alert alert-warning alert-wrap", role: "status" },
               h(
                 "div",
                 {},
@@ -10317,7 +10584,7 @@ function tabMembers() {
               ? "Member list: not imported"
               : [
                 "Member list: ",
-                h("span", { key: "partial", className: "badge badge-soft badge-sm badge-warning" }, "partial"),
+                h("span", { key: "partial", className: "badge badge-warning" }, "partial"),
                 " ",
                 // Not live: opening the explanation must not re-announce the status line.
                 h(
@@ -10816,10 +11083,8 @@ function tabMembers() {
   return h(
     "div",
     null,
-    h("h2", null, "Members"),
-    h(
-      "p",
-      { className: "muted" },
+    pageHeader(
+      "Members",
       "Search saved member identities and known join dates. Default order is newest join first.",
     ),
     h(MemberImportStatus, { store: syncView }),
@@ -10900,7 +11165,7 @@ function CaseBadge({ kind, value }) {
   const known = caseEntry(kind === "action" ? CASE_ACTIONS : CASE_OUTCOMES, value);
   return h(
     Badge,
-    { component: "span", className: `badge badge-soft badge-sm case-badge${known ? ` ${known.badge}` : ""}` },
+    { component: "span", className: `badge case-badge${known ? ` ${known.badge}` : ""}` },
     known ? h(Icon, { name: known.icon }) : null,
     known ? known.label : String(value || "Unknown").replaceAll("_", " "),
   );
@@ -10960,9 +11225,11 @@ let pendingMember = null;
 
 // Leave the case dialog for another view, asking first about an unsent note.
 function leaveCaseView(next) {
-  if (restoringWorkspaceHistory || !canLeave()) return;
-  closeOverlay();
-  next();
+  if (restoringWorkspaceHistory) return;
+  runAfterLeave(() => {
+    closeOverlay();
+    next();
+  });
 }
 
 function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterKey, redacted }) {
@@ -11304,7 +11571,7 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
           h(CaseBadge, { kind: "action", value: view.c.action }),
           h(CaseBadge, { kind: "outcome", value: view.c.outcome }),
           h("span", { className: "muted" }, h(CaseTime, { ms: view.c.occurred_at_ms })),
-          h(Badge, { component: "span", className: "badge badge-soft badge-sm" }, state.guilds.find((g) => g.id === guildId)?.name || "This server"),
+          h(Badge, { component: "span", className: "badge" }, state.guilds.find((g) => g.id === guildId)?.name || "This server"),
         )
       : null,
   };
@@ -11352,7 +11619,14 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     }
   };
   const remove = async () => {
-    if (!confirm("Remove this case record? This does not undo the Discord action.")) return;
+    if (
+      !(await confirmAction("Remove this case record? This does not undo the Discord action.", {
+        title: "Remove case record",
+        confirmLabel: "Remove record",
+        destructive: true,
+      }))
+    )
+      return;
     const result = await api(base, "DELETE");
     clearCaseLocation();
     closeOverlay();
@@ -11558,10 +11832,12 @@ function tabCases() {
       },
     });
     const selectCase = (id) => {
-      if (restoringWorkspaceHistory || !canLeave()) return;
-      const destination = caseListQuery(guildId, id);
-      if (destination) writeWorkspaceLocation(workspaceQuery(destination), true);
-      open(id);
+      if (restoringWorkspaceHistory) return;
+      runAfterLeave(() => {
+        const destination = caseListQuery(guildId, id);
+        if (destination) writeWorkspaceLocation(workspaceQuery(destination), true);
+        open(id);
+      });
     };
     const run = async () => {
       const current = ++request;
@@ -11716,8 +11992,21 @@ function tabCases() {
   return h(
     "div",
     null,
-    h("h2", null, "Cases"),
-    h("p", { className: "muted" }, "Moderation cases for this server. Select a case to open its file."),
+    pageHeader(
+      "Cases",
+      "Moderation cases for this server. Select a case to open its file.",
+      h(ActionButton, { variant: "default", size: "sm", onClick: () => handlers.current.run?.() }, "Refresh"),
+      h(
+        ActionButton,
+        {
+          variant: "default",
+          size: "sm",
+          style: { display: canDelete ? "" : "none" },
+          onClick: () => handlers.current.recovery?.(),
+        },
+        removedView ? "Back to cases" : "Removed records / retry cleanup",
+      ),
+    ),
     h(GoodToKnow, {
       items: [
         "Only moderation details are kept, never ordinary messages.",
@@ -11725,49 +12014,45 @@ function tabCases() {
         "Removed records can retry cleanup. Their private content stays deleted.",
       ],
     }),
-    removedView ? null : h(ListControls, {
-      controls,
-      UserPicker: IdPicker,
-      userPickerProps: { names: pickerNames, rememberUser, memberStatus: "all" },
-    }),
     h(
-      "div",
-      { className: "row", style: { marginBottom: ".75rem" } },
-      h(ActionButton, { variant: "default", onClick: () => handlers.current.run?.() }, "Refresh"),
-      h(
-        ActionButton,
-        { variant: "default", disabled: pagination.first, onClick: () => handlers.current.first?.() },
-        "First page",
-      ),
-      h(
-        ActionButton,
-        { variant: "default", disabled: pagination.next, onClick: () => handlers.current.next?.() },
-        "Next page",
-      ),
-      h(
-        ActionButton,
-        {
-          variant: "default",
-          style: { display: canDelete ? "" : "none" },
-          onClick: () => handlers.current.recovery?.(),
-        },
-        removedView ? "Back to cases" : "Removed records / retry cleanup",
-      ),
-      Number.isInteger(total)
-        ? h("span", { className: "muted", role: "status" }, `${total.toLocaleString()} matching cases`)
-        : null,
-    ),
-    progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
-    rows === null ? h(
       SentinelCard,
-      { role: "status", "aria-live": "polite" },
-      h("div", { className: "sf-card-body" }, "Loading cases…"),
-    ) : h(PagedTable, {
-      headings: CASE_LIST.columns.map((column) =>
-        removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
-      className: "case-table",
-      ...(loading ? { fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading cases…")) } : rows),
-    }),
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        removedView ? null : h(ListControls, {
+          controls,
+          UserPicker: IdPicker,
+          userPickerProps: { names: pickerNames, rememberUser, memberStatus: "all" },
+        }),
+        h(
+          "div",
+          { className: "row" },
+          h(
+            ActionButton,
+            { variant: "default", size: "sm", disabled: pagination.first, onClick: () => handlers.current.first?.() },
+            "First page",
+          ),
+          h(
+            ActionButton,
+            { variant: "default", size: "sm", disabled: pagination.next, onClick: () => handlers.current.next?.() },
+            "Next page",
+          ),
+          Number.isInteger(total)
+            ? h("span", { className: "muted", role: "status" }, `${total.toLocaleString()} matching cases`)
+            : null,
+        ),
+        progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
+        rows === null
+          ? h("p", { className: "muted", role: "status", "aria-live": "polite" }, "Loading cases…")
+          : h(PagedTable, {
+              headings: CASE_LIST.columns.map((column) =>
+                removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
+              className: "case-table",
+              ...(loading ? { fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading cases…")) } : rows),
+            }),
+      ),
+    ),
   );
 }
 
@@ -12161,9 +12446,10 @@ function tabSettings() {
                 if (!ui.getSnapshot().copySource || ui.getSnapshot().copySource.guildId !== srcSelRef.current.value)
                   return toast("Select a source server to load its current configuration", "error");
                 if (
-                  !confirm(
+                  !(await confirmAction(
                     `Copy ${sectionSelRef.current.value} from ${srcSelRef.current.selectedOptions[0].textContent}?`,
-                  )
+                    { title: "Copy configuration", confirmLabel: "Copy configuration", destructive: true },
+                  ))
                 )
                   return;
                 await reloadAfter(
@@ -12194,7 +12480,7 @@ function tabSettings() {
     ),
   );
 
-  return h("div", {}, h("h2", {}, "Settings"), ...cards);
+  return h("div", {}, pageHeader("Settings", "Server prefix, bot nickname, access roles, and configuration copy."), ...cards);
 }
 
 const ACCESS_LEVELS = [
@@ -12257,7 +12543,13 @@ function AccessRolesCard({ settings, revisions }) {
         ? h("p", { className: "muted", role: "status" }, "Loading roles…")
         : isPreview()
           ? rows.length
-            ? h("ul", null, ...rows.map((row) => h("li", { key: row.key }, `${row.role_id} — ${ACCESS_LEVELS.find(([level]) => level === row.level)?.[1] || row.level}`)))
+            ? h("ul", { className: "sf-list" }, ...rows.map((row) =>
+                h("li", { key: row.key, className: "sf-list-row" },
+                  h("div", { className: "sf-list-main" },
+                    h("span", null, `${row.role_id} — ${ACCESS_LEVELS.find(([level]) => level === row.level)?.[1] || row.level}`),
+                  ),
+                ),
+              ))
             : h("p", { className: "muted" }, "No roles have Web UI access.")
           : h(
             React.Fragment,
@@ -13071,7 +13363,7 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
   // Keep the navigation buttons focusable at the ends of the table.
   const move = (label, available, next) => h(Button, {
     type: "button", size: "sm", variant: "default", "aria-disabled": !available,
-    onClick: () => { if (available && canMove()) setOffset(next); },
+    onClick: () => { if (available) afterAllowed(canMove(), () => setOffset(next)); },
   }, label);
   return h(React.Fragment, null,
     h("div", { className: "row list-pagination" },
@@ -13254,34 +13546,41 @@ function tabEvents() {
   return h(
     "div",
     null,
-    h("h2", null, "Audit log"),
+    pageHeader(
+      "Audit log",
+      "Recent moderation, automod, and server access events.",
+      h(ActionButton, { type: "button", variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
+    ),
     h(
-      "div",
-      { className: "row", style: { marginBottom: ".75rem" } },
-      h(ActionButton, { type: "button", variant: "default", onClick: result.refresh }, "Refresh"),
-      h(LastUpdated, { result }),
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(ListControls, { controls, filterOptions: { event: eventTypes } }),
+        h("div", { className: "row list-pagination" },
+          h(ActionButton, { type: "button", variant: "default", size: "sm", disabled: !after || result.loading, onClick: () => setAfter("") }, "First page"),
+          h(ActionButton, { type: "button", variant: "default", size: "sm", disabled: !next || !!fallback, onClick: () => setAfter(next) }, "Next page"),
+          h(LastUpdated, { result }),
+        ),
+        result.progress !== null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
+        h(PagedTable, {
+          headings: [
+            ...EVENTS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
+            "Details",
+          ],
+          className: "audit-table",
+          rows: fallback ? null : rows,
+          renderRow,
+          fallback: fallback
+            ? h(Table.Tr, null, h(Table.Td, {
+              colSpan: EVENTS_LIST.columns.length + 1,
+              className: result.error ? "err" : result.loading ? "" : "muted",
+            }, fallback))
+            : null,
+        }),
+      ),
     ),
-    h(ListControls, { controls, filterOptions: { event: eventTypes } }),
-    h("div", { className: "row list-pagination" },
-      h(ActionButton, { type: "button", variant: "default", disabled: !after || result.loading, onClick: () => setAfter("") }, "First page"),
-      h(ActionButton, { type: "button", variant: "default", disabled: !next || !!fallback, onClick: () => setAfter(next) }, "Next page"),
-    ),
-    result.progress !== null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
-    h(PagedTable, {
-      headings: [
-        ...EVENTS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
-        "Details",
-      ],
-      className: "audit-table",
-      rows: fallback ? null : rows,
-      renderRow,
-      fallback: fallback
-        ? h(Table.Tr, null, h(Table.Td, {
-          colSpan: EVENTS_LIST.columns.length + 1,
-          className: result.error ? "err" : result.loading ? "" : "muted",
-        }, fallback))
-        : null,
-    }),
   );
 }
 const STOCKS_SPAM_EXAMPLE = "📈 **Looking for a community focused on stocks and trading?**\n\nJoin our growing community to learn from experienced investors, share market insights, discuss stock ideas, and exchange trading strategies.\nNo spam or aggressive promotion—just practical market discussions.\nWe welcome active investors and value your thoughts and feedback.\n👇 Interested? Join us here:";
@@ -13341,8 +13640,7 @@ function tabKnownSpam() {
   };
   const sample = kind === "sample";
   return h("div", { className: "list-page" },
-    h("h2", null, "Known spam"),
-    h("p", { className: "muted" }, "Ban members who post spam you've already confirmed."),
+    pageHeader("Known spam", "Ban members who post spam you've already confirmed."),
     h(GoodToKnow, {
       items: [
         "The first match bans the member and deletes their messages from the last hour.",
@@ -13413,7 +13711,14 @@ function tabKnownSpam() {
         h(Table.Td, { className: "muted" }, row.note || "—"),
         h(Table.Td, null, canEditSettings() && (String(row.guild_id) !== "0" || isBotOwner() ? h(IconButton, { action: "remove", label: "Remove",
           onClick: async () => {
-            if (!confirm("Remove this known spam entry?")) return;
+            if (
+              !(await confirmAction("Remove this known spam entry?", {
+                title: "Remove known spam entry",
+                confirmLabel: "Remove",
+                destructive: true,
+              }))
+            )
+              return;
             await reloadAfter(() => api(`/api/guilds/${guildId}/known-spam/${row.id}`, "DELETE"), undefined, guildId);
           },
         }) : h("span", { className: "muted" }, "Owner only"))),
@@ -13463,8 +13768,7 @@ function tabKnownBadImages() {
   const rule = (state.config.rules || []).find((r) => r.rule_id === "attachment_flood");
   if (guildId === "0") return h("p", { className: "muted" }, "Known-bad images are managed per server. Select a server.");
   return h("div", { className: "list-page" },
-    h("h2", null, "Known-bad images"),
-    h("p", { className: "muted" }, "Ban images you've already confirmed as spam."),
+    pageHeader("Known-bad images", "Ban images you've already confirmed as spam."),
     h(GoodToKnow, {
       items: [
         "A listed image matches the first time it's posted.",
@@ -13508,7 +13812,14 @@ function tabKnownBadImages() {
         h(Table.Td, null, row.actor), h(Table.Td, { className: "muted" }, row.note || "—"),
         h(Table.Td, null, canEditSettings() && h(IconButton, { action: "remove", label: "Remove",
           onClick: async () => {
-            if (!confirm(`Remove SHA-256 ${row.hash}?`)) return;
+            if (
+              !(await confirmAction(`Remove SHA-256 ${row.hash}?`, {
+                title: "Remove image hash",
+                confirmLabel: "Remove",
+                destructive: true,
+              }))
+            )
+              return;
             await reloadAfter(() => api(`/api/guilds/${guildId}/known-bad-images/${row.hash}`, "DELETE"), undefined, guildId);
           },
         })),
@@ -13763,7 +14074,7 @@ function BanDialog({ guildId, onDone }) {
   const minutes = duration.trim() ? Number(duration) : null;
   const durationValid = minutes === null || (Number.isInteger(minutes) && minutes > 0 && minutes <= 4294967295);
   const close = () => {
-    if (canLeave()) closeOverlay();
+    runAfterLeave(closeOverlay);
   };
   const watch = async (job) => {
     for (let poll = 0; poll < BAN_RECEIPT_POLLS && alive.current && botActionPhase(job) === "active"; poll++) {
@@ -13786,7 +14097,14 @@ function BanDialog({ guildId, onDone }) {
     const id = userIds[0];
     if (!id) throw new Error("Choose a member or paste a user ID.");
     if (!durationValid) throw new Error("Enter the duration as a whole number of minutes, or leave it empty.");
-    if (!confirm(`Ban ${pickerNames.users.get(id) || `user ${id}`} from this server? This runs in Discord.`)) return;
+    if (
+      !(await confirmAction(`Ban ${pickerNames.users.get(id) || `user ${id}`} from this server? This runs in Discord.`, {
+        title: "Ban user",
+        confirmLabel: "Ban user",
+        destructive: true,
+      }))
+    )
+      return;
     const job = await submitBotAction(`/api/guilds/${guildId}/ban`, "POST", {
       user_id: id,
       reason: reason.trim() || null,
@@ -13892,12 +14210,13 @@ function tabBans() {
   const [after, setAfter] = useState("");
   const [moderators, setModerators] = useState({});
   // Closing the open reason editor for another task asks before discarding its draft.
-  const leaveReasonEditor = () => {
+  const leaveReasonEditor = ({ silent = false } = {}) => {
     if (!reasonEditor) return true;
-    if (!canLeave()) return false;
-    setReasonEditor(null);
-    ui.set({ edits: "clean" });
-    return true;
+    if (silent) return false;
+    return runAfterLeave(() => {
+      setReasonEditor(null);
+      ui.set({ edits: "clean" });
+    });
   };
   const closeReasonEditor = () => {
     setReasonEditor(null);
@@ -13920,7 +14239,7 @@ function tabBans() {
   }, [availableModerators, result.accessFailed]);
   const next = result.data?.next_cursor;
   const changePage = (cursor) => {
-    if (leaveReasonEditor()) setAfter(cursor);
+    afterAllowed(leaveReasonEditor(), () => setAfter(cursor));
   };
   const renderRow = (record, i) => {
     const user = banPerson(record.user_id, record.user_name, record.user_display_name, names);
@@ -13936,7 +14255,7 @@ function tabBans() {
         null,
         h(
           Badge,
-          { component: "span", className: `badge badge-soft badge-sm ${record.active ? "badge-error" : "badge-success"}` },
+          { component: "span", className: `badge ${record.active ? "badge-error" : "badge-success"}` },
           record.active ? "Banned" : "Unbanned",
         ),
       ),
@@ -13949,7 +14268,7 @@ function tabBans() {
           names,
           guildId,
           editor: reasonEditor,
-          onEdit: (draft) => leaveReasonEditor() && setReasonEditor({ id: record.id, draft }),
+          onEdit: (draft) => afterAllowed(leaveReasonEditor(), () => setReasonEditor({ id: record.id, draft })),
           onDraft: (draft) => setReasonEditor((current) => (current?.id === record.id ? { ...current, draft } : current)),
           onClose: closeReasonEditor,
           onSaved: result.refresh,
@@ -13964,7 +14283,12 @@ function tabBans() {
             action: "unban",
             label: `Unban ${banPersonText(user)}`,
             onClick: async () => {
-              if (confirm(`Unban ${banPersonText(user)}?`))
+              if (
+                await confirmAction(`Unban ${banPersonText(user)}?`, {
+                  title: "Unban user",
+                  confirmLabel: "Unban",
+                })
+              )
                 await submitBotAction(`/api/guilds/${guildId}/unban`, "POST", {
                   user_id: String(record.user_id),
                   reason: "unbanned via WebUI",
@@ -13985,8 +14309,17 @@ function tabBans() {
   return h(
     "div",
     null,
-    h("h2", null, "Bans"),
-    h("p", { className: "muted" }, "Bans the bot made or saw in Discord."),
+    pageHeader(
+      "Bans",
+      "Bans the bot made or saw in Discord.",
+      canBanMembers() && h(
+        ActionButton,
+        { type: "button", variant: "filled", color: "red", size: "sm", onClick: () => afterAllowed(leaveReasonEditor(), () => openBanDialog(guildId, result.refresh)) },
+        h(Icon, { name: "hammer" }),
+        "Ban user",
+      ),
+      h(ActionButton, { type: "button", variant: "default", size: "sm", onClick: result.refresh }, "Refresh"),
+    ),
     h(GoodToKnow, {
       items: [
         "Bans and unbans you request here run in Discord through the bot. Bot actions shows the result.",
@@ -13994,37 +14327,34 @@ function tabBans() {
       ],
     }),
     h(
-      "div",
-      { className: "row", style: { marginBottom: ".75rem" } },
-      canBanMembers() && h(
-        ActionButton,
-        { type: "button", variant: "filled", color: "red", onClick: () => leaveReasonEditor() && openBanDialog(guildId, result.refresh) },
-        h(Icon, { name: "hammer" }),
-        "Ban user",
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(ListControls, { controls, filterOptions: { actor: result.accessFailed ? {} : moderators } }),
+        h("div", { className: "row list-pagination" },
+          h(ActionButton, { type: "button", variant: "default", size: "sm", disabled: !after || result.loading, onClick: () => changePage("") }, "First page"),
+          h(ActionButton, { type: "button", variant: "default", size: "sm", disabled: !next || !!fallback, onClick: () => changePage(next) }, "Next page"),
+          Number.isInteger(result.data?.total)
+            ? h("span", { className: "muted", role: "status" }, `${result.data.total.toLocaleString()} matching bans`)
+            : null,
+          h(LastUpdated, { result }),
+        ),
+        result.progress !== null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
+        h(PagedTable, {
+          headings: [
+            ...BANS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
+            "Actions",
+          ],
+          className: "ban-table",
+          rows: fallback ? null : rows,
+          renderRow,
+          fallback,
+          canMove: leaveReasonEditor,
+        }),
       ),
-      h(ActionButton, { type: "button", variant: "default", onClick: result.refresh }, "Refresh"),
-      h(LastUpdated, { result }),
     ),
-    h(ListControls, { controls, filterOptions: { actor: result.accessFailed ? {} : moderators } }),
-    h("div", { className: "row list-pagination" },
-      h(ActionButton, { type: "button", variant: "default", disabled: !after || result.loading, onClick: () => changePage("") }, "First page"),
-      h(ActionButton, { type: "button", variant: "default", disabled: !next || !!fallback, onClick: () => changePage(next) }, "Next page"),
-      Number.isInteger(result.data?.total)
-        ? h("span", { className: "muted", role: "status" }, `${result.data.total.toLocaleString()} matching bans`)
-        : null,
-    ),
-    result.progress !== null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
-    h(PagedTable, {
-      headings: [
-        ...BANS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
-        "Actions",
-      ],
-      className: "ban-table",
-      rows: fallback ? null : rows,
-      renderRow,
-      fallback,
-      canMove: leaveReasonEditor,
-    }),
   );
 }
 const DELETION_METHODS = [
@@ -14101,7 +14431,7 @@ function DeletionStatus({ request }) {
   return h(
     React.Fragment,
     null,
-    h(Badge, { component: "span", className: `badge badge-soft ${info.badge}` }, info.label),
+    h(Badge, { component: "span", className: `badge${info.badge ? ` ${info.badge}` : ""}` }, info.label),
     request.state === "attention" && h("p", { className: "err" }, DELETION_ATTENTION[request.attention] || "The erasure stopped before finishing. Retry."),
   );
 }
@@ -14139,7 +14469,14 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
   const cancel = h(ActionButton, {
     variant: "subtle", size: "sm",
     onClick: async () => {
-      if (!confirm("Cancel this request? It is deleted with the Discord ID it holds.")) return;
+      if (
+        !(await confirmAction("Cancel this request? It is deleted with the Discord ID it holds.", {
+          title: "Cancel deletion request",
+          confirmLabel: "Cancel request",
+          destructive: true,
+        }))
+      )
+        return;
       await call(id, "", "DELETE");
       toast("Request cancelled", "success");
     },
@@ -14173,7 +14510,13 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
           variant: "filled", color: "red", size: "sm",
           disabled: !preview,
           onClick: async () => {
-            if (!confirm(`Erase this account's data in ${where}? Discord moderation actions are not changed. This cannot be undone.`)) return;
+            if (
+              !(await confirmAction(
+                `Erase this account's data in ${where}? Discord moderation actions are not changed. This cannot be undone.`,
+                { title: "Confirm data erasure", confirmLabel: "Erase data", destructive: true },
+              ))
+            )
+              return;
             // An owner preview names the servers it covered; confirm only those.
             await call(id, "/confirm", "POST", preview.guilds ? { guilds: preview.guilds, subject_id: preview.subject_id } : null);
             toast("Erasure started", "success");
@@ -14214,25 +14557,18 @@ function DeletionRequestControls({ request, call, onPreview, preview, where }) {
 }
 
 function DeletionIntro({ retention, operator }) {
-  return h(
-    React.Fragment,
-    null,
-    h("p", { className: "muted" }, operator
-      ? "Private requests that cover every server the bot hosts. Server moderators never see them."
-      : "Handle a request from someone who wants their data removed from this server."),
-    h(GoodToKnow, {
-      items: [
-        "Record the requester's Discord user ID, then confirm they control that account before anything is removed. An ID alone is not proof.",
-        "The preview shows counts only, and only after verification.",
-        "Erasure removes their member-directory entries and saved messages, and their IDs, excerpts and notes from moderation cases and history. Other members' information stays.",
-        "Discord moderation actions, such as bans, are not changed.",
-        `Unconfirmed requests are removed after ${retention?.unconfirmed_days ?? 30} days. Completed requests keep only counts for ${retention?.completed_days ?? 90} days.`,
-        operator
-          ? "Each server is erased separately; the status shows each server."
-          : "To cover other servers this bot runs in, ask the bot operator privately. They can run one request across every server.",
-      ],
-    }),
-  );
+  return h(GoodToKnow, {
+    items: [
+      "Record the requester's Discord user ID, then confirm they control that account before anything is removed. An ID alone is not proof.",
+      "The preview shows counts only, and only after verification.",
+      "Erasure removes their member-directory entries and saved messages, and their IDs, excerpts and notes from moderation cases and history. Other members' information stays.",
+      "Discord moderation actions, such as bans, are not changed.",
+      `Unconfirmed requests are removed after ${retention?.unconfirmed_days ?? 30} days. Completed requests keep only counts for ${retention?.completed_days ?? 90} days.`,
+      operator
+        ? "Each server is erased separately; the status shows each server."
+        : "To cover other servers this bot runs in, ask the bot operator privately. They can run one request across every server.",
+    ],
+  });
 }
 
 function TabDeletions() {
@@ -14271,16 +14607,20 @@ function TabDeletions() {
   return h(
     "div",
     null,
-    h("h2", null, "Deletions"),
+    pageHeader(
+      "Deletions",
+      "Handle a request from someone who wants their data removed from this server.",
+      h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
+    ),
     h(DeletionIntro, { retention: result.data?.retention }),
     !isPreview() && h(
       SentinelCard,
-      {},
+      { component: "section" },
       h(
         "div",
         { className: "sf-card-body" },
         h("h3", { className: "sf-card-title" }, "Record a request"),
-        h("div", { className: "row form-row", "data-no-draft": true },
+        h("div", { className: "row form-actions", "data-no-draft": true },
           field("Requester's Discord user ID", h(FieldInput, {
             type: "text", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
@@ -14289,23 +14629,30 @@ function TabDeletions() {
         ),
       ),
     ),
-    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
-      DataTable,
-      { headings: ["Recorded", "Request", "Status", "Next step"] },
-      result.loading || result.error || !requests.length
-        ? h(Table.Tr, null, h(Table.Td, { colSpan: 4 },
-          result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No deletion requests."))
-        : requests.map((request) => h(
-          Table.Tr,
-          { key: request.request_id },
-          h(Table.Td, null, memberTime(request.created_at_ms)),
-          h(Table.Td, null,
-            h("div", null, `Reference ${deletionReference(request.request_id)}`),
-            request.subject_id ? h("small", { className: "mono" }, `Account ${request.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
-          h(Table.Td, null, h(DeletionStatus, { request })),
-          h(Table.Td, null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where })),
-        )),
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(
+          DataTable,
+          { headings: ["Recorded", "Request", "Status", "Next step"] },
+          result.loading || result.error || !requests.length
+            ? h(Table.Tr, null, h(Table.Td, { colSpan: 4, className: result.error ? "err" : "muted" },
+              result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No deletion requests."))
+            : requests.map((request) => h(
+              Table.Tr,
+              { key: request.request_id },
+              h(Table.Td, null, memberTime(request.created_at_ms)),
+              h(Table.Td, null,
+                h("div", null, `Reference ${deletionReference(request.request_id)}`),
+                request.subject_id ? h("small", { className: "mono" }, `Account ${request.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
+              h(Table.Td, null, h(DeletionStatus, { request })),
+              h(Table.Td, null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where })),
+            )),
+        ),
+      ),
     ),
   );
 }
@@ -14408,18 +14755,22 @@ function TabOwnerDeletions() {
   return h(
     "div",
     null,
-    h("h2", null, "Deletions (all servers)"),
+    pageHeader(
+      "Deletions (all servers)",
+      "Private requests that cover every server the bot hosts. Server moderators never see them.",
+      h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
+    ),
     h(DeletionIntro, { retention: result.data?.retention, operator: true }),
     (result.data?.unavailable_guilds || []).length > 0 &&
       h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${result.data.unavailable_guilds.join(", ")}`),
     h(
       SentinelCard,
-      {},
+      { component: "section" },
       h(
         "div",
         { className: "sf-card-body" },
         h("h3", { className: "sf-card-title" }, "Record a request for every server"),
-        h("div", { className: "row form-row", "data-no-draft": true },
+        h("div", { className: "row form-actions", "data-no-draft": true },
           field("Requester's Discord user ID", h(FieldInput, {
             type: "text", inputMode: "numeric", value: subject,
             placeholder: "123456789012345678", onChange: (event) => setSubject(event.target.value),
@@ -14434,14 +14785,19 @@ function TabOwnerDeletions() {
         ),
       ),
     ),
-    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
-      DataTable,
-      { headings: ["Request", "Servers", "Next step"] },
-      result.loading || result.error || !groups.length
-        ? h(Table.Tr, null, h(Table.Td, { colSpan: 3 },
-          result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No operator deletion requests."))
-        : groups.map((group) => {
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(
+          DataTable,
+          { headings: ["Request", "Servers", "Next step"] },
+          result.loading || result.error || !groups.length
+            ? h(Table.Tr, null, h(Table.Td, { colSpan: 3, className: result.error ? "err" : "muted" },
+              result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No operator deletion requests."))
+            : groups.map((group) => {
           const rows = group.guilds.map((guild) => guild.request);
           // A hosted server with no row, or one that could not be read, has not
           // finished: the request is never reported complete until every server is.
@@ -14519,6 +14875,8 @@ function TabOwnerDeletions() {
               })),
           );
         }),
+        ),
+      ),
     ),
   );
 }
@@ -14527,14 +14885,22 @@ function tabActions() {
   const guildId = state.guildId;
   const result = useApiRead(`/api/guilds/${guildId}/actions`);
   const actions = (result.data || []).filter((job) => job.action.kind !== "set_log_channel" || actionIsLogChannel(job));
+  const actionStateTone = (jobState) => ({
+    succeeded: "badge-success",
+    failed: "badge-error",
+    expired: "badge-error",
+    uncertain: "badge-warning",
+    pending: "badge-warning",
+    claimed: "badge-warning",
+    running: "badge-warning",
+  })[jobState] || "";
   return h(
     "div",
     null,
-    h("h2", null, "Bot actions"),
-    h(
-      "p",
-      { className: "muted" },
+    pageHeader(
+      "Bot actions",
       "The latest 50 requests sent to the bot.",
+      h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
     ),
     h(GoodToKnow, {
       items: [
@@ -14544,68 +14910,84 @@ function tabActions() {
         "Force-cancel clears a stuck log-channel request so you can save again. It doesn't undo anything in Discord.",
       ],
     }),
-    h(ActionButton, { className: "standalone-action", onClick: result.refresh }, "Refresh"),
     h(
-      DataTable,
-      { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
-      result.loading || result.error || !actions.length
-        ? h(
-            Table.Tr,
-            null,
-            h(
-              Table.Td,
-              { colSpan: 6 },
-              result.loading
-                ? "Loading…"
-                : result.error
-                  ? "Could not load actions: " + result.error.message
-                  : "No bot actions yet.",
-            ),
-          )
-        : actions.map((job) =>
-            h(
-              Table.Tr,
-              { key: job.id },
-              h(Table.Td, null, new Date(job.created_at * 1000).toLocaleString()),
-              h(
-                Table.Td,
+      SentinelCard,
+      { component: "section", className: "sf-data-card" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(
+          DataTable,
+          { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
+          result.loading || result.error || !actions.length
+            ? h(
+                Table.Tr,
                 null,
-                job.action.kind === "unban"
-                  ? `Unban ${job.action.user_id}`
-                  : job.action.kind === "ban"
-                    ? `Ban ${job.action.user_id}`
-                    : job.action.kind === "member_sync"
-                      ? `Member sync: ${job.action.operation}`
-                      : `${job.action.event}: ${job.action.channel_id || "clear log channel"}`,
-              ),
-              h(Table.Td, null, job.actor_id),
-              h(Table.Td, null, job.state === "uncertain" ? "Outcome unknown" : job.state),
-              h(Table.Td, null, botActionOutcomeText(job) || "—"),
-              h(
-                Table.Td,
-                null,
-                actionCanCancel(job) &&
+                h(
+                  Table.Td,
+                  { colSpan: 6, className: result.error ? "err" : "muted" },
+                  result.loading
+                    ? "Loading…"
+                    : result.error
+                      ? "Could not load actions: " + result.error.message
+                      : "No bot actions yet.",
+                ),
+              )
+            : actions.map((job) =>
+                h(
+                  Table.Tr,
+                  { key: job.id },
+                  h(Table.Td, null, new Date(job.created_at * 1000).toLocaleString()),
                   h(
-                    IconButton,
-                    {
-                      action: "cancel",
-                      label: actionCancelLabel(job),
-                      onClick: async () => {
-                        if (
-                          actionCancelNeedsConfirm(job) &&
-                          !confirm(
-                            "Clear this stuck log-channel request? This does not change Discord. A new save can then run.",
-                          )
-                        )
-                          return;
-                        await api(`/api/guilds/${guildId}/actions/${encodeURIComponent(job.id)}`, "DELETE");
-                        result.refresh();
-                      },
-                    },
+                    Table.Td,
+                    null,
+                    job.action.kind === "unban"
+                      ? `Unban ${job.action.user_id}`
+                      : job.action.kind === "ban"
+                        ? `Ban ${job.action.user_id}`
+                        : job.action.kind === "member_sync"
+                          ? `Member sync: ${job.action.operation}`
+                          : `${job.action.event}: ${job.action.channel_id || "clear log channel"}`,
                   ),
+                  h(Table.Td, null, job.actor_id),
+                  h(
+                    Table.Td,
+                    null,
+                    h(
+                      Badge,
+                      { component: "span", className: `badge${actionStateTone(job.state) ? ` ${actionStateTone(job.state)}` : ""}` },
+                      job.state === "uncertain" ? "Outcome unknown" : job.state,
+                    ),
+                  ),
+                  h(Table.Td, null, botActionOutcomeText(job) || "—"),
+                  h(
+                    Table.Td,
+                    null,
+                    actionCanCancel(job) &&
+                      h(
+                        IconButton,
+                        {
+                          action: "cancel",
+                          label: actionCancelLabel(job),
+                          onClick: async () => {
+                            if (
+                              actionCancelNeedsConfirm(job) &&
+                              !(await confirmAction(
+                                "Clear this stuck log-channel request? This does not change Discord. A new save can then run.",
+                                { title: "Clear stuck request", confirmLabel: "Clear request", destructive: true },
+                              ))
+                            )
+                              return;
+                            await api(`/api/guilds/${guildId}/actions/${encodeURIComponent(job.id)}`, "DELETE");
+                            result.refresh();
+                          },
+                        },
+                      ),
+                  ),
+                ),
               ),
-            ),
-          ),
+        ),
+      ),
     ),
   );
 }

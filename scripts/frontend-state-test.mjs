@@ -160,9 +160,31 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
     setTimeout: timerApi.setTimeout, clearTimeout: timerApi.clearTimeout,
     setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
-    confirm, crypto: {randomUUID}, navigator: win.navigator,
+    confirm: () => { throw new Error('native confirm() must not be called'); },
+    alert: () => { throw new Error('native alert() must not be called'); },
+    prompt: () => { throw new Error('native prompt() must not be called'); },
+    crypto: {randomUUID}, navigator: win.navigator,
   });
-  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
+  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
+  let handlingConfirm = false;
+  app.confirmUi.subscribe(() => {
+    if (handlingConfirm || typeof confirm !== 'function') return;
+    if (!app.confirmUi.getSnapshot().dialog) return;
+    handlingConfirm = true;
+    setImmediate(() => {
+      handlingConfirm = false;
+      if (!app.confirmUi.getSnapshot().dialog) return;
+      activate(win);
+      flushSync(() => {});
+      const modal = document.querySelector('[data-confirm-dialog]');
+      assert.ok(modal, 'in-app confirmation modal must mount in DOM');
+      const message = modal.querySelector('.sf-confirm-message')?.textContent ?? '';
+      const accepted = Boolean(confirm(message));
+      const button = modal.querySelector(accepted ? '[data-confirm-accept]' : '[data-confirm-cancel]');
+      assert.ok(button, 'in-app confirmation modal button must render');
+      flushSync(() => button.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true })));
+    });
+  });
   app.state.me = { user: { id: '123456789012345678' } };
   app.state.guilds = [{ id: '987654321098765432', name: 'First' }, { id: '987654321098765433', name: 'Second' }];
   for (const guild of app.state.guilds) Object.assign(guild, { access: 'manage', can_ban_members: true, can_delete_cases: true });
@@ -2541,7 +2563,7 @@ test('Members explains a coverage gap and offers Reconcile inside the notice onl
   sync = { ...base, reconciliation_reason: 'guild gateway unavailable', gap_auto_clear: false };
   let panel = h.app.tabMembers();
   await settle();
-  assert.equal(notice(panel).className, 'alert alert-soft alert-warning alert-wrap');
+  assert.equal(notice(panel).className, 'alert alert-warning alert-wrap');
   assert.match(textOf(notice(panel)), /^Member list may be out of date/);
   assert.equal(memberImport(panel).contains(notice(panel)), false, 'live coverage is its own banner, not part of the import summary');
   assert.equal(notice(panel).contains(memberImport(panel)), false);
@@ -2572,7 +2594,7 @@ test('Members explains a coverage gap and offers Reconcile inside the notice onl
   sync = { ...base, reconciliation_reason: 'bot restarted', gap_auto_clear: true, audit_recovery_status: 'needs_attention', audit_recovery_reason: 'pagination_stalled' };
   panel = h.app.tabMembers();
   await settle();
-  assert.equal(notice(panel).className, 'alert alert-soft alert-warning alert-wrap', 'stalled recovery cannot clear the gap');
+  assert.equal(notice(panel).className, 'alert alert-warning alert-wrap', 'stalled recovery cannot clear the gap');
   assert.match(textOf(notice(panel)), /\(planned bot restart\)/);
   assert.equal(reconcileButtons(panel).length, 1);
 
@@ -2590,7 +2612,7 @@ test('Members explains a coverage gap and offers Reconcile inside the notice onl
   assert.equal(reconcileButtons(panel).length, 0, 'a read-only preview cannot request Reconcile');
   h.app.renderTab();
   await settle();
-  assert.equal(h.nodes.get('#preview-banner').className, 'preview-banner alert alert-soft alert-warning');
+  assert.equal(h.nodes.get('#preview-banner').className, 'preview-banner alert alert-warning');
 });
 
 test('Members shows automatic reconcile progress, cooldown, and a blocked run with its action', async () => {
@@ -2769,7 +2791,7 @@ test('Members keeps controls unavailable until a real first job exists and after
   await settle();
   assert.match(textOf(panel), /Import metadata is unavailable. Controls are disabled/);
   const metadataNotice = findNode(panel, n => n.localName === 'p' && /^Import metadata is unavailable/.test(textOf(n)));
-  assert.equal(metadataNotice.className, 'alert alert-soft alert-warning');
+  assert.equal(metadataNotice.className, 'alert alert-warning');
   assert.deepEqual(controls().map(button => [textOf(button), button.disabled]), [['Retry', true]]);
   await fire(controls()[0], 'click');
   assert.equal(actionPosts, 0);
@@ -4004,6 +4026,7 @@ test('confirmed navigation clears pending drafts and prevents later replay', asy
   draft.value = 'Unsaved leave'; await fire(draft, 'input');
   await fire(h.elements.find(n => n.localName === 'button' && n.textContent === 'Save'), 'click');
   h.app.navigate('templates');
+  await settle();
   h.recover(); await h.app.loadConfig();
   h.app.navigate('templates');
   assert.equal(h.document.querySelectorAll('textarea')[1].value, 'Saved leave');
@@ -5229,16 +5252,21 @@ test('browser Back and Forward restore workspace pages, servers and case links',
   const settingsUrl = await read('location.href');
   const setting = node('#content input[type="text"]');
   await wait(setting, 'Settings has an editable field');
-  await read(`window.discardDraft = false; window.leavePrompts = 0;
-    window.confirm = () => (++window.leavePrompts, window.discardDraft);
+  await read(`window.nativeConfirmCalled = false;
+    window.confirm = () => { window.nativeConfirmCalled = true; return false; };
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(${setting}, 'unsaved');
     ${setting}.dispatchEvent(new Event('input', { bubbles: true }))`);
   await wait(`${node('#workspace-status')}.textContent === 'Unsaved changes'`, 'editing creates a draft');
   await read('history.back()');
-  await wait(`window.leavePrompts === 1 && location.href === ${JSON.stringify(settingsUrl)}`, 'declining Back restores the current history entry');
+  await wait(`Boolean(${node('[data-confirm-dialog]')})`, 'Back opens the in-app confirmation modal');
+  assert.equal(await read('window.nativeConfirmCalled'), false, 'native window.confirm must never be called');
+  await click('[data-confirm-cancel]');
+  await wait(`!${node('[data-confirm-dialog]')} && location.href === ${JSON.stringify(settingsUrl)}`, 'declining Back restores the current history entry');
   assert.equal(await read(`${setting}.value`), 'unsaved');
-  await read('window.discardDraft = true; history.back()');
-  await wait(`window.leavePrompts === 2 && ${page('config')} && !(${tab('settings')})`, 'accepting Back leaves Settings');
+  await read('history.back()');
+  await wait(`Boolean(${node('[data-confirm-dialog]')})`, 'second Back opens the in-app confirmation modal');
+  await click('[data-confirm-accept]');
+  await wait(`!${node('[data-confirm-dialog]')} && ${page('config')} && !(${tab('settings')})`, 'accepting Back leaves Settings');
   await read('history.forward()');
   await wait(`${tab('settings')} && ${setting} && ${setting}.value !== 'unsaved'`, 'Forward returns to Settings with the draft discarded');
 
@@ -6206,7 +6234,9 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
     metric.value = 'bans';
     metric.dispatchEvent(new Event('change', { bubbles: true }));
     (await element('#hub-nav [data-hub="config"]')).click();
-    if (prompts.length) return JSON.stringify({ prompts });
+    if (prompts.length || document.querySelector('[data-confirm-dialog]')) {
+      return JSON.stringify({ prompts, confirmOpen: Boolean(document.querySelector('[data-confirm-dialog]')) });
+    }
     await element('#tabs [data-tab="rules"][aria-current="page"]');
     const actions = [...document.querySelectorAll('.automod-rules .page-header-actions button')].map(button => {
       const style = getComputedStyle(button);
@@ -14886,7 +14916,7 @@ test('Database Usage health badges and next threshold follow each operating stat
     ['growth_stopped', 950, 'Growth stopped', 'badge-error', 'du-tone-bad', '50.00 MB to hard limit (1,000 MB)'],
     ['growth_stopped', 1000, 'Growth stopped', 'badge-error', 'du-tone-bad', 'At or over the hard limit'],
     ['application_paused', 100, 'Writes paused', 'badge-error', 'du-tone-bad', '600.00 MB to pressure (700 MB)'],
-    ['stale', 100, 'Stale', 'badge-neutral', 'du-tone-muted', '600.00 MB to pressure (700 MB)'],
+    ['stale', 100, 'Stale', 'badge', 'du-tone-muted', '600.00 MB to pressure (700 MB)'],
   ];
   const databases = states.map(([status, mb], index) => {
     const database = usageDatabase({ id: String(index).repeat(32), kind: 'guild', status });
@@ -18104,4 +18134,232 @@ test('workspace cards and emptyPanel render Sentinel Paper cards without daisy c
   assert.equal(empty.getAttribute('data-with-border'), 'true', 'emptyPanel uses Paper border');
   assert.ok(empty.querySelector('.sf-empty-panel-copy'), 'emptyPanel wraps copy cleanly');
   assertNoRetired(empty, 'emptyPanel');
+});
+
+test('in-app Sentinel confirmation modal handles Cancel, Close, Accept, destructive tone and never calls native confirm', async () => {
+  const deleted = [];
+  const h = harness(async (url, opts) => {
+    if (url === '/api/system-admins') return response({ admins: [{ grant_id: 'g1', user_id: '555000111' }] });
+    if (url.startsWith('/api/system-admins/') && opts?.method === 'DELETE') {
+      deleted.push(url);
+      return response({ changed: true });
+    }
+    return response({});
+  }, new Map(), new Map(), null);
+  h.app.state.me = { user: { id: '1' }, is_bot_owner: true };
+  h.app.navigate('system-admins');
+  await settle();
+
+  const revokeButton = () => [...h.document.querySelectorAll('#content button')].find(b => b.textContent === 'Revoke access');
+  assert.ok(revokeButton(), 'Revoke access button renders inside Sentinel list');
+
+  // 1. Open dialog and dismiss with Cancel.
+  await fire(revokeButton(), 'click');
+  const dialog = h.document.querySelector('[data-confirm-dialog]');
+  assert.ok(dialog, 'in-app confirmation modal opens');
+  assert.equal(dialog.getAttribute('role'), 'dialog');
+  assert.equal(dialog.getAttribute('aria-modal'), 'true');
+  const labelledBy = dialog.getAttribute('aria-labelledby');
+  const describedBy = dialog.getAttribute('aria-describedby');
+  assert.ok(labelledBy, 'dialog links title via aria-labelledby');
+  assert.ok(describedBy, 'dialog links message via aria-describedby');
+  const titleEl = dialog.querySelector('.sf-confirm-title');
+  const msgEl = dialog.querySelector('.sf-confirm-message');
+  assert.equal(h.document.getElementById(labelledBy), titleEl, 'aria-labelledby resolves to Modal.Title');
+  assert.equal(h.document.getElementById(describedBy)?.textContent, msgEl.textContent, 'aria-describedby resolves to the confirmation message only (excluding footer buttons)');
+  assert.match(titleEl.textContent, /Revoke system admin/);
+  assert.match(msgEl.textContent, /555000111/);
+  const acceptBtn = dialog.querySelector('[data-confirm-accept]');
+  const cancelBtn = dialog.querySelector('[data-confirm-cancel]');
+  assert.ok(acceptBtn && cancelBtn);
+  assert.equal(acceptBtn.style.getPropertyValue('--button-bg'), 'var(--bad)', 'destructive confirm uses red filled button');
+  await fire(cancelBtn, 'click');
+  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'Cancel closes modal');
+  assert.deepEqual(deleted, [], 'Cancel sends no delete request');
+
+  // 2. Open dialog and dismiss via header CloseButton.
+  await fire(revokeButton(), 'click');
+  const closeBtn = h.document.querySelector('[data-confirm-dialog] button[aria-label="Close confirmation"]');
+  assert.ok(closeBtn, 'CloseButton renders in modal header');
+  await fire(closeBtn, 'click');
+  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'CloseButton closes modal');
+  assert.deepEqual(deleted, [], 'CloseButton sends no delete request');
+
+  // 3. Open dialog and accept.
+  await fire(revokeButton(), 'click');
+  await fire(h.document.querySelector('[data-confirm-dialog] [data-confirm-accept]'), 'click');
+  assert.equal(h.document.querySelector('[data-confirm-dialog]'), null, 'Accept closes modal');
+  assert.deepEqual(deleted, ['/api/system-admins/555000111'], 'Accept completes the confirmed mutation');
+});
+
+test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list without bare headings or dead modifiers', async () => {
+  const h = harness(async (url) => {
+    if (url === '/api/system-admins') return response({ admins: [{ grant_id: 'g1', user_id: '111' }] });
+    if (url === '/api/system-log-channels') {
+      return response({ destinations: [{ guild_id: '987654321098765432', guild_name: 'First', enrollment: { id: 'e1' }, channel_id: '222', approved: true }] });
+    }
+    if (url === '/api/server-enrollments/pending') {
+      return response({
+        admin_requests: [{ request_id: 'ar1', user_id: '333' }],
+        requests: [{ request_id: 'er1', guild_id: '444', guild_name: 'Alpha', user_id: '333', needs_admin_approval: false }],
+      });
+    }
+    if (url === '/api/server-admins') {
+      return response({ admins: [{ grant_id: 'ga1', user_id: '333', server_limit: 2, guilds: [{ guild_id: '444', guild_name: 'Alpha', status: 'active', request_id: 'er1' }] }] });
+    }
+    if (url === '/api/owner-servers') {
+      return response({ servers: [{ guild_id: '987654321098765432', name: 'First', active: true, member_count: 5, enrollment_id: 'e1' }] });
+    }
+    if (url.includes('/api/guilds/') && url.includes('/access-roles')) {
+      return response({ roles: [{ role_id: '9001', level: 'dashboard' }], ttl_secs: 60, revision: 'r1' });
+    }
+    if (url.includes('/api/guilds/') && url.includes('/deletions')) return response({ enrollment_id: 'e1', requests: [] });
+    if (url === '/api/owner/deletions') return response({ requests: [], hosted_guilds: [], unavailable_guilds: [] });
+    if (url.includes('/api/guilds/') && url.includes('/actions')) return response([]);
+    if (url.includes('/api/guilds/') && url.includes('/cases')) return response({ cases: [], names: {}, summaries: {}, total: 0 });
+    if (url.includes('/api/guilds/') && url.includes('/bans')) return response({ bans: [], names: {}, moderators: [], total: 0 });
+    if (url.includes('/api/guilds/') && url.includes('/events')) return response({ events: [], names: {} });
+    if (url.includes('/api/guilds/') && url.includes('/members')) return response({ members: [] });
+    if (url.includes('/api/guilds/') && url.includes('/member-sync')) return response({ status: 'not_started', coverage: 'not_started' });
+    if (url.includes('/api/guilds/') && url.includes('/analytics')) return response({ series: [], heatmap: [], top_rules: [], mod_action_kinds: [], moderators: [] });
+    return response({});
+  });
+  h.app.state.me = { user: { id: '1' }, is_bot_owner: true, is_system_admin: true };
+  h.app.state.guilds[0].can_handle_deletions = true;
+  h.app.state.config = {
+    enrollment_id: 'e1',
+    settings: { prefix: '!', bot_name: '' },
+    global_settings: { prefix: '!' },
+    rules: [
+      { rule_id: 'badword', name: 'Badwords', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'warn' }] } },
+      { rule_id: 'known_spam', name: 'Known spam', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'ban' }] } },
+      { rule_id: 'attachment_flood', name: 'Exact image spam', effective: { enabled: true, dry_run: false, params: { mode: 'exact_image', window_secs: 10, min_channels: 2, min_attachments: 2 }, actions: [{ at: 1, action: 'delete' }, { at: 1, action: 'ban' }] } },
+    ],
+    commands: [{ name: 'stats', builtin: true, system_admin_only: true, effective: { name: 'stats', aliases: [], description: 'Status' } }],
+    log_channels: [{ event: 'automod', effective: '0', ignore: { users: [], channels: [] } }],
+    badwords: [],
+    known_spam: [],
+    known_bad_images: [],
+    templates: [{ event: 'automod', effective: 'hi', shipped: 'hi' }],
+    event_types: ['automod'],
+  };
+
+  for (const tab of ['system-admins', 'system-log-channels', 'server-approvals', 'server-admins']) {
+    h.app.navigate(tab);
+    await settle();
+    const content = h.document.querySelector('#content');
+    assert.ok(content.querySelector('.page-header h2'), `${tab} renders .page-header h2`);
+    assert.ok(content.querySelector('.sf-card .sf-list .sf-list-row'), `${tab} renders Sentinel list inside SentinelCard`);
+    assert.equal(content.querySelector('.list, .list-row'), null, `${tab} has no bare .list/.list-row`);
+  }
+
+  for (const tab of ['cases', 'bans', 'members', 'events', 'actions', 'servers', 'badwords', 'known-spam', 'known-bad-images', 'templates', 'commands', 'logchannels', 'settings', 'deletions', 'owner-deletions', 'analytics']) {
+    h.app.navigate(tab);
+    await settle();
+    const content = h.document.querySelector('#content');
+    assert.ok(content.querySelector('.page-header h2'), `${tab} renders .page-header h2`);
+    assert.ok(content.querySelector('.sf-card'), `${tab} renders SentinelCard surfaces`);
+    for (const h2 of content.querySelectorAll('h2')) {
+      assert.ok(h2.closest('.page-header, .sf-empty-panel'), `${tab} has no bare h2 outside .page-header`);
+    }
+  }
+
+  // Preview mode AccessRolesCard uses Sentinel .sf-list instead of a raw <ul>.
+  h.app.state.me = { user: { id: '1' }, preview: { profile: 'administrator', guild_id: h.app.state.guildId } };
+  h.app.navigate('settings');
+  await settle();
+  assert.ok(h.document.querySelector('#content .sf-card .sf-list .sf-list-row'), 'preview AccessRolesCard renders .sf-list');
+});
+
+test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast in Light and Dark themes in Firefox', { timeout: 60000 }, async t => {
+  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
+    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
+    return t.skip('Firefox or the built WebUI is unavailable');
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  server = await serveBuiltApp(() => false, undefined, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      enrollment_id: 'e1',
+      settings: { prefix: '!', bot_name: '' },
+      global_settings: { prefix: '!' },
+      rules: [],
+      commands: [],
+      log_channels: [],
+      badwords: [],
+      templates: [],
+    });
+    return true;
+  });
+  browser = await launchFirefox();
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+
+  const evalRes = await browser.send('script.evaluate', {
+    expression: `(async () => {
+      const wait = (fn, label) => new Promise((resolve, reject) => {
+        const start = Date.now();
+        const tick = () => {
+          const val = fn();
+          if (val) return resolve(val);
+          if (Date.now() - start > 5000) return reject(new Error('Timed out: ' + label));
+          setTimeout(tick, 25);
+        };
+        tick();
+      });
+      let nativeConfirmCalled = false;
+      window.confirm = () => { nativeConfirmCalled = true; return false; };
+      (await wait(() => document.querySelector('#hub-nav [data-hub="config"]'), 'config hub')).click();
+      (await wait(() => document.querySelector('#tabs [data-tab="settings"]'), 'settings tab')).click();
+      const input = await wait(() => document.querySelector('#content input[type="text"]'), 'settings input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'dirty-val');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(() => document.querySelector('#workspace-status')?.textContent === 'Unsaved changes', 'dirty status');
+
+      const checks = {};
+      for (const theme of ['light', 'dark']) {
+        const picker = document.querySelector('select[aria-label="Appearance"]');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(picker, theme);
+        picker.dispatchEvent(new Event('change', { bubbles: true }));
+        await wait(() => document.documentElement.dataset.theme === theme, 'theme ' + theme);
+
+        document.querySelector('#hub-nav [data-hub="command"]').click();
+        const modal = await wait(() => document.querySelector('[data-confirm-dialog]'), 'confirm modal ' + theme);
+        const focused = await wait(() => document.querySelector('[data-confirm-dialog] :focus'), 'confirm focus ' + theme);
+        const msg = modal.querySelector('.sf-confirm-message');
+        const style = getComputedStyle(modal);
+        const msgStyle = getComputedStyle(msg);
+        checks[theme] = {
+          role: modal.getAttribute('role'),
+          modal: modal.getAttribute('aria-modal'),
+          bg: style.backgroundColor,
+          fg: msgStyle.color,
+          border: style.borderTopColor,
+          message: msg.textContent,
+        };
+        focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(() => !document.querySelector('[data-confirm-dialog]'), 'escape closes ' + theme);
+      }
+      return JSON.stringify({ nativeConfirmCalled, stillDirty: document.querySelector('#content input[type="text"]')?.value === 'dirty-val', checks });
+    })()`,
+    target: { context: browser.context },
+    awaitPromise: true,
+  });
+  assert.ok(evalRes.result, `Firefox script failed: ${JSON.stringify(evalRes.exceptionDetails)}`);
+  const outcome = JSON.parse(evalRes.result.value);
+  assert.equal(outcome.nativeConfirmCalled, false, 'Firefox never calls native confirm()');
+  assert.equal(outcome.stillDirty, true, 'Escape dismiss preserves unsaved draft');
+  for (const theme of ['light', 'dark']) {
+    assert.equal(outcome.checks[theme].role, 'dialog');
+    assert.equal(outcome.checks[theme].modal, 'true');
+    assert.equal(outcome.checks[theme].message, 'Discard unsaved changes?');
+    assert.notEqual(outcome.checks[theme].bg, outcome.checks[theme].fg, `${theme} dialog text contrasts with surface`);
+  }
+  assert.notEqual(outcome.checks.light.bg, outcome.checks.dark.bg, 'Light and Dark dialogs use distinct theme surfaces');
 });
