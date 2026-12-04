@@ -368,18 +368,39 @@ pub async fn handle_backup_control(
         ControlOp::BackupStagePoll { job_id } => {
             ensure!(valid_id(&job_id), "invalid backup job id");
             let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            let job = jobs.get(&job_id).context("unknown backup restore job")?;
+            if let Some(job) = jobs.get(&job_id) {
+                return Ok(ControlReply::Unchanged {
+                    body: serde_json::json!({
+                        "id": job.id,
+                        "state": job.state,
+                        "phase": job.phase,
+                        "message": job.message,
+                        "error": job.error,
+                        "pre_restore_artifact_id": job.pre_restore_artifact_id,
+                        "pre_restore_summary": job.pre_restore_summary,
+                        "restored_core_version": job.restored_core_version,
+                        "restored_guild_versions": job.restored_guild_versions,
+                    }),
+                });
+            }
+            drop(jobs);
+            // Authoritatively report when a deterministic `bot-restore-<session_id>`
+            // apply request never reached the writer so the API can safely abort staging
+            // and lift maintenance instead of staying gated forever.
+            let staged_waiting = job_id.strip_prefix("bot-restore-").is_some_and(|sid| {
+                state
+                    .staged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(sid)
+            });
             Ok(ControlReply::Unchanged {
                 body: serde_json::json!({
-                    "id": job.id,
-                    "state": job.state,
-                    "phase": job.phase,
-                    "message": job.message,
-                    "error": job.error,
-                    "pre_restore_artifact_id": job.pre_restore_artifact_id,
-                    "pre_restore_summary": job.pre_restore_summary,
-                    "restored_core_version": job.restored_core_version,
-                    "restored_guild_versions": job.restored_guild_versions,
+                    "id": job_id,
+                    "state": "not_started",
+                    "phase": "not_started",
+                    "staged_waiting": staged_waiting,
+                    "message": "Restore request was not admitted by the bot writer.",
                 }),
             })
         }

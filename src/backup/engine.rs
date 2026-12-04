@@ -1137,15 +1137,31 @@ pub async fn recover_interrupted_restore_before_open(
             .context("failed opening local core DB for startup restore recovery")?
     };
 
-    // Resolve configured guild stores and the production default shared local store
-    // path (`<core_path>.guild.db`, matching `src/tenant.rs::default_shared`).
+    // Resolve configured guild stores (including those whose ID is discovered from
+    // their on-disk/remote `store_identity` row) and validate every archive target
+    // against its exact durable store ID before replaying.
     let mut store_specs: HashMap<String, (std::path::PathBuf, String, String)> = HashMap::new();
     for s in &stores_cfg.stores {
-        if !s.id.trim().is_empty() {
-            store_specs.insert(
-                s.id.clone(),
-                (s.path.clone(), s.url.clone(), s.token.clone()),
-            );
+        let resolved_id = if !s.id.trim().is_empty() {
+            Some(s.id.clone())
+        } else {
+            let opts = crate::db::guild_data::GuildStoreOptions {
+                path: s.path.clone(),
+                url: s.url.clone(),
+                token: s.token.clone(),
+                pool_size: db_cfg.pool_size.max(2),
+                read_only: true,
+            };
+            tokio::task::spawn_blocking(move || {
+                crate::db::guild_data::GuildDataStore::existing_registration(opts)
+            })
+            .await?
+            .ok()
+            .flatten()
+            .map(|reg| reg.id().as_str().to_owned())
+        };
+        if let Some(id) = resolved_id {
+            store_specs.insert(id, (s.path.clone(), s.url.clone(), s.token.clone()));
         }
     }
     let default_guild_path = {
@@ -1154,6 +1170,30 @@ pub async fn recover_interrupted_restore_before_open(
         std::path::PathBuf::from(p)
     };
     let has_configured_shared = stores_cfg.stores.iter().any(|s| s.dedicated_guild_id == 0);
+    let default_shared_existing_id = if !core_remote && !has_configured_shared {
+        let opts = crate::db::guild_data::GuildStoreOptions {
+            path: default_guild_path.clone(),
+            url: String::new(),
+            token: String::new(),
+            pool_size: db_cfg.pool_size.max(2),
+            read_only: true,
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::db::guild_data::GuildDataStore::existing_registration(opts)
+        })
+        .await?
+        .ok()
+        .flatten()
+        .map(|reg| reg.id().as_str().to_owned())
+    } else {
+        None
+    };
+    let archive_store_policies: HashMap<String, StorePolicyWire> = verified
+        .header
+        .guild_stores
+        .iter()
+        .map(|m| (m.store_id.clone(), m.policy.clone()))
+        .collect();
 
     // Open configured evidence backend if archive includes evidence objects.
     #[cfg(unix)]
@@ -1227,7 +1267,16 @@ pub async fn recover_interrupted_restore_before_open(
                             };
                             let c = db.connect()?;
                             (Some(db), c, is_remote)
-                        } else if !core_remote && !has_configured_shared {
+                        } else if !core_remote
+                            && !has_configured_shared
+                            && matches!(
+                                archive_store_policies.get(store_id),
+                                Some(StorePolicyWire::Shared)
+                            )
+                            && default_shared_existing_id
+                                .as_deref()
+                                .is_none_or(|existing| existing == store_id.as_str())
+                        {
                             let db = libsql::Builder::new_local(default_guild_path.clone())
                                 .build()
                                 .await?;

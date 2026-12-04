@@ -1302,6 +1302,80 @@ async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer
 }
 
 #[tokio::test]
+async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_generation() {
+    let dir = TempFixtureDir::new("higher-guild-epoch");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let store_id = tenant.configured_stores()[0].id().clone();
+
+    // Stamp a high guild_writer_epoch (99) in the guild store before export,
+    // simulating an older long-running source deployment.
+    {
+        let (store_raw, _) = tenant
+            .open_store_raw_for_backup(&store_id, false)
+            .await
+            .unwrap();
+        let conn = store_raw.connect().unwrap();
+        conn.execute(
+            "INSERT INTO guild_writer_epoch(singleton, generation) VALUES (1, 99)
+             ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+    let archive = dir.join("high-epoch.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    // Reset live destination to a fresh writer term at generation 1 (lower than 99!).
+    {
+        let (store_raw, _) = tenant
+            .open_store_raw_for_backup(&store_id, false)
+            .await
+            .unwrap();
+        let conn = store_raw.connect().unwrap();
+        conn.execute("DELETE FROM guild_writer_epoch", ())
+            .await
+            .unwrap();
+    }
+    let owner = "c".repeat(32);
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    assert!(
+        crate::db::claim_active_bot(&core, &owner, 2_000_000_000_000, refuse)
+            .await
+            .unwrap()
+    );
+    assert_eq!(core.leased_generation(), Some(1));
+    tenant.raise_held_writer_epoch().await.unwrap();
+
+    // Restore the high-epoch archive onto the generation-1 destination -> must succeed
+    // and stamp guild_writer_epoch to the destination's live generation (1)!
+    let pre = dir.join("pre-high-epoch.jmgbak");
+    apply_restore_to_deployment(&core, &tenant, &archive, &pre, None, "!", 30, |_, _| {})
+        .await
+        .unwrap();
+
+    let (store_raw, _) = tenant
+        .open_store_raw_for_backup(&store_id, true)
+        .await
+        .unwrap();
+    let conn = store_raw.connect().unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT generation FROM guild_writer_epoch WHERE singleton = 1",
+            (),
+        )
+        .await
+        .unwrap();
+    let epoch: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(
+        epoch, 1,
+        "restored guild_writer_epoch must match destination's confirmed writer generation"
+    );
+}
+
+#[tokio::test]
 async fn preview_refuses_mismatched_evidence_storage_identity() {
     let dir1 = TempFixtureDir::new("ev-id-src");
     let (core1, tenant1) = open_fixture_deployment(&dir1, true);

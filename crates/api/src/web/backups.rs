@@ -185,6 +185,7 @@ pub struct BackupManager {
     maintenance_active: AtomicBool,
     size_cap_override: std::sync::Mutex<Option<u64>>,
     inner: std::sync::Mutex<ManagerInner>,
+    reconcile_lock: tokio::sync::Mutex<()>,
     job_notify: tokio::sync::Notify,
 }
 
@@ -206,6 +207,7 @@ impl Default for BackupManager {
             maintenance_active: AtomicBool::new(false),
             size_cap_override: std::sync::Mutex::new(None),
             inner: std::sync::Mutex::new(ManagerInner::default()),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             job_notify: tokio::sync::Notify::new(),
         }
     }
@@ -491,7 +493,10 @@ fn format_artifact_record(
 }
 
 /// Reconcile a previously `unknown` bot restore job once the writer link recovers.
+/// Serialized by `reconcile_lock` and matched strictly against the exact job ID so
+/// a delayed status response can never clear maintenance for a newer restore.
 async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
+    let _reconcile_guard = app.backups.reconcile_lock.lock().await;
     let pending = app
         .backups
         .inner
@@ -503,11 +508,27 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
         return;
     };
     let Ok((_, poll)) = app
-        .commit_json_actor(actor_i64, ControlOp::BackupStagePoll { job_id: bot_job_id })
+        .commit_json_actor(
+            actor_i64,
+            ControlOp::BackupStagePoll {
+                job_id: bot_job_id.clone(),
+            },
+        )
         .await
     else {
         return;
     };
+    let still_current = app
+        .backups
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_bot_restore
+        .as_ref()
+        .is_some_and(|(cur_api, cur_bot, _)| cur_api == &api_job_id && cur_bot == &bot_job_id);
+    if !still_current {
+        return;
+    }
     let state = poll["state"].as_str().unwrap_or("running");
     let phase = poll["phase"].as_str().unwrap_or("running");
     let message = poll["message"].as_str().unwrap_or("Restoring database");
@@ -516,6 +537,35 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
             job.state = "running".to_owned();
             job.phase = phase.to_owned();
             job.message = message.to_owned();
+        });
+        return;
+    }
+    if state == "not_started" {
+        if let Some(session_id) = bot_job_id.strip_prefix("bot-restore-") {
+            let _ = app
+                .commit_actor(
+                    actor_i64,
+                    ControlOp::BackupStageAbort {
+                        session_id: session_id.to_owned(),
+                    },
+                )
+                .await;
+        }
+        let finished_at = chrono::Utc::now().timestamp();
+        app.backups
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_bot_restore = None;
+        app.backups.set_maintenance_active(false);
+        app.backups.update_job(&api_job_id, |job| {
+            job.state = "failed".to_owned();
+            job.phase = "failed".to_owned();
+            job.message =
+                "Restore did not start on the bot writer; live database was not modified."
+                    .to_owned();
+            job.finished_at = Some(finished_at);
+            job.error = Some("apply request was not received by the bot writer".to_owned());
         });
         return;
     }
@@ -2140,6 +2190,24 @@ async fn run_restore_via_bot_writer(
             job.phase = phase.to_owned();
             job.message = message.to_owned();
         });
+
+        if state == "not_started" {
+            // Writer authoritatively confirmed the apply request never reached it.
+            app.backups
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_bot_restore = None;
+            let _ = app
+                .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
+                .await;
+            return RestoreJobOutcome::RolledBack {
+                message:
+                    "restore request did not reach the bot writer; live database was not modified"
+                        .to_owned(),
+                pre_restore: None,
+            };
+        }
 
         if matches!(state, "succeeded" | "failed" | "recovery_required") {
             app.backups

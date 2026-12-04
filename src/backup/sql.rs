@@ -843,6 +843,12 @@ pub async fn restore_row_batch(
         batch.table
     );
 
+    // For core `meta`, never overwrite the live writer lease or active restore_fence.
+    // For guild stores, never replay stale historical `guild_writer_epoch` rows:
+    // post-restore verification stamps the destination deployment's confirmed writer generation.
+    if matches!(batch.target, DbTarget::GuildStore { .. }) && batch.table == "guild_writer_epoch" {
+        return Ok(());
+    }
     let filtered_rows: std::borrow::Cow<'_, [Vec<SqlTypedValue>]> =
         if batch.target == DbTarget::Core && batch.table == "meta" {
             if let Some(key_idx) = batch.columns.iter().position(|c| c == "key") {
