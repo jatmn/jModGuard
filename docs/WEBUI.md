@@ -128,9 +128,11 @@ The public source install does not upload a separate frontend to Bunny; an opera
 | esbuild, es-module-lexer and jsdom | Build, module checks, and React/DOM regression tests | Build and test only |
 
 `tools/webui/package.json` and its lockfile pin the exact versions.
-`tools/webui/style.css` lists the Mantine CSS chunks in cascade order.
+`tools/webui/style.css` lists only the used Mantine CSS chunks in cascade order
+(excluding unused layers such as `Combobox.layer.css`).
 Core styles come before the components that build on them.
-`frontend/controls.css` sets the compact control dimensions and shared states.
+`frontend/controls.css` sets the compact control dimensions, shared states, and
+the first-party `NativeSelect` chevron styling.
 `frontend/style.css` defines the pale-blue and navy palettes, the workspace
 layout, and styles for app-specific views. `dist/webui-metafile.json` records
 the build inputs and output contributions for auditing. The release ships the
@@ -151,7 +153,7 @@ trapping and restoration, Escape, and outside dismissal. Workspace editors
 use explicit native label associations and native browser input and select
 behavior within Mantine components.
 
-The sidebar **Your server** switcher uses a first-party listbox to display a 1.25rem (~21px)
+The **Your server** switcher in the top workspace hub header (alongside the left server rail) uses a first-party listbox to display a 1.25rem (~21px)
 Discord CDN icon or letter avatar for each server. Long names truncate with
 the full name available as a tooltip. Arrow keys, Home and End move the active
 option. Enter or Space selects it. Escape returns focus to the trigger. Tab or

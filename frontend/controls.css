@@ -84,6 +84,8 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
   color: var(--input-color, var(--text));
 }
 .mantine-Textarea-input { height: auto; min-height: 4rem; padding-block: .375rem; }
+.select-chevron { display: block; width: .9375rem; height: .9375rem; color: var(--muted); }
+.mantine-Input-wrapper[data-error] .select-chevron { color: var(--bad); }
 
 .mantine-Checkbox-root {
   --checkbox-size-xs: var(--target-min);
@@ -160,7 +162,7 @@ a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; 
 .badge-success, .alert-success { --status-tone: var(--good); }
 .badge-warning, .alert-warning { --status-tone: var(--warn); }
 .badge-error, .alert-error { --status-tone: var(--bad); }
-.badge-primary, .badge-info, .alert-info { --status-tone: var(--accent); }
+.badge-primary, .badge-info { --status-tone: var(--accent); }
 .badge {
   display: inline-flex;
   align-items: center;

@@ -94,7 +94,7 @@ function mixOklab(color, base, share) {
 }
 
 function statusColor(name) {
-  const group = name === "info" ? ".badge-primary, .badge-info, .alert-info" : `.badge-${name}, .alert-${name}`;
+  const group = name === "info" ? ".badge-primary, .badge-info" : `.badge-${name}, .alert-${name}`;
   const body = rule(group, controls);
   const token = declaration(body, "--status-tone")?.match(/^var\((--[\w-]+)\)$/)?.[1];
   assert.ok(token, `missing color token for ${name}`);
@@ -196,16 +196,39 @@ test("dark mode structural surfaces form clearly separated layers", () => {
 });
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
-  test(`${theme} soft status alerts keep readable text`, () => {
+  test(`${theme} soft status alerts and badges keep readable text`, () => {
     const colors = tokens(selector);
     assert.match(rule(".alert", controls), /color-mix\(in oklab, var\(--status-tone\) 8%, var\(--panel\)\)/);
-    for (const name of ["warning", "info", "error", "success"]) {
+    for (const name of ["warning", "error", "success"]) {
       const text = colors[statusColor(name)];
       const ratio = contrast(text, mixOklab(text, colors["--panel"], 0.08));
-      assert.ok(ratio >= 4.5, `${theme} alert-soft alert-${name}: ${ratio.toFixed(2)}:1`);
+      assert.ok(ratio >= 4.5, `${theme} alert-${name}: ${ratio.toFixed(2)}:1`);
+    }
+    assert.match(rule(".badge", controls), /color-mix\(in oklab, var\(--status-tone\) 12%, var\(--panel\)\)/);
+    for (const name of ["warning", "info", "error", "success"]) {
+      const text = colors[statusColor(name)];
+      const ratio = contrast(text, mixOklab(text, colors["--panel"], 0.12));
+      assert.ok(ratio >= 4.5, `${theme} badge-${name}: ${ratio.toFixed(2)}:1`);
     }
   });
 }
+
+test("NativeSelect renders the first-party chevron icon with readable contrast in both themes", () => {
+  const { WebuiTheme } = loadAppearance();
+  const markup = renderToStaticMarkup(
+    React.createElement(WebuiTheme, { scheme: "light", notifications: false },
+      React.createElement(NativeSelect, { "aria-label": "Sample", data: ["One"] })),
+  );
+  assert.match(markup, /class="select-chevron"/, "NativeSelect must render the first-party select-chevron SVG");
+  assert.doesNotMatch(markup, /ComboboxChevron|mantine-ComboboxChevron/, "NativeSelect must not render Mantine ComboboxChevron");
+  assert.equal(declaration(rule(".select-chevron", controls), "color"), "var(--muted)");
+  assert.equal(declaration(rule(".mantine-Input-wrapper[data-error] .select-chevron", controls), "color"), "var(--bad)");
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    assert.ok(contrast(colors["--muted"], colors["--input"]) >= 3, `${theme} select chevron on --input`);
+    assert.ok(contrast(colors["--bad"], colors["--input"]) >= 3, `${theme} error select chevron on --input`);
+  }
+});
 
 test("page notices use soft status alerts and dead daisyUI modifiers are removed", () => {
   // .alert always paints a soft tinted surface; dead daisyUI modifiers stay unused.
