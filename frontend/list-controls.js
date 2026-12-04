@@ -1,4 +1,4 @@
-import { Box, Button, UnstyledButton } from "../tools/webui/mantine.js";
+import { Box, Button, Table, UnstyledButton } from "../tools/webui/mantine.js";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -328,7 +328,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
 export function ListSortHeading({ column, controls }) {
   const { sort, dir } = controls.view;
   const active = sort === column.key;
-  return h("th", { scope: "col", "aria-sort": active ? (dir === "asc" ? "ascending" : "descending") : undefined },
+  return h(Table.Th, { scope: "col", "aria-sort": active ? (dir === "asc" ? "ascending" : "descending") : undefined },
     h(UnstyledButton, { type: "button", className: "list-sort", title: column.title, onClick: () => controls.sortBy(column) },
       column.label,
       active && column.orderLabels?.[dir] ? h("span", { className: "muted list-sort-order" }, column.orderLabels[dir]) : null,
@@ -342,7 +342,7 @@ export function ListSortHeading({ column, controls }) {
 }
 
 export function ListEmptyRow({ controls, empty, filtered, colSpan }) {
-  return h("tr", null, h("td", { colSpan, className: "muted" }, controls.filtered() ? filtered : empty));
+  return h(Table.Tr, null, h(Table.Td, { colSpan, className: "muted" }, controls.filtered() ? filtered : empty));
 }
 
 async function readListChunk(read, path, signal) {

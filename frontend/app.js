@@ -627,10 +627,10 @@ function TabOwnerServers() {
       { headings: ["Server", "Server ID", "Added by", "Members", "Added", "Status", ...(owner ? ["Manage"] : [])] },
       result.loading || result.error || !servers.length
         ? h(
-            "tr",
+            Table.Tr,
             null,
             h(
-              "td",
+              Table.Td,
               { colSpan: owner ? 7 : 6, className: result.error ? "err" : result.loading ? "" : "muted" },
               result.loading
                 ? "Loading…"
@@ -643,10 +643,10 @@ function TabOwnerServers() {
             const [status, statusClass] = directoryStatusLabel(server, receipts[server.guild_id]);
             const icon = serverIconUrl(server);
             return h(
-              "tr",
+              Table.Tr,
               { key: server.guild_id },
               h(
-                "td",
+                Table.Td,
                 null,
                 h(
                   "div",
@@ -662,27 +662,27 @@ function TabOwnerServers() {
                   h("span", null, server.name || "Unknown server"),
                 ),
               ),
-              h("td", { className: "mono" }, server.guild_id),
+              h(Table.Td, { className: "mono" }, server.guild_id),
               h(
-                "td",
+                Table.Td,
                 null,
                 server.added_by
                   ? `${server.added_by_name || "Unknown name"} (${server.added_by})`
                   : "Unknown",
               ),
               h(
-                "td",
+                Table.Td,
                 null,
                 server.member_count == null ? "Unknown" : Number(server.member_count).toLocaleString(),
               ),
-              h("td", null, directoryTime(server.joined_at_ns)),
+              h(Table.Td, null, directoryTime(server.joined_at_ns)),
               h(
-                "td",
+                Table.Td,
                 null,
                 h(Badge, { component: "span", className: `badge badge-soft badge-sm ${statusClass}` }, status),
               ),
               owner && h(
-                "td",
+                Table.Td,
                 null,
                 server.active &&
                   h(IconButton, {
@@ -1105,9 +1105,9 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
     toast(message, "success");
     refresh();
   };
-  return h("tr", null,
-    h("th", { scope: "row", className: "mono" }, admin.user_id),
-    h("td", null, !Array.isArray(admin.guilds) ? "Server details unavailable"
+  return h(Table.Tr, null,
+    h(Table.Th, { scope: "row", className: "mono" }, admin.user_id),
+    h(Table.Td, null, !Array.isArray(admin.guilds) ? "Server details unavailable"
       : admin.guilds.length ? h("ul", null, admin.guilds.map((guild) => {
       const name = guild.guild_name || `Server ${guild.guild_id}`;
       const status = {
@@ -1125,7 +1125,7 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
         }),
       );
     })) : "No servers"),
-    h("td", null,
+    h(Table.Td, null,
       h("form", {
         className: "row", "data-no-draft": true,
         onSubmit: (event) => {
@@ -1146,7 +1146,7 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
       h(ActionButton, { size: "sm", type: "submit",
         disabled: !Array.isArray(admin.guilds) || !validLimit || limitValue === admin.server_limit }, "Save limit")),
     ),
-    h("td", null, h(ActionButton, {
+    h(Table.Td, null, h(ActionButton, {
       variant: "outline", color: "red", size: "sm", type: "button",
       onClick: () => confirm(`Revoke this server admin grant for Discord user ${admin.user_id}?`) &&
         change("", "DELETE", {}, "Server admin access revoked."),
@@ -1686,7 +1686,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
     });
   const header = (key, label) =>
     h(
-      "th",
+      Table.Th,
       { key, scope: "col", "aria-sort": sort.key === key ? sort.direction : "none" },
       h(
         UnstyledButton,
@@ -1709,7 +1709,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
     const value = row[field] ?? 0;
     const share = totals[field] ? (value * 100) / totals[field] : 0;
     return h(
-      "td",
+      Table.Td,
       { key: field, className: "pa-metric", title: `${formatExact(value)} · ${sharePercentText(value, totals[field])} of fleet` },
       h("span", { className: "pa-num" }, formatCount(value)),
       h("span", { className: `pa-share ${color}`, "aria-hidden": "true" }, value > 0 ? h("span", { className: "pa-share-fill", style: { width: `${Math.max(3, share).toFixed(1)}%` } }) : null),
@@ -1741,14 +1741,14 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
       { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Servers" },
       h(
         Table,
-        { className: "table table-sm pa-table" },
+        { className: "pa-table" },
         h(
-          "thead",
+          Table.Thead,
           null,
-          h("tr", null, header("name", "Server"), header("members", "Members"), header("actions", "Actions"), ...PLATFORM_METRICS.map(([field, label]) => header(field, label))),
+          h(Table.Tr, null, header("name", "Server"), header("members", "Members"), header("actions", "Actions"), ...PLATFORM_METRICS.map(([field, label]) => header(field, label))),
         ),
         h(
-          "tbody",
+          Table.Tbody,
           null,
           shown.length
             ? shown.map((row) => {
@@ -1757,10 +1757,10 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
                   ? { label: "not in snapshot", tone: "warn", title: "This server was outside the saved member totals. Refresh to include it." }
                   : memberDirectoryBadge(row.directory || { coverage: row.coverage }, row.guild_id);
                 return h(
-                  "tr",
+                  Table.Tr,
                   { key: row.guild_id },
                   h(
-                    "th",
+                    Table.Th,
                     { scope: "row", title: `${platformServerLabel(row)} (${row.guild_id})` },
                     h(
                       "div",
@@ -1776,14 +1776,14 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
                     ),
                   ),
                   h(
-                    "td",
+                    Table.Td,
                     { className: "pa-metric" },
                     h("span", { className: "pa-num", title: row.members == null ? undefined : formatExact(row.members) }, row.active ? (row.members == null ? "—" : formatCount(row.members)) : "—"),
                     coverage && h("span", { className: `an-badge an-badge-${coverage.tone}`, title: coverage.title }, coverage.label),
                     memberImportLink(coverage),
                   ),
                   h(
-                    "td",
+                    Table.Td,
                     { className: "pa-metric", title: `${formatExact(row.actions)} actions, ${delta.exact} vs previous ${rangeLabel}` },
                     h("span", { className: "pa-num" }, formatCount(row.actions)),
                     h("span", { className: `an-delta an-delta-${delta.direction}` }, delta.text),
@@ -1791,7 +1791,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
                   ...PLATFORM_METRICS.map(([field, , color]) => metricCell(row, field, color)),
                 );
               })
-            : h("tr", null, h("td", { colSpan: 3 + PLATFORM_METRICS.length, className: "muted" }, rows.length ? "No servers match this filter." : "No servers yet.")),
+            : h(Table.Tr, null, h(Table.Td, { colSpan: 3 + PLATFORM_METRICS.length, className: "muted" }, rows.length ? "No servers match this filter." : "No servers yet.")),
         ),
       ),
     ),
@@ -2129,10 +2129,10 @@ function MemoryBillingPanel({ snapshot, nowMs }) {
   } else if (total == null) {
     blockNote = "Combined block estimate unavailable. Both cgroups need fresh, usable memory readings.";
   }
-  const estimateRow = (label, hourly) => h("tr", null,
-    h("th", { scope: "row" }, label),
-    h("td", null, resourceValue(hostingCost(hourly, 1))),
-    h("td", null, resourceValue(hostingCost(hourly, ESTIMATE_HOURS_30_DAYS))),
+  const estimateRow = (label, hourly) => h(Table.Tr, null,
+    h(Table.Th, { scope: "row" }, label),
+    h(Table.Td, null, resourceValue(hostingCost(hourly, 1))),
+    h(Table.Td, null, resourceValue(hostingCost(hourly, ESTIMATE_HOURS_30_DAYS))),
   );
   return analyticsPanel("Local memory block estimate", "resources-memory-billing", h("div", null,
     h("dl", { className: "du-facts" },
@@ -2151,9 +2151,9 @@ function MemoryBillingPanel({ snapshot, nowMs }) {
     rates
       ? h("div", null,
         h("h4", { id: "resources-hosting-estimate", className: "du-metric-label" }, "Hosting cost estimate (USD)"),
-        (combineMemory || combineCpu) && h(Table, { className: "table table-sm", "aria-labelledby": "resources-hosting-estimate" },
-          h("thead", null, h("tr", null, h("th", { scope: "col" }, "Resource"), h("th", { scope: "col" }, "Hourly"), h("th", { scope: "col" }, "30 days"))),
-          h("tbody", null, combineMemory && estimateRow("Memory blocks", memoryHourly), combineCpu && estimateRow("CPU time", cpuHourly)),
+        (combineMemory || combineCpu) && h(Table, { "aria-labelledby": "resources-hosting-estimate" },
+          h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, { scope: "col" }, "Resource"), h(Table.Th, { scope: "col" }, "Hourly"), h(Table.Th, { scope: "col" }, "30 days"))),
+          h(Table.Tbody, null, combineMemory && estimateRow("Memory blocks", memoryHourly), combineCpu && estimateRow("CPU time", cpuHourly)),
         ),
         !combineCpu && h("p", { className: "an-note muted" }, `Combined CPU cost is unavailable because ${overlapReason(cpuRelation)}.`),
         (combineMemory || combineCpu) && h("p", { className: "an-note muted" }, "Assumes current usage continues. Excludes host system overhead and egress."),
@@ -2363,22 +2363,22 @@ function BunnyCostHistory({ history, services, configured }) {
     rows.length === 0
       ? h("p", { className: "an-note muted" }, "No saved months yet.")
       : h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
-        h(Table, { className: "table table-sm" },
-          h("thead", null, h("tr", null,
+        h(Table, null,
+          h(Table.Thead, null, h(Table.Tr, null,
             ...["Month", "Subtotal of known estimates", ...services.map(([, label]) => label)].map((label) =>
-              h("th", { key: label, scope: "col" }, label)),
+              h(Table.Th, { key: label, scope: "col" }, label)),
           )),
-          h("tbody", null, ...rows.map(({ month, parts, subtotal, unknown }) =>
-            h("tr", { key: month },
-              h("th", { scope: "row" }, month),
-              h("td", null,
+          h(Table.Tbody, null, ...rows.map(({ month, parts, subtotal, unknown }) =>
+            h(Table.Tr, { key: month },
+              h(Table.Th, { scope: "row" }, month),
+              h(Table.Td, null,
                 h(ShareBar, {
                   parts, total: max, unknown,
                   summary: parts.map((part) => `${part.label} ${part.display}${marks(part)}`).join(", "),
                 }),
                 bunnyUsd(subtotal),
               ),
-              ...parts.map((part) => h("td", { key: part.key }, part.display, marks(part))),
+              ...parts.map((part) => h(Table.Td, { key: part.key }, part.display, marks(part))),
             ),
           )),
         ),
@@ -2473,35 +2473,35 @@ function BunnyCostPanel({ provider }) {
       `${provider.month} (UTC). Bunny’s monthly figure is the authoritative Magic Containers projection. Partial estimates cover CPU, RAM, egress, and allocated volumes when available.`,
     ),
     h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Current Bunny costs" },
-      h(Table, { className: "table table-sm" },
-        h("thead", null, h("tr", null,
+      h(Table, null,
+        h(Table.Thead, null, h(Table.Tr, null,
           ...["Service", "Projected month (USD)", "Month-to-date estimate (USD)", "Last updated"].map((label) =>
-            h("th", { key: label, scope: "col" }, label)),
+            h(Table.Th, { key: label, scope: "col" }, label)),
         )),
-        h("tbody", null, ...services.map(([key, label]) => {
+        h(Table.Tbody, null, ...services.map(([key, label]) => {
           const service = provider[key];
           const magic = key === "magic_containers";
           const projection = bunnyUsd(service?.projected_usd);
           const partial = service?.partial || (magic && Number.isFinite(service?.month_to_date_usd));
           const status = service?.last_updated_secs ? bunnyRefreshStatus(service) : null;
-          return h("tr", { key },
-            h("th", { scope: "row" }, label,
+          return h(Table.Tr, { key },
+            h(Table.Th, { scope: "row" }, label,
               key === "database" && service?.configured_resources === 1 ? " (1 database)" : "",
             ),
-            h("td", null, magic ? h("strong", null, projection) : projection,
+            h(Table.Td, null, magic ? h("strong", null, projection) : projection,
               service?.projection_partial ? " (partial)" : "",
             ),
-            h("td", null, bunnyUsd(service?.month_to_date_usd), partial ? " (partial)" : ""),
-            h("td", null, service?.last_updated_secs ? formatInstant(service.last_updated_secs * 1000) : "—",
+            h(Table.Td, null, bunnyUsd(service?.month_to_date_usd), partial ? " (partial)" : ""),
+            h(Table.Td, null, service?.last_updated_secs ? formatInstant(service.last_updated_secs * 1000) : "—",
               status && h("div", { className: "muted" }, status),
             ),
           );
         })),
-        h("tfoot", null, h("tr", null,
-          h("th", { scope: "row" }, "Total of available estimates"),
-          h("td", null, total("projected_usd")),
-          h("td", null, total("month_to_date_usd")),
-          h("td", null, "—"),
+        h(Table.Tfoot, null, h(Table.Tr, null,
+          h(Table.Th, { scope: "row" }, "Total of available estimates"),
+          h(Table.Td, null, total("projected_usd")),
+          h(Table.Td, null, total("month_to_date_usd")),
+          h(Table.Td, null, "—"),
         )),
       ),
     ),
@@ -2577,7 +2577,7 @@ function BotResources() {
   const bytesPerMinute = (value) => (value == null ? null : `${formatBytes(value)}/min`);
   const panelBody = (render) => (snapshot ? render() : h("p", { className: "an-empty muted", "aria-busy": result.loading ? "true" : "false" }, result.error ? UNAVAILABLE : "Loading…"));
   const costRow = (label, name, format = formatRate) =>
-    h("tr", { key: name }, h("th", { scope: "row" }, label), ...[botHistory, apiHistory].map((history, i) => h("td", { key: i }, resourceValue(format(rangeRate(history, name))))));
+    h(Table.Tr, { key: name }, h(Table.Th, { scope: "row" }, label), ...[botHistory, apiHistory].map((history, i) => h(Table.Td, { key: i }, resourceValue(format(rangeRate(history, name))))));
   return h(
     "div",
     { className: "contents chart-page analytics-page resources-page" },
@@ -2663,21 +2663,21 @@ function BotResources() {
             { key: "table", className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Cost drivers per minute" },
             h(
               Table,
-              { className: "table table-sm br-costs" },
-              h("thead", null, h("tr", null, h("th", { scope: "col" }, `Average per minute, ${rangeLabel}`), h("th", { scope: "col" }, "Bot"), h("th", { scope: "col" }, "API"))),
+              { className: "br-costs" },
+              h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, { scope: "col" }, `Average per minute, ${rangeLabel}`), h(Table.Th, { scope: "col" }, "Bot"), h(Table.Th, { scope: "col" }, "API"))),
               h(
-                "tbody",
+                Table.Tbody,
                 null,
                 costRow("Database round trips", "db_ops"),
                 costRow("Database read transactions", "db_reads"),
                 costRow("Database write transactions", "db_writes"),
                 costRow("Primary-routed core database statements", "db_primary_statements"),
                 costRow("Primary-routed guild-store statements", "db_guild_primary_statements"),
-                h("tr", { key: "begin-timeouts" }, h("th", { scope: "row" }, `Primary BEGIN timeouts, ${rangeLabel}`), ...[botHistory, apiHistory].map((history, i) => h("td", { key: i }, resourceValue(rangeTotal(history, "db_primary_begin_timeouts") == null ? null : formatExact(rangeTotal(history, "db_primary_begin_timeouts")))))),
+                h(Table.Tr, { key: "begin-timeouts" }, h(Table.Th, { scope: "row" }, `Primary BEGIN timeouts, ${rangeLabel}`), ...[botHistory, apiHistory].map((history, i) => h(Table.Td, { key: i }, resourceValue(rangeTotal(history, "db_primary_begin_timeouts") == null ? null : formatExact(rangeTotal(history, "db_primary_begin_timeouts")))))),
                 costRow("Logical Discord REST requests", "discord_rest"),
                 costRow("Log output", "log_bytes", (value) => bytesPerMinute(value)),
-                h("tr", { key: "bytes" }, h("th", { scope: "row" }, "API response bytes"), h("td", null, "—"), h("td", null, resourceValue(bytesPerMinute(rangeRate(apiHistory, "api_bytes_out"))))),
-                h("tr", { key: "rows" }, h("th", { scope: "row" }, "Database rows read"), h("td", { colSpan: 2 }, resourceValue(null), " — the database client does not report rows read.")),
+                h(Table.Tr, { key: "bytes" }, h(Table.Th, { scope: "row" }, "API response bytes"), h(Table.Td, null, "—"), h(Table.Td, null, resourceValue(bytesPerMinute(rangeRate(apiHistory, "api_bytes_out"))))),
+                h(Table.Tr, { key: "rows" }, h(Table.Th, { scope: "row" }, "Database rows read"), h(Table.Td, { colSpan: 2 }, resourceValue(null), " — the database client does not report rows read.")),
               ),
             ),
           ),
@@ -5814,20 +5814,20 @@ function RuleWorkbenchInspector({ record }) {
           { className: "table-scroll" },
           h(
             Table,
-            { className: "table sf-diff-table" },
-            h("thead", null, h("tr", null, h("th", null, "Setting"), h("th", null, "Global default"), h("th", null, "This server"), h("th", null, "Status"))),
+            { className: "sf-diff-table" },
+            h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, null, "Setting"), h(Table.Th, null, "Global default"), h(Table.Th, null, "This server"), h(Table.Th, null, "Status"))),
             h(
-              "tbody",
+              Table.Tbody,
               null,
               ...diffRows.map(([label, globalVal, effVal, changed]) => {
                 const statusLabel = glob == null ? "Server only" : changed ? "Override" : record.guild_override ? "Matches global" : "Inherited";
                 return h(
-                  "tr",
+                  Table.Tr,
                   { key: label, className: changed ? "sf-diff-changed" : "" },
-                  h("th", { scope: "row" }, label),
-                  h("td", { className: "muted mono" }, globalVal),
-                  h("td", { className: "mono" }, effVal),
-                  h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
+                  h(Table.Th, { scope: "row" }, label),
+                  h(Table.Td, { className: "muted mono" }, globalVal),
+                  h(Table.Td, { className: "mono" }, effVal),
+                  h(Table.Td, null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
                 );
               }),
             ),
@@ -7627,7 +7627,7 @@ function ListTable({ title, rows, headings, renderRow, searchText, searchLabel, 
           { headings },
           shown.length
             ? shown.map(renderRow)
-            : h("tr", null, h("td", { colSpan: headings.length, className: "muted" }, "Nothing matches the search.")),
+            : h(Table.Tr, null, h(Table.Td, { colSpan: headings.length, className: "muted" }, "Nothing matches the search.")),
         )
       : h("p", { className: "muted" }, empty),
   );
@@ -7789,10 +7789,10 @@ function tabBadwords() {
       renderRow: (w) => {
         const canDelete = String(w.guild_id) !== "0" || isBotOwner();
         return h(
-          "tr",
+          Table.Tr,
           { key: w.id },
           h(
-            "td",
+            Table.Td,
             { className: "list-entry-cell" },
             h("span", { className: "mono" }, w.word || w.pattern),
             w.valid === false
@@ -7803,11 +7803,11 @@ function tabBadwords() {
                 )
               : null,
           ),
-          h("td", {}, w.word ? "Word or phrase" : "Advanced regex"),
-          h("td", {}, scopeName(w)),
-          h("td", { className: "muted" }, w.note || "—"),
+          h(Table.Td, {}, w.word ? "Word or phrase" : "Advanced regex"),
+          h(Table.Td, {}, scopeName(w)),
+          h(Table.Td, { className: "muted" }, w.note || "—"),
           h(
-            "td",
+            Table.Td,
             {},
             canEditSettings() && (canDelete
               ? h(IconButton, {
@@ -7916,7 +7916,7 @@ function CommandEnabledCell({ record, canManage }) {
   const [error, setError] = useState("");
   const enabled = record.effective.enabled;
   if (!canManage) {
-    return h("td", {},
+    return h(Table.Td, {},
       h(Badge, { component: "span", className: `badge badge-soft badge-sm ${enabled ? "badge-success" : "badge-error"}` },
         enabled ? "enabled" : "disabled"),
     );
@@ -7926,7 +7926,7 @@ function CommandEnabledCell({ record, canManage }) {
   const restriction = record.builtin && guildId === "0" ? "Built-ins are changed one server at a time."
     : scope === "global" && !isBotOwner() ? "Only the bot owner can change a global command."
     : undefined;
-  return h("td", {},
+  return h(Table.Td, {},
     h(Input, {
       type: "checkbox",
       role: "switch",
@@ -8036,10 +8036,10 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
       { className: "table-scroll" },
       h(
         Table,
-        { className: "table sf-diff-table" },
-        h("thead", null, h("tr", null, h("th", null, "Setting"), h("th", null, "Global default"), h("th", null, "This server"), h("th", null, "Status"))),
+        { className: "sf-diff-table" },
+        h(Table.Thead, null, h(Table.Tr, null, h(Table.Th, null, "Setting"), h(Table.Th, null, "Global default"), h(Table.Th, null, "This server"), h(Table.Th, null, "Status"))),
         h(
-          "tbody",
+          Table.Tbody,
           null,
           ...diffRows.map(([label, globalVal, effVal, changed]) => {
             const statusLabel = baseline == null
@@ -8050,12 +8050,12 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
                   ? "Matches global"
                   : "Inherited";
             return h(
-              "tr",
+              Table.Tr,
               { key: label, className: changed ? "sf-diff-changed" : "" },
-              h("th", { scope: "row" }, label),
-              h("td", { className: "muted mono" }, globalVal),
-              h("td", { className: "mono" }, effVal),
-              h("td", null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
+              h(Table.Th, { scope: "row" }, label),
+              h(Table.Td, { className: "muted mono" }, globalVal),
+              h(Table.Td, { className: "mono" }, effVal),
+              h(Table.Td, null, h(Badge, { component: "span", className: `badge ${changed ? "badge-info" : ""}` }, statusLabel)),
             );
           }),
         ),
@@ -8155,12 +8155,12 @@ function tabCommands() {
     ),
     h(
       DataTable,
-      { headings: ["Command", "Category", "Description", "Permission", "State", ""], className: "commands-table table" },
+      { headings: ["Command", "Category", "Description", "Permission", "State", ""], className: "commands-table", striped: false },
       filtered.map((c) => {
         const d = c.effective;
         const isSelected = selected?.name === c.name;
         return h(
-          "tr",
+          Table.Tr,
           {
             key: c.name,
             className: isSelected ? "sf-cmd-row-selected sf-wb-clickable" : "sf-wb-clickable",
@@ -8169,7 +8169,7 @@ function tabCommands() {
             },
           },
           h(
-            "td",
+            Table.Td,
             {},
             h(
               "div",
@@ -8191,12 +8191,12 @@ function tabCommands() {
               ),
             ),
           ),
-          h("td", {}, d.category),
-          h("td", { className: "muted command-description" }, d.description),
-          h("td", {}, d.permission),
+          h(Table.Td, {}, d.category),
+          h(Table.Td, { className: "muted command-description" }, d.description),
+          h(Table.Td, {}, d.permission),
           h(CommandEnabledCell, { record: c, canManage }),
           h(
-            "td",
+            Table.Td,
             {},
             h(
               "div",
@@ -9084,18 +9084,18 @@ function tabTemplates() {
           h("h3", {}, label),
           h(
             Table,
-            { className: "table table-sm" },
-            h("thead", {}, h("tr", {}, h("th", {}, "Variable"), h("th", {}, "What it is"), h("th", {}, "Example"))),
+            null,
+            h(Table.Thead, {}, h(Table.Tr, {}, h(Table.Th, {}, "Variable"), h(Table.Th, {}, "What it is"), h(Table.Th, {}, "Example"))),
             h(
-              "tbody",
+              Table.Tbody,
               {},
               ...TEMPLATE_VARIABLES.filter((v) => v.group === group).map((v) =>
                 h(
-                  "tr",
+                  Table.Tr,
                   { key: v.name },
-                  h("td", {}, h("code", {}, `{${v.name}}`)),
-                  h("td", {}, v.meaning),
-                  h("td", {}, h("code", {}, v.example)),
+                  h(Table.Td, {}, h("code", {}, `{${v.name}}`)),
+                  h(Table.Td, {}, v.meaning),
+                  h(Table.Td, {}, h("code", {}, v.example)),
                 ),
               ),
             ),
@@ -10296,14 +10296,14 @@ function tabMembers() {
           h("summary", null, "Details"),
           h(
             DataTable,
-            { headings: ["Stage", "State", "Saved"], className: "table table-sm" },
+            { headings: ["Stage", "State", "Saved"], striped: false },
             phases.map((phase, index) =>
               h(
-                "tr",
+                Table.Tr,
                 { key: phase },
-                h("td", null, phaseLabels[phase]),
+                h(Table.Td, null, phaseLabels[phase]),
                 h(
-                  "td",
+                  Table.Td,
                   null,
                   complete || (currentPhase >= 0 && index < currentPhase)
                     ? "Done"
@@ -10312,7 +10312,7 @@ function tabMembers() {
                       : "Pending",
                 ),
                 h(
-                  "td",
+                  Table.Td,
                   null,
                   phaseNotCounted(phase)
                     ? "Not counted"
@@ -10323,11 +10323,11 @@ function tabMembers() {
               ),
             ),
             h(
-              "tr",
+              Table.Tr,
               { key: "summary" },
-              h("th", { scope: "row" }, "Total"),
+              h(Table.Th, { scope: "row" }, "Total"),
               h(
-                "td",
+                Table.Td,
                 { colSpan: 2 },
                 `${Number.isFinite(processed) ? processed.toLocaleString() : "0"} records saved in this run · ${totalDescription}`,
               ),
@@ -10375,7 +10375,7 @@ function tabMembers() {
         latestStatusRevision = revision;
         latestStatusReceivedAt = Date.now();
         if (emptyMembersCell)
-          setMemberRows({ fallback: h("tr", null, h("td", { colSpan: 5, className: "muted" }, emptyMembersText())) });
+          setMemberRows({ fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 5, className: "muted" }, emptyMembersText())) });
         renderStatus(sync);
         schedulePoll();
         if (controlPending()) {
@@ -10431,7 +10431,7 @@ function tabMembers() {
       const size = controls.pageSize();
       setProgress(listLoadProgress(size));
       setPagination({ first: true, next: true, label: "" });
-      setMemberRows({ fallback: h("tr", {}, h("td", { colSpan: 5 }, "Loading members…")) });
+      setMemberRows({ fallback: h(Table.Tr, {}, h(Table.Td, { colSpan: 5 }, "Loading members…")) });
       try {
         const q = controls.query();
         if (after) q.set("after", after);
@@ -10450,16 +10450,16 @@ function tabMembers() {
         });
         const renderRow = (member) =>
           h(
-            "tr",
+            Table.Tr,
             { key: member.user_id },
             h(
-              "td",
+              Table.Td,
               {},
               h("strong", {}, member.display_name || member.username || member.user_id),
               member.username ? h("small", { className: "muted" }, ` @${member.username}`) : null,
             ),
             h(
-              "td",
+              Table.Td,
               {},
               h("code", {}, member.user_id),
               " ",
@@ -10469,9 +10469,9 @@ function tabMembers() {
                 onClick: () => navigator.clipboard.writeText(member.user_id),
               }),
             ),
-            h("td", {}, asDate(member.joined_at_ms)),
+            h(Table.Td, {}, asDate(member.joined_at_ms)),
             h(
-              "td",
+              Table.Td,
               {},
               member.is_banned
                 ? "Currently banned"
@@ -10485,7 +10485,7 @@ function tabMembers() {
                 : null,
             ),
             h(
-              "td",
+              Table.Td,
               {},
               h(IconButton, {
                 action: "view",
@@ -10496,15 +10496,15 @@ function tabMembers() {
           );
         emptyMembersCell = page.members.length
           ? null
-          : h("td", { colSpan: 5, className: "muted" }, emptyMembersText());
+          : h(Table.Td, { colSpan: 5, className: "muted" }, emptyMembersText());
         setMemberRows(page.members.length
           ? { rows: page.members, renderRow }
-          : { fallback: h("tr", {}, emptyMembersCell) });
+          : { fallback: h(Table.Tr, {}, emptyMembersCell) });
       } catch (error) {
         if (!aliveHere() || request !== listRequest) return;
         setPagination({ first: !after, next: true, label: "" });
         setMemberRows({ fallback:
-          h("tr", {}, h("td", { colSpan: 5, className: "err", role: "alert" }, "Could not load members. Refresh to retry.")),
+          h(Table.Tr, {}, h(Table.Td, { colSpan: 5, className: "err", role: "alert" }, "Could not load members. Refresh to retry.")),
         });
       } finally {
         if (aliveHere() && request === listRequest) setProgress(null);
@@ -10628,7 +10628,7 @@ function tabMembers() {
       shownPage = { number: 1, offset: 0, rows: 0 };
       setPagination({ first: true, next: true, label: "" });
       setProgress(null);
-      setMemberRows({ fallback: h("tr", {}, h("td", { colSpan: 5 }, "Loading members…")) });
+      setMemberRows({ fallback: h(Table.Tr, {}, h(Table.Td, { colSpan: 5 }, "Loading members…")) });
       setDetailParts([]);
     };
     handlers.current = {
@@ -10662,7 +10662,7 @@ function tabMembers() {
         setProgress(null);
         setPagination({ first: !after, next: true, label: "" });
         setMemberRows({ fallback:
-          h("tr", null, h("td", { colSpan: 5, role: "status" }, "Loading canceled. Refresh to try again.")),
+          h(Table.Tr, null, h(Table.Td, { colSpan: 5, role: "status" }, "Loading canceled. Refresh to try again.")),
         });
       },
     };
@@ -11481,7 +11481,7 @@ function tabCases() {
         setTotal(payload.total ?? null);
         if (!ids.length) {
           setRows({ fallback: listMode === "removed"
-            ? h("tr", null, h("td", { colSpan: 6, className: "muted" }, "No more removed records."))
+            ? h(Table.Tr, null, h(Table.Td, { colSpan: 6, className: "muted" }, "No more removed records."))
             : h(ListEmptyRow, {
                 controls, colSpan: 6,
                 empty: "No selected cases on this page.",
@@ -11491,11 +11491,11 @@ function tabCases() {
         }
         const renderRow = listMode === "removed"
           ? (id) => h(
-                "tr",
+                Table.Tr,
                 { key: id },
-                h("td", {}, id),
+                h(Table.Td, {}, id),
                 h(
-                  "td",
+                  Table.Td,
                   { colSpan: 5 },
                   !isPreview() && h(
                     IconButton,
@@ -11518,7 +11518,7 @@ function tabCases() {
           : (id) => {
             const c = payload.summaries?.[id];
             return h(
-              "tr",
+              Table.Tr,
               {
                 key: id,
                 className: "case-row",
@@ -11528,17 +11528,17 @@ function tabCases() {
                 },
               },
               h(
-                "td",
+                Table.Td,
                 {},
                 h("span", { className: "mono", title: id }, id.slice(0, 8)),
                 " ",
                 h(IconButton, { action: "view", label: `Open case ${id}`, onClick: () => selectCase(id) }),
               ),
-              h("td", {}, c ? h(CaseBadge, { kind: "action", value: c.action }) : "Summary unavailable"),
-              h("td", {}, c?.outcome ? h(CaseBadge, { kind: "outcome", value: c.outcome }) : ""),
-              h("td", {}, c?.subject_redacted ? h("span", { className: "muted" }, "Removed on request") : c?.subject_id ? h(CasePersonCell, { id: String(c.subject_id), names }) : ""),
-              h("td", {}, c ? h(CasePersonCell, { id: c.actor_id ? String(c.actor_id) : null, names, empty: c.actor_redacted ? "Removed on request" : caseAutomatic(c.actor_id, c.source_kind) ? "jModGuard automod" : "Not recorded" }) : ""),
-              h("td", { className: "muted" }, c?.occurred_at_ms ? h(CaseTime, { ms: c.occurred_at_ms }) : ""),
+              h(Table.Td, {}, c ? h(CaseBadge, { kind: "action", value: c.action }) : "Summary unavailable"),
+              h(Table.Td, {}, c?.outcome ? h(CaseBadge, { kind: "outcome", value: c.outcome }) : ""),
+              h(Table.Td, {}, c?.subject_redacted ? h("span", { className: "muted" }, "Removed on request") : c?.subject_id ? h(CasePersonCell, { id: String(c.subject_id), names }) : ""),
+              h(Table.Td, {}, c ? h(CasePersonCell, { id: c.actor_id ? String(c.actor_id) : null, names, empty: c.actor_redacted ? "Removed on request" : caseAutomatic(c.actor_id, c.source_kind) ? "jModGuard automod" : "Not recorded" }) : ""),
+              h(Table.Td, { className: "muted" }, c?.occurred_at_ms ? h(CaseTime, { ms: c.occurred_at_ms }) : ""),
             );
           };
         setRows({ rows: ids, renderRow });
@@ -11546,10 +11546,10 @@ function tabCases() {
         if (lifecycle === "disposed" || current !== request || state.guildId !== guildId) return;
         setPagination({ first: !after, next: true });
         setRows({ fallback: h(
-            "tr",
+            Table.Tr,
             {},
             h(
-              "td",
+              Table.Td,
               { colSpan: 6, className: "err", role: "alert" },
               "Could not load cases: " + (e.message || String(e)),
             ),
@@ -11570,7 +11570,7 @@ function tabCases() {
         setProgress(null);
         setPagination({ first: !after, next: true });
         setRows({ fallback:
-          h("tr", null, h("td", { colSpan: 6, role: "status" }, "Loading canceled. Refresh to try again.")),
+          h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading canceled. Refresh to try again.")),
         });
       },
       first: () => {
@@ -11650,8 +11650,8 @@ function tabCases() {
     ) : h(PagedTable, {
       headings: CASE_LIST.columns.map((column) =>
         removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
-      className: "table table-zebra case-table",
-      ...(loading ? { fallback: h("tr", null, h("td", { colSpan: 6, role: "status" }, "Loading cases…")) } : rows),
+      className: "case-table",
+      ...(loading ? { fallback: h(Table.Tr, null, h(Table.Td, { colSpan: 6, role: "status" }, "Loading cases…")) } : rows),
     }),
   );
 }
@@ -12912,7 +12912,16 @@ function LastUpdated({ result }) {
     ) : null,
   );
 }
-function DataTable({ headings, children, className = "table table-zebra", rowCount }) {
+function DataTable({
+  headings,
+  children,
+  className,
+  rowCount,
+  striped = "even",
+  highlightOnHover = false,
+  stickyHeader = false,
+  ...tableProps
+}) {
   return h(
     "div",
     {
@@ -12923,9 +12932,17 @@ function DataTable({ headings, children, className = "table table-zebra", rowCou
     },
     h(
       Table,
-      { className, "aria-rowcount": rowCount },
-      h("thead", null, h("tr", { "aria-rowindex": rowCount ? 1 : undefined }, ...headings.map((heading) => typeof heading === "string" ? h("th", { key: heading, scope: "col" }, heading) : heading))),
-      h("tbody", null, ...React.Children.toArray(children)),
+      { striped, highlightOnHover, stickyHeader, className, "aria-rowcount": rowCount, ...tableProps },
+      h(
+        Table.Thead,
+        null,
+        h(
+          Table.Tr,
+          { "aria-rowindex": rowCount ? 1 : undefined },
+          ...headings.map((heading) => (typeof heading === "string" ? h(Table.Th, { key: heading, scope: "col" }, heading) : heading)),
+        ),
+      ),
+      h(Table.Tbody, null, ...React.Children.toArray(children)),
     ),
   );
 }
@@ -13113,17 +13130,17 @@ function tabEvents() {
         ? "Loading…"
         : rows?.length ? null : controls.filtered() ? "No events match these filters." : "No events recorded.";
   const renderRow = (record, i) => h(
-    "tr",
+    Table.Tr,
     { key: record.id ?? i },
-    h("td", { className: "muted" }, new Date(record.created_at).toLocaleString()),
-    h("td", null, record.event_type),
-    h("td", null, h(AuditPersonCell, {
+    h(Table.Td, { className: "muted" }, new Date(record.created_at).toLocaleString()),
+    h(Table.Td, null, record.event_type),
+    h(Table.Td, null, h(AuditPersonCell, {
       id: record.user_id, names, label: "user", filterLink: (id) => controls.filterLink({ subject: id }),
     })),
-    h("td", null, h(AuditPersonCell, {
+    h(Table.Td, null, h(AuditPersonCell, {
       id: record.actor_id, names, label: "actor", filterLink: (id) => controls.filterLink({ actor: id }),
     })),
-    h("td", null, h(AuditEventDetails, { record, guildId })),
+    h(Table.Td, null, h(AuditEventDetails, { record, guildId })),
   );
   return h(
     "div",
@@ -13146,11 +13163,11 @@ function tabEvents() {
         ...EVENTS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
         "Details",
       ],
-      className: "table table-zebra audit-table",
+      className: "audit-table",
       rows: fallback ? null : rows,
       renderRow,
       fallback: fallback
-        ? h("tr", null, h("td", {
+        ? h(Table.Tr, null, h(Table.Td, {
           colSpan: EVENTS_LIST.columns.length + 1,
           className: result.error ? "err" : result.loading ? "" : "muted",
         }, fallback))
@@ -13280,12 +13297,12 @@ function tabKnownSpam() {
         SCOPE_FILTER,
       ],
       empty: "No known spam entries.",
-      renderRow: (row) => h("tr", { key: row.id },
-        h("td", { className: "list-entry-cell", style: { whiteSpace: "pre-wrap" } }, row.value),
-        h("td", null, row.kind === "url" ? "URL pattern" : "Sample"),
-        h("td", null, scopeName(row)),
-        h("td", { className: "muted" }, row.note || "—"),
-        h("td", null, canEditSettings() && (String(row.guild_id) !== "0" || isBotOwner() ? h(IconButton, { action: "remove", label: "Remove",
+      renderRow: (row) => h(Table.Tr, { key: row.id },
+        h(Table.Td, { className: "list-entry-cell", style: { whiteSpace: "pre-wrap" } }, row.value),
+        h(Table.Td, null, row.kind === "url" ? "URL pattern" : "Sample"),
+        h(Table.Td, null, scopeName(row)),
+        h(Table.Td, { className: "muted" }, row.note || "—"),
+        h(Table.Td, null, canEditSettings() && (String(row.guild_id) !== "0" || isBotOwner() ? h(IconButton, { action: "remove", label: "Remove",
           onClick: async () => {
             if (!confirm("Remove this known spam entry?")) return;
             await reloadAfter(() => api(`/api/guilds/${guildId}/known-spam/${row.id}`, "DELETE"), undefined, guildId);
@@ -13376,11 +13393,11 @@ function tabKnownBadImages() {
       searchText: (row) => `${row.hash} ${row.note || ""} ${row.added_via} ${row.actor}`,
       searchLabel: "Search hashes or notes",
       empty: "No images yet. Add a hash above.",
-      renderRow: (row) => h("tr", { key: row.hash },
-        h("td", { className: "list-entry-cell mono" }, row.hash),
-        h("td", null, row.added_at), h("td", null, row.added_via),
-        h("td", null, row.actor), h("td", { className: "muted" }, row.note || "—"),
-        h("td", null, canEditSettings() && h(IconButton, { action: "remove", label: "Remove",
+      renderRow: (row) => h(Table.Tr, { key: row.hash },
+        h(Table.Td, { className: "list-entry-cell mono" }, row.hash),
+        h(Table.Td, null, row.added_at), h(Table.Td, null, row.added_via),
+        h(Table.Td, null, row.actor), h(Table.Td, { className: "muted" }, row.note || "—"),
+        h(Table.Td, null, canEditSettings() && h(IconButton, { action: "remove", label: "Remove",
           onClick: async () => {
             if (!confirm(`Remove SHA-256 ${row.hash}?`)) return;
             await reloadAfter(() => api(`/api/guilds/${guildId}/known-bad-images/${row.hash}`, "DELETE"), undefined, guildId);
@@ -13806,13 +13823,13 @@ function tabBans() {
     const user = banPerson(record.user_id, record.user_name, record.user_display_name, names);
     const { rule } = banReasonParts(record.reason);
     return h(
-      "tr",
+      Table.Tr,
       { key: record.id ?? i },
-      h("td", null, h(BanPersonCell, { person: user, label: "user", showId: false,
+      h(Table.Td, null, h(BanPersonCell, { person: user, label: "user", showId: false,
         filterLink: (id) => controls.filterLink({ subject: id }) })),
-      h("td", null, h(IdChip, { id: user.id, label: "user" })),
+      h(Table.Td, null, h(IdChip, { id: user.id, label: "user" })),
       h(
-        "td",
+        Table.Td,
         null,
         h(
           Badge,
@@ -13820,9 +13837,9 @@ function tabBans() {
           record.active ? "Banned" : "Unbanned",
         ),
       ),
-      h("td", null, h(BanModeratorCell, { record, names, rule, filterLink: (id) => controls.filterLink({ actor: id }) })),
+      h(Table.Td, null, h(BanModeratorCell, { record, names, rule, filterLink: (id) => controls.filterLink({ actor: id }) })),
       h(
-        "td",
+        Table.Td,
         null,
         h(BanReasonCell, {
           record,
@@ -13835,9 +13852,9 @@ function tabBans() {
           onSaved: result.refresh,
         }),
       ),
-      h("td", { className: "muted" }, h(CaseTime, { ms: memberInstant(record.created_at)?.getTime() })),
+      h(Table.Td, { className: "muted" }, h(CaseTime, { ms: memberInstant(record.created_at)?.getTime() })),
       h(
-        "td",
+        Table.Td,
         null,
         record.active && canBanMembers() &&
           h(IconButton, {
@@ -13855,9 +13872,9 @@ function tabBans() {
     );
   };
   const fallback = result.canceled
-    ? h("tr", null, h("td", { colSpan: 7, role: "status" }, "Loading canceled. Refresh to try again."))
+    ? h(Table.Tr, null, h(Table.Td, { colSpan: 7, role: "status" }, "Loading canceled. Refresh to try again."))
     : result.loading || result.error
-      ? h("tr", null, h("td", { colSpan: 7, className: result.error ? "err" : "", role: result.error ? "alert" : undefined },
+      ? h(Table.Tr, null, h(Table.Td, { colSpan: 7, className: result.error ? "err" : "", role: result.error ? "alert" : undefined },
           result.error ? "Could not load records: " + result.error.message : "Loading…"))
       : !rows.length
         ? h(ListEmptyRow, { controls, colSpan: 7, empty: "No bans recorded.", filtered: "No bans match these filters." })
@@ -13899,7 +13916,7 @@ function tabBans() {
         ...BANS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
         "Actions",
       ],
-      className: "table table-zebra ban-table",
+      className: "ban-table",
       rows: fallback ? null : rows,
       renderRow,
       fallback,
@@ -14174,17 +14191,17 @@ function TabDeletions() {
       DataTable,
       { headings: ["Recorded", "Request", "Status", "Next step"] },
       result.loading || result.error || !requests.length
-        ? h("tr", null, h("td", { colSpan: 4 },
+        ? h(Table.Tr, null, h(Table.Td, { colSpan: 4 },
           result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No deletion requests."))
         : requests.map((request) => h(
-          "tr",
+          Table.Tr,
           { key: request.request_id },
-          h("td", null, memberTime(request.created_at_ms)),
-          h("td", null,
+          h(Table.Td, null, memberTime(request.created_at_ms)),
+          h(Table.Td, null,
             h("div", null, `Reference ${deletionReference(request.request_id)}`),
             request.subject_id ? h("small", { className: "mono" }, `Account ${request.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
-          h("td", null, h(DeletionStatus, { request })),
-          h("td", null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where })),
+          h(Table.Td, null, h(DeletionStatus, { request })),
+          h(Table.Td, null, h(DeletionRequestControls, { request, call, onPreview, preview: previews[request.request_id], where })),
         )),
     ),
   );
@@ -14319,7 +14336,7 @@ function TabOwnerDeletions() {
       DataTable,
       { headings: ["Request", "Servers", "Next step"] },
       result.loading || result.error || !groups.length
-        ? h("tr", null, h("td", { colSpan: 3 },
+        ? h(Table.Tr, null, h(Table.Td, { colSpan: 3 },
           result.loading ? "Loading…" : result.error ? `Could not load deletion requests: ${result.error.message}` : "No operator deletion requests."))
         : groups.map((group) => {
           const rows = group.guilds.map((guild) => guild.request);
@@ -14366,12 +14383,12 @@ function TabOwnerDeletions() {
             for (const [key, value] of Object.entries(row.result || {})) total.result[key] = (total.result[key] || 0) + (Number(value) || 0);
           }
           return h(
-            "tr",
+            Table.Tr,
             { key: group.request_id },
-            h("td", null,
+            h(Table.Td, null,
               h("div", null, `Reference ${deletionReference(group.request_id)}`),
               lead.subject_id ? h("small", { className: "mono" }, `Account ${lead.subject_id}`) : h("small", { className: "muted" }, "Account ID removed")),
-            h("td", null,
+            h(Table.Td, null,
               ...[...counts].map(([key, { row, count }]) =>
                 h("div", { key }, h(DeletionStatus, {
                   request: { ...lead, state: row.state, attention: row.attention ?? null },
@@ -14392,7 +14409,7 @@ function TabOwnerDeletions() {
                 },
               }, "Record in the missing servers"),
               unreadable.length > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
-            h("td", null,
+            h(Table.Td, null,
               stale && lead.state === "verified" && h("p", { className: "muted" }, "Another server is ready since the preview. Preview again before confirming."),
               h(DeletionRequestControls, {
                 request: total, call, onPreview, preview: stale ? null : preview, where: "the servers we host",
@@ -14430,10 +14447,10 @@ function tabActions() {
       { headings: ["Requested", "Action", "Requested by", "Status", "Result", "Controls"] },
       result.loading || result.error || !actions.length
         ? h(
-            "tr",
+            Table.Tr,
             null,
             h(
-              "td",
+              Table.Td,
               { colSpan: 6 },
               result.loading
                 ? "Loading…"
@@ -14444,11 +14461,11 @@ function tabActions() {
           )
         : actions.map((job) =>
             h(
-              "tr",
+              Table.Tr,
               { key: job.id },
-              h("td", null, new Date(job.created_at * 1000).toLocaleString()),
+              h(Table.Td, null, new Date(job.created_at * 1000).toLocaleString()),
               h(
-                "td",
+                Table.Td,
                 null,
                 job.action.kind === "unban"
                   ? `Unban ${job.action.user_id}`
@@ -14458,11 +14475,11 @@ function tabActions() {
                       ? `Member sync: ${job.action.operation}`
                       : `${job.action.event}: ${job.action.channel_id || "clear log channel"}`,
               ),
-              h("td", null, job.actor_id),
-              h("td", null, job.state === "uncertain" ? "Outcome unknown" : job.state),
-              h("td", null, botActionOutcomeText(job) || "—"),
+              h(Table.Td, null, job.actor_id),
+              h(Table.Td, null, job.state === "uncertain" ? "Outcome unknown" : job.state),
+              h(Table.Td, null, botActionOutcomeText(job) || "—"),
               h(
-                "td",
+                Table.Td,
                 null,
                 actionCanCancel(job) &&
                   h(

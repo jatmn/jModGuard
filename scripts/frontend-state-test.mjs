@@ -12240,10 +12240,10 @@ test('Shared list controls restore, debounce, sort, clear and write the list URL
     controls = app.useListControls(config, guild, () => changes++);
     return React.createElement(React.Fragment, null,
       React.createElement(app.ListControls, { controls }),
-      React.createElement('table', null,
-        React.createElement('thead', null, React.createElement('tr', null,
+      React.createElement(mantine.Table, null,
+        React.createElement(mantine.Table.Thead, null, React.createElement(mantine.Table.Tr, null,
           ...config.columns.map(column => React.createElement(app.ListSortHeading, { key: column.key, controls, column })))),
-        React.createElement('tbody', null, React.createElement(app.ListEmptyRow, {
+        React.createElement(mantine.Table.Tbody, null, React.createElement(app.ListEmptyRow, {
           controls, empty: 'No entries.', filtered: 'No matching entries.', colSpan: 2,
         }))),
     );
@@ -17392,4 +17392,56 @@ test('Workbench preserves filters across same-server refreshes, resets across se
   await settle();
   const cmdRows = Object.fromEntries([...h.document.querySelectorAll('.sf-diff-table tbody tr')].map((tr) => [tr.querySelector('th').textContent, tr.textContent]));
   assert.match(cmdRows.Behavior, /template=Hi[\s\S]*template=Welcome aboard![\s\S]*Override/, 'command plan step parameter changes are displayed and flagged as Override');
+});
+
+test('DataTable and direct Mantine Table use Mantine striping and row borders without daisy classes', async () => {
+  const { fetchImpl } = caseFixture();
+  const h = harness(fetchImpl);
+  const casesRoot = await casesView(h);
+  await settle();
+  const region = casesRoot.querySelector('.table-scroll[role="region"]');
+  assert.ok(region, 'DataTable preserves its scrollable region wrapper');
+  assert.equal(region.getAttribute('aria-label'), 'Scrollable data table');
+  const caseTable = region.querySelector('table');
+  assert.ok(caseTable.classList.contains('mantine-Table-table'), 'DataTable renders Mantine Table');
+  assert.ok(caseTable.classList.contains('case-table'), 'DataTable keeps page-specific table class');
+  assert.equal(caseTable.classList.contains('table'), false, 'daisy .table class is removed');
+  assert.equal(caseTable.classList.contains('table-zebra'), false, 'daisy .table-zebra class is removed');
+  assert.equal(caseTable.style.getPropertyValue('--table-striped-color'), 'var(--panel2)');
+  assert.equal(caseTable.style.getPropertyValue('--table-border-color'), 'var(--shell-border)');
+  const caseBody = caseTable.querySelector('tbody');
+  assert.ok(caseBody.classList.contains('mantine-Table-tbody'), 'DataTable uses Mantine Table.Tbody');
+  const caseRow = caseBody.querySelector('tr');
+  assert.ok(caseRow.classList.contains('mantine-Table-tr'), 'DataTable rows use Mantine Table.Tr');
+  assert.equal(caseRow.getAttribute('data-striped'), 'even', 'zebra tables match even-row striping via Mantine prop');
+  assert.equal(caseRow.getAttribute('data-with-row-border'), 'true', 'row borders come from Mantine Table');
+
+  h.app.state.config = {
+    settings: { prefix: '!' },
+    rules: [],
+    commands: [
+      {
+        name: 'warn',
+        scope: 'guild',
+        builtin: true,
+        guild_override: null,
+        global: null,
+        default: { name: 'warn', category: 'Moderation', description: 'Warn a member', permission: 'Moderate Members', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'warn', params: {} } },
+        effective: { name: 'warn', category: 'Moderation', description: 'Warn a member', permission: 'Moderate Members', enabled: true, cooldown_secs: 0, aliases: [], roles: [], grant_roles: [], behavior: { kind: 'warn', params: {} } },
+      },
+    ],
+    log_channels: [],
+    badwords: [],
+  };
+  h.app.navigate('commands');
+  await settle();
+  const cmdTable = h.document.querySelector('.commands-table');
+  assert.ok(cmdTable.classList.contains('mantine-Table-table'));
+  assert.equal(cmdTable.classList.contains('table'), false);
+  assert.equal(cmdTable.classList.contains('table-zebra'), false);
+  assert.equal(cmdTable.querySelector('tbody tr').getAttribute('data-striped'), null, 'commands-table opts out of zebra striping');
+  const diffTable = h.document.querySelector('.sf-diff-table');
+  assert.ok(diffTable.classList.contains('mantine-Table-table'));
+  assert.equal(diffTable.classList.contains('table'), false);
+  assert.equal(diffTable.querySelector('tbody tr').getAttribute('data-striped'), null, 'direct Table stays unstriped');
 });

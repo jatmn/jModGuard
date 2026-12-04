@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { JSDOM } from "../tools/webui/node_modules/jsdom/lib/api.js";
 import React, { useEffect, useState } from "../tools/webui/node_modules/react/index.js";
 import { renderToStaticMarkup } from "../tools/webui/node_modules/react-dom/server.node.js";
-import { Box, MantineProvider } from "../tools/webui/mantine.js";
+import { Box, MantineProvider, Notifications } from "../tools/webui/mantine.js";
 
 const controls = readFileSync(new URL("../frontend/controls.css", import.meta.url), "utf8");
 const css = readFileSync(new URL("../frontend/style.css", import.meta.url), "utf8");
@@ -19,13 +19,13 @@ const webuiStyleEntry = readFileSync(new URL("../tools/webui/style.css", import.
 function loadAppearance(extraGlobals = {}) {
   const runnable = appearanceSource.replace(/^import .*;$/gm, "").replaceAll("export function", "function");
   return vm.runInNewContext(`${runnable}\n({ WebuiTheme, useAppearance, Appearance })`, {
-    React, useEffect, useState, Box, MantineProvider, ...extraGlobals,
+    React, useEffect, useState, Box, MantineProvider, Notifications, ...extraGlobals,
   });
 }
 
 function emittedMantineVariables() {
   const { WebuiTheme } = loadAppearance();
-  const markup = renderToStaticMarkup(React.createElement(WebuiTheme, { scheme: "light" }, null));
+  const markup = renderToStaticMarkup(React.createElement(WebuiTheme, { scheme: "light", notifications: false }, null));
   const style = markup.match(/<style data-mantine-styles="true">([\s\S]*?)<\/style>/);
   assert.ok(style, "MantineProvider must emit data-mantine-styles");
   const blocks = [...style[1].matchAll(/([^{}]+)\{([^}]*)\}/g)]
@@ -151,6 +151,54 @@ test("daisy-era .btn classes are removed from frontend sources", () => {
   ]) {
     const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.?btn(?:-|(?=[^a-zA-Z0-9_-]|$))/, file);
+  }
+});
+
+test("daisy-era .table and .table-zebra classes are removed from frontend sources", () => {
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /\btable-(?:zebra|sm|xs|lg|md|xl|pin-rows|pin-cols)\b/, file);
+    if (file.endsWith(".css")) {
+      assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.table(?=[^a-zA-Z0-9_-]|$)/, file);
+    }
+    if (file.endsWith(".js")) {
+      for (const [, literal] of source.matchAll(/className:\s*("[^"\n]*"|`[^`]*`)/g)) {
+        assert.doesNotMatch(literal, /(?:^|[\s"`])table(?=$|[\s"`])/, `${file}: ${literal}`);
+      }
+    }
+    if (file.endsWith(".html")) {
+      for (const [, literal] of source.matchAll(/class="([^"]*)"/g)) {
+        assert.doesNotMatch(literal, /(?:^|\s)table(?=$|\s)/, `${file}: ${literal}`);
+      }
+    }
+  }
+});
+
+test("Mantine Table maps stripe, hover, border and header tokens to Sentinel palette", () => {
+  const appearance = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
+  assert.match(appearance, /"--table-border-color":\s*"var\(--shell-border\)"/);
+  assert.match(appearance, /"--table-striped-color":\s*"var\(--panel2\)"/);
+  assert.match(appearance, /"--table-hover-color":\s*"var\(--panel2\)"/);
+  const tableRule = rule(".mantine-Table-table", controls);
+  assert.equal(declaration(tableRule, "--table-border-color"), "var(--shell-border)");
+  assert.equal(declaration(tableRule, "--table-striped-color"), "var(--panel2)");
+  assert.equal(declaration(tableRule, "--table-hover-color"), "var(--panel2)");
+  const thRule = rule(".mantine-Table-th", controls);
+  assert.equal(declaration(thRule, "font-size"), "var(--ui-font-size-sm)");
+  assert.equal(declaration(thRule, "color"), "var(--muted)");
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    for (const [name, fg, bg] of [
+      ["table text on panel", colors["--text"], colors["--panel"]],
+      ["table text on stripe", colors["--text"], colors["--panel2"]],
+      ["table header on panel", colors["--muted"], colors["--panel"]],
+    ]) {
+      const ratio = contrast(fg, bg);
+      assert.ok(ratio >= 4.5, `${theme} ${name}: ${ratio.toFixed(2)}:1`);
+    }
   }
 });
 
