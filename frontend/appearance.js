@@ -31,25 +31,25 @@ function buttonVariantColors(variant = "default", color) {
     const status = { red: "--bad", green: "--good", yellow: "--warn" }[color];
     if (status) {
       return {
-        bg: "transparent",
-        hover: `color-mix(in oklab, var(${status}) 8%, var(--panel))`,
+        bg: `color-mix(in oklab, var(${status}) 6%, var(--panel))`,
+        hover: `color-mix(in oklab, var(${status}) 12%, var(--panel))`,
         color: `var(${status})`,
         bd: `1px solid var(${status})`,
       };
     }
     return {
-      bg: "transparent",
-      hover: "var(--panel2)",
+      bg: "var(--btn-subtle-bg)",
+      hover: "var(--btn-hover)",
       color: "var(--text)",
       bd: "1px solid var(--input-border)",
     };
   }
   if (variant === "subtle") {
     return {
-      bg: "transparent",
-      hover: "var(--panel2)",
+      bg: "var(--btn-subtle-bg)",
+      hover: "var(--btn-hover)",
       color: "var(--text)",
-      bd: "1px solid transparent",
+      bd: "1px solid var(--shell-border)",
     };
   }
   if (variant === "transparent") {
@@ -61,8 +61,8 @@ function buttonVariantColors(variant = "default", color) {
     };
   }
   return {
-    bg: "var(--panel)",
-    hover: "var(--panel2)",
+    bg: "var(--btn-bg)",
+    hover: "var(--btn-hover)",
     color: "var(--text)",
     bd: "1px solid var(--input-border)",
   };
@@ -170,8 +170,8 @@ function webuiColors() {
       "--mantine-color-dimmed": "var(--muted)",
       "--mantine-color-placeholder": "var(--muted)",
       "--mantine-color-anchor": "var(--accent)",
-      "--mantine-color-default": "var(--panel)",
-      "--mantine-color-default-hover": "var(--panel2)",
+      "--mantine-color-default": "var(--btn-bg)",
+      "--mantine-color-default-hover": "var(--btn-hover)",
       "--mantine-color-default-color": "var(--text)",
       "--mantine-color-default-border": "var(--input-border)",
       "--mantine-color-disabled": "var(--panel2)",
@@ -191,7 +191,7 @@ function webuiColors() {
       "--mantine-color-blue-light-hover": "var(--side-hover)",
       "--mantine-color-blue-light-color": "var(--selected-text)",
       "--mantine-color-blue-outline": "var(--accent)",
-      "--mantine-color-blue-outline-hover": "var(--panel2)",
+      "--mantine-color-blue-outline-hover": "var(--btn-hover)",
       "--mantine-color-blue-text": "var(--accent)",
       "--mantine-color-red-filled": "var(--bad)",
       "--mantine-color-red-filled-hover": "color-mix(in oklab, var(--bad) 90%, var(--panel))",
@@ -199,7 +199,7 @@ function webuiColors() {
       "--mantine-color-red-light-hover": "color-mix(in oklab, var(--bad) 18%, var(--panel))",
       "--mantine-color-red-light-color": "var(--bad)",
       "--mantine-color-red-outline": "var(--bad)",
-      "--mantine-color-red-outline-hover": "color-mix(in oklab, var(--bad) 8%, var(--panel))",
+      "--mantine-color-red-outline-hover": "color-mix(in oklab, var(--bad) 12%, var(--panel))",
       "--mantine-color-red-text": "var(--bad)",
       "--mantine-color-green-filled": "var(--good)",
       "--mantine-color-green-filled-hover": "color-mix(in oklab, var(--good) 90%, var(--panel))",
@@ -207,7 +207,7 @@ function webuiColors() {
       "--mantine-color-green-light-hover": "color-mix(in oklab, var(--good) 18%, var(--panel))",
       "--mantine-color-green-light-color": "var(--good)",
       "--mantine-color-green-outline": "var(--good)",
-      "--mantine-color-green-outline-hover": "color-mix(in oklab, var(--good) 8%, var(--panel))",
+      "--mantine-color-green-outline-hover": "color-mix(in oklab, var(--good) 12%, var(--panel))",
       "--mantine-color-green-text": "var(--good)",
       "--mantine-color-yellow-filled": "var(--warn)",
       "--mantine-color-yellow-filled-hover": "color-mix(in oklab, var(--warn) 90%, var(--panel))",
@@ -215,7 +215,7 @@ function webuiColors() {
       "--mantine-color-yellow-light-hover": "color-mix(in oklab, var(--warn) 18%, var(--panel))",
       "--mantine-color-yellow-light-color": "var(--warn)",
       "--mantine-color-yellow-outline": "var(--warn)",
-      "--mantine-color-yellow-outline-hover": "color-mix(in oklab, var(--warn) 8%, var(--panel))",
+      "--mantine-color-yellow-outline-hover": "color-mix(in oklab, var(--warn) 12%, var(--panel))",
       "--mantine-color-yellow-text": "var(--warn)",
       "--mantine-color-gray-0": "var(--panel2)",
       "--mantine-color-gray-1": "var(--panel2)",

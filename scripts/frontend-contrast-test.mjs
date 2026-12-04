@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { JSDOM } from "../tools/webui/node_modules/jsdom/lib/api.js";
 import React, { useEffect, useState } from "../tools/webui/node_modules/react/index.js";
 import { renderToStaticMarkup } from "../tools/webui/node_modules/react-dom/server.node.js";
-import { Box, MantineProvider, Notifications } from "../tools/webui/mantine.js";
+import { ActionIcon, Box, Button, MantineProvider, Notifications } from "../tools/webui/mantine.js";
 
 const controls = readFileSync(new URL("../frontend/controls.css", import.meta.url), "utf8");
 const css = readFileSync(new URL("../frontend/style.css", import.meta.url), "utf8");
@@ -35,6 +35,19 @@ function emittedMantineVariables() {
   assert.equal(blocks[0][0], ":root, :host");
   return Object.fromEntries([...blocks[0][1].matchAll(/(--[\w-]+):\s*([^;]+);/g)]
     .map(([, name, value]) => [name, value.trim()]));
+}
+
+function emittedControlVars(Component, props, prefix) {
+  const { WebuiTheme } = loadAppearance();
+  const markup = renderToStaticMarkup(
+    React.createElement(WebuiTheme, { scheme: "light", notifications: false },
+      React.createElement(Component, props, Component === Button ? "Action" : "x")),
+  );
+  const styleMatch = markup.match(/<button\b[^>]*\bstyle="([^"]+)"/);
+  assert.ok(styleMatch, `expected inline style vars on rendered ${Component.displayName ?? "control"}`);
+  const entries = [...styleMatch[1].matchAll(new RegExp(`(--${prefix}-[\\w-]+):\\s*([^;]+)`, "g"))]
+    .map(([, name, value]) => [name, value.trim()]);
+  return Object.fromEntries(entries);
 }
 
 function tokens(selector, source = css) {
@@ -88,12 +101,42 @@ function statusColor(name) {
   return token;
 }
 
+function resolveCssColor(value, palette) {
+  if (!value || value === "transparent") return null;
+  const trimmed = value.replace(/^1px solid\s+/, "").trim();
+  if (trimmed === "transparent") return null;
+  const varMatch = trimmed.match(/^var\((--[\w-]+)\)$/);
+  if (varMatch) {
+    assert.ok(palette[varMatch[1]], `unknown theme token ${varMatch[1]}`);
+    return palette[varMatch[1]];
+  }
+  const mixMatch = trimmed.match(/^color-mix\(in oklab,\s*var\((--[\w-]+)\)\s*(\d+(?:\.\d+)?)%,\s*var\((--[\w-]+)\)\)$/);
+  if (mixMatch) {
+    const [, colorTok, pct, baseTok] = mixMatch;
+    assert.ok(palette[colorTok] && palette[baseTok], `unknown color-mix tokens in ${trimmed}`);
+    return mixOklab(palette[colorTok], palette[baseTok], Number(pct) / 100);
+  }
+  assert.fail(`expected CSS token expression, got ${value}`);
+}
+
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
-  test(`${theme} controls have a visible boundary on their surfaces`, () => {
+  test(`${theme} controls and structural borders have >= 3:1 boundaries on their surfaces`, () => {
     const colors = tokens(selector);
-    for (const surface of ["--input", "--panel", "--panel2", "--side-panel"]) {
+    for (const surface of ["--input", "--panel", "--panel2", "--side-panel", "--bg", "--btn-bg", "--btn-subtle-bg", "--btn-hover"]) {
       const ratio = contrast(colors["--input-border"], colors[surface]);
-      assert.ok(ratio >= 3, `${theme} control border on ${surface}: ${ratio.toFixed(2)}:1`);
+      assert.ok(ratio >= 3, `${theme} --input-border on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+    for (const surface of ["--bg", "--panel", "--panel2", "--input", "--btn-subtle-bg"]) {
+      const ratio = contrast(colors["--shell-border"], colors[surface]);
+      assert.ok(ratio >= 3, `${theme} --shell-border on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+    for (const surface of ["--sidebar", "--side-panel", "--selected"]) {
+      const ratio = contrast(colors["--side-border"], colors[surface]);
+      assert.ok(ratio >= 3, `${theme} --side-border on ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+    for (const surface of ["--hero", "--panel"]) {
+      const ratio = contrast(colors["--hero-border"], colors[surface]);
+      assert.ok(ratio >= 3, `${theme} --hero-border on ${surface}: ${ratio.toFixed(2)}:1`);
     }
     assert.ok(contrast(colors["--accent"], colors["--input"]) >= 3,
       `${theme} checked checkbox must contrast with its field background`);
@@ -101,6 +144,54 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       `${theme} check mark must contrast with its checked background`);
   });
 }
+
+test("dark mode structural surfaces form clearly separated layers", () => {
+  const dark = tokens(':root[data-theme="dark"]');
+  const orderedChain = [
+    "--bg", "--input", "--sidebar", "--panel", "--side-panel", "--panel2", "--side-hover", "--selected",
+  ];
+  for (let i = 0; i < orderedChain.length - 1; i++) {
+    const low = orderedChain[i];
+    const high = orderedChain[i + 1];
+    assert.ok(
+      luminance(dark[low]) < luminance(dark[high]),
+      `dark layer order: expected ${low} (${dark[low]}) darker than ${high} (${dark[high]})`,
+    );
+  }
+  assert.ok(luminance(dark["--panel"]) < luminance(dark["--hero"]), "dark --hero sits above --panel");
+  assert.ok(
+    luminance(dark["--panel"]) < luminance(dark["--btn-subtle-bg"]) &&
+    luminance(dark["--btn-subtle-bg"]) < luminance(dark["--btn-bg"]) &&
+    luminance(dark["--btn-bg"]) < luminance(dark["--btn-hover"]),
+    "dark button surfaces step cleanly above --panel",
+  );
+
+  // Guard against collapsing back into flat near-navy layers (both WCAG contrast & OKLab dL).
+  const separations = [
+    ["--bg", "--panel", 1.20, 0.08],
+    ["--bg", "--panel2", 1.50, 0.14],
+    ["--panel", "--panel2", 1.25, 0.06],
+    ["--panel", "--input", 1.18, 0.07],
+    ["--sidebar", "--side-panel", 1.20, 0.06],
+    ["--sidebar", "--side-hover", 1.65, 0.14],
+    ["--sidebar", "--selected", 2.20, 0.20],
+    ["--panel", "--hero", 1.28, 0.06],
+    ["--panel", "--btn-bg", 1.35, 0.08],
+    ["--btn-bg", "--btn-hover", 1.25, 0.06],
+  ];
+  for (const [first, second, minRatio, minDeltaL] of separations) {
+    const ratio = contrast(dark[first], dark[second]);
+    const deltaL = Math.abs(oklab(dark[first])[0] - oklab(dark[second])[0]);
+    assert.ok(
+      ratio >= minRatio,
+      `dark layer separation ${first} (${dark[first]}) vs ${second} (${dark[second]}): ${ratio.toFixed(2)}:1 (need >= ${minRatio}:1)`,
+    );
+    assert.ok(
+      deltaL >= minDeltaL,
+      `dark perceptual separation ${first} vs ${second}: dL=${deltaL.toFixed(3)} (need >= ${minDeltaL})`,
+    );
+  }
+});
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
   test(`${theme} soft status alerts keep readable text`, () => {
@@ -211,21 +302,100 @@ test("Mantine button migration preserves .link underline specificity and filter 
 });
 
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
-  test(`${theme} Mantine Button variants keep readable text and visible boundaries`, () => {
+  test(`${theme} Mantine Button and ActionIcon variants have clear affordance and readable contrast`, () => {
     const colors = tokens(selector);
-    const pairs = [
-      ["default button text", colors["--text"], colors["--panel"]],
-      ["default button hover text", colors["--text"], colors["--panel2"]],
-      ["primary button text", colors["--accent-text"], colors["--accent"]],
-      ["primary button hover text", colors["--accent-text"], colors["--accent-hover"]],
-      ["destructive button text", colors["--panel"], colors["--bad"]],
-      ["destructive outline text", colors["--bad"], colors["--panel"]],
-      ["link button text", colors["--accent"], colors["--panel"]],
-    ];
-    for (const [name, fg, bg] of pairs) {
-      const ratio = contrast(fg, bg);
-      assert.ok(ratio >= 4.5, `${theme} ${name}: ${ratio.toFixed(2)}:1`);
-    }
+    const panel = colors["--panel"];
+    const minDefaultStep = theme === "light" ? 1.15 : 1.35;
+    const minHoverStep = theme === "light" ? 1.10 : 1.25;
+    const minSubtleStep = theme === "light" ? 1.08 : 1.12;
+
+    // Default button: visibly distinct from --panel cards, crisp >=3:1 border, distinct hover, >=4.5:1 text.
+    const defVars = emittedControlVars(Button, { variant: "default" }, "button");
+    const defBg = resolveCssColor(defVars["--button-bg"], colors);
+    const defHover = resolveCssColor(defVars["--button-hover"], colors);
+    const defFg = resolveCssColor(defVars["--button-color"], colors);
+    const defBd = resolveCssColor(defVars["--button-bd"], colors);
+    assert.ok(defBg && contrast(defBg, panel) >= minDefaultStep,
+      `${theme} default button fill vs --panel: ${contrast(defBg, panel).toFixed(2)}:1`);
+    assert.ok(defHover && contrast(defHover, defBg) >= minHoverStep,
+      `${theme} default button hover vs rest: ${contrast(defHover, defBg).toFixed(2)}:1`);
+    assert.ok(defBd && contrast(defBd, panel) >= 3 && contrast(defBd, defBg) >= 3,
+      `${theme} default button border >= 3:1 on panel and fill`);
+    assert.ok(contrast(defFg, defBg) >= 4.5, `${theme} default button text on rest: ${contrast(defFg, defBg).toFixed(2)}:1`);
+    assert.ok(contrast(defFg, defHover) >= 4.5, `${theme} default button text on hover: ${contrast(defFg, defHover).toFixed(2)}:1`);
+
+    // Neutral outline button: clear >=3:1 border, subtle tinted rest surface, distinct hover, >=4.5:1 text.
+    const outVars = emittedControlVars(Button, { variant: "outline" }, "button");
+    const outBg = resolveCssColor(outVars["--button-bg"], colors);
+    const outHover = resolveCssColor(outVars["--button-hover"], colors);
+    const outFg = resolveCssColor(outVars["--button-color"], colors);
+    const outBd = resolveCssColor(outVars["--button-bd"], colors);
+    assert.ok(outBg && contrast(outBg, panel) >= minSubtleStep,
+      `${theme} outline button rest fill vs --panel: ${contrast(outBg, panel).toFixed(2)}:1`);
+    assert.ok(outBd && contrast(outBd, panel) >= 3 && contrast(outBd, outBg) >= 3,
+      `${theme} outline button border >= 3:1 on panel and fill`);
+    assert.ok(outHover && contrast(outHover, outBg) >= minHoverStep,
+      `${theme} outline button hover vs rest: ${contrast(outHover, outBg).toFixed(2)}:1`);
+    assert.ok(contrast(outFg, outBg) >= 4.5 && contrast(outFg, outHover) >= 4.5,
+      `${theme} outline button text >= 4.5:1 on rest and hover`);
+
+    // Subtle button (Sign out, Cancel request, row ActionIcons): resting fill + >=3:1 border + strong hover.
+    const subVars = emittedControlVars(Button, { variant: "subtle" }, "button");
+    const subBg = resolveCssColor(subVars["--button-bg"], colors);
+    const subHover = resolveCssColor(subVars["--button-hover"], colors);
+    const subFg = resolveCssColor(subVars["--button-color"], colors);
+    const subBd = resolveCssColor(subVars["--button-bd"], colors);
+    assert.ok(subBg && contrast(subBg, panel) >= minSubtleStep,
+      `${theme} subtle button rest fill vs --panel: ${contrast(subBg, panel).toFixed(2)}:1`);
+    assert.ok(subBd && contrast(subBd, panel) >= 3 && contrast(subBd, subBg) >= 3,
+      `${theme} subtle button border >= 3:1 on panel and fill`);
+    assert.ok(subHover && contrast(subHover, subBg) >= minHoverStep,
+      `${theme} subtle button hover vs rest: ${contrast(subHover, subBg).toFixed(2)}:1`);
+    assert.ok(contrast(subFg, subBg) >= 4.5 && contrast(subFg, subHover) >= 4.5,
+      `${theme} subtle button text >= 4.5:1 on rest and hover`);
+
+    // Primary filled button: bold accent fill vs --panel and >=4.5:1 text on rest & hover.
+    const priVars = emittedControlVars(Button, { variant: "filled" }, "button");
+    const priBg = resolveCssColor(priVars["--button-bg"], colors);
+    const priHover = resolveCssColor(priVars["--button-hover"], colors);
+    const priFg = resolveCssColor(priVars["--button-color"], colors);
+    assert.ok(contrast(priBg, panel) >= 4.5, `${theme} primary button fill vs --panel: ${contrast(priBg, panel).toFixed(2)}:1`);
+    assert.ok(contrast(priFg, priBg) >= 4.5, `${theme} primary button text on rest: ${contrast(priFg, priBg).toFixed(2)}:1`);
+    assert.ok(contrast(priFg, priHover) >= 4.5, `${theme} primary button text on hover: ${contrast(priFg, priHover).toFixed(2)}:1`);
+
+    // Destructive filled & outline buttons.
+    const redFill = emittedControlVars(Button, { variant: "filled", color: "red" }, "button");
+    const redFillBg = resolveCssColor(redFill["--button-bg"], colors);
+    const redFillHover = resolveCssColor(redFill["--button-hover"], colors);
+    const redFillFg = resolveCssColor(redFill["--button-color"], colors);
+    assert.ok(contrast(redFillBg, panel) >= 4.5, `${theme} destructive filled vs --panel: ${contrast(redFillBg, panel).toFixed(2)}:1`);
+    assert.ok(contrast(redFillFg, redFillBg) >= 4.5, `${theme} destructive filled text: ${contrast(redFillFg, redFillBg).toFixed(2)}:1`);
+    assert.ok(contrast(redFillFg, redFillHover) >= 4.5, `${theme} destructive filled hover text: ${contrast(redFillFg, redFillHover).toFixed(2)}:1`);
+
+    const redOut = emittedControlVars(Button, { variant: "outline", color: "red" }, "button");
+    const redOutBg = resolveCssColor(redOut["--button-bg"], colors) ?? panel;
+    const redOutHover = resolveCssColor(redOut["--button-hover"], colors) ?? panel;
+    const redOutFg = resolveCssColor(redOut["--button-color"], colors);
+    const redOutBd = resolveCssColor(redOut["--button-bd"], colors);
+    assert.ok(redOutBd && contrast(redOutBd, panel) >= 4.5, `${theme} destructive outline border vs --panel`);
+    assert.ok(contrast(redOutFg, redOutBg) >= 4.5, `${theme} destructive outline text: ${contrast(redOutFg, redOutBg).toFixed(2)}:1`);
+    assert.ok(contrast(redOutFg, redOutHover) >= 4.5, `${theme} destructive outline hover text: ${contrast(redOutFg, redOutHover).toFixed(2)}:1`);
+
+    // Transparent link button stays underlined accent text.
+    const linkVars = emittedControlVars(Button, { variant: "transparent" }, "button");
+    assert.equal(linkVars["--button-bg"], "transparent");
+    assert.ok(contrast(resolveCssColor(linkVars["--button-color"], colors), panel) >= 4.5,
+      `${theme} link button text >= 4.5:1`);
+
+    // ActionIcon shares the same default/subtle button tokens.
+    const aiDef = emittedControlVars(ActionIcon, { variant: "default", "aria-label": "Edit" }, "ai");
+    assert.equal(aiDef["--ai-bg"], defVars["--button-bg"]);
+    assert.equal(aiDef["--ai-hover"], defVars["--button-hover"]);
+    assert.equal(aiDef["--ai-bd"], defVars["--button-bd"]);
+    const aiSub = emittedControlVars(ActionIcon, { variant: "subtle", "aria-label": "Copy" }, "ai");
+    assert.equal(aiSub["--ai-bg"], subVars["--button-bg"]);
+    assert.equal(aiSub["--ai-hover"], subVars["--button-hover"]);
+    assert.equal(aiSub["--ai-bd"], subVars["--button-bd"]);
   });
 }
 
@@ -314,7 +484,7 @@ test("compact controls keep a visible focus ring with 3:1 contrast on every surf
     assert.doesNotMatch(body, /outline(?:-style)?:\s*(?:none|0)\b/, selectors.trim());
   for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
     const colors = tokens(selector);
-    for (const surface of ["--bg", "--panel", "--panel2", "--input", "--hero", "--sidebar", "--side-panel", "--side-hover", "--selected"]) {
+    for (const surface of ["--bg", "--panel", "--panel2", "--input", "--hero", "--sidebar", "--side-panel", "--side-hover", "--selected", "--btn-bg", "--btn-hover", "--btn-subtle-bg"]) {
       const ratio = contrast(colors["--accent"], colors[surface]);
       assert.ok(ratio >= 3, `${theme} focus ring on ${surface}: ${ratio.toFixed(2)}:1`);
     }
@@ -432,7 +602,9 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     const colors = tokens(selector);
     const icons = iconPalettes()[theme];
     const surfaces = {
-      panel: colors["--panel"], "panel2 (icon button hover)": colors["--panel2"], "panel2 (zebra rows)": colors["--panel2"],
+      panel: colors["--panel"], "panel2 (zebra rows)": colors["--panel2"],
+      "btn-bg (default button)": colors["--btn-bg"], "btn-hover (button hover)": colors["--btn-hover"],
+      "btn-subtle-bg (subtle button)": colors["--btn-subtle-bg"],
       bg: colors["--bg"], input: colors["--input"], sidebar: colors["--sidebar"], "side-hover": colors["--side-hover"],
       "selected (sidebar active)": colors["--selected"],
       ...Object.fromEntries(["warning", "info", "error", "success"].map((name) =>
@@ -494,7 +666,7 @@ test("icon buttons keep a 24px target and a visible focus ring", () => {
     assert.ok(value && rem(value) >= 1.5, `${property} floor is at least 24px`);
   }
   assert.match(iconCssRule(".mantine-ActionIcon-root:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
-  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /background-color:\s*var\(--panel2\)/);
+  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /background-color:\s*var\(--ai-hover,\s*var\(--btn-hover\)\)/);
   assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /border-color:\s*var\(--text\)/);
   // Busy and disabled actions grey their icon with the control.
   assert.match(iconCssRule(':is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
@@ -685,8 +857,8 @@ test("Mantine CSS variables resolve to the single first-party token source of tr
     "--mantine-color-dimmed": "var(--muted)",
     "--mantine-color-placeholder": "var(--muted)",
     "--mantine-color-anchor": "var(--accent)",
-    "--mantine-color-default": "var(--panel)",
-    "--mantine-color-default-hover": "var(--panel2)",
+    "--mantine-color-default": "var(--btn-bg)",
+    "--mantine-color-default-hover": "var(--btn-hover)",
     "--mantine-color-default-color": "var(--text)",
     "--mantine-color-default-border": "var(--input-border)",
     "--mantine-color-disabled": "var(--panel2)",
