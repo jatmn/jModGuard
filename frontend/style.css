@@ -990,18 +990,19 @@ svg.icon-neutral { color: var(--icon-neutral); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: .5rem;
+  flex-wrap: wrap;
+  gap: .375rem .5rem;
   padding: .4375rem .625rem;
   border: 1px solid var(--shell-border);
   border-radius: var(--radius-field);
   background: var(--panel2);
   min-width: 0;
 }
-.sf-shield-meta { display: flex; flex-direction: column; gap: .125rem; min-width: 0; flex: 1 1 auto; }
+.sf-shield-meta { display: flex; flex-direction: column; gap: .125rem; min-width: 0; flex: 1 1 10rem; }
 .sf-shield-name-row { display: flex; align-items: center; gap: .375rem; flex-wrap: wrap; }
 .sf-shield-name { font-weight: 650; font-size: var(--ui-font-size-sm); overflow-wrap: anywhere; }
 .sf-shield-desc { font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sf-shield-actions { display: flex; align-items: center; gap: .375rem; flex-shrink: 0; }
+.sf-shield-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .375rem; flex-shrink: 0; max-width: 100%; }
 
 /* 3-State Segmented Control (Off / Dry / Live) — keeps >=24px target height */
 .sf-tri {

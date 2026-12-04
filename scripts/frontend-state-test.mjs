@@ -5587,6 +5587,29 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     assert.ok(largeExpanded.scrollWidth <= largeExpanded.innerWidth + 0.5, `enlarged-text expanded rail causes no horizontal overflow (${largeExpanded.scrollWidth} > ${largeExpanded.innerWidth})`);
     assert.ok(largeExpanded.headerHeight < 800, `sticky hub header fits inside 800px viewport (got ${largeExpanded.headerHeight})`);
     assert.equal(largeExpanded.longTruncated, false, 'stacked enlarged-text rail wraps long server names without clipping');
+
+    // Side-by-side just above the 42rem stacking breakpoint (1366x800 at 32px browser default font): expanded rail stays beside workspace with zero horizontal overflow and Shield controls in view.
+    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 1366, height: 800 } });
+    const sideBySideLarge = await evalLarge(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await frame();
+      const rail = document.querySelector('#server-rail');
+      const shieldControls = [...document.querySelectorAll('.sf-shield-row button')];
+      const maxControlRight = shieldControls.reduce((max, el) => Math.max(max, el.getBoundingClientRect().right), 0);
+      return JSON.stringify({
+        expanded: rail.classList.contains('sf-rail-expanded'),
+        position: getComputedStyle(rail).position,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        shieldControlCount: shieldControls.length,
+        maxControlRight,
+      });
+    })()`);
+    assert.equal(sideBySideLarge.expanded, true);
+    assert.equal(sideBySideLarge.position, 'sticky', '1366x800 at 32px font exercises the side-by-side expanded rail just above 42rem');
+    assert.ok(sideBySideLarge.shieldControlCount > 0, 'Shield row controls rendered');
+    assert.ok(sideBySideLarge.scrollWidth <= sideBySideLarge.innerWidth + 0.5, `side-by-side enlarged-text expanded rail causes no horizontal overflow (${sideBySideLarge.scrollWidth} > ${sideBySideLarge.innerWidth})`);
+    assert.ok(sideBySideLarge.maxControlRight <= sideBySideLarge.innerWidth + 0.5, `Shield row controls stay inside viewport (${sideBySideLarge.maxControlRight} > ${sideBySideLarge.innerWidth})`);
   } finally {
     await largeBrowser.close();
   }
