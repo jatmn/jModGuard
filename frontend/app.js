@@ -7052,7 +7052,7 @@ function RuleToggles({ enabled, dryRun, dryRunDisabled, enabledDisabled, disable
 function RuleEditorHeader({ title, ...toggleProps }) {
   return h(
     "div",
-    { className: "editor-heading rule-editor-header" },
+    { className: "rule-editor-header" },
     h("div", { className: "rule-editor-title" }, h("span", { className: "eyebrow" }, "AUTOMOD RULE"), h("h3", { className: "sf-card-title" }, title)),
     h(RuleToggles, toggleProps),
   );

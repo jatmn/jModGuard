@@ -108,8 +108,8 @@ test("WebUI CSS retains used widgets and excludes unused component families", ()
   for (const name of ["alert", "badge", "menu", "sf-card", "sf-card-body", "sf-empty-panel", "sf-modal-footer", "stat"]) {
     assert.ok(new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), "missing " + name);
   }
-  for (const name of ["btn", "card", "card-actions", "card-body", "card-border", "card-title", "checkbox", "hero", "hero-content", "hero-copy", "input", "modal-action", "modal-box", "modal-overlay", "select", "table", "table-zebra", "textarea", "toggle"]) {
-    assert.ok(!new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), `retired daisy .${name} must not be emitted`);
+  for (const name of ["alert-info", "btn", "card", "card-actions", "card-body", "card-border", "card-title", "checkbox", "grid", "hero", "hero-content", "hero-copy", "input", "list", "list-col-grow", "list-row", "modal", "modal-action", "modal-box", "modal-overlay", "ok", "select", "standalone-action", "table", "table-zebra", "textarea", "toggle"]) {
+    assert.ok(!new RegExp("\\." + name + "(?=[^a-zA-Z0-9_-])").test(css), `retired/unused .${name} must not be emitted`);
   }
   assert.ok(css.includes(".table-scroll{"), "horizontal table scroll wrapper must stay emitted");
   for (const name of ["carousel", "chat", "countdown", "dock", "drawer", "rating", "timeline"]) {
@@ -118,7 +118,8 @@ test("WebUI CSS retains used widgets and excludes unused component families", ()
   // Selective imports keep unused Mantine component styles out of the release.
   const { css: metadata } = JSON.parse(fs.readFileSync(path.join(repo, "dist/webui-metafile.json"), "utf8"));
   assert.ok(!Object.keys(metadata.inputs).some((name) => /@mantine\/core\/styles(?:\.layer)?\.css$/.test(name)));
-  for (const name of ["ActionIcon", "Button", "Checkbox", "CloseButton", "Combobox", "InlineInput", "Input", "Modal", "ModalBase", "Overlay", "Paper", "Switch", "Table"]) {
+  assert.ok(!Object.keys(metadata.inputs).some((file) => file.endsWith("/@mantine/core/styles/Combobox.layer.css")), "unused Mantine CSS Combobox must not be emitted");
+  for (const name of ["ActionIcon", "Button", "Checkbox", "CloseButton", "InlineInput", "Input", "Modal", "ModalBase", "Overlay", "Paper", "Switch", "Table"]) {
     assert.ok(Object.keys(metadata.inputs).some((file) => file.endsWith(`/@mantine/core/styles/${name}.layer.css`)), "missing Mantine CSS " + name);
   }
   for (const name of ["bg-base-100", "bg-base-200", "bg-base-300", "rounded-box", "rounded-t-box", "rounded-selector", "text-secondary", "text-warning"]) {

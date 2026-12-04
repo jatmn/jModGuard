@@ -178,7 +178,7 @@ function dayLabel(day) {
 // Every value shown here comes from one summary response; nothing refetches.
 // ---------------------------------------------------------------------------
 
-export const ANALYTICS_RANGES = [7, 30, 90];
+const ANALYTICS_RANGES = [7, 30, 90];
 
 // Enforcement metrics in panel order. Records overlap (a !warn writes a
 // warning and a mod action), so they are shown side by side, never summed.
@@ -254,10 +254,6 @@ export function dayTickIndices(count) {
   return ticks;
 }
 
-export function shortDay(day) {
-  return dayLabel(day);
-}
-
 // The first and last day labels align to the plot edges so they never clip.
 function dayAnchor(index, count) {
   if (count > 1 && index === 0) return "start";
@@ -282,13 +278,13 @@ function dayTicks(layout, points, slots, y) {
   return horizontalTicks(layout, dayTickIndices(points.length).map((index) => {
     const anchor = dayAnchor(index, points.length);
     const { x, center, end } = slots[index];
-    return { key: `t${index}`, anchor, x: anchor === "start" ? x : anchor === "end" ? end : center, text: shortDay(points[index].day) };
+    return { key: `t${index}`, anchor, x: anchor === "start" ? x : anchor === "end" ? end : center, text: dayLabel(points[index].day) };
   }), { y, axisY: y - layout.lineHeight / 2 - 4 });
 }
 
 // One hover/focus position shared by every chart in a panel. Arrow keys move
 // it so tooltips are reachable without a pointer; Escape clears it.
-export function useChartCursor(points) {
+function useChartCursor(points) {
   const [index, setIndex] = useState(null);
   const [previousPoints, setPreviousPoints] = useState(points);
   // Reset for a replacement series while keeping the chart element and its focus.
@@ -442,7 +438,7 @@ export function EnforcementChart({ points, metrics = ENFORCEMENT_METRICS }) {
       ChartReadout,
       { id: "an-enforcement-readout" },
       active
-        ? [h("strong", { key: "d" }, shortDay(active.day)), ...metrics.map(([key, label, color]) => h("span", { key, className: `an-readout-item ${color}` }, h("i", { className: "an-swatch", "aria-hidden": "true" }), `${label} ${formatExact(active[key])}`))]
+        ? [h("strong", { key: "d" }, dayLabel(active.day)), ...metrics.map(([key, label, color]) => h("span", { key, className: `an-readout-item ${color}` }, h("i", { className: "an-swatch", "aria-hidden": "true" }), `${label} ${formatExact(active[key])}`))]
         : h("span", { className: "muted" }, "Hover or use arrow keys for daily values"),
     ),
     h(
@@ -515,7 +511,7 @@ export function MembershipChart({ points }) {
       { id: "an-membership-readout" },
       active
         ? [
-            h("strong", { key: "d" }, shortDay(active.day)),
+            h("strong", { key: "d" }, dayLabel(active.day)),
             h("span", { key: "j", className: "an-readout-item an-joins" }, h("i", { className: "an-swatch", "aria-hidden": "true" }), `Joins ${formatExact(active.joins)}`),
             h("span", { key: "l", className: "an-readout-item an-leaves" }, h("i", { className: "an-swatch", "aria-hidden": "true" }), `Leaves ${formatExact(active.leaves)}`),
             h("span", { key: "n", className: "an-readout-item an-net" }, h("i", { className: "an-swatch", "aria-hidden": "true" }), `Net so far ${formatDelta(net[cursor.index], 0).text}`),

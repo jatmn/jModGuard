@@ -68,6 +68,24 @@ function buttonVariantColors(variant = "default", color) {
   };
 }
 
+const selectChevron = React.createElement(
+  "svg",
+  {
+    className: "select-chevron",
+    viewBox: "0 0 24 24",
+    width: 16,
+    height: 16,
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 2,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": "true",
+    focusable: "false",
+  },
+  React.createElement("path", { d: "M6 9l6 6l6-6" }),
+);
+
 const webuiTheme = {
   fontFamily: "var(--font-sans)",
   fontFamilyMonospace: "var(--font-mono)",
@@ -110,7 +128,7 @@ const webuiTheme = {
     },
     TextInput: { defaultProps: { size: "md" } },
     Textarea: { defaultProps: { size: "md" } },
-    NativeSelect: { defaultProps: { size: "md" } },
+    NativeSelect: { defaultProps: { size: "md", rightSection: selectChevron } },
     Checkbox: {
       defaultProps: { size: "md" },
       vars: () => ({

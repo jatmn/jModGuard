@@ -253,7 +253,7 @@ function ListField({ label, children }) {
   return h("div", { className: "field" }, h("label", null, label, children));
 }
 
-export function ListPageSize({ controls }) {
+function ListPageSize({ controls }) {
   return h(ListField, { label: "Rows per page" },
     h(NativeSelect, {
       size: "sm",
