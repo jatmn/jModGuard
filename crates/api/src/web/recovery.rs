@@ -151,8 +151,10 @@ async fn mutation(
     Ok(())
 }
 
-pub fn routes<S: Clone + Send + Sync + 'static>(state: Arc<RecoveryState>) -> Router<S> {
-    Router::new()
+pub(crate) fn routes_builder<S: Clone + Send + Sync + 'static>(
+    state: Arc<RecoveryState>,
+) -> super::RouteBuilder<S> {
+    super::RouteBuilder::new()
         .route(
             "/api/service-upgrade/recovery",
             get(|| async { Html(include_str!("recovery.html")) }),
@@ -161,6 +163,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(state: Arc<RecoveryState>) -> Ro
         .route("/api/service-upgrade/check", axum::routing::post(check))
         .route("/api/service-upgrade/cancel", axum::routing::post(cancel))
         .with_state(state)
+}
+
+pub fn routes<S: Clone + Send + Sync + 'static>(state: Arc<RecoveryState>) -> Router<S> {
+    routes_builder(state).into_router()
 }
 
 async fn status(State(state): State<Arc<RecoveryState>>, session: Session) -> Reply {

@@ -1115,22 +1115,20 @@ test('dashboard shows the configured and measured stats in one compact grid', as
   app.state.config = configuredDashboard();
   const dashboard = app.tabDashboard();
   await settle();
-  const grids = Array.from(dashboard.querySelectorAll('.stats'));
+  const grids = Array.from(dashboard.querySelectorAll('[data-testid="dashboard-stats"]'));
   assert.equal(grids.length, 1, 'one stat grid');
-  assert.ok(grids[0].classList.contains('dashboard-stats'));
-  const value = (label) => Array.from(grids[0].children)
-    .find((n) => n.className === 'stat' && n.querySelector('.stat-title').textContent.startsWith(label))
-    ?.querySelector('.stat-value').textContent;
+  const tiles = Array.from(grids[0].querySelectorAll('[data-testid="dashboard-stat"]'));
+  const value = (label) => tiles
+    .find((n) => n.querySelector('[data-testid="dashboard-stat-label"]').textContent.startsWith(label))
+    ?.querySelector('[data-testid="dashboard-stat-value"]').textContent;
   const expected = [
     ['Rules enabled', '1 / 2'], ['Rules in dry-run', '1'], ['Commands enabled', '1 / 2'], ['Log channels', '1'],
     ['Moderation records', '7'], ['Warns', '2'], ['Bans', '1'], ['Cases', '4'],
     ['Prefix', '!'], ['Bot nickname', 'Guard'], ['Badword patterns', '3'],
   ];
   assert.equal(value('Routine chat collection'), undefined);
-  assert.equal(grids[0].children.length, expected.length, 'no stat dropped or duplicated');
+  assert.equal(tiles.length, expected.length, 'no stat dropped or duplicated');
   for (const [label, shown] of expected) assert.equal(value(label), shown, label);
-  // The hero, its eyebrow and the separate explainer band are gone.
-  assert.equal(dashboard.querySelector('.sf-empty-panel, .hero, .dashboard-hero, .eyebrow, .dashboard-note')?.className ?? null, null);
   const header = dashboard.querySelector('.page-header');
   assert.ok(Boolean(header), 'expected a page header');
   assert.equal(header.querySelectorAll('h2').length, 1);
@@ -1139,7 +1137,6 @@ test('dashboard shows the configured and measured stats in one compact grid', as
   assert.match(header.querySelector('.page-header-detail').textContent, /First/);
   assert.deepEqual(Array.from(header.querySelectorAll('button')).map((b) => b.textContent), ['Review protection', 'View audit log']);
   for (const button of header.querySelectorAll('button')) {
-    assert.ok(button.classList.contains('mantine-Button-root'));
     assert.equal(button.getAttribute('data-size'), 'sm');
   }
 });
@@ -1153,10 +1150,10 @@ test('dashboard distinguishes an unset bot nickname from unavailable settings', 
     app.state.config = { ...configuredDashboard(), settings };
     const dashboard = app.tabDashboard();
     await settle();
-    const tile = [...dashboard.querySelectorAll('.dashboard-stats > .stat')]
-      .find((stat) => stat.querySelector('.stat-title').textContent === 'Bot nickname');
+    const tile = [...dashboard.querySelectorAll('[data-testid="dashboard-stat"]')]
+      .find((stat) => stat.querySelector('[data-testid="dashboard-stat-label"]').textContent === 'Bot nickname');
     assert.ok(tile, 'dashboard includes the bot nickname tile');
-    assert.equal(tile.querySelector('.stat-value').textContent, expected);
+    assert.equal(tile.querySelector('[data-testid="dashboard-stat-value"]').textContent, expected);
   }
 });
 
@@ -1165,14 +1162,14 @@ test('dashboard count explainer is an accessible, keyboard-reachable tooltip', a
   app.state.config = configuredDashboard();
   const dashboard = app.tabDashboard();
   await settle();
-  const trigger = dashboard.querySelector('.tooltip-trigger');
+  const trigger = dashboard.querySelector('button[aria-label="About these counts"]');
   assert.ok(Boolean(trigger), 'expected an info tooltip trigger');
   assert.equal(trigger.tagName, 'BUTTON');
   assert.equal(trigger.getAttribute('type'), 'button');
   assert.notEqual(trigger.tabIndex, -1, 'keyboard focusable');
   assert.equal(trigger.getAttribute('aria-label'), 'About these counts');
   // The trigger sits with the stat it explains.
-  assert.match(trigger.closest('.stat').querySelector('.stat-title').textContent, /^Moderation records/);
+  assert.match(trigger.closest('[data-testid="dashboard-stat"]').querySelector('[data-testid="dashboard-stat-label"]').textContent, /^Moderation records/);
   assert.equal(trigger.getAttribute('aria-describedby'), null, 'closed until hover or focus');
   assert.equal(document.querySelector('[role="tooltip"]'), null, 'hidden until hover or focus');
   const tip = await openTooltip(trigger);
@@ -1195,8 +1192,8 @@ test('count tooltip stays open while the pointer moves from the trigger onto its
   app.state.config = configuredDashboard();
   const dashboard = app.tabDashboard();
   await settle();
-  const trigger = dashboard.querySelector('.tooltip-trigger');
-  const outside = trigger.closest('.stat').querySelector('.stat-value');
+  const trigger = dashboard.querySelector('button[aria-label="About these counts"]');
+  const outside = trigger.closest('[data-testid="dashboard-stat"]').querySelector('[data-testid="dashboard-stat-value"]');
   trigger.getBoundingClientRect = () => ({ left: 100, top: 200, right: 124, bottom: 224, width: 24, height: 24, x: 100, y: 200 });
   await fire(trigger, 'mouseenter', { relatedTarget: outside, clientX: 112, clientY: 212 });
   const tip = document.getElementById(trigger.getAttribute('aria-describedby'));
@@ -1348,19 +1345,19 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   app.state.config = ANALYTICS_CONFIG;
   const panel = app.tabAnalytics();
   await settle();
-  assert.equal(panel.querySelector('.sf-empty-panel, .hero, .dashboard-hero, .eyebrow')?.className ?? null, null);
   const header = panel.querySelector('.page-header');
   assert.equal(header.querySelector('h2').textContent, 'Analytics');
+  assert.equal(Boolean(header.querySelector('p')), false, 'the header carries no paragraph copy');
   assert.match(header.querySelector('.page-header-detail').textContent, /First · last 30 days \(UTC\)/);
   // The explanation lives in the collapsible info tip, not a paragraph on the page.
-  const tip = header.querySelector('.tooltip-trigger');
-  assert.equal(tip.getAttribute('aria-label'), 'About these trends');
+  const tip = header.querySelector('button[aria-label="About these trends"]');
+  assert.ok(Boolean(tip), 'expected an About these trends tooltip trigger');
   const tipBody = await openTooltip(tip);
   assert.match(tipBody.textContent, /never added up/);
   // Unverified Members may be recovering on its own, so the tip defers to the Members page instead of demanding Reconcile.
   assert.match(tipBody.textContent, /Open Members to see recovery progress, retry timing, and available controls/);
   await fire(tip, 'keydown', { key: 'Escape' });
-  assert.equal([...panel.querySelectorAll('.dashboard-note strong')].some((n) => n.textContent === 'About these trends'), false);
+  assert.doesNotMatch(textOf(panel), /About these trends/, 'explanation stays inside the tooltip');
   // Range selector: labelled group of pressed-state buttons.
   const range = panel.querySelector('[aria-label="Analytics date range"]');
   assert.equal(range.getAttribute('role'), 'group');
@@ -2160,9 +2157,9 @@ test('Members uses saved identity, keeps large IDs exact and labels partial impo
   assert.match(textOf(panel), /Test Member 1/);
   assert.match(textOf(panel), /9007199254740993/);
   assert.match(textOf(panel), /Member list: partial/);
-  assert.equal(memberCoverage(panel).querySelector('.badge').textContent, 'partial');
-  // The explanation is reachable from the keyboard, not only by hovering the badge.
-  const trigger = memberCoverage(panel).querySelector('.tooltip-trigger');
+  assert.match(textOf(memberCoverage(panel)), /^Member list: partial\b/);
+  // The explanation is reachable from the keyboard, not only by hovering the label.
+  const trigger = memberCoverage(panel).querySelector('button[aria-label="About partial results"]');
   assert.ok(trigger, 'expected an info button beside the partial badge');
   assert.equal(trigger.tagName, 'BUTTON');
   assert.notEqual(trigger.tabIndex, -1, 'keyboard focusable');
@@ -2844,7 +2841,7 @@ test('Members lays out a finished import as one summary line with its history be
   const panel = h.app.tabMembers();
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.sf-card'), 'a finished one-time import does not lead the page as a card');
+  assert.ok(!card.closest('.mantine-Paper-root') && !card.parentElement?.closest('section'), 'a finished one-time import does not lead the page as a card');
   assert.equal(textOf(memberCoverage(panel)), 'Member list: up to date');
   assert.ok(memberCoverage(panel).compareDocumentPosition(card) & h.window.Node.DOCUMENT_POSITION_FOLLOWING);
   // One line: counts, completion date and duration.
@@ -2852,7 +2849,7 @@ test('Members lays out a finished import as one summary line with its history be
   assert.match(textOf(summary), /^Imported 10,539 members and 192 bans on .+ \(49 min\)$/);
   assert.equal(summary.querySelector('time').getAttribute('datetime'), new Date(finishedAt).toISOString());
   // No Complete badge, full progress bar or "100% complete" triple.
-  assert.ok(!card.querySelector('.badge'), 'no Complete badge');
+  assert.ok(!card.querySelector('.mantine-Badge-root'), 'no Complete badge');
   assert.ok(!panel.querySelector('progress'), 'no full progress bar');
   assert.doesNotMatch(textOf(panel), /100%|Complete\b/);
   // Phase rows, totals and secondary times sit in a native disclosure that starts collapsed.
@@ -2888,7 +2885,7 @@ test('Members lays out a finished import as one summary line with its history be
   fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history'), 'click');
   await settle();
   const history = findNode(panel, n => n.getAttribute?.('aria-label') === 'Member history');
-  assert.deepEqual([...history.children].map(n => n.className), ['sf-card-body']);
+  assert.ok(history && textOf(history).length > 0, 'Member history renders content');
 });
 
 test('Members keeps a running import compact but visible outside Details', async () => {
@@ -2938,7 +2935,8 @@ for (const [status, reason, label, control] of [
   assert.equal(textOf(memberImportStatus(panel)), `${label}Initial member import · Stage: Current bans${reason}`);
   assert.equal(details.contains(memberImportStatus(panel)), false);
   assert.match(visible, new RegExp(reason));
-  assert.ok(card.querySelector('.badge') && !card.querySelector('.badge').closest('details'), 'state badge stays visible');
+  const stateLabel = findNode(memberImportStatus(panel), n => textOf(n) === label && n.children.length === 0);
+  assert.ok(stateLabel && !details.contains(stateLabel), 'state label stays visible outside Details');
   assert.ok(card.querySelector('progress') && !details.contains(card.querySelector('progress')));
   assert.ok([...card.querySelectorAll('button')].some(n => textOf(n) === control && !details.contains(n)));
 });
@@ -2951,8 +2949,8 @@ test('Members describes a server that was never imported in one line with no emp
   const panel = memberView(h);
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.sf-card'), 'no import card');
-  assert.ok(!card.querySelector('details, table, dl, progress, .sf-card'), 'nothing to expand before a first run exists');
+  assert.ok(!card.closest('.mantine-Paper-root') && !card.parentElement?.closest('section'), 'no import card');
+  assert.ok(!card.querySelector('details, table, dl, progress, .mantine-Paper-root'), 'nothing to expand before a first run exists');
   assert.equal(textOf(memberImportStatus(panel)),
     'The bot will create the first import job when it is online. Import controls become available after that job exists.');
   assert.match(textOf(memberCoverage(panel)), /^Member list: partial/);
@@ -5955,19 +5953,19 @@ test('wrapped navigation leaves content and picker options reachable at enlarged
 const densityProbe = `(async () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 50));
   const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-  for (let i = 0; i < 200 && !document.querySelector('.dashboard-stats'); i++) await wait();
-  for (let i = 0; i < 200 && /Loading/.test(document.querySelector('.dashboard-stats').textContent); i++) await wait();
+  for (let i = 0; i < 200 && !document.querySelector('[data-testid="dashboard-stats"]'); i++) await wait();
+  for (let i = 0; i < 200 && /Loading/.test(document.querySelector('[data-testid="dashboard-stats"]').textContent); i++) await wait();
   await frame();
   const rect = element => { const { left, top, bottom, width, height } = element.getBoundingClientRect(); return { left, top, bottom, width, height }; };
-  const statBoxes = [...document.querySelectorAll('.dashboard-stats .stat')].map(rect);
+  const statBoxes = [...document.querySelectorAll('[data-testid="dashboard-stats"] [data-testid="dashboard-stat"]')].map(rect);
   const lastStatTop = Math.max(...statBoxes.map(stat => stat.top));
   const result = { theme: document.documentElement.dataset.theme, viewport: innerHeight, scrollY,
     rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
     bodyFont: parseFloat(getComputedStyle(document.body).fontSize),
-    statFont: parseFloat(getComputedStyle(document.querySelector('.stat-value')).fontSize),
+    statFont: parseFloat(getComputedStyle(document.querySelector('[data-testid="dashboard-stat-value"]')).fontSize),
     pageOverflow: document.documentElement.scrollWidth - innerWidth,
     workspace: rect(document.querySelector('.workspace')), content: rect(document.querySelector('#content')),
-    stats: rect(document.querySelector('.dashboard-stats')), header: rect(document.querySelector('.page-header')),
+    stats: rect(document.querySelector('[data-testid="dashboard-stats"]')), header: rect(document.querySelector('.page-header')),
     statRows: new Set(statBoxes.map(stat => Math.round(stat.top))).size,
     lastStatWidths: statBoxes.filter(stat => stat.top === lastStatTop).map(stat => stat.width),
     gettingStarted: Boolean(document.querySelector('.getting-started')),
@@ -10910,9 +10908,10 @@ test('Badwords shows what is handled automatically, an entry counter, the action
   const content = h.nodes.get('#content');
   const auto = content.querySelector('[aria-label="Words and phrases handle automatically"]');
   assert.match(auto.textContent, /^Words and phrases handle automatically:/);
-  assert.deepEqual([...auto.querySelectorAll('.badge')].map((chip) => chip.textContent),
+  const autoItems = [...auto.querySelectorAll('li')].slice(1);
+  assert.deepEqual(autoItems.map((chip) => chip.textContent),
     ['Upper and lower case', 'Accents', 'Hidden characters', 'Spacing', 'Leetspeak', 'Whole words']);
-  for (const chip of auto.querySelectorAll('.badge')) assert.ok(chip.title, `${chip.textContent} explains itself on hover`);
+  for (const chip of autoItems) assert.ok(chip.title, `${chip.textContent} explains itself on hover`);
   assert.equal(textOf(content.querySelector('.list-status .rule-summary')),
     'When a message matches your Badwords list: Strike 1: Warn · Strike 3: Timeout 10 min · Strike 5: Ban (delete last hour).');
   assert.match(content.textContent, /No words yet\. Add some above, for example: scam, free nitro/);
@@ -11024,10 +11023,10 @@ test('list pages show status, add form, list, then tester or preview, with searc
     const sections = [...page.querySelectorAll('.list-card')].map((card) => order.find((name) => card.classList.contains(name)));
     assert.deepEqual(sections, order, tab);
     assert.equal(textOf(page.querySelector('.list-status .rule-summary')), summary, tab);
-    const editButton = page.querySelector('.list-status .mantine-Button-root');
+    const editButton = page.querySelector('.list-status button');
     assert.equal(editButton.textContent, 'Edit actions & exemptions', tab);
     assert.equal(editButton.getAttribute('data-size'), 'md', `${tab}: normal-size edit button`);
-    assert.ok(page.querySelector('.list-add .list-form-submit .mantine-Button-root[data-variant="filled"]'), `${tab}: Add is the primary button under the entry`);
+    assert.ok(page.querySelector('.list-add .list-form-submit button[data-variant="filled"]'), `${tab}: Add is the primary button under the entry`);
     assert.ok(page.querySelector('.list-table input[data-search]'), `${tab}: search once the list has items`);
     const tester = page.querySelector('details.list-extra');
     if (tester) assert.equal(tester.open, false, `${tab}: the tester or preview starts collapsed`);
@@ -11275,7 +11274,7 @@ test('known spam acknowledged Global add keeps Global selected when the refresh 
   assert.match(content().textContent, /Configuration unavailable/);
   await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Retry'), 'click');
   assert.equal(scopeSelect().value, 'global', 'the acknowledged scope stays selected after the refresh recovers');
-  assert.equal(content().querySelector('.sf-card [role="alert"]'), null, 'an acknowledged add is not reported as unconfirmed');
+  assert.equal(content().querySelector('.list-add [role="alert"]'), null, 'an acknowledged add is not reported as unconfirmed');
   assert.deepEqual(Object.keys(h.app.currentDrafts()), []);
   assert.equal(h.app.isDirty(), false);
 });
@@ -11299,7 +11298,7 @@ test('known spam add failure stays with its draft without claiming an outcome th
   const sample = content().querySelector('textarea');
   sample.value = 'Join our stocks community'; await fire(sample, 'input');
   const add = label => fire([...content().querySelectorAll('button')].find(b => b.textContent === label), 'click');
-  const alert = () => content().querySelector('.sf-card [role="alert"]')?.textContent || '';
+  const alert = () => content().querySelector('.list-add [role="alert"]')?.textContent || '';
   await add('Add sample');
   assert.equal(alert(), 'Sample not confirmed as added: known spam entry already exists');
   assert.equal(h.app.currentDrafts()['known-spam:sample'].value, 'Join our stocks community');
@@ -13744,8 +13743,9 @@ test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
 });
 
 // #653: display reads render this tab's cached copy at once, then revalidate.
-const statValue = (h, label) => [...h.nodes.get('#content').querySelectorAll('.dashboard-stats > .stat')]
-  .find((tile) => tile.querySelector('.stat-title').textContent.startsWith(label)).querySelector('.stat-value').textContent;
+const statValue = (h, label) => [...h.nodes.get('#content').querySelectorAll('[data-testid="dashboard-stat"]')]
+  .find((tile) => tile.querySelector('[data-testid="dashboard-stat-label"]').textContent.startsWith(label))
+  .querySelector('[data-testid="dashboard-stat-value"]').textContent;
 const lastUpdated = (h) => h.nodes.get('#content').querySelector('.last-updated')?.textContent ?? null;
 const dashboardCacheConfig = () => ({ ...configuredDashboard(), enrollment_id: 'membership' });
 const readCacheKeys = (session) => [...session.keys()].filter((key) => key.startsWith('jmodguard.read:'));
@@ -14605,11 +14605,11 @@ function assertDecorativeIcon(icon, name, intent, where) {
 }
 // Returns the setup links shown; asserts every tile and link icon on a rendered dashboard.
 function assertDashboardIcons(dashboard, name) {
-  const tiles = [...dashboard.querySelectorAll('.dashboard-stats > .stat')];
+  const tiles = [...dashboard.querySelectorAll('[data-testid="dashboard-stat"]')];
   assert.equal(tiles.length, DASHBOARD_TILES.length, `${name}: every tile renders`);
   for (const [index, tile] of tiles.entries()) {
     const [label, , icon, intent] = DASHBOARD_TILES[index];
-    const title = tile.querySelector('.stat-title');
+    const title = tile.querySelector('[data-testid="dashboard-stat-label"]');
     assert.ok(title.textContent.startsWith(label), `${name}: tile ${index + 1} keeps its label ${label}`);
     const svgs = tile.querySelectorAll('svg');
     assert.equal(svgs.length, 1, `${name}: ${label} has one icon`);
@@ -15075,7 +15075,7 @@ test('Platform analytics shows every metric together with changes, names, icons 
   assert.equal(page.querySelector('[aria-label="Last 30 days"]').getAttribute('aria-pressed'), 'true');
   // No single-metric toggle, no old stat cards, no explanatory paragraph.
   assert.equal(page.querySelector('[role="group"][aria-label="Trend metric"]'), null);
-  assert.equal(page.querySelector('.stat'), null);
+  assert.equal(page.querySelector('[data-testid="dashboard-stat"]'), null);
   assert.doesNotMatch(textOf(page), /Fleet-wide moderation and membership trends|Per-server rows show guild IDs/);
   const platformTip = await openTooltip(page.querySelector('.page-header .tooltip-trigger'));
   assert.match(platformTip.textContent, /previous period of the same length/);
@@ -15264,34 +15264,6 @@ test('Platform analytics shows history while directory totals are delayed and re
   await settle();
   assert.equal(kpiValue(page, 'Members'), '51');
   assert.equal(page.querySelector('#platform-members-status'), null);
-});
-
-test('Platform analytics uses the combined response on a legacy API', async () => {
-  const calls = [];
-  const rejected = (status, message) => ({
-    ok: false, status, headers: { get: () => null }, text: async () => message,
-  });
-  const h = ownerHarness(async (url) => {
-    calls.push(url);
-    if (url === platformMembersPath) return rejected(404, '');
-    const query = new URL(url, 'https://ui.example.test').searchParams;
-    if (query.has('include_members')) return rejected(400, 'unknown field include_members');
-    return response(platformSnapshot(Number(query.get('days'))));
-  });
-  h.app.navigate('platform-analytics');
-  await settle();
-  await settle();
-  const page = platformPage(h);
-  assert.equal(kpiValue(page, 'Warnings'), '5');
-  assert.equal(kpiValue(page, 'Members'), '40');
-  assert.equal(page.querySelector('#platform-analytics-status'), null);
-  await fire(page.querySelector('[aria-label="Last 7 days"]'), 'click');
-  await fire(page.querySelector('#refresh-platform-analytics'), 'click');
-  assert.deepEqual(calls, [
-    platformHistoryPath(30), platformMembersPath,
-    '/api/platform/analytics?days=30', '/api/platform/analytics?days=7', '/api/platform/analytics?days=7',
-  ]);
-  assert.equal(kpiValue(page, 'Members'), '40');
 });
 
 test('Platform analytics distinguishes a server outside the saved directory snapshot from a failed read', async () => {

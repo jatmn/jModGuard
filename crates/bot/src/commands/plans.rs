@@ -555,11 +555,13 @@ async fn run_step(
                     );
                     let result = match crate::discord::race_discord_call(
                         &env.app.activation,
-                        env.guild_id.ban_with_reason(
+                        crate::discord::ban_with_reason(
                             &env.ctx.http,
+                            env.guild_id,
                             target,
                             *delete_days,
                             &discord_reason,
+                            pending_ban.token(),
                         ),
                     )
                     .await
@@ -572,29 +574,18 @@ async fn run_step(
                         }
                         crate::discord::DiscordCall::Finished(result) => result,
                     };
-                    if matches!(
-                        crate::cases::classify_discord(result.as_ref().err()),
-                        crate::db::guild_data::CaseOutcome::Failed
-                    ) {
+                    let outcome =
+                        crate::cases::classify_discord(result.as_ref().err().map(Box::as_ref));
+                    if matches!(outcome, crate::db::guild_data::CaseOutcome::Failed) {
                         env.app.release_gateway_case_suppression(suppression);
                     }
                     if !env.app.activation.may_record() {
                         anyhow::bail!("writer lease is not held");
                     }
                     if let Some(attempt) = attempted {
-                        attempt
-                            .finish(
-                                env.app,
-                                crate::cases::classify_discord(result.as_ref().err()),
-                            )
-                            .await;
+                        attempt.finish(env.app, outcome.clone()).await;
                     }
-                    pending_ban
-                        .finish(
-                            env.app,
-                            crate::cases::classify_discord(result.as_ref().err()),
-                        )
-                        .await;
+                    pending_ban.finish(env.app, outcome).await;
                     if !env.app.activation.may_record() {
                         anyhow::bail!("writer lease is not held");
                     }

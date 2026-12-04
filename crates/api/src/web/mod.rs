@@ -2061,49 +2061,66 @@ pub fn router(app: Arc<ApiState>) -> Router {
     router_with_store(app, store)
 }
 
-fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
-    // Secure cookies when the public URL is HTTPS (deploy behind TLS).
-    let secure = app
-        .cfg
-        .web
-        .base_url
-        .to_ascii_lowercase()
-        .starts_with("https://");
-    // Parse CORS origins first. SameSite=None must track *successfully parsed*
-    // origins — a typo'd list must not enable cross-site cookies without CORS.
-    use axum::http::HeaderValue;
-    let cors_origins: Vec<HeaderValue> = app
-        .cfg
-        .web
-        .cors_origins
-        .iter()
-        .filter_map(|o| {
-            let origin = o.trim();
-            if origin == "*" {
-                tracing::warn!("ignoring wildcard web.cors_origins entry; credentialed CORS requires explicit origins");
-                None
-            } else {
-                HeaderValue::from_str(origin).ok()
-            }
-        })
-        .collect();
-    if !app.cfg.web.cors_origins.is_empty() && cors_origins.is_empty() {
-        tracing::warn!(
-            "web.cors_origins is set but none parsed as valid Origin headers — \
-             CORS disabled; session cookies stay SameSite=Lax"
-        );
-    }
-    let cross_origin = !cors_origins.is_empty();
-    let same_site = session_same_site(cross_origin, secure);
-    let session_layer = SessionManagerLayer::new(resources::CountedStore(session_store))
-        .with_name(SESSION_COOKIE_NAME)
-        .with_secure(secure)
-        .with_same_site(same_site)
-        .with_expiry(Expiry::OnInactivity(CookieDuration::seconds(
-            SESSION_INACTIVITY_SECS,
-        )));
+/// Thin `Router` wrapper that records every registered path under `#[cfg(test)]`
+/// so route-inventory tests inspect the live builder instead of parsing source.
+pub(crate) struct RouteBuilder<S> {
+    router: Router<S>,
+    #[cfg(test)]
+    paths: Vec<&'static str>,
+}
 
-    let sessioned = Router::new();
+impl<S: Clone + Send + Sync + 'static> RouteBuilder<S> {
+    pub(crate) fn new() -> Self {
+        Self {
+            router: Router::new(),
+            #[cfg(test)]
+            paths: Vec::new(),
+        }
+    }
+
+    pub(crate) fn route(
+        mut self,
+        path: &'static str,
+        method_router: axum::routing::MethodRouter<S>,
+    ) -> Self {
+        #[cfg(test)]
+        self.paths.push(path);
+        self.router = self.router.route(path, method_router);
+        self
+    }
+
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        #[cfg(test)]
+        self.paths.extend(other.paths);
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    pub(crate) fn with_state<S2>(self, state: S) -> RouteBuilder<S2> {
+        RouteBuilder {
+            router: self.router.with_state(state),
+            #[cfg(test)]
+            paths: self.paths,
+        }
+    }
+
+    pub(crate) fn into_router(self) -> Router<S> {
+        self.router
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_paths(self) -> Vec<&'static str> {
+        self.paths
+    }
+}
+
+#[cfg(test)]
+fn registered_sessioned_routes(app: &Arc<ApiState>) -> Vec<&'static str> {
+    sessioned_route_builder(app).into_paths()
+}
+
+fn sessioned_route_builder(app: &Arc<ApiState>) -> RouteBuilder<Arc<ApiState>> {
+    let sessioned = RouteBuilder::new();
     #[cfg(feature = "embed-ui")]
     let sessioned = sessioned
         .route("/", get(index))
@@ -2113,7 +2130,7 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
         .route("/administration.js", get(administration_js))
         .route("/webui-runtime.js", get(webui_runtime))
         .route("/style.css", get(style_css));
-    let sessioned = sessioned
+    sessioned
         .route("/login", get(login))
         .route("/logout", axum::routing::post(logout))
         .route("/oauth/callback", get(callback))
@@ -2433,16 +2450,65 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
             "/api/owner/deletions/{request_id}/retry",
             axum::routing::post(deletions::owner_retry),
         )
-        .merge(recovery::routes(Arc::new(recovery::RecoveryState {
-            cfg: Arc::clone(&app.cfg),
-            oauth: Arc::clone(&app.oauth),
-            control: recovery_control(&app),
-            apply_enabled: std::env::var("JMODGUARD_UPDATE_APPLY_ENABLED").as_deref() == Ok("1"),
-            now: recovery::current_timestamp,
-            api: Some(Arc::clone(&app)),
-            writer: None,
-            launcher: recovery::launcher_link(&app.cfg),
-        })))
+        .merge(recovery::routes_builder(Arc::new(
+            recovery::RecoveryState {
+                cfg: Arc::clone(&app.cfg),
+                oauth: Arc::clone(&app.oauth),
+                control: recovery_control(app),
+                apply_enabled: std::env::var("JMODGUARD_UPDATE_APPLY_ENABLED").as_deref()
+                    == Ok("1"),
+                now: recovery::current_timestamp,
+                api: Some(Arc::clone(app)),
+                writer: None,
+                launcher: recovery::launcher_link(&app.cfg),
+            },
+        )))
+}
+
+fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
+    // Secure cookies when the public URL is HTTPS (deploy behind TLS).
+    let secure = app
+        .cfg
+        .web
+        .base_url
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    // Parse CORS origins first. SameSite=None must track *successfully parsed*
+    // origins — a typo'd list must not enable cross-site cookies without CORS.
+    use axum::http::HeaderValue;
+    let cors_origins: Vec<HeaderValue> = app
+        .cfg
+        .web
+        .cors_origins
+        .iter()
+        .filter_map(|o| {
+            let origin = o.trim();
+            if origin == "*" {
+                tracing::warn!("ignoring wildcard web.cors_origins entry; credentialed CORS requires explicit origins");
+                None
+            } else {
+                HeaderValue::from_str(origin).ok()
+            }
+        })
+        .collect();
+    if !app.cfg.web.cors_origins.is_empty() && cors_origins.is_empty() {
+        tracing::warn!(
+            "web.cors_origins is set but none parsed as valid Origin headers — \
+             CORS disabled; session cookies stay SameSite=Lax"
+        );
+    }
+    let cross_origin = !cors_origins.is_empty();
+    let same_site = session_same_site(cross_origin, secure);
+    let session_layer = SessionManagerLayer::new(resources::CountedStore(session_store))
+        .with_name(SESSION_COOKIE_NAME)
+        .with_secure(secure)
+        .with_same_site(same_site)
+        .with_expiry(Expiry::OnInactivity(CookieDuration::seconds(
+            SESSION_INACTIVITY_SECS,
+        )));
+
+    let sessioned = sessioned_route_builder(&app)
+        .into_router()
         .layer(axum::middleware::from_fn(save::middleware))
         .layer(session_layer)
         .layer(axum::middleware::from_fn_with_state(

@@ -279,9 +279,18 @@ pub async fn begin_ban_attempt(app: &BotState, guild_id: u64, user_id: u64) -> P
     }
 }
 
+/// Compile-time witness proving [`begin_ban_attempt`] reserved (or attempted to
+/// reserve) the durable ban-in-progress marker before a Discord ban call.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BanAttemptToken(());
+
 impl PendingBan {
     pub(crate) fn operation_id(&self) -> &str {
         &self.operation_id
+    }
+
+    pub(crate) fn token(&self) -> BanAttemptToken {
+        BanAttemptToken(())
     }
 }
 
@@ -1341,28 +1350,24 @@ mod tests {
         assert_eq!(timed_out, MarkerSave::MaybeLate);
     }
 
-    #[test]
-    fn each_ban_path_uses_the_shared_marker_helper() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in [
-            "src/automod.rs",
-            "src/spam_actions.rs",
-            "src/commands/behaviors.rs",
-            "src/commands/plans.rs",
-        ] {
-            let source = std::fs::read_to_string(root.join(rel)).unwrap();
-            assert!(
-                source.contains("member_directory::begin_ban_attempt"),
-                "{rel} must ban through the shared marker helper"
-            );
-            assert!(
-                !source.contains("deferred until retention marker"),
-                "{rel} must not skip the Discord ban when the marker save fails"
-            );
-        }
-        let helper = include_str!("member_directory.rs");
-        assert!(helper.contains("reserve_ban_marker(save)"));
-        assert!(helper.contains("BAN_MARKER_SAVE_DEADLINE"));
+    #[tokio::test(start_paused = true)]
+    async fn ban_marker_reservation_times_out_at_deadline_and_never_blocks_ban() {
+        let mut save = Box::pin(reserve_ban_marker(
+            std::future::pending::<anyhow::Result<()>>(),
+        ));
+        let poll_before = tokio::time::timeout(
+            BAN_MARKER_SAVE_DEADLINE.saturating_sub(Duration::from_millis(1)),
+            &mut save,
+        )
+        .await;
+        assert!(
+            poll_before.is_err(),
+            "reservation must keep waiting until BAN_MARKER_SAVE_DEADLINE"
+        );
+        let outcome = tokio::time::timeout(Duration::from_millis(5), &mut save)
+            .await
+            .expect("reservation must finish once BAN_MARKER_SAVE_DEADLINE elapses");
+        assert_eq!(outcome, MarkerSave::MaybeLate);
     }
 
     #[tokio::test]

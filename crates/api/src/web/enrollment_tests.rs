@@ -6837,16 +6837,13 @@ async fn owner_routes_reject_a_discord_administrator() {
         "/api/service-upgrade",
         "/api/preview",
     ];
-    let registered: std::collections::BTreeSet<_> =
-        [include_str!("mod.rs"), include_str!("recovery.rs")]
-            .into_iter()
-            .flat_map(|source| source.split(".route(").skip(1))
-            .filter_map(|route| route.split('"').nth(1))
-            .filter(|path| {
-                owner_prefixes.iter().any(|prefix| path.starts_with(prefix))
-                    && *path != "/api/service-upgrade/recovery"
-            })
-            .collect();
+    let registered: std::collections::BTreeSet<_> = registered_sessioned_routes(&f.app)
+        .into_iter()
+        .filter(|path| {
+            owner_prefixes.iter().any(|prefix| path.starts_with(prefix))
+                && *path != "/api/service-upgrade/recovery"
+        })
+        .collect();
     let tested: std::collections::BTreeSet<_> = routes
         .into_iter()
         .map(|(_, route, _)| route)

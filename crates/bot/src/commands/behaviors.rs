@@ -227,11 +227,6 @@ pub(super) async fn run_with_userinfo_identity(
             let target = resolve_target(env, target).await?;
             let reason = jmodguard::ban_reason::without_tag(&reason).to_owned();
             let target_user = user_lookup(env, target).await?;
-            let member = env
-                .ctx
-                .cache
-                .guild(env.guild_id)
-                .and_then(|g| g.members.get(&target).cloned());
             refuse_bot_target(env, target)?;
             // Refuse before taking the shared ban slot, so a refused command
             // never blocks an authorized ban of the same member meanwhile.
@@ -387,31 +382,26 @@ pub(super) async fn run_with_userinfo_identity(
                         target.get(),
                         Some(&operation_id),
                     );
-                    let raced = if let Some(m) = member {
-                        crate::discord::race_discord_call(
-                            &env.app.activation,
-                            m.ban_with_reason(&env.ctx.http, *delete_days, &discord_reason),
-                        )
-                        .await
-                    } else {
-                        crate::discord::race_discord_call(
-                            &env.app.activation,
-                            env.guild_id.ban_with_reason(
-                                &env.ctx.http,
-                                target,
-                                *delete_days,
-                                &discord_reason,
-                            ),
-                        )
-                        .await
-                    };
+                    let raced = crate::discord::race_discord_call(
+                        &env.app.activation,
+                        crate::discord::ban_with_reason(
+                            &env.ctx.http,
+                            env.guild_id,
+                            target,
+                            *delete_days,
+                            &discord_reason,
+                            pending_ban.token(),
+                        ),
+                    )
+                    .await;
                     let crate::discord::DiscordCall::Finished(discord) = raced else {
                         pending_ban
                             .finish(env.app, crate::db::guild_data::CaseOutcome::Uncertain)
                             .await;
                         return Err(anyhow!("ban outcome is uncertain; verify it in Discord"));
                     };
-                    let outcome = crate::cases::classify_discord(discord.as_ref().err());
+                    let outcome =
+                        crate::cases::classify_discord(discord.as_ref().err().map(Box::as_ref));
                     if matches!(outcome, crate::db::guild_data::CaseOutcome::Failed) {
                         env.app.release_gateway_case_suppression(suppression);
                     }
