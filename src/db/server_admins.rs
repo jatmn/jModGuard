@@ -1102,7 +1102,7 @@ async fn dashboard_access_snapshot(
                         (SELECT json_group_array(json_object(
                              'guild_id', candidate.value,
                              'enrollment_id', e.id,
-                             'member_count', CASE WHEN e.id IS NOT NULL THEN j.member_count END,
+                             'member_count', CASE WHEN e.id IS NOT NULL AND j.recorded_at_ns >= e.joined_at_ns THEN j.member_count END,
                              'grandfathered', {GRANDFATHERED_DASHBOARD},
                              'delegate', ({LIVE_DELEGATE}),
                              'reservation', CASE WHEN g.disabled=0 AND

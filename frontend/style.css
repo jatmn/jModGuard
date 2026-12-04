@@ -1241,6 +1241,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .sf-enrollment-meta-item { display: inline-flex; align-items: center; gap: .25rem; }
 .sf-enrollment-sep { color: var(--muted); }
 .sf-enrollment-detail { overflow-wrap: anywhere; }
+.sf-enrollment-detail.err { color: var(--bad); }
 .sf-enrollment-actions { margin-inline-start: auto; }
 .sf-enrollment-state { align-items: flex-start; gap: .5rem; }
 .sf-enrollment-state-head { display: flex; align-items: center; gap: .5rem; }

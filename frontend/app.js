@@ -1137,20 +1137,22 @@ const MANAGED_SERVER_ROLES = {
   manage_server: "Manage Server",
 };
 
-const MANAGED_SERVER_ACTIONABLE_RANK = {
-  approved: 0,
-  not_enrolled: 1,
-  bot_not_invited: 2,
-  pending: 3,
-  set_up: 4,
-};
-
 const MANAGED_SERVER_STATUS_RANK = {
   set_up: 0,
   pending: 1,
   not_enrolled: 2,
   bot_not_invited: 3,
 };
+
+function managedServerActionableRank(entry) {
+  if (entry.canInstall || entry.canFinish) return 0;
+  if (entry.canRequest) return entry.status === "not_enrolled" ? 1 : 2;
+  if (entry.canRemove) return 3;
+  if (entry.status === "pending") return 4;
+  if (entry.status === "not_enrolled") return 5;
+  if (entry.status === "bot_not_invited") return 6;
+  return 7;
+}
 
 function managedServerRoleLabel(role) {
   return role && Object.hasOwn(MANAGED_SERVER_ROLES, role) ? MANAGED_SERVER_ROLES[role] : null;
@@ -1182,11 +1184,7 @@ function sortManagedServerEntries(entries, sort) {
       if (a.memberCount === null && b.memberCount !== null) return 1;
       return compareManagedServerName(a, b);
     }
-    const keyA = a.approved ? "approved" : a.status;
-    const keyB = b.approved ? "approved" : b.status;
-    const rankA = MANAGED_SERVER_ACTIONABLE_RANK[keyA] ?? 99;
-    const rankB = MANAGED_SERVER_ACTIONABLE_RANK[keyB] ?? 99;
-    return rankA - rankB || compareManagedServerName(a, b);
+    return managedServerActionableRank(a) - managedServerActionableRank(b) || compareManagedServerName(a, b);
   });
   return ranked;
 }
@@ -1215,6 +1213,7 @@ function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("actionable");
+  const searchInputRef = useRef(null);
   const grant = result.data?.grant;
   const application = result.data?.admin_request;
   const requests = result.data?.requests || [];
@@ -1257,6 +1256,10 @@ function TabServerEnrollment() {
       ended: "Membership changed. Request approval again.",
       denied: "Enrollment denied",
     }[request?.status];
+    const canRequest = !result.error && maySubmit && Boolean(guild.can_request);
+    const canInstall = !result.error && approved && Boolean(request.needs_install);
+    const canFinish = !result.error && approved && !request.needs_install;
+    const canRemove = !result.error && Boolean(guild.removal);
     return {
       guild,
       request,
@@ -1265,6 +1268,10 @@ function TabServerEnrollment() {
       detail,
       role: managedServerRoleLabel(guild.role),
       memberCount: managedServerMemberCount(guild.member_count),
+      canRequest,
+      canInstall,
+      canFinish,
+      canRemove,
     };
   });
   const hasMemberCounts = entries.some((entry) => entry.memberCount !== null);
@@ -1385,6 +1392,7 @@ function TabServerEnrollment() {
           "div",
           { className: "sf-enrollment-toolbar", "data-no-draft": true },
           h(TextInput, noAutofill({
+            ref: searchInputRef,
             size: "sm",
             type: "search",
             className: "sf-enrollment-search",
@@ -1422,14 +1430,22 @@ function TabServerEnrollment() {
               h("p", null, `No servers match “${query.trim()}”.`),
               h(
                 Button,
-                { type: "button", variant: "default", size: "sm", onClick: () => setQuery("") },
+                {
+                  type: "button",
+                  variant: "default",
+                  size: "sm",
+                  onClick: () => {
+                    setQuery("");
+                    searchInputRef.current?.focus();
+                  },
+                },
                 "Clear search",
               ),
             )
           : h(
               "ul",
               { className: "sf-list sf-enrollment-list" },
-              ...visible.map(({ guild, request, approved, status, detail, role, memberCount }) => {
+              ...visible.map(({ guild, request, approved, status, detail, role, memberCount, canRequest, canInstall, canFinish, canRemove }) => {
                 const statusTone = approved ? "badge-info" : (MANAGED_SERVER_STATUS_TONE[status] || "");
                 const metaItems = [];
                 if (role) {
@@ -1466,57 +1482,55 @@ function TabServerEnrollment() {
                   metaNodes.push(item);
                 });
                 const actions = [];
-                if (!result.error) {
-                  if (maySubmit && guild.can_request) {
-                    actions.push(
-                      h(ActionButton, {
-                        key: "request",
-                        variant: "filled",
-                        size: "sm",
-                        onClick: () => requestEnrollment(guild.id),
-                      }, "Request enrollment"),
-                    );
-                  }
-                  if (approved && request.needs_install) {
-                    actions.push(
-                      h(ActionButton, {
-                        key: "install",
-                        variant: "filled",
-                        size: "sm",
-                        onClick: async () => {
-                          const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
-                            request_id: request.request_id,
-                          });
-                          window.location.assign(install_url);
-                        },
-                      }, "Invite bot"),
-                    );
-                  }
-                  if (approved && !request.needs_install) {
-                    actions.push(
-                      h(ActionButton, {
-                        key: "finish",
-                        variant: "filled",
-                        size: "sm",
-                        onClick: async () => {
-                          await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
-                          await refresh();
-                          toast("Server enrolled.", "success");
-                        },
-                      }, "Finish enrollment"),
-                    );
-                  }
-                  if (guild.removal) {
-                    actions.push(
-                      h(ActionButton, {
-                        key: "remove",
-                        variant: "outline",
-                        color: "red",
-                        size: "sm",
-                        onClick: () => removeEnrollment(guild),
-                      }, "Remove from system"),
-                    );
-                  }
+                if (canRequest) {
+                  actions.push(
+                    h(ActionButton, {
+                      key: "request",
+                      variant: "filled",
+                      size: "sm",
+                      onClick: () => requestEnrollment(guild.id),
+                    }, "Request enrollment"),
+                  );
+                }
+                if (canInstall) {
+                  actions.push(
+                    h(ActionButton, {
+                      key: "install",
+                      variant: "filled",
+                      size: "sm",
+                      onClick: async () => {
+                        const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
+                          request_id: request.request_id,
+                        });
+                        window.location.assign(install_url);
+                      },
+                    }, "Invite bot"),
+                  );
+                }
+                if (canFinish) {
+                  actions.push(
+                    h(ActionButton, {
+                      key: "finish",
+                      variant: "filled",
+                      size: "sm",
+                      onClick: async () => {
+                        await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
+                        await refresh();
+                        toast("Server enrolled.", "success");
+                      },
+                    }, "Finish enrollment"),
+                  );
+                }
+                if (canRemove) {
+                  actions.push(
+                    h(ActionButton, {
+                      key: "remove",
+                      variant: "outline",
+                      color: "red",
+                      size: "sm",
+                      onClick: () => removeEnrollment(guild),
+                    }, "Remove from system"),
+                  );
                 }
                 return h(
                   "li",

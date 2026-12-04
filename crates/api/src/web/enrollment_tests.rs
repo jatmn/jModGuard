@@ -10934,7 +10934,20 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
         owner: false,
         permissions: Some(oauth::PermissionsField::Number(1 << 5)),
     };
-    let guilds = vec![owner_guild, admin_guild, manage_guild, departed_guild];
+    let rejoined_guild = oauth::DiscordGuild {
+        id: "50".into(),
+        name: "Rejoined guild".into(),
+        icon: None,
+        owner: false,
+        permissions: Some(oauth::PermissionsField::Number(1 << 5)),
+    };
+    let guilds = vec![
+        owner_guild,
+        admin_guild,
+        manage_guild,
+        departed_guild,
+        rejoined_guild,
+    ];
     *f.discord.guilds.lock().unwrap() = guilds.clone();
     tests::seed_auth_caches(app, 42, guilds);
 
@@ -10957,12 +10970,17 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
     db::record_guild_join_info(&app.db, 40, "Departed guild", None, Some(99), 5_000)
         .await
         .unwrap();
+    // Rejoined active guild whose stored join info predates the current join -> member_count is null.
+    db::record_guild_join_info(&app.db, 50, "Rejoined guild", None, Some(77), 500)
+        .await
+        .unwrap();
+    db::enroll_guild(&app.db, 50, 1_000).await.unwrap();
 
     let (status, profile) =
         owner_router_request(&f, "POST", "/api/server-enrollments", "", &f.cookie).await;
     assert_eq!(status, StatusCode::OK, "{profile}");
     let rows = profile["managed_servers"].as_array().unwrap();
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
 
     assert_eq!(rows[0]["id"], "10");
     assert_eq!(rows[0]["role"], "owner");
@@ -10979,6 +10997,10 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
     assert_eq!(rows[3]["id"], "40");
     assert_eq!(rows[3]["role"], "manage_server");
     assert!(rows[3]["member_count"].is_null());
+
+    assert_eq!(rows[4]["id"], "50");
+    assert_eq!(rows[4]["role"], "manage_server");
+    assert!(rows[4]["member_count"].is_null());
 }
 
 #[tokio::test]

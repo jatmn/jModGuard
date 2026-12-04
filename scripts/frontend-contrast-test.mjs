@@ -1261,11 +1261,13 @@ test("every static class token in frontend markup has a CSS rule", () => {
 test("Your servers enrollment rows and notices keep WCAG contrast in both themes", () => {
   assert.equal(declaration(rule(".sf-enrollment-name"), "color"), "var(--text)");
   assert.equal(declaration(rule(".sf-enrollment-meta"), "color"), "var(--muted)");
+  assert.equal(declaration(rule(".sf-enrollment-detail.err"), "color"), "var(--bad)");
   assert.equal(declaration(rule(".sf-enrollment-filtered-empty"), "background"), "var(--panel2)");
   for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
     const colors = tokens(selector);
     assert.ok(contrast(colors["--muted"], colors["--panel"]) >= 4.5, `${theme} enrollment metadata on --panel`);
     assert.ok(contrast(colors["--muted"], colors["--panel2"]) >= 4.5, `${theme} enrollment metadata on --panel2`);
+    assert.ok(contrast(colors["--bad"], colors["--panel"]) >= 4.5, `${theme} denied detail text on --panel`);
     assert.ok(contrast(colors["--bad"], colors["--panel2"]) >= 4.5, `${theme} denied detail text on --panel2`);
   }
 });

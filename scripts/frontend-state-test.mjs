@@ -15940,13 +15940,13 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
   const rows = () => [...content.querySelectorAll('.sf-enrollment-row')];
   const rowNames = () => rows().map((item) => item.querySelector('.sf-enrollment-name').textContent);
 
-  // Default sort: actionable first (approved -> not_enrolled -> bot_not_invited -> pending -> set_up).
+  // Default sort: actionable rows first (approved -> requestable not_enrolled -> requestable bot_not_invited -> removable set_up -> non-actionable pending).
   assert.deepEqual(rowNames(), [
     'Delta Approved',
     'Alpha Unenrolled',
     'Charlie Uninvited',
-    'Bravo Pending',
     'Zulu Active',
+    'Bravo Pending',
   ]);
 
   // Rich metadata: status badges, Discord roles, member counts (omitted when null), and larger icons.
@@ -16014,6 +16014,41 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
   assert.match(filteredEmpty.textContent, /No servers match/);
   await fire([...filteredEmpty.querySelectorAll('button')].find((btn) => btn.textContent === 'Clear search'), 'click');
   assert.equal(rows().length, 5);
+  assert.equal(h.document.activeElement, search, 'Clear search returns keyboard focus to the search input');
+});
+
+test('Your servers default sort puts rows with available actions ahead of unrequestable servers during a pending reservation', async () => {
+  const servers = [
+    { id: '10', name: 'Alpha Unenrolled', status: 'not_enrolled', role: 'owner', can_request: true },
+    { id: '20', name: 'Bravo Uninvited', status: 'bot_not_invited', role: 'administrator', can_request: true },
+    { id: '30', name: 'Charlie Pending', status: 'pending', role: 'owner', can_request: false },
+    { id: '40', name: 'Zulu Removable', status: 'set_up', role: 'owner', can_request: false, removal: { enrollment_id: 'e40', request_id: 'r40' } },
+    { id: '50', name: 'Omega Active', status: 'set_up', role: 'manage_server', can_request: false },
+  ];
+  const h = harness(async (url) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
+    });
+    if (url === '/api/server-enrollments') return response({
+      grant: null,
+      managed_servers: servers,
+      requests: [{ guild_id: '30', request_id: 'req-30', status: 'pending' }],
+    });
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  const rows = [...content.querySelectorAll('.sf-enrollment-row')];
+  assert.deepEqual(
+    rows.map((item) => item.querySelector('.sf-enrollment-name').textContent),
+    ['Zulu Removable', 'Charlie Pending', 'Alpha Unenrolled', 'Bravo Uninvited', 'Omega Active'],
+  );
+  // Only Zulu Removable has an action button because the pending reservation blocks requesting without a grant.
+  assert.deepEqual(
+    rows.map((item) => [...item.querySelectorAll('button')].map((btn) => btn.textContent)),
+    [['Remove from system'], [], [], [], []],
+  );
 });
 
 test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {
