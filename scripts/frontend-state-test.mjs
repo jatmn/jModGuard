@@ -1123,7 +1123,10 @@ test('dashboard shows the configured and measured stats in one compact grid', as
   assert.equal(Boolean(header.querySelector('p')), false, 'the header carries no paragraph copy');
   assert.match(header.querySelector('.page-header-detail').textContent, /First/);
   assert.deepEqual(Array.from(header.querySelectorAll('button')).map((b) => b.textContent), ['Review protection', 'View audit log']);
-  for (const button of header.querySelectorAll('button')) assert.match(button.className, /\bbtn-sm\b/);
+  for (const button of header.querySelectorAll('button')) {
+    assert.ok(button.classList.contains('mantine-Button-root'));
+    assert.equal(button.getAttribute('data-size'), 'sm');
+  }
 });
 
 test('dashboard distinguishes an unset bot nickname from unavailable settings', async () => {
@@ -5463,8 +5466,8 @@ const densityProbe = `(async () => {
     tabs: Math.min(...[...document.querySelectorAll('#hub-nav button, #tabs button')].map(button => rect(button).height)) };
   const probes = document.createElement('div');
   probes.style.cssText = 'position:absolute;top:0;left:0;visibility:hidden';
-  probes.innerHTML = '<button class="btn">B</button><button class="btn btn-sm">B</button><button class="btn btn-xs">B</button>' +
-    '<button class="btn btn-sm btn-square btn-icon">B</button><input class="input"><select class="select"><option>x</option></select>' +
+  probes.innerHTML = '<button class="mantine-Button-root" data-size="md">B</button><button class="mantine-Button-root" data-size="sm">B</button><button class="mantine-Button-root" data-size="xs">B</button>' +
+    '<button class="mantine-ActionIcon-root" data-size="sm">B</button><input class="input"><select class="select"><option>x</option></select>' +
     '<input type="checkbox" class="checkbox">';
   document.body.append(probes);
   await frame();
@@ -10446,9 +10449,10 @@ test('list pages show status, add form, list, then tester or preview, with searc
     const sections = [...page.querySelectorAll('.list-card')].map((card) => order.find((name) => card.classList.contains(name)));
     assert.deepEqual(sections, order, tab);
     assert.equal(textOf(page.querySelector('.list-status .rule-summary')), summary, tab);
-    assert.equal(page.querySelector('.list-status .btn').textContent, 'Edit actions & exemptions', tab);
-    assert.equal(page.querySelector('.list-status .btn').classList.contains('btn-sm'), false, `${tab}: normal-size edit button`);
-    assert.ok(page.querySelector('.list-add .list-form-submit .btn-primary'), `${tab}: Add is the primary button under the entry`);
+    const editButton = page.querySelector('.list-status .mantine-Button-root');
+    assert.equal(editButton.textContent, 'Edit actions & exemptions', tab);
+    assert.equal(editButton.getAttribute('data-size'), 'md', `${tab}: normal-size edit button`);
+    assert.ok(page.querySelector('.list-add .list-form-submit .mantine-Button-root[data-variant="filled"]'), `${tab}: Add is the primary button under the entry`);
     assert.ok(page.querySelector('.list-table input[data-search]'), `${tab}: search once the list has items`);
     const tester = page.querySelector('details.list-extra');
     if (tester) assert.equal(tester.open, false, `${tab}: the tester or preview starts collapsed`);
@@ -11628,7 +11632,7 @@ const iconAction = (root, label) => findNode(root, n => n.localName === 'button'
 function assertIconAction(button, action, label) {
   assert.ok(button, `missing ${label} action`);
   const expected = iconSet.ACTION_ICONS[action];
-  assert.ok(button.classList.contains('btn') && button.classList.contains('btn-icon'), `${label} is a compact icon button`);
+  assert.ok(button.classList.contains('mantine-ActionIcon-root'), `${label} is a compact icon button`);
   assert.equal(button.getAttribute('aria-label'), label, `${label} keeps its accessible name`);
   assert.equal(button.getAttribute('title'), label, `${label} keeps its hover tooltip`);
   assert.equal(button.textContent.trim(), '', `${label} shows an icon, not text`);
@@ -11640,7 +11644,7 @@ function assertIconAction(button, action, label) {
 // Every button in a table body is an icon action: no text-only row action remains.
 function assertIconRows(root) {
   const buttons = [...root.querySelectorAll('tbody button')];
-  for (const button of buttons) assert.ok(button.classList.contains('btn-icon'), `text-only row action: ${button.textContent}`);
+  for (const button of buttons) assert.ok(button.classList.contains('mantine-ActionIcon-root'), `text-only row action: ${button.textContent}`);
   return buttons.length;
 }
 
@@ -13044,7 +13048,7 @@ test('Templates keep only form-footer text buttons and Settings role rows remove
   await settle();
   const row = h.document.querySelector('.access-role-row');
   assertIconAction(iconAction(row, 'Remove role'), 'remove', 'Remove role');
-  for (const button of h.document.querySelectorAll('.access-role-row button')) assert.ok(button.classList.contains('btn-icon'));
+  for (const button of h.document.querySelectorAll('.access-role-row button')) assert.ok(button.classList.contains('mantine-ActionIcon-root'));
 });
 
 test('Bot servers removal is a red leave icon', async () => {
@@ -14047,7 +14051,8 @@ function assertDashboardIcons(dashboard, name) {
     assert.equal(link.textContent, `${number}${title}${description}`, `${name}: setup link ${number} keeps its label, no arrow`);
     const svgs = link.querySelectorAll('svg');
     assert.equal(svgs.length, 1, `${name}: setup link ${number} has one icon`);
-    assert.equal(link.lastElementChild, svgs[0], `${name}: setup link ${number} icon sits where the arrow was`);
+    const content = link.querySelector('.mantine-Button-label') ?? link;
+    assert.equal(content.lastElementChild, svgs[0], `${name}: setup link ${number} icon sits where the arrow was`);
     assertDecorativeIcon(svgs[0], icon, intent, `${name}: setup link ${number}`);
   }
   assert.doesNotMatch(textOf(dashboard), /→/, `${name}: no text arrow on the Dashboard`);

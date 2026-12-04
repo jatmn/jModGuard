@@ -103,13 +103,44 @@ test("page notices use soft status alerts", () => {
 });
 
 test("component borders use the contrast-tested theme colors", () => {
+  const appearance = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
   assert.match(css, /--shell-border:\s*#[\da-fA-F]{6}/);
   assert.match(css, /border:\s*1px solid var\(--shell-border\)/);
   assert.equal(declaration(rule(".input, .select, .textarea", controls), "border"), "1px solid var(--input-border)");
-  assert.equal(declaration(rule(".btn", controls), "border"), "1px solid var(--input-border)");
+  assert.equal(declaration(rule(".mantine-Button-root", controls), "border"), "var(--button-bd, 1px solid var(--input-border))");
+  assert.match(appearance, /"--mantine-color-default-border":\s*"var\(--input-border\)"/);
   assert.equal(declaration(rule(".toggle", controls), "border"), "1px solid var(--input-border)");
   assert.equal(declaration(rule(".checkbox, .toggle", controls), "accent-color"), "var(--accent)");
 });
+
+test("daisy-era .btn classes are removed from frontend sources", () => {
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /(?:^|[^a-zA-Z0-9_-])\.?btn(?:-|(?=[^a-zA-Z0-9_-]|$))/, file);
+  }
+});
+
+for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+  test(`${theme} Mantine Button variants keep readable text and visible boundaries`, () => {
+    const colors = tokens(selector);
+    const pairs = [
+      ["default button text", colors["--text"], colors["--panel"]],
+      ["default button hover text", colors["--text"], colors["--panel2"]],
+      ["primary button text", colors["--accent-text"], colors["--accent"]],
+      ["primary button hover text", colors["--accent-text"], colors["--accent-hover"]],
+      ["destructive button text", colors["--panel"], colors["--bad"]],
+      ["destructive outline text", colors["--bad"], colors["--panel"]],
+      ["link button text", colors["--accent"], colors["--panel"]],
+    ];
+    for (const [name, fg, bg] of pairs) {
+      const ratio = contrast(fg, bg);
+      assert.ok(ratio >= 4.5, `${theme} ${name}: ${ratio.toFixed(2)}:1`);
+    }
+  });
+}
 
 function rule(selector, source = css) {
   const at = source.split("\n").findIndex((line) => line.startsWith(`${selector} {`));
@@ -186,7 +217,7 @@ test("the page uses the scale tokens instead of the old touch-sized values", () 
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
-  for (const control of [".btn", ".input", ".select", ".textarea", ".checkbox", ".menu button", ".info-tip-trigger", "a", "summary"])
+  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".input", ".select", ".textarea", ".checkbox", ".menu button", ".info-tip-trigger", "a", "summary"])
     assert.ok(focus[1].split(/,\s*/).includes(control), `focus ring must cover ${control}`);
   assert.match(focus[2], /outline:\s*2px solid var\(--accent\)/);
   assert.match(focus[2], /outline-offset:\s*2px/);
@@ -203,18 +234,18 @@ test("compact controls keep a visible focus ring with 3:1 contrast on every surf
 });
 
 test("the smallest interactive controls keep 24px targets", () => {
-  assert.equal(declaration(rule(".btn-xs", controls), "min-height"), "var(--target-min)");
-  assert.equal(declaration(rule(".btn-sm", controls), "min-height"), "var(--compact-height)");
+  assert.equal(declaration(rule('.mantine-Button-root[data-size="xs"]', controls), "min-height"), "var(--target-min)");
+  assert.equal(declaration(rule('.mantine-Button-root[data-size="sm"]', controls), "min-height"), "var(--compact-height)");
   assert.equal(declaration(rule(".input, .select, .textarea", controls), "min-height"), "var(--control-height)");
   assert.match(rule(".info-tip-trigger"), /min-height:\s*var\(--target-min\)/);
-  assert.match(rule(".btn-square, .btn-circle, .info-tip-trigger"), /min-width:\s*var\(--target-min\)/);
+  assert.match(rule(".mantine-ActionIcon-root, .info-tip-trigger"), /min-width:\s*var\(--target-min\)/);
   assert.match(rule("#tabs button"), /min-height:\s*var\(--target-min\)/);
   assert.match(rule(".administration-badge"), /min-height:\s*var\(--target-min\)/);
   // No first-party rule pins a control below 24px.
   for (const [, selectors, body] of (css + controls).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     // Only rules whose subject (the last compound selector) is the control itself.
     const subjects = selectors.split(",").map((part) => part.trim().split(/\s+|>/).filter(Boolean).at(-1) ?? "");
-    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:btn|input|select|checkbox|info-tip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
+    if (!subjects.some((subject) => !subject.includes("::") && /^(?:\.(?:mantine-Button-root|mantine-ActionIcon-root|input|select|checkbox|info-tip-trigger)\b|button$)/.test(subject.replace(/^[^.]*(?=\.)/, "")))) continue;
     for (const [, property, value] of body.matchAll(/(?:^|;)\s*((?:min-)?(?:height|width)):\s*([\d.]+(?:px|rem))/g))
       assert.ok(px(value) >= 24, `${selectors.trim()} ${property}: ${value}`);
   }
@@ -222,7 +253,7 @@ test("the smallest interactive controls keep 24px targets", () => {
   for (const page of ["app.js", "administration.js", "charts.js", "appearance.js"]) {
     const source = readFileSync(new URL(`../frontend/${page}`, import.meta.url), "utf8");
     assert.doesNotMatch(source, /\b(?:checkbox|badge|input|select)-xs\b|\bcheckbox-sm\b/, page);
-    assert.doesNotMatch(source, /h\((?:"button"|ActionButton)[^)]*className:\s*"badge/, page);
+    assert.doesNotMatch(source, /h\((?:"button"|Button|ActionButton)[^)]*className:\s*"badge/, page);
   }
 });
 
@@ -357,25 +388,25 @@ test("icon colors are their own palette, the same meanings in both themes", () =
     }
   }
   // Icon meanings have their own palette.
-  for (const [, selector, body] of css.matchAll(/([^{}]*(?:svg\.icon|btn-icon|nav-icon)[^{}]*)\{([^{}]*)\}/g)) {
+  for (const [, selector, body] of css.matchAll(/([^{}]*(?:svg\.icon|mantine-ActionIcon-root|nav-icon)[^{}]*)\{([^{}]*)\}/g)) {
     assert.doesNotMatch(body, /--color-(?:primary|secondary|accent)|var\(--(?:focus|selected)\)|(?:^|[;\s])color:\s*var\(--accent\)/,
       `${selector.trim()} uses a theme color for an icon`);
   }
 });
 
 test("icon buttons keep a 24px target and a visible focus ring", () => {
-  const button = iconCssRule(".btn.btn-icon");
+  const button = iconCssRule(".mantine-ActionIcon-root");
   const rem = (value) => Number(value.match(/([\d.]+)rem/)[1]);
   assert.equal(declaration(button, "height"), "var(--target-min)");
   for (const property of ["min-width", "min-height"]) {
     const value = declaration(button, property)?.match(/^var\(--target-min, ([^)]+)\)$/)?.[1];
     assert.ok(value && rem(value) >= 1.5, `${property} floor is at least 24px`);
   }
-  assert.match(iconCssRule(".btn.btn-icon:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
-  assert.match(iconCssRule(".btn.btn-icon:hover:not(:disabled)"), /background-color:\s*var\(--panel2\)/);
-  assert.match(iconCssRule(".btn.btn-icon:hover:not(:disabled)"), /border-color:\s*var\(--text\)/);
+  assert.match(iconCssRule(".mantine-ActionIcon-root:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
+  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /background-color:\s*var\(--panel2\)/);
+  assert.match(iconCssRule(".mantine-ActionIcon-root:hover:not(:disabled)"), /border-color:\s*var\(--text\)/);
   // Busy and disabled actions grey their icon with the control.
-  assert.match(iconCssRule('.btn:is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
+  assert.match(iconCssRule(':is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
   // Sidebar icons sit on their own --panel tile so the inverted active row keeps their color.
   const nav = iconCssRule(".sidebar svg.nav-icon");
   assert.match(nav, /background:\s*var\(--panel\)/);
@@ -397,8 +428,8 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
       return colors[name];
     };
     const tile = token(rule(".dashboard-section .stats"), "background");
-    const link = token(rule(".btn.setup-link"), "background-color");
-    const surfaces = { "Overview tile": tile, "Getting started card": colors["--panel"], "setup link": link, "setup link hover": token(rule(".btn:hover:not(:disabled)", controls), "background-color") };
+    const link = token(rule(".setup-link"), "background-color");
+    const surfaces = { "Overview tile": tile, "Getting started card": colors["--panel"], "setup link": link, "setup link hover": token(rule(".setup-link:hover:not(:disabled)"), "background-color") };
     const tiles = Object.entries(iconMaps.DASHBOARD_ICONS);
     assert.equal(tiles.length, 11, "one icon per Overview tile");
     const checks = [
@@ -422,7 +453,7 @@ test("dashboard icons use the shared icon size, not a page-specific scale", () =
     assert.doesNotMatch(body, /(?:^|[;\s])(?:width|height|font-size|--size)\s*:/, `${selector.trim()} resizes dashboard icons`);
   }
   // A busy setup link still greys its icon with the label.
-  assert.match(iconCssRule('.btn:is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
+  assert.match(iconCssRule(':is(.mantine-Button-root, .mantine-ActionIcon-root):is(:disabled, [aria-disabled="true"]) svg.icon'), /color:\s*inherit/);
 });
 
 // Analytics dashboard (#587): one delimited stylesheet section, series colors

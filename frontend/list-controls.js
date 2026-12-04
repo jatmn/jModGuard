@@ -1,4 +1,4 @@
-import { Box, UnstyledButton } from "../tools/webui/mantine.js";
+import { Box, Button, UnstyledButton } from "../tools/webui/mantine.js";
 import React, { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -282,8 +282,8 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     { key: "to", label: toLabel },
   ].filter(({ key }) => filters[key]).map(({ key, label, options }) => {
     const value = (filterOptions[key] ?? options)?.[filters[key]]?.label ?? filters[key];
-    return h(UnstyledButton, {
-      key, type: "button", className: "btn btn-xs btn-outline",
+    return h(Button, {
+      key, type: "button", size: "xs", variant: "outline",
       "aria-label": `Remove ${label.toLowerCase()} filter`,
       onClick: () => setFilter(key, ""),
     }, `${label}: ${value}`, " ×");
@@ -319,7 +319,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
     date("to", `${toLabel} (UTC)`, { min: filters.from || undefined }),
     h(ListPageSize, { controls }),
     hasFilters(view) || Object.values(drafts).some(Boolean)
-      ? h(UnstyledButton, { type: "button", className: "btn btn-sm", onClick: () => replaceFilters() }, "Clear filters")
+      ? h(Button, { type: "button", size: "sm", variant: "default", onClick: () => replaceFilters() }, "Clear filters")
       : null,
     chips.length ? h("div", { className: "row list-filter-chips" }, ...chips) : null,
   );
@@ -410,6 +410,6 @@ export function ListLoadProgress({ loaded, onCancel }) {
     h("span", { className: "muted", role: "status" },
       loaded === 0 ? "Loading rows…" : `${loaded.toLocaleString()} rows loaded…`,
     ),
-    h(UnstyledButton, { type: "button", className: "btn btn-sm", onClick: onCancel }, "Cancel loading"),
+    h(Button, { type: "button", size: "sm", variant: "default", onClick: onCancel }, "Cancel loading"),
   );
 }

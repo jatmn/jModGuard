@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Button, Progress, UnstyledButton } from "../tools/webui/mantine.js";
+import { Button, Progress } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 
@@ -860,11 +860,13 @@ export function ResourceRangeSelector({ value, onChange }) {
     { className: "an-range", role: "group", "aria-label": "Resource range" },
     ...RESOURCE_RANGES.map(([range, label]) =>
       h(
-        UnstyledButton,
+        Button,
         {
           key: range,
           type: "button",
-          className: `btn btn-sm an-range-btn${value === range ? " an-range-active" : ""}`,
+          size: "compact-xs",
+          variant: value === range ? "filled" : "default",
+          className: `an-range-btn${value === range ? " an-range-active" : ""}`,
           "aria-pressed": value === range ? "true" : "false",
           "aria-label": label,
           onClick: () => onChange(range),
