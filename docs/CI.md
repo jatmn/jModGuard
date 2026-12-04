@@ -193,7 +193,8 @@ Please, source pinning and the component image builds run beside those checks;
 builds push only unsigned staging references. **Promote images**, which signs
 and moves every publication tag, still requires the checks (and release-source
 validation when it applies) to succeed in the same run. Staging references are
-not deleted afterwards, including when a later check fails. Owner
+not deleted afterwards, including when a later check fails, and a public bot or
+API build still refreshes its `:buildcache` tag (never signed or promoted). Owner
 pushes of `v*` tags publish release images. A daily schedule runs full validation
 and produces Nightly images if every gate passes. The owner can run **Publish → Run workflow**
 on `main`; leave `source` empty for checks only or supply a full lowercase commit
@@ -292,7 +293,11 @@ workflow, since tags created with `GITHUB_TOKEN` do not trigger another run.
 Because the action no longer waits for the checks, it can create a release on
 the first attempt even when that commit's checks then fail. Its images are not
 promoted until a rerun of the failed jobs in the same run succeeds (the plan is
-restored) or the owner dispatches **Publish** with `source=refs/tags/<tag>`.
+restored and the successful builds are reused while their one-day handoff
+artifacts last; after that, the rerun stops at the build-marker check). Do not
+recover such a release with an owner dispatch of `source=refs/tags/<tag>`: a
+manual run validates the current `main` commit, not the tag's source. If the
+failure is real, fix it on `main` and release again.
 The plan binds the action's release tag to its reported source SHA, which can
 differ from the workflow's triggering commit. When it differs, the same reusable
 CI workflow checks out that exact pinned source and validates the diff from the
