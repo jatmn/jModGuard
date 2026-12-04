@@ -308,11 +308,17 @@ function binding(job, key, context) {
   assert.ok(match, "missing workflow binding: " + key);
   return expression(match[1], context);
 }
-function run(command, args, options = {}) {
-  const result = spawnSync(command, args, { encoding: "utf8", ...options });
+function checkedOutput(result) {
   assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
   assert.ifError(result.error);
   return result.stdout.trim();
+}
+function run(command, args, { cwd, env } = {}) {
+  return checkedOutput(spawnSync(command, args, { encoding: "utf8", cwd, env }));
+}
+function runWorkflowStep(script, { cwd, env }) {
+  // Workflow bodies are shell code. Keep them separate from literal command arguments.
+  return checkedOutput(spawnSync("bash", ["-euo", "pipefail", "-c", script], { encoding: "utf8", cwd, env }));
 }
 const configure = jobs.get("checks").match(/^      - name: Configure runner\n([\s\S]*?)(?=^      - |$(?![\s\S]))/m)?.[1];
 assert.ok(configure, "missing Configure runner step");
@@ -690,7 +696,7 @@ try {
   git("checkout", "-q", "--detach", release);
   const runnerTemp = path.join(scratch, "evidence-runner");
   fs.mkdirSync(runnerTemp);
-  run("bash", ["-euo", "pipefail", "-c", stepScript(planJob, "Record validated tree")], { cwd: repo, env: {
+  runWorkflowStep(stepScript(planJob, "Record validated tree"), { cwd: repo, env: {
     ...process.env, RUNNER_TEMP: runnerTemp,
     JMODGUARD_VALIDATED_SHA: binding(planSteps[recordAt], "JMODGUARD_VALIDATED_SHA", prCtx),
     JMODGUARD_DIFF_BASE: binding(planSteps[recordAt], "JMODGUARD_DIFF_BASE", prCtx),
@@ -847,7 +853,7 @@ printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_PREFLIGHT_BASE_RECORD"
     const checksBaseFile = path.join(scratch, `checks-base-${label.replace(/\s+/g, "-")}`);
     fs.writeFileSync(ghOutput, "");
     fs.writeFileSync(ghSummary, "");
-    run("bash", ["-euo", "pipefail", "-c", selectStepScript], {
+    runWorkflowStep(selectStepScript, {
       cwd: legacyRepo,
       env: {
         ...process.env,
@@ -864,7 +870,7 @@ printf '%s' "\${JMODGUARD_DIFF_BASE:-}" > "$LEGACY_PREFLIGHT_BASE_RECORD"
     const parsed = JSON.parse(outLine.replace(/^matrix=/, ""));
     assert.equal(parsed.include[0].lane, expectedLane, `plan matrix mismatch for ${label}`);
 
-    run("bash", ["-euo", "pipefail", "-c", checksStepScript], {
+    runWorkflowStep(checksStepScript, {
       cwd: legacyRepo,
       env: {
         ...process.env,
