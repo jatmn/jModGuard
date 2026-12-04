@@ -233,6 +233,7 @@ test("component borders use the contrast-tested theme colors", () => {
   assert.match(appearance, /"--mantine-color-default-border":\s*"var\(--input-border\)"/);
   assert.equal(declaration(rule(".toggle", controls), "border"), "1px solid var(--input-border)");
   assert.equal(declaration(rule(".checkbox, .toggle", controls), "accent-color"), "var(--accent)");
+  assert.match(css, /\.sf-log-nav-btn:hover:where\(:not\(:disabled\)\)\s*\{[^}]*border-color:\s*var\(--shell-border\)/);
 });
 
 test("daisy-era .btn classes are removed from frontend sources", () => {

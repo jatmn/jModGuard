@@ -1038,7 +1038,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   text-align: start;
   cursor: pointer;
 }
-.sf-log-nav-btn:hover:not(:disabled) { background: var(--panel2); border-color: var(--shell-border); }
+.sf-log-nav-btn:hover:where(:not(:disabled)) { background: var(--panel2); border-color: var(--shell-border); }
 .sf-log-nav-btn.sf-log-nav-active { background: var(--selected); color: var(--selected-text); border-color: var(--side-border); font-weight: 650; }
 .sf-log-nav-dest { font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 8rem; }
 .sf-log-nav-active .sf-log-nav-dest { color: var(--selected-text); }
