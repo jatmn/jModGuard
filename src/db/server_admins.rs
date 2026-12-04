@@ -1050,12 +1050,14 @@ pub struct ManagedServerEnrollment {
     pub is_candidate: bool,
     pub can_request: bool,
     pub removal: Option<ServerEnrollmentRemoval>,
+    pub member_count: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
 struct DashboardGuildObservation {
     guild_id: i64,
     enrollment_id: Option<String>,
+    member_count: Option<i64>,
     grandfathered: u8,
     delegate: Option<i64>,
     reservation: Option<i64>,
@@ -1100,6 +1102,7 @@ async fn dashboard_access_snapshot(
                         (SELECT json_group_array(json_object(
                              'guild_id', candidate.value,
                              'enrollment_id', e.id,
+                             'member_count', CASE WHEN e.id IS NOT NULL THEN j.member_count END,
                              'grandfathered', {GRANDFATHERED_DASHBOARD},
                              'delegate', ({LIVE_DELEGATE}),
                              'reservation', CASE WHEN g.disabled=0 AND
@@ -1112,6 +1115,7 @@ async fn dashboard_access_snapshot(
                                  THEN 1 ELSE 0 END))
                          FROM json_each(?2) candidate
                          LEFT JOIN guild_enrollments e ON e.guild_id=candidate.value AND e.active=1
+                         LEFT JOIN guild_join_info j ON j.guild_id=candidate.value
                          LEFT JOIN server_admin_guilds g ON g.guild_id=candidate.value
                          LEFT JOIN server_admins a ON a.user_id=g.user_id AND a.grant_id=g.grant_id
                          LEFT JOIN server_admin_requests p
@@ -1169,6 +1173,7 @@ async fn dashboard_access_snapshot(
                 can_request: is_candidate
                     && matches!(status, ManagedServerStatus::NotEnrolled | ManagedServerStatus::BotNotInvited),
                 removal,
+                member_count: guild.member_count,
             });
         }
         Ok(access)

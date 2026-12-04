@@ -1124,6 +1124,73 @@ const MANAGED_SERVER_STATUS = {
   not_enrolled: "Not enrolled",
 };
 
+const MANAGED_SERVER_STATUS_TONE = {
+  set_up: "badge-success",
+  pending: "badge-warning",
+  bot_not_invited: "badge-info",
+  not_enrolled: "",
+};
+
+const MANAGED_SERVER_ROLES = {
+  owner: "Owner",
+  administrator: "Administrator",
+  manage_server: "Manage Server",
+};
+
+const MANAGED_SERVER_ACTIONABLE_RANK = {
+  approved: 0,
+  not_enrolled: 1,
+  bot_not_invited: 2,
+  pending: 3,
+  set_up: 4,
+};
+
+const MANAGED_SERVER_STATUS_RANK = {
+  set_up: 0,
+  pending: 1,
+  not_enrolled: 2,
+  bot_not_invited: 3,
+};
+
+function managedServerRoleLabel(role) {
+  return role && Object.hasOwn(MANAGED_SERVER_ROLES, role) ? MANAGED_SERVER_ROLES[role] : null;
+}
+
+function managedServerMemberCount(count) {
+  return typeof count === "number" && Number.isFinite(count) && count >= 0 ? count : null;
+}
+
+function compareManagedServerName(a, b) {
+  return String(a.guild.name || "").localeCompare(String(b.guild.name || ""), undefined, { sensitivity: "base" })
+    || String(a.guild.id || "").localeCompare(String(b.guild.id || ""));
+}
+
+function sortManagedServerEntries(entries, sort) {
+  const ranked = [...entries];
+  ranked.sort((a, b) => {
+    if (sort === "name") return compareManagedServerName(a, b);
+    if (sort === "status") {
+      const rankA = MANAGED_SERVER_STATUS_RANK[a.status] ?? 99;
+      const rankB = MANAGED_SERVER_STATUS_RANK[b.status] ?? 99;
+      return rankA - rankB || compareManagedServerName(a, b);
+    }
+    if (sort === "members") {
+      if (a.memberCount !== null && b.memberCount !== null && a.memberCount !== b.memberCount) {
+        return b.memberCount - a.memberCount;
+      }
+      if (a.memberCount !== null && b.memberCount === null) return -1;
+      if (a.memberCount === null && b.memberCount !== null) return 1;
+      return compareManagedServerName(a, b);
+    }
+    const keyA = a.approved ? "approved" : a.status;
+    const keyB = b.approved ? "approved" : b.status;
+    const rankA = MANAGED_SERVER_ACTIONABLE_RANK[keyA] ?? 99;
+    const rankB = MANAGED_SERVER_ACTIONABLE_RANK[keyB] ?? 99;
+    return rankA - rankB || compareManagedServerName(a, b);
+  });
+  return ranked;
+}
+
 function managedServerRows(profile, requests) {
   if (Array.isArray(profile?.managed_servers)) return profile.managed_servers;
   // An older API returns eligible candidates and the user's own requests
@@ -1146,6 +1213,8 @@ function managedServerRows(profile, requests) {
 
 function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState("actionable");
   const grant = result.data?.grant;
   const application = result.data?.admin_request;
   const requests = result.data?.requests || [];
@@ -1176,67 +1245,307 @@ function TabServerEnrollment() {
     toast("Server enrollment removed.", "success");
   };
 
-  return h(
-    SentinelCard, { component: "section" },
-    h("div", { className: "sf-card-body" },
-      h("h2", null, "Your servers"),
-      state.me?.role_scope_missing && h("p", { role: "status" },
-        "Sign out and sign in again so jModGuard can check your server roles."),
-      hiddenReservations > 0 && h("p", { role: "status" },
-        "A reservation for a server you can no longer manage still uses an enrollment slot. Ask the instance owner to release it."),
-      application && h("p", { role: "status" }, application.denied
+  const entries = guilds.map((guild) => {
+    const request = requestsByGuild.get(guild.id);
+    const approved = guild.status === "pending" && request?.status === "approved";
+    const status = approved
+      ? request.needs_install ? "bot_not_invited" : "not_enrolled"
+      : guild.status;
+    const detail = {
+      pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
+      approved: "Enrollment approved",
+      ended: "Membership changed. Request approval again.",
+      denied: "Enrollment denied",
+    }[request?.status];
+    return {
+      guild,
+      request,
+      approved,
+      status,
+      detail,
+      role: managedServerRoleLabel(guild.role),
+      memberCount: managedServerMemberCount(guild.member_count),
+    };
+  });
+  const hasMemberCounts = entries.some((entry) => entry.memberCount !== null);
+  const effectiveSort = sort === "members" && !hasMemberCounts ? "actionable" : sort;
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? entries.filter((entry) => String(entry.guild.name || "").toLowerCase().includes(needle))
+    : entries;
+  const visible = sortManagedServerEntries(filtered, effectiveSort);
+
+  const notices = [
+    state.me?.role_scope_missing && {
+      key: "role-scope",
+      tone: "alert-warning",
+      icon: "alert-triangle",
+      intent: "warning",
+      text: "Sign out and sign in again so jModGuard can check your server roles.",
+    },
+    hiddenReservations > 0 && {
+      key: "hidden-reservations",
+      tone: "alert-warning",
+      icon: "alert-triangle",
+      intent: "warning",
+      text: "A reservation for a server you can no longer manage still uses an enrollment slot. Ask the instance owner to release it.",
+    },
+    application && {
+      key: "admin-request",
+      tone: application.denied ? "alert-error" : "alert-warning",
+      icon: application.denied ? "alert-circle" : "clock",
+      intent: application.denied ? "danger" : "warning",
+      text: application.denied
         ? "Your server admin request was denied."
-        : "Your server admin request is awaiting approval."),
-      grant && h("p", { role: "status" }, "Your server admin access is approved."),
-      result.error && h("p", { role: "alert" }, result.error.message),
-      result.loading && h("p", { role: "status" }, "Loading server enrollment…"),
-      result.data && !guilds.length && h("p", null, "No manageable Discord servers were found."),
-      guilds.length > 0 && h("ul", { className: "list" }, ...guilds.map((guild) => {
-        const request = requestsByGuild.get(guild.id);
-        const approved = guild.status === "pending" && request?.status === "approved";
-        const status = approved
-          ? request.needs_install ? "bot_not_invited" : "not_enrolled"
-          : guild.status;
-        const detail = {
-          pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
-          approved: "Enrollment approved",
-          ended: "Membership changed. Request approval again.",
-          denied: "Enrollment denied",
-        }[request?.status];
-        return h("li", { key: guild.id, className: "list-row" },
-          h(ServerIcon, { guild }),
-          h("div", { className: "list-col-grow" }, h("strong", null, guild.name),
-            h("p", null, MANAGED_SERVER_STATUS[status], detail && ` · ${detail}`)),
-          !result.error && h("div", { className: "row" },
-            maySubmit && guild.can_request && h(ActionButton, {
-              variant: "filled", size: "sm",
-              onClick: () => requestEnrollment(guild.id),
-            }, "Request enrollment"),
-            approved && request.needs_install && h(ActionButton, {
-              size: "sm",
-              onClick: async () => {
-                const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
-                  request_id: request.request_id,
-                });
-                window.location.assign(install_url);
-              },
-            }, "Invite bot"),
-            approved && !request.needs_install && h(ActionButton, {
-              size: "sm",
-              onClick: async () => {
-                await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
-                await refresh();
-                toast("Server enrolled.", "success");
-              },
-            }, "Finish enrollment"),
-            guild.removal && h(ActionButton, {
-              variant: "outline", size: "sm",
-              onClick: () => removeEnrollment(guild),
-            }, "Remove from system"),
-          ),
-        );
-      })),
+        : "Your server admin request is awaiting approval.",
+    },
+    grant && {
+      key: "admin-grant",
+      tone: "alert-success",
+      icon: "check-circle",
+      intent: "success",
+      text: "Your server admin access is approved.",
+    },
+  ].filter(Boolean);
+
+  return h(
+    "div",
+    null,
+    pageHeader(
+      "Your servers",
+      "Manage Discord servers where you have permission to enroll or remove jModGuard.",
       h(ActionButton, { size: "sm", onClick: refresh }, "Refresh"),
+    ),
+    notices.length > 0 && h(
+      "div",
+      { className: "sf-enrollment-notices" },
+      ...notices.map((notice) =>
+        h(
+          "p",
+          { key: notice.key, className: `alert ${notice.tone} sf-enrollment-notice`, role: "status" },
+          h(Icon, { name: notice.icon, intent: notice.intent }),
+          h("span", { className: "sf-enrollment-notice-copy" }, notice.text),
+        ),
+      ),
+    ),
+    result.error && h(
+      "div",
+      { className: "alert alert-error sf-enrollment-notice", role: "alert" },
+      h(Icon, { name: "alert-circle", intent: "danger" }),
+      h(
+        "div",
+        { className: "sf-enrollment-notice-copy" },
+        h("strong", null, "Could not load your servers"),
+        h("span", null, result.error.message),
+      ),
+      h(ActionButton, { size: "sm", variant: "default", onClick: refresh }, "Try again"),
+    ),
+    result.loading && !entries.length && h(
+      SentinelCard,
+      { component: "section" },
+      h(
+        "div",
+        { className: "sf-card-body sf-enrollment-state", role: "status" },
+        h(
+          "div",
+          { className: "sf-enrollment-state-head" },
+          h(Icon, { name: "clock", intent: "info" }),
+          h("strong", null, "Loading your servers…"),
+        ),
+        h("p", { className: "muted" }, "Checking your Discord permissions and server enrollment status."),
+      ),
+    ),
+    !result.loading && !result.error && result.data && !entries.length && h(
+      SentinelCard,
+      { component: "section", className: "sf-empty-panel" },
+      h(
+        "div",
+        { className: "sf-empty-panel-copy" },
+        h(
+          "div",
+          { className: "sf-enrollment-state-head" },
+          h(Icon, { name: "server", intent: "info" }),
+          h("h3", { className: "sf-card-title" }, "No manageable Discord servers found"),
+        ),
+        h(
+          "p",
+          null,
+          "jModGuard lists Discord servers where you are the server owner or have Manage Server permission. If you were recently granted permissions in Discord, refresh this list to check again.",
+        ),
+        h(ActionButton, { variant: "default", size: "sm", onClick: refresh }, "Check again"),
+      ),
+    ),
+    entries.length > 0 && h(
+      SentinelCard,
+      { component: "section" },
+      h(
+        "div",
+        { className: "sf-card-body" },
+        h(
+          "div",
+          { className: "sf-enrollment-toolbar", "data-no-draft": true },
+          h(TextInput, noAutofill({
+            size: "sm",
+            type: "search",
+            className: "sf-enrollment-search",
+            placeholder: "Search servers by name…",
+            "aria-label": "Search servers by name",
+            value: query,
+            onChange: (event) => setQuery(event.target.value),
+          })),
+          h(
+            NativeSelect,
+            {
+              size: "sm",
+              className: "sf-enrollment-sort",
+              "aria-label": "Sort servers",
+              value: effectiveSort,
+              onChange: (event) => setSort(event.target.value),
+            },
+            h("option", { value: "actionable" }, "Actionable first"),
+            h("option", { value: "name" }, "Name (A–Z)"),
+            h("option", { value: "status" }, "Status"),
+            hasMemberCounts && h("option", { value: "members" }, "Most members"),
+          ),
+          h(
+            "span",
+            { className: "sf-enrollment-count muted", role: "status" },
+            needle
+              ? `${visible.length} of ${entries.length} ${entries.length === 1 ? "server" : "servers"}`
+              : `${entries.length} ${entries.length === 1 ? "server" : "servers"}`,
+          ),
+        ),
+        visible.length === 0
+          ? h(
+              "div",
+              { className: "sf-enrollment-filtered-empty", role: "status" },
+              h("p", null, `No servers match “${query.trim()}”.`),
+              h(
+                Button,
+                { type: "button", variant: "default", size: "sm", onClick: () => setQuery("") },
+                "Clear search",
+              ),
+            )
+          : h(
+              "ul",
+              { className: "sf-list sf-enrollment-list" },
+              ...visible.map(({ guild, request, approved, status, detail, role, memberCount }) => {
+                const statusTone = approved ? "badge-info" : (MANAGED_SERVER_STATUS_TONE[status] || "");
+                const metaItems = [];
+                if (role) {
+                  metaItems.push(h("span", { key: "role", className: "sf-enrollment-meta-item" }, role));
+                }
+                if (memberCount !== null) {
+                  metaItems.push(
+                    h(
+                      "span",
+                      { key: "members", className: "sf-enrollment-meta-item" },
+                      `${memberCount.toLocaleString()} ${memberCount === 1 ? "member" : "members"}`,
+                    ),
+                  );
+                }
+                if (detail) {
+                  metaItems.push(
+                    h(
+                      "span",
+                      {
+                        key: "detail",
+                        className: `sf-enrollment-meta-item sf-enrollment-detail${request?.status === "denied" ? " err" : ""}`,
+                      },
+                      detail,
+                    ),
+                  );
+                }
+                const metaNodes = [];
+                metaItems.forEach((item, index) => {
+                  if (index > 0) {
+                    metaNodes.push(
+                      h("span", { key: `sep-${index}`, className: "sf-enrollment-sep", "aria-hidden": "true" }, " · "),
+                    );
+                  }
+                  metaNodes.push(item);
+                });
+                const actions = [];
+                if (!result.error) {
+                  if (maySubmit && guild.can_request) {
+                    actions.push(
+                      h(ActionButton, {
+                        key: "request",
+                        variant: "filled",
+                        size: "sm",
+                        onClick: () => requestEnrollment(guild.id),
+                      }, "Request enrollment"),
+                    );
+                  }
+                  if (approved && request.needs_install) {
+                    actions.push(
+                      h(ActionButton, {
+                        key: "install",
+                        variant: "filled",
+                        size: "sm",
+                        onClick: async () => {
+                          const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
+                            request_id: request.request_id,
+                          });
+                          window.location.assign(install_url);
+                        },
+                      }, "Invite bot"),
+                    );
+                  }
+                  if (approved && !request.needs_install) {
+                    actions.push(
+                      h(ActionButton, {
+                        key: "finish",
+                        variant: "filled",
+                        size: "sm",
+                        onClick: async () => {
+                          await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
+                          await refresh();
+                          toast("Server enrolled.", "success");
+                        },
+                      }, "Finish enrollment"),
+                    );
+                  }
+                  if (guild.removal) {
+                    actions.push(
+                      h(ActionButton, {
+                        key: "remove",
+                        variant: "outline",
+                        color: "red",
+                        size: "sm",
+                        onClick: () => removeEnrollment(guild),
+                      }, "Remove from system"),
+                    );
+                  }
+                }
+                return h(
+                  "li",
+                  { key: guild.id, className: "sf-list-row sf-enrollment-row" },
+                  h(
+                    "div",
+                    { className: "sf-enrollment-identity" },
+                    h(ServerIcon, { guild, size: 40 }),
+                    h(
+                      "div",
+                      { className: "sf-list-main sf-enrollment-main" },
+                      h(
+                        "div",
+                        { className: "sf-enrollment-head" },
+                        h("strong", { className: "sf-enrollment-name" }, guild.name),
+                        h(
+                          Badge,
+                          { component: "span", className: `badge${statusTone ? ` ${statusTone}` : ""}` },
+                          MANAGED_SERVER_STATUS[status] || status,
+                        ),
+                      ),
+                      metaNodes.length > 0 && h("div", { className: "sf-enrollment-meta" }, ...metaNodes),
+                    ),
+                  ),
+                  actions.length > 0 && h("div", { className: "sf-list-actions sf-enrollment-actions" }, ...actions),
+                );
+              }),
+            ),
+      ),
     ),
   );
 }

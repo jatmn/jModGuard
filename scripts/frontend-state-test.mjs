@@ -15910,6 +15910,167 @@ test('Your servers preserves approved actions with an older API response', async
   ]);
 });
 
+test('Your servers renders Sentinel cards, roles, member counts, search, and sorting', async () => {
+  const servers = [
+    { id: '10', name: 'Zulu Active', status: 'set_up', role: 'owner', member_count: 250, can_request: false, removal: { enrollment_id: 'e10', request_id: 'r10' } },
+    { id: '20', name: 'Bravo Pending', status: 'pending', role: 'administrator', member_count: null, can_request: false },
+    { id: '30', name: 'Charlie Uninvited', status: 'bot_not_invited', role: 'manage_server', member_count: null, can_request: true },
+    { id: '40', name: 'Alpha Unenrolled', status: 'not_enrolled', role: 'administrator', member_count: 1200, can_request: true },
+    { id: '50', name: 'Delta Approved', status: 'pending', role: 'owner', member_count: 42, can_request: false },
+  ];
+  const h = harness(async (url) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
+    });
+    if (url === '/api/server-enrollments') return response({
+      grant: { grant_id: 'g1' },
+      managed_servers: servers,
+      requests: [
+        { guild_id: '20', request_id: 'req-20', status: 'pending' },
+        { guild_id: '50', request_id: 'req-50', status: 'approved', needs_install: true },
+      ],
+    });
+    assert.fail(`unexpected request ${url}`);
+  });
+  await h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.ok(content.querySelector('.page-header h2'), 'uses Sentinel pageHeader');
+  assert.equal(content.querySelector('.list, .list-row, .list-col-grow'), null, 'retires legacy daisy list markup');
+  const rows = () => [...content.querySelectorAll('.sf-enrollment-row')];
+  const rowNames = () => rows().map((item) => item.querySelector('.sf-enrollment-name').textContent);
+
+  // Default sort: actionable first (approved -> not_enrolled -> bot_not_invited -> pending -> set_up).
+  assert.deepEqual(rowNames(), [
+    'Delta Approved',
+    'Alpha Unenrolled',
+    'Charlie Uninvited',
+    'Bravo Pending',
+    'Zulu Active',
+  ]);
+
+  // Rich metadata: status badges, Discord roles, member counts (omitted when null), and larger icons.
+  const zulu = rows().find((item) => item.textContent.includes('Zulu Active'));
+  assert.ok(zulu.querySelector('.badge.badge-success'), 'set_up uses success badge');
+  assert.match(zulu.textContent, /Owner/);
+  assert.match(zulu.textContent, /250 members/);
+  const charlie = rows().find((item) => item.textContent.includes('Charlie Uninvited'));
+  assert.ok(charlie.querySelector('.badge.badge-info'), 'bot_not_invited uses info badge');
+  assert.match(charlie.textContent, /Manage Server/);
+  assert.doesNotMatch(charlie.textContent, /member/i, 'omits member count when unavailable');
+  const bravo = rows().find((item) => item.textContent.includes('Bravo Pending'));
+  assert.ok(bravo.querySelector('.badge.badge-warning'), 'pending uses warning badge');
+  assert.match(bravo.textContent, /Administrator/);
+  assert.doesNotMatch(bravo.textContent, /member/i, 'omits member count when null');
+
+  // Sort by Name (A-Z).
+  const sortSelect = content.querySelector('select[aria-label="Sort servers"]');
+  assert.ok(sortSelect.querySelector('option[value="members"]'), 'Most members sort shown when counts exist');
+  sortSelect.value = 'name';
+  await fire(sortSelect, 'change');
+  assert.deepEqual(rowNames(), [
+    'Alpha Unenrolled',
+    'Bravo Pending',
+    'Charlie Uninvited',
+    'Delta Approved',
+    'Zulu Active',
+  ]);
+
+  // Sort by Status (set_up -> pending -> not_enrolled -> bot_not_invited).
+  sortSelect.value = 'status';
+  await fire(sortSelect, 'change');
+  assert.deepEqual(rowNames(), [
+    'Zulu Active',
+    'Bravo Pending',
+    'Alpha Unenrolled',
+    'Charlie Uninvited',
+    'Delta Approved',
+  ]);
+
+  // Sort by Most members (descending, null member counts last).
+  sortSelect.value = 'members';
+  await fire(sortSelect, 'change');
+  assert.deepEqual(rowNames(), [
+    'Alpha Unenrolled',
+    'Zulu Active',
+    'Delta Approved',
+    'Bravo Pending',
+    'Charlie Uninvited',
+  ]);
+
+  // Search filtering, filtered-empty state, Clear search, and no false unsaved-draft dirtying.
+  const search = content.querySelector('input[aria-label="Search servers by name"]');
+  search.value = 'alpha';
+  await fire(search, 'input');
+  assert.deepEqual(rowNames(), ['Alpha Unenrolled']);
+  assert.match(content.querySelector('.sf-enrollment-count').textContent, /1 of 5 servers/);
+  assert.equal(h.app.state.dirty, undefined);
+
+  search.value = 'no-such-server';
+  await fire(search, 'input');
+  assert.equal(rows().length, 0);
+  const filteredEmpty = content.querySelector('.sf-enrollment-filtered-empty');
+  assert.ok(filteredEmpty, 'renders filtered-empty state distinct from true empty state');
+  assert.match(filteredEmpty.textContent, /No servers match/);
+  await fire([...filteredEmpty.querySelectorAll('button')].find((btn) => btn.textContent === 'Clear search'), 'click');
+  assert.equal(rows().length, 5);
+});
+
+test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {
+  let resolveEnrollments;
+  let mode = 'loading';
+  const h = harness(async (url) => {
+    if (url === '/api/me') return response({
+      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
+    });
+    if (url === '/api/server-enrollments') {
+      if (mode === 'loading') {
+        return new Promise((resolve) => { resolveEnrollments = resolve; });
+      }
+      if (mode === 'empty') return response({ grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] });
+      if (mode === 'error') {
+        return { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'Discord temporarily unavailable' }) };
+      }
+      return response({
+        grant: null,
+        managed_servers: [{ id: '10', name: 'No Count Server', status: 'bot_not_invited', role: 'owner', member_count: null, can_request: true }],
+        requests: [],
+      });
+    }
+    assert.fail(`unexpected request ${url}`);
+  });
+  const initPromise = h.app.init();
+  await settle();
+  const content = h.nodes.get('#content');
+  assert.ok(content.querySelector('.sf-enrollment-state[role="status"]'), 'renders designed loading state');
+  assert.match(content.textContent, /Loading your servers/);
+
+  // Resolve to empty list + denied admin notice.
+  mode = 'empty';
+  resolveEnrollments(response({ grant: null, admin_request: { denied: true }, managed_servers: [], requests: [] }));
+  await initPromise;
+  await settle();
+  assert.ok(content.querySelector('.sf-empty-panel'), 'renders designed empty panel');
+  assert.match(content.textContent, /No manageable Discord servers found/);
+  const deniedNotice = content.querySelector('.sf-enrollment-notice.alert-error[role="status"]');
+  assert.ok(deniedNotice, 'renders denied admin notice with status role and error callout');
+  assert.match(deniedNotice.textContent, /Your server admin request was denied/);
+
+  // Switch to error state.
+  mode = 'error';
+  await fire([...content.querySelectorAll('button')].find((btn) => btn.textContent === 'Refresh'), 'click');
+  const alert = content.querySelector('.sf-enrollment-notice[role="alert"]');
+  assert.ok(alert, 'renders designed error alert');
+  assert.match(alert.textContent, /Could not load your servers/);
+  assert.match(alert.textContent, /Discord temporarily unavailable/);
+
+  // Recover via Try again into a list without member_count.
+  mode = 'no-counts';
+  await fire([...alert.querySelectorAll('button')].find((btn) => btn.textContent === 'Try again'), 'click');
+  const sortSelect = content.querySelector('select[aria-label="Sort servers"]');
+  assert.equal(sortSelect.querySelector('option[value="members"]'), null, 'hides Most members sort when no member_count is present');
+});
+
 test('a system admin without a server admin grant can add a bot server', async () => {
   const installUrl = 'https://discord.com/oauth2/authorize?client_id=123456789012345678';
   let granted = true;
@@ -18210,6 +18371,13 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     if (url === '/api/system-log-channels') {
       return response({ destinations: [{ guild_id: '987654321098765432', guild_name: 'First', enrollment: { id: 'e1' }, channel_id: '222', approved: true }] });
     }
+    if (url === '/api/server-enrollments') {
+      return response({
+        grant: { grant_id: 'ga1' },
+        managed_servers: [{ id: '444', name: 'Alpha', status: 'set_up', role: 'owner', member_count: 10, can_request: false }],
+        requests: [],
+      });
+    }
     if (url === '/api/server-enrollments/pending') {
       return response({
         admin_requests: [{ request_id: 'ar1', user_id: '333' }],
@@ -18236,7 +18404,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     if (url.includes('/api/guilds/') && url.includes('/analytics')) return response({ series: [], heatmap: [], top_rules: [], mod_action_kinds: [], moderators: [] });
     return response({});
   });
-  h.app.state.me = { user: { id: '1' }, is_bot_owner: true, is_system_admin: true };
+  h.app.state.me = { user: { id: '1' }, is_bot_owner: true, is_system_admin: true, can_request_server_enrollment: true };
   h.app.state.guilds[0].can_handle_deletions = true;
   h.app.state.config = {
     enrollment_id: 'e1',
@@ -18256,13 +18424,13 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
     event_types: ['automod'],
   };
 
-  for (const tab of ['system-admins', 'system-log-channels', 'server-approvals', 'server-admins']) {
+  for (const tab of ['system-admins', 'system-log-channels', 'server-approvals', 'server-admins', 'server-enrollment']) {
     h.app.navigate(tab);
     await settle();
     const content = h.document.querySelector('#content');
     assert.ok(content.querySelector('.page-header h2'), `${tab} renders .page-header h2`);
     assert.ok(content.querySelector('.sf-card .sf-list .sf-list-row'), `${tab} renders Sentinel list inside SentinelCard`);
-    assert.equal(content.querySelector('.list, .list-row'), null, `${tab} has no bare .list/.list-row`);
+    assert.equal(content.querySelector('.list, .list-row, .list-col-grow'), null, `${tab} has no bare .list/.list-row/.list-col-grow`);
   }
 
   for (const tab of ['cases', 'bans', 'members', 'events', 'actions', 'servers', 'badwords', 'known-spam', 'known-bad-images', 'templates', 'commands', 'logchannels', 'settings', 'deletions', 'owner-deletions', 'analytics']) {
