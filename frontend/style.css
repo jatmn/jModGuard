@@ -3,7 +3,7 @@
   color-scheme: light;
   --bg: #f0f7ff; --panel: #ffffff; --panel2: #e8f2ff; --shell-border: #cddff2;
   --text: #183553; --muted: #526c87; --accent: #2266c2; --accent-hover: #194f9a;
-  --accent-text: #ffffff; --focus: #4389e5; --input: #f8fbff; --input-border: #728da9;
+  --accent-text: #ffffff; --input: #f8fbff; --input-border: #728da9;
   --sidebar: #e0eeff; --side-text: #23456a; --side-muted: #4c6b90;
   --side-panel: #edf5ff; --side-border: #b5cde9; --side-hover: #cddfff;
   --selected: #bdd9ff; --selected-text: #173f72;
@@ -13,14 +13,15 @@
   --bad: #ad344a;
   --overlay: #102a4db3;
   --welcome-glow: #c0dcff;
-  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+  --font-sans: Inter, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", monospace;
   font-synthesis: none;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #0d1727; --panel: #142238; --panel2: #1c2e48; --shell-border: #2b405d;
   --text: #e2eeff; --muted: #a1b7d2; --accent: #8bc1ff; --accent-hover: #add3ff;
-  --accent-text: #102b4d; --focus: #8bc1ff; --input: #101e32; --input-border: #7899bd;
+  --accent-text: #102b4d; --input: #101e32; --input-border: #7899bd;
   --sidebar: #101e33; --side-text: #e2eeff; --side-muted: #a1b9d8;
   --side-panel: #172a44; --side-border: #385579; --side-hover: #233c5d;
   --selected: #284f7d; --selected-text: #dcecff;
@@ -31,10 +32,9 @@
   --overlay: #040b18cc;
   --welcome-glow: #244a76;
 }
-* { box-sizing: border-box; }
 html { scroll-padding-block-start: var(--sf-nav-bottom, 0px); }
-html, body { margin: 0; min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
-body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size); line-height: 1.5; }
+html, body { min-height: 100dvh; height: auto; max-width: none; max-height: none; overflow: visible; scrollbar-gutter: auto; }
+body { background: var(--bg); }
 /* WCAG 2.2 target size: compact controls (xs/sm/square buttons, fields, tooltip triggers) never render below 24px. */
 .mantine-ActionIcon-root, .info-tip-trigger { min-width: var(--target-min); }
 /* One visible focus ring for every control; --accent keeps 3:1 on all shell surfaces in both themes. */
@@ -114,7 +114,7 @@ body { background: var(--bg); color: var(--text); font-size: var(--ui-font-size)
 .server-picker-list [role=option].menu-focus { outline: 2px solid var(--accent); outline-offset: 0; }
 
 .table-scroll { overflow-x: auto; }
-.mono { font-family: ui-monospace, "Cascadia Mono", monospace; }
+.mono { font-family: var(--font-mono); }
 .muted { color: var(--muted); }
 .ok { color: var(--good); }
 .err, .error { color: var(--bad); }
@@ -535,7 +535,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 #content .an-panel-title { margin: 0; font-size: .875rem; font-weight: 700; }
 .an-empty { margin: 0; padding: 12px 0; font-size: .8125rem; }
 .an-panel .an-figure { display: block; margin: 0; min-width: 0; }
-.an-figure svg:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.an-figure svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .an-readout { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-height: 1.25rem; font-size: var(--ui-font-size-sm); font-variant-numeric: tabular-nums; color: var(--text); }
 .an-readout-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .an-readout-item, .an-readout strong { color: var(--text); }
@@ -581,7 +581,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .pa-count { font-size: .75rem; }
 .pa-table th, .pa-table td { padding-inline: 6px; white-space: nowrap; vertical-align: middle; }
 .pa-sort { display: inline-flex; align-items: center; gap: 2px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
-.pa-sort:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.pa-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pa-sort .pa-sort-mark { display: inline-block; width: .875rem; height: .875rem; }
 .pa-server { display: flex; align-items: center; gap: 8px; min-width: 12rem; max-width: 22rem; font-weight: 400; }
 .pa-server-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }

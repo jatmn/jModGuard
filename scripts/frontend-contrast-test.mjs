@@ -2,9 +2,40 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
+import { JSDOM } from "../tools/webui/node_modules/jsdom/lib/api.js";
+import React, { useEffect, useState } from "../tools/webui/node_modules/react/index.js";
+import { renderToStaticMarkup } from "../tools/webui/node_modules/react-dom/server.node.js";
+import { Box, MantineProvider } from "../tools/webui/mantine.js";
 
 const controls = readFileSync(new URL("../frontend/controls.css", import.meta.url), "utf8");
 const css = readFileSync(new URL("../frontend/style.css", import.meta.url), "utf8");
+const appearanceSource = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
+const mantineBaseline = readFileSync(
+  new URL("../tools/webui/node_modules/@mantine/core/styles/baseline.layer.css", import.meta.url),
+  "utf8",
+);
+const webuiStyleEntry = readFileSync(new URL("../tools/webui/style.css", import.meta.url), "utf8");
+
+function loadAppearance(extraGlobals = {}) {
+  const runnable = appearanceSource.replace(/^import .*;$/gm, "").replaceAll("export function", "function");
+  return vm.runInNewContext(`${runnable}\n({ WebuiTheme, useAppearance, Appearance })`, {
+    React, useEffect, useState, Box, MantineProvider, ...extraGlobals,
+  });
+}
+
+function emittedMantineVariables() {
+  const { WebuiTheme } = loadAppearance();
+  const markup = renderToStaticMarkup(React.createElement(WebuiTheme, { scheme: "light" }, null));
+  const style = markup.match(/<style data-mantine-styles="true">([\s\S]*?)<\/style>/);
+  assert.ok(style, "MantineProvider must emit data-mantine-styles");
+  const blocks = [...style[1].matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .map(([, selector, body]) => [selector.trim(), body.trim()])
+    .filter(([, body]) => body.length > 0);
+  assert.equal(blocks.length, 1, "expected one shared :root/:host Mantine CSS variable block with no scheme shadow overrides");
+  assert.equal(blocks[0][0], ":root, :host");
+  return Object.fromEntries([...blocks[0][1].matchAll(/(--[\w-]+):\s*([^;]+);/g)]
+    .map(([, name, value]) => [name, value.trim()]));
+}
 
 function tokens(selector, source = css) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -213,7 +244,8 @@ test("shared desktop scale keeps controls compact and readable in both themes", 
 });
 
 test("the page uses the scale tokens instead of the old touch-sized values", () => {
-  assert.match(rule("body"), /font-size:\s*var\(--ui-font-size\)/);
+  assert.match(mantineBaseline, /body,\s*:host\s*\{[^}]*font-size:\s*var\(--mantine-font-size-md\)/);
+  assert.equal(emittedMantineVariables()["--mantine-font-size-md"], "var(--ui-font-size)");
   assert.match(rule(".stat-value"), /font-size:\s*var\(--stat-value-size\)/);
   assert.match(css, /#content\s*\{[^}]*gap:\s*var\(--ui-gap\)/);
   const heading = declaration(rule("#content h2"), "font-size");
@@ -569,3 +601,178 @@ for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme=
     assert.ok(contrast(colors["--warn"], colors["--panel"]) >= 4.5, `${theme} stale warning`);
   });
 }
+
+test("Mantine CSS variables resolve to the single first-party token source of truth", () => {
+  assert.doesNotMatch(appearanceSource, /#[\da-f]{3,8}\b/i, "appearance.js must not duplicate hex palette literals");
+  assert.doesNotMatch(appearanceSource, /Inter,/, "appearance.js must reference --font-sans instead of duplicating the font stack");
+
+  const emitted = emittedMantineVariables();
+  const expected = {
+    "--mantine-font-family": "var(--font-sans)",
+    "--mantine-font-family-monospace": "var(--font-mono)",
+    "--mantine-font-family-headings": "var(--font-sans)",
+    "--mantine-font-size-xs": "calc(var(--ui-font-size-sm) * 12 / 13)",
+    "--mantine-font-size-sm": "var(--ui-font-size-sm)",
+    "--mantine-font-size-md": "var(--ui-font-size)",
+    "--mantine-font-size-lg": "calc(var(--ui-font-size) * 18 / 14)",
+    "--mantine-font-size-xl": "var(--stat-value-size)",
+    "--mantine-line-height": "1.5",
+    "--mantine-radius-default": "var(--radius-field)",
+    "--mantine-radius-xs": "calc(var(--radius-field) * 0.5)",
+    "--mantine-radius-sm": "var(--radius-field)",
+    "--mantine-radius-md": "var(--radius-box)",
+    "--mantine-radius-lg": "var(--radius-box)",
+    "--mantine-radius-xl": "var(--radius-box)",
+    "--mantine-spacing-xs": "calc(var(--ui-gap) * 0.5)",
+    "--mantine-spacing-sm": "var(--ui-gap)",
+    "--mantine-spacing-md": "var(--card-p)",
+    "--mantine-spacing-lg": "calc(var(--card-p) * 1.25)",
+    "--mantine-spacing-xl": "calc(var(--card-p) * 1.5)",
+    "--mantine-color-body": "var(--panel)",
+    "--mantine-color-text": "var(--text)",
+    "--mantine-color-bright": "var(--text)",
+    "--mantine-color-dimmed": "var(--muted)",
+    "--mantine-color-placeholder": "var(--muted)",
+    "--mantine-color-anchor": "var(--accent)",
+    "--mantine-color-default": "var(--panel)",
+    "--mantine-color-default-hover": "var(--panel2)",
+    "--mantine-color-default-color": "var(--text)",
+    "--mantine-color-default-border": "var(--input-border)",
+    "--mantine-color-disabled": "var(--panel2)",
+    "--mantine-color-disabled-color": "var(--muted)",
+    "--mantine-color-disabled-border": "var(--shell-border)",
+    "--mantine-color-error": "var(--bad)",
+    "--mantine-color-success": "var(--good)",
+    "--mantine-primary-color-filled": "var(--accent)",
+    "--mantine-primary-color-filled-hover": "var(--accent-hover)",
+    "--mantine-primary-color-contrast": "var(--accent-text)",
+    "--mantine-primary-color-light": "var(--selected)",
+    "--mantine-primary-color-light-hover": "var(--side-hover)",
+    "--mantine-primary-color-light-color": "var(--selected-text)",
+    "--mantine-color-blue-filled": "var(--accent)",
+    "--mantine-color-blue-filled-hover": "var(--accent-hover)",
+    "--mantine-color-red-filled": "var(--bad)",
+    "--mantine-color-red-filled-hover": "color-mix(in oklab, var(--bad) 90%, var(--panel))",
+    "--mantine-color-green-filled": "var(--good)",
+    "--mantine-color-green-filled-hover": "color-mix(in oklab, var(--good) 90%, var(--panel))",
+    "--mantine-color-yellow-filled": "var(--warn)",
+    "--mantine-color-yellow-filled-hover": "color-mix(in oklab, var(--warn) 90%, var(--panel))",
+    "--mantine-color-gray-3": "var(--shell-border)",
+    "--mantine-color-gray-4": "var(--input-border)",
+    "--mantine-color-dark-4": "var(--shell-border)",
+  };
+  for (const [name, value] of Object.entries(expected)) {
+    assert.equal(emitted[name], value, `Mantine variable ${name}`);
+  }
+
+  for (let i = 0; i <= 9; i++) {
+    assert.ok(emitted[`--mantine-color-gray-${i}`], `missing --mantine-color-gray-${i}`);
+    assert.ok(emitted[`--mantine-color-dark-${i}`], `missing --mantine-color-dark-${i}`);
+  }
+
+  // Every first-party custom property referenced by Mantine must exist in :root (and color tokens in both themes).
+  const rootNames = new Set([
+    ...[...rule(":root", css).matchAll(/(--[\w-]+):/g)].map(([, name]) => name),
+    ...[...rule(":root", controls).matchAll(/(--[\w-]+):/g)].map(([, name]) => name),
+  ]);
+  const lightPalette = tokens(":root");
+  const darkPalette = tokens(':root[data-theme="dark"]');
+  for (const [name, value] of Object.entries(emitted)) {
+    assert.doesNotMatch(value, /#[\da-f]{3,8}\b/i, `${name} must not hardcode hex values`);
+    for (const [, ref] of value.matchAll(/var\((--[\w-]+)\)/g)) {
+      assert.ok(rootNames.has(ref), `${name} references unknown token ${ref}`);
+      if (ref in lightPalette) {
+        assert.ok(ref in darkPalette, `${name} references ${ref}, which is missing from dark theme`);
+      }
+    }
+  }
+});
+
+test("duplicate CSS resets are delegated to Mantine baseline and --focus is unified onto --accent", () => {
+  assert.match(webuiStyleEntry, /@import "@mantine\/core\/styles\/baseline\.layer\.css";/);
+  assert.match(mantineBaseline, /\*,\s*\*::before,\s*\*::after\s*\{\s*box-sizing:\s*border-box;\s*\}/);
+  assert.match(mantineBaseline, /input,\s*button,\s*textarea,\s*select\s*\{\s*font:\s*inherit;\s*\}/);
+  assert.match(mantineBaseline, /body,\s*:host\s*\{[^}]*margin:\s*0;[^}]*font-family:\s*var\(--mantine-font-family\);[^}]*font-size:\s*var\(--mantine-font-size-md\);[^}]*line-height:\s*var\(--mantine-line-height\);[^}]*color:\s*var\(--mantine-color-text\);/);
+
+  assert.doesNotMatch(css, /^\*\s*\{\s*box-sizing:\s*border-box;\s*\}/m, "style.css must not duplicate box-sizing reset");
+  assert.doesNotMatch(rule("html, body"), /(?:^|[;\s])margin\s*:/, "style.css must not duplicate body margin reset");
+  assert.equal(rule("body").trim(), "background: var(--bg);", "body rule keeps only app-specific canvas background");
+  assert.match(rule("html, body"), /min-height:\s*100dvh;/);
+  assert.doesNotMatch(controls, /:where\(button, input, select, textarea\)\s*\{\s*font:\s*inherit;\s*\}/,
+    "controls.css must not duplicate form font: inherit reset");
+
+  assert.doesNotMatch(css + controls, /--focus\b|#4389e5/i, "stale --focus token must be consolidated onto --accent");
+  assert.match(rule(".an-figure svg:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
+  assert.match(rule(".pa-sort:focus-visible"), /outline:\s*2px solid var\(--accent\)/);
+});
+
+test("pre-paint scripts sync both theme attributes and theme-color derives from --sidebar", async () => {
+  for (const page of ["../frontend/index.html", "../frontend/administration/index.html"]) {
+    const html = readFileSync(new URL(page, import.meta.url), "utf8");
+    const pageDom = new JSDOM(html);
+    const scriptEl = pageDom.window.document.querySelector("head > script");
+    const styleEl = pageDom.window.document.querySelector('head > link[rel="stylesheet"]');
+    assert.ok(scriptEl && styleEl, `${page} must include inline pre-paint script and stylesheet link`);
+    assert.ok(
+      (scriptEl.compareDocumentPosition(styleEl) & pageDom.window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+      `${page} pre-paint script must run before stylesheet link`,
+    );
+    const scriptCode = scriptEl.textContent;
+    pageDom.window.close();
+    for (const [saved, systemDark, expected] of [
+      ["light", true, "light"],
+      ["dark", false, "dark"],
+      [null, false, "light"],
+      [null, true, "dark"],
+    ]) {
+      const dataset = {};
+      vm.runInNewContext(scriptCode, {
+        localStorage: { getItem: () => saved },
+        matchMedia: () => ({ matches: systemDark }),
+        document: { documentElement: { dataset } },
+      });
+      assert.equal(dataset.theme, expected, `${page} data-theme (${saved}, dark=${systemDark})`);
+      assert.equal(dataset.mantineColorScheme, expected, `${page} data-mantine-color-scheme (${saved}, dark=${systemDark})`);
+    }
+  }
+
+  const dom = new JSDOM(
+    `<!doctype html><html><head><meta name="theme-color" content="#e0eeff"><style>${css}</style></head><body><div id="root"></div></body></html>`,
+    { url: "https://ui.example.test", pretendToBeVisual: true },
+  );
+  const { window } = dom;
+  const { document } = window;
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.window = window;
+    globalThis.document = document;
+    window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    const { createRoot } = await import("../tools/webui/node_modules/react-dom/client.js");
+    const { flushSync } = await import("../tools/webui/node_modules/react-dom/index.js");
+    const { useAppearance } = loadAppearance({ window, document });
+
+    let api;
+    function Probe() {
+      api = useAppearance();
+      return null;
+    }
+    const root = createRoot(document.getElementById("root"));
+    flushSync(() => root.render(React.createElement(Probe)));
+    assert.equal(document.documentElement.dataset.theme, "light");
+    assert.equal(document.documentElement.dataset.mantineColorScheme, "light");
+    assert.equal(document.querySelector('meta[name="theme-color"]').content, tokens(":root")["--sidebar"]);
+
+    flushSync(() => api.setPreference("dark"));
+    assert.equal(document.documentElement.dataset.theme, "dark");
+    assert.equal(document.documentElement.dataset.mantineColorScheme, "dark");
+    assert.equal(document.querySelector('meta[name="theme-color"]').content, tokens(':root[data-theme="dark"]')["--sidebar"]);
+
+    flushSync(() => root.unmount());
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    dom.window.close();
+  }
+});
