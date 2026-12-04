@@ -31,11 +31,14 @@ run v0.2.0 first. See [Database baseline](DATABASE-BASELINE.md).
 
 ## Publication
 
-GitHub Actions runs the pinned Release Please action after trusted main checks.
-It opens/updates release PRs; the owner merges them. The resulting release tag
+GitHub Actions runs the pinned Release Please action on trusted main pushes,
+beside the checks. It opens/updates release PRs; the owner merges them. The resulting release tag
 is published in the same workflow using the release's reported source SHA,
-which need not equal the workflow's triggering commit. If it differs, all existing
+which need not equal the workflow's triggering commit. Images are built while the
+checks run, but none is signed or promoted until they pass. If the source differs, all existing
 CI check groups must pass at that pinned source before any component publishes.
+A release can be created even when its commit's checks then fail; publish it by
+rerunning the failed jobs in that run or with `source=refs/tags/<tag>`.
 The retained plan preserves that tag and source on retries, with the same validation
 rule. Release Please runs only on the first attempt; retries never create another
 release. Owner-pushed `v*` tags also publish after checks. Creating a GitHub Release manually does not start a separate build;

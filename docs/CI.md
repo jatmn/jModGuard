@@ -188,7 +188,12 @@ They never publish images. Checkout does not persist credentials. A read-only
 workflow token authenticates the repository's Cargo Git patch while private.
 Pullfrog keeps its separate owner identity/command checks.
 
-After successful checks, trusted main pushes publish changed components. Owner
+After successful checks, trusted main pushes publish changed components. Release
+Please, source pinning and the component image builds run beside those checks;
+builds push only unsigned staging references. **Promote images**, which signs
+and moves every publication tag, still requires the checks (and release-source
+validation when it applies) to succeed in the same run. Staging references are
+not deleted afterwards, including when a later check fails. Owner
 pushes of `v*` tags publish release images. A daily schedule runs full validation
 and produces Nightly images if every gate passes. The owner can run **Publish → Run workflow**
 on `main`; leave `source` empty for checks only or supply a full lowercase commit
@@ -277,13 +282,17 @@ serialize per component, and trusted workflow runs share a concurrency group.
 ## Releases
 
 The pinned Release Please action uses `release-please-config.json` and
-`.release-please-manifest.json` after trusted main checks pass. It opens/updates
+`.release-please-manifest.json` on trusted main pushes, beside the checks. It opens/updates
 Stable release PRs and creates releases after the owner merges them. It never
 merges a PR. Enable GitHub Actions permission to create pull requests if using
 the default token. PRs created with `GITHUB_TOKEN` do not automatically trigger
 new PR workflows: the owner must close/reopen the release PR to start CI before
 merging it. A release created by this action is published within the same trusted
 workflow, since tags created with `GITHUB_TOKEN` do not trigger another run.
+Because the action no longer waits for the checks, it can create a release on
+the first attempt even when that commit's checks then fail. Its images are not
+promoted until a rerun of the failed jobs in the same run succeeds (the plan is
+restored) or the owner dispatches **Publish** with `source=refs/tags/<tag>`.
 The plan binds the action's release tag to its reported source SHA, which can
 differ from the workflow's triggering commit. When it differs, the same reusable
 CI workflow checks out that exact pinned source and validates the diff from the
@@ -293,7 +302,8 @@ commit's earlier event diff is not reused). If the release source is not a
 descendant of the validated commit, if the run is scheduled or non-main, if
 history is missing, or if any changed path cannot be classified, validation fails
 closed and runs every check group before any component can publish.
-A failed, cancelled, or skipped source-validation gate blocks all three publishers.
+The components are built from the pinned source while it is validated; a failed,
+cancelled, or skipped source-validation gate blocks signing and promotion of all three.
 Same-source releases reuse the checks already passed. Retries skip Release Please,
 restore the original tag/source, and apply the same source-validation rule.
 Owner-selected historical/manual publication keeps its existing policy: validate
