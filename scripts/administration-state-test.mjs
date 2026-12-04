@@ -1061,3 +1061,22 @@ test("Administration form controls render Mantine NativeSelect and TextInput wit
   assert.ok(alertInput?.classList.contains("mantine-TextInput-input"));
   assert.equal(alertInput.classList.contains("input"), false);
 });
+
+test("Administration cards render bordered Sentinel Paper cards without daisy classes", async () => {
+  const view = await ready(async (url) => response(url === "/api/me" ? { is_bot_owner: true } : state([record("bot")])));
+  const content = view.elements.get("content");
+  const cards = [componentCard(view, "bot"), content.querySelector("#alert-channel")];
+  for (const card of cards) {
+    assert.ok(card, "expected card element");
+    assert.ok(card.classList.contains("mantine-Paper-root"), "card renders Mantine Paper");
+    assert.ok(card.classList.contains("sf-card"), "card applies Sentinel surface class");
+    assert.equal(card.getAttribute("data-with-border"), "true", "card renders with border");
+    for (const retired of ["card", "card-border", "bg-base-100", "bg-base-200", "rounded-box"]) {
+      assert.equal(card.classList.contains(retired), false, `retired class ${retired}`);
+    }
+    assert.ok(card.querySelector(".sf-card-body"), "card uses .sf-card-body");
+    assert.ok(card.querySelector(".sf-card-title"), "card uses .sf-card-title");
+    assert.ok(card.querySelector(".sf-card-actions"), "card uses .sf-card-actions");
+    assert.equal(card.querySelector(".card-body, .card-title, .card-actions"), null);
+  }
+});

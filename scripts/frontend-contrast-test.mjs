@@ -303,6 +303,40 @@ test("daisy-era .table and .table-zebra classes are removed from frontend source
   }
 });
 
+test("daisy-era card, hero, bg-base, rounded-box and text-warning classes are removed from frontend sources", () => {
+  const retiredTokens = /(?:^|[\s"`])(?:card|card-border|card-body|card-title|card-actions|bg-base-100|bg-base-200|rounded-box|hero|hero-content|hero-copy|text-warning)(?=$|[\s"`])/;
+  const retiredCss = /(?:^|[^a-zA-Z0-9_-])\.(?:card|card-border|card-body|card-title|card-actions|bg-base-100|bg-base-200|rounded-box|hero|hero-content|hero-copy|text-warning)(?=[^a-zA-Z0-9_-]|$)/;
+  for (const file of [
+    "app.js", "administration.js", "appearance.js", "charts.js", "list-controls.js",
+    "controls.css", "style.css", "index.html", "administration/index.html",
+  ]) {
+    const source = readFileSync(new URL(`../frontend/${file}`, import.meta.url), "utf8");
+    if (file.endsWith(".css")) {
+      assert.doesNotMatch(source, retiredCss, file);
+    }
+    if (file.endsWith(".js")) {
+      for (const [, literal] of source.matchAll(/className:\s*("[^"\n]*"|`[^`]*`)/g)) {
+        assert.doesNotMatch(literal, retiredTokens, `${file}: ${literal}`);
+      }
+    }
+    if (file.endsWith(".html")) {
+      for (const [, literal] of source.matchAll(/class="([^"]*)"/g)) {
+        assert.doesNotMatch(literal, /(?:^|\s)(?:card|card-border|card-body|card-title|card-actions|bg-base-100|bg-base-200|rounded-box|hero|hero-content|hero-copy|text-warning)(?=$|\s)/, `${file}: ${literal}`);
+      }
+    }
+  }
+  assert.equal(declaration(rule(".sf-card-body"), "padding"), "var(--card-p)");
+  assert.equal(declaration(rule(".sf-card-body"), "gap"), "var(--ui-gap)");
+  assert.equal(declaration(rule(".sf-empty-panel"), "background"), "var(--hero)");
+  assert.equal(declaration(rule(".sf-empty-panel"), "border-color"), "var(--hero-border)");
+  assert.equal(declaration(rule(".sf-empty-panel-copy p"), "color"), "var(--hero-text)");
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    assert.ok(contrast(colors["--text"], colors["--hero"]) >= 4.5, `${theme} empty panel heading on --hero`);
+    assert.ok(contrast(colors["--hero-text"], colors["--hero"]) >= 4.5, `${theme} empty panel copy on --hero`);
+  }
+});
+
 test("Mantine Table maps stripe, hover, border and header tokens to Sentinel palette", () => {
   const appearance = readFileSync(new URL("../frontend/appearance.js", import.meta.url), "utf8");
   assert.match(appearance, /"--table-border-color":\s*"var\(--shell-border\)"/);
@@ -549,7 +583,7 @@ test("the page uses the scale tokens instead of the old touch-sized values", () 
 test("compact controls keep a visible focus ring with 3:1 contrast on every surface", () => {
   const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
   assert.ok(focus, "missing the shared :focus-visible rule");
-  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".mantine-Input-input", ".mantine-Checkbox-input", ".server-picker-trigger", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", "a", "summary"])
+  for (const control of [".mantine-Button-root", ".mantine-ActionIcon-root", ".mantine-Input-input", ".mantine-Checkbox-input", ".server-picker-trigger", ".menu button", ".tooltip-trigger", ".mantine-Notification-closeButton", ".table-scroll", "a", "summary"])
     assert.ok(focus[1].split(/,\s*/).includes(control), `focus ring must cover ${control}`);
   assert.match(focus[2], /outline:\s*2px solid var\(--accent\)/);
   assert.match(focus[2], /outline-offset:\s*2px/);
