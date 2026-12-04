@@ -61,8 +61,11 @@ function Field({ children, ...props }) {
 function Label(props) {
   return h("label", { htmlFor: useContext(FieldId), ...props });
 }
+function SentinelCard({ className = "", withBorder = true, ...props }) {
+  return h(Paper, { withBorder, ...props, className: className ? `sf-card ${className}` : "sf-card" });
+}
 function DraftCard({ group, children, ...props }) {
-  return h(DraftGroup.Provider, { value: group }, h(Paper, props, children));
+  return h(DraftGroup.Provider, { value: group }, h(SentinelCard, props, children));
 }
 function ActionButton({ onClick, savedFields, disabled, component = Button, ...props }) {
   const working = useContext(BusyContext);
@@ -875,8 +878,8 @@ function TabSystemLogChannels() {
     h("p", null, "Old per-server mappings need approval before delivery resumes. Old global mappings cannot receive system logs."),
     result.loading && h("p", { role: "status" }, "Loading system log destinations…"),
     result.error && h("p", { role: "alert" }, result.error.message),
-    result.data && h(Paper, { className: "card bg-base-100 card-border", "data-no-draft": true },
-      h("div", { className: "card-body" },
+    result.data && h(SentinelCard, { "data-no-draft": true },
+      h("div", { className: "sf-card-body" },
         enrolled.length ? h("label", null, "Server",
           h(FieldSelect, { value: selected?.guild_id || "",
             onChange: (event) => setGuildId(event.target.value) },
@@ -970,8 +973,8 @@ function TabServerEnrollment() {
   };
 
   return h(
-    Paper, { component: "section", className: "card bg-base-100 card-border" },
-    h("div", { className: "card-body" },
+    SentinelCard, { component: "section" },
+    h("div", { className: "sf-card-body" },
       h("h2", null, "Your servers"),
       state.me?.role_scope_missing && h("p", { role: "status" },
         "Sign out and sign in again so jModGuard can check your server roles."),
@@ -1404,11 +1407,11 @@ function UsageCard({ database: initial, stale, revision }) {
     }
   };
   return h(
-    Paper,
-    { component: "section", className: "card bg-base-100 card-border du-card", "aria-labelledby": headingId, "data-usage-stale": oldSample ? "1" : undefined },
+    SentinelCard,
+    { component: "section", className: "du-card", "aria-labelledby": headingId, "data-usage-stale": oldSample ? "1" : undefined },
     h(
       "div",
-      { className: "card-body" },
+      { className: "sf-card-body" },
       h(
         "header",
         { className: "du-head" },
@@ -1745,7 +1748,7 @@ function PlatformServerTable({ rows, totals, rangeLabel }) {
     ),
     h(
       "div",
-      { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Servers" },
+      { className: "table-scroll", tabIndex: 0, role: "region", "aria-label": "Servers" },
       h(
         Table,
         { className: "pa-table" },
@@ -2230,11 +2233,11 @@ function ResourceCard({ id, title, process, generatedAtMs, nowMs, range, chartFr
     ],
   }), [points, title, chartFrom, chartTo, memoryLimit]);
   return h(
-    Paper,
-    { component: "section", className: "card bg-base-100 card-border du-card br-card", "aria-labelledby": headingId, "data-freshness": freshness },
+    SentinelCard,
+    { component: "section", className: "du-card br-card", "aria-labelledby": headingId, "data-freshness": freshness },
     h(
       "div",
-      { className: "card-body" },
+      { className: "sf-card-body" },
       h(
         "header",
         { className: "du-head" },
@@ -2369,7 +2372,7 @@ function BunnyCostHistory({ history, services, configured }) {
     h("h4", { id: "resources-bunny-history", className: "du-metric-label" }, "Past months (UTC)"),
     rows.length === 0
       ? h("p", { className: "an-note muted" }, "No saved months yet.")
-      : h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
+      : h("div", { className: "table-scroll", tabIndex: 0, role: "region", "aria-labelledby": "resources-bunny-history" },
         h(Table, null,
           h(Table.Thead, null, h(Table.Tr, null,
             ...["Month", "Subtotal of known estimates", ...services.map(([, label]) => label)].map((label) =>
@@ -2479,7 +2482,7 @@ function BunnyCostPanel({ provider }) {
     h("p", { className: "an-note muted" },
       `${provider.month} (UTC). Bunny’s monthly figure is the authoritative Magic Containers projection. Partial estimates cover CPU, RAM, egress, and allocated volumes when available.`,
     ),
-    h("div", { className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Current Bunny costs" },
+    h("div", { className: "table-scroll", tabIndex: 0, role: "region", "aria-label": "Current Bunny costs" },
       h(Table, null,
         h(Table.Thead, null, h(Table.Tr, null,
           ...["Service", "Projected month (USD)", "Month-to-date estimate (USD)", "Last updated"].map((label) =>
@@ -2667,7 +2670,7 @@ function BotResources() {
         panelBody(() => [
           h(
             "div",
-            { key: "table", className: "table-scroll rounded-box", tabIndex: 0, role: "region", "aria-label": "Cost drivers per minute" },
+            { key: "table", className: "table-scroll", tabIndex: 0, role: "region", "aria-label": "Cost drivers per minute" },
             h(
               Table,
               { className: "br-costs" },
@@ -3077,7 +3080,7 @@ function Workspace({ appearance }) {
               { className: "workspace" },
               h(
                 "header",
-                { ref: navigationRefs.header, className: "navbar bg-base-100 workspace-header sf-hub-bar" },
+                { ref: navigationRefs.header, className: "workspace-header sf-hub-bar" },
                 h(
                   "div",
                   { className: "sf-hub-left" },
@@ -3192,11 +3195,11 @@ function Workspace({ appearance }) {
           { id: display.view, className: "welcome-view" },
           h(Appearance, appearance),
           h(
-            "div",
-            { className: "login-card card bg-base-100" },
+            SentinelCard,
+            { className: "login-card" },
             h(
               "div",
-              { className: "card-body" },
+              { className: "sf-card-body" },
               h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
               h(
                 "p",
@@ -4856,14 +4859,11 @@ async function reloadAfter(work, onSuccess, capturedGuild) {
 }
 
 function emptyPanel(title, body, action, attrs) {
+  const { className, ...rest } = attrs || {};
   return h(
-    Paper,
-    { className: "hero bg-base-200 rounded-box", ...(attrs || {}) },
-    h(
-      "div",
-      { className: "hero-content" },
-      h("div", { className: "hero-copy" }, h("h2", {}, title), h("p", {}, body), action || null),
-    ),
+    SentinelCard,
+    { className: className ? `sf-empty-panel ${className}` : "sf-empty-panel", ...rest },
+    h("div", { className: "sf-empty-panel-copy" }, h("h2", {}, title), h("p", {}, body), action || null),
   );
 }
 
@@ -4879,7 +4879,7 @@ function eventHeading(event) {
   return h(
     "div",
     { className: "event-heading" },
-    h("h3", { className: "card-title" }, eventLabel(event)),
+    h("h3", { className: "sf-card-title" }, eventLabel(event)),
     h("code", { className: "muted" }, event),
   );
 }
@@ -5023,8 +5023,8 @@ function DashboardTelemetryBento({ guildId }) {
   const failed = Boolean(analytics.error) && !data;
   const points = React.useMemo(() => toTrendPoints(data?.series), [data?.series]);
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card analytics-page", "aria-labelledby": "cc-telemetry-title" },
+    SentinelCard,
+    { component: "section", className: "sf-bento-card analytics-page", "aria-labelledby": "cc-telemetry-title" },
     h(
       "div",
       { className: "sf-bento-head" },
@@ -5053,8 +5053,8 @@ function ActiveShieldsCard({ rules }) {
   const liveCount = visible.filter((r) => quickRuleState(r) === "on").length;
   const editable = canEditSettings() && !isPreview();
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card", "aria-labelledby": "cc-shields-title" },
+    SentinelCard,
+    { component: "section", className: "sf-bento-card", "aria-labelledby": "cc-shields-title" },
     h(
       "div",
       { className: "sf-bento-head" },
@@ -5174,8 +5174,8 @@ function OwnerInfraStrip({ guildId }) {
   const shardMs = botCurrent?.gauges?.shard_latency_ms;
   const anyStale = !loading && (dbStale || botFreshness === "stale");
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-bento-card sf-infra", "aria-labelledby": "cc-infra-title" },
+    SentinelCard,
+    { component: "section", className: "sf-bento-card sf-infra", "aria-labelledby": "cc-infra-title" },
     h(
       "div",
       { className: "sf-bento-head" },
@@ -5263,12 +5263,12 @@ function tabDashboard() {
     ),
     setupLinks.length > 0 && !setupComplete(cfg) &&
       h(
-        Paper,
-        { component: "section", className: "card bg-base-100 card-border getting-started" },
+        SentinelCard,
+        { component: "section", className: "getting-started" },
         h(
           "div",
-          { className: "card-body" },
-          h("h3", { className: "card-title" }, "Getting started"),
+          { className: "sf-card-body" },
+          h("h3", { className: "sf-card-title" }, "Getting started"),
           h(
             "div",
             { className: "setup-links" },
@@ -5296,13 +5296,13 @@ function tabDashboard() {
       h(
         "div",
         { className: "row dashboard-overview-head" },
-        h("h3", { className: "card-title", id: "dashboard-overview" }, "Overview"),
+        h("h3", { className: "sf-card-title", id: "dashboard-overview" }, "Overview"),
         h(LastUpdated, { result }),
         h(ActionButton, { id: "refresh-dashboard", size: "sm", onClick: () => result.refresh() }, "Refresh"),
       ),
       h(
         Paper,
-        { className: "stats bg-base-100 w-full dashboard-stats" },
+        { withBorder: true, className: "stats w-full dashboard-stats" },
         // One row each for protection, moderation activity and server configuration.
         stat("Rules enabled", `${rulesOn} / ${rules.length}`, "rules-enabled"),
         stat("Rules in dry-run", rulesDry, "rules-dry-run"),
@@ -5781,8 +5781,8 @@ function RuleWorkbenchInspector({ record }) {
     ["Exemptions", glob ? summarizeRuleExemptions(glob) : "—", summarizeRuleExemptions(eff), glob != null && !canonicalEqual(canonicalRuleExemptions(glob), canonicalRuleExemptions(eff))],
   ];
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-wb-inspector", "aria-labelledby": "sf-rule-inspector-title" },
+    SentinelCard,
+    { component: "section", className: "sf-wb-inspector", "aria-labelledby": "sf-rule-inspector-title" },
     h(
       "div",
       { className: "sf-bento-head" },
@@ -6088,7 +6088,7 @@ function ruleCard(r, options = {}) {
           { className: "rule-heading" },
           h(
             "h3",
-            { className: "card-title" },
+            { className: "sf-card-title" },
             options.onSelect
               ? h(
                   UnstyledButton,
@@ -6122,7 +6122,7 @@ function ruleCard(r, options = {}) {
         ),
         h(
           "div",
-          { className: "card-actions" },
+          { className: "sf-card-actions" },
           canEditSettings() && h(IconButton, { action: "edit", label: "Edit", onClick: () => editRule(r) }),
         ),
       ),
@@ -6378,7 +6378,7 @@ function RuleEditorHeader({ title, enabled, dryRun, dryRunDisabled, enabledDisab
   return h(
     "div",
     { className: "editor-heading rule-editor-header" },
-    h("div", { className: "rule-editor-title" }, h("span", { className: "eyebrow" }, "AUTOMOD RULE"), h("h3", { className: "card-title" }, title)),
+    h("div", { className: "rule-editor-title" }, h("span", { className: "eyebrow" }, "AUTOMOD RULE"), h("h3", { className: "sf-card-title" }, title)),
     h(
       "div",
       { className: "rule-toggles" },
@@ -7612,11 +7612,11 @@ function RuleStatusCard({ record, trigger }) {
       }
     }, null);
   return h(
-    Paper,
-    { component: "section", className: "card bg-base-100 card-border list-card list-status", "aria-label": "Rule status", "data-no-draft": true },
+    SentinelCard,
+    { component: "section", className: "list-card list-status", "aria-label": "Rule status", "data-no-draft": true },
     h(
       "div",
-      { className: "card-body" },
+      { className: "sf-card-body" },
       canEditSettings()
         ? h(RuleEditorHeader, {
             key: attempt,
@@ -7627,7 +7627,7 @@ function RuleStatusCard({ record, trigger }) {
             onEnabled: toggle("enabled"),
             onDryRun: toggle("dry_run"),
           })
-        : h("h3", { className: "card-title" }, record.name),
+        : h("h3", { className: "sf-card-title" }, record.name),
       h(RuleSummary, {
         text: inactive
           ? `${record.name} is inactive. Open it to convert it.`
@@ -7649,9 +7649,9 @@ function RuleStatusCard({ record, trigger }) {
 
 function ListCard({ title, children, className = "" }) {
   return h(
-    Paper,
-    { component: "section", className: `card bg-base-100 card-border list-card ${className}`.trim(), "aria-label": title },
-    h("div", { className: "card-body" }, h("h3", { className: "card-title" }, title), children),
+    SentinelCard,
+    { component: "section", className: `list-card ${className}`.trim(), "aria-label": title },
+    h("div", { className: "sf-card-body" }, h("h3", { className: "sf-card-title" }, title), children),
   );
 }
 
@@ -7780,11 +7780,11 @@ function tabBadwords() {
     h(RuleStatusCard, { record: badwordsRule(), trigger: RULE_TRIGGERS.badword.phrase() }),
     canEditSettings() && h(
       DraftCard,
-      { group: "badwords", className: "card bg-base-100 card-border list-card list-add" },
+      { group: "badwords", className: "list-card list-add" },
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Add words"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Add words"),
         h(
           "div",
           { className: "list-form-row" },
@@ -7905,23 +7905,22 @@ function tabBadwords() {
     }),
     canEditSettings() && h(
       DraftCard,
-      { group: "badwords-test" },
-      h(
-        "details",
-        {
-          className: "card bg-base-100 card-border list-card list-extra",
-          // Open stays open after the remount each save makes; it resets on leaving the page.
-          open: testerOpen,
-          onToggle: (event) => {
-            const open = event.currentTarget.open;
-            if (open !== Boolean(ui.getSnapshot().draftBaselines["badwords:tester-open"]))
-              ui.set({ draftBaselines: { ...ui.getSnapshot().draftBaselines, "badwords:tester-open": open } });
-          },
+      {
+        group: "badwords-test",
+        component: "details",
+        className: "list-card list-extra",
+        // Open stays open after the remount each save makes; it resets on leaving the page.
+        open: testerOpen,
+        onToggle: (event) => {
+          const open = event.currentTarget.open;
+          if (open !== Boolean(ui.getSnapshot().draftBaselines["badwords:tester-open"]))
+            ui.set({ draftBaselines: { ...ui.getSnapshot().draftBaselines, "badwords:tester-open": open } });
         },
-        h("summary", null, "Live tester"),
-        h(
-          "div",
-          { className: "card-body" },
+      },
+      h("summary", null, "Live tester"),
+      h(
+        "div",
+        { className: "sf-card-body" },
           h("p", { className: "field-help" }, "Checks text against your list and the draft above. It doesn't take any action."),
           h(
             ListFormSubmit,
@@ -7953,7 +7952,6 @@ function tabBadwords() {
           ),
           result ? h(BadwordTestResult, { result }) : null,
         ),
-      ),
     ),
   );
 }
@@ -8085,8 +8083,8 @@ function CommandWorkbenchInspector({ record, prefix, canManage }) {
         ? h(Badge, { component: "span", className: "badge badge-info" }, "inherited from global")
         : h(Badge, { component: "span", className: "badge" }, "server only");
   return h(
-    Paper,
-    { component: "section", withBorder: true, className: "card bg-base-100 sf-card sf-wb-inspector", "aria-labelledby": "sf-cmd-inspector-title" },
+    SentinelCard,
+    { component: "section", className: "sf-wb-inspector", "aria-labelledby": "sf-cmd-inspector-title" },
     h(
       "div",
       { className: "sf-bento-head" },
@@ -8707,7 +8705,7 @@ function CommandEditor({ record: c }) {
         "div",
         { className: "rule-editor-title" },
         h("span", { className: "eyebrow" }, builtin ? "BUILT-IN COMMAND" : isPlan ? "CUSTOM COMMAND" : "COMMAND"),
-        h("h3", { className: "card-title" }, isNew ? "New custom command" : `Edit command: ${c.name}`),
+        h("h3", { className: "sf-card-title" }, isNew ? "New custom command" : `Edit command: ${c.name}`),
       ),
       h(
         "div",
@@ -9362,10 +9360,10 @@ function TemplateCard({ record: t }) {
   const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", true, `template:${t.event}:scope`);
   return h(
     DraftCard,
-    { group: `template:${t.event}`, className: "card bg-base-100 card-border template-card" },
+    { group: `template:${t.event}`, className: "template-card" },
     h(
       "div",
-      { className: "card-body" },
+      { className: "sf-card-body" },
       eventHeading(t.event),
       h(
         "div",
@@ -9488,8 +9486,8 @@ function tabLogChannels() {
       "div",
       { className: channels.length > 0 ? "sf-workbench sf-workbench-logs" : "" },
       channels.length > 0 && h(
-        Paper,
-        { component: "nav", withBorder: true, className: "card bg-base-100 sf-card sf-log-nav", "aria-label": "Log event streams" },
+        SentinelCard,
+        { component: "nav", className: "sf-log-nav", "aria-label": "Log event streams" },
         h(
           ActionButton,
           {
@@ -9558,8 +9556,8 @@ function LogChannelCard({ lc }) {
   });
   const scopeSelRef = useRef(null);
   const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", false);
-  if (!canEditSettings()) return h(Paper, { className: "card bg-base-100 card-border log-channel-card" },
-    h("div", { className: "card-body" },
+  if (!canEditSettings()) return h(SentinelCard, { className: "log-channel-card" },
+    h("div", { className: "sf-card-body" },
       eventHeading(lc.event),
       h("p", null, `Destination channel: ${input.props.defaultValue || "Not set"}`),
       h("p", null, `Ignored users or bots: ${(lc.ignore?.users || []).join(", ") || "None"}`),
@@ -9568,10 +9566,10 @@ function LogChannelCard({ lc }) {
   );
   return h(
     DraftCard,
-    { group: `log:${lc.event}`, className: "card bg-base-100 card-border log-channel-card" },
+    { group: `log:${lc.event}`, className: "log-channel-card" },
     h(
       "div",
-      { className: "card-body" },
+      { className: "sf-card-body" },
       h(
         "div",
         { className: "row title-row" },
@@ -10596,7 +10594,7 @@ function tabMembers() {
           parts.push(
             h(
               "h3",
-              { className: "card-title" },
+              { className: "sf-card-title" },
               displayName ? `History for ${displayName} (${userId})` : `History for ${userId}`,
             ),
           );
@@ -10771,11 +10769,11 @@ function tabMembers() {
     ),
     h(MemberImportStatus, { store: syncView }),
     h(
-      Paper,
-      { component: "section", className: "card bg-base-100 card-border" },
+      SentinelCard,
+      { component: "section" },
       h(
         "div",
-        { className: "card-body" },
+        { className: "sf-card-body" },
         h(ListControls, { controls }),
         h(
           "div",
@@ -10805,9 +10803,9 @@ function tabMembers() {
     ),
     detailParts.length
       ? h(
-          Paper,
-          { component: "section", className: "card bg-base-100 card-border", "aria-label": "Member history" },
-          h("div", { className: "card-body" }, ...detailParts),
+          SentinelCard,
+          { component: "section", "aria-label": "Member history" },
+          h("div", { className: "sf-card-body" }, ...detailParts),
         )
       : null,
   );
@@ -11710,9 +11708,9 @@ function tabCases() {
     ),
     progress !== null ? h(ListLoadProgress, { loaded: progress, onCancel: () => handlers.current.cancel?.() }) : null,
     rows === null ? h(
-      Paper,
-      { className: "card bg-base-100 card-border", role: "status", "aria-live": "polite" },
-      h("div", { className: "card-body" }, "Loading cases…"),
+      SentinelCard,
+      { role: "status", "aria-live": "polite" },
+      h("div", { className: "sf-card-body" }, "Loading cases…"),
     ) : h(PagedTable, {
       headings: CASE_LIST.columns.map((column) =>
         removedView ? column.label : h(ListSortHeading, { key: column.key, column, controls })),
@@ -11822,11 +11820,11 @@ function tabSettings() {
   else cards.push(
     h(
       DraftCard,
-      { group: "settings", className: "card bg-base-100 card-border" },
+      { group: "settings" },
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "This server"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "This server"),
         cfg.nickname_reconcile?.state === "terminal"
           ? h(
               "p",
@@ -11989,11 +11987,11 @@ function tabSettings() {
   if (canEditCaseRemoval) cards.push(
     h(
       DraftCard,
-      { group: "roles", className: "card bg-base-100 card-border" },
+      { group: "roles" },
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Case removal"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Case removal"),
         h(
           "p",
           { className: "muted" },
@@ -12006,7 +12004,7 @@ function tabSettings() {
         ),
         h(
           "div",
-          { className: "card-actions" },
+          { className: "sf-card-actions" },
           h(
             ActionButton,
             {
@@ -12042,11 +12040,11 @@ function tabSettings() {
     cards.push(
       h(
         DraftCard,
-        { group: "global", className: "card bg-base-100 card-border" },
+        { group: "global" },
         h(
           "div",
-          { className: "card-body" },
-          h("h3", { className: "card-title" }, "Global defaults (applies to all servers)"),
+          { className: "sf-card-body" },
+          h("h3", { className: "sf-card-title" }, "Global defaults (applies to all servers)"),
           h(
             "p",
             { className: "muted", style: { marginBottom: ".5rem" } },
@@ -12088,11 +12086,11 @@ function tabSettings() {
   if (canManageServer() && !isPreview()) cards.push(
     h(
       DraftCard,
-      { group: "copy", className: "card bg-base-100 card-border" },
+      { group: "copy" },
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Copy configuration from another server"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Copy configuration from another server"),
         h(
           "p",
           { className: "muted", style: { marginBottom: ".5rem" } },
@@ -12188,11 +12186,11 @@ function AccessRolesCard({ settings, revisions }) {
   };
   return h(
     DraftCard,
-    { group: "access-roles", className: "card bg-base-100 card-border" },
+    { group: "access-roles" },
     h(
       "div",
-      { className: "card-body" },
-      h("h3", { className: "card-title" }, "Web UI access by role"),
+      { className: "sf-card-body" },
+      h("h3", { className: "sf-card-title" }, "Web UI access by role"),
       h("p", { className: "muted" }, "Members with a listed role can sign in and open this server only."),
       h(GoodToKnow, {
         items: [
@@ -12250,7 +12248,7 @@ function AccessRolesCard({ settings, revisions }) {
             ),
             h(
               "div",
-              { className: "card-actions" },
+              { className: "sf-card-actions" },
               h(
                 ActionButton,
                 {
@@ -12983,9 +12981,9 @@ function DataTable({
   ...tableProps
 }) {
   return h(
-    "div",
+    Paper,
     {
-      className: "table-scroll rounded-box bg-base-100",
+      className: "table-scroll",
       tabIndex: 0,
       role: "region",
       "aria-label": "Scrollable data table",
@@ -13306,9 +13304,9 @@ function tabKnownSpam() {
       ],
     }),
     h(RuleStatusCard, { record: rule, trigger: RULE_TRIGGERS.known_spam.phrase() }),
-    canEditSettings() && h(DraftCard, { group: "known-spam", className: "card bg-base-100 card-border list-card list-add" },
-      h("div", { className: "card-body" },
-        h("h3", { className: "card-title" }, "Add spam"),
+    canEditSettings() && h(DraftCard, { group: "known-spam", className: "list-card list-add" },
+      h("div", { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Add spam"),
         h("div", { className: "list-form-row" },
           field("Entry type", h(FieldSelect, { "data-no-draft": true, value: kind, onChange: (event) => setKind(event.target.value) },
             h("option", { value: "sample" }, "Full message sample"),
@@ -13370,9 +13368,9 @@ function tabKnownSpam() {
         }) : h("span", { className: "muted" }, "Owner only"))),
       ),
     }),
-    h("details", { className: "card bg-base-100 card-border list-card list-extra" },
+    h(SentinelCard, { component: "details", className: "list-card list-extra" },
       h("summary", null, "Paste-as-sample examples (not active until saved)"),
-      h("div", { className: "card-body" },
+      h("div", { className: "sf-card-body" },
         h("p", null, "Copy the full owner sample you want to save into the sample field. These examples are not preloaded entries."),
         h("pre", { style: { whiteSpace: "pre-wrap" } }, STOCKS_SPAM_EXAMPLE),
         h("pre", { style: { whiteSpace: "pre-wrap" } }, AI_SPAM_EXAMPLE),
@@ -13427,11 +13425,11 @@ function tabKnownBadImages() {
     h(RuleStatusCard, { record: rule, trigger: rule ? knownBadTrigger(rule.effective) : "" }),
     canEditSettings() && h(
       DraftCard,
-      { group: "known-bad-images", className: "card bg-base-100 card-border list-card list-add" },
+      { group: "known-bad-images", className: "list-card list-add" },
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Add an image"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Add an image"),
         h("div", { className: "list-entry" },
           field("SHA-256 digest", h(FieldInput, {
             className: "mono", draftKey: "known-bad:hash", "data-hash": true, maxLength: 64,
@@ -14230,12 +14228,12 @@ function TabDeletions() {
     h("h2", null, "Deletions"),
     h(DeletionIntro, { retention: result.data?.retention }),
     !isPreview() && h(
-      Paper,
-      { className: "card bg-base-100 card-border" },
+      SentinelCard,
+      {},
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Record a request"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Record a request"),
         h("div", { className: "row form-row", "data-no-draft": true },
           field("Requester's Discord user ID", h(FieldInput, {
             type: "text", inputMode: "numeric", value: subject,
@@ -14369,12 +14367,12 @@ function TabOwnerDeletions() {
     (result.data?.unavailable_guilds || []).length > 0 &&
       h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${result.data.unavailable_guilds.join(", ")}`),
     h(
-      Paper,
-      { className: "card bg-base-100 card-border" },
+      SentinelCard,
+      {},
       h(
         "div",
-        { className: "card-body" },
-        h("h3", { className: "card-title" }, "Record a request for every server"),
+        { className: "sf-card-body" },
+        h("h3", { className: "sf-card-title" }, "Record a request for every server"),
         h("div", { className: "row form-row", "data-no-draft": true },
           field("Requester's Discord user ID", h(FieldInput, {
             type: "text", inputMode: "numeric", value: subject,

@@ -1130,7 +1130,7 @@ test('dashboard shows the configured and measured stats in one compact grid', as
   assert.equal(grids[0].children.length, expected.length, 'no stat dropped or duplicated');
   for (const [label, shown] of expected) assert.equal(value(label), shown, label);
   // The hero, its eyebrow and the separate explainer band are gone.
-  assert.equal(dashboard.querySelector('.hero, .dashboard-hero, .eyebrow, .dashboard-note')?.className ?? null, null);
+  assert.equal(dashboard.querySelector('.sf-empty-panel, .hero, .dashboard-hero, .eyebrow, .dashboard-note')?.className ?? null, null);
   const header = dashboard.querySelector('.page-header');
   assert.ok(Boolean(header), 'expected a page header');
   assert.equal(header.querySelectorAll('h2').length, 1);
@@ -1348,7 +1348,7 @@ test('analytics opens with a one-line header, range selector and info tip, then 
   app.state.config = ANALYTICS_CONFIG;
   const panel = app.tabAnalytics();
   await settle();
-  assert.equal(panel.querySelector('.hero, .dashboard-hero, .eyebrow')?.className ?? null, null);
+  assert.equal(panel.querySelector('.sf-empty-panel, .hero, .dashboard-hero, .eyebrow')?.className ?? null, null);
   const header = panel.querySelector('.page-header');
   assert.equal(header.querySelector('h2').textContent, 'Analytics');
   assert.match(header.querySelector('.page-header-detail').textContent, /First · last 30 days \(UTC\)/);
@@ -2844,7 +2844,7 @@ test('Members lays out a finished import as one summary line with its history be
   const panel = h.app.tabMembers();
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.card'), 'a finished one-time import does not lead the page as a card');
+  assert.ok(!card.closest('.sf-card'), 'a finished one-time import does not lead the page as a card');
   assert.equal(textOf(memberCoverage(panel)), 'Member list: up to date');
   assert.ok(memberCoverage(panel).compareDocumentPosition(card) & h.window.Node.DOCUMENT_POSITION_FOLLOWING);
   // One line: counts, completion date and duration.
@@ -2888,7 +2888,7 @@ test('Members lays out a finished import as one summary line with its history be
   fire(findNode(panel, n => n.localName === 'button' && n.getAttribute('aria-label') === 'View history'), 'click');
   await settle();
   const history = findNode(panel, n => n.getAttribute?.('aria-label') === 'Member history');
-  assert.deepEqual([...history.children].map(n => n.className), ['card-body']);
+  assert.deepEqual([...history.children].map(n => n.className), ['sf-card-body']);
 });
 
 test('Members keeps a running import compact but visible outside Details', async () => {
@@ -2951,8 +2951,8 @@ test('Members describes a server that was never imported in one line with no emp
   const panel = memberView(h);
   await settle();
   const card = memberImport(panel);
-  assert.ok(!card.closest('.card'), 'no import card');
-  assert.ok(!card.querySelector('details, table, dl, progress, .card'), 'nothing to expand before a first run exists');
+  assert.ok(!card.closest('.sf-card'), 'no import card');
+  assert.ok(!card.querySelector('details, table, dl, progress, .sf-card'), 'nothing to expand before a first run exists');
   assert.equal(textOf(memberImportStatus(panel)),
     'The bot will create the first import job when it is online. Import controls become available after that job exists.');
   assert.match(textOf(memberCoverage(panel)), /^Member list: partial/);
@@ -11120,7 +11120,7 @@ test('known spam acknowledged Global add keeps Global selected when the refresh 
   assert.match(content().textContent, /Configuration unavailable/);
   await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Retry'), 'click');
   assert.equal(scopeSelect().value, 'global', 'the acknowledged scope stays selected after the refresh recovers');
-  assert.equal(content().querySelector('.card [role="alert"]'), null, 'an acknowledged add is not reported as unconfirmed');
+  assert.equal(content().querySelector('.sf-card [role="alert"]'), null, 'an acknowledged add is not reported as unconfirmed');
   assert.deepEqual(Object.keys(h.app.currentDrafts()), []);
   assert.equal(h.app.isDirty(), false);
 });
@@ -11144,7 +11144,7 @@ test('known spam add failure stays with its draft without claiming an outcome th
   const sample = content().querySelector('textarea');
   sample.value = 'Join our stocks community'; await fire(sample, 'input');
   const add = label => fire([...content().querySelectorAll('button')].find(b => b.textContent === label), 'click');
-  const alert = () => content().querySelector('.card [role="alert"]')?.textContent || '';
+  const alert = () => content().querySelector('.sf-card [role="alert"]')?.textContent || '';
   await add('Add sample');
   assert.equal(alert(), 'Sample not confirmed as added: known spam entry already exists');
   assert.equal(h.app.currentDrafts()['known-spam:sample'].value, 'Join our stocks community');
@@ -17933,4 +17933,51 @@ test('workspace form controls render Mantine TextInput, NativeSelect, Textarea, 
   const textarea = h.document.querySelector('#content textarea');
   assert.ok(textarea?.classList.contains('mantine-Textarea-input'), 'multiline fields use Mantine Textarea');
   assert.equal(textarea.classList.contains('textarea'), false);
+});
+
+test('workspace cards and emptyPanel render Sentinel Paper cards without daisy classes', async () => {
+  const h = harness();
+  const retired = ['card', 'card-border', 'card-body', 'card-title', 'card-actions', 'bg-base-100', 'bg-base-200', 'rounded-box', 'hero', 'hero-content', 'hero-copy'];
+  const assertNoRetired = (root, label) => {
+    for (const cls of retired) {
+      assert.equal(root.classList?.contains(cls) || false, false, `${label} must not have .${cls}`);
+      assert.equal(root.querySelector(`.${cls}`), null, `${label} subtree must not have .${cls}`);
+    }
+  };
+
+  h.app.state.config = {
+    enrollment_id: 'e1',
+    settings: { prefix: '!', bot_name: '' },
+    global_settings: { prefix: '!' },
+    rules: [{ rule_id: 'badword', name: 'Badwords', effective: { enabled: true, dry_run: false, actions: [{ at: 1, action: 'warn' }] } }],
+    commands: [],
+    log_channels: [],
+    badwords: [],
+    templates: [],
+  };
+  h.app.navigate('badwords');
+  await settle();
+  const badwordsCards = [...h.document.querySelectorAll('#content .sf-card')];
+  assert.equal(badwordsCards.length, 4, 'badwords renders status, add, table, and collapsible tester Sentinel cards');
+  for (const card of badwordsCards) {
+    assert.ok(card.classList.contains('mantine-Paper-root'), 'card renders Mantine Paper');
+    assert.equal(card.getAttribute('data-with-border'), 'true', 'card has Paper border');
+    assert.ok(card.querySelector('.sf-card-body'), 'card uses .sf-card-body');
+  }
+  const tester = h.document.querySelector('#content details.list-extra');
+  assert.ok(tester?.classList.contains('mantine-Paper-root'), 'collapsible tester renders directly as Paper details');
+  assert.ok(tester.classList.contains('sf-card'));
+  assertNoRetired(h.document.querySelector('#content'), 'badwords workspace');
+
+  h.app.state.config = null;
+  h.app.state.configRead = { activity: 'idle', error: 'Temporary outage' };
+  h.app.renderTab();
+  await settle();
+  const empty = h.document.querySelector('#content .sf-empty-panel');
+  assert.ok(empty, 'emptyPanel renders .sf-empty-panel');
+  assert.ok(empty.classList.contains('mantine-Paper-root'), 'emptyPanel uses Mantine Paper');
+  assert.ok(empty.classList.contains('sf-card'), 'emptyPanel uses .sf-card');
+  assert.equal(empty.getAttribute('data-with-border'), 'true', 'emptyPanel uses Paper border');
+  assert.ok(empty.querySelector('.sf-empty-panel-copy'), 'emptyPanel wraps copy cleanly');
+  assertNoRetired(empty, 'emptyPanel');
 });
