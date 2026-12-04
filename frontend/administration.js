@@ -292,7 +292,7 @@ function BackupsSection({ display }) {
             disabled: busy,
             onClick: onCreateBackup,
           }, busy ? "Working…" : "Create backup")),
-        h("div", { id: "backup-artifacts", className: "backup-artifacts" },
+        h("div", { id: "backup-artifacts" },
           h("h3", { className: "backup-subheading" }, "Available backups & pre-restore snapshots"),
           artifacts.length === 0
             ? h("p", { className: "muted" }, "No backups have been created during this API session yet.")

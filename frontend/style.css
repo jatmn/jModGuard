@@ -515,13 +515,13 @@ pre.code { background: var(--panel2); border: 1px solid var(--shell-border); bor
 }
 
 .administration-info { display: grid; gap: var(--ui-gap); }
-.administration-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.administration-tabs { display: flex; align-items: center; gap: .375rem; flex-wrap: wrap; }
 .administration-backups { display: grid; gap: var(--ui-gap); }
-.backup-subheading { margin: 8px 0 4px; font-size: 14px; }
-.backup-subpanel { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px solid var(--shell-border); }
-.backup-warnings { margin: 0; padding-left: 20px; display: grid; gap: 4px; font-size: 13px; }
-.backup-confirm-box { display: flex; flex-direction: column; gap: 8px; }
-.backup-table { width: 100%; font-size: 13px; }
+.backup-subheading { margin: .5rem 0 .25rem; font-size: .875rem; }
+.backup-subpanel { display: flex; flex-direction: column; gap: .625rem; padding-top: .625rem; border-top: 1px solid var(--shell-border); }
+.backup-warnings { margin: 0; padding-inline-start: 1.25rem; display: grid; gap: .25rem; font-size: var(--ui-font-size-sm); }
+.backup-confirm-box { display: flex; flex-direction: column; gap: .5rem; }
+.backup-table { width: 100%; font-size: var(--ui-font-size-sm); }
 
 /* Shared chart layout. SVG plots supply their fixed height. */
 .chart-page { display: contents; }
