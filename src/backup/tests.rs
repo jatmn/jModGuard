@@ -1105,7 +1105,8 @@ async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_
 #[tokio::test]
 async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply() {
     let dir = TempFixtureDir::new("startup-recovery");
-    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let (core, tenant) = open_fixture_deployment(&dir, true);
+    let ev_root = dir.join("evidence");
     {
         let conn = core.raw_database().connect().unwrap();
         conn.execute(
@@ -1116,6 +1117,46 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
         .await
         .unwrap();
     }
+    // Populate default local guild store (`core.db.guild.db`) and local evidence too.
+    let enrollment = crate::db::enroll_guild(&core, 4242, 1_733_220_000_000)
+        .await
+        .unwrap()
+        .expect("enrolled");
+    let scope = tenant.activate(enrollment.clone()).await.unwrap().unwrap();
+    let RecordCase::Created(case_id) = tenant
+        .record_selected_case(enrollment.clone(), sample_case(88, "crash case"))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Created case");
+    };
+    let ev_bytes = b"startup-recovery-evidence-bytes".to_vec();
+    let ev_src = dir.join("crash-ev.bin");
+    std::fs::write(&ev_src, &ev_bytes).unwrap();
+    let origin = EvidenceOrigin {
+        channel_id: 71,
+        message_id: 72,
+        attachment_id: 73,
+    };
+    let ev_id = crate::tenant::attachment_evidence_id(&origin).unwrap();
+    tenant
+        .capture_selected_attachment(
+            enrollment.clone(),
+            case_id.clone(),
+            origin,
+            ev_bytes.len() as u64,
+            ev_src,
+        )
+        .await
+        .unwrap();
+    let obj_key = format!(
+        "evidence/{}/{}/{}/{}",
+        scope.guild_id(),
+        scope.enrollment().id,
+        case_id.as_str(),
+        ev_id.as_str()
+    );
 
     // Persist a verified pre-restore snapshot and durable pending-restore journal.
     let recovery_dir = persistent_recovery_dir(core.path(), &dir.path);
@@ -1136,26 +1177,36 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     )
     .unwrap();
 
-    // Simulate a crash mid-replay after dropping `meta` and `events`!
+    // Simulate a crash mid-replay after dropping core tables and deleting local evidence!
     {
         let conn = core.raw_database().connect().unwrap();
         conn.execute("DROP TABLE meta", ()).await.unwrap();
         conn.execute("DROP TABLE events", ()).await.unwrap();
     }
+    tenant.delete_evidence_for_rollback(&obj_key).await.unwrap();
     let core_path = core.path().to_path_buf();
+    let storage_id = tenant.backup_evidence_storage_id().unwrap();
     drop(tenant);
     drop(core);
 
-    // Production startup recovery hook runs before Db::open_with and restores cleanly!
+    // Production startup recovery hook runs before Db::open_with and restores core,
+    // default local guild store (`core.db.guild.db`), and evidence cleanly!
     let db_cfg = DbConfig {
         path: core_path.clone(),
         url: String::new(),
         token: String::new(),
         pool_size: 4,
     };
+    let ev_cfg = EvidenceConfig {
+        backend: "local".to_owned(),
+        root: ev_root,
+        storage_id,
+        ..EvidenceConfig::default()
+    };
     let recovered = recover_interrupted_restore_before_open(
         &db_cfg,
         &GuildStoresConfig::default(),
+        &ev_cfg,
         &recovery_dir,
     )
     .await
@@ -1163,8 +1214,10 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     assert!(recovered);
     assert!(!recovery_dir.join("pending-restore.json").exists());
 
-    // Normal Db::open succeeds and original data is intact!
+    // Normal Db::open + TenantRuntime::open succeed and core, guild store, and evidence are intact!
     let reopened = Db::open(&core_path, 4).unwrap();
+    let reopened_tenant =
+        TenantRuntime::open(&reopened, &db_cfg, &GuildStoresConfig::default(), &ev_cfg).unwrap();
     let restored_data: String = reopened
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
@@ -1178,6 +1231,74 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
         .await
         .unwrap();
     assert_eq!(restored_data, r#"{"survive":"crash"}"#);
+    let (_, restored_ev) = reopened_tenant
+        .read_available_evidence(enrollment, case_id, ev_id)
+        .await
+        .unwrap()
+        .expect("evidence must be recovered on startup");
+    assert_eq!(restored_ev, ev_bytes);
+}
+
+#[tokio::test]
+async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer_past_expiry() {
+    let dir = TempFixtureDir::new("lease-during-replay");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let owner_a = "a".repeat(32);
+    let owner_b = "b".repeat(32);
+    let t0 = 1_733_220_000_000_i64;
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // Owner A claims a real production writer lease.
+    assert!(
+        crate::db::claim_active_bot(&core, &owner_a, t0, refuse.clone())
+            .await
+            .unwrap()
+    );
+    let gen_a = core.leased_generation().expect("generation armed");
+
+    // Export an archive while owner A holds the lease (archive contains meta rows).
+    let archive = dir.join("lease-snap.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    // Arm restore_fence as during maintenance replay.
+    core.set_restore_fence(true).await.unwrap();
+
+    // Even past the original lease TTL, a competing writer B CANNOT claim the lease
+    // because restore_fence='1' stays live in `meta` throughout replay!
+    let past_ttl = t0 + crate::db::ACTIVE_BOT_LEASE_TTL_MS + 10_000;
+    let competitor = crate::db::claim_active_bot(&core, &owner_b, past_ttl, refuse.clone()).await;
+    assert!(
+        competitor.is_err() || matches!(competitor, Ok(false)),
+        "competing writer must not claim lease while restore_fence='1' is active: {competitor:?}"
+    );
+
+    // Owner A's maintenance renewal extends the live lease in `meta` before expiry.
+    assert!(
+        crate::db::renew_active_bot_during_backup_maintenance(&core, &owner_a, t0 + 5_000)
+            .await
+            .unwrap()
+    );
+
+    // Run full restore replay + post-restore bootstrap.
+    let pre = dir.join("pre-lease.jmgbak");
+    apply_restore_to_deployment(&core, &tenant, &archive, &pre, None, "!", 30, |_, _| {})
+        .await
+        .unwrap();
+
+    // Owner A retains the exact same generation and space-delimited lease in `meta`!
+    assert_eq!(core.leased_generation(), Some(gen_a));
+    let lease_row: String = core
+        .with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let v = crate::db::meta_string_conn(&tx, "active_bot_lease")?.unwrap();
+            tx.finish_read()?;
+            Ok(v)
+        })
+        .await
+        .unwrap();
+    assert!(lease_row.starts_with(&format!("{owner_a} ")));
 }
 
 #[tokio::test]

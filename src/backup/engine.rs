@@ -917,11 +917,12 @@ where
         )));
     }
 
-    // Preserve live backup/restore audit history (including the preview entry for
-    // this restore) so replay never rewinds the owner-visible audit log.
-    let preserved_audit = crate::db::list_backup_audit(core, crate::db::MAX_BACKUP_AUDIT_LIMIT)
+    // Preserve FULL live backup/restore audit history (including the preview entry
+    // for this restore) and fail closed if the snapshot read fails.
+    let preserved_audit = crate::db::list_all_backup_audit(core)
         .await
-        .unwrap_or_default();
+        .context("failed to snapshot live backup_audit_log before restore")
+        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
 
     // Snapshot the set of existing evidence object keys before restore so we can
     // clean up newly written keys on rollback AND orphaned live-only keys on
@@ -1096,6 +1097,7 @@ where
 pub async fn recover_interrupted_restore_before_open(
     db_cfg: &crate::config::DbConfig,
     stores_cfg: &crate::config::GuildStoresConfig,
+    evidence_cfg: &crate::config::EvidenceConfig,
     recovery_dir: &Path,
 ) -> Result<bool> {
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
@@ -1135,7 +1137,8 @@ pub async fn recover_interrupted_restore_before_open(
             .context("failed opening local core DB for startup restore recovery")?
     };
 
-    // Map configured store IDs to raw connection specs.
+    // Resolve configured guild stores and the production default shared local store
+    // path (`<core_path>.guild.db`, matching `src/tenant.rs::default_shared`).
     let mut store_specs: HashMap<String, (std::path::PathBuf, String, String)> = HashMap::new();
     for s in &stores_cfg.stores {
         if !s.id.trim().is_empty() {
@@ -1145,15 +1148,50 @@ pub async fn recover_interrupted_restore_before_open(
             );
         }
     }
-    // Also support the default local shared guild store path (<core_stem>-guild.db).
-    let default_guild_path = db_cfg.path.with_file_name(format!(
-        "{}-guild.db",
-        db_cfg
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("jmodguard")
-    ));
+    let default_guild_path = {
+        let mut p = db_cfg.path.as_os_str().to_owned();
+        p.push(".guild.db");
+        std::path::PathBuf::from(p)
+    };
+    let has_configured_shared = stores_cfg.stores.iter().any(|s| s.dedicated_guild_id == 0);
+
+    // Open configured evidence backend if archive includes evidence objects.
+    #[cfg(unix)]
+    let local_evidence = if evidence_cfg.backend == "local"
+        && !evidence_cfg.root.as_os_str().is_empty()
+        && let Some(sid) = verified.header.evidence_storage_id.as_deref()
+        && let Ok(case_id) = crate::db::guild_data::CaseId::try_from(sid.to_owned())
+    {
+        crate::evidence_transfer::LocalEvidenceStore::open(
+            evidence_cfg.root.clone(),
+            case_id,
+            evidence_cfg.buffer_bytes,
+        )
+        .ok()
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let bunny_evidence = if evidence_cfg.backend == "bunny"
+        && let Some(sid) = verified.header.evidence_storage_id.as_deref()
+        && let Ok(case_id) = crate::db::guild_data::CaseId::try_from(sid.to_owned())
+    {
+        crate::bunny_evidence::BunnyEvidenceStore::new(
+            case_id,
+            &evidence_cfg.bunny.hostname,
+            &evidence_cfg.bunny.zone,
+            &evidence_cfg.bunny.access_key,
+            crate::bunny_evidence::BunnyTransferLimits {
+                buffer_bytes: evidence_cfg.buffer_bytes,
+                request_timeout: std::time::Duration::from_secs(evidence_cfg.bunny.timeout_secs),
+            },
+        )
+        .ok()
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let _ = evidence_cfg;
 
     let file = File::open(&journal.pre_restore_path)
         .context("failed opening verified pre-restore archive")?;
@@ -1167,11 +1205,11 @@ pub async fn recover_interrupted_restore_before_open(
         sequences: Vec<(String, i64)>,
     }
     let mut active: Option<RawRestoreTarget> = None;
+    let mut active_ev: Option<(EvidenceObjectHeader, Vec<u8>)> = None;
 
     while let Some((tag, payload)) = reader.next_frame()? {
         match tag {
-            TAG_HEADER | TAG_MANIFEST_FOOTER | TAG_EVIDENCE_META | TAG_EVIDENCE_CHUNK
-            | TAG_EVIDENCE_END => {}
+            TAG_HEADER | TAG_MANIFEST_FOOTER => {}
             TAG_DB_SCHEMA => {
                 let schema: DbSchemaPart = serde_json::from_slice(&payload)?;
                 let (guild_db, conn, remote) = match &schema.target {
@@ -1189,14 +1227,16 @@ pub async fn recover_interrupted_restore_before_open(
                             };
                             let c = db.connect()?;
                             (Some(db), c, is_remote)
-                        } else if !core_remote && default_guild_path.exists() {
+                        } else if !core_remote && !has_configured_shared {
                             let db = libsql::Builder::new_local(default_guild_path.clone())
                                 .build()
                                 .await?;
                             let c = db.connect()?;
                             (Some(db), c, false)
                         } else {
-                            continue;
+                            bail!(
+                                "startup recovery cannot resolve guild store {store_id}; keeping recovery journal"
+                            );
                         }
                     }
                 };
@@ -1210,20 +1250,65 @@ pub async fn recover_interrupted_restore_before_open(
                 });
             }
             TAG_DB_ROW_BATCH => {
-                if let Some(a) = active.as_ref() {
-                    let batch: DbRowBatch = serde_json::from_slice(&payload)?;
-                    restore_row_batch(&a.conn, a.remote, &batch).await?;
-                }
+                let a = active
+                    .as_ref()
+                    .context("row batch without active startup recovery target")?;
+                let batch: DbRowBatch = serde_json::from_slice(&payload)?;
+                restore_row_batch(&a.conn, a.remote, &batch).await?;
             }
             TAG_DB_SEQUENCES => {
-                if let Some(a) = active.as_mut() {
-                    let seq: DbSequences = serde_json::from_slice(&payload)?;
-                    a.sequences = seq.sequences;
-                }
+                let a = active
+                    .as_mut()
+                    .context("sequence frame without active startup recovery target")?;
+                let seq: DbSequences = serde_json::from_slice(&payload)?;
+                a.sequences = seq.sequences;
             }
             TAG_DB_PART_END => {
-                if let Some(a) = active.take() {
-                    finalize_database_restore(&a.conn, a.remote, &a.schema, &a.sequences).await?;
+                let a = active
+                    .take()
+                    .context("db part end without active startup recovery target")?;
+                finalize_database_restore(&a.conn, a.remote, &a.schema, &a.sequences).await?;
+            }
+            TAG_EVIDENCE_META => {
+                let meta: EvidenceObjectHeader = serde_json::from_slice(&payload)?;
+                let cap = usize::try_from(meta.bytes).context("evidence object too large")?;
+                active_ev = Some((meta, Vec::with_capacity(cap.min(1024 * 1024))));
+            }
+            TAG_EVIDENCE_CHUNK => {
+                let (_, buf) = active_ev
+                    .as_mut()
+                    .context("evidence chunk without active startup recovery evidence")?;
+                buf.extend_from_slice(&payload);
+            }
+            TAG_EVIDENCE_END => {
+                let (meta, buf) = active_ev
+                    .take()
+                    .context("evidence end without active startup recovery evidence")?;
+                ensure!(
+                    buf.len() as u64 == meta.bytes,
+                    "startup recovery evidence byte count mismatch for {}",
+                    meta.object_key
+                );
+                #[cfg(unix)]
+                {
+                    if let Some(ref local) = local_evidence {
+                        let local = local.clone();
+                        let key = meta.object_key.clone();
+                        let sha = meta.sha256.clone();
+                        tokio::task::spawn_blocking(move || {
+                            local.restore_object_from_backup(&key, &buf, &sha)
+                        })
+                        .await??;
+                    } else if let Some(ref bunny) = bunny_evidence {
+                        bunny
+                            .restore_object_from_backup(&meta.object_key, buf, &meta.sha256)
+                            .await?;
+                    } else {
+                        bail!(
+                            "startup recovery cannot restore archived evidence {} because configured evidence backend is unavailable",
+                            meta.object_key
+                        );
+                    }
                 }
             }
             other => bail!("unexpected frame tag 0x{other:02x} during startup recovery"),

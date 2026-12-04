@@ -185,39 +185,61 @@ pub async fn record_backup_audit(db: &Db, entry: BackupAuditInsert) -> Result<i6
 
 pub async fn list_backup_audit(db: &Db, limit: u32) -> Result<Vec<BackupAuditEntry>> {
     let limit = i64::from(limit.clamp(1, MAX_BACKUP_AUDIT_LIMIT));
+    query_backup_audit(db, Some(limit)).await
+}
+
+/// Read the complete live `backup_audit_log` without display pagination caps so
+/// a restore preserves the entire owner audit history across replay.
+pub async fn list_all_backup_audit(db: &Db) -> Result<Vec<BackupAuditEntry>> {
+    query_backup_audit(db, None).await
+}
+
+async fn query_backup_audit(db: &Db, limit: Option<i64>) -> Result<Vec<BackupAuditEntry>> {
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;
-        let mut stmt = tx.prepare(
+        let sql = if limit.is_some() {
             "SELECT id, created_at, actor_user_id, action, core_schema_version,
                     guild_schema_versions, archive_checksum, outcome, detail
              FROM backup_audit_log
              ORDER BY created_at DESC, id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![limit], |row| {
-                let action_raw: String = row.get(3)?;
-                let guild_raw: Option<String> = row.get(5)?;
-                let outcome_raw: String = row.get(7)?;
-                let guild_schema_versions: BTreeMap<String, i64> = match guild_raw {
-                    Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-                    None => BTreeMap::new(),
-                };
-                Ok(BackupAuditEntry {
-                    id: row.get(0)?,
-                    created_at: row.get(1)?,
-                    actor_user_id: row.get(2)?,
-                    action: BackupAuditAction::parse(&action_raw)
-                        .unwrap_or(BackupAuditAction::RestoreFailed),
-                    core_schema_version: row.get(4)?,
-                    guild_schema_versions,
-                    archive_checksum: row.get(6)?,
-                    outcome: BackupAuditOutcome::parse(&outcome_raw)
-                        .unwrap_or(BackupAuditOutcome::Failed),
-                    detail: row.get(8)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+             LIMIT ?1"
+        } else {
+            "SELECT id, created_at, actor_user_id, action, core_schema_version,
+                    guild_schema_versions, archive_checksum, outcome, detail
+             FROM backup_audit_log
+             ORDER BY created_at DESC, id DESC"
+        };
+        let mut stmt = tx.prepare(sql)?;
+        let map_row = |row: &Row| -> Result<BackupAuditEntry> {
+            let action_raw: String = row.get(3)?;
+            let guild_raw: Option<String> = row.get(5)?;
+            let outcome_raw: String = row.get(7)?;
+            let guild_schema_versions: BTreeMap<String, i64> = match guild_raw {
+                Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                None => BTreeMap::new(),
+            };
+            Ok(BackupAuditEntry {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                actor_user_id: row.get(2)?,
+                action: BackupAuditAction::parse(&action_raw)
+                    .unwrap_or(BackupAuditAction::RestoreFailed),
+                core_schema_version: row.get(4)?,
+                guild_schema_versions,
+                archive_checksum: row.get(6)?,
+                outcome: BackupAuditOutcome::parse(&outcome_raw)
+                    .unwrap_or(BackupAuditOutcome::Failed),
+                detail: row.get(8)?,
+            })
+        };
+        let rows = match limit {
+            Some(lim) => stmt
+                .query_map(params![lim], map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map((), map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        };
         drop(stmt);
         tx.finish_read()?;
         Ok(rows)

@@ -144,11 +144,11 @@ fn prune_expired_staged(staged: &mut HashMap<String, StagedSession>, now: Instan
     }
 }
 
-async fn confirm_writer_lease_after_resume(app: &BotState) {
+async fn confirm_writer_lease_after_resume(app: &BotState) -> Result<()> {
     if app.db.leased_generation().is_some() {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        match db::renew_active_bot(
+        let renewed = db::renew_active_bot(
             &app.db,
             app.activation.instance(),
             now_ms,
@@ -156,22 +156,14 @@ async fn confirm_writer_lease_after_resume(app: &BotState) {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
         .await
-        {
-            Ok(true) => app.activation.refresh_authority_after_backup(),
-            Ok(false) => {
-                tracing::error!(
-                    "active-bot lease verification returned false after backup maintenance"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(
-                    "active-bot lease verification failed after backup maintenance: {error:#}"
-                );
-            }
-        }
-    } else {
-        app.activation.refresh_authority_after_backup();
+        .context("active-bot lease verification failed after backup maintenance")?;
+        ensure!(
+            renewed,
+            "active-bot lease ownership could not be confirmed after backup maintenance"
+        );
     }
+    app.activation.refresh_authority_after_backup();
+    Ok(())
 }
 
 pub async fn handle_backup_control(
@@ -210,13 +202,13 @@ pub async fn handle_backup_control(
                 .set_restore_fence(false)
                 .await
                 .context("failed to clear core restore_fence on resume")?;
+            confirm_writer_lease_after_resume(app).await?;
             if reload_after_restore {
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
                 jmodguard::set_process_ready(true);
             }
-            confirm_writer_lease_after_resume(app).await;
             app.activation.set_backup_paused(false);
             Ok(ControlReply::Saved {
                 body: serde_json::json!({ "paused": false }),
@@ -322,7 +314,9 @@ pub async fn handle_backup_control(
                 }
                 entry.path
             };
-            let job_id = format!("bot-restore-{:016x}", rand::random::<u64>());
+            // Deterministic job ID from session_id lets the API recover status via
+            // BackupStagePoll if the apply response frame itself is lost in transit.
+            let job_id = format!("bot-restore-{session_id}");
             {
                 let mut active = state
                     .active_restore
@@ -429,7 +423,6 @@ struct BotMaintenanceGuard {
 
 impl Drop for BotMaintenanceGuard {
     fn drop(&mut self) {
-        self.app.activation.set_backup_replay_active(false);
         if !self.keep_maintenance {
             jmodguard::set_process_ready(true);
             self.app.activation.set_backup_paused(false);
@@ -477,16 +470,6 @@ async fn run_bot_restore_job(
             .retention_days
             .unwrap_or_else(|| jmodguard::types::GuildSettings::default().retention_days),
         |phase, msg| {
-            // Mark replay active during destructive database mutation/rollback so the
-            // 5-second lease renewal loop never fails while `meta` is replaced.
-            let in_replay = matches!(
-                phase,
-                RestorePhase::ApplyingDatabases
-                    | RestorePhase::ApplyingEvidence
-                    | RestorePhase::Bootstrapping
-                    | RestorePhase::RollingBack
-            );
-            app.activation.set_backup_replay_active(in_replay);
             let phase_str = match phase {
                 RestorePhase::Validating => "validating",
                 RestorePhase::PreRestoreBackup => "pre_restore_backup",
@@ -505,7 +488,6 @@ async fn run_bot_restore_job(
     )
     .await;
 
-    app.activation.set_backup_replay_active(false);
     let _ = std::fs::remove_file(&staged_path);
 
     match result {
@@ -514,13 +496,27 @@ async fn run_bot_restore_job(
             app.tenant.clear_handle_cache().await;
             let _ = app.tenant.raise_held_writer_epoch().await;
             app.invalidate_configs();
-            confirm_writer_lease_after_resume(&app).await;
-
             state.register_artifact(
                 artifact_id.clone(),
                 pre_restore_path,
                 outcome.pre_restore_backup.archive_bytes,
             );
+            if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
+                guard.keep_maintenance = true;
+                let msg = format!("{lease_err:#}");
+                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(job) = jobs.get_mut(&job_id) {
+                    job.state = "recovery_required".to_owned();
+                    job.phase = "recovery_required".to_owned();
+                    job.message =
+                        "Restore completed, but writer lease authority could not be re-confirmed; bot stays in maintenance."
+                            .to_owned();
+                    job.error = Some(msg);
+                    job.pre_restore_artifact_id = Some(artifact_id);
+                    job.pre_restore_summary = Some(outcome.pre_restore_backup);
+                }
+                return;
+            }
             let _ = db::record_backup_audit(
                 &app.db,
                 BackupAuditInsert {
@@ -596,7 +592,21 @@ async fn run_bot_restore_job(
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
-                confirm_writer_lease_after_resume(&app).await;
+                if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
+                    guard.keep_maintenance = true;
+                    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(job) = jobs.get_mut(&job_id) {
+                        job.state = "recovery_required".to_owned();
+                        job.phase = "recovery_required".to_owned();
+                        job.message =
+                            "Restore rolled back, but writer lease authority could not be re-confirmed; bot stays in maintenance."
+                                .to_owned();
+                        job.error = Some(format!("{msg}; {lease_err:#}"));
+                        job.pre_restore_artifact_id = pre_id;
+                        job.pre_restore_summary = pre_summary;
+                    }
+                    return;
+                }
 
                 let _ = db::record_backup_audit(
                     &app.db,

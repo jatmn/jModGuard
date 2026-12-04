@@ -102,7 +102,6 @@ pub struct Activation {
     moderation_depth: std::sync::atomic::AtomicUsize,
     recovery: AtomicU8,
     backup_paused: AtomicBool,
-    backup_replay: AtomicBool,
     #[cfg(test)]
     recovery_finished: tokio::sync::Notify,
     #[cfg(test)]
@@ -177,7 +176,6 @@ impl Activation {
             moderation_depth: std::sync::atomic::AtomicUsize::new(0),
             recovery: AtomicU8::new(RecoveryState::Idle as u8),
             backup_paused: AtomicBool::new(false),
-            backup_replay: AtomicBool::new(false),
             #[cfg(test)]
             recovery_finished: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -332,14 +330,6 @@ impl Activation {
 
     pub fn set_backup_paused(&self, paused: bool) {
         self.backup_paused.store(paused, Ordering::Release);
-    }
-
-    pub fn is_backup_replay_active(&self) -> bool {
-        self.backup_replay.load(Ordering::Acquire)
-    }
-
-    pub fn set_backup_replay_active(&self, active: bool) {
-        self.backup_replay.store(active, Ordering::Release);
     }
 
     pub fn refresh_authority_after_backup(&self) {
@@ -697,15 +687,11 @@ fn spawn_renewal_every(
                         Err(anyhow::anyhow!("active-bot lease renewal failed: connection reset"))
                     } else if stall {
                         std::future::pending::<anyhow::Result<bool>>().await
-                    } else if activation.is_backup_replay_active() {
-                        // This bot is actively replaying a restore (temporarily
-                        // replacing `meta`). Keep the local authority horizon alive
-                        // until replay finishes and normal CAS renewal resumes.
-                        Ok(true)
                     } else if activation.is_backup_paused() {
                         // This bot armed `restore_fence` for its own backup export
-                        // or pre-restore snapshot. Renew with owner+generation check
-                        // without tripping the external-writer restore_fence guard.
+                        // or restore replay. `meta` stays in place throughout replay,
+                        // so every renewal tick genuinely verifies owner+generation
+                        // and extends the database lease while keeping other writers fenced.
                         db::renew_active_bot_during_backup_maintenance(
                             &db,
                             activation.instance(),

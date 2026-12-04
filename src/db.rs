@@ -667,8 +667,18 @@ impl Db {
             };
             let mut held = CloseBootstrap::connect(&this._database, &this.runtime)?;
             let bootstrap = held.configure(this.remote, false, PoolScope::Core)?;
-            // Ensure restore_fence is cleared on the restored meta table before
-            // normal migrations and bootstrap writes run inside maintenance.
+            // Verify live writer-lease ownership BEFORE clearing restore_fence so
+            // bootstrap can never overwrite a competing writer's claim.
+            let armed_term = {
+                let lease = this
+                    .lease_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                lease
+                    .owner
+                    .clone()
+                    .and_then(|owner| lease.generation.map(|generation| (owner, generation)))
+            };
             {
                 let tx = bootstrap.transaction_primary_write()?;
                 let has_meta: i64 = tx.query_row(
@@ -677,6 +687,18 @@ impl Db {
                     |r| Ok(r.get(0)?),
                 )?;
                 if has_meta != 0 {
+                    if let Some((ref owner, expected_gen)) = armed_term {
+                        let stored_lease = meta_string_conn(&tx, "active_bot_lease")?;
+                        let stored_gen = meta_string_conn(&tx, "active_bot_generation")?
+                            .and_then(|v| v.parse::<i64>().ok());
+                        anyhow::ensure!(
+                            stored_lease
+                                .as_deref()
+                                .is_some_and(|v| v.starts_with(&format!("{owner} ")))
+                                && stored_gen == Some(expected_gen),
+                            "active-bot writer lease ownership changed during restore; refusing post-restore bootstrap"
+                        );
+                    }
                     tx.execute_batch_bounded(
                         "DELETE FROM meta WHERE key = 'restore_fence'",
                         tx.capacity_page_size()?.saturating_mul(1024),
@@ -701,19 +723,19 @@ impl Db {
                     META_BOOTSTRAP_COMPLETE,
                     &CORE_SCHEMA_VERSION.to_string(),
                 )?;
-                // Preserve running bot writer-lease continuity when armed.
-                let armed_owner = this
-                    .lease_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .owner
-                    .clone();
-                if let Some(owner) = armed_owner {
-                    let existing_gen = meta_string_conn(&tx, "active_bot_generation")?
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or(0);
-                    let prev_gen = this.leased_generation().unwrap_or(0);
-                    let next_gen = existing_gen.max(prev_gen).saturating_add(1).max(1);
+                // Re-verify armed writer-lease ownership and extend its TTL in-place
+                // without ever overwriting another writer's claim or generation.
+                if let Some((ref owner, expected_gen)) = armed_term {
+                    let stored_lease = meta_string_conn(&tx, "active_bot_lease")?;
+                    let stored_gen = meta_string_conn(&tx, "active_bot_generation")?
+                        .and_then(|v| v.parse::<i64>().ok());
+                    anyhow::ensure!(
+                        stored_lease
+                            .as_deref()
+                            .is_some_and(|v| v.starts_with(&format!("{owner} ")))
+                            && stored_gen == Some(expected_gen),
+                        "active-bot writer lease ownership changed during post-restore bootstrap"
+                    );
                     let until_ms = chrono::Utc::now()
                         .timestamp_millis()
                         .saturating_add(ACTIVE_BOT_LEASE_TTL_MS);
@@ -722,8 +744,6 @@ impl Db {
                         "active_bot_lease",
                         &format!("{owner} {until_ms}"),
                     )?;
-                    write_meta_string_conn(&tx, "active_bot_generation", &next_gen.to_string())?;
-                    this.arm_writer_term(&owner, next_gen);
                 }
                 let _ = bump_config_version_with_revision_conn(&tx)?;
                 tx.commit()?;

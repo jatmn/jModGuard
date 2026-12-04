@@ -168,6 +168,10 @@ struct StagedPreview {
 #[derive(Default)]
 struct ManagerInner {
     active_job: Option<String>,
+    /// Tracks `(api_job_id, bot_job_id, actor_i64)` whenever a read-only API
+    /// loses contact with the bot writer during restore so subsequent overview
+    /// or poll requests reconcile terminal status once the link recovers.
+    pending_bot_restore: Option<(String, String, i64)>,
     jobs: HashMap<String, BackupJobSnapshot>,
     job_order: VecDeque<String>,
     artifacts: HashMap<String, StoredArtifact>,
@@ -486,6 +490,109 @@ fn format_artifact_record(
     }
 }
 
+/// Reconcile a previously `unknown` bot restore job once the writer link recovers.
+async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
+    let pending = app
+        .backups
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_bot_restore
+        .clone();
+    let Some((api_job_id, bot_job_id, actor_i64)) = pending else {
+        return;
+    };
+    let Ok((_, poll)) = app
+        .commit_json_actor(actor_i64, ControlOp::BackupStagePoll { job_id: bot_job_id })
+        .await
+    else {
+        return;
+    };
+    let state = poll["state"].as_str().unwrap_or("running");
+    let phase = poll["phase"].as_str().unwrap_or("running");
+    let message = poll["message"].as_str().unwrap_or("Restoring database");
+    if state == "running" {
+        app.backups.update_job(&api_job_id, |job| {
+            job.state = "running".to_owned();
+            job.phase = phase.to_owned();
+            job.message = message.to_owned();
+        });
+        return;
+    }
+    if matches!(state, "succeeded" | "failed" | "recovery_required") {
+        let pre_record = poll["pre_restore_artifact_id"]
+            .as_str()
+            .and_then(|bot_art_id| {
+                let summary: ExportArtifactSummary =
+                    serde_json::from_value(poll["pre_restore_summary"].clone()).ok()?;
+                let local_id = format!("pre-{:016x}", rand::random::<u64>());
+                let rec = format_artifact_record(local_id, "pre_restore", &summary);
+                app.backups.register_artifact(
+                    rec.clone(),
+                    ArtifactStorage::BotRemote {
+                        artifact_id: bot_art_id.to_owned(),
+                    },
+                );
+                Some(rec)
+            });
+        let finished_at = chrono::Utc::now().timestamp();
+        app.backups
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_bot_restore = None;
+        match state {
+            "succeeded" => {
+                app.tenant.clear_handle_cache().await;
+                let _ = app.poll_config_version().await;
+                app.backups.set_maintenance_active(false);
+                app.backups.update_job(&api_job_id, |job| {
+                    job.state = "succeeded".to_owned();
+                    job.phase = "complete".to_owned();
+                    job.message =
+                        "Database restore and post-restore bootstrap completed successfully."
+                            .to_owned();
+                    job.finished_at = Some(finished_at);
+                    job.error = None;
+                    job.pre_restore_artifact = pre_record;
+                });
+            }
+            "failed" => {
+                app.tenant.clear_handle_cache().await;
+                let _ = app.poll_config_version().await;
+                app.backups.set_maintenance_active(false);
+                let err_msg = poll["error"]
+                    .as_str()
+                    .unwrap_or("bot restore failed")
+                    .to_owned();
+                app.backups.update_job(&api_job_id, |job| {
+                    job.state = "failed".to_owned();
+                    job.phase = "failed".to_owned();
+                    job.message =
+                        "Database restore failed; live data was verified intact.".to_owned();
+                    job.finished_at = Some(finished_at);
+                    job.error = Some(err_msg);
+                    job.pre_restore_artifact = pre_record;
+                });
+            }
+            _ => {
+                let err_msg = poll["error"]
+                    .as_str()
+                    .unwrap_or("bot restore and rollback failed")
+                    .to_owned();
+                app.backups.update_job(&api_job_id, |job| {
+                    job.state = "recovery_required".to_owned();
+                    job.phase = "recovery_required".to_owned();
+                    job.message = "Restore and automatic rollback failed. Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
+                    job.finished_at = Some(finished_at);
+                    job.error = Some(err_msg);
+                    job.pre_restore_artifact = pre_record;
+                });
+            }
+        }
+    }
+}
+
 /// `POST /api/owner/backups` — Owner backup overview, active job, downloadable
 /// archives (including automatic pre-restore backups), and durable audit log.
 pub async fn overview(
@@ -494,6 +601,7 @@ pub async fn overview(
     headers: HeaderMap,
 ) -> JsonReply {
     let _actor = authorize(&app, &session, &headers).await?;
+    reconcile_pending_bot_restore(&app).await;
     let stores = app.tenant.configured_stores();
     let size_cap = app.backups.effective_size_cap(stores.len());
     let audit = db::list_backup_audit(&app.db, DEFAULT_BACKUP_AUDIT_LIMIT)
@@ -885,6 +993,7 @@ pub async fn poll_job(
     headers: HeaderMap,
 ) -> JsonReply {
     let _actor = authorize(&app, &session, &headers).await?;
+    reconcile_pending_bot_restore(&app).await;
     let job = app
         .backups
         .inner
@@ -1953,8 +2062,9 @@ async fn run_restore_via_bot_writer(
         .password
         .as_deref()
         .map(|p| base64_encode(p.as_bytes()));
+    let deterministic_bot_job_id = format!("bot-restore-{session_id}");
     let apply_reply = app
-        .commit_json_actor(
+        .commit_actor(
             actor_i64,
             ControlOp::BackupStageApply {
                 session_id: session_id.clone(),
@@ -1963,24 +2073,35 @@ async fn run_restore_via_bot_writer(
             },
         )
         .await;
-    let (_, apply_body) = match apply_reply {
-        Ok(res) => res,
-        Err(e) => {
+    let bot_job_id = match apply_reply {
+        Ok(ControlReply::Saved { body }) | Ok(ControlReply::Unchanged { body }) => body["job_id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or(deterministic_bot_job_id),
+        Ok(ControlReply::Failed { message, .. }) => {
+            // Explicit bot refusal before replay started: safe to release staging and lift maintenance.
             let _ = app
                 .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
                 .await;
             return RestoreJobOutcome::RolledBack {
-                message: format!("failed starting restore on bot writer: {e:#}"),
+                message: format!("bot writer refused restore start: {message}"),
                 pre_restore: None,
             };
         }
+        Ok(_) | Err(_) => {
+            // Ambiguous/transport outcome: the bot may have already spawned replay
+            // using the deterministic job ID. Keep maintenance active and poll it!
+            deterministic_bot_job_id
+        }
     };
-    let Some(bot_job_id) = apply_body["job_id"].as_str().map(str::to_owned) else {
-        return RestoreJobOutcome::Unknown {
-            message: "bot writer did not return a restore job id".to_owned(),
-            pre_restore: None,
-        };
-    };
+
+    // Register pending bot restore so if polling times out, later status/overview
+    // calls reconcile terminal completion once the writer link recovers.
+    app.backups
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_bot_restore = Some((job_id.to_owned(), bot_job_id.clone(), actor_i64));
 
     // Poll bot writer job until confirmed terminal state. Retry transient poll
     // failures rather than lifting maintenance while the bot is still applying.
@@ -2021,6 +2142,11 @@ async fn run_restore_via_bot_writer(
         });
 
         if matches!(state, "succeeded" | "failed" | "recovery_required") {
+            app.backups
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_bot_restore = None;
             let pre_record = poll["pre_restore_artifact_id"]
                 .as_str()
                 .and_then(|bot_art_id| {

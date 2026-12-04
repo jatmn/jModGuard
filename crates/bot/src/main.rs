@@ -254,6 +254,7 @@ async fn main() -> Result<()> {
     if jmodguard::backup::recover_interrupted_restore_before_open(
         &cfg.db,
         &cfg.guild_stores,
+        &cfg.evidence,
         &recovery_dir,
     )
     .await

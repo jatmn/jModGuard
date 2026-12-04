@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{Context as DigestContext, SHA256};
 use ring::pbkdf2;
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::rand::{SystemRandom, generate as random_generate};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
@@ -253,12 +253,12 @@ impl<W: Write> ArchiveFrameWriter<W> {
 
         let sink = if let Some(pass) = password.filter(|p| !p.is_empty()) {
             let rng = SystemRandom::new();
-            let mut salt = [0u8; SALT_LEN];
-            let mut base_nonce = [0u8; NONCE_LEN];
-            rng.fill(&mut salt)
-                .map_err(|_| anyhow::anyhow!("random generator failed"))?;
-            rng.fill(&mut base_nonce)
-                .map_err(|_| anyhow::anyhow!("random generator failed"))?;
+            let salt: [u8; SALT_LEN] = random_generate(&rng)
+                .map_err(|_| anyhow::anyhow!("random generator failed"))?
+                .expose();
+            let base_nonce: [u8; NONCE_LEN] = random_generate(&rng)
+                .map_err(|_| anyhow::anyhow!("random generator failed"))?
+                .expose();
             let iterations = DEFAULT_PBKDF2_ITERATIONS;
             let key = derive_key(pass.as_bytes(), &salt, iterations)?;
             inner.write_all(&salt)?;
@@ -480,12 +480,17 @@ impl<R: Read> ArchiveFrameReader<R> {
                 let pass = password
                     .filter(|p| !p.is_empty())
                     .context("archive is encrypted; password is required")?;
-                let mut salt = [0u8; SALT_LEN];
+                let mut salt_buf = Vec::with_capacity(SALT_LEN);
+                inner
+                    .by_ref()
+                    .take(SALT_LEN as u64)
+                    .read_to_end(&mut salt_buf)
+                    .context("encrypted archive header is truncated")?;
+                let salt: [u8; SALT_LEN] = salt_buf
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("encrypted archive header is truncated"))?;
                 let mut iter_bytes = [0u8; 4];
                 let mut base_nonce = [0u8; NONCE_LEN];
-                inner
-                    .read_exact(&mut salt)
-                    .context("encrypted archive header is truncated")?;
                 inner
                     .read_exact(&mut iter_bytes)
                     .context("encrypted archive header is truncated")?;

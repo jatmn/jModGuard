@@ -717,9 +717,16 @@ pub async fn list_available_evidence_journal(
     Ok(out)
 }
 
+/// Live core metadata keys representing the running deployment's writer term
+/// and active restore fence. Preserved in-place in `meta` throughout replay so
+/// lease renewal and competing-writer exclusion remain continuous.
+const PRESERVED_CORE_META_KEYS: &[&str] =
+    &["active_bot_lease", "active_bot_generation", "restore_fence"];
+
 /// Drop all user-defined objects in `conn` (triggers -> views -> explicit indexes -> tables)
-/// and recreate all tables from `schema`. Triggers, indexes, and views are deferred
-/// until after all row batches and `sqlite_sequence` entries have been loaded.
+/// and recreate all tables from `schema`. For core restores when `meta` already
+/// exists, `meta` stays in place (clearing only non-lease/non-fence rows) so
+/// the live writer lease and `restore_fence` are never dropped during replay.
 pub async fn prepare_database_for_restore(
     conn: &libsql::Connection,
     remote: bool,
@@ -747,6 +754,9 @@ pub async fn prepare_database_for_restore(
         .await;
     }
 
+    let preserve_core_meta =
+        schema.target == DbTarget::Core && schema.tables.iter().any(|t| t.name == "meta");
+
     // Collect existing user objects in drop-safe order: triggers, views, indexes, tables.
     let mut obj_rows = timed_sql(
         "list existing objects for drop",
@@ -766,8 +776,15 @@ pub async fn prepare_database_for_restore(
     )
     .await?;
     let mut existing = Vec::new();
+    let mut meta_already_exists = false;
     while let Some(row) = obj_rows.next().await? {
-        existing.push((row.get::<String>(0)?, row.get::<String>(1)?));
+        let obj_type = row.get::<String>(0)?;
+        let name = row.get::<String>(1)?;
+        if preserve_core_meta && obj_type == "table" && name == "meta" {
+            meta_already_exists = true;
+            continue;
+        }
+        existing.push((obj_type, name));
     }
 
     // Drop in small bounded transactions so remote Hrana streams do not time out.
@@ -785,10 +802,22 @@ pub async fn prepare_database_for_restore(
         .await?;
     }
 
-    // Create all tables.
+    if meta_already_exists {
+        timed_sql(
+            "clear non-lease meta rows",
+            conn.execute(
+                "DELETE FROM meta WHERE key NOT IN ('active_bot_lease', 'active_bot_generation', 'restore_fence')",
+                (),
+            ),
+        )
+        .await?;
+    }
+
+    // Create all tables (keeping existing core `meta` in place).
     let table_ddls: Vec<(&str, &str)> = schema
         .tables
         .iter()
+        .filter(|t| !(meta_already_exists && t.name == "meta"))
         .map(|t| (t.name.as_str(), t.sql.as_str()))
         .collect();
     for chunk in table_ddls.chunks(20) {
@@ -813,6 +842,33 @@ pub async fn restore_row_batch(
         "row batch for {} has no columns",
         batch.table
     );
+
+    let filtered_rows: std::borrow::Cow<'_, [Vec<SqlTypedValue>]> =
+        if batch.target == DbTarget::Core && batch.table == "meta" {
+            if let Some(key_idx) = batch.columns.iter().position(|c| c == "key") {
+                std::borrow::Cow::Owned(
+                    batch
+                        .rows
+                        .iter()
+                        .filter(|row| match row.get(key_idx) {
+                            Some(SqlTypedValue::Text(k)) => {
+                                !PRESERVED_CORE_META_KEYS.contains(&k.as_str())
+                            }
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(&batch.rows)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(&batch.rows)
+        };
+    if filtered_rows.is_empty() {
+        return Ok(());
+    }
+
     let quoted_table = quote_ident(&batch.table)?;
     let quoted_cols: Vec<String> = batch
         .columns
@@ -824,11 +880,11 @@ pub async fn restore_row_batch(
     let mut chunk_size = RESTORE_INITIAL_CHUNK_ROWS.min(max_rows_by_params).max(1);
 
     let mut offset = 0usize;
-    while offset < batch.rows.len() {
+    while offset < filtered_rows.len() {
         let mut attempt = 1u32;
         loop {
-            let end = (offset + chunk_size).min(batch.rows.len());
-            let slice = &batch.rows[offset..end];
+            let end = (offset + chunk_size).min(filtered_rows.len());
+            let slice = &filtered_rows[offset..end];
             match insert_rows_tx(conn, remote, &quoted_table, &col_list, col_count, slice).await {
                 Ok(()) => {
                     offset = end;
