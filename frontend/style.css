@@ -648,6 +648,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
 .list-pagination { margin-block: 12px; }
 .list-filter-chips { flex-basis: 100%; }
 .list-filter-chips button { height: auto; overflow-wrap: anywhere; white-space: normal; }
+.list-filter-chips .mantine-Button-inner, .list-filter-chips .mantine-Button-label { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 
 /* ==== Cases (#624): list rows and the case file dialog ==== */
 .case-row { cursor: pointer; }

@@ -16,7 +16,7 @@
 }
 
 :where(h1, h2, h3, h4, p, figure, ul, ol, dl, dd, pre) { margin: 0; }
-a:not(.mantine-Button-root, .mantine-ActionIcon-root) { color: inherit; text-decoration: none; }
+a:where(:not(.mantine-Button-root, .mantine-ActionIcon-root)) { color: inherit; text-decoration: none; }
 .link { text-decoration: underline; text-underline-offset: .16em; }
 :where(button, input, select, textarea) { font: inherit; }
 :where(button, select) { cursor: pointer; }

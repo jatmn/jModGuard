@@ -123,6 +123,14 @@ test("daisy-era .btn classes are removed from frontend sources", () => {
   }
 });
 
+test("Mantine button migration preserves .link underline specificity and filter chip wrapping", () => {
+  assert.match(controls, /^a:where\(:not\(\.mantine-Button-root, \.mantine-ActionIcon-root\)\)\s*\{[^}]*text-decoration:\s*none;/m);
+  const chipLabel = rule(".list-filter-chips .mantine-Button-inner, .list-filter-chips .mantine-Button-label");
+  assert.match(chipLabel, /white-space:\s*normal/);
+  assert.match(chipLabel, /overflow:\s*visible/);
+  assert.match(chipLabel, /overflow-wrap:\s*anywhere/);
+});
+
 for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
   test(`${theme} Mantine Button variants keep readable text and visible boundaries`, () => {
     const colors = tokens(selector);
