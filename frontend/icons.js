@@ -35,9 +35,11 @@ export const ICON_PATHS = {
   clock: ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0", "M12 7v5l3 2"],
   "message-square": ["M5 4h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-5 4v-4H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"],
   paperclip: ["M20 11l-8 8a5 5 0 0 1-7-7l8-8a3.5 3.5 0 0 1 5 5l-8 8a2 2 0 0 1-3-3l7-7"],
-  // Sorted table column direction.
+  // Sorted table column direction and rail collapse/expand toggle.
   "chevron-down": ["M6 9l6 6l6-6"],
   "chevron-up": ["M6 15l6-6l6 6"],
+  "chevron-left": ["M15 6l-6 6l6 6"],
+  "chevron-right": ["M9 6l6 6l-6 6"],
   // Navigation.
   "layout-grid": ["M4 4h6v6H4z", "M14 4h6v6h-6z", "M4 14h6v6H4z", "M14 14h6v6h-6z"],
   "bar-chart": ["M4 4v16h16", "M9 16v-5", "M13 16V8", "M17 16v-3"],

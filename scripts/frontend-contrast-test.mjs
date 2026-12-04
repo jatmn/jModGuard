@@ -531,11 +531,8 @@ test("global UI scale uses percentage root sizing and rem typography without har
   }
   assert.match(declaration(rule(".server-icon"), "width"), /^[\d.]+rem$/);
   assert.match(declaration(rule(".brand-mark"), "width"), /^[\d.]+rem$/);
-  // Layout caps and server rail geometry stay intact (#1122 owns rail expansion).
+  // Layout content cap stays intact; server rail geometry is tested by the #1122 rail test below.
   assert.equal(declaration(rule("#content"), "max-width"), "1440px");
-  assert.equal(declaration(rule(".sidebar"), "width"), "58px");
-  assert.equal(declaration(rule(".sf-srv-btn"), "width"), "36px");
-  assert.equal(declaration(rule(".sf-srv-btn .server-icon"), "width"), "24px");
 });
 
 test("the page uses the scale tokens instead of the old touch-sized values", () => {
@@ -1081,5 +1078,47 @@ test("pre-paint scripts sync both theme attributes and theme-color derives from 
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
     dom.window.close();
+  }
+});
+
+test("server rail enlarges icons in rem units while preserving compact picker icons and toggle contrast", () => {
+  const railIcon = rule(".sf-srv-btn .server-icon");
+  const railIconW = declaration(railIcon, "width");
+  const railIconH = declaration(railIcon, "height");
+  assert.match(railIconW, /rem$/, "rail server icon width uses rem");
+  assert.match(railIconH, /rem$/, "rail server icon height uses rem");
+  assert.ok(px(railIconW) > 24 && px(railIconH) > 24, `rail server icon enlarged above 24px (got ${railIconW} x ${railIconH})`);
+  assert.equal(declaration(rule(".server-icon"), "width"), "1.25rem", "header server picker icon stays compact (1.25rem)");
+
+  const railBtn = rule(".sf-srv-btn");
+  assert.match(declaration(railBtn, "width"), /rem$/, "rail server button width uses rem");
+  assert.ok(px(declaration(railBtn, "width")) >= 44, "rail server button accommodates larger icon");
+
+  const toggle = rule(".sf-rail-toggle");
+  assert.ok(px(declaration(toggle, "width")) >= 24 && px(declaration(toggle, "height")) >= 24, "rail toggle keeps >= 24px target");
+  const focus = css.match(/^:is\(([^)]*)\):focus-visible\s*\{([^}]*)\}/m);
+  assert.ok(focus[1].split(/,\s*/).includes(".sf-rail-toggle"), "shared :focus-visible ring covers .sf-rail-toggle");
+  assert.match(rule(".sf-srv-name"), /text-overflow:\s*ellipsis/);
+
+  for (const [theme, selector] of [["light", ":root"], ["dark", ':root[data-theme="dark"]']]) {
+    const colors = tokens(selector);
+    const pairs = [
+      ["rail toggle icon/text on rest", colors["--side-text"], colors["--side-panel"], 4.5],
+      ["rail toggle icon/text on hover", colors["--side-text"], colors["--side-hover"], 4.5],
+      ["rail toggle border on sidebar", colors["--side-border"], colors["--sidebar"], 3],
+      ["rail brand name on sidebar", colors["--side-text"], colors["--sidebar"], 4.5],
+      ["expanded server name on rest", colors["--text"], colors["--panel"], 4.5],
+      ["expanded server name on hover", colors["--text"], colors["--side-hover"], 4.5],
+      ["expanded set-up status on rest", colors["--good"], colors["--panel"], 4.5],
+      ["expanded set-up status on hover", colors["--good"], colors["--side-hover"], 4.5],
+      ["expanded pending status on rest", colors["--warn"], colors["--panel"], 4.5],
+      ["expanded pending status on hover", colors["--warn"], colors["--side-hover"], 4.5],
+      ["expanded active row text/status", colors["--accent-text"], colors["--accent"], 4.5],
+      ["expanded active row hover text/status", colors["--accent-text"], colors["--accent-hover"], 4.5],
+    ];
+    for (const [label, fg, bg, floor] of pairs) {
+      const ratio = contrast(fg, bg);
+      assert.ok(ratio >= floor, `${theme} ${label}: ${ratio.toFixed(2)}:1 (need >= ${floor}:1)`);
+    }
   }
 });

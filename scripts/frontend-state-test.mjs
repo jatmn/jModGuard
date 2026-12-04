@@ -5382,6 +5382,260 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
 
 const ROOT_UI_SCALE = 1.0625;
 
+test('server rail enlarges icons, toggles via keyboard, persists across reload, and expands cleanly on desktop and mobile', { timeout: 180000 }, async t => {
+  const missing = !firefoxBinary ? 'Firefox is not on PATH'
+    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
+  if (missing) {
+    assert.ok(!process.env.CI, `${missing}; CI requires this browser rail check`);
+    t.skip(missing);
+    return;
+  }
+  const domEvent = globalThis.Event;
+  globalThis.Event = NodeEvent;
+  let server, browser;
+  t.after(async () => {
+    await browser?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    globalThis.Event = domEvent;
+  });
+  const guilds = [
+    { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
+    { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
+    { id: '200000000000000012', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow West', enrollment_status: 'set_up' },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      id: `2000000000000000${String(i + 13)}`,
+      name: `Guild ${i + 4}`,
+      enrollment_status: i % 2 === 0 ? 'set_up' : 'pending',
+    })),
+  ];
+  server = await serveBuiltApp(() => false, guilds, {}, (url, json) => {
+    if (!url.pathname.endsWith('/config')) return false;
+    json({
+      ...ANALYTICS_CONFIG,
+      rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: false, params: {}, actions: [] } }],
+    });
+    return true;
+  });
+  browser = await launchFirefox();
+  const evalJson = async expression => {
+    const res = await browser.send('script.evaluate', { expression, target: { context: browser.context }, awaitPromise: true });
+    assert.equal(res.type, 'success', res.exceptionDetails?.text);
+    return JSON.parse(res.result.value);
+  };
+  const pressKey = key => browser.send('input.performActions', {
+    context: browser.context,
+    actions: [{ type: 'key', id: 'kbd', actions: [{ type: 'keyDown', value: key }, { type: 'keyUp', value: key }] }],
+  });
+  const waitReady = `(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    for (let i = 0; i < 200; i++) {
+      if (document.querySelector('[data-rail-toggle]') && document.querySelector('#guild-select')) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    await frame();
+    return JSON.stringify({ ready: true });
+  })()`;
+  const measureRail = `(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await frame();
+    const rail = document.querySelector('#server-rail');
+    const toggle = document.querySelector('[data-rail-toggle]');
+    const guildsEl = document.querySelector('.sf-rail-guilds');
+    const buttons = [...document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+    const iconRect = buttons[0].querySelector('.server-icon').getBoundingClientRect();
+    const pickerIconRect = document.querySelector('#guild-select .server-icon').getBoundingClientRect();
+    const railRect = rail.getBoundingClientRect();
+    const headerRect = document.querySelector('.sf-hub-bar').getBoundingClientRect();
+    const ribbonRect = document.querySelector('.sf-ribbon').getBoundingClientRect();
+    const longName = buttons[1].querySelector('.sf-srv-name');
+    const fleetBtn = document.querySelector('[data-rail-fleet]');
+    const tops = buttons.map(b => Math.round(b.getBoundingClientRect().top));
+    return JSON.stringify({
+      expanded: rail.classList.contains('sf-rail-expanded'),
+      ariaExpanded: toggle.getAttribute('aria-expanded'),
+      position: getComputedStyle(rail).position,
+      railWidth: railRect.width,
+      railBottom: railRect.bottom,
+      headerTop: headerRect.top,
+      ribbonBottom: ribbonRect.bottom,
+      railIconWidth: iconRect.width,
+      railIconHeight: iconRect.height,
+      pickerIconWidth: pickerIconRect.width,
+      guildDir: getComputedStyle(guildsEl).flexDirection,
+      guildRows: new Set(tops).size,
+      guildsHeight: guildsEl.getBoundingClientRect().height,
+      guildsScrollHeight: guildsEl.scrollHeight,
+      firstName: buttons[0].querySelector('.sf-srv-name')?.textContent ?? null,
+      firstStatus: buttons[0].querySelector('.sf-srv-status')?.textContent ?? null,
+      secondStatus: buttons[1].querySelector('.sf-srv-status')?.textContent ?? null,
+      longTruncated: longName ? longName.scrollWidth > longName.clientWidth : false,
+      fleetLabel: fleetBtn?.querySelector('.sf-srv-name')?.textContent ?? null,
+      pageOverflowX: document.documentElement.scrollWidth > window.innerWidth,
+      stored: localStorage.getItem('jmodguard.railExpanded'),
+    });
+  })()`;
+
+  // Desktop: collapsed enlarged icons, keyboard Enter expand, truncation, persistence across reload, sticky scroll.
+  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 1280, height: 800 } });
+  await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+  await evalJson(waitReady);
+  const desktopCollapsed = await evalJson(measureRail);
+  assert.equal(desktopCollapsed.expanded, false);
+  assert.equal(desktopCollapsed.ariaExpanded, 'false');
+  assert.ok(desktopCollapsed.railIconWidth >= 32 * ROOT_UI_SCALE - 1 && desktopCollapsed.railIconHeight >= 32 * ROOT_UI_SCALE - 1, `expected scaled 2rem rail icon, got ${desktopCollapsed.railIconWidth}x${desktopCollapsed.railIconHeight}`);
+  assert.ok(desktopCollapsed.pickerIconWidth <= 20 * ROOT_UI_SCALE + 1, `picker icon stays compact (got ${desktopCollapsed.pickerIconWidth})`);
+  assert.equal(desktopCollapsed.firstName, null);
+  assert.equal(desktopCollapsed.pageOverflowX, false);
+
+  await evalJson(`(() => { document.querySelector('[data-rail-toggle]').focus(); return JSON.stringify({ focused: document.activeElement?.matches('[data-rail-toggle]') }); })()`);
+  await pressKey('\uE007');
+  const desktopExpanded = await evalJson(measureRail);
+  assert.equal(desktopExpanded.expanded, true, 'Enter on focused rail toggle expands rail');
+  assert.equal(desktopExpanded.ariaExpanded, 'true');
+  assert.ok(desktopExpanded.railWidth >= desktopCollapsed.railWidth + 120, `expanded rail widens (${desktopCollapsed.railWidth} -> ${desktopExpanded.railWidth})`);
+  assert.equal(desktopExpanded.firstName, 'Operations Command');
+  assert.equal(desktopExpanded.firstStatus, 'Set up');
+  assert.equal(desktopExpanded.secondStatus, 'Pending');
+  assert.equal(desktopExpanded.longTruncated, true, 'long server name truncates cleanly inside expanded rail');
+  assert.equal(desktopExpanded.fleetLabel, 'Fleet & Access');
+  assert.equal(desktopExpanded.stored, 'true');
+  assert.equal(desktopExpanded.pageOverflowX, false);
+
+  // Real browser reload preserves expanded rail.
+  await browser.send('browsingContext.reload', { context: browser.context, wait: 'complete' });
+  await evalJson(waitReady);
+  const desktopReloaded = await evalJson(measureRail);
+  assert.equal(desktopReloaded.expanded, true, 'expanded rail persists across reload');
+  assert.equal(desktopReloaded.firstName, 'Operations Command');
+
+  // Mobile (390x713): expanded state renders bounded vertical list above sticky header without clipping or horizontal overflow, and Space collapses back to 1-row icon rail.
+  await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 390, height: 713 } });
+  const mobileExpanded = await evalJson(measureRail);
+  assert.equal(mobileExpanded.expanded, true);
+  assert.equal(mobileExpanded.position, 'static', 'mobile expanded rail stays in normal flow above sticky header');
+  assert.equal(mobileExpanded.guildDir, 'column', 'mobile expanded rail switches to vertical list');
+  assert.ok(mobileExpanded.guildRows > 1, 'mobile expanded list stacks server rows vertically');
+  assert.ok(mobileExpanded.railBottom <= mobileExpanded.headerTop + 0.5, 'mobile expanded rail does not cover sticky header');
+  assert.ok(mobileExpanded.guildsHeight <= 325, `mobile expanded server list height stays bounded (got ${mobileExpanded.guildsHeight})`);
+  assert.ok(mobileExpanded.guildsScrollHeight > mobileExpanded.guildsHeight, '12 guilds scroll internally inside bounded mobile list');
+  const mobileListScroll = await evalJson(`(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const guildsEl = document.querySelector('.sf-rail-guilds');
+    const buttons = [...guildsEl.querySelectorAll('.sf-srv-btn')];
+    const last = buttons[buttons.length - 1];
+    const overflowY = getComputedStyle(guildsEl).overflowY;
+    guildsEl.scrollTop = guildsEl.scrollHeight;
+    await frame();
+    const listRect = guildsEl.getBoundingClientRect();
+    const lastRect = last.getBoundingClientRect();
+    guildsEl.scrollTop = 0;
+    await frame();
+    return JSON.stringify({
+      overflowY,
+      scrollTop: guildsEl.scrollTop === 0,
+      lastVisible: lastRect.top >= listRect.top - 1 && lastRect.bottom <= listRect.bottom + 1,
+      scrolledPastZero: lastRect.top < listRect.bottom && guildsEl.scrollHeight > guildsEl.clientHeight,
+    });
+  })()`);
+  assert.ok(mobileListScroll.overflowY === 'auto' || mobileListScroll.overflowY === 'scroll', `mobile expanded list must be scrollable (got overflow-y: ${mobileListScroll.overflowY})`);
+  assert.equal(mobileListScroll.lastVisible, true, 'scrolling expanded mobile list reaches the last server row');
+  assert.equal(mobileExpanded.longTruncated, false, 'mobile expanded server names wrap instead of clipping distinguishing suffixes');
+  assert.equal(mobileExpanded.pageOverflowX, false, 'mobile expanded rail causes no horizontal overflow');
+
+  // Scroll down on mobile while expanded: sticky header pins cleanly below ribbon.
+  const mobileScrolled = await evalJson(`(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    document.querySelector('#content').style.minHeight = '2400px';
+    scrollTo(0, 900);
+    await frame();
+    return JSON.stringify({
+      scrollY,
+      ribbonBottom: document.querySelector('.sf-ribbon').getBoundingClientRect().bottom,
+      headerTop: document.querySelector('.sf-hub-bar').getBoundingClientRect().top,
+      headerBottom: document.querySelector('.sf-hub-bar').getBoundingClientRect().bottom,
+    });
+  })()`);
+  assert.ok(mobileScrolled.scrollY >= 800);
+  assert.ok(mobileScrolled.headerTop >= mobileScrolled.ribbonBottom - 0.5 && mobileScrolled.headerBottom <= 713.5, 'sticky hub bar pins below ribbon when scrolling past expanded mobile rail');
+
+  // Scroll back to top and collapse with keyboard Space: returns to 1-row horizontal icon rail.
+  await evalJson(`(async () => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    scrollTo(0, 0);
+    await frame();
+    document.querySelector('[data-rail-toggle]').focus();
+    return JSON.stringify({ ok: true });
+  })()`);
+  await pressKey(' ');
+  const mobileCollapsed = await evalJson(measureRail);
+  assert.equal(mobileCollapsed.expanded, false, 'Space collapses mobile rail');
+  assert.equal(mobileCollapsed.ariaExpanded, 'false');
+  assert.equal(mobileCollapsed.guildDir, 'row', 'collapsed mobile rail returns to horizontal row');
+  assert.equal(mobileCollapsed.guildRows, 1, 'all 12 collapsed mobile icons sit on one row');
+  assert.ok(mobileCollapsed.railBottom <= mobileCollapsed.headerTop + 0.5);
+  assert.equal(mobileCollapsed.stored, 'false');
+  assert.equal(mobileCollapsed.pageOverflowX, false);
+
+  // Enlarged browser default font (32px) at 721x800: expanding the rail stacks above the workspace without horizontal overflow or an oversized sticky hub header.
+  const largeBrowser = await launchFirefox(32);
+  try {
+    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 721, height: 800 } });
+    await largeBrowser.send('browsingContext.navigate', { context: largeBrowser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
+    const evalLarge = async expression => {
+      const res = await largeBrowser.send('script.evaluate', { expression, target: { context: largeBrowser.context }, awaitPromise: true });
+      assert.equal(res.type, 'success', res.exceptionDetails?.text);
+      return JSON.parse(res.result.value);
+    };
+    await evalLarge(waitReady);
+    const largeExpanded = await evalLarge(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      document.querySelector('[data-rail-toggle]').click();
+      await frame();
+      const rail = document.querySelector('#server-rail');
+      const header = document.querySelector('.sf-hub-bar');
+      const longName = document.querySelectorAll('.sf-rail-guilds .sf-srv-name')[1];
+      return JSON.stringify({
+        expanded: rail.classList.contains('sf-rail-expanded'),
+        position: getComputedStyle(rail).position,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        headerHeight: header.getBoundingClientRect().height,
+        longTruncated: longName ? longName.scrollWidth > longName.clientWidth : true,
+      });
+    })()`);
+    assert.equal(largeExpanded.expanded, true);
+    assert.equal(largeExpanded.position, 'static', 'enlarged-text expanded rail stacks instead of crowding workspace');
+    assert.ok(largeExpanded.scrollWidth <= largeExpanded.innerWidth + 0.5, `enlarged-text expanded rail causes no horizontal overflow (${largeExpanded.scrollWidth} > ${largeExpanded.innerWidth})`);
+    assert.ok(largeExpanded.headerHeight < 800, `sticky hub header fits inside 800px viewport (got ${largeExpanded.headerHeight})`);
+    assert.equal(largeExpanded.longTruncated, false, 'stacked enlarged-text rail wraps long server names without clipping');
+
+    // Side-by-side just above the 42rem stacking breakpoint (1366x800 at 32px browser default font): expanded rail stays beside workspace with zero horizontal overflow and Shield controls in view.
+    await largeBrowser.send('browsingContext.setViewport', { context: largeBrowser.context, viewport: { width: 1366, height: 800 } });
+    const sideBySideLarge = await evalLarge(`(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await frame();
+      const rail = document.querySelector('#server-rail');
+      const shieldControls = [...document.querySelectorAll('.sf-shield-row button')];
+      const maxControlRight = shieldControls.reduce((max, el) => Math.max(max, el.getBoundingClientRect().right), 0);
+      return JSON.stringify({
+        expanded: rail.classList.contains('sf-rail-expanded'),
+        position: getComputedStyle(rail).position,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        shieldControlCount: shieldControls.length,
+        maxControlRight,
+      });
+    })()`);
+    assert.equal(sideBySideLarge.expanded, true);
+    assert.equal(sideBySideLarge.position, 'sticky', '1366x800 at 32px font exercises the side-by-side expanded rail just above 42rem');
+    assert.ok(sideBySideLarge.shieldControlCount > 0, 'Shield row controls rendered');
+    assert.ok(sideBySideLarge.scrollWidth <= sideBySideLarge.innerWidth + 0.5, `side-by-side enlarged-text expanded rail causes no horizontal overflow (${sideBySideLarge.scrollWidth} > ${sideBySideLarge.innerWidth})`);
+    assert.ok(sideBySideLarge.maxControlRight <= sideBySideLarge.innerWidth + 0.5, `Shield row controls stay inside viewport (${sideBySideLarge.maxControlRight} > ${sideBySideLarge.innerWidth})`);
+  } finally {
+    await largeBrowser.close();
+  }
+});
+
 test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
   if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
     assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
@@ -17143,6 +17397,107 @@ test('Sentinel Fleet server rail switches servers, returns from Fleet, and ribbo
   await settle();
   assert.equal(h.app.state.guildId, h.app.state.guilds[0].id);
   assert.equal(h.app.state.tab, 'dashboard', 'clicking another server from Fleet opens its Command Center');
+});
+
+test('expandable server rail shows enlarged icons, names, status, fleet label, persists state, and survives blocked storage', async () => {
+  const storage = new Map();
+  const makeGuilds = () => [
+    { id: '987654321098765432', name: 'Alpha Community', icon: 'hash1', enrollment_status: 'set_up', access: 'manage', can_ban_members: true, can_delete_cases: true },
+    { id: '987654321098765433', name: 'Very Long Beta Guild Name That Should Truncate Cleanly', icon: null, enrollment_status: 'pending', access: 'manage', can_ban_members: true, can_delete_cases: true },
+  ];
+  const setupRail = (sharedStorage) => {
+    const h = harness(async (url) => response(url.endsWith('/config') ? { ...configuredDashboard(), enrollment_id: 'e-rail' } : {}), sharedStorage);
+    h.app.state.me = { user: { id: '123456789012345678', username: 'owner' }, is_bot_owner: true, owner_preview: false };
+    h.app.state.guilds = makeGuilds();
+    h.app.state.guildId = h.app.state.guilds[0].id;
+    h.app.state.config = configuredDashboard();
+    h.app.navigate('dashboard');
+    return h;
+  };
+
+  const h = setupRail(storage);
+  await settle();
+  const rail = () => h.document.querySelector('#server-rail');
+  const toggle = () => h.document.querySelector('[data-rail-toggle]');
+  const railButtons = () => [...h.document.querySelectorAll('.sf-rail-guilds .sf-srv-btn')];
+  const fleetBtn = () => h.document.querySelector('[data-rail-fleet]');
+
+  // Default collapsed state: enlarged 32px rail icons vs 20px ServerPicker icon, icon-only rows with accessible names.
+  assert.equal(rail().classList.contains('sf-rail-expanded'), false);
+  assert.equal(rail().getAttribute('data-rail-expanded'), 'false');
+  assert.equal(toggle().tagName, 'BUTTON');
+  assert.equal(toggle().getAttribute('type'), 'button');
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle().getAttribute('aria-controls'), 'server-rail');
+  assert.equal(toggle().getAttribute('aria-label'), 'Expand server rail');
+  assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('width'), '32');
+  assert.equal(railButtons()[0].querySelector('img.server-icon').getAttribute('height'), '32');
+  assert.equal(h.document.querySelector('#guild-select img.server-icon').getAttribute('width'), '20');
+  assert.equal(h.document.querySelectorAll('.sf-srv-name').length, 0, 'collapsed rail hides server name labels');
+  assert.equal(railButtons()[0].getAttribute('aria-label'), 'Alpha Community — Set up');
+  assert.equal(railButtons()[1].getAttribute('aria-label'), 'Very Long Beta Guild Name That Should Truncate Cleanly — Pending');
+  assert.equal(fleetBtn().getAttribute('aria-label'), 'Fleet and server access');
+
+  // Expand rail: shows brand name, full server names with tooltip title, explicit enrollment status, and Fleet label.
+  await fire(toggle(), 'click');
+  await settle();
+  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+  assert.equal(rail().getAttribute('data-rail-expanded'), 'true');
+  assert.equal(toggle().getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle().getAttribute('aria-label'), 'Collapse server rail');
+  assert.equal(h.document.querySelector('.sf-brand-name').textContent, 'jModGuard');
+  assert.equal(railButtons()[0].querySelector('.sf-srv-name').textContent, 'Alpha Community');
+  assert.equal(railButtons()[0].querySelector('.sf-srv-status').textContent, 'Set up');
+  assert.equal(railButtons()[1].querySelector('.sf-srv-name').textContent, 'Very Long Beta Guild Name That Should Truncate Cleanly');
+  assert.equal(railButtons()[1].querySelector('.sf-srv-name').getAttribute('title'), 'Very Long Beta Guild Name That Should Truncate Cleanly');
+  assert.equal(railButtons()[1].querySelector('.sf-srv-status').textContent, 'Pending');
+  assert.equal(railButtons()[0].getAttribute('aria-label'), null, 'expanded server rows use visible text as accessible name');
+  assert.equal(fleetBtn().querySelector('.sf-srv-name').textContent, 'Fleet & Access');
+  assert.equal(storage.get('jmodguard.railExpanded'), 'true');
+
+  // Selection and Fleet shortcut keep working while expanded and leave expanded state intact.
+  await fire(railButtons()[1], 'click');
+  await settle();
+  assert.equal(h.app.state.guildId, '987654321098765433');
+  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+  await fire(fleetBtn(), 'click');
+  await settle();
+  assert.equal(h.app.state.tab, 'servers');
+  assert.equal(rail().classList.contains('sf-rail-expanded'), true);
+
+  // Reloading restores the persisted expanded preference.
+  const reloaded = setupRail(storage);
+  await settle();
+  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
+  assert.equal(reloaded.document.querySelector('[data-rail-toggle]').getAttribute('aria-expanded'), 'true');
+  assert.equal(reloaded.document.querySelectorAll('.sf-rail-guilds .sf-srv-name').length, 2);
+
+  // Collapsing updates the DOM and persists false.
+  await fire(reloaded.document.querySelector('[data-rail-toggle]'), 'click');
+  await settle();
+  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
+  assert.equal(reloaded.document.querySelector('[data-rail-toggle]').getAttribute('aria-expanded'), 'false');
+  assert.equal(reloaded.document.querySelectorAll('.sf-rail-guilds .sf-srv-name').length, 0);
+  assert.equal(storage.get('jmodguard.railExpanded'), 'false');
+
+  // Cross-tab storage events sync rail state without remounting.
+  reloaded.window.dispatchEvent(new reloaded.window.StorageEvent('storage', { key: 'jmodguard.railExpanded', newValue: 'true' }));
+  await settle();
+  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
+  assert.equal(reloaded.document.querySelector('.sf-body').classList.contains('sf-body-rail-expanded'), true);
+  reloaded.window.dispatchEvent(new reloaded.window.StorageEvent('storage', { key: 'jmodguard.railExpanded', newValue: 'false' }));
+  await settle();
+  assert.equal(reloaded.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
+  assert.equal(reloaded.document.querySelector('.sf-body').classList.contains('sf-body-rail-expanded'), false);
+
+  // Blocked browser storage starts collapsed without throwing and toggles cleanly in memory.
+  const blockedStorage = { get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } };
+  const blocked = setupRail(blockedStorage);
+  await settle();
+  assert.equal(blocked.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), false);
+  await fire(blocked.document.querySelector('[data-rail-toggle]'), 'click');
+  await settle();
+  assert.equal(blocked.document.querySelector('#server-rail').classList.contains('sf-rail-expanded'), true);
 });
 
 test('Automod Rules workbench selects rules via keyboard, compares underlying values, handles onboarding expected state, and hides empty search', async () => {

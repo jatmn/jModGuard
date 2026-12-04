@@ -204,11 +204,11 @@ function serverIconUrl(server) {
 
 // A server's Discord CDN icon (the icon hash /api/me already returns), or a
 // letter avatar when it has none or the image fails to load.
-function ServerIcon({ guild }) {
+function ServerIcon({ guild, size = 20 }) {
   const url = serverIconUrl({ guild_id: guild.id, icon_hash: guild.icon });
   const [failed, setFailed] = useState(null);
   if (url && failed !== url)
-    return h("img", { className: "server-icon", src: url, alt: "", width: 20, height: 20, onError: () => setFailed(url) });
+    return h("img", { className: "server-icon", src: url, alt: "", width: size, height: size, onError: () => setFailed(url) });
   const initial = Array.from(String(guild.name || "").trim())[0] || "?";
   return h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, initial.toUpperCase());
 }
@@ -2864,8 +2864,46 @@ function useWorkspaceNavOffsets(view, preview, showSubBar) {
   return { main, banner, ribbon, header, subBar };
 }
 
+const RAIL_EXPANDED_STORAGE_KEY = "jmodguard.railExpanded";
+
+function readRailExpanded() {
+  try {
+    return window.localStorage.getItem(RAIL_EXPANDED_STORAGE_KEY) === "true";
+  } catch (_) {
+    return false;
+  }
+}
+
+function writeRailExpanded(expanded) {
+  try {
+    window.localStorage.setItem(RAIL_EXPANDED_STORAGE_KEY, expanded ? "true" : "false");
+  } catch (_) {
+    /* Session still works when browser storage is blocked. */
+  }
+}
+
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
+  const [railExpanded, setRailExpanded] = useState(readRailExpanded);
+  const toggleRailExpanded = () => {
+    setRailExpanded((prev) => {
+      const next = !prev;
+      writeRailExpanded(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onStorage = (event) => {
+      if (event.key === RAIL_EXPANDED_STORAGE_KEY) {
+        setRailExpanded(event.newValue === "true");
+      } else if (event.key === null) {
+        setRailExpanded(false);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   useEffect(() => {
     const beforeUnload = (event) => {
@@ -2929,14 +2967,38 @@ function Workspace({ appearance }) {
           h(TelemetryRibbon, { display, ribbonRef: navigationRefs.ribbon }),
           h(
             "div",
-            { className: "sf-body" },
+            { className: `sf-body${railExpanded ? " sf-body-rail-expanded" : ""}` },
             h(
               "aside",
-              { className: "sidebar sf-rail", "aria-label": "Servers and fleet" },
+              {
+                id: "server-rail",
+                className: `sidebar sf-rail${railExpanded ? " sf-rail-expanded" : ""}`,
+                "aria-label": "Servers and fleet",
+                "data-rail-expanded": railExpanded ? "true" : "false",
+              },
               h(
                 "div",
-                { className: "brand", title: "jModGuard" },
-                h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
+                { className: "sf-rail-head" },
+                h(
+                  "div",
+                  { className: "brand", title: "jModGuard" },
+                  h("span", { className: "brand-mark", "aria-hidden": true }, "jG"),
+                  railExpanded && h("span", { className: "sf-brand-name" }, "jModGuard"),
+                ),
+                h(
+                  UnstyledButton,
+                  {
+                    type: "button",
+                    className: "sf-rail-toggle",
+                    "data-rail-toggle": "true",
+                    "aria-expanded": railExpanded ? "true" : "false",
+                    "aria-controls": "server-rail",
+                    "aria-label": railExpanded ? "Collapse server rail" : "Expand server rail",
+                    title: railExpanded ? "Collapse server rail" : "Expand server rail",
+                    onClick: toggleRailExpanded,
+                  },
+                  h(Icon, { name: railExpanded ? "chevron-left" : "chevron-right" }),
+                ),
               ),
               h("span", { className: "sf-rail-div", "aria-hidden": true }),
               display.guilds.length > 0 && h(
@@ -2944,22 +3006,42 @@ function Workspace({ appearance }) {
                 { className: "sf-rail-guilds", role: "group", "aria-label": "Switch server" },
                 ...display.guilds.map((guild) => {
                   const selected = guild.id === display.guildId && activeHubId !== "fleet";
+                  const statusText = guild.enrollment_status === "set_up"
+                    ? "Set up"
+                    : guild.enrollment_status === "pending"
+                      ? "Pending"
+                      : null;
+                  const collapsedLabel = statusText ? `${guild.name} — ${statusText}` : guild.name;
                   return h(
                     ActionButton,
                     {
                       component: UnstyledButton,
                       key: guild.id,
                       className: `sf-srv-btn${selected ? " sf-srv-active" : ""}`,
-                      "aria-label": guild.name,
+                      "aria-label": railExpanded ? undefined : collapsedLabel,
                       "aria-current": selected ? "true" : undefined,
-                      title: guild.name,
+                      title: statusText ? `${guild.name} (${statusText})` : guild.name,
                       onClick: () => selectServerFromRail(guild.id),
                     },
-                    h(ServerIcon, { guild }),
-                    ["set_up", "pending"].includes(guild.enrollment_status) && h("span", {
-                      className: `sf-srv-dot${guild.enrollment_status === "pending" ? " sf-srv-dot-pending" : ""}`,
-                      "aria-hidden": true,
-                    }),
+                    h(
+                      "span",
+                      { className: "sf-srv-icon" },
+                      h(ServerIcon, { guild, size: 32 }),
+                      statusText && h("span", {
+                        className: `sf-srv-dot${guild.enrollment_status === "pending" ? " sf-srv-dot-pending" : ""}`,
+                        "aria-hidden": true,
+                      }),
+                    ),
+                    railExpanded && h(
+                      "span",
+                      { className: "sf-srv-meta" },
+                      h("span", { className: "sf-srv-name", title: guild.name }, guild.name),
+                      statusText && h(
+                        "span",
+                        { className: `sf-srv-status${guild.enrollment_status === "pending" ? " sf-srv-status-pending" : " sf-srv-status-ready"}` },
+                        statusText,
+                      ),
+                    ),
                   );
                 }),
               ),
@@ -2972,12 +3054,21 @@ function Workspace({ appearance }) {
                     component: UnstyledButton,
                     className: `sf-srv-btn${activeHubId === "fleet" ? " sf-srv-active" : ""}`,
                     "data-rail-fleet": "true",
-                    "aria-label": "Fleet and server access",
+                    "aria-label": railExpanded ? undefined : "Fleet and server access",
                     "aria-current": activeHubId === "fleet" ? "true" : undefined,
                     title: "Fleet and server access",
                     onClick: () => navigate(fleetHub.items[0][0]),
                   },
-                  h(Icon, { name: NAV_ICONS.administration.icon, intent: NAV_ICONS.administration.intent, className: "nav-icon" }),
+                  h(
+                    "span",
+                    { className: "sf-srv-icon" },
+                    h(Icon, { name: NAV_ICONS.administration.icon, intent: NAV_ICONS.administration.intent, className: "nav-icon" }),
+                  ),
+                  railExpanded && h(
+                    "span",
+                    { className: "sf-srv-meta" },
+                    h("span", { className: "sf-srv-name" }, "Fleet & Access"),
+                  ),
                 ),
               ),
             ),
