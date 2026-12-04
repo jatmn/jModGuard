@@ -38,11 +38,15 @@ jobs:
         github.triggering_actor == 'jatmn' && github.actor_id == '12479882'))
     uses: ./.github/workflows/ci.yml
 
+  # Release Please and the pinned image builds run beside Validate; only
+  # publish-promote (signing and tag moves) waits for the checks.
   release:
     name: Stable release
-    needs: ci
     # Retries restore their original plan; they must never create another release.
-    if: github.run_attempt == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jatmn/jModGuard'
+    if: >-
+      github.run_attempt == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      github.repository == 'jatmn/jModGuard'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -62,10 +66,11 @@ jobs:
 
   prepare-publication:
     name: Pin publication source
-    needs: [ci, release]
+    needs: [release]
     if: >-
-      always() && needs.ci.result == 'success' &&
+      always() &&
       (needs.release.result == 'success' || needs.release.result == 'skipped') &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
       github.repository == 'jatmn/jModGuard' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
@@ -126,14 +131,13 @@ jobs:
 
   publish-build:
     name: Publish build / ${{ matrix.component }}
-    needs: [ci, release, prepare-publication, release-ci]
+    # Builds push only unsigned staging refs, so they need the pinned source,
+    # not Validate or release-ci; publish-promote requires both.
+    needs: [prepare-publication]
     if: >-
-      always() && needs.ci.result == 'success' && needs.prepare-publication.result == 'success' &&
-      github.repository == 'jatmn/jModGuard' && github.event_name != 'pull_request' &&
-      (needs.release-ci.result == 'success' ||
-       (needs.release-ci.result == 'skipped' &&
-        (needs.prepare-publication.outputs.release_sha == '' ||
-         needs.prepare-publication.outputs.release_sha == github.sha)))
+      always() && needs.prepare-publication.result == 'success' &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      github.repository == 'jatmn/jModGuard' && github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:

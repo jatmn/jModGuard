@@ -31,7 +31,20 @@ assert.match(jobs.get("checks"), /bash scripts\/ci-remote-database\.sh/);
 assert.match(jobs.get("ci"), /needs: \[plan, checks\]/);
 assert.match(jobs.get("ci"), /if: .*always\(\)/);
 assert.match(jobs.get("ci"), /test "\$PLAN_RESULT" = success && test "\$CHECK_RESULT" = success/);
-assert.match(jobs.get("prepare-publication"), /needs\.ci\.result == 'success'/);
+// Release Please, source pinning and the staging builds run beside Validate;
+// only publish-promote (signing and tag moves) waits for every check.
+function jobNeeds(job) {
+  const match = job.match(/^    needs: (?:\[([^\]]*)\]|(\S+))$/m);
+  assert.ok(match, "job must declare needs");
+  return (match[1] ?? match[2]).split(",").map(item => item.trim()).filter(Boolean);
+}
+assert.equal(/^    needs:/m.test(jobs.get("release")), false, "Release Please must not wait for Validate");
+assert.deepEqual(jobNeeds(jobs.get("prepare-publication")), ["release"]);
+assert.deepEqual(jobNeeds(publishBuild), ["prepare-publication"], "builds must not wait for Validate or release-ci");
+assert.doesNotMatch(jobs.get("prepare-publication"), /needs\.ci\./);
+assert.doesNotMatch(publishBuild, /needs\.(?:ci|release-ci)\./);
+assert.deepEqual(jobNeeds(publishPromote), ["ci", "release", "prepare-publication", "release-ci", "publish-build"]);
+assert.deepEqual(jobNeeds(jobs.get("release-ci")), ["ci", "prepare-publication"]);
 assert.match(jobs.get("prepare-publication"), /github\.actor_id == '12479882'/);
 assert.match(jobs.get("prepare-publication"), /github\.triggering_actor == 'jatmn'/);
 assert.match(publishBuild, /needs\.prepare-publication\.result == 'success'/);
@@ -138,8 +151,8 @@ assert.doesNotMatch(publication, /secrets: inherit/);
 // Evaluate the actual workflow guards and bindings using only their JS-compatible
 // expression subset. This is a local workflow contract, not a hosted Actions run.
 function expression(text, context) {
-  return Function("github", "needs", "inputs", "always", `return (${text.replace(/needs\.([a-z-]+)/g, 'needs["$1"]')});`)(
-    context.github, context.needs, context.inputs, () => true);
+  return Function("github", "needs", "inputs", "vars", "always", `return (${text.replace(/needs\.([a-z-]+)/g, 'needs["$1"]')});`)(
+    context.github, context.needs, context.inputs, context.vars ?? {}, () => true);
 }
 function condition(job, context) {
   const match = job.match(/^    if: (?:>-\n([\s\S]*?)(?=^    \S)|([^\n]+))/m);
@@ -149,7 +162,7 @@ function condition(job, context) {
 const tagPush = {
   github: {
     repository: "jatmn/jModGuard", event_name: "push", ref: "refs/tags/v1", ref_type: "tag",
-    actor: "jatmn", triggering_actor: "jatmn", actor_id: "12479882",
+    actor: "jatmn", triggering_actor: "jatmn", actor_id: "12479882", event: { repository: { private: false } },
   },
   needs: { ci: { result: "success" }, release: { result: "skipped" } },
   inputs: { source: "" },
@@ -159,6 +172,60 @@ assert.equal(condition(preparePublication, tagPush), true, "owner tag push must 
 for (const [field, value] of [["actor", "outsider"], ["triggering_actor", "outsider"], ["actor_id", "123"]]) {
   const outsider = { ...tagPush, github: { ...tagPush.github, [field]: value } };
   assert.equal(condition(preparePublication, outsider), false, `tag push with a non-owner ${field} must be blocked`);
+}
+
+// A main push pins and builds while Validate is still running or after it
+// fails; no Validate result except success may reach signing or promotion.
+const mainPush = {
+  github: {
+    repository: "jatmn/jModGuard", event_name: "push", ref: "refs/heads/main", ref_type: "branch",
+    sha: "a".repeat(40), run_attempt: 1, event: { repository: { private: false } },
+  },
+  needs: {
+    release: { result: "success" }, "prepare-publication": { result: "success", outputs: { release_sha: "" } },
+    "release-ci": { result: "skipped" }, "publish-build": { result: "success" },
+  },
+  inputs: { source: "" },
+  vars: {},
+};
+for (const ciResult of ["failure", "cancelled", "skipped", "success"]) {
+  const ctx = { ...mainPush, needs: { ...mainPush.needs, ci: { result: ciResult } } };
+  assert.equal(condition(preparePublication, ctx), true, `Validate ${ciResult} must not affect pinning`);
+  assert.equal(condition(publishBuild, ctx), true, `Validate ${ciResult} must not affect staging builds`);
+  assert.equal(condition(publishPromote, ctx), ciResult === "success",
+    `Validate ${ciResult} must ${ciResult === "success" ? "allow" : "block"} signing and promotion`);
+}
+for (const releaseCiResult of ["failure", "cancelled", "skipped", "success"]) {
+  const ctx = { ...mainPush, needs: { ...mainPush.needs, ci: { result: "success" },
+    "prepare-publication": { result: "success", outputs: { release_sha: "b".repeat(40) } },
+    "release-ci": { result: releaseCiResult } } };
+  assert.equal(condition(publishBuild, ctx), true, `release-ci ${releaseCiResult} must not block the pinned build`);
+  assert.equal(condition(publishPromote, ctx), releaseCiResult === "success",
+    `differing release source with release-ci ${releaseCiResult} must ${releaseCiResult === "success" ? "allow" : "block"} promotion`);
+}
+// Without a Validate result in their needs context, these guards must still
+// start (a guard that read needs.ci here would not be evaluable).
+assert.equal(condition(jobs.get("release"), mainPush), true, "Release Please must run beside Validate");
+assert.equal(condition(preparePublication, mainPush), true, "main push must pin its source beside Validate");
+assert.equal(condition(publishBuild, mainPush), true, "main push must build beside Validate");
+// These jobs no longer inherit Validate's private-repository activation guard.
+for (const [name, job] of [["release", jobs.get("release")], ["prepare-publication", preparePublication],
+  ["publish-build", publishBuild], ["Validate", publishValidate[1]]]) {
+  const privateCtx = { ...mainPush, github: { ...mainPush.github, event: { repository: { private: true } } } };
+  assert.equal(condition(job, privateCtx), false, `${name} must stay inactive in an unenabled private repository`);
+  assert.equal(condition(job, { ...privateCtx, vars: { JMODGUARD_ENABLE_PRIVATE_CI: "true" } }), true,
+    `${name} must run in an enabled private repository`);
+}
+for (const [field, value] of [["repository", "fork/jModGuard"], ["event_name", "pull_request"]]) {
+  const other = { ...mainPush, github: { ...mainPush.github, [field]: value } };
+  for (const [name, job] of [["release", jobs.get("release")], ["prepare-publication", preparePublication],
+    ["publish-build", publishBuild]]) {
+    assert.equal(condition(job, other), false, `${name} must not run for ${field}=${value}`);
+  }
+}
+for (const prepareResult of ["failure", "cancelled", "skipped"]) {
+  const ctx = { ...mainPush, needs: { ...mainPush.needs, "prepare-publication": { result: prepareResult, outputs: {} } } };
+  assert.equal(condition(publishBuild, ctx), false, `build must wait for a pinned source (${prepareResult})`);
 }
 
 function binding(job, key, context) {
@@ -478,7 +545,7 @@ try {
   const context = {
     github: { sha: head, event_name: "push", ref: "refs/heads/main", ref_type: "branch",
       repository: "jatmn/jModGuard", run_attempt: 1,
-      event: { before: base, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
+      event: { before: base, repository: { private: false }, pull_request: { base: { sha: "" }, head: { sha: "" } } } },
     inputs: { source_sha: "", validated_sha: "" },
     needs: { ci: { result: "success" }, release: { result: "success" },
       "prepare-publication": { result: "success", outputs: { release_sha: release } },
@@ -494,14 +561,16 @@ try {
     } }));
   }
   context.needs["release-ci"].result = "failure";
-  assert.equal(condition(publishBuild, context), false, "failed differing source must block publication");
+  context.needs["publish-build"] = { result: "success", outputs: {} };
+  assert.equal(condition(publishBuild, context), true, "differing source builds while release-ci validates it");
+  assert.equal(condition(publishPromote, context), false, "failed differing source must block publication");
   context.needs["release-ci"].result = "success";
   assert.deepEqual(matrix().include.map(item => item.groups), ["contracts"]);
   assert.equal(binding(jobs.get("plan"), "JMODGUARD_REQUIRE_DESCENDANT", context), "0");
   assert.equal(binding(jobs.get("checks"), "JMODGUARD_REQUIRE_DESCENDANT", context), "0");
   assert.ok(jobs.has("release-ci"), "differing release source requires validation");
   assert.match(jobs.get("release-ci"), /uses: \.\/\.github\/workflows\/ci\.yml/);
-  assert.match(publishBuild, /needs: \[.*release-ci.*\]/);
+  assert.doesNotMatch(publishBuild, /needs: \[.*release-ci.*\]/);
   assert.match(publishPromote, /needs: \[.*release-ci.*\]/);
   // Guard against ternary fallthrough: an empty source_sha with an empty event
   // base must never pick up validated_sha.
@@ -555,19 +624,23 @@ try {
         "non-descendant or unclassified release source must run all eleven lanes");
     }
     assert.equal(git("rev-parse", "HEAD"), source);
-    // The provider gate result is simulated; the production job guard must
-    // withhold the entire bot/API/WebUI matrix for every unsuccessful R check.
+    // The provider gate result is simulated. The staging matrix builds the
+    // pinned source while R validates it; the production promotion guard must
+    // withhold signing and every tag move for each unsuccessful R check, even
+    // after every component build succeeded.
     for (const attempt of [1, 2]) {
       context.github.run_attempt = attempt;
       for (const result of ["failure", "cancelled", "skipped", "success"]) {
         context.needs["release-ci"].result = result;
-        assert.equal(condition(publishBuild, context), result === "success");
-        context.needs["publish-build"] = { result: result, outputs: {} };
+        assert.equal(condition(publishBuild, context), true, "staging builds must not wait for release-ci");
+        context.needs["publish-build"] = { result: "success", outputs: {} };
         assert.equal(
           condition(publishPromote, context),
           result === "success",
-          "promotion must follow a successful build matrix",
+          "promotion must require a successful release-source validation",
         );
+        context.needs["publish-build"] = { result: "failure", outputs: {} };
+        assert.equal(condition(publishPromote, context), false, "promotion must follow a successful build matrix");
       }
     }
   }

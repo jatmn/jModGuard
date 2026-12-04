@@ -31,18 +31,25 @@ run v0.2.0 first. See [Database baseline](DATABASE-BASELINE.md).
 
 ## Publication
 
-GitHub Actions runs the pinned Release Please action after trusted main checks.
-It opens/updates release PRs; the owner merges them. The resulting release tag
+GitHub Actions runs the pinned Release Please action on trusted main pushes,
+beside the checks. It opens/updates release PRs; the owner merges them. The resulting release tag
 is published in the same workflow using the release's reported source SHA,
-which need not equal the workflow's triggering commit. If it differs, all existing
+which need not equal the workflow's triggering commit. Images are built while the
+checks run, but none is signed or promoted until they pass. If the source differs, all existing
 CI check groups must pass at that pinned source before any component publishes.
+A release can be created even when its commit's checks then fail; publish it only
+by rerunning the failed jobs in that run once they pass. A manual
+`source=refs/tags/<tag>` dispatch validates current `main`, not that source, so
+it is not a recovery path for a release whose checks failed.
 The retained plan preserves that tag and source on retries, with the same validation
 rule. Release Please runs only on the first attempt; retries never create another
 release. Owner-pushed `v*` tags also publish after checks. Creating a GitHub Release manually does not start a separate build;
 select its tag as `source` in an owner-dispatched **Publish** run on `main`.
 
 If a release was created before the action, preparation, or plan-artifact upload
-failed, a retry without that plan is refused. Recover with a fresh owner-dispatched
+failed, a retry without that plan is refused. First confirm that a successful
+CI run validated the tag's exact commit; a manual run validates current `main`, not
+the tag. Then recover with a fresh owner-dispatched
 **Publish** run on `main` using `source=refs/tags/<created-tag>`. An empty source only
 runs checks, and an ordinary main run cannot recreate that release's output.
 
