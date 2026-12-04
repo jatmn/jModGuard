@@ -194,9 +194,12 @@ repeating it. **Reuse PR validation** accepts that run only if all of these hold
 the push is not forced; exactly one merged same-repository (non-fork) PR targeting
 `main` has the pushed commit as its merge commit; merging that PR head into the
 push's previous main commit reproduces the pushed tree cleanly, and every pushed
-path is one the PR changed; and a successful `pull_request` run of `ci.yml` for
-that head has a successful **CI passed** job and an available `ci-validated-tree`
-artifact (kept 30 days). That artifact must record the same tree, that previous
+path is one the PR changed, with a clean whitespace check over the pushed range;
+the PR's head branch has never had another PR and the PR never changed its base,
+so every run on that branch tested a merge into `main` with `main`'s workflow; and
+a successful `pull_request` run of `ci.yml` for that head and branch has a
+successful **CI passed** job and an available `ci-validated-tree` artifact (kept
+30 days; recording it is best-effort and never fails PR CI). That artifact must record the same tree, that previous
 main commit as its diff base, and the PR head. The PR run then selected the same
 or more checks on the same files. Otherwise, including any API, Git or artifact
 error, Publish runs the full **Validate**. Squash, merge-commit and rebase merges

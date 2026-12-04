@@ -91,7 +91,23 @@ switch (env.JSON_MODE) {
     if (pr.base?.ref !== "main") fail(`pull request #${pr.number} targets ${JSON.stringify(pr.base?.ref)}, not main`);
     const from = pr.head?.repo?.full_name;
     if (from !== env.REPO) fail(`pull request #${pr.number} comes from ${from ? JSON.stringify(from) : "a deleted repository"}`);
-    console.log(`${pr.number} ${pr.head.sha}`);
+    const ref = pr.head?.ref;
+    if (typeof ref !== "string" || !/^[A-Za-z0-9._\/-]+$/.test(ref)) fail(`pull request #${pr.number} head branch is malformed`);
+    console.log(`${pr.number} ${pr.head.sha} ${ref}`);
+    break;
+  }
+  case "branch-pulls": {
+    // Every PR ever opened from this branch; only the merged one may exist.
+    if (!Array.isArray(data)) fail("branch pull request list is malformed");
+    if (data.length >= 100) fail("too many pull requests use this branch");
+    const others = data.filter(pr => pr?.number !== Number(env.NUMBER));
+    if (others.length || data.length !== 1) fail(`branch has ${data.length} pull request(s), not only #${env.NUMBER}`);
+    break;
+  }
+  case "timeline": {
+    if (!Array.isArray(data)) fail("timeline is malformed");
+    if (data.length >= 100) fail("timeline is too long to check in one page");
+    if (data.some(event => event?.event === "base_ref_changed")) fail(`pull request #${env.NUMBER} changed its base branch`);
     break;
   }
   case "runs": {
@@ -100,7 +116,8 @@ switch (env.JSON_MODE) {
     runs
       .filter(run => run && Number.isSafeInteger(run.id) && run.id > 0 && run.head_sha === env.HEAD &&
         run.status === "completed" && run.conclusion === "success" && run.event === "pull_request" &&
-        run.path === ".github/workflows/ci.yml" && run.head_repository?.full_name === env.REPO)
+        run.path === ".github/workflows/ci.yml" && run.head_repository?.full_name === env.REPO &&
+        run.head_branch === env.HEAD_REF)
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id)
       .forEach(run => console.log(run.id));
     break;
@@ -146,9 +163,21 @@ tree="$(git rev-parse --verify --quiet "${sha}^{tree}")" || fallback "cannot rea
 
 pulls="$(gh_get "repos/$repo/commits/$sha/pulls?per_page=100")" || fallback "cannot list pull requests for $sha"
 pr="$(JSON_MODE="pulls" SHA="$sha" REPO="$repo" node -e "$json_program" <<<"$pulls")" || fallback "no single same-repository main PR merged as $sha"
-number="${pr%% *}"
-head="${pr#* }"
-[[ "$number" =~ ^[1-9][0-9]*$ && "$head" =~ $hex ]] || fallback "pull request identity is malformed"
+read -r number head head_ref <<<"$pr"
+[[ "$number" =~ ^[1-9][0-9]*$ && "$head" =~ $hex && -n "$head_ref" ]] || fallback "pull request identity is malformed"
+
+# A run executes the workflow of its PR's merge commit, and the run API keeps no
+# PR association after merge. Bind runs to this PR through its head branch:
+# that branch must only ever have had this PR, and its base must never have
+# changed, so every PR run on it tested a merge into main.
+branch_pulls="$(gh_get "repos/$repo/pulls?head=${repo%%/*}:$head_ref&state=all&per_page=100")" \
+  || fallback "cannot list pull requests for branch $head_ref"
+JSON_MODE="branch-pulls" NUMBER="$number" node -e "$json_program" <<<"$branch_pulls" \
+  || fallback "branch $head_ref is not used only by PR #$number"
+timeline="$(gh_get "repos/$repo/issues/$number/timeline?per_page=100")" \
+  || fallback "cannot read the timeline of PR #$number"
+JSON_MODE="timeline" NUMBER="$number" node -e "$json_program" <<<"$timeline" \
+  || fallback "PR #$number base history is not provably main only"
 
 git fetch --no-tags --quiet origin "refs/pull/$number/head" || fallback "cannot fetch refs/pull/$number/head"
 fetched="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" || fallback "cannot read refs/pull/$number/head"
@@ -166,9 +195,11 @@ git diff --no-renames --name-only -z "$before" "$sha" >"$scratch/push-paths" || 
 JSON_MODE="subset" PR_PATHS="$scratch/pr-paths" PUSH_PATHS="$scratch/push-paths" node -e "$json_program" \
   || fallback "PR #$number selection does not cover the pushed paths"
 
+git diff --check "$before" "$sha" >/dev/null 2>&1 || fallback "whitespace check fails on $before..$sha"
+
 runs="$(gh_get "repos/$repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&status=success&per_page=100")" \
   || fallback "cannot list CI runs for $head"
-run_ids="$(JSON_MODE="runs" HEAD="$head" REPO="$repo" node -e "$json_program" <<<"$runs")" \
+run_ids="$(JSON_MODE="runs" HEAD="$head" HEAD_REF="$head_ref" REPO="$repo" node -e "$json_program" <<<"$runs")" \
   || fallback "cannot read CI runs for $head"
 [[ -n "$run_ids" ]] || fallback "no successful same-repository PR CI run for $head"
 

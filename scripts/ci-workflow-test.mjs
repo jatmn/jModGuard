@@ -664,6 +664,7 @@ try {
   assert.ok(selectAt >= 0 && selectAt < recordAt && recordAt < uploadAt, "evidence must follow selection, then upload");
   for (const step of [planSteps[recordAt], planSteps[uploadAt]]) {
     assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, "evidence is recorded only for PR runs");
+    assert.match(step, /^        continue-on-error: true$/m, "missing evidence must not fail PR CI");
   }
   const upload = planSteps[uploadAt];
   assert.match(upload, /^        uses: actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\.0\.2$/m);

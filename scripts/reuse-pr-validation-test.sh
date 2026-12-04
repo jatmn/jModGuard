@@ -55,6 +55,17 @@ commit_file docs/a.md 'a
 pr four' 'pr four'
 p4="$(git rev-parse HEAD)"
 
+# PR P5 adds a file with trailing whitespace (push-range whitespace guard).
+git checkout -q -b p5 "$base"
+printf 'trailing \n' >docs/ws.md
+git add docs/ws.md
+git commit -qm 'pr five'
+p5="$(git rev-parse HEAD)"
+git checkout -q --detach "$base"
+git merge -q --squash p5 >/dev/null 2>&1
+git commit -qm 'squash pr five'
+ws_squash="$(git rev-parse HEAD)"
+
 # Squash merge of P1 directly onto base.
 git checkout -q --detach "$base"
 git merge -q --squash p1 >/dev/null 2>&1
@@ -100,7 +111,7 @@ git merge -q --no-ff -m 'merge pr four' p4 >/dev/null
 rename_merge="$(git rev-parse HEAD)"
 git checkout -q --detach "$base"
 
-for pr in 1 2 3 4; do
+for pr in 1 2 3 4 5; do
   git push -q origin "p$pr:refs/pull/$pr/head"
 done
 git push -q origin "$base:refs/heads/main"
@@ -119,6 +130,8 @@ if [[ "$1" == api ]]; then
   fi
   case "$2" in
     */commits/*/pulls*) file=pulls.json ;;
+    */pulls\?head=*) file=branch-pulls.json ;;
+    */issues/*/timeline*) file=timeline.json ;;
     */actions/workflows/ci.yml/runs\?*) file=runs.json ;;
     */actions/runs/*/jobs\?filter=latest*) id="${2#*/actions/runs/}"; file="jobs-${id%%/*}.json" ;;
     *) echo "unexpected gh api $2" >&2; exit 2 ;;
@@ -155,13 +168,13 @@ pr_json() {
   local repo_json='null' merged_json='null'
   [[ -z "$head_repo" ]] || repo_json="{\"full_name\":\"$head_repo\"}"
   [[ -z "$merged_at" ]] || merged_json="\"$merged_at\""
-  printf '{"number":%s,"merged_at":%s,"merge_commit_sha":"%s","base":{"ref":"%s"},"head":{"sha":"%s","repo":%s}}' \
-    "$1" "$merged_json" "$3" "${4:-main}" "$2" "$repo_json"
+  printf '{"number":%s,"merged_at":%s,"merge_commit_sha":"%s","base":{"ref":"%s"},"head":{"sha":"%s","ref":"pr-%s","repo":%s}}' \
+    "$1" "$merged_json" "$3" "${4:-main}" "$2" "$1" "$repo_json"
 }
 run_json() {
-  # run_json ID HEAD [HEAD_REPO] [PATH] [EVENT] [CONCLUSION] [CREATED]
-  printf '{"id":%s,"head_sha":"%s","status":"completed","conclusion":"%s","event":"%s","path":"%s","head_repository":{"full_name":"%s"},"created_at":"%s"}' \
-    "$1" "$2" "${6:-success}" "${5:-pull_request}" "${4:-.github/workflows/ci.yml}" "${3:-$repo_name}" "${7:-2026-12-03T00:00:00Z}"
+  # run_json ID HEAD [HEAD_REPO] [PATH] [EVENT] [CONCLUSION] [CREATED] [HEAD_BRANCH]
+  printf '{"id":%s,"head_sha":"%s","head_branch":"%s","status":"completed","conclusion":"%s","event":"%s","path":"%s","head_repository":{"full_name":"%s"},"created_at":"%s"}' \
+    "$1" "$2" "${8:-$run_branch}" "${6:-success}" "${5:-pull_request}" "${4:-.github/workflows/ci.yml}" "${3:-$repo_name}" "${7:-2026-12-03T00:00:00Z}"
 }
 write_runs() { printf '{"total_count":0,"workflow_runs":[%s]}\n' "$1" >"$scratch/api/runs.json"; }
 write_jobs() {
@@ -176,10 +189,17 @@ write_evidence() {
 }
 tree_of() { git rev-parse "$1^{tree}"; }
 
+write_branch_pulls() { printf '%s\n' "$1" >"$scratch/api/branch-pulls.json"; }
+write_timeline() { printf '%s\n' "$1" >"$scratch/api/timeline.json"; }
+run_branch='pr-1'
+
 # setup_match PR HEAD SHA BEFORE: one consistent PR, run 501 with matching evidence.
 setup_match() {
   rm -f "$scratch/api/"*.json
+  run_branch="pr-$1"
   write_pulls "[$(pr_json "$1" "$2" "$3")]"
+  write_branch_pulls "[$(pr_json "$1" "$2" "$3")]"
+  write_timeline '[{"event":"committed"},{"event":"merged"}]'
   write_runs "$(run_json 501 "$2")"
   write_jobs 501 success
   write_evidence 501 "$(tree_of "$3")" "$4" "$2"
@@ -366,6 +386,25 @@ check 'zero before (new branch)' false "$squash" 0000000000000000000000000000000
 check 'abbreviated before' false "$squash" "${base:0:12}" 'is not a full SHA'
 check 'missing before commit' false "$squash" "$(printf 'f%.0s' {1..40})" 'is missing'
 check 'before is not an ancestor' false "$squash" "$p2" 'is not an ancestor of'
+
+setup_match 1 "$p1" "$squash" "$base"
+write_runs "$(run_json 501 "$p1" "" "" "" "" "" other-branch)"
+check 'run from another head branch with the same head' false "$squash" "$base" 'no successful same-repository PR CI run'
+
+setup_match 1 "$p1" "$squash" "$base"
+write_branch_pulls "[$(pr_json 1 "$p1" "$squash"),$(pr_json 7 "$p1" "" release)]"
+check 'head branch also used by another PR' false "$squash" "$base" 'branch has 2 pull request(s), not only #1'
+
+setup_match 1 "$p1" "$squash" "$base"
+write_timeline '[{"event":"base_ref_changed"},{"event":"merged"}]'
+check 'PR changed its base branch' false "$squash" "$base" 'changed its base branch'
+
+setup_match 1 "$p1" "$squash" "$base"
+rm -f "$scratch/api/timeline.json"
+check 'PR timeline unavailable' false "$squash" "$base" 'cannot read the timeline of PR #1'
+
+setup_match 5 "$p5" "$ws_squash" "$base"
+check 'whitespace error in the pushed range' false "$ws_squash" "$base" 'whitespace check fails'
 
 setup_match 3 "$p3" "$conflict_merge" "$conflict_before"
 check 'conflicting merge-tree' false "$conflict_merge" "$conflict_before" 'conflicts or fails'

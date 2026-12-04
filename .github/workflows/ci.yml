@@ -79,8 +79,10 @@ jobs:
           printf '### Selected checks\n\n    %s\n' "$matrix" >> "$GITHUB_STEP_SUMMARY"
       # Publish reuses this run for the merged main push only when these
       # bindings and the tested tree match it (scripts/reuse-pr-validation.sh).
+      # Evidence is optional: Publish runs full validation without it.
       - name: Record validated tree
         if: github.event_name == 'pull_request'
+        continue-on-error: true
         env:
           JMODGUARD_VALIDATED_SHA: ${{ github.sha }}
           JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
@@ -94,6 +96,7 @@ jobs:
               diff_base: e.JMODGUARD_DIFF_BASE, diff_head: e.JMODGUARD_DIFF_HEAD }))' > "$dir/evidence.json"
       - name: Retain validated tree evidence
         if: github.event_name == 'pull_request'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-validated-tree
