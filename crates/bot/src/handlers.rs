@@ -65,7 +65,7 @@ where
     MEMBER_SYNC_FIXTURE_NOW_MS.scope(now_ms, future).await
 }
 
-fn member_sync_now_ms() -> i64 {
+pub(crate) fn member_sync_now_ms() -> i64 {
     #[cfg(test)]
     if let Ok(now) = MEMBER_SYNC_FIXTURE_NOW_MS.try_with(|now| *now) {
         return now;

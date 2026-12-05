@@ -319,6 +319,12 @@ impl ScopeCache {
 struct LoopProbe {
     scope_lookups: AtomicU64,
     status_reads: AtomicU64,
+    #[cfg(test)]
+    parked_until: parking_lot::Mutex<Option<tokio::time::Instant>>,
+    #[cfg(test)]
+    parked: parking_lot::Condvar,
+    #[cfg(test)]
+    next_wake: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>,
 }
 
 impl LoopProbe {
@@ -331,7 +337,12 @@ impl LoopProbe {
     }
 }
 
-async fn wait_for_member_sync(app: &BotState, until: tokio::time::Instant, seen_epoch: u64) {
+async fn wait_for_member_sync(
+    app: &BotState,
+    until: tokio::time::Instant,
+    seen_epoch: u64,
+    _probe: &LoopProbe,
+) {
     let notify = app.member_sync_wake.notified();
     tokio::pin!(notify);
     notify.as_mut().enable();
@@ -339,6 +350,11 @@ async fn wait_for_member_sync(app: &BotState, until: tokio::time::Instant, seen_
         || until <= tokio::time::Instant::now()
     {
         return;
+    }
+    #[cfg(test)]
+    {
+        *_probe.parked_until.lock() = Some(until);
+        _probe.parked.notify_one();
     }
     tokio::select! {
         _ = notify => {}
@@ -795,7 +811,7 @@ fn retry_reason_with_rate_limit(
     if error
         .downcast_ref::<tokio::time::error::Elapsed>()
         .is_some()
-        && rate_limit_until_ms.load(Ordering::Relaxed) > chrono::Utc::now().timestamp_millis()
+        && rate_limit_until_ms.load(Ordering::Relaxed) > crate::handlers::member_sync_now_ms()
     {
         return ("rate_limited", false);
     }
@@ -1006,7 +1022,11 @@ async fn run_loop(
     let mut defer_until = ScanWait::Ready;
     loop {
         if let ScanWait::Until(until) = defer_until.take() {
-            wait_for_member_sync(&app, until, scope_cache.scope_epoch).await;
+            wait_for_member_sync(&app, until, scope_cache.scope_epoch, &probe).await;
+            #[cfg(test)]
+            if let Some(observe) = probe.next_wake.lock().take() {
+                let _ = observe.send(tokio::time::Instant::now());
+            }
         }
         scope_cache.observe(&app);
         let idle_recheck =
@@ -1044,7 +1064,7 @@ async fn run_loop(
             }
         };
         let ready_generation = app.gateway_ready_generation.load(Ordering::Relaxed);
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::handlers::member_sync_now_ms();
         let mut ready = Vec::new();
         let mut available = Vec::new();
         let mut initial_estimates = Vec::new();
@@ -1289,7 +1309,7 @@ async fn run_loop(
                 );
             }
         }
-        let decision_ms = chrono::Utc::now().timestamp_millis();
+        let decision_ms = crate::handlers::member_sync_now_ms();
         let work_due = !ready.is_empty();
         if let Some(until) = next_idle_scan(
             tokio::time::Instant::now(),
@@ -1923,7 +1943,7 @@ mod tests {
         let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
         app.tenant.activate(enrollment.clone()).await.unwrap();
         let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-        let removed_at = chrono::Utc::now().timestamp_millis() - 60_000;
+        let removed_at = 1_700_000_000_000;
         store
             .initialize_member_directory(scope.clone(), 42, removed_at - 1000)
             .await
@@ -2067,25 +2087,21 @@ mod tests {
         }
         app.member_sync_rate_limit_until_ms
             .store(i64::MAX, Ordering::Relaxed);
-        // On paused time each poll waits until the worker is idle.
         tokio::time::pause();
-        let worker = tokio::spawn(run(app.clone(), Arc::new(Http::new("unused")), cache));
-        let status = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let status = store
-                    .member_sync_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
-                    .await
-                    .unwrap();
-                if status.total_estimate.is_some() {
-                    break status;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        let probe = Arc::new(LoopProbe::default());
+        let worker = spawn_scan(
+            app.clone(),
+            Arc::new(Http::new("unused")),
+            cache,
+            probe.clone(),
+        );
+        next_park(&probe).await;
+        let status = store
+            .member_sync_status(scope, 42, SCAN_TIME_MS)
+            .await
+            .unwrap();
         worker.abort();
         let _ = worker.await;
-        let status = status.unwrap();
         drop((store, app));
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(status.total_estimate, Some(200));
@@ -2112,16 +2128,19 @@ mod tests {
             .await
             .unwrap_err();
         let error: anyhow::Error = timeout.into();
-        let deadline = AtomicI64::new(chrono::Utc::now().timestamp_millis() + 60_000);
-        assert_eq!(
-            retry_reason_with_rate_limit(&error, &deadline),
-            ("rate_limited", false)
-        );
-        deadline.store(chrono::Utc::now().timestamp_millis() - 1, Ordering::Relaxed);
-        assert_eq!(
-            retry_reason_with_rate_limit(&error, &deadline),
-            ("discord_unavailable", false)
-        );
+        crate::handlers::with_member_sync_fixture_now(SCAN_TIME_MS, async {
+            let deadline = AtomicI64::new(SCAN_TIME_MS + 60_000);
+            assert_eq!(
+                retry_reason_with_rate_limit(&error, &deadline),
+                ("rate_limited", false)
+            );
+            deadline.store(SCAN_TIME_MS - 1, Ordering::Relaxed);
+            assert_eq!(
+                retry_reason_with_rate_limit(&error, &deadline),
+                ("discord_unavailable", false)
+            );
+        })
+        .await;
     }
 
     #[test]
@@ -2398,6 +2417,36 @@ mod tests {
         assert!(due_work(&status, 0, 15_000).is_empty());
     }
 
+    const SCAN_TIME_MS: i64 = 1_700_000_000_000;
+
+    fn spawn_scan(
+        app: Arc<BotState>,
+        http: Arc<Http>,
+        cache: Arc<serenity::cache::Cache>,
+        probe: Arc<LoopProbe>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(crate::handlers::with_member_sync_fixture_now(
+            SCAN_TIME_MS,
+            run_loop(app, http, cache, probe),
+        ))
+    }
+
+    async fn next_park(probe: &Arc<LoopProbe>) -> tokio::time::Instant {
+        let probe = probe.clone();
+        // A blocking wait keeps paused Tokio time stationary during the real SQL scan.
+        tokio::task::spawn_blocking(move || {
+            let mut until = probe.parked_until.lock();
+            probe
+                .parked
+                .wait_while_for(&mut until, |at| at.is_none(), Duration::from_secs(10));
+            until
+                .take()
+                .expect("member sync did not park after the scan")
+        })
+        .await
+        .unwrap()
+    }
+
     fn probe_counts(probe: &LoopProbe) -> (u64, u64) {
         (
             probe.scope_lookups.load(Ordering::Relaxed),
@@ -2416,14 +2465,37 @@ mod tests {
         }
     }
 
-    /// Paused tokio time does not cover `spawn_blocking` database work. Yield
-    /// until that work has parked the loop on its timer.
-    async fn settle_parked(probe: &LoopProbe, lookups: u64, reads: u64) {
-        let started = std::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(3) {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(probe_counts(probe), (lookups, reads));
+    async fn assert_startup_park(probe: &Arc<LoopProbe>, app: &BotState) {
+        let remaining = next_park(probe).await - tokio::time::Instant::now();
+        let pace = u64::from(app.cfg.member_sync.min_request_interval_secs);
+        // The first request observes the configured pace plus 0 to 14 seconds of jitter.
+        assert!(
+            (Duration::from_secs(pace)..Duration::from_secs(pace + 15)).contains(&remaining),
+            "unexpected initial park of {remaining:?}"
+        );
+    }
+
+    fn observe_next_wake(
+        probe: &LoopProbe,
+    ) -> tokio::sync::oneshot::Receiver<tokio::time::Instant> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *probe.next_wake.lock() = Some(tx);
+        rx
+    }
+
+    async fn assert_wakes_at(
+        rx: tokio::sync::oneshot::Receiver<tokio::time::Instant>,
+        until: tokio::time::Instant,
+    ) {
+        let woke = tokio::time::timeout_at(until + Duration::from_secs(1), rx)
+            .await
+            .expect("worker stayed parked beyond the saved attempt")
+            .unwrap();
+        // Tokio rounds timer deadlines up to its millisecond resolution.
+        assert!(
+            (until..=until + Duration::from_millis(1)).contains(&woke),
+            "worker woke at {woke:?}, expected {until:?}"
+        );
     }
 
     fn gateway_cache(guild_id: u64) -> Arc<serenity::cache::Cache> {
@@ -2606,7 +2678,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_loop_waits_for_the_saved_attempt() {
         let (directory, app, store, scope) = enrolled_directory().await;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = SCAN_TIME_MS;
         store
             .initialize_member_directory(scope.clone(), 42, now_ms)
             .await
@@ -2627,17 +2699,19 @@ mod tests {
             .await
             .unwrap();
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let wake = observe_next_wake(&probe);
+        let worker = spawn_scan(
             app.clone(),
             Arc::new(Http::new("unused")),
             gateway_cache(10),
             probe.clone(),
-        ));
-        drive_until(|| probe.status_reads.load(Ordering::Relaxed) >= 1).await;
-        settle_parked(&probe, 1, 1).await;
+        );
+        let until = next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
+        assert_eq!(until - tokio::time::Instant::now(), Duration::from_secs(45));
         tokio::time::advance(Duration::from_secs(2)).await;
-        settle_parked(&probe, 1, 1).await;
-        tokio::time::advance(Duration::from_secs(50)).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
+        assert_wakes_at(wake, until).await;
         drive_until(|| probe.status_reads.load(Ordering::Relaxed) >= 2).await;
         assert_eq!(probe.scope_lookups.load(Ordering::Relaxed), 1);
         assert!(probe.status_reads.load(Ordering::Relaxed) >= 2);
@@ -2651,7 +2725,7 @@ mod tests {
     async fn idle_pass_issues_no_member_sync_statements() {
         const GUILD: i64 = 424_243;
         let (directory, app, store, scope) = enrolled_directory_for(GUILD).await;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = SCAN_TIME_MS;
         store
             .initialize_member_directory(scope.clone(), 42, now_ms)
             .await
@@ -2673,27 +2747,26 @@ mod tests {
             .unwrap();
         db::guild_data::begin_member_sync_statement_count(GUILD);
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let wake = observe_next_wake(&probe);
+        let worker = spawn_scan(
             app.clone(),
             Arc::new(Http::new("unused")),
             gateway_cache(GUILD as u64),
             probe.clone(),
-        ));
-        drive_until(|| {
-            probe.status_reads.load(Ordering::Relaxed) >= 1
-                && db::guild_data::member_sync_statement_count(GUILD) > 0
-        })
-        .await;
-        settle_parked(&probe, 1, 1).await;
+        );
+        let until = next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
+        assert_eq!(until - tokio::time::Instant::now(), Duration::from_secs(45));
         let after_scan = db::guild_data::member_sync_statement_count(GUILD);
         assert!(after_scan > 0, "the first scan did not count a statement");
         tokio::time::advance(Duration::from_secs(2)).await;
-        settle_parked(&probe, 1, 1).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
         assert_eq!(
             db::guild_data::member_sync_statement_count(GUILD),
             after_scan,
             "an idle pass queried the database before the saved attempt"
         );
+        assert_wakes_at(wake, until).await;
         worker.abort();
         let _ = worker.await;
         drop((store, app));
@@ -2703,7 +2776,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cached_scope_lasts_until_gateway_invalidation() {
         let (directory, app, store, scope) = enrolled_directory().await;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = SCAN_TIME_MS;
         store
             .initialize_member_directory(scope.clone(), 42, now_ms)
             .await
@@ -2724,14 +2797,14 @@ mod tests {
             .await
             .unwrap();
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let worker = spawn_scan(
             app.clone(),
             Arc::new(Http::new("unused")),
             gateway_cache(10),
             probe.clone(),
-        ));
-        drive_until(|| probe.scope_lookups.load(Ordering::Relaxed) >= 1).await;
-        settle_parked(&probe, 1, 1).await;
+        );
+        next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
         app.invalidate_member_sync_scope();
         drive_until(|| probe.scope_lookups.load(Ordering::Relaxed) >= 2).await;
         worker.abort();
@@ -2798,8 +2871,8 @@ mod tests {
             gateway_cache(10),
             probe.clone(),
         ));
-        drive_until(|| probe.status_reads.load(Ordering::Relaxed) >= 1).await;
-        settle_parked(&probe, 1, 1).await;
+        assert_startup_park(&probe, &app).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
         let queued = store
             .member_sync_worker_status(scope, 42, start + 120_000)
             .await
@@ -2826,40 +2899,57 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn due_work_still_claims_a_member_sync() {
         let (directory, app, store, scope) = enrolled_directory().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = serenity::http::HttpBuilder::new("fixture")
+            .proxy(format!("http://{}", listener.local_addr().unwrap()))
+            .ratelimiter_disabled(true)
+            .build();
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let worker = spawn_scan(
             app.clone(),
-            Arc::new(Http::new("unused")),
+            Arc::new(http),
             gateway_cache(10),
             probe.clone(),
-        ));
-        drive_until(|| probe.status_reads.load(Ordering::Relaxed) >= 1).await;
-        settle_parked(&probe, 1, 1).await;
-        let queued = store
-            .member_sync_worker_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
-            .await
-            .unwrap();
-        assert_eq!(queued.status, "queued");
-        tokio::time::advance(Duration::from_secs(30)).await;
-        let started = std::time::Instant::now();
-        let claimed = loop {
-            let status = store
-                .member_sync_worker_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
+        );
+        let start = tokio::time::Instant::now();
+        next_park(&probe).await;
+        // A blocking task keeps Tokio from auto-advancing while real SQL and socket I/O settle.
+        let (finished, done) = std::sync::mpsc::channel::<()>();
+        let mut watchdog =
+            tokio::task::spawn_blocking(move || done.recv_timeout(Duration::from_secs(15)));
+        let observe_claim = async {
+            use tokio::io::AsyncBufReadExt;
+            let queued = store
+                .member_sync_worker_status(scope.clone(), 42, SCAN_TIME_MS)
                 .await
                 .unwrap();
-            if status.status != "queued" {
-                break status;
-            }
+            assert_eq!(queued.status, "queued");
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await.unwrap();
             assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "due member sync was not claimed"
+                request.starts_with("GET /api/v10/guilds/10/members?"),
+                "{request}"
             );
-            tokio::task::yield_now().await;
+            let claimed = store
+                .member_sync_worker_status(scope, 42, SCAN_TIME_MS)
+                .await
+                .unwrap();
+            assert_eq!(claimed.status, "running");
+            assert_eq!(start.elapsed(), Duration::from_secs(30));
+            socket
         };
-        assert_ne!(claimed.status, "queued");
+        let socket = tokio::select! {
+            socket = observe_claim => socket,
+            _ = &mut watchdog => panic!("due member sync did not request a page within 30 virtual seconds"),
+        };
+        finished.send(()).unwrap();
+        watchdog.await.unwrap().unwrap();
         worker.abort();
         let _ = worker.await;
-        drop((store, app));
+        drop((socket, store, app));
         std::fs::remove_dir_all(directory).unwrap();
     }
     struct RepairedMembership;
@@ -2877,17 +2967,17 @@ mod tests {
     async fn enrollment_repair_wakes_a_cached_absent_guild() {
         let (directory, app, store, _) = enrolled_directory_for(11).await;
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let worker = spawn_scan(
             app.clone(),
             Arc::new(Http::new("unused")),
             gateway_cache(10),
             probe.clone(),
-        ));
-        drive_until(|| probe.scope_lookups.load(Ordering::Relaxed) == 1).await;
-        settle_parked(&probe, 1, 0).await;
+        );
+        next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 0));
         let mut repair = crate::enrollment_repair::EnrollmentRepair::new(
             app.cfg.enrollment.clone(),
-            std::time::Instant::now(),
+            tokio::time::Instant::now().into_std(),
         )
         .unwrap();
         let report = repair
@@ -2923,8 +3013,8 @@ mod tests {
             gateway_cache(10),
             probe.clone(),
         ));
-        drive_until(|| probe.scope_lookups.load(Ordering::Relaxed) == 1).await;
-        settle_parked(&probe, 1, 0).await;
+        assert_startup_park(&probe, &app).await;
+        assert_eq!(probe_counts(&probe), (1, 0));
         let epoch = app.member_scope_epoch.load(Ordering::SeqCst);
         app.db
             .with_conn(|conn| {
@@ -2949,7 +3039,7 @@ mod tests {
     async fn fenced_guild_on_cached_scope_skips_status_then_resumes() {
         use jmodguard::db::SqlExecutor as _;
         let (directory, app, store, scope) = enrolled_directory().await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = SCAN_TIME_MS;
         store
             .initialize_member_directory(scope.clone(), 42, now)
             .await
@@ -2964,14 +3054,14 @@ mod tests {
             .await
             .unwrap();
         let probe = Arc::new(LoopProbe::default());
-        let worker = tokio::spawn(run_loop(
+        let worker = spawn_scan(
             app.clone(),
             Arc::new(Http::new("unused")),
             gateway_cache(10),
             probe.clone(),
-        ));
-        drive_until(|| probe.status_reads.load(Ordering::Relaxed) >= 1).await;
-        settle_parked(&probe, 1, 1).await;
+        );
+        next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
         let store_id = scope.placement().store_id().as_str().to_owned();
         app.db.with_conn(move |conn| {
             conn.execute_bounded("INSERT INTO guild_write_fences(guild_id,generation,phase,destination_store_id,destination_revision,created_at) VALUES(10,?1,'freeze',?2,?1,unixepoch())",
@@ -2979,7 +3069,8 @@ mod tests {
             Ok(())
         }).await.unwrap();
         app.wake_member_sync();
-        settle_parked(&probe, 1, 1).await;
+        next_park(&probe).await;
+        assert_eq!(probe_counts(&probe), (1, 1));
         app.db
             .with_conn(|conn| {
                 conn.execute_bounded(

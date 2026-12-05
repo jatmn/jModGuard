@@ -1112,11 +1112,17 @@ mod tests {
         store: &db::guild_data::GuildDataStore,
         scope: &db::guild_data::GuildDataScope,
     ) {
-        let now_ms = chrono::Utc::now().timestamp_millis();
         // The missing-marker target check is the repair. Settle it before a late
         // fence so that fence cannot apply a second directory observation.
+        let gap_at = store
+            .member_sync_worker_status(scope.clone(), 42, 1_000)
+            .await
+            .unwrap()
+            .gap_at
+            .expect("missing marker must leave a coverage gap");
+        let repair_at = gap_at + 60_000;
         if let Some(check) = store
-            .next_member_target_check(scope.clone(), now_ms.saturating_add(60_000))
+            .next_member_target_check(scope.clone(), repair_at)
             .await
             .unwrap()
         {
@@ -1137,7 +1143,7 @@ mod tests {
                             reason: None,
                         }),
                     },
-                    now_ms,
+                    repair_at,
                 )
                 .await
                 .unwrap();
@@ -1147,8 +1153,14 @@ mod tests {
             .await
             .unwrap()
         {
+            let started = candidate.started_at_ms;
             store
-                .settle_member_pending_ban_verification(scope.clone(), candidate, true, now_ms)
+                .settle_member_pending_ban_verification(
+                    scope.clone(),
+                    candidate,
+                    true,
+                    started + 300_000,
+                )
                 .await
                 .unwrap();
         }
@@ -1222,13 +1234,18 @@ mod tests {
         record_ban_once(&app, &enrollment).await;
         let after_ban = recorded(&app, &store, &scope).await;
         pending.finish(&app, CaseOutcome::Succeeded).await;
-        // The abandoned insert commits only after the ban and its log were recorded.
+        // Give the abandoned insert a timestamp after the queued missing-marker repair.
+        let repair = store
+            .next_member_target_check(scope.clone(), i64::MAX)
+            .await
+            .unwrap()
+            .unwrap();
         store
             .begin_member_ban_attempt(
                 scope.clone(),
                 USER,
                 operation_id,
-                chrono::Utc::now().timestamp_millis(),
+                repair.requested_at_ms + 1,
             )
             .await
             .unwrap();
@@ -1286,7 +1303,7 @@ mod tests {
                 .is_none()
         );
         let status = store
-            .member_sync_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
+            .member_sync_status(scope.clone(), 42, member.observed_at_ms)
             .await
             .unwrap();
         assert!(!status.reconciliation_needed);
@@ -1529,6 +1546,11 @@ mod tests {
         let (store, scope) = ready_directory(&app, &enrollment).await;
         let pending = begin_ban_attempt(&app, GUILD as u64, USER as u64).await;
         assert_eq!(pending.save, MarkerSave::Saved);
+        let marker = store
+            .next_member_pending_ban_verification(scope.clone(), i64::MAX)
+            .await
+            .unwrap()
+            .expect("the saved marker");
         pending.finish(&app, CaseOutcome::Uncertain).await;
         let settled = recorded(&app, &store, &scope).await;
         assert_eq!(
@@ -1540,10 +1562,9 @@ mod tests {
             "a cancelled ban must not publish a report"
         );
         assert_eq!(settled.cases, 0);
-        let now_ms = chrono::Utc::now().timestamp_millis();
         assert!(
             store
-                .next_member_pending_ban_verification(scope.clone(), now_ms.saturating_add(400_000))
+                .next_member_pending_ban_verification(scope.clone(), marker.started_at_ms + 400_000)
                 .await
                 .unwrap()
                 .is_some(),

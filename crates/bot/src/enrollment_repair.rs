@@ -150,7 +150,7 @@ impl EnrollmentRepair {
         source: &impl MembershipSource,
         membership_changed: &mut bool,
     ) -> Result<Option<RepairReport>> {
-        if Instant::now() < self.next || self.retry.is_stopped() {
+        if tokio::time::Instant::now().into_std() < self.next || self.retry.is_stopped() {
             return Ok(None);
         }
         match self.page(db, tenant, source, membership_changed).await {
@@ -170,7 +170,7 @@ impl EnrollmentRepair {
                     } else {
                         crate::discord::RetryClass::Transient
                     },
-                    Instant::now(),
+                    tokio::time::Instant::now().into_std(),
                     u64::from(self.config.retry_secs),
                 );
                 self.next = self.retry.deadline().unwrap_or(self.next);
@@ -267,7 +267,7 @@ impl EnrollmentRepair {
                 .copied()
                 .map_or(SweepCursor::Beginning, SweepCursor::After)
         };
-        self.next = Instant::now()
+        self.next = tokio::time::Instant::now().into_std()
             + Duration::from_secs(u64::from(if extent == PageExtent::Complete {
                 self.config.sweep_pause_secs
             } else {
