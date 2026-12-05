@@ -2772,11 +2772,18 @@ async fn read_only_evidence_retries_until_storage_id_appears() {
     root.push(".evidence");
     crate::evidence_transfer::LocalEvidenceStore::initialize(PathBuf::from(root), id, 65536)
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !reader_tenant.evidence_enabled() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    }
-    assert!(reader_tenant.evidence_enabled());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut retry = tokio::time::interval(evidence_retry_cap());
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            retry.tick().await;
+            if reader_tenant.evidence_enabled() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the reader must open evidence once the writer initializes it");
     drop(reader_tenant);
     drop(reader);
     drop(writer);
@@ -2786,45 +2793,37 @@ async fn read_only_evidence_retries_until_storage_id_appears() {
     remove_sidecars(&path);
 }
 
-// A real libSQL HTTP request stalls during the cold registration probe, before
-// any primary snapshot begins. The server has a finite fallback so the baseline
-// implementation fails the timing assertion without leaving a hung test.
+// Stall a real libSQL request and observe the client closing the socket when
+// the caller cancels the open. A blocking open gets the fallback HTTP error.
 #[tokio::test]
 async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let f = Fixture::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let disconnected = Arc::new(AtomicBool::new(false));
-    let observed = disconnected.clone();
+    let (request, received) = tokio::sync::oneshot::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
+            .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
-        let started = Instant::now();
         let mut buffer = [0; 8192];
-        while started.elapsed() < Duration::from_millis(800) {
+        assert_ne!(stream.read(&mut buffer).unwrap(), 0);
+        request.send(()).unwrap();
+        loop {
             match stream.read(&mut buffer) {
-                Ok(0) => {
-                    observed.store(true, Ordering::SeqCst);
-                    return;
+                Ok(0) => return true,
+                Ok(_) => continue,
+                Err(_) => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return false;
                 }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => return,
             }
         }
-        let _ = stream.write_all(
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
     });
     let resolved = ResolvedStore {
         registration: StoreRegistration::from_parts(StoreId::new(), StorePolicy::Shared),
@@ -2838,25 +2837,24 @@ async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
     };
     let probe = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(probe.clone()));
-    let started = Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_millis(100),
-        open_runtime_store(&f.db, &resolved, StoreOpen::Runtime),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    // Yielding and dropping the open must also end its actual HTTP request.
-    tokio::task::spawn_blocking(move || server.join().unwrap())
+    let exchange = async {
+        let mut open = Box::pin(open_runtime_store(&f.db, &resolved, StoreOpen::Runtime));
+        tokio::select! {
+            _ = &mut open => panic!("cold open returned before cancellation"),
+            started = received => started.expect("the real registration request reached the server"),
+        }
+        // Start the deadline only once cancellation has real remote work to abandon.
+        let result = tokio::time::timeout(Duration::from_millis(100), open).await;
+        assert!(result.is_err(), "cold open bypassed the caller deadline");
+    };
+    tokio::time::timeout(Duration::from_millis(500), exchange)
         .await
-        .unwrap();
+        .expect("the cold open failed to yield within the caller's outer bound");
     assert!(probe.queries() > 0, "cold-open work must remain observable");
-    assert!(result.is_err(), "cold open bypassed the caller deadline");
     assert!(
-        elapsed < Duration::from_millis(500),
-        "cold open took {elapsed:?}"
-    );
-    assert!(
-        disconnected.load(Ordering::SeqCst),
+        tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap(),
         "abandoned cold-open HTTP work continued"
     );
 }

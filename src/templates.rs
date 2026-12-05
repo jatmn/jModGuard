@@ -2195,9 +2195,19 @@ mod presentation_tests {
 
     #[test]
     fn status_does_not_wait_for_a_cpu_sample() {
-        let started = std::time::Instant::now();
-        let text = container_text(&crate::cgroup::ContainerSample::unavailable(), None);
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        let (ready, running) = std::sync::mpsc::sync_channel(0);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            done.send(container_text(
+                &crate::cgroup::ContainerSample::unavailable(),
+                None,
+            ))
+        });
+        running.recv().unwrap();
+        let text = result
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .expect("status must render without waiting for a CPU sample");
         assert!(text.contains("**Bot CPU:** `unavailable`"), "{text}");
         assert!(
             text.contains("**Bot memory (real program use):** `not reported by host`"),

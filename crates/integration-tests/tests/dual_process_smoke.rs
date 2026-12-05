@@ -288,30 +288,31 @@ fn service_bin(variable: &str) -> std::path::PathBuf {
         .into()
 }
 
-fn wait_status(
+async fn wait_status(
     path: &std::path::Path,
     expected: &str,
     child: &mut std::process::Child,
     log: &std::path::Path,
-    deadline: std::time::Instant,
-) -> String {
+) {
     loop {
-        if let Ok(text) = std::fs::read_to_string(path)
-            && text == expected
-        {
-            return text;
+        let status = child.try_wait().unwrap();
+        if std::fs::read_to_string(path).is_ok_and(|text| text == expected) {
+            return;
         }
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = status {
             let logged = std::fs::read_to_string(log).unwrap_or_default();
             panic!("probe exited {status} before {}:\n{logged}", path.display());
         }
-        let logged = std::fs::read_to_string(log).unwrap_or_default();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for {}:\n{logged}",
-            path.display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -385,54 +386,53 @@ async fn smoke_bot_and_api_executables_share_sqlite() {
         ),
         root: root.clone(),
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    wait_status(
-        &root.join("bot-migrate"),
-        "true",
-        &mut bot.child,
-        &bot_log,
-        deadline,
-    );
-    wait_status(
-        &root.join("bot-ready"),
-        "!",
-        &mut bot.child,
-        &bot_log,
-        deadline,
-    );
     let api_log = root.join("api.log");
-    let api = spawn(
-        &api_bin,
-        "api-write",
-        &api_log,
-        &[("JMODGUARD_PROBE_PREFIX", "!from-api")],
-    );
-    let mut api = Running { child: api, root };
-    wait_status(
-        &api.root.join("api-migrate"),
-        "false",
-        &mut api.child,
-        &api_log,
-        deadline,
-    );
-    wait_status(
-        &api.root.join("api-wrote"),
-        "!from-api",
-        &mut api.child,
-        &api_log,
-        deadline,
-    );
-    wait_status(
-        &api.root.join("bot-refreshed"),
-        "!from-api",
-        &mut bot.child,
-        &bot_log,
-        deadline,
-    );
-    let bot_status = bot.child.wait().unwrap();
-    let api_status = api.child.wait().unwrap();
-    assert!(bot_status.success(), "bot probe exited {bot_status}");
-    assert!(api_status.success(), "api probe exited {api_status}");
+    let mut api = None;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        wait_status(&root.join("bot-migrate"), "true", &mut bot.child, &bot_log).await;
+        wait_status(&root.join("bot-ready"), "!", &mut bot.child, &bot_log).await;
+        let child = spawn(
+            &api_bin,
+            "api-write",
+            &api_log,
+            &[("JMODGUARD_PROBE_PREFIX", "!from-api")],
+        );
+        let api = api.insert(Running {
+            child,
+            root: root.clone(),
+        });
+        wait_status(
+            &api.root.join("api-migrate"),
+            "false",
+            &mut api.child,
+            &api_log,
+        )
+        .await;
+        wait_status(
+            &api.root.join("api-wrote"),
+            "!from-api",
+            &mut api.child,
+            &api_log,
+        )
+        .await;
+        wait_status(
+            &api.root.join("bot-refreshed"),
+            "!from-api",
+            &mut bot.child,
+            &bot_log,
+        )
+        .await;
+        let bot_status = wait_exit(&mut bot.child).await;
+        let api_status = wait_exit(&mut api.child).await;
+        assert!(bot_status.success(), "bot probe exited {bot_status}");
+        assert!(api_status.success(), "api probe exited {api_status}");
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let bot = std::fs::read_to_string(&bot_log).unwrap_or_default();
+        let api = std::fs::read_to_string(&api_log).unwrap_or_default();
+        panic!("timed out waiting for the bot and API probes\nbot: {bot}\napi: {api}");
+    });
 }
 
 #[tokio::test]

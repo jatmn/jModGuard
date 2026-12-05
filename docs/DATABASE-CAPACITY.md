@@ -117,13 +117,11 @@ different scope from the engine's allocated main database.
 
 ## Workload and rollout evidence
 
-The ignored storage measurement test runs 60 seconds of input at each of 10 and
+The storage measurement example runs 60 seconds of input at each of 10 and
 100 events/sec, then large records, eviction/reuse and simulated 24-hour expiry:
 
 ```bash
-cargo test --locked -p jmodguard --lib \
-  db::guild_data::tests::snapshots::measure_sustained_snapshot_workload_and_cleanup_reuse \
-  -- --ignored --exact --nocapture
+cargo run --locked -p jmodguard --example snapshot_workload
 ```
 
 It prints allocation, retained/missing/refused counts, operation latency and

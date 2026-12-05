@@ -154,7 +154,7 @@ pub struct UpdateControl {
     /// API launcher only: the bot launcher link for paired-upgrade steps.
     launcher: Option<crate::control::WriterLink>,
     launcher_authority: Arc<Mutex<LauncherAuthority>>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     launcher_fence_clock: fn() -> std::time::Instant,
 }
 
@@ -680,7 +680,7 @@ impl UpdateControl {
             writer: None,
             launcher: None,
             launcher_authority: Arc::new(Mutex::new(LauncherAuthority::Unconfirmed)),
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             launcher_fence_clock: std::time::Instant::now,
         }))
     }
@@ -691,23 +691,23 @@ impl UpdateControl {
             writer: None,
             launcher: None,
             launcher_authority: Arc::new(Mutex::new(LauncherAuthority::Unconfirmed)),
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             launcher_fence_clock: std::time::Instant::now,
         }
     }
 
     /// Drive the local authority horizon from a fixture clock. The persisted
     /// lease still uses the database writer's wall clock.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_launcher_fence_clock_for_test(mut self, clock: fn() -> std::time::Instant) -> Self {
         self.launcher_fence_clock = clock;
         self
     }
 
     fn launcher_fence_clock(&self) -> fn() -> std::time::Instant {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         return self.launcher_fence_clock;
-        #[cfg(not(feature = "test-support"))]
+        #[cfg(not(any(test, feature = "test-support")))]
         std::time::Instant::now
     }
 
@@ -1993,14 +1993,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn late_launcher_cas_never_extends_confirmed_deadline() {
+        use std::future::Future as _;
+        use std::sync::mpsc;
+        use std::task::{Context, Wake, Waker};
+
+        struct CasReady(mpsc::Sender<()>);
+        impl Wake for CasReady {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
         let path =
             std::env::temp_dir().join(format!("launcher_late_{:032x}.db", rand::random::<u128>()));
         let db = Db::open(&path, 2).unwrap();
-        let writer_db = Db::open(&path, 2).unwrap();
-        let control = UpdateControl::from_application(&db);
-        control.arm_launcher_fence("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let control = UpdateControl::from_application(&db)
+            .with_launcher_fence_clock_for_test(|| tokio::time::Instant::now().into_std());
+        let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        control.arm_launcher_fence(instance);
         assert!(control.renew_launcher_fence().await.unwrap());
         let expiry = |conn: &mut crate::db_compat::Connection| {
             Ok(meta_string_conn(conn, "launcher_lease")?
@@ -2010,49 +2022,34 @@ mod tests {
                 .1
                 .parse::<i64>()?)
         };
-        let before_expiry = db.with_conn_sync(expiry).unwrap();
-        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let gate = Arc::clone(&release);
-        let began = Arc::new(tokio::sync::Semaphore::new(0));
-        let signal = Arc::clone(&began);
-        let writer = tokio::spawn(async move {
-            writer_db
-                .with_conn(move |conn| {
-                    let tx = conn.transaction_immediate()?;
-                    signal.add_permits(1);
-                    let (lock, ready) = &*gate;
-                    let _released = ready
-                        .wait_while(lock.lock().unwrap(), |released| !*released)
-                        .unwrap();
-                    tx.commit()
-                })
-                .await
-                .unwrap();
-        });
-        began.acquire().await.unwrap().forget();
-        // Unscaled TTL; a delayed tick has two seconds of confirmed fence left.
-        // CAS commits while the single-thread caller dispatcher is blocked;
-        // its already-ready successful response is accepted only after expiry.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        *control.launcher_authority.lock().unwrap() = LauncherAuthority::ConfirmedUntil(deadline);
-        let renewing = control.clone();
-        let cas = tokio::spawn(async move { renewing.renew_launcher_fence_cas().await });
-        let started = tokio::time::timeout(Duration::from_secs(5), async {
-            while db.lease_connection.try_lock().is_ok() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // A stored expiry below the renewal's shows the CAS commit even when
+        // both writes read the same wall-clock millisecond.
+        let before_expiry = db.with_conn_sync(expiry).unwrap() - 1;
+        rewrite_launcher_expiry(&control, instance, before_expiry).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        *control.launcher_authority.lock().unwrap() =
+            LauncherAuthority::ConfirmedUntil(deadline.into_std());
+        let error = {
+            let mut cas = std::pin::pin!(control.renew_launcher_fence_cas());
+            let (wake, ready) = mpsc::channel();
+            let waker = Waker::from(Arc::new(CasReady(wake)));
+            {
+                // Hold the connection for the first poll so the real CAS worker must park.
+                let _held = db.lease_connection.lock().unwrap();
+                assert!(
+                    cas.as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
             }
-        })
-        .await;
-        let (lock, ready) = &*release;
-        *lock.lock().unwrap() = true;
-        ready.notify_all();
-        started.unwrap();
-        std::thread::sleep(
-            deadline.saturating_duration_since(std::time::Instant::now())
-                + Duration::from_millis(100),
-        );
-        let error = cas.await.unwrap().unwrap_err();
-        writer.await.unwrap();
+            // The runtime clock stays frozen while we wait for the CAS worker. Its
+            // successful response is ready before we allow the caller's next poll.
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("CAS completed");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            cas.await.unwrap_err()
+        };
         assert!(
             error.to_string().contains("completed too late"),
             "{error:#}"
@@ -2061,7 +2058,7 @@ mod tests {
             db.with_conn_sync(expiry).unwrap() > before_expiry,
             "real CAS committed before reply acceptance"
         );
-        assert_eq!(control.launcher_fence_deadline(), Some(deadline));
+        assert_eq!(control.launcher_fence_deadline(), Some(deadline.into_std()));
         assert!(
             control.renew_launcher_fence_cas().await.is_err(),
             "expired window must not send another CAS"
@@ -2071,7 +2068,8 @@ mod tests {
             "full acquisition can recover expired authority"
         );
         let rearmed = control.launcher_fence_deadline().unwrap();
-        assert!(rearmed > deadline);
+        assert!(rearmed > deadline.into_std());
+        tokio::time::advance(Duration::from_millis(1)).await;
         assert!(control.renew_launcher_fence_cas().await.unwrap());
         assert!(control.launcher_fence_deadline().unwrap() > rearmed);
         drop(control);
