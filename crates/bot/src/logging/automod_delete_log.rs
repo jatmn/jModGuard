@@ -1706,30 +1706,26 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
         .prepare_delete(789, 456, 123, "badword", "Bad words", "")
         .attempt;
     let (go, go_thread) = mpsc::channel::<()>();
-    let (entered_thread, entered) = mpsc::channel::<()>();
+    let (probe_done, wait_for_probe) = mpsc::channel::<()>();
     let app = Arc::clone(&f.app);
     let racer = std::thread::spawn(move || {
         // Clearing an unused hook drops `go`, so this cannot wait forever.
         go_thread.recv().ok()?;
-        let _ = entered_thread.send(());
-        Some(
-            app.automod_delete_marks
-                .remove_unconfirmed(789, 456, 123, attempt),
-        )
+        let marks = &app.automod_delete_marks;
+        // Probe while the reservation hook is waiting and before removal can take the mutex.
+        let lock_was_held = marks.inner.try_lock().is_none();
+        probe_done.send(()).ok()?;
+        Some((
+            lock_was_held,
+            marks.remove_unconfirmed(789, 456, 123, attempt),
+        ))
     });
-    let marks = Arc::clone(&f.app);
     set_bulk_reserve_gap_hook(Some(Box::new(move || {
         go.send(())
             .expect("racer thread waits for the reservation gap");
-        entered
+        wait_for_probe
             .recv()
-            .expect("concurrent REST replay did not reach the reservation lock");
-        // The REST replay is released between observe and reserve. A split
-        // lock would let it run here; the held lock makes it wait for reserve.
-        assert!(
-            marks.automod_delete_marks.inner.try_lock().is_none(),
-            "observation lock must stay held until the bulk reservation"
-        );
+            .expect("racer thread did not probe the reservation lock");
     })));
     let mut retained = sample_retained("bulk fallback body");
     retained.continuous = false;
@@ -1742,10 +1738,14 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
         true,
     );
     set_bulk_reserve_gap_hook(None);
-    let removal = racer
+    let (lock_was_held, removal) = racer
         .join()
         .expect("racer thread")
         .expect("reservation hook ran");
+    assert!(
+        lock_was_held,
+        "observation lock must stay held until the bulk reservation"
+    );
     assert!(
         placement.reserved_pending,
         "pending observation must reserve coverage before the lock is released"
