@@ -801,8 +801,12 @@ mod tests {
     fn catastrophic_pattern_finishes_quickly() {
         let re = normalize::compile_user_regex("(a+)+b").unwrap();
         let hay = "a".repeat(50_000);
-        let start = std::time::Instant::now();
-        assert!(!re.is_match(&hay));
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(re.is_match(&hay)));
+        assert!(
+            !result
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("nested repetition must finish within one second")
+        );
     }
 }

@@ -1780,10 +1780,10 @@ mod tests {
         assert_eq!(reading.memory.unwrap().program_bytes, 30);
     }
 
-    #[test]
-    fn first_cpu_sample_is_not_a_percentage() {
+    #[tokio::test(start_paused = true)]
+    async fn first_cpu_sample_is_not_a_percentage() {
         let mut rate = CpuRate::default();
-        let started = Instant::now();
+        let started = tokio::time::Instant::now().into_std();
         let baseline = CgroupReading {
             memory: Some(MemoryUse {
                 program_bytes: 900,
@@ -1794,10 +1794,16 @@ mod tests {
                 usage: Duration::from_millis(1_000),
             }),
         };
-        let first = fold_sample(&mut rate, None, baseline, Some(1), started);
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let first = fold_sample(&mut rate, None, baseline, Some(1), started);
+            done.send((rate, first))
+        });
+        let (mut rate, first) = result
+            .recv_timeout(Duration::from_millis(200))
+            .expect("the first reading must not wait for a second sample");
         assert_eq!(first.cpu_tenths, None);
         assert_eq!(first.memory.unwrap().program_bytes, 900);
-        assert!(started.elapsed() < Duration::from_millis(200));
 
         let next = CgroupReading {
             memory: baseline.memory,
@@ -2038,9 +2044,11 @@ mod tests {
 
     #[test]
     fn latest_sample_does_not_wait_and_starts_unavailable() {
-        let started = Instant::now();
-        let sample = latest_container_sample();
-        assert!(started.elapsed() < Duration::from_millis(200));
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(latest_container_sample()));
+        let sample = result
+            .recv_timeout(Duration::from_millis(200))
+            .expect("the cached reading must be available before the sampler starts");
         assert_eq!(sample, ContainerSample::unavailable());
     }
 

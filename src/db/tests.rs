@@ -237,23 +237,18 @@ async fn api_write_fails_fast_while_the_bot_holds_the_write_lock() {
             .unwrap();
     });
     ready.await.unwrap();
-    let started = Instant::now();
-    let error = api
-        .with_conn(|conn| {
-            conn.execute_bounded(
-                "UPDATE meta SET value=value WHERE key='schema_family'",
-                (),
-                4096,
-            )?;
-            Ok(())
-        })
+    let write = api.with_conn(|conn| {
+        conn.execute_bounded(
+            "UPDATE meta SET value=value WHERE key='schema_family'",
+            (),
+            4096,
+        )?;
+        Ok(())
+    });
+    let error = tokio::time::timeout(Duration::from_secs(1), write)
         .await
+        .expect("API write waited behind the bot")
         .expect_err("an API write must fail instead of queueing behind the bot");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "API write waited {:?} behind the bot",
-        started.elapsed()
-    );
     let message = format!("{error:#}").to_ascii_lowercase();
     assert!(
         message.contains("locked"),
@@ -740,36 +735,45 @@ fn api_open_retries_while_bot_holds_sqlite_lock() {
     let db = Db::open(&tmp, 2).unwrap();
     drop(db);
 
-    let lock_path = tmp.clone();
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let holder = std::thread::spawn(move || {
-        let conn = Connection::open(lock_path).unwrap();
-        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        locked_tx.send(()).unwrap();
-        // Hold long enough for the API open to enter SQLite's busy wait.
-        // `PRAGMA busy_timeout=5000` is much larger, so this cannot exhaust
-        // the retry budget the way a spurious `park()` wakeup could.
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        conn.execute_batch("COMMIT").unwrap();
+    // A rollback-journal writer lets the API read bootstrap state but blocks
+    // the pooled connection from switching to WAL, forcing a real busy retry.
+    let lock = Connection::open(&tmp).unwrap();
+    lock.execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE")
+        .unwrap();
+    let probe = Arc::new(StartupProbe::default());
+    let _guard = enter_startup_probe(Some(probe.clone()));
+    tokio_test_block_on(async {
+        let open = Db::open_with_until_ready(
+            DbOpenOptions {
+                read_only: false,
+                path: tmp.clone(),
+                url: String::new(),
+                token: String::new(),
+                pool_size: 2,
+                migrate: false,
+                default_prefix: "!".into(),
+                retention_days: 7,
+            },
+            10,
+            Duration::from_millis(25),
+        );
+        tokio::pin!(open);
+        // A second open worker proves the first attempt actually saw the lock.
+        tokio::select! {
+            result = &mut open => panic!("open finished before the retry: {:?}", result.err()),
+            () = async {
+                while probe.runtime_starts() < 2 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        // No changes to publish. Releasing with ROLLBACK also avoids a commit
+        // lock upgrade racing the retry's bootstrap reader.
+        lock.execute_batch("ROLLBACK").unwrap();
+        open.await
+            .expect("API must recover from the transient bot lock");
     });
-    locked_rx.recv().unwrap();
-
-    tokio_test_block_on(Db::open_with_until_ready(
-        DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: false,
-            default_prefix: "!".into(),
-            retention_days: 7,
-        },
-        10,
-        std::time::Duration::from_millis(25),
-    ))
-    .expect("API must wait for a transient bot bootstrap lock");
-    holder.join().unwrap();
+    drop(lock);
     cleanup_db(&tmp);
 }
 

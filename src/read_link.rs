@@ -127,7 +127,7 @@ impl ReadLink {
             &self.key,
             RESOURCE_READ_PATH,
             saved_through,
-            RESOURCE_FETCH_TIMEOUT,
+            remaining_budget(RESOURCE_FETCH_TIMEOUT, Instant::now),
             RESOURCE_RESPONSE_LIMIT,
         )
     }
@@ -136,6 +136,18 @@ impl ReadLink {
 /// Start the API container-read listener. Refused or invalid binds disable the
 /// link without affecting the public web listener.
 pub fn spawn_container_read_listener(bind: &str, secret: &str) -> Option<SocketAddr> {
+    spawn_container_read_listener_with_permits(
+        bind,
+        secret,
+        Arc::new(Semaphore::new(MAX_CONTAINER_READ_CONNECTIONS)),
+    )
+}
+
+fn spawn_container_read_listener_with_permits(
+    bind: &str,
+    secret: &str,
+    permits: Arc<Semaphore>,
+) -> Option<SocketAddr> {
     let key = match load_writer_key(secret) {
         Ok(key) => key,
         Err(error) => {
@@ -172,7 +184,6 @@ pub fn spawn_container_read_listener(bind: &str, secret: &str) -> Option<SocketA
         "container read listener on http://{bound}{path}",
         path = CONTAINER_READ_PATH
     );
-    let permits = Arc::new(Semaphore::new(MAX_CONTAINER_READ_CONNECTIONS));
     tokio::spawn(async move {
         let listener =
             tokio::net::TcpListener::from_std(listener).expect("container read listener transport");
@@ -346,12 +357,20 @@ fn nonce_window() -> &'static Mutex<NonceWindow> {
 }
 
 pub fn fetch_blocking(addr: SocketAddr, key: &[u8]) -> Option<ContainerReadResponse> {
+    fetch_container_with_clock(addr, key, Instant::now)
+}
+
+fn fetch_container_with_clock(
+    addr: SocketAddr,
+    key: &[u8],
+    now: impl Fn() -> Instant,
+) -> Option<ContainerReadResponse> {
     fetch_route_blocking(
         addr,
         key,
         CONTAINER_READ_PATH,
         None,
-        STATS_FETCH_TIMEOUT,
+        remaining_budget(STATS_FETCH_TIMEOUT, now),
         RESPONSE_LIMIT,
     )
 }
@@ -361,10 +380,9 @@ fn fetch_route_blocking<T: serde::de::DeserializeOwned>(
     key: &[u8],
     route: &'static str,
     saved_through: Option<i64>,
-    timeout: Duration,
+    remaining: impl Fn() -> Option<Duration>,
     limit: usize,
 ) -> Option<T> {
-    let deadline = Instant::now() + timeout;
     let body = match seal_read_route(key, route) {
         Ok(body) => body,
         Err(_) => return None,
@@ -385,11 +403,11 @@ fn fetch_route_blocking<T: serde::de::DeserializeOwned>(
         port = addr.port(),
         len = body.len(),
     );
-    let connect_for = time_left(deadline)?.min(CONNECT_TIMEOUT);
+    let connect_for = remaining()?.min(CONNECT_TIMEOUT);
     let mut stream = TcpStream::connect_timeout(&addr, connect_for).ok()?;
-    write_within_deadline(&mut stream, request.as_bytes(), deadline)?;
-    write_within_deadline(&mut stream, &body, deadline)?;
-    let response = read_capped_response(&mut stream, deadline, limit)?;
+    write_within_deadline(&mut stream, request.as_bytes(), remaining()?)?;
+    write_within_deadline(&mut stream, &body, remaining()?)?;
+    let response = read_capped_response(&mut stream, remaining, limit)?;
     let text = String::from_utf8_lossy(&response);
     let (_, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
     if !text.contains("HTTP/1.1 200") {
@@ -398,29 +416,32 @@ fn fetch_route_blocking<T: serde::de::DeserializeOwned>(
     serde_json::from_str(body.trim()).ok()
 }
 
-fn time_left(deadline: Instant) -> Option<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() { None } else { Some(left) }
+fn remaining_budget(timeout: Duration, now: impl Fn() -> Instant) -> impl Fn() -> Option<Duration> {
+    let deadline = now() + timeout;
+    move || {
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() { None } else { Some(left) }
+    }
 }
 
-fn write_within_deadline(stream: &mut TcpStream, bytes: &[u8], deadline: Instant) -> Option<()> {
-    stream.set_write_timeout(Some(time_left(deadline)?)).ok()?;
+fn write_within_deadline(stream: &mut TcpStream, bytes: &[u8], remaining: Duration) -> Option<()> {
+    stream.set_write_timeout(Some(remaining)).ok()?;
     stream.write_all(bytes).ok()
 }
 
 /// Read until EOF, the overall deadline, or one byte past `limit`.
 ///
 /// The cap is checked before those bytes are stored. A peer that never closes
-/// cannot hold this call open past `deadline`.
+/// cannot hold this call open past the shared deadline.
 fn read_capped_response(
     stream: &mut TcpStream,
-    deadline: Instant,
+    remaining: impl Fn() -> Option<Duration>,
     limit: usize,
 ) -> Option<Vec<u8>> {
     let mut response = Vec::new();
     let mut scratch = [0u8; 512];
     loop {
-        stream.set_read_timeout(Some(time_left(deadline)?)).ok()?;
+        stream.set_read_timeout(Some(remaining()?)).ok()?;
         match stream.read(&mut scratch) {
             Ok(0) => return Some(response),
             Ok(n) => {
@@ -882,58 +903,53 @@ mod tests {
         assert_eq!(reading, expected);
     }
 
-    #[test]
-    fn trickling_peer_releases_the_stats_fetch_at_the_overall_deadline() {
+    #[tokio::test(start_paused = true)]
+    async fn trickling_peer_releases_the_stats_fetch_at_the_overall_deadline() {
         use std::io::Write;
         use std::net::TcpListener;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Instant;
+        use std::sync::mpsc;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let bytes_sent = Arc::new(AtomicUsize::new(0));
-        let sent = Arc::clone(&bytes_sent);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+        let (tick, next_byte) = mpsc::channel();
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = read_request(&mut stream);
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n")
                 .unwrap();
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(3) && !stop_flag.load(Ordering::SeqCst) {
+            let mut sent = 0;
+            for () in next_byte.iter().take(40) {
                 if stream.write_all(b"x").is_err() {
                     break;
                 }
-                sent.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(50));
+                sent += 1;
             }
+            sent
         });
 
-        let started = Instant::now();
-        let reading = fetch_blocking(addr, &test_key());
-        let elapsed = started.elapsed();
-        stop.store(true, Ordering::SeqCst);
-        let _ = peer.join();
+        // Connect, writes and successive reads consume the same simulated 50 ms
+        // per step. The peer can supply another byte at every step, so a fresh
+        // per-read budget would run past the overall deadline.
+        let start = tokio::time::Instant::now().into_std();
+        let step = Duration::from_millis(50);
+        let next = std::cell::Cell::new(start);
+        let reading = fetch_container_with_clock(addr, &test_key(), || {
+            let now = next.replace(next.get() + step);
+            let _ = tick.send(());
+            now
+        });
+        drop(tick);
+        let sent = peer.join().unwrap();
         assert_stats_unavailable(reading);
-        let sent = bytes_sent.load(Ordering::SeqCst);
         assert!(
-            sent > 0,
-            "peer never trickled a byte; fetch failed before the deadline"
+            sent > 0 && sent < 40,
+            "unexpected number of trickled bytes: {sent}"
         );
-        assert!(
-            elapsed + Duration::from_millis(50) >= STATS_FETCH_TIMEOUT,
-            "fetch returned in {elapsed:?}, before the overall deadline"
-        );
-        assert!(
-            elapsed < STATS_FETCH_TIMEOUT + Duration::from_millis(400),
-            "fetch kept running for {elapsed:?} while the peer was still trickling ({sent} bytes)"
-        );
-        assert!(
-            sent < 40,
-            "peer delivered {sent} bytes, so the fetch waited out the trickle instead of the deadline"
+        assert_eq!(
+            next.get() - step - start,
+            STATS_FETCH_TIMEOUT,
+            "the fetch must expire at the overall deadline while the peer still has bytes"
         );
     }
 
@@ -941,20 +957,13 @@ mod tests {
     fn oversized_container_use_response_is_unavailable_without_waiting_for_close() {
         use std::io::Write;
         use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, mpsc};
-        use std::time::Instant;
+        use std::sync::mpsc;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let accepted = Arc::new(AtomicBool::new(false));
-        let accepted_flag = Arc::clone(&accepted);
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_flag = Arc::clone(&closed);
         let (release, hold) = mpsc::channel::<()>();
         let peer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            accepted_flag.store(true, Ordering::SeqCst);
             let _ = read_request(&mut stream);
             let body = vec![b'x'; 64 * 1024];
             let header = format!(
@@ -964,29 +973,20 @@ mod tests {
             if stream.write_all(header.as_bytes()).is_ok() {
                 let _ = stream.write_all(&body);
             }
-            let _ = hold.recv_timeout(Duration::from_secs(3));
-            closed_flag.store(true, Ordering::SeqCst);
+            hold.recv_timeout(Duration::from_secs(3))
         });
 
-        let started = Instant::now();
-        let reading = fetch_blocking(addr, &test_key());
-        let elapsed = started.elapsed();
-        let peer_closed = closed.load(Ordering::SeqCst);
-        drop(release);
-        let _ = peer.join();
+        let (done, result) = mpsc::channel();
+        let fetch = std::thread::spawn(move || done.send(fetch_blocking(addr, &test_key())));
+        let reading = result
+            .recv_timeout(Duration::from_millis(400))
+            .expect("oversized response held the fetch until its socket deadline");
+        release
+            .send(())
+            .expect("peer closed before the fetch returned");
+        peer.join().unwrap().unwrap();
+        fetch.join().unwrap().unwrap();
         assert_stats_unavailable(reading);
-        assert!(
-            accepted.load(Ordering::SeqCst),
-            "peer never accepted the stats fetch"
-        );
-        assert!(
-            !peer_closed,
-            "fetch waited until the peer closed the oversized response"
-        );
-        assert!(
-            elapsed < Duration::from_millis(400),
-            "oversized response held the fetch for {elapsed:?}"
-        );
     }
 
     #[test]
@@ -1008,7 +1008,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn container_read_listener_drops_connections_over_the_concurrency_limit() {
         let secret = "c".repeat(32);
-        let addr = spawn_container_read_listener("127.0.0.1:0", &secret).expect("listener");
+        let permits = Arc::new(Semaphore::new(MAX_CONTAINER_READ_CONNECTIONS));
+        let addr = spawn_container_read_listener_with_permits(
+            "127.0.0.1:0",
+            &secret,
+            Arc::clone(&permits),
+        )
+        .expect("listener");
         crate::set_process_ready(true);
         struct ClearReady;
         impl Drop for ClearReady {
@@ -1037,16 +1043,16 @@ mod tests {
         }
 
         held.pop();
-        let mut served_after_release = false;
-        for _ in 0..20 {
-            if matches!(sealed_read_exchange(addr, &secret), Exchange::Served) {
-                served_after_release = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        // Wait for the blocking handler to return its permit before the one
+        // request that must now be served.
+        drop(
+            tokio::time::timeout(Duration::from_millis(500), permits.acquire())
+                .await
+                .expect("closed connection kept its permit")
+                .unwrap(),
+        );
         assert!(
-            served_after_release,
+            matches!(sealed_read_exchange(addr, &secret), Exchange::Served),
             "a connection under the cap must still return container use"
         );
     }
