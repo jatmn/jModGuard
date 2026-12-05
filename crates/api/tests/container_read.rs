@@ -137,17 +137,18 @@ fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
 }
 
 /// Whether this process holds the socket open in nonblocking mode, or `None`
-/// once it has closed the socket.
+/// once it has closed the socket (the kernel then reports inode 0 or drops it).
 fn socket_is_nonblocking(local: SocketAddr, remote: SocketAddr) -> Option<bool> {
-    let (_, _, inode) = socket_entry(local, remote)?;
+    let (_, _, inode) = socket_entry(local, remote).filter(|&(_, _, inode)| inode != 0)?;
     let target = std::path::PathBuf::from(format!("socket:[{inode}]"));
     let fd = std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .filter_map(Result::ok)
-        .find(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == target))?
+        .find(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == target))
+        .expect("an open socket has a descriptor in this process")
         .file_name();
-    let info =
-        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.to_string_lossy())).ok()?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.to_string_lossy()))
+        .expect("descriptor flags");
     let flags = info
         .lines()
         .find_map(|line| line.strip_prefix("flags:"))
@@ -204,11 +205,10 @@ async fn private_container_use_accepts_a_delayed_body() {
     wait_for_socket_queues(addr, client, |(_, unread)| unread == 0, "headers read").await;
     // The handler may not have reached its body read yet, so a nonblocking
     // socket could still receive the body in time. Check the mode it reads in.
-    // A listener that already closed the socket fails the HTTP assertion below.
-    assert_ne!(
+    assert_eq!(
         socket_is_nonblocking(addr, client),
-        Some(true),
-        "the listener reads the delayed body from a nonblocking socket"
+        Some(false),
+        "the listener must hold the connection open in blocking mode (None: closed)"
     );
     // Read even if the peer has closed, so failure reports the missing HTTP 200.
     let body_write = stream.write_all(&body);
