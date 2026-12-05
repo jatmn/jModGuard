@@ -910,6 +910,34 @@ impl DbRuntime {
         .into()
     }
 
+    // Lease authority deadlines come from std::time, including when the caller
+    // and blocking database worker run on different Tokio runtimes.
+    pub(crate) fn lease_clock(&self) -> impl Fn() -> std::time::Instant + Clone + use<> {
+        #[cfg(test)]
+        let clock = self.manual_clock.lock().expect("manual clock lock").clone();
+        move || {
+            #[cfg(test)]
+            if let Some(clock) = &clock {
+                return clock.now().into_std();
+            }
+            std::time::Instant::now()
+        }
+    }
+
+    pub(crate) fn lease_time_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(clock) = self
+            .manual_clock
+            .lock()
+            .expect("manual clock lock")
+            .as_ref()
+            && let Some(epoch) = clock.unix_epoch_ms
+        {
+            return epoch + i64::try_from(clock.elapsed().as_millis()).unwrap();
+        }
+        crate::control::now_ms()
+    }
+
     fn snapshot_now(&self) -> tokio::time::Instant {
         #[cfg(test)]
         if let Some(clock) = self
@@ -918,7 +946,7 @@ impl DbRuntime {
             .expect("manual clock lock")
             .as_ref()
         {
-            return clock.origin + Duration::from_millis(clock.now_ms.load(Ordering::SeqCst));
+            return clock.now();
         }
         tokio::time::Instant::now()
     }
@@ -977,6 +1005,7 @@ impl DbRuntime {
 #[derive(Debug)]
 pub(crate) struct ManualClock {
     origin: tokio::time::Instant,
+    unix_epoch_ms: Option<i64>,
     now_ms: AtomicU64,
     notify: tokio::sync::Notify,
     advance_at_operation: Mutex<Option<(&'static str, Duration)>>,
@@ -985,12 +1014,25 @@ pub(crate) struct ManualClock {
 #[cfg(test)]
 impl ManualClock {
     pub(crate) fn new() -> Arc<Self> {
+        Self::with_epoch(None)
+    }
+
+    pub(crate) fn with_epoch(unix_epoch_ms: Option<i64>) -> Arc<Self> {
         Arc::new(Self {
             origin: tokio::time::Instant::now(),
+            unix_epoch_ms,
             now_ms: AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
             advance_at_operation: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.now_ms.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        self.origin + self.elapsed()
     }
 
     pub(crate) fn advance(&self, by: Duration) {
@@ -1016,8 +1058,7 @@ impl ManualClock {
     // Capture the deadline before polling the operation: its HTTP request can
     // wake the test and advance this clock before the timer is first polled.
     fn wait(&self, timeout: Duration) -> impl Future<Output = ()> + '_ {
-        let now = self.origin + Duration::from_millis(self.now_ms.load(Ordering::SeqCst));
-        self.wait_until(now + timeout)
+        self.wait_until(self.now() + timeout)
     }
 
     fn wait_until(&self, deadline: Instant) -> impl Future<Output = ()> + '_ {
@@ -1025,7 +1066,7 @@ impl ManualClock {
         async move {
             loop {
                 let notified = self.notify.notified();
-                if Duration::from_millis(self.now_ms.load(Ordering::SeqCst)) >= deadline {
+                if self.elapsed() >= deadline {
                     return;
                 }
                 notified.await;
@@ -1256,7 +1297,11 @@ fn primary_begin_bucket(elapsed: Duration) -> &'static str {
 pub struct ActiveBotLeaseRejected;
 
 /// Re-read of `meta.active_bot_lease`. Missing, foreign, and expired rows fail.
-pub(crate) fn reject_active_bot_lease(value: Option<&str>, expected: &str) -> Result<()> {
+pub(crate) fn reject_active_bot_lease(
+    value: Option<&str>,
+    expected: &str,
+    now_ms: impl FnOnce() -> i64,
+) -> Result<()> {
     let Some(value) = value else {
         return Err(ActiveBotLeaseRejected.into());
     };
@@ -1266,10 +1311,7 @@ pub(crate) fn reject_active_bot_lease(value: Option<&str>, expected: &str) -> Re
         .next()
         .and_then(|text| text.parse::<i64>().ok())
         .unwrap_or(0);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    let now_ms = now_ms();
     if owner != expected || expires <= now_ms {
         return Err(ActiveBotLeaseRejected.into());
     }
@@ -2955,7 +2997,7 @@ impl Transaction {
                 |row| Ok(row.get(0)?),
             )
             .optional()?;
-        reject_active_bot_lease(value.as_deref(), expected)
+        reject_active_bot_lease(value.as_deref(), expected, || self.runtime.lease_time_ms())
     }
 
     /// The guild transaction already holds its write lock. A mismatch rolls back.

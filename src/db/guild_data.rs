@@ -955,7 +955,9 @@ impl GuildDataStore {
             let tx = conn.transaction_primary_snapshot()?;
             let value = Self::lease_row(&tx)?;
             tx.finish_read()?;
-            crate::db_compat::reject_active_bot_lease(value.as_deref(), expected)
+            crate::db_compat::reject_active_bot_lease(value.as_deref(), expected, || {
+                core.runtime.lease_time_ms()
+            })
         })
     }
 

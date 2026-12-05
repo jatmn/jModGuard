@@ -854,8 +854,13 @@ pub async fn renew_active_bot(
     deadline: std::time::Instant,
     refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<bool> {
+    let now = db
+        .lease_runtime
+        .as_ref()
+        .unwrap_or(&db.runtime)
+        .lease_clock();
     anyhow::ensure!(
-        std::time::Instant::now() < deadline,
+        now() < deadline,
         "active-bot lease authority window expired"
     );
     anyhow::ensure!(valid_bot_instance(instance), "invalid active-bot instance");
@@ -869,6 +874,7 @@ pub async fn renew_active_bot(
         return claim_active_bot(db, instance, now_ms, refuse).await;
     };
     let instance = instance.to_owned();
+    let cas_now = now.clone();
     let renewed = db
         .with_lease_conn(move |conn| {
             if refuse.load(std::sync::atomic::Ordering::Acquire) {
@@ -883,7 +889,7 @@ pub async fn renew_active_bot(
                     now_ms,
                     generation.to_string()
                 ],
-                deadline.saturating_duration_since(std::time::Instant::now()),
+                deadline.saturating_duration_since(cas_now()),
             )? == 1)
         })
         .await
@@ -899,7 +905,7 @@ pub async fn renew_active_bot(
         })?;
     // The runtime may poll a ready response before its deadline timer.
     anyhow::ensure!(
-        std::time::Instant::now() < deadline,
+        now() < deadline,
         "active-bot lease renewal completed too late"
     );
     Ok(renewed)
