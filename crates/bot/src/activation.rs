@@ -122,6 +122,10 @@ pub struct Activation {
     #[cfg(test)]
     renewal_stall: AtomicBool,
     #[cfg(test)]
+    renewal_started: tokio::sync::Notify,
+    #[cfg(test)]
+    renewal_confirmed: tokio::sync::Notify,
+    #[cfg(test)]
     lease_ttl: Mutex<Duration>,
     #[cfg(test)]
     lease_margin: Mutex<Duration>,
@@ -198,6 +202,10 @@ impl Activation {
             renewal_loop_stopped_at: Mutex::new(None),
             #[cfg(test)]
             renewal_stall: AtomicBool::new(false),
+            #[cfg(test)]
+            renewal_started: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            renewal_confirmed: tokio::sync::Notify::new(),
             #[cfg(test)]
             lease_ttl: Mutex::new(Duration::from_millis(
                 u64::try_from(db::ACTIVE_BOT_LEASE_TTL_MS).unwrap_or(60_000),
@@ -628,9 +636,18 @@ fn spawn_renewal_every(
     tenant: Option<crate::tenant::TenantRuntime>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(renewal_loop(db, activation, tenant, every))
+}
+
+fn renewal_loop(
+    db: Db,
+    activation: Arc<Activation>,
+    tenant: Option<crate::tenant::TenantRuntime>,
+    every: Duration,
+) -> impl Future<Output = ()> {
     use tracing::instrument::WithSubscriber;
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::spawn(async move {
+    async move {
         let mut armed = db.leased_generation();
         let mut interval = tokio::time::interval(every);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -677,6 +694,8 @@ fn spawn_renewal_every(
                 let stall = activation.renewal_stall.swap(false, Ordering::AcqRel);
                 #[cfg(not(test))]
                 let stall = false;
+                #[cfg(test)]
+                activation.renewal_started.notify_one();
                 let claim = async {
                     if fault {
                         #[cfg(test)]
@@ -763,6 +782,8 @@ fn spawn_renewal_every(
                 }
                 last_error = None;
                 activation.note_authority(requested_at);
+                #[cfg(test)]
+                activation.renewal_confirmed.notify_one();
                 let generation = db.leased_generation();
                 if generation != armed {
                     if let Some(tenant) = &tenant
@@ -814,7 +835,7 @@ fn spawn_renewal_every(
             );
             (activation.exit_hook)(1);
         }
-    }.with_subscriber(dispatch))
+    }.with_subscriber(dispatch)
 }
 
 /// `true` when the confirmed deadline arrives before the next renewal tick.
@@ -1426,19 +1447,15 @@ mod tests {
     async fn expired_lease_cancels_an_inflight_discord_call() {
         let (path, db) = temp_db("renew-expire");
         let activation = Activation::new();
-        let now = chrono::Utc::now().timestamp_millis();
-        assert!(
-            db::claim_active_bot(&db, activation.instance(), now, activation.refuse_flag())
-                .await
-                .unwrap()
-        );
-        activation.mark_lock_held(true);
+        assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
+        let now = activation.now_ms();
         let (task, started) = start_polled_discord(&activation);
         wait_until_polled(&started).await;
+        let challenger_db = Db::open(&path, 2).unwrap();
         let challenger = Activation::new();
         assert!(
             db::claim_active_bot(
-                &db,
+                &challenger_db,
                 challenger.instance(),
                 now.saturating_add(db::ACTIVE_BOT_LEASE_TTL_MS + 1_000),
                 challenger.refuse_flag(),
@@ -1454,7 +1471,12 @@ mod tests {
         );
         assert_cancelled(task).await;
         assert!(!activation.may_record());
-        renewal.abort();
+        tokio::time::timeout(Duration::from_secs(2), renewal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(activation.renewal_attempts.load(Ordering::Acquire), 1);
+        drop(challenger_db);
         drop(db);
         cleanup(&path);
     }
@@ -1469,12 +1491,13 @@ mod tests {
         db::release_active_bot(&db, activation.instance())
             .await
             .unwrap();
+        let challenger_db = Db::open(&path, 2).unwrap();
         let challenger = Activation::new();
         assert!(
             db::claim_active_bot(
-                &db,
+                &challenger_db,
                 challenger.instance(),
-                chrono::Utc::now().timestamp_millis(),
+                challenger.now_ms(),
                 challenger.refuse_flag(),
             )
             .await
@@ -1488,7 +1511,12 @@ mod tests {
         );
         assert_cancelled(task).await;
         assert!(!activation.may_record());
-        renewal.abort();
+        tokio::time::timeout(Duration::from_secs(2), renewal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(activation.renewal_attempts.load(Ordering::Acquire), 1);
+        drop(challenger_db);
         drop(db);
         cleanup(&path);
     }
@@ -1570,7 +1598,7 @@ mod tests {
     async fn expired_lease_takes_no_further_action() {
         let (path, db) = temp_db("expire");
         let holder = Activation::new();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = holder.now_ms();
         assert!(
             db::claim_active_bot(&db, holder.instance(), now, holder.refuse_flag())
                 .await
@@ -1701,15 +1729,11 @@ mod tests {
             } else {
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()
             };
+            let expires = if expired { 0 } else { i64::MAX };
             let writer = Db::open(&path, 2).unwrap();
             writer
                 .with_conn(move |conn| {
                     let tx = conn.transaction_immediate()?;
-                    let expires = if expired {
-                        0
-                    } else {
-                        chrono::Utc::now().timestamp_millis() + 20_000
-                    };
                     db::write_meta_string_conn(
                         &tx,
                         "active_bot_lease",
@@ -1769,7 +1793,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    fn stored_lease_expiry(db: &Db, activation: &Activation) -> i64 {
+        let row = db
+            .with_conn_sync(|conn| db::meta_string_conn(conn, "active_bot_lease"))
+            .unwrap()
+            .expect("holder lease row");
+        let (owner, expiry) = row.rsplit_once(' ').unwrap();
+        assert_eq!(owner, activation.instance());
+        expiry.parse().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn lost_lease_exit_releases_row_so_replacement_can_claim_immediately() {
         static EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
         static LEASE_CHECK_DB: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -1796,17 +1830,9 @@ mod tests {
         activation.set_lease_window(Duration::from_secs(4), Duration::from_secs(1));
         Arc::get_mut(&mut activation).unwrap().exit_hook = lost_lease_exit_hook;
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
-        let claim_at = chrono::Utc::now().timestamp_millis();
+        let claim_at = activation.now_ms();
         let deadline = activation.authority_deadline().unwrap();
-        let live = db
-            .with_conn(|conn| db::meta_string_conn(conn, "active_bot_lease"))
-            .await
-            .unwrap()
-            .expect("holder lease row");
-        let expires = live
-            .rsplit_once(' ')
-            .map(|(_, expiry)| expiry.parse::<i64>().unwrap())
-            .unwrap();
+        let expires = stored_lease_expiry(&db, &activation);
         assert!(expires > claim_at, "fixture must hold a live lease row");
         let challenger = Activation::new();
         assert!(
@@ -1829,11 +1855,10 @@ mod tests {
         );
         // Stall both attempts. After the first cap and backoff, the second
         // has less than a full attempt budget left before authority expires.
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while activation.renewal_attempts.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            activation.renewal_started.notified(),
+        )
         .await
         .unwrap();
         activation.stall_next_renewal();
@@ -1863,21 +1888,31 @@ mod tests {
         cleanup(&path);
     }
 
-    async fn hold_core_writer(db: Db, hold: Duration) -> tokio::task::JoinHandle<()> {
-        let began = Arc::new(tokio::sync::Semaphore::new(0));
-        let signal = Arc::clone(&began);
+    // Hold a real SQLite writer through the first renewal attempt. The native
+    // busy timeout measures wall time, so the contended CAS tests keep this
+    // lock for a measured interval after the attempt starts.
+    async fn hold_core_writer(
+        db: Db,
+        hold_after_attempt: Duration,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (locked, began) = tokio::sync::oneshot::channel();
+        let (attempted, release) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn(async move {
             db.with_conn(move |conn| {
                 let tx = conn.transaction_immediate()?;
-                signal.add_permits(1);
-                std::thread::sleep(hold);
+                locked.send(()).unwrap();
+                release.blocking_recv()?;
+                std::thread::sleep(hold_after_attempt);
                 tx.commit()
             })
             .await
             .unwrap();
         });
-        began.acquire().await.unwrap().forget();
-        writer
+        began.await.unwrap();
+        (attempted, writer)
     }
 
     #[tokio::test(start_paused = true)]
@@ -1919,19 +1954,25 @@ mod tests {
         let activation = Activation::new();
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
         let before = activation.authority_deadline().unwrap();
-        let writer = hold_core_writer(writer_db, Duration::from_secs(17)).await;
+        let before_expiry = stored_lease_expiry(&db, &activation);
+        let (attempted, writer) =
+            hold_core_writer(writer_db, Duration::from_secs(17) - RENEW_EVERY).await;
         let renewal = spawn_renewal(db.clone(), Arc::clone(&activation), None);
+        tokio::time::timeout_at(before, activation.renewal_started.notified())
+            .await
+            .unwrap();
+        attempted.send(()).unwrap();
         writer.await.unwrap();
-        let recovered = tokio::time::timeout(Duration::from_secs(8), async {
-            while activation.authority_deadline() == Some(before) && activation.may_record() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(8),
+            activation.renewal_confirmed.notified(),
+        )
         .await;
         activation.begin_shutdown();
         renewal.abort();
         let _ = renewal.await;
         recovered.unwrap();
+        assert!(stored_lease_expiry(&db, &activation) > before_expiry);
         assert!(
             activation.authority_deadline().unwrap() > before,
             "a short primary stall must not exhaust the production lease"
@@ -1952,7 +1993,8 @@ mod tests {
         activation.set_lease_window(Duration::from_secs(10), Duration::from_millis(2500));
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
         let before = activation.authority_deadline().unwrap();
-        let writer = hold_core_writer(writer_db, Duration::from_millis(5500)).await;
+        let before_expiry = stored_lease_expiry(&db, &activation);
+        let (attempted, writer) = hold_core_writer(writer_db, Duration::from_secs(3)).await;
         use crate::logging::persistence_log_tests::CapturedLog;
         let log = CapturedLog::default();
         let renewal = tracing::dispatcher::with_default(&log.dispatch(), || {
@@ -1963,13 +2005,15 @@ mod tests {
                 Duration::from_millis(2500),
             )
         });
+        tokio::time::timeout_at(before, activation.renewal_started.notified())
+            .await
+            .unwrap();
+        attempted.send(()).unwrap();
         writer.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while activation.authority_deadline() == Some(before) && !activation.recording_cut_off()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            activation.renewal_confirmed.notified(),
+        )
         .await
         .unwrap();
         assert!(
@@ -1978,6 +2022,7 @@ mod tests {
             log.text()
         );
         assert!(activation.may_record());
+        assert!(stored_lease_expiry(&db, &activation) > before_expiry);
         activation.begin_shutdown();
         renewal.abort();
         let _ = renewal.await;
@@ -1990,9 +2035,8 @@ mod tests {
         use crate::logging::persistence_log_tests::CapturedLog;
         static EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
         // Uniform 1/5 clock scale: TTL 4s, margin 1s, tick 1s.
-        // Release a real SQLite writer once CAS starts, then block only the
-        // caller's dispatcher until its horizon passes. CAS commits in time,
-        // but its ready response must not count after the dispatcher resumes.
+        // Release a real SQLite writer once CAS starts. Delay delivery of its
+        // successful reply until the caller's horizon has passed.
         let (path, db) = temp_db("cas-late");
         let writer_db = Db::open(&path, 2).unwrap();
         let mut activation = Activation::new();
@@ -2002,50 +2046,54 @@ mod tests {
         activation.set_lease_window(Duration::from_secs(4), Duration::from_secs(1));
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
         let before = activation.authority_deadline().unwrap();
-        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let gate = Arc::clone(&release);
-        let began = Arc::new(tokio::sync::Semaphore::new(0));
-        let signal = Arc::clone(&began);
-        let writer = tokio::spawn(async move {
-            writer_db
-                .with_conn(move |conn| {
-                    let tx = conn.transaction_immediate()?;
-                    signal.add_permits(1);
-                    let (lock, ready) = &*gate;
-                    let _released = ready
-                        .wait_while(lock.lock().unwrap(), |released| !*released)
-                        .unwrap();
-                    tx.commit()
-                })
-                .await
-                .unwrap();
-        });
-        began.acquire().await.unwrap().forget();
+        let before_expiry = stored_lease_expiry(&db, &activation);
+        let (release, writer) = hold_core_writer(writer_db, Duration::ZERO).await;
         let log = CapturedLog::default();
         let renewal = tracing::dispatcher::with_default(&log.dispatch(), || {
-            spawn_renewal_every(
+            renewal_loop(
                 db.clone(),
                 Arc::clone(&activation),
                 None,
                 Duration::from_secs(1),
             )
         });
-        let started = tokio::time::timeout(Duration::from_secs(5), async {
-            while activation.renewal_attempts.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::pin!(renewal);
+        tokio::select! {
+            _ = &mut renewal => panic!("renewal stopped before the CAS"),
+            started = tokio::time::timeout(Duration::from_secs(5), activation.renewal_started.notified()) => started.unwrap(),
+        }
+        tokio::time::pause();
+
+        // With the writer still locked, register a waker on the pending CAS.
+        // Suspend this current-thread dispatcher until the database worker
+        // wakes it. Its timers cannot run during the blocking receive.
+        struct CasReady(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for CasReady {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
             }
-        })
-        .await;
-        let (lock, ready) = &*release;
-        *lock.lock().unwrap() = true;
-        ready.notify_all();
-        started.unwrap();
-        std::thread::sleep(
-            activation.authority_remaining().unwrap_or_default() + Duration::from_millis(100),
+        }
+        let (wake, ready) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(CasReady(wake)));
+        assert!(
+            renewal
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
         );
+        release.send(()).unwrap();
+        ready
+            .recv_timeout(Duration::from_secs(2))
+            .expect("committed CAS reply");
+        assert!(stored_lease_expiry(&db, &activation) > before_expiry);
+        // The same production future next polls with both a ready CAS and an
+        // elapsed attempt timer, past its original authority horizon.
+        tokio::time::advance(
+            activation.authority_remaining().unwrap() + Duration::from_millis(100),
+        )
+        .await;
         tokio::time::timeout(Duration::from_secs(5), renewal)
             .await
-            .unwrap()
             .unwrap();
         writer.await.unwrap();
         assert_eq!(activation.authority_deadline(), Some(before));
@@ -2058,7 +2106,10 @@ mod tests {
             "late CAS is never retried"
         );
         let text = log.text();
-        assert!(text.contains("completed too late"), "{text}");
+        assert!(
+            text.contains("reason=\"active-bot lease renewal completed too late\""),
+            "{text}"
+        );
         assert_eq!(
             text.lines().filter(|line| line.contains("ERROR")).count(),
             1
@@ -2090,13 +2141,13 @@ mod tests {
                 Duration::from_millis(500),
             )
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while activation.authority_deadline() == Some(before) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            activation.renewal_confirmed.notified(),
+        )
         .await
         .unwrap();
+        assert!(activation.authority_deadline().unwrap() > before);
         let foreign = Db::open(&path, 2).unwrap();
         foreign
             .with_conn(|conn| {
