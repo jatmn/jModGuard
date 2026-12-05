@@ -105,6 +105,8 @@ struct RestartPolicy {
     auth_admission: AuthAdmission,
     failures: u32,
     not_before: Option<Instant>,
+    #[cfg(test)]
+    crash_clock: Option<Instant>,
     auth_failures: u32,
     auth_retry_at: Option<Instant>,
 }
@@ -136,6 +138,8 @@ impl RestartPolicy {
             .saturating_mul(1_u32 << self.failures.min(4))
             .min(Duration::from_secs(60));
         self.failures = self.failures.saturating_add(1);
+        #[cfg(test)]
+        let now = self.crash_clock.unwrap_or(now);
         self.not_before = Some(now + delay);
     }
 
@@ -193,6 +197,8 @@ impl RestartPolicy {
     }
 
     fn waiting(&self, now: Instant) -> bool {
+        #[cfg(test)]
+        let now = self.crash_clock.unwrap_or(now);
         self.auth_admission == AuthAdmission::Held || self.not_before.is_some_and(|at| now < at)
     }
 }
@@ -841,6 +847,12 @@ enum PendingBootMismatch {
     Clear,
 }
 
+#[cfg(test)]
+type TestGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// Local process ownership plus the durable paired operation. One container per
 /// role is required; an expired heartbeat never stands in for a reaped child.
 struct Supervisor {
@@ -867,9 +879,14 @@ struct Supervisor {
     maintenance: Option<Running>,
     health: Option<tokio::task::JoinHandle<Result<()>>>,
     health_bind: Option<String>,
+    #[cfg(test)]
+    control_read_entered: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Tests probe the socket after the next idle bind or child watcher returns.
+    #[cfg(test)]
+    health_handoff: Option<tokio::sync::oneshot::Sender<()>>,
     /// Test-only stall immediately before the post-exit `upgrade` read.
     #[cfg(test)]
-    exit_control_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    exit_control_gate: Option<TestGate>,
     /// Test-only handoff after a readiness error, before exit recovery.
     #[cfg(test)]
     readiness_error_gate: Option<(
@@ -878,10 +895,10 @@ struct Supervisor {
     )>,
     /// Test-only stall after the opening hold check and before `idle` in tick/recovery.
     #[cfg(test)]
-    before_idle_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    before_idle_gate: Option<TestGate>,
     /// Test-only stall after `idle` and before the pre-control hold check.
     #[cfg(test)]
-    after_idle_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    after_idle_gate: Option<TestGate>,
     /// Test-only handoff immediately before the final spawn checks.
     #[cfg(test)]
     before_spawn_gate: Option<(
@@ -1517,6 +1534,10 @@ impl Supervisor {
                     self.restart.not_ready_reason(),
                 ),
             ));
+            #[cfg(test)]
+            if let Some(handoff) = self.health_handoff.take() {
+                let _ = handoff.send(());
+            }
         }
         Ok(())
     }
@@ -1534,10 +1555,16 @@ impl Supervisor {
         let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
         let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = std::sync::Arc::clone(&bound);
+        #[cfg(test)]
+        let handoff = self.health_handoff.take();
         self.child_watch = Some(ChildExitWatch {
             cancel: Some(cancel),
             task: Some(tokio::spawn(async move {
                 watch_child_health(pid, bind, cancel_rx, slot).await;
+                #[cfg(test)]
+                if let Some(handoff) = handoff {
+                    let _ = handoff.send(());
+                }
             })),
             bound,
         });
@@ -1719,7 +1746,8 @@ impl Supervisor {
             return Ok(());
         }
         #[cfg(test)]
-        if let Some(gate) = self.before_idle_gate.take() {
+        if let Some((entered, gate)) = self.before_idle_gate.take() {
+            let _ = entered.send(());
             let _ = gate.await;
         }
         if let Some(child) = self.running.as_mut() {
@@ -2760,7 +2788,8 @@ impl Supervisor {
                 return Ok(false);
             }
             #[cfg(test)]
-            if let Some(gate) = self.exit_control_gate.take() {
+            if let Some((entered, gate)) = self.exit_control_gate.take() {
+                let _ = entered.send(());
                 let _ = gate.await;
             }
             // After a coordinated migration, never try a previous/baked child.
@@ -3070,7 +3099,8 @@ impl Supervisor {
         // Exit 78 can land after the check above. The test parks here so that
         // ordering is observable; production falls through with no wait.
         #[cfg(test)]
-        if let Some(gate) = self.before_idle_gate.take() {
+        if let Some((entered, gate)) = self.before_idle_gate.take() {
+            let _ = entered.send(());
             let _ = gate.await;
         }
         if (held
@@ -3093,7 +3123,8 @@ impl Supervisor {
         // An ordinary exit can land after idle saw the child alive. The test
         // parks here so that ordering is observable; production does not wait.
         #[cfg(test)]
-        if let Some(gate) = self.after_idle_gate.take() {
+        if let Some((entered, gate)) = self.after_idle_gate.take() {
+            let _ = entered.send(());
             let _ = gate.await;
         }
         // idle reaps exit 78 and leaves the socket unbound, and the reaped pid
@@ -3132,6 +3163,10 @@ impl Supervisor {
         self.flush_startup_receipts().await?;
         self.flush_pending_failure().await?;
         self.flush_pending_boot_mismatch().await?;
+        #[cfg(test)]
+        if let Some(entered) = self.control_read_entered.take() {
+            let _ = entered.send(());
+        }
         if let Some(op) = self.control.upgrade().await?.filter(|op| op.phase.active()) {
             let result = self.pair(&op.id).await;
             if let Err(error) = result {
@@ -3619,6 +3654,10 @@ async fn main() -> Result<()> {
         maintenance,
         health: boot_health,
         health_bind,
+        #[cfg(test)]
+        control_read_entered: None,
+        #[cfg(test)]
+        health_handoff: None,
         #[cfg(test)]
         exit_control_gate: None,
         #[cfg(test)]
