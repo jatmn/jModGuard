@@ -468,7 +468,10 @@ pub(crate) fn settlement_retained(row: Option<MessageSnapshot>) -> Option<Messag
     settlement_retained_at(row, now_ms())
 }
 
-fn settlement_retained_at(row: Option<MessageSnapshot>, wall: i64) -> Option<MessageSnapshot> {
+pub(crate) fn settlement_retained_at(
+    row: Option<MessageSnapshot>,
+    wall: i64,
+) -> Option<MessageSnapshot> {
     row.filter(|snapshot| snapshot_still_valid(snapshot, wall))
 }
 

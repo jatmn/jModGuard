@@ -2296,8 +2296,18 @@ pub(crate) struct MessageReport {
 pub(crate) async fn emit_message_report(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
+    report: MessageReport,
+    reservation: Option<LogDeliveryReservation>,
+) -> Delivery {
+    emit_message_report_with_clock(app, sink, report, reservation, chrono::Utc::now).await
+}
+
+async fn emit_message_report_with_clock(
+    app: &Arc<BotState>,
+    sink: &impl LogDelivery,
     mut report: MessageReport,
     reservation: Option<LogDeliveryReservation>,
+    expiry_clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
 ) -> Delivery {
     let started = Instant::now();
     let Some(reservation) = reservation.or_else(|| reserve_log_delivery(app)) else {
@@ -2306,7 +2316,7 @@ pub(crate) async fn emit_message_report(
     let Some(_permit) = reservation.acquire(app).await else {
         return Delivery::Dropped;
     };
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = expiry_clock().timestamp_millis();
     for (field, expires_at_ms) in report.retained_expiries {
         if expires_at_ms <= now {
             report
@@ -3685,12 +3695,36 @@ pub(crate) async fn emit_plain_message_delete(
     id: MessageId,
     retained: Option<&MessageSnapshot>,
 ) {
+    emit_plain_message_delete_with_clock(
+        app,
+        sink,
+        guild_id,
+        channel,
+        id,
+        retained,
+        chrono::Utc::now,
+    )
+    .await;
+}
+
+async fn emit_plain_message_delete_with_clock(
+    app: &std::sync::Arc<BotState>,
+    sink: &impl LogDelivery,
+    guild_id: GuildId,
+    channel: ChannelId,
+    id: MessageId,
+    retained: Option<&MessageSnapshot>,
+    expiry_clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+) {
     let retained = settle_automod_retained(app, guild_id.get(), channel.get(), id.get(), retained);
     let started = Instant::now();
     let Some(_permit) = acquire_log_delivery(app).await else {
         return;
     };
-    let retained = crate::automod_delete_marks::settlement_retained(retained);
+    let retained = crate::automod_delete_marks::settlement_retained_at(
+        retained,
+        expiry_clock().timestamp_millis(),
+    );
     let mut report = message_delete_report(app, guild_id, channel, id);
     if let Some(row) = retained.as_ref() {
         apply_retained_delete(&mut report, Some(row));
@@ -4009,6 +4043,7 @@ pub(crate) async fn emit_reconciled_automod_delete(
         retained,
         fallback_to_bulk,
         Admission::Immediate,
+        chrono::Utc::now,
     )
     .await;
 }
@@ -4026,6 +4061,7 @@ async fn emit_reconciled_automod_delete_with(
     retained: Option<&MessageSnapshot>,
     fallback_to_bulk: bool,
     admission: Admission,
+    expiry_clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
 ) {
     let retained = settle_automod_retained(app, guild_id, channel, message, retained);
     if fallback_to_bulk
@@ -4060,7 +4096,10 @@ async fn emit_reconciled_automod_delete_with(
             Some(permit)
         }
     };
-    let retained = crate::automod_delete_marks::settlement_retained(retained);
+    let retained = crate::automod_delete_marks::settlement_retained_at(
+        retained,
+        expiry_clock().timestamp_millis(),
+    );
     let report = automod_delete_report(
         app,
         GuildId::new(guild_id),
@@ -4119,6 +4158,7 @@ pub(crate) fn spawn_reconciled_automod_delete(
             retained.as_ref(),
             fallback_to_bulk,
             Admission::Held(Instant::now()),
+            chrono::Utc::now,
         )
         .await;
     });
@@ -4447,6 +4487,16 @@ pub(crate) mod persistence_log_tests {
 
     impl CapturedLog {
         pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+            // While only one dispatcher is registered, tracing-core caches a
+            // call site's first interest from the registering thread's default.
+            // A parallel test without a capture would then cache `never` for a
+            // call site this capture records. A second live dispatcher makes
+            // registration consult every live dispatcher instead.
+            static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
+                std::sync::OnceLock::new();
+            SECOND_DISPATCHER.get_or_init(|| {
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+            });
             let writer = self.clone();
             tracing::Dispatch::new(
                 tracing_subscriber::fmt()
