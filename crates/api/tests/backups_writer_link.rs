@@ -120,6 +120,8 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     api_state.install_session_store((*store).clone());
     let router = jmodguard_api::web::router(Arc::clone(&api_state));
 
+    bot_state.activation.wait_for_recovery_finish().await;
+
     // 1. Export from read-only API (pauses bot writes via WriterLink, reads, resumes).
     let (st, body) = send(
         &router,
