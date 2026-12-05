@@ -981,15 +981,11 @@ mod tests {
                     }
                     // A fresh activation can claim immediately after release, as on restart.
                     let next = jmodguard_bot::activation::Activation::new();
-                    assert!(
-                        db::claim_active_bot(
-                            &db,
-                            next.instance(),
-                            chrono::Utc::now().timestamp_millis(),
-                            Arc::new(std::sync::atomic::AtomicBool::new(false))
-                        )
-                        .await
-                        .unwrap()
+                    assert_eq!(
+                        jmodguard_bot::activation::poll_writer_lock(&db, &next)
+                            .await
+                            .unwrap(),
+                        jmodguard_bot::activation::WriterLockPoll::Ready
                     );
                     assert!(!next.is_shutting_down());
                     db::release_active_bot(&db, next.instance()).await.unwrap();

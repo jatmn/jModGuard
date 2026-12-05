@@ -17,10 +17,6 @@ static FAIL_STEPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static FAIL_PENDING_READS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
-static BEFORE_COMMIT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
 pub(crate) fn recovery_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -176,14 +172,6 @@ pub async fn apply_step(db: &Db, step: &str) -> Result<()> {
             db::write_meta_string_conn(&tx, &done_key, "1")?;
             db::write_meta_string_conn(&tx, PENDING_KEY, &pending.storage_value())?;
         }
-        #[cfg(test)]
-        if let Some(hook) = BEFORE_COMMIT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            hook();
-        }
         tx.commit()?;
         Ok(())
     })
@@ -290,24 +278,26 @@ mod tests {
         queue(&db, &["mark-api"]).await.unwrap();
         let activation = Activation::new();
         hold(&db, &activation).await;
-        let instance = activation.instance().to_owned();
-        let expires = jmodguard::control::now_ms() + 30;
-        db.with_conn(move |conn| {
-            let tx = conn.transaction_immediate()?;
-            db::write_meta_string_conn(&tx, "active_bot_lease", &format!("{instance} {expires}"))?;
-            tx.commit()?;
+        // Expire the held lease inside the step's transaction, after its first
+        // write. The commit fence must reject and roll back that same step.
+        db.with_conn(|conn| {
+            conn.execute_batch_bounded(
+                "CREATE TRIGGER expire_recovery_lease AFTER INSERT ON meta
+                 WHEN NEW.key = 'maintenance_recovery_done_mark-api'
+                 BEGIN
+                   UPDATE meta SET value = substr(value, 1, instr(value, ' ')) || '0'
+                   WHERE key = 'active_bot_lease';
+                 END;",
+                65_536,
+            )?;
             Ok(())
         })
         .await
         .unwrap();
-        *BEFORE_COMMIT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(|| {
-            std::thread::sleep(Duration::from_millis(80));
-        }));
         let error = apply_step(&db, "mark-api").await.unwrap_err();
         assert!(lease_lost(&error), "{error:#}");
         assert!(!step_done(&db, "mark-api").await.unwrap());
+        assert_eq!(pending(&db).await.unwrap(), ["mark-api"]);
         drop(db);
         cleanup(&path);
     }

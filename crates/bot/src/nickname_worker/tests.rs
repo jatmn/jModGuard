@@ -295,17 +295,12 @@ async fn cancelled_nickname_edit_is_not_done_and_the_next_pass_skips_a_repeat_ed
     let f = Fixture::new();
     let job = f.job().await;
     let app = crate::state::BotState::new(Default::default(), f.db.clone()).unwrap();
-    assert!(
-        db::claim_active_bot(
-            &f.db,
-            app.activation.instance(),
-            chrono::Utc::now().timestamp_millis(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
+    assert_eq!(
+        crate::activation::poll_writer_lock(&f.db, &app.activation)
+            .await
+            .unwrap(),
+        crate::activation::WriterLockPoll::Ready
     );
-    app.activation.mark_lock_held(true);
     let edits = Arc::new(AtomicUsize::new(0));
     let polled = Arc::new(AtomicBool::new(false));
     let started = Arc::new(tokio::sync::Notify::new());
@@ -356,17 +351,12 @@ async fn cancelled_nickname_edit_is_not_done_and_the_next_pass_skips_a_repeat_ed
         .unwrap()
         .remove(0);
     let next = crate::state::BotState::new(Default::default(), f.db.clone()).unwrap();
-    assert!(
-        db::claim_active_bot(
-            &f.db,
-            next.activation.instance(),
-            chrono::Utc::now().timestamp_millis(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
+    assert_eq!(
+        crate::activation::poll_writer_lock(&f.db, &next.activation)
+            .await
+            .unwrap(),
+        crate::activation::WriterLockPoll::Ready
     );
-    next.activation.mark_lock_held(true);
     let again = Arc::new(AtomicUsize::new(0));
     let again_task = Arc::clone(&again);
     let wanted = next_job.nickname.clone();
@@ -398,17 +388,12 @@ async fn stale_nickname_job_is_not_sent_after_a_newer_generation() {
     let f = Fixture::new();
     let job = f.job().await;
     let app = crate::state::BotState::new(Default::default(), f.db.clone()).unwrap();
-    assert!(
-        db::claim_active_bot(
-            &f.db,
-            app.activation.instance(),
-            chrono::Utc::now().timestamp_millis(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-        .unwrap()
+    assert_eq!(
+        crate::activation::poll_writer_lock(&f.db, &app.activation)
+            .await
+            .unwrap(),
+        crate::activation::WriterLockPoll::Ready
     );
-    app.activation.mark_lock_held(true);
     assert!(
         db::mark_nickname_outcome_unknown(&f.db, &job, 10)
             .await
@@ -495,7 +480,6 @@ async fn unknown_nickname_read_failures_back_off_and_exhaust_the_budget() {
     );
     let mut previous_wait = 0;
     for attempt in 1..=8 {
-        let now = chrono::Utc::now().timestamp();
         apply_nickname_edit(
             &app,
             &job,
@@ -511,6 +495,9 @@ async fn unknown_nickname_read_failures_back_off_and_exhaust_the_budget() {
         if attempt < 8 {
             assert_eq!(status.state, db::NicknameReconcileState::Pending);
             assert_eq!(status.last_error_code.as_deref(), Some("outcome_unknown"));
+            let now = status
+                .last_error_at
+                .expect("persisted confirmation failure");
             let wait = status.next_attempt_at - now;
             assert!(wait > previous_wait);
             previous_wait = wait;

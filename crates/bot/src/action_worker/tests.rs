@@ -603,7 +603,7 @@ async fn queued_retry_and_resume_after_initial_completion_keep_the_seed_checkpoi
         .unwrap()
         .unwrap();
     let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-    let completed_at = chrono::Utc::now().timestamp_millis() - 1_000;
+    let completed_at = 2_000;
     let initial = store
         .initialize_member_directory(scope.clone(), 42, completed_at - 1_000)
         .await
@@ -665,7 +665,7 @@ async fn queued_retry_and_resume_after_initial_completion_keep_the_seed_checkpoi
         );
         assert_eq!(checkpoint(&conn).await, before, "{label} changed the seed");
         let status = store
-            .member_sync_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
+            .member_sync_status(scope.clone(), 42, completed_at + 1_000)
             .await
             .unwrap();
         assert_eq!(status.initial_completed_at, Some(completed_at));
@@ -688,7 +688,7 @@ async fn completed_retry_requeues_stalled_audit_recovery() {
         .unwrap();
     let enrollment_id = enrollment.id.clone();
     let (store, scope) = app.tenant.live(enrollment).await.unwrap();
-    let completed_at = chrono::Utc::now().timestamp_millis() - 1_000;
+    let completed_at = 2_000;
     store
         .initialize_member_directory(scope.clone(), 42, completed_at - 1_000)
         .await
@@ -745,7 +745,7 @@ async fn completed_retry_requeues_stalled_audit_recovery() {
         ("succeeded".into(), Some("member_sync_updated".into()))
     );
     let status = store
-        .member_sync_status(scope.clone(), 42, chrono::Utc::now().timestamp_millis())
+        .member_sync_status(scope.clone(), 42, completed_at + 1_000)
         .await
         .unwrap();
     assert_eq!(status.audit_recovery_status.as_deref(), Some("queued"));
@@ -3381,7 +3381,13 @@ async fn timed_ban_expiry_directory_save_keeps_a_reban_settled_during_dispatch()
             let mut member = serenity::model::user::User::default();
             member.id = UserId::new(user as u64);
             member.name = "member".into();
-            let reban_at_ms = chrono::Utc::now().timestamp_millis();
+            // Put the Gateway observation strictly between request and response.
+            // Resume real time before the database work inside the request timeout.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            let reban_at_ms = self.app.gateway_ban_now().timestamp_millis();
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            tokio::time::resume();
             crate::member_directory::observe_ban(self.app, guild as u64, &member, reban_at_ms)
                 .await
                 .expect("re-ban saved");
@@ -3417,8 +3423,6 @@ async fn timed_ban_expiry_directory_save_keeps_a_reban_settled_during_dispatch()
                     .is_none(),
                 "the settled check is removed"
             );
-            // Discord's unban response arrives after the Gateway re-ban.
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             Outcome::succeeded("unbanned")
         }
     }

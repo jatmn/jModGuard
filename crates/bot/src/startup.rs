@@ -161,22 +161,23 @@ mod tests {
             .err()
             .unwrap();
         assert!(db::is_schema_not_ready(&error), "{error:#}");
-        let restore = db.clone();
-        let restoring = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            restore
-                .with_conn(move |conn| {
-                    conn.execute_bounded(
-                        "INSERT INTO meta(key, value) VALUES ('bootstrap_complete', ?1)",
-                        db::params![marker],
-                        1024 * 1024,
-                    )?;
-                    Ok(())
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        let retry = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::clone(&retry);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(
+                (move || {
+                    observed.notify_one();
+                    std::io::sink()
                 })
-                .await
-                .unwrap();
-        });
-        let result = build_state_with_budget(
+                .with_filter(|meta| {
+                    meta.target() == "jmodguard_bot::startup"
+                        && meta.fields().field("backoff_ms").is_some()
+                }),
+            )
+            .finish();
+        let startup = build_state_with_budget(
             BotProcessConfig::default(),
             db.clone(),
             db::StartupOpenBudget {
@@ -185,9 +186,23 @@ mod tests {
                 max_backoff: Duration::from_millis(50),
             },
         )
-        .await;
-        restoring.await.unwrap();
-        let app = result.unwrap();
+        .with_subscriber(subscriber);
+        tokio::pin!(startup);
+        tokio::select! {
+            _ = retry.notified() => {}
+            _ = &mut startup => panic!("startup finished before retrying the missing marker"),
+        }
+        db.with_conn(move |conn| {
+            conn.execute_bounded(
+                "INSERT INTO meta(key, value) VALUES ('bootstrap_complete', ?1)",
+                db::params![marker],
+                1024 * 1024,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let app = startup.await.unwrap();
         assert!(app.reads.is_read_only());
         assert!(!app.activation.allows_discord_connect());
         drop(app);
