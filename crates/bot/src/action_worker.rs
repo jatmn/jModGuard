@@ -1550,7 +1550,7 @@ async fn dispatch_expired_ban(
     });
     // The unban takes effect no earlier than this request, so a ban the member
     // directory observed after it stays ordered after the confirmed unban.
-    let requested_at_ms = chrono::Utc::now().timestamp_millis().max(1);
+    let directory_request = app.map(|app| (app, app.gateway_ban_now().timestamp_millis().max(1)));
     let outcome = match tokio::time::timeout(
         std::time::Duration::from_secs(u64::from(limits.request_timeout_secs)),
         discord.unban(enrollment.guild_id, user, "Ban duration expired"),
@@ -1577,7 +1577,7 @@ async fn dispatch_expired_ban(
     // contested check already settled, is newer and is kept and rechecked.
     if outcome.phase() == OutcomeState::Succeeded
         && outcome.code != "already_unbanned"
-        && let Some(app) = app
+        && let Some((app, requested_at_ms)) = directory_request
     {
         let observed = match app.tenant.live(enrollment.clone()).await {
             Ok((store, scope)) => store.observe_unban(scope, user, requested_at_ms).await,

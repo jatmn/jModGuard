@@ -2026,7 +2026,7 @@ mod tests {
         app.poll_config_version().await.unwrap();
         let cfg = app.configs.get(&app.db, 10).await.unwrap();
         let token = (cfg.version, cfg.durable_version);
-        let now = Instant::now();
+        let now = app.start;
         assert_eq!(
             app.text_spam
                 .admit(10, 99, post(101, 11, now, TEXT), token, &live, now, false),

@@ -1,9 +1,5 @@
 # kind<TAB>repo-relative file<TAB>test name<TAB>maximum occurrences<TAB>backlog issue
 # Existing entries may be removed or reduced as tests move to signals and fake clocks.
-clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::completed_retry_requeues_stalled_audit_recovery	2	#666
-clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::queued_retry_and_resume_after_initial_completion_keep_the_seed_checkpoint	2	#666
-clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::timed_ban_expiry_directory_save_keeps_a_reban_settled_during_dispatch	1	#666
-sleep	crates/bot/src/action_worker/tests.rs	action_worker::tests::timed_ban_expiry_directory_save_keeps_a_reban_settled_during_dispatch	1	#666
 clock	crates/bot/src/automod.rs	automod::tests::ban_purge_generic_and_custom_requests_preserve_legacy_and_dry_run	1	#666
 clock	crates/bot/src/automod.rs	automod::tests::custom_rule_does_not_act_when_config_read_fails	1	#666
 clock	crates/bot/src/automod.rs	automod::tests::releasing_a_fired_ban_lets_the_next_message_select_it_again	1	#666
@@ -33,25 +29,13 @@ clock	crates/bot/src/handlers.rs	handlers::rate_limit_tests::hook_saves_simulate
 clock	crates/bot/src/handlers.rs	handlers::rate_limit_tests::member_sync_rate_limit_persist_exit_reclaims_epoch_armed_during_handoff	2	#666
 sleep	crates/bot/src/handlers.rs	handlers::rate_limit_tests::member_sync_rate_limit_persist_exit_reclaims_epoch_armed_during_handoff	1	#666
 sleep	crates/bot/src/handlers.rs	handlers::rate_limit_tests::pending_deadline_is_persisted_when_the_member_sync_loop_publishes_the_bot_id	1	#666
-clock	crates/bot/src/main.rs	tests::startup_401_and_initial_or_ready_gateway_4004_exit_or_idle_after_shutdown	1	#666
-clock	crates/bot/src/nickname_worker/tests.rs	nickname_worker::tests::cancelled_nickname_edit_is_not_done_and_the_next_pass_skips_a_repeat_edit	2	#666
-clock	crates/bot/src/nickname_worker/tests.rs	nickname_worker::tests::stale_nickname_job_is_not_sent_after_a_newer_generation	1	#666
-clock	crates/bot/src/nickname_worker/tests.rs	nickname_worker::tests::unknown_nickname_read_failures_back_off_and_exhaust_the_budget	1	#666
-sleep	crates/bot/src/recovery.rs	recovery::tests::losing_the_lease_mid_recovery_fences_the_write	1	#666
 clock	crates/bot/src/spam_actions.rs	spam_actions::tests::ban_purge_repeated_text_uses_saved_selection_and_keeps_matched_deletes	1	#666
 clock	crates/bot/src/spam_actions.rs	spam_actions::tests::failed_delete_and_ban_claims_can_be_retried	1	#666
 clock	crates/bot/src/spam_actions.rs	spam_actions::tests::image_ban_future_finishes_before_capture_starts	3	#666
 clock	crates/bot/src/spam_actions.rs	spam_actions::tests::unknown_moderator_deletes_spam_message_without_kick_or_ban	1	#666
-sleep	crates/bot/src/startup.rs	startup::tests::state_startup_retries_the_real_read_database_open	1	#666
 clock	crates/bot/src/state.rs	state::tests::active_ban_subjects_remain_independent_above_the_old_capacity	1	#666
 clock	crates/bot/src/state.rs	state::tests::ban_observation_release_and_restart_keep_registration_bounded	2	#666
 clock	crates/bot/src/state.rs	state::tests::invalidated_observation_releases_without_fencing_new_membership_or_other_users	1	#666
 clock	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 sleep	crates/bot/src/state.rs	state::tests::sql_stall_does_not_delay_ban_observation_or_lose_attribution	2	#666
 sleep	crates/bot/src/state.rs	state::tests::transient_audit_failure_retries_until_recovery_clear_or_expiry	1	#666
-clock	crates/bot/src/text_spam.rs	text_spam::tests::enforce_drops_a_match_invalidated_during_member_lookup	1	#666
-sleep	crates/bot/tests/launcher_revision.rs	guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart	1	#666
-clock	crates/bot/tests/launcher_revision.rs	revision_seven_launcher_child_starts_and_claims_the_lease	1	#666
-sleep	crates/bot/tests/launcher_revision.rs	revision_seven_launcher_child_starts_and_claims_the_lease	1	#666
-clock	crates/bot/tests/launcher_revision.rs	standalone_bot_without_launcher_markers_is_not_gated	1	#666
-sleep	crates/bot/tests/launcher_revision.rs	standalone_bot_without_launcher_markers_is_not_gated	1	#666

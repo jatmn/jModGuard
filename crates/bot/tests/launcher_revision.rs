@@ -2,15 +2,16 @@
 //! take the writer lease. Revision 7 and a standalone start are not gated.
 //! A guild store whose schema this build refuses is held the same way, not exited.
 use jmodguard::db::SqlExecutor;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 struct Running {
     child: Child,
-    log: Arc<Mutex<String>>,
+    output: Receiver<String>,
+    log: String,
 }
 
 impl Drop for Running {
@@ -36,43 +37,48 @@ fn spawn(envs: &[(&str, &str)]) -> Running {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
-    let log = Arc::new(Mutex::new(String::new()));
-    if let Some(pipe) = child.stdout.take() {
-        pump(pipe, Arc::clone(&log));
+    let (send, output) = mpsc::channel();
+    pump(child.stdout.take().unwrap(), send.clone());
+    pump(child.stderr.take().unwrap(), send);
+    Running {
+        child,
+        output,
+        log: String::new(),
     }
-    if let Some(pipe) = child.stderr.take() {
-        pump(pipe, Arc::clone(&log));
-    }
-    Running { child, log }
 }
 
-fn pump<R: Read + Send + 'static>(mut pipe: R, log: Arc<Mutex<String>>) {
+fn pump(pipe: impl Read + Send + 'static, send: Sender<String>) {
     std::thread::spawn(move || {
-        let mut buf = [0u8; 1024];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => log
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
             }
         }
     });
 }
 
-fn wait_log(running: &Running, needle: &str) -> String {
-    let started = Instant::now();
-    loop {
-        let text = running.log.lock().unwrap().clone();
-        if text.contains(needle) {
-            return text;
+impl Running {
+    fn read_until(
+        &mut self,
+        limit: Duration,
+        found: impl Fn(&str) -> bool,
+    ) -> Result<(), RecvTimeoutError> {
+        let start = Instant::now();
+        while !found(&self.log) {
+            let remaining = limit
+                .checked_sub(start.elapsed())
+                .ok_or(RecvTimeoutError::Timeout)?;
+            let line = self.output.recv_timeout(remaining)?;
+            self.log.push_str(&line);
+            self.log.push('\n');
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "timed out waiting for {needle}\n{text}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+        Ok(())
+    }
+
+    fn wait_log(&mut self, needle: &str, limit: Duration) -> &str {
+        self.read_until(limit, |log| log.contains(needle))
+            .unwrap_or_else(|error| panic!("waiting for {needle}: {error}\n{}", self.log));
+        &self.log
     }
 }
 
@@ -148,11 +154,6 @@ fn read_lease(path: &Path) -> Result<bool, String> {
     })
 }
 
-/// Polling form for waiting on a claim: a database that is not readable yet counts as no lease.
-fn lease_present(path: &Path) -> bool {
-    read_lease(path).unwrap_or(false)
-}
-
 #[test]
 fn bot_startup_warns_once_when_legacy_retention_is_configured() {
     let root = temp_root("retention-warning");
@@ -175,9 +176,12 @@ fn bot_startup_warns_once_when_legacy_retention_is_configured() {
         if let Some(value) = env {
             envs.push(("JMODGUARD_RETENTION_DAYS", value));
         }
-        let running = spawn(&envs);
+        let mut running = spawn(&envs);
         // Stop at the launcher refusal so startup runs without a database or Discord.
-        let log = wait_log(&running, "this release requires launcher revision");
+        let log = running.wait_log(
+            "this release requires launcher revision",
+            Duration::from_secs(20),
+        );
         assert_eq!(log.matches(warning).count(), expected, "{toml} {env:?}");
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -209,9 +213,12 @@ fn old_or_unknown_launcher_child_is_refused_without_readiness_and_exits_cleanly(
             envs.push(("JMODGUARD_LAUNCHER_REVISION", revision));
         }
         let mut running = spawn(&envs);
-        wait_log(&running, "this release requires launcher revision 7");
-        let log = wait_log(&running, "health listener");
-        let addr = health_addr(&log);
+        running.wait_log(
+            "this release requires launcher revision 7",
+            Duration::from_secs(20),
+        );
+        let log = running.wait_log("health listener", Duration::from_secs(20));
+        let addr = health_addr(log);
         let health = get(&addr, "/health");
         assert!(health.starts_with("HTTP/1.1 200"), "{health}");
         let ready = get(&addr, "/ready");
@@ -251,7 +258,7 @@ fn old_or_unknown_launcher_child_is_refused_without_readiness_and_exits_cleanly(
 fn revision_seven_launcher_child_starts_and_claims_the_lease() {
     let root = temp_root("rev7");
     let db_path = root.join("core.db");
-    let running = spawn(&[
+    let mut running = spawn(&[
         ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
         ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
         ("JMODGUARD_HEALTH_BIND", "127.0.0.1:0"),
@@ -259,16 +266,14 @@ fn revision_seven_launcher_child_starts_and_claims_the_lease() {
         ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
         ("JMODGUARD_LAUNCHER_REVISION", "7"),
     ]);
-    let log = wait_log(&running, "database ready");
+    let log = running.wait_log("database ready", Duration::from_secs(20));
     assert!(!log.contains("requires launcher revision"));
-    let started = Instant::now();
-    while !lease_present(&db_path) {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "revision 7 child did not claim the writer lease\n{log}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let log = running.wait_log("active-bot lease held", Duration::from_secs(10));
+    assert!(
+        read_lease(&db_path).expect("the claimed lease row must be readable"),
+        "revision 7 child did not claim the writer lease\n{log}"
+    );
+    drop(running);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -276,21 +281,19 @@ fn revision_seven_launcher_child_starts_and_claims_the_lease() {
 fn standalone_bot_without_launcher_markers_is_not_gated() {
     let root = temp_root("standalone");
     let db_path = root.join("core.db");
-    let running = spawn(&[
+    let mut running = spawn(&[
         ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
         ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
         ("JMODGUARD_HEALTH_BIND", "127.0.0.1:0"),
     ]);
-    let log = wait_log(&running, "database ready");
+    let log = running.wait_log("database ready", Duration::from_secs(20));
     assert!(!log.contains("requires launcher revision"));
-    let started = Instant::now();
-    while !lease_present(&db_path) {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "standalone bot did not claim the writer lease\n{log}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let log = running.wait_log("active-bot lease held", Duration::from_secs(10));
+    assert!(
+        read_lease(&db_path).expect("the claimed lease row must be readable"),
+        "standalone bot did not claim the writer lease\n{log}"
+    );
+    drop(running);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -344,7 +347,7 @@ fn guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart
         ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
         ("JMODGUARD_LAUNCHER_REVISION", "7"),
     ]);
-    let log = wait_log(&running, "bot held without the writer lease");
+    let log = running.wait_log("bot held without the writer lease", Duration::from_secs(20));
     assert!(
         log.contains("unsupported guild-store schema")
             && log.contains(store_id.as_str())
@@ -352,10 +355,18 @@ fn guild_store_ahead_of_the_build_is_held_once_not_exited_for_a_launcher_restart
             && log.contains(&format!("expects {SCHEMA_VERSION};")),
         "{log}"
     );
-    let addr = health_addr(&wait_log(&running, "health listener"));
+    let addr = health_addr(running.wait_log("health listener", Duration::from_secs(20)));
     assert!(get(&addr, "/health").starts_with("HTTP/1.1 200"));
     assert!(get(&addr, "/ready").starts_with("HTTP/1.1 503"));
-    std::thread::sleep(Duration::from_millis(500));
+    // A held child keeps its output open and never announces shutdown. Observe
+    // the entire original hold interval before checking its PID and durable state.
+    assert_eq!(
+        running.read_until(Duration::from_millis(500), |log| log
+            .contains("bot process stopped")),
+        Err(RecvTimeoutError::Timeout),
+        "held child stopped early\n{}",
+        running.log
+    );
     assert!(
         running.child.try_wait().unwrap().is_none(),
         "a refused store must hold the child, not exit for a launcher restart"
