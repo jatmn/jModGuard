@@ -114,7 +114,8 @@ fn automod_delete_template_fits_discord_limit() {
             "coverage".into(),
             "last observed; observation gap or restart".into(),
         ),
-        ("time".into(), chrono::Utc::now().to_rfc3339()),
+        // Full nanosecond precision is the longest RFC 3339 form `to_rfc3339` emits.
+        ("time".into(), "2026-09-21T00:00:00.123456789+00:00".into()),
     ]);
     let rendered = render_log_template("automod_delete", template, &mut vars);
     assert!(rendered.encode_utf16().count() <= 2000);
@@ -1049,7 +1050,7 @@ fn unhooked_bulk_chunk_keeps_gateway_pending_in_transcript_without_individual_ro
 #[tokio::test]
 async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let f = Fixture::new();
     db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
@@ -1086,16 +1087,14 @@ async fn saturated_report_slots_still_log_reconciled_automod_delete() {
         None,
         false,
     );
-    // On paused time each poll waits until the spawned reconcile is idle.
-    tokio::time::pause();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while sink.messages.lock().unwrap().len() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "spawned reconcile did not log under report-slot saturation"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Each send signals the sink, so wait for the spawned reconcile's message.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sink.messages.lock().unwrap().len() < 2 {
+            sink.sent.notified().await;
+        }
+    })
+    .await
+    .expect("spawned reconcile did not log under report-slot saturation");
     let bodies = sink_bodies(sink.as_ref());
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(
@@ -1562,6 +1561,7 @@ async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
             .unwrap();
         if blocked {
             f.app.invalidate_configs();
+            // Remembered at process start; the block lasts the full target TTL.
             f.app
                 .remembered_discord_targets
                 .remember_permanent_for_test(
@@ -1569,7 +1569,7 @@ async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
                         guild: 789,
                         channel: 903,
                     },
-                    std::time::Instant::now(),
+                    f.app.start,
                 );
         } else {
             set_log_filter(
@@ -1693,8 +1693,7 @@ async fn delivered_bulk_suppresses_the_rest_failure_replay() {
 #[tokio::test]
 async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
     use crate::automod_delete_marks::{UnconfirmedMarkRemoval, set_bulk_reserve_gap_hook};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
 
     let f = Fixture::new();
     db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
@@ -1706,36 +1705,27 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
         .automod_delete_marks
         .prepare_delete(789, 456, 123, "badword", "Bad words", "")
         .attempt;
-    let go = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(AtomicBool::new(false));
+    let (go, go_thread) = mpsc::channel::<()>();
+    let (probe_done, wait_for_probe) = mpsc::channel::<()>();
     let app = Arc::clone(&f.app);
-    let go_thread = Arc::clone(&go);
-    let entered_thread = Arc::clone(&entered);
     let racer = std::thread::spawn(move || {
-        let start = Instant::now();
-        while !go_thread.load(Ordering::Acquire) {
-            if start.elapsed() > Duration::from_secs(2) {
-                return None;
-            }
-            std::thread::yield_now();
-        }
-        entered_thread.store(true, Ordering::Release);
-        Some(
-            app.automod_delete_marks
-                .remove_unconfirmed(789, 456, 123, attempt),
-        )
+        // Clearing an unused hook drops `go`, so this cannot wait forever.
+        go_thread.recv().ok()?;
+        let marks = &app.automod_delete_marks;
+        // Probe while the reservation hook is waiting and before removal can take the mutex.
+        let lock_was_held = marks.inner.try_lock().is_none();
+        probe_done.send(()).ok()?;
+        Some((
+            lock_was_held,
+            marks.remove_unconfirmed(789, 456, 123, attempt),
+        ))
     });
     set_bulk_reserve_gap_hook(Some(Box::new(move || {
-        go.store(true, Ordering::Release);
-        let start = Instant::now();
-        while !entered.load(Ordering::Acquire) {
-            if start.elapsed() > Duration::from_secs(2) {
-                panic!("concurrent REST replay did not reach the reservation lock");
-            }
-            std::thread::yield_now();
-        }
-        // Hold the observation lock so a split lock lets REST replay first.
-        std::thread::sleep(Duration::from_millis(150));
+        go.send(())
+            .expect("racer thread waits for the reservation gap");
+        wait_for_probe
+            .recv()
+            .expect("racer thread did not probe the reservation lock");
     })));
     let mut retained = sample_retained("bulk fallback body");
     retained.continuous = false;
@@ -1747,10 +1737,15 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
         Some(&retained),
         true,
     );
-    let removal = racer
+    set_bulk_reserve_gap_hook(None);
+    let (lock_was_held, removal) = racer
         .join()
         .expect("racer thread")
         .expect("reservation hook ran");
+    assert!(
+        lock_was_held,
+        "observation lock must stay held until the bulk reservation"
+    );
     assert!(
         placement.reserved_pending,
         "pending observation must reserve coverage before the lock is released"
@@ -1936,9 +1931,12 @@ async fn ambiguous_bulk_log_survives_ttl_without_a_second_report() {
             .finish_bulk_delivery(789, 456, &[123], BulkDeliveryOutcome::Ambiguous)
             .is_empty()
     );
+    // The paused clock starts at the settled delivery; prune past its TTL.
+    tokio::time::pause();
+    let settled = tokio::time::Instant::now().into_std();
     f.app
         .automod_delete_marks
-        .prune_at(std::time::Instant::now() + std::time::Duration::from_secs(10 * 60 + 5));
+        .prune_at(settled + std::time::Duration::from_secs(10 * 60 + 5));
     assert!(f.app.automod_delete_marks.bulk_log_contains(789, 456, 123));
     let removal = f
         .app
@@ -3066,8 +3064,23 @@ async fn queued_bulk_fallback_rechecks_configuration() {
     }
 }
 
+/// Snapshot expiry for queued-delivery tests. Admission checks it against the
+/// real clock, so it stays far in the future; the injected settlement clock
+/// reaches it while the report waits for a delivery slot.
+const QUEUED_SNAPSHOT_EXPIRY_MS: i64 = 4_102_444_800_000;
+
+fn queued_expiry_clock(
+    clock: &std::sync::atomic::AtomicI64,
+) -> impl FnOnce() -> chrono::DateTime<chrono::Utc> + '_ {
+    || {
+        chrono::DateTime::from_timestamp_millis(clock.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap()
+    }
+}
+
 #[tokio::test]
 async fn queued_individual_delete_drops_expired_snapshot() {
+    use std::sync::atomic::{AtomicI64, Ordering};
     for automod in [false, true] {
         let f = Fixture::new();
         db::upsert_log_channel(&f.app.db, 789, "message_delete", 902)
@@ -3075,12 +3088,13 @@ async fn queued_individual_delete_drops_expired_snapshot() {
             .unwrap();
         f.app.invalidate_configs();
         let mut retained = sample_retained("expired-snapshot-secret");
-        retained.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
+        retained.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS;
+        let expiry_clock = AtomicI64::new(QUEUED_SNAPSHOT_EXPIRY_MS - 1);
         let sink = Sink::default();
         let held = f.app.log_delivery_slots.try_acquire_many(4).unwrap();
         let send = async {
             if automod {
-                emit_reconciled_automod_delete(
+                emit_reconciled_automod_delete_with(
                     &f.app,
                     &sink,
                     789,
@@ -3091,16 +3105,19 @@ async fn queued_individual_delete_drops_expired_snapshot() {
                     "",
                     Some(&retained),
                     false,
+                    Admission::Immediate,
+                    queued_expiry_clock(&expiry_clock),
                 )
                 .await;
             } else {
-                emit_plain_message_delete(
+                emit_plain_message_delete_with_clock(
                     &f.app,
                     &sink,
                     GuildId::new(789),
                     ChannelId::new(456),
                     MessageId::new(123),
                     Some(&retained),
+                    queued_expiry_clock(&expiry_clock),
                 )
                 .await;
             }
@@ -3116,8 +3133,9 @@ async fn queued_individual_delete_drops_expired_snapshot() {
                 assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
             }
         }
-        assert!(retained.expires_at_ms > chrono::Utc::now().timestamp_millis());
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        assert!(retained.expires_at_ms > expiry_clock.load(Ordering::SeqCst));
+        // The snapshot expires while the delete waits for a delivery slot.
+        expiry_clock.store(retained.expires_at_ms, Ordering::SeqCst);
         drop(held);
         send.await;
         let bodies = sink_bodies(&sink);
@@ -3130,6 +3148,7 @@ async fn queued_individual_delete_drops_expired_snapshot() {
 
 #[tokio::test]
 async fn queued_prebuilt_report_drops_expired_fields() {
+    use std::sync::atomic::{AtomicI64, Ordering};
     for reserved in [false, true] {
         for edit in [false, true] {
             let f = Fixture::new();
@@ -3143,7 +3162,8 @@ async fn queued_prebuilt_report_drops_expired_fields() {
                 .unwrap();
             f.app.invalidate_configs();
             let mut retained = sample_retained("expired-snapshot-secret");
-            retained.expires_at_ms = chrono::Utc::now().timestamp_millis() + 1_500;
+            retained.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS;
+            let expiry_clock = AtomicI64::new(QUEUED_SNAPSHOT_EXPIRY_MS - 1);
             retained.fields.attachments = Some(vec![db::guild_data::SnapshotAttachment {
                 description: None,
                 id: 1,
@@ -3165,7 +3185,8 @@ async fn queued_prebuilt_report_drops_expired_fields() {
             );
             if edit {
                 report.event = "message_edit";
-                let after = sample_retained("still-valid-edit");
+                let mut after = sample_retained("still-valid-edit");
+                after.expires_at_ms = QUEUED_SNAPSHOT_EXPIRY_MS + 86_400_000;
                 apply_retained_edit(&mut report, Some(&retained), Some(&after));
             } else {
                 apply_retained_delete(&mut report, Some(&retained));
@@ -3173,7 +3194,13 @@ async fn queued_prebuilt_report_drops_expired_fields() {
             let sink = Sink::default();
             let held = f.app.log_delivery_slots.try_acquire_many(4).unwrap();
             let reservation = reserved.then(|| reserve_log_delivery(&f.app).unwrap());
-            let send = emit_message_report(&f.app, &sink, report, reservation);
+            let send = emit_message_report_with_clock(
+                &f.app,
+                &sink,
+                report,
+                reservation,
+                queued_expiry_clock(&expiry_clock),
+            );
             tokio::pin!(send);
             // Poll the actual dispatcher continuation, including a pre-reserved waiter.
             use std::future::Future;
@@ -3181,8 +3208,9 @@ async fn queued_prebuilt_report_drops_expired_fields() {
                 std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx))).await;
             assert!(first.is_pending());
             assert_eq!(f.app.log_delivery_waiters.available_permits(), 127);
-            assert!(retained.expires_at_ms > chrono::Utc::now().timestamp_millis());
-            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            assert!(retained.expires_at_ms > expiry_clock.load(Ordering::SeqCst));
+            // The fields expire while the report waits for a delivery slot.
+            expiry_clock.store(retained.expires_at_ms, Ordering::SeqCst);
             drop(held);
             assert_eq!(send.await, Delivery::Sent);
             let bodies = sink_bodies(&sink);

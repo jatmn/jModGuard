@@ -468,7 +468,10 @@ pub(crate) fn settlement_retained(row: Option<MessageSnapshot>) -> Option<Messag
     settlement_retained_at(row, now_ms())
 }
 
-fn settlement_retained_at(row: Option<MessageSnapshot>, wall: i64) -> Option<MessageSnapshot> {
+pub(crate) fn settlement_retained_at(
+    row: Option<MessageSnapshot>,
+    wall: i64,
+) -> Option<MessageSnapshot> {
     row.filter(|snapshot| snapshot_still_valid(snapshot, wall))
 }
 
@@ -2141,26 +2144,22 @@ impl AutomodDeleteMarkAccess {
 }
 
 #[cfg(test)]
-type BulkReserveGapHook = Box<dyn Fn() + Send>;
+type BulkReserveGapHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
-fn bulk_reserve_gap_slot() -> &'static parking_lot::Mutex<Option<BulkReserveGapHook>> {
-    use std::sync::OnceLock;
-    static HOOK: OnceLock<parking_lot::Mutex<Option<BulkReserveGapHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| parking_lot::Mutex::new(None))
+thread_local! {
+    static BULK_RESERVE_GAP_HOOK: std::cell::Cell<Option<BulkReserveGapHook>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test hook invoked after observation and before bulk reservation, while the
-/// marks mutex is still held. The closure runs outside this hook mutex.
+/// Install a one-shot hook between observation and bulk reservation on this thread.
 #[cfg(test)]
 pub(crate) fn set_bulk_reserve_gap_hook(hook: Option<BulkReserveGapHook>) {
-    *bulk_reserve_gap_slot().lock() = hook;
+    BULK_RESERVE_GAP_HOOK.set(hook);
 }
 
 #[cfg(test)]
 fn run_bulk_reserve_gap_hook() {
-    let hook = bulk_reserve_gap_slot().lock().take();
-    if let Some(hook) = hook {
+    if let Some(hook) = BULK_RESERVE_GAP_HOOK.take() {
         hook();
     }
 }

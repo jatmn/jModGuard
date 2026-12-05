@@ -51,12 +51,34 @@ impl Handler {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static MEMBER_SYNC_FIXTURE_NOW_MS: i64;
+}
+
+/// Runs `future` with a fixed wall clock for member-sync rate-limit deadlines.
+#[cfg(test)]
+pub(crate) async fn with_member_sync_fixture_now<F>(now_ms: i64, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    MEMBER_SYNC_FIXTURE_NOW_MS.scope(now_ms, future).await
+}
+
+fn member_sync_now_ms() -> i64 {
+    #[cfg(test)]
+    if let Ok(now) = MEMBER_SYNC_FIXTURE_NOW_MS.try_with(|now| *now) {
+        return now;
+    }
+    chrono::Utc::now().timestamp_millis()
+}
+
 pub(crate) fn observe_member_sync_rate_limit_wait(app: &Arc<BotState>, wait: RateLimitWait) {
     let _logged = note_rate_limit_wait(app, &wait, Instant::now());
     if !member_sync_rate_limit_route(wait.global, &redact_rate_limit_path(&wait.path)) {
         return;
     }
-    let deadline = member_sync_deadline_ms(chrono::Utc::now().timestamp_millis(), wait.timeout);
+    let deadline = member_sync_deadline_ms(member_sync_now_ms(), wait.timeout);
     app.arm_member_sync_rate_limit(deadline);
     app.ensure_member_sync_rate_limit_persist_task();
 }

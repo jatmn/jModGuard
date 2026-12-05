@@ -394,7 +394,9 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
     db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    // The store compares retention with its real write clock, so this fixture
+    // message is created in the future and stays unexpired for the whole test.
+    let now = 4_102_444_800_000;
     let observation = SnapshotObservation {
         channel_id: 456,
         message_id: 123,
@@ -2148,6 +2150,9 @@ fn invalid_delivery_budgets_fail_before_building_runtime_state() {
     }
 }
 
+/// Fixed observation and audit entry time for member audit fixtures.
+const AUDIT_FIXTURE_MS: i64 = 1_790_086_832_000;
+
 fn audit_fixture(action: Action, target: u64, observed_ms: i64, reason: Option<&str>) -> AuditLogs {
     let id = (((observed_ms as u64 - 1_420_070_400_000) << 22) | action.num() as u64).to_string();
     serde_json::from_value(serde_json::json!({
@@ -2593,6 +2598,8 @@ struct AuditSink {
     calls: std::sync::atomic::AtomicUsize,
     missing_first: bool,
     stalled: bool,
+    /// Audit entry time; `None` matches reports that take the current time.
+    audit_ms: Option<i64>,
 }
 #[serenity::async_trait]
 impl LogDelivery for AuditSink {
@@ -2607,12 +2614,10 @@ impl LogDelivery for AuditSink {
         if self.stalled {
             std::future::pending::<()>().await;
         }
-        let mut logs = audit_fixture(
-            action,
-            123,
-            chrono::Utc::now().timestamp_millis(),
-            Some("spam"),
-        );
+        let audit_ms = self
+            .audit_ms
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let mut logs = audit_fixture(action, 123, audit_ms, Some("spam"));
         // Distinct calls in this fixture represent distinct mocked actions.
         // Repeated audit responses are modeled explicitly by RepeatedAuditSink.
         logs.entries[0].id = serenity::model::id::AuditLogEntryId::new(
@@ -2651,6 +2656,7 @@ async fn member_audit_skips_permanently_ineligible_observations() {
         calls: Default::default(),
         missing_first: false,
         stalled: false,
+        audit_ms: None,
     };
 
     tokio::time::pause();
@@ -2684,6 +2690,7 @@ async fn member_audit_rechecks_eligibility_after_the_retry_delay() {
         calls: Default::default(),
         missing_first: true,
         stalled: false,
+        audit_ms: None,
     };
 
     tokio::time::pause();
@@ -2711,6 +2718,7 @@ async fn member_reports_render_audit_context_and_apply_actor_filters() {
         calls: Default::default(),
         missing_first: false,
         stalled: false,
+        audit_ms: None,
     };
     for event in ["member_ban", "member_unban"] {
         let vars = templates::user_vars(123, "username", "Display");
@@ -3129,12 +3137,12 @@ async fn gateway_ban_reuses_claimed_audit_for_report() {
         calls: Default::default(),
         missing_first: false,
         stalled: false,
+        audit_ms: Some(AUDIT_FIXTURE_MS),
     };
-    let now = chrono::Utc::now().timestamp_millis();
     let observation = f
         .app
         .member_audits
-        .observe_event(789, 123, "member_ban", now)
+        .observe_event(789, 123, "member_ban", AUDIT_FIXTURE_MS)
         .unwrap();
     let context = lookup_member_audit(&f.app, &sink, GuildId::new(789), &observation)
         .await
@@ -3172,16 +3180,12 @@ async fn ban_report_returns_late_audit_for_its_stored_row() {
         calls: Default::default(),
         missing_first: false,
         stalled: false,
+        audit_ms: Some(AUDIT_FIXTURE_MS),
     };
     let observation = f
         .app
         .member_audits
-        .observe_event(
-            789,
-            123,
-            "member_ban",
-            chrono::Utc::now().timestamp_millis(),
-        )
+        .observe_event(789, 123, "member_ban", AUDIT_FIXTURE_MS)
         .unwrap();
     let (delivery, audit) = emit_to_observed_with_audit(
         &f.app,
@@ -3243,6 +3247,7 @@ async fn stalled_audit_still_delivers_fallback_within_report_budget() {
         calls: Default::default(),
         missing_first: false,
         stalled: true,
+        audit_ms: None,
     };
     assert_eq!(
         emit_to(
@@ -3377,8 +3382,9 @@ async fn late_audit_is_retried_but_disabled_reports_do_not_lookup() {
         calls: Default::default(),
         missing_first: true,
         stalled: false,
+        audit_ms: Some(AUDIT_FIXTURE_MS),
     };
-    let now = chrono::Utc::now();
+    let now = chrono::DateTime::from_timestamp_millis(AUDIT_FIXTURE_MS).unwrap();
     let mut vars = templates::user_vars(123, "username", "Display");
     // The disabled predecessor is a distinct observation, outside the new
     // action's audit-time ambiguity window.
@@ -3527,7 +3533,7 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
                     .unwrap();
             }
             let action = member_audit_action(event).unwrap();
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = AUDIT_FIXTURE_MS;
             let old = audit_fixture(action, 123, now - 4_000, Some("previous action"));
             let old_again = audit_fixture(action, 123, now - 4_000, Some("previous action"));
             let mut current = audit_fixture(action, 123, now, Some("current action"));
@@ -3540,7 +3546,14 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
                 fail_first_send: previous == Delivery::Failed,
                 sends: Default::default(),
             };
-            let vars = templates::user_vars(123, "username", "Display");
+            let mut vars = templates::user_vars(123, "username", "Display");
+            // Both actions are observed at the fixture time of the current entry.
+            vars.insert(
+                "time".into(),
+                chrono::DateTime::from_timestamp_millis(now)
+                    .unwrap()
+                    .to_rfc3339(),
+            );
             // Preload config on real time, then advance audit retry waits on paused time.
             f.app.configs.get(&f.app.db, 789).await.unwrap();
             tokio::time::pause();
@@ -3563,7 +3576,7 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
 fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     let claims = MemberAuditClaims::default();
     let action = member_audit_action("member_ban").unwrap();
-    let observed = chrono::Utc::now().timestamp_millis();
+    let observed = AUDIT_FIXTURE_MS;
     let logs = audit_fixture(action, 123, observed, None);
     let first = claims.observe(1, action, 123, observed);
     assert!(claims.claim(&first, &logs).is_some());
@@ -3572,8 +3585,10 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     assert!(claims.claim(&other_guild, &logs).is_some());
     {
         let mut state = claims.inner.lock();
+        // Fill the table with receipts as live as the ones just claimed.
+        let live = *state.claimed.values().next().unwrap();
         for id in 0..MEMBER_AUDIT_LIMIT as u64 - 2 {
-            state.claimed.insert((3, id), Instant::now());
+            state.claimed.insert((3, id), live);
         }
         assert_eq!(state.claimed.len(), MEMBER_AUDIT_LIMIT);
     }
@@ -3582,7 +3597,7 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     assert!(claims.claim(&full, &logs).is_none());
     assert!(claims.claim(&first, &logs).is_none());
     for at in claims.inner.lock().claimed.values_mut() {
-        *at = Instant::now() - MEMBER_AUDIT_KEEP;
+        *at -= MEMBER_AUDIT_KEEP;
     }
     assert!(claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_some());
@@ -3662,7 +3677,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
                     .await
                     .unwrap();
             }
-            let now = chrono::Utc::now();
+            let now = chrono::DateTime::from_timestamp_millis(AUDIT_FIXTURE_MS).unwrap();
             let prior = now - chrono::Duration::seconds(6);
             let mut vars = templates::user_vars(123, "username", "Display");
             vars.insert("time".into(), prior.to_rfc3339());
@@ -3747,7 +3762,7 @@ fn unresolved_observations_fence_old_handlers_and_overlapping_audit_windows() {
     for event in ["member_ban", "member_unban"] {
         let claims = MemberAuditClaims::default();
         let action = member_audit_action(event).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = AUDIT_FIXTURE_MS;
         let previous = claims.observe(1, action, 123, now - 6_000);
         let current = claims.observe(1, action, 123, now);
         let old_logs = audit_fixture(action, 123, now - 6_000, None);
@@ -3791,7 +3806,7 @@ fn unresolved_observations_fence_old_handlers_and_overlapping_audit_windows() {
 fn untracked_observation_temporarily_disables_attribution_without_evicting_uncertainty() {
     let claims = MemberAuditClaims::default();
     let action = member_audit_action("member_ban").unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = AUDIT_FIXTURE_MS;
     let first = claims.observe(1, action, 1, now);
     for target in 2..=MEMBER_AUDIT_LIMIT as u64 {
         claims.observe(1, action, target, now);
@@ -3803,10 +3818,14 @@ fn untracked_observation_temporarily_disables_attribution_without_evicting_uncer
     assert_eq!(claims.inner.lock().subjects.len(), MEMBER_AUDIT_LIMIT);
     {
         let mut state = claims.inner.lock();
+        // Age the recorded observations and the saturation window past their keep.
         for subject in state.subjects.values_mut() {
-            subject.at = Instant::now() - MEMBER_AUDIT_KEEP;
+            subject.at -= MEMBER_AUDIT_KEEP;
         }
-        state.saturated_until = Some(Instant::now() - Duration::from_secs(1));
+        let saturated_until = state
+            .saturated_until
+            .expect("the untracked observation saturates attribution");
+        state.saturated_until = Some(saturated_until - MEMBER_AUDIT_KEEP - Duration::from_secs(1));
     }
     assert!(claims.claim(&first, &logs).is_none());
     let fresh = claims.observe(1, action, 1, now);
@@ -4373,7 +4392,7 @@ async fn discord_bulk_attachment_forbidden_proxy() -> (
 #[tokio::test]
 async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let f = Fixture::with_timeout(30);
     let mut transcript = BulkTranscript::new(200);
     for id in 1..=200 {
@@ -4395,7 +4414,7 @@ async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
         .app
         .remembered_discord_targets
         .capture_recovery_epoch(rest_target);
-    let started = Instant::now();
+    // The 30 second budget starts with the bot state; setup takes far less.
     let fallback = deliver_bulk_text_fallback_parts(
         &f.app,
         &http,
@@ -4405,7 +4424,7 @@ async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
         &display,
         &transcript,
         Duration::from_secs(30),
-        started,
+        f.app.start,
         recovery,
         None,
     )
@@ -5727,6 +5746,8 @@ async fn conditional_transient_5xx_and_429_are_not_remembered() {
         channel: 456,
     };
     let f = Fixture::new();
+    // A target remembered during this test would still be blocked at process start.
+    let probe = f.app.start;
     db::upsert_log_channel(&f.app.db, 789, "automod", 456)
         .await
         .unwrap();
@@ -5755,11 +5776,7 @@ async fn conditional_transient_5xx_and_429_are_not_remembered() {
         .await,
         Delivery::Failed
     );
-    assert!(
-        !f.app
-            .remembered_discord_targets
-            .blocked(target, std::time::Instant::now())
-    );
+    assert!(!f.app.remembered_discord_targets.blocked(target, probe));
     assert_eq!(
         emit_to_if_after_rate_limit(
             &f.app,
@@ -5803,13 +5820,12 @@ async fn conditional_transient_5xx_and_429_are_not_remembered() {
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(
-        !f.app
-            .remembered_discord_targets
-            .blocked(target, std::time::Instant::now())
-    );
+    assert!(!f.app.remembered_discord_targets.blocked(target, probe));
     server.abort();
 }
+
+/// Wall clock for member-sync deadlines armed by a global 429.
+const MEMBER_SYNC_FIXTURE_MS: i64 = 1_790_086_832_000;
 
 async fn wait_member_sync_rate_limit_persisted(app: &BotState, timeout: Duration) {
     use std::sync::atomic::Ordering;
@@ -5915,25 +5931,27 @@ async fn global_429_notifies_member_sync_and_retries_when_current() {
     ])
     .await;
     let log = CapturedLog::default();
-    let before = chrono::Utc::now().timestamp_millis();
-    let delivery = emit_to_if_after_rate_limit(
-        &f.app,
-        &http,
-        GuildId::new(789),
-        "automod",
-        BTreeMap::new(),
-        || true,
+    let delivery = crate::handlers::with_member_sync_fixture_now(
+        MEMBER_SYNC_FIXTURE_MS,
+        emit_to_if_after_rate_limit(
+            &f.app,
+            &http,
+            GuildId::new(789),
+            "automod",
+            BTreeMap::new(),
+            || true,
+        ),
     )
     .with_subscriber(log.dispatch())
     .await;
-    let after = chrono::Utc::now().timestamp_millis();
     assert_eq!(delivery, Delivery::Sent);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let stored = f
         .app
         .member_sync_rate_limit_until_ms
         .load(Ordering::Relaxed);
-    assert!(stored >= before && stored <= after + 1);
+    // Retry-After 0 arms member sync at the wall time of the 429.
+    assert_eq!(stored, MEMBER_SYNC_FIXTURE_MS);
     wait_member_sync_rate_limit_persisted(&f.app, Duration::from_secs(5)).await;
     assert_eq!(member_sync_pacing_deadline(&f.app, 42).await, Some(stored));
     let text = log.text();
@@ -5971,20 +5989,21 @@ async fn global_429_notifies_member_sync_and_drops_the_retry_when_stale() {
     let commit_flag = Arc::clone(&superseded);
     let hook: Arc<dyn Fn() + Send + Sync> =
         Arc::new(move || hook_flag.store(true, Ordering::SeqCst));
-    let before = chrono::Utc::now().timestamp_millis();
-    let delivery = crate::discord::with_rate_limit_wait_hook(hook, async {
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            move || !commit_flag.load(Ordering::SeqCst),
-        )
-        .await
-    })
+    let delivery = crate::discord::with_rate_limit_wait_hook(
+        hook,
+        crate::handlers::with_member_sync_fixture_now(MEMBER_SYNC_FIXTURE_MS, async {
+            emit_to_if_after_rate_limit(
+                &f.app,
+                &http,
+                GuildId::new(789),
+                "automod",
+                BTreeMap::new(),
+                move || !commit_flag.load(Ordering::SeqCst),
+            )
+            .await
+        }),
+    )
     .await;
-    let after = chrono::Utc::now().timestamp_millis();
     assert_eq!(delivery, Delivery::Dropped);
     assert!(superseded.load(Ordering::SeqCst));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -5992,7 +6011,7 @@ async fn global_429_notifies_member_sync_and_drops_the_retry_when_stale() {
         .app
         .member_sync_rate_limit_until_ms
         .load(Ordering::Relaxed);
-    assert!(stored >= before && stored <= after + 1);
+    assert_eq!(stored, MEMBER_SYNC_FIXTURE_MS);
     wait_member_sync_rate_limit_persisted(&f.app, Duration::from_secs(5)).await;
     assert_eq!(member_sync_pacing_deadline(&f.app, 42).await, Some(stored));
     server.abort();
@@ -6116,23 +6135,24 @@ async fn global_429_virtual_wait_blocks_an_earlier_member_sync_claim() {
     .await;
     tokio::time::pause();
     let member_sync_hook = crate::discord::member_sync_global_rate_limit_hook(Arc::clone(&f.app));
-    let before = chrono::Utc::now().timestamp_millis();
     let started = tokio::time::Instant::now();
     assert!(
-        crate::discord::send_discord_log_after_rate_limit(
-            &http,
-            ChannelId::new(456),
-            CreateMessage::new().content("notice"),
-            None,
-            &|| true,
-            &member_sync_hook,
-            None,
+        crate::handlers::with_member_sync_fixture_now(
+            MEMBER_SYNC_FIXTURE_MS,
+            crate::discord::send_discord_log_after_rate_limit(
+                &http,
+                ChannelId::new(456),
+                CreateMessage::new().content("notice"),
+                None,
+                &|| true,
+                &member_sync_hook,
+                None,
+            ),
         )
         .await
         .unwrap()
     );
     let elapsed = started.elapsed();
-    let after = chrono::Utc::now().timestamp_millis();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(
         elapsed >= Duration::from_secs(40) && elapsed < Duration::from_secs(41),
@@ -6142,7 +6162,8 @@ async fn global_429_virtual_wait_blocks_an_earlier_member_sync_claim() {
         .app
         .member_sync_rate_limit_until_ms
         .load(Ordering::Relaxed);
-    assert!(deadline >= before + 30_000 && deadline <= after + 30_000);
+    // The longer Retry-After wins; the fixture wall clock stays at the 429 time.
+    assert_eq!(deadline, MEMBER_SYNC_FIXTURE_MS + 30_000);
     wait_member_sync_rate_limit_persisted(&f.app, Duration::from_secs(5)).await;
     assert!(
         crate::db::claim_member_sync_request(
@@ -6255,7 +6276,6 @@ async fn global_429_slow_pacing_write_does_not_spend_the_log_deadline() {
         },
     ])
     .await;
-    let started = tokio::time::Instant::now();
     let delivery = emit_to_if_after_rate_limit(
         &f.app,
         &http,
@@ -6265,12 +6285,22 @@ async fn global_429_slow_pacing_write_does_not_spend_the_log_deadline() {
         || true,
     )
     .await;
-    let elapsed = started.elapsed();
     assert_eq!(delivery, Delivery::Sent);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // The writer lock is still held, so the pacing write cannot have committed.
+    // Sending inside the 1s log deadline proves delivery did not wait for it;
+    // the background task still owns the pending write.
+    assert_ne!(
+        f.app.member_sync_rate_limit_epoch.load(Ordering::Acquire),
+        f.app
+            .member_sync_rate_limit_persisted_epoch
+            .load(Ordering::Acquire),
+        "log delivery waited on the pacing write"
+    );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "log delivery waited on the pacing write: {elapsed:?}"
+        f.app
+            .member_sync_rate_limit_persist_running
+            .load(Ordering::SeqCst)
     );
     let stored = f
         .app
