@@ -11129,9 +11129,25 @@ async fn older_writer_boot_receipt_does_not_block_api_startup() {
     };
     assert_eq!(service.boot_receipts.attempt, 1);
     assert_eq!(at, receipt_time + Duration::from_secs(1));
-    assert!(service.boot_receipts.waiting());
+    let before = peer
+        .diagnostic_requests
+        .load(std::sync::atomic::Ordering::Relaxed);
+    service.boot_receipts.fixed_now = Some(at - Duration::from_nanos(1));
+    service.tick_control().await.unwrap();
+    assert_eq!(
+        peer.diagnostic_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before,
+        "the scheduled Clear must stay deferred before its deadline"
+    );
     service.boot_receipts.fixed_now = Some(at);
-    assert!(!service.boot_receipts.waiting());
+    service.tick_control().await.unwrap();
+    assert_eq!(
+        peer.diagnostic_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        before + 1,
+        "the ready child must retry exactly one scheduled Clear at its deadline"
+    );
     // A later managed child must also report readiness when Clear is retried first.
     service.stop_application().await.unwrap();
     service
