@@ -1314,10 +1314,33 @@ impl OAuthClient {
         self.http = http;
     }
 
+    pub(super) fn prune_cooldowns(&self) {
+        let mut gate = self
+            .guild_list
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = gate.now();
+        gate.cooldowns
+            .retain(|_, cooldown| match cooldown.deadline() {
+                Cooldown::RestOfProcess | Cooldown::AwaitingBody => true,
+                Cooldown::Until(until) => until > now,
+            });
+        if gate.cooldowns.capacity() > gate.cooldowns.len().saturating_mul(4).max(32) {
+            gate.cooldowns.shrink_to_fit();
+        }
+        let now_ms = gate.now_ms();
+        gate.deadlines_ms.retain(|_, millis| *millis > now_ms);
+        if gate.deadlines_ms.capacity() > gate.deadlines_ms.len().saturating_mul(4).max(32) {
+            gate.deadlines_ms.shrink_to_fit();
+        }
+    }
+
     pub fn from_config(cfg: &crate::config::ApiProcessConfig) -> Result<Self> {
         let http = http_client_builder()
             .user_agent("jModGuard (Discord dashboard)")
             .timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .context("failed to build OAuth HTTP client")?;
         Ok(Self {

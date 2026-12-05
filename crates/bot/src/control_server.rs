@@ -81,6 +81,9 @@ fn evict_results(guard: &mut HashMap<String, StoredReply>, now: Instant) {
         };
         guard.remove(&key);
     }
+    if guard.capacity() > guard.len().saturating_mul(4).max(64) {
+        guard.shrink_to_fit();
+    }
 }
 
 fn evict_and_insert(
@@ -391,6 +394,7 @@ fn accept_loop(
         let results = Arc::clone(&results);
         if std::thread::Builder::new()
             .name("writer-link-conn".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 handle(stream, &key, &tx, &nonces, &activation, &results);
                 inflight_conn.fetch_sub(1, Ordering::Relaxed);

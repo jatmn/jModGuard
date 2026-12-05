@@ -201,8 +201,24 @@ async fn auth_failure_exit_code(
     Some(code)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn bot_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(bot_worker_threads())
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()
+        .context("failed to start bot async runtime")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cfg = BotProcessConfig::load()?;
     let offline_cache =
         std::env::var("JMODGUARD_PROCESS_PROBE").ok().as_deref() == Some("bot-cache");
@@ -696,6 +712,8 @@ async fn main() -> Result<()> {
                 app.image_spam.prune();
                 app.prune_recent_messages();
                 app.text_spam.prune();
+                app.cooldowns.prune();
+                app.prune_ephemeral_caches();
             }
         });
     }
@@ -806,7 +824,9 @@ fn bot_cache_settings() -> CacheSettings {
     cache_settings.max_messages = 0; // no general message history in RAM or SQL
     cache_settings.cache_guilds = true;
     cache_settings.cache_channels = true;
-    cache_settings.cache_users = true;
+    // Guild members already embed their `User` and are evicted on member/guild
+    // departure. Serenity's global `cache.users` duplicates them and never evicts.
+    cache_settings.cache_users = false;
     cache_settings
 }
 
@@ -814,7 +834,12 @@ fn bot_cache_settings() -> CacheSettings {
 mod tests {
     #[test]
     fn bot_client_disables_general_message_caching() {
-        assert_eq!(super::bot_cache_settings().max_messages, 0);
+        let settings = super::bot_cache_settings();
+        assert_eq!(settings.max_messages, 0);
+        assert!(
+            !settings.cache_users,
+            "Serenity's global user cache duplicates guild members and never evicts"
+        );
     }
 
     #[test]

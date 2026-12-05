@@ -912,9 +912,26 @@ pub(crate) enum ControlMemberFetch {
 type MemberLookup =
     dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = ControlMemberFetch> + Send>> + Send + Sync;
 
-#[derive(Default)]
+/// Per-`(guild, user, command)` command cooldown admissions.
+///
+/// Each entry records the admission timestamp and the longest cooldown interval
+/// enforced for that active admission. Periodic pruning removes entries once
+/// their stored cooldown window has elapsed so expired admissions do not
+/// accumulate in RAM: lowering a cooldown applies immediately on the next
+/// admission check, while raising a cooldown applies to still-active (unpruned)
+/// admissions — extending the stored prune window when a check returns
+/// `CoolingDown` under the longer interval — and to all subsequent admissions
+/// (already-expired pruned admissions are not retroactively re-blocked).
 pub struct CommandCooldowns {
-    admitted: DashMap<(u64, u64, String), Instant>,
+    admitted: DashMap<(u64, u64, String), (Instant, Duration)>,
+}
+
+impl Default for CommandCooldowns {
+    fn default() -> Self {
+        Self {
+            admitted: DashMap::with_shard_amount(8),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -930,15 +947,39 @@ impl CommandCooldowns {
         now: Instant,
         interval: Duration,
     ) -> CommandAdmission {
-        if let Some(previous) = self.admitted.get(&key)
-            && now.duration_since(*previous.value()) < interval
-        {
-            return CommandAdmission::CoolingDown;
+        match self.admitted.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let (admitted_at, stored_interval) = entry.get_mut();
+                if now.saturating_duration_since(*admitted_at) < interval {
+                    if interval > *stored_interval {
+                        *stored_interval = interval;
+                    }
+                    return CommandAdmission::CoolingDown;
+                }
+                // Admission precedes execution; command failure does not release it.
+                *admitted_at = now;
+                *stored_interval = interval;
+                CommandAdmission::Allowed
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                // Admission precedes execution; command failure does not release it.
+                entry.insert((now, interval));
+                CommandAdmission::Allowed
+            }
         }
-        // Admission precedes execution; command failure does not release it.
-        // Preserve the existing map read/insert boundaries.
-        self.admitted.insert(key, now);
-        CommandAdmission::Allowed
+    }
+
+    pub fn prune(&self) {
+        self.prune_at(Instant::now());
+    }
+
+    pub(crate) fn prune_at(&self, now: Instant) {
+        self.admitted.retain(|_, (admitted_at, interval)| {
+            now.saturating_duration_since(*admitted_at) < *interval
+        });
+        if self.admitted.capacity() > self.admitted.len().saturating_mul(4).max(64) {
+            self.admitted.shrink_to_fit();
+        }
     }
 }
 
@@ -1053,6 +1094,64 @@ impl BotState {
         self.recent_messages.prune();
     }
 
+    /// Reclaims expired entries and oversized allocations across process-local
+    /// caches that otherwise prune only lazily on their next event.
+    pub fn prune_ephemeral_caches(&self) {
+        let now = Instant::now();
+        {
+            let mut suppressions = self.gateway_case_suppressions.lock();
+            suppressions.prune(now);
+            if suppressions.entries.capacity()
+                > suppressions.entries.len().saturating_mul(4).max(64)
+            {
+                suppressions.entries.shrink_to_fit();
+            }
+            if suppressions.recent_ban_echo.capacity()
+                > suppressions.recent_ban_echo.len().saturating_mul(4).max(64)
+            {
+                suppressions.recent_ban_echo.shrink_to_fit();
+            }
+        }
+        {
+            let mut queue = self.gateway_manual_ban_audit_entries.lock();
+            queue.prune(tokio::time::Instant::now());
+            if queue.entries.capacity() > queue.entries.len().saturating_mul(4).max(64) {
+                queue.entries.shrink_to_fit();
+            }
+        }
+        {
+            let mut links = self.pending_audit_links.lock();
+            links.prune(now);
+            if links.applications.capacity() > links.applications.len().saturating_mul(4).max(64) {
+                links.applications.shrink_to_fit();
+            }
+            if links.audits.capacity() > links.audits.len().saturating_mul(4).max(64) {
+                links.audits.shrink_to_fit();
+            }
+            if links.deferred_links.capacity()
+                > links.deferred_links.len().saturating_mul(4).max(64)
+            {
+                links.deferred_links.shrink_to_fit();
+            }
+        }
+        {
+            let mut logged_at = self.rate_limit_wait_logged_at.lock();
+            logged_at.retain(|_, logged| {
+                now.saturating_duration_since(*logged) < Duration::from_secs(60)
+            });
+            if logged_at.capacity() > logged_at.len().saturating_mul(4).max(64) {
+                logged_at.shrink_to_fit();
+            }
+        }
+        self.spam_gate.prune_now();
+        self.edit_reports.prune();
+        self.member_audits.prune();
+        self.log_snippets.prune();
+        self.member_joins.prune();
+        self.automod_delete_marks.prune_now();
+        self.remembered_discord_targets.prune_now();
+    }
+
     pub fn new(cfg: BotProcessConfig, db: Db) -> Result<Arc<Self>> {
         anyhow::ensure!(
             cfg.log.discord_concurrency > 0
@@ -1086,6 +1185,8 @@ impl BotState {
         }
         read_opts.read_only = true;
         read_opts.migrate = false;
+        // Pure bot reads serve only a few rare queries; keep the pool minimal.
+        read_opts.pool_size = read_opts.pool_size.min(2);
         let reads = Db::open_with(read_opts).context("failed to open the bot read database")?;
         let started_at_ms = chrono::Utc::now().timestamp_millis();
         Ok(Arc::new(Self {
@@ -2934,7 +3035,7 @@ impl Default for ConfigCache {
 impl ConfigCache {
     pub fn new(durable_floor: u64, revision: String) -> Self {
         Self {
-            map: Arc::default(),
+            map: Arc::new(DashMap::with_shard_amount(8)),
             loads: ConfigLoads::default(),
             gateway: Arc::default(),
             version: Arc::new(AtomicU64::new(0)),
@@ -3059,6 +3160,9 @@ impl ConfigCache {
         // Copies share generation changes and keep their own flights.
         self.invalidated.send_replace(());
         self.map.clear();
+        if self.map.capacity() > 64 {
+            self.map.shrink_to_fit();
+        }
     }
 
     fn rebaseline_version(&self, expected: u64, version: u64) {
@@ -3307,6 +3411,105 @@ impl ConfigCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn command_cooldowns_prune_evicts_expired_entries_and_retains_active() {
+        let cooldowns = CommandCooldowns::default();
+        let start = tokio::time::Instant::now().into_std();
+        assert!(
+            cooldowns.admit((1, 10, "ping".into()), start, Duration::from_secs(5))
+                == CommandAdmission::Allowed
+        );
+        assert!(
+            cooldowns.admit((1, 20, "help".into()), start, Duration::from_secs(60))
+                == CommandAdmission::Allowed
+        );
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(4),
+                Duration::from_secs(5),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Raising cooldown on an active (unpruned) entry enforces the new longer
+        // interval and extends its stored prune window so periodic pruning keeps it.
+        assert!(
+            cooldowns.admit(
+                (1, 20, "help".into()),
+                start + Duration::from_secs(70),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Pruning after the original 60s window still retains `help` under its
+        // extended 300s window, while evicting expired `ping`.
+        cooldowns.prune_at(start + Duration::from_secs(75));
+        assert_eq!(cooldowns.admitted.len(), 1);
+        assert!(!cooldowns.admitted.contains_key(&(1, 10, "ping".into())));
+        assert!(cooldowns.admitted.contains_key(&(1, 20, "help".into())));
+        assert!(
+            cooldowns.admit(
+                (1, 20, "help".into()),
+                start + Duration::from_secs(80),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Once an expired entry has been pruned, raising the cooldown applies
+        // starting from the next admission rather than retroactively re-blocking.
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(80),
+                Duration::from_secs(300),
+            ) == CommandAdmission::Allowed
+        );
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(200),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Pruning once the extended 300s window has elapsed evicts `help`.
+        cooldowns.prune_at(start + Duration::from_secs(300));
+        assert!(!cooldowns.admitted.contains_key(&(1, 20, "help".into())));
+        assert!(cooldowns.admitted.contains_key(&(1, 10, "ping".into())));
+        // Lowering a cooldown applies immediately to still-active entries.
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(305),
+                Duration::from_secs(5),
+            ) == CommandAdmission::Allowed
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_cooldowns_admit_is_atomic_for_concurrent_callers() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let cooldowns = Arc::new(CommandCooldowns::default());
+        let now = tokio::time::Instant::now().into_std();
+        for round in 0..32u64 {
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let cooldowns = Arc::clone(&cooldowns);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    cooldowns.admit((1, round, "ping".into()), now, Duration::from_secs(60))
+                        == CommandAdmission::Allowed
+                }));
+            }
+            let allowed = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|admitted| *admitted)
+                .count();
+            assert_eq!(allowed, 1, "round {round} must admit exactly one caller");
+        }
+    }
 
     #[test]
     fn slash_registrations_share_identical_payloads_until_unused() {

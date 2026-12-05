@@ -91,11 +91,7 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         vars.insert("target_id".into(), target.to_string());
         vars.insert(
             "target".into(),
-            env.ctx
-                .cache
-                .user(target)
-                .map(|user| user.name.clone())
-                .unwrap_or_else(|| target.to_string()),
+            plan_target_name(&env.ctx.cache, env.guild_id, target),
         );
     }
     let mut execution = PlanExecution::new(steps);
@@ -149,11 +145,12 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         .iter()
         .any(|event| event == "plan_executed")
     {
-        let log_vars = super::command_log_vars(
+        let log_vars = super::command_log_vars_in_guild(
             &env.cmd.name,
             "plan_executed",
             &vars,
             &env.ctx.cache,
+            Some(env.guild_id),
             env.actor,
             env.channel_id,
         );
@@ -195,6 +192,14 @@ async fn record_moderation_plan(
         .await?;
     }
     Ok(())
+}
+
+fn plan_target_name(
+    cache: &serenity::cache::Cache,
+    guild_id: serenity::model::id::GuildId,
+    target: UserId,
+) -> String {
+    super::cached_username(cache, Some(guild_id), target).unwrap_or_else(|| target.to_string())
 }
 
 pub(super) fn plan_requires_target(steps: &[PlanStep]) -> bool {
@@ -381,11 +386,12 @@ async fn run_step(
             let mut v = vars.clone();
             v.insert("content".into(), text);
             require_plan_writer(&env.app.activation).await?;
-            let v = super::command_log_vars(
+            let v = super::command_log_vars_in_guild(
                 &env.cmd.name,
                 event,
                 &v,
                 &env.ctx.cache,
+                Some(guild_id),
                 env.actor,
                 env.channel_id,
             );
@@ -964,5 +970,38 @@ mod tests {
         }]));
         assert!(plan_accepts_target(&[PlanStep::AddRole { role_id: 1 }]));
         assert!(plan_accepts_target(&[PlanStep::Timeout { minutes: 5 }]));
+    }
+
+    #[test]
+    fn plan_target_name_uses_guild_member_cache_when_global_user_cache_disabled() {
+        use serenity::all::{Cache, Guild, GuildCreateEvent, GuildId, Member, User};
+        use serenity::cache::Settings as CacheSettings;
+
+        let mut settings = CacheSettings::default();
+        settings.cache_guilds = true;
+        settings.cache_users = false;
+        let cache = Cache::new_with_settings(settings);
+
+        let guild_id = GuildId::new(10);
+        let target_id = UserId::new(42);
+        let mut user = User::default();
+        user.id = target_id;
+        user.name = "plan_target".into();
+        let mut member = Member::default();
+        member.guild_id = guild_id;
+        member.user = user;
+        let mut guild = Guild::default();
+        guild.id = guild_id;
+        guild.members.insert(target_id, member);
+        let mut event: GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
+        cache.update(&mut event);
+
+        assert!(
+            cache.user(target_id).is_none(),
+            "global user cache must stay disabled"
+        );
+        assert_eq!(plan_target_name(&cache, guild_id, target_id), "plan_target");
+        assert_eq!(plan_target_name(&cache, guild_id, UserId::new(99)), "99");
     }
 }

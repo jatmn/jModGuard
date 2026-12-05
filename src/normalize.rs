@@ -67,6 +67,31 @@ fn is_combining_mark(c: char) -> bool {
 /// - leetspeak digits/symbols substituted
 /// - repeated characters collapsed when `collapse_repeats` is true
 pub fn normalize_text(input: &str, collapse_repeats: bool) -> String {
+    if input.is_ascii() {
+        let mut out = String::with_capacity(input.len());
+        let mut prev: Option<u8> = None;
+        for b in input.bytes() {
+            let b = match b.to_ascii_lowercase() {
+                b'0' => b'o',
+                b'1' | b'!' => b'i',
+                b'2' => b'z',
+                b'3' => b'e',
+                b'4' | b'@' => b'a',
+                b'5' | b'$' => b's',
+                b'6' | b'9' => b'g',
+                b'7' | b'+' => b't',
+                b'8' => b'b',
+                b'|' => b'l',
+                other => other,
+            };
+            if collapse_repeats && prev == Some(b) {
+                continue;
+            }
+            prev = Some(b);
+            out.push(b as char);
+        }
+        return out;
+    }
     let mut out = String::with_capacity(input.len());
     let mut prev: Option<char> = None;
     for c in input.nfd().flat_map(|c| c.to_lowercase()) {
@@ -98,7 +123,13 @@ pub fn normalize_compact(input: &str) -> String {
 
 /// Removes whitespace from an already lenient-normalized string.
 pub fn compact_normalized(input: &str) -> String {
-    input.chars().filter(|c| !c.is_whitespace()).collect()
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Checks a message against a compiled pattern, testing the raw text, the
@@ -122,6 +153,45 @@ const USER_REGEX_SIZE_LIMIT: usize = 100_000;
 /// AST nesting depth cap for user patterns.
 const USER_REGEX_NEST_LIMIT: u32 = 50;
 
+/// Bounded process-local cache of compiled user regexes. `regex::Regex` wraps
+/// an `Arc`, so identical patterns across guilds share one NFA/DFA allocation.
+const COMPILED_REGEX_CACHE_MAX: usize = 512;
+
+struct CompiledRegexCache {
+    entries: std::collections::HashMap<String, regex::Regex>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl CompiledRegexCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, pattern: &str) -> Option<regex::Regex> {
+        self.entries.get(pattern).cloned()
+    }
+
+    fn insert(&mut self, pattern: String, compiled: regex::Regex) {
+        if self.entries.contains_key(&pattern) {
+            return;
+        }
+        while self.entries.len() >= COMPILED_REGEX_CACHE_MAX {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(pattern.clone());
+        self.entries.insert(pattern, compiled);
+    }
+}
+
+static COMPILED_REGEX_CACHE: std::sync::LazyLock<parking_lot::Mutex<CompiledRegexCache>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(CompiledRegexCache::new()));
+
 /// Compiles a user-supplied regex with length + compile-size limits.
 ///
 /// The `regex` crate matches in linear time, but untrusted patterns can still
@@ -136,17 +206,22 @@ pub fn compile_user_regex(pattern: &str) -> Result<regex::Regex, String> {
             "pattern too long (max {USER_REGEX_MAX_PATTERN_BYTES} bytes)"
         ));
     }
-    regex::RegexBuilder::new(pattern)
+    if let Some(cached) = COMPILED_REGEX_CACHE.lock().get(pattern) {
+        return Ok(cached);
+    }
+    let compiled = regex::RegexBuilder::new(pattern)
         .size_limit(USER_REGEX_SIZE_LIMIT)
         .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
         .nest_limit(USER_REGEX_NEST_LIMIT)
         .build()
-        .map_err(|e| format!("invalid regex: {e}"))
+        .map_err(|e| format!("invalid regex: {e}"))?;
+    COMPILED_REGEX_CACHE
+        .lock()
+        .insert(pattern.to_owned(), compiled.clone());
+    Ok(compiled)
 }
 
-/// Compile ordinary entries into the existing regex store. Named capture preserves
-/// the display text without adding a second list or rewriting legacy patterns.
-pub fn literal_badword_pattern(word: &str) -> Result<String, String> {
+fn literal_badword_pattern_raw(word: &str) -> Result<String, String> {
     let word = word.trim().to_lowercase();
     if word.is_empty() || word.len() > 200 {
         return Err("each word or phrase must be 1–200 bytes".into());
@@ -181,7 +256,13 @@ pub fn literal_badword_pattern(word: &str) -> Result<String, String> {
         .map(|c| regex::escape(&c.to_string()))
         .collect::<Vec<_>>()
         .join(r"\s*");
-    let pattern = format!("(?i:{raw}|{})", bounded(&normalized, spaced));
+    Ok(format!("(?i:{raw}|{})", bounded(&normalized, spaced)))
+}
+
+/// Compile ordinary entries into the existing regex store. Named capture preserves
+/// the display text without adding a second list or rewriting legacy patterns.
+pub fn literal_badword_pattern(word: &str) -> Result<String, String> {
+    let pattern = literal_badword_pattern_raw(word)?;
     compile_user_regex(&pattern)?;
     Ok(pattern)
 }
@@ -199,7 +280,7 @@ pub fn badword_literal(pattern: &str) -> Option<String> {
             _ => word.push(c),
         }
     }
-    (literal_badword_pattern(&word).ok()?.as_str() == pattern).then_some(word)
+    (literal_badword_pattern_raw(&word).ok()?.as_str() == pattern).then_some(word)
 }
 
 /// Bound and validate a whole paste before any mutation. Empty separators are
@@ -305,6 +386,67 @@ mod tests {
         regex::Regex::new(&pattern).expect("pattern fits the default nesting limit");
         let err = compile_user_regex(&pattern).unwrap_err();
         assert!(err.contains("nested"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn ascii_normalize_matches_unicode_pipeline_for_all_ascii_bytes() {
+        let all_ascii: String = (0u8..128).map(char::from).collect();
+        for collapse in [false, true] {
+            let expected: String = {
+                let mut out = String::new();
+                let mut prev: Option<char> = None;
+                for c in all_ascii.nfd().flat_map(|c| c.to_lowercase()) {
+                    if is_zero_width(c) || is_combining_mark(c) {
+                        continue;
+                    }
+                    let c = leetspeak(c).unwrap_or(c);
+                    if collapse && prev == Some(c) {
+                        continue;
+                    }
+                    prev = Some(c);
+                    out.push(c);
+                }
+                out
+            };
+            assert_eq!(normalize_text(&all_ascii, collapse), expected);
+        }
+    }
+
+    #[test]
+    fn compile_user_regex_reuses_cached_entries_and_stays_bounded() {
+        let unique = r"\bcache_reuse_oracle_pattern\b";
+        assert!(
+            !COMPILED_REGEX_CACHE.lock().entries.contains_key(unique),
+            "unique test pattern should not be pre-populated"
+        );
+        let first = compile_user_regex(unique).unwrap();
+        let cached_ptr = COMPILED_REGEX_CACHE
+            .lock()
+            .entries
+            .get(unique)
+            .expect("first compile must populate the regex cache")
+            .as_str()
+            .as_ptr();
+        assert!(
+            std::ptr::eq(first.as_str().as_ptr(), cached_ptr),
+            "returned regex must share the cached compilation"
+        );
+        let second = compile_user_regex(unique).unwrap();
+        assert!(
+            std::ptr::eq(first.as_str().as_ptr(), second.as_str().as_ptr()),
+            "second compile must reuse the cached regex instead of recompiling"
+        );
+        let fresh = regex::Regex::new(unique).unwrap();
+        assert!(
+            !std::ptr::eq(first.as_str().as_ptr(), fresh.as_str().as_ptr()),
+            "independent compilations must have distinct allocations for the reuse oracle"
+        );
+        assert!(second.is_match("cache_reuse_oracle_pattern"));
+        for idx in 0..=COMPILED_REGEX_CACHE_MAX + 16 {
+            let pattern = format!(r"\bcache_bound_{idx}\b");
+            assert!(compile_user_regex(&pattern).is_ok());
+        }
+        assert!(COMPILED_REGEX_CACHE.lock().entries.len() <= COMPILED_REGEX_CACHE_MAX);
     }
 }
 

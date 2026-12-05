@@ -577,14 +577,141 @@ fn tracked_sessions() -> &'static Mutex<HashMap<Id, time::OffsetDateTime>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type SessionMap = Mutex<HashMap<Id, Record>>;
+
+fn native_session_stores() -> &'static Mutex<Vec<std::sync::Weak<SessionMap>>> {
+    static STORES: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<SessionMap>>>> =
+        std::sync::OnceLock::new();
+    STORES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Authoritative in-memory session store for production API instances.
+/// Unlike `tower_sessions::MemoryStore`, expiry checks and reclamation operate
+/// atomically under the single store mutex so every expired row is reclaimed
+/// without a secondary index cap and concurrent renewals (`save`) never race
+/// with periodic eviction.
+#[derive(Clone, Debug)]
+pub struct EvictingSessionStore {
+    sessions: Arc<SessionMap>,
+}
+
+impl Default for EvictingSessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EvictingSessionStore {
+    pub fn new() -> Self {
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let mut stores = native_session_stores()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stores.retain(|weak| weak.strong_count() > 0);
+        stores.push(Arc::downgrade(&sessions));
+        Self { sessions }
+    }
+
+    pub fn evict_expired(&self) -> usize {
+        self.evict_expired_at(time::OffsetDateTime::now_utc())
+    }
+
+    pub(crate) fn evict_expired_at(&self, now: time::OffsetDateTime) -> usize {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = sessions.len();
+        sessions.retain(|_, record| record.expiry_date > now);
+        let removed = before.saturating_sub(sessions.len());
+        if sessions.capacity() > sessions.len().saturating_mul(4).max(64) {
+            sessions.shrink_to_fit();
+        }
+        removed
+    }
+
+    pub(crate) fn load_at(&self, id: &Id, now: time::OffsetDateTime) -> Option<Record> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match sessions.get(id) {
+            Some(record) if record.expiry_date > now => Some(record.clone()),
+            Some(_) => {
+                sessions.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for EvictingSessionStore {
+    async fn create(&self, record: &mut Record) -> session_store::Result<()> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while sessions.contains_key(&record.id) {
+            record.id = Id::default();
+        }
+        sessions.insert(record.id, record.clone());
+        Ok(())
+    }
+
+    async fn save(&self, record: &Record) -> session_store::Result<()> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.insert(record.id, record.clone());
+        Ok(())
+    }
+
+    async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
+        Ok(self.load_at(id, time::OffsetDateTime::now_utc()))
+    }
+
+    async fn delete(&self, id: &Id) -> session_store::Result<()> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.remove(id);
+        Ok(())
+    }
+}
+
 /// Unexpired sessions this process has stored.
 fn active_sessions() -> usize {
     let now = time::OffsetDateTime::now_utc();
-    let mut sessions = tracked_sessions()
+    let native_count = {
+        let mut stores = native_session_stores()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0usize;
+        stores.retain(|weak| {
+            let Some(store) = weak.upgrade() else {
+                return false;
+            };
+            let sessions = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            count = count.saturating_add(
+                sessions
+                    .values()
+                    .filter(|record| record.expiry_date > now)
+                    .count(),
+            );
+            true
+        });
+        count
+    };
+    let tracked = tracked_sessions()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    sessions.retain(|_, expiry| *expiry > now);
-    sessions.len()
+    native_count.saturating_add(tracked.values().filter(|expiry| **expiry > now).count())
 }
 
 fn track_session(record: &Record) {
@@ -607,7 +734,9 @@ fn forget_session(id: &Id) {
         .remove(id);
 }
 
-/// The in-memory session store, observed for the active-session count.
+/// Wrapper for externally supplied `MemoryStore` instances (used by test
+/// fixtures that inspect or seed `MemoryStore` directly), observed for the
+/// active-session count.
 #[derive(Clone, Debug)]
 pub struct CountedStore(pub MemoryStore);
 

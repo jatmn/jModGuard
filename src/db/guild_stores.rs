@@ -206,24 +206,93 @@ fn registration_conn(conn: &impl SqlExecutor, id: &StoreId) -> Result<Option<Sto
 fn placement_conn(conn: &impl SqlExecutor, guild: i64) -> Result<Option<GuildPlacement>> {
     let row = conn
         .query_row(
-            "SELECT store_id, revision FROM guild_store_placements WHERE guild_id=?1",
+            "SELECT p.store_id, p.revision, c.store_id IS NOT NULL, c.dedicated_guild_id
+             FROM guild_store_placements p
+             LEFT JOIN guild_store_catalog c ON c.store_id = p.store_id
+             WHERE p.guild_id = ?1",
             params![guild],
-            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    row.get::<String>(1)?,
+                    row.get::<i64>(2)? != 0,
+                    row.get::<Option<i64>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((id, revision)) = row else {
+    let Some((id, revision, catalog_present, dedicated_guild_id)) = row else {
         return Ok(None);
     };
     let store_id = StoreId::parse(&id)?;
     // Fail closed if an imported/tampered catalog bypassed its storage constraints.
-    let store = registration_conn(conn, &store_id)?.ok_or(CatalogConflict::UnknownStore)?;
-    anyhow::ensure!(store.policy.permits(guild), CatalogConflict::DedicatedOwner);
+    anyhow::ensure!(catalog_present, CatalogConflict::UnknownStore);
+    let policy = dedicated_guild_id.map_or(StorePolicy::Shared, |guild_id| {
+        StorePolicy::Dedicated { guild_id }
+    });
+    anyhow::ensure!(policy.permits(guild), CatalogConflict::DedicatedOwner);
     StoreId::parse(&revision)?;
     Ok(Some(GuildPlacement {
         guild_id: guild,
         store_id,
         revision,
     }))
+}
+
+/// Check the guild write fence and read its validated catalog placement in a
+/// single primary-routed snapshot query.
+pub(crate) async fn guild_live_placement(db: &Db, guild: i64) -> Result<Option<GuildPlacement>> {
+    anyhow::ensure!(guild > 0, "invalid guild id");
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let (fenced, store_id, revision, catalog_present, dedicated_guild_id): (
+            bool,
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<i64>,
+        ) = tx.query_row(
+            "SELECT
+                 EXISTS(SELECT 1 FROM guild_write_fences WHERE guild_id = ?1),
+                 p.store_id,
+                 p.revision,
+                 c.store_id IS NOT NULL,
+                 c.dedicated_guild_id
+             FROM (SELECT 1)
+             LEFT JOIN guild_store_placements p ON p.guild_id = ?1
+             LEFT JOIN guild_store_catalog c ON c.store_id = p.store_id",
+            params![guild],
+            |row| {
+                Ok((
+                    row.get::<i64>(0)? != 0,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        tx.finish_read()?;
+        if fenced {
+            return Err(GuildWriteFenced.into());
+        }
+        let (Some(id), Some(revision)) = (store_id, revision) else {
+            return Ok(None);
+        };
+        let store_id = StoreId::parse(&id)?;
+        anyhow::ensure!(catalog_present, CatalogConflict::UnknownStore);
+        let policy = dedicated_guild_id.map_or(StorePolicy::Shared, |guild_id| {
+            StorePolicy::Dedicated { guild_id }
+        });
+        anyhow::ensure!(policy.permits(guild), CatalogConflict::DedicatedOwner);
+        StoreId::parse(&revision)?;
+        Ok(Some(GuildPlacement {
+            guild_id: guild,
+            store_id,
+            revision,
+        }))
+    })
+    .await
 }
 
 pub async fn store_registration(db: &Db, id: &StoreId) -> Result<Option<StoreRegistration>> {
@@ -283,6 +352,27 @@ pub async fn guild_placement(db: &Db, guild: i64) -> Result<Option<GuildPlacemen
         let value = placement_conn(&tx, guild)?;
         tx.finish_read()?;
         Ok(value)
+    })
+    .await
+}
+
+/// Read the active enrollment and its validated catalog placement in a single
+/// primary-routed snapshot, avoiding two separate core transactions.
+pub async fn enrolled_guild_placement(
+    db: &Db,
+    guild: i64,
+) -> Result<Option<(GuildEnrollment, Option<GuildPlacement>)>> {
+    anyhow::ensure!(guild > 0, "invalid guild id");
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let enrollment = super::enrollments::active_enrollment_conn(&tx, guild)?;
+        let placement = if enrollment.is_some() {
+            placement_conn(&tx, guild)?
+        } else {
+            None
+        };
+        tx.finish_read()?;
+        Ok(enrollment.map(|enrollment| (enrollment, placement)))
     })
     .await
 }

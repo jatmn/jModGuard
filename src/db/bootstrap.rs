@@ -53,14 +53,16 @@ pub(super) fn configure_connection(
         connection.execute_batch(&format!(
             "PRAGMA busy_timeout={busy_timeout_ms};
              PRAGMA foreign_keys=ON;
-             PRAGMA query_only=ON;"
+             PRAGMA query_only=ON;
+             PRAGMA cache_size=-512;"
         ))
     } else {
         connection.execute_batch(&format!(
             "PRAGMA busy_timeout={busy_timeout_ms};
              PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA foreign_keys=ON;"
+             PRAGMA foreign_keys=ON;
+             PRAGMA cache_size=-1024;"
         ))
     }
 }

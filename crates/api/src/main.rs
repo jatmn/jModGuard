@@ -8,8 +8,24 @@ use jmodguard_updater::oci::Registry;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn api_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(api_worker_threads())
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()
+        .context("failed to start API async runtime")?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cfg = ApiProcessConfig::load()?;
     let offline_write =
         std::env::var("JMODGUARD_PROCESS_PROBE").ok().as_deref() == Some("api-write");
@@ -114,17 +130,25 @@ async fn main() -> Result<()> {
                 let poll_secs = app.cfg.bot.config_poll_secs.max(1);
                 let update_app = Arc::clone(&app);
                 let release_check = tokio::spawn(async move {
+                    let registry = Arc::new(std::sync::OnceLock::<Arc<Registry>>::new());
                     web::updates::run_release_check_loop(
                         update_app,
                         web::updates::ReleaseCheckTick::interval(
                             web::updates::RELEASE_CHECK_INTERVAL,
                         ),
                         web::updates::RELEASE_LOOKUP_TIMEOUT,
-                        |component, channel| {
+                        move |component, channel| {
                             let (component, channel) = (component.to_owned(), channel.to_owned());
+                            let registry = Arc::clone(&registry);
                             Box::pin(async move {
-                                let registry = Registry::ghcr()?;
-                                registry.discover(&component, &channel).await
+                                let client = match registry.get() {
+                                    Some(existing) => Arc::clone(existing),
+                                    None => {
+                                        let built = Arc::new(Registry::ghcr()?);
+                                        Arc::clone(registry.get_or_init(|| built))
+                                    }
+                                };
+                                client.discover(&component, &channel).await
                             })
                         },
                         || Box::pin(shutdown_signal()),
@@ -137,6 +161,7 @@ async fn main() -> Result<()> {
                         IdlePoll::ApiVersions.interval(poll_start, Duration::from_secs(poll_secs));
                     loop {
                         interval.tick().await;
+                        app.sweep_caches().await;
                         match app.poll_config_version().await {
                             Ok(true) => {
                                 tracing::info!(

@@ -7,8 +7,8 @@ use crate::db::guild_data::{
 };
 use crate::db::guild_stores::{
     GuildWriteFenced, StoreId, StorePolicy, StoreRegistration, admit_tenant_placement,
-    dedicated_store_registration, guild_is_write_fenced, guild_placement, register_store,
-    shared_store_registration,
+    dedicated_store_registration, guild_is_write_fenced, guild_live_placement, guild_placement,
+    register_store, shared_store_registration,
 };
 use crate::db::{
     self, Db, ErasureCoreProgress, ErasureCoreStep, GuildEnrollment, GuildErasureJob, SqlExecutor,
@@ -96,9 +96,14 @@ struct Inner {
     epoch_retry: EpochRetryGeneration,
 }
 
+struct CachedHandle {
+    store: GuildDataStore,
+    raised_generation: Option<i64>,
+}
+
 struct HandleCache {
     order: VecDeque<String>,
-    map: HashMap<String, GuildDataStore>,
+    map: HashMap<String, CachedHandle>,
 }
 
 enum EpochRetryAdmission {
@@ -122,7 +127,7 @@ impl EpochRetryGeneration {
 
 enum HandleLookup<'a> {
     Missing,
-    Cached(&'a GuildDataStore),
+    Cached(&'a CachedHandle),
 }
 
 impl HandleCache {
@@ -138,9 +143,27 @@ impl HandleCache {
         self.order.push_back(id.to_owned());
     }
 
-    fn publish(&mut self, id: &str, handle: GuildDataStore, max_handles: usize) {
+    fn note_raised(&mut self, id: &str, generation: i64) {
+        if let Some(entry) = self.map.get_mut(id) {
+            entry.raised_generation = Some(generation);
+        }
+    }
+
+    fn publish(
+        &mut self,
+        id: &str,
+        store: GuildDataStore,
+        raised_generation: Option<i64>,
+        max_handles: usize,
+    ) {
         self.touch(id);
-        self.map.insert(id.to_owned(), handle);
+        self.map.insert(
+            id.to_owned(),
+            CachedHandle {
+                store,
+                raised_generation,
+            },
+        );
         while self.map.len() > max_handles {
             if let Some(old) = self.order.pop_front()
                 && old != id
@@ -269,9 +292,11 @@ pub fn history_limits() -> crate::db::guild_data::CaseHistoryLimits {
 }
 
 fn block_on<T: Send>(fut: impl std::future::Future<Output = Result<T>> + Send) -> Result<T> {
+    let probe = crate::db_compat::current_startup_probe();
     std::thread::scope(|scope| {
         scope
-            .spawn(|| {
+            .spawn(move || {
+                let _probe = crate::db_compat::enter_startup_probe(probe);
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -407,6 +432,11 @@ impl TenantRuntime {
         {
             credentials.push(default_shared(core, db, pool).await?);
         }
+        let max_handles = stores.max_handles as usize;
+        let mut initial_handles = HandleCache {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        };
         let mut default_shared = None;
         for store in &credentials {
             if core.is_read_only() {
@@ -431,12 +461,26 @@ impl TenantRuntime {
                     "configured guild store ownership conflicts with the catalog"
                 );
             }
-            if let Err(error) = open_runtime_store(core, store, StoreOpen::Startup).await {
-                let unpublished = core.is_read_only()
-                    && crate::db::is_schema_not_ready(&error)
-                    && error.to_string().contains("guild store is not ready");
-                if !unpublished {
-                    return Err(error);
+            match open_runtime_store(core, store, StoreOpen::Startup).await {
+                Ok(opened) => {
+                    // Retain the startup handle up to `max_handles` so lease
+                    // epoch raising and first use do not reopen the same pool.
+                    if initial_handles.map.len() < max_handles {
+                        initial_handles.publish(
+                            store.registration.id().as_str(),
+                            opened,
+                            None,
+                            max_handles,
+                        );
+                    }
+                }
+                Err(error) => {
+                    let unpublished = core.is_read_only()
+                        && crate::db::is_schema_not_ready(&error)
+                        && error.to_string().contains("guild store is not ready");
+                    if !unpublished {
+                        return Err(error);
+                    }
                 }
             }
             if matches!(store.registration.policy(), StorePolicy::Shared) {
@@ -450,11 +494,8 @@ impl TenantRuntime {
             inner: Arc::new(Inner {
                 credentials,
                 default_shared,
-                max_handles: stores.max_handles as usize,
-                handles: Mutex::new(HandleCache {
-                    order: VecDeque::new(),
-                    map: HashMap::new(),
-                }),
+                max_handles,
+                handles: Mutex::new(initial_handles),
                 handle_open_locks: parking_lot::Mutex::new(HashMap::new()),
                 evidence: {
                     let opened = open_evidence(core, evidence).await?;
@@ -487,14 +528,35 @@ impl TenantRuntime {
             .clone()
     }
 
+    fn release_lock(&self, guild_id: i64) {
+        let mut locks = self.inner.locks.lock();
+        if locks
+            .get(&guild_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&guild_id);
+        }
+        if locks.capacity() > locks.len().saturating_mul(4).max(32) {
+            locks.shrink_to_fit();
+        }
+    }
+
     pub async fn activate(&self, enrollment: GuildEnrollment) -> Result<Option<GuildDataScope>> {
-        let lock = self.lock(enrollment.guild_id);
+        let guild_id = enrollment.guild_id;
+        struct ReleaseLock<'a>(&'a TenantRuntime, i64);
+        impl Drop for ReleaseLock<'_> {
+            fn drop(&mut self) {
+                self.0.release_lock(self.1);
+            }
+        }
+        let _release = ReleaseLock(self, guild_id);
+        let lock = self.lock(guild_id);
         let _guard = lock.lock().await;
         // Catalog placement is the live assignment after a placement change.
         // Config (dedicated-wins) is only the initial-placement hint.
-        let store_id = match guild_placement(&self.core, enrollment.guild_id).await? {
+        let store_id = match guild_placement(&self.core, guild_id).await? {
             Some(existing) => existing.store_id().clone(),
-            None => self.store_for_guild(enrollment.guild_id)?,
+            None => self.store_for_guild(guild_id)?,
         };
         let Some(placement) =
             admit_tenant_placement(&self.core, enrollment.clone(), store_id).await?
@@ -532,10 +594,11 @@ impl TenantRuntime {
         &self,
         enrollment: GuildEnrollment,
     ) -> Result<(GuildDataStore, GuildDataScope)> {
-        if guild_is_write_fenced(&self.core, enrollment.guild_id).await? {
-            return Err(GuildWriteFenced.into());
-        }
-        let scope = self.scope(enrollment).await?;
+        let placement = guild_live_placement(&self.core, enrollment.guild_id)
+            .await?
+            .ok_or(TenantError::Unplaced)?;
+        let scope =
+            GuildDataScope::new(placement, enrollment).map_err(|_| TenantError::Membership)?;
         let store = self.store(&scope).await?;
         match store.stored_membership(scope.placement().clone()).await {
             Ok(Some((current, true)))
@@ -629,20 +692,20 @@ impl TenantRuntime {
         Ok(())
     }
 
-    async fn ensure_writer_epoch(&self, handle: &GuildDataStore) -> Result<()> {
+    async fn ensure_writer_epoch(&self, handle: &GuildDataStore) -> Result<Option<i64>> {
         if self.core.is_read_only() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(generation) = self.core.leased_generation() else {
-            return Ok(());
+            return Ok(None);
         };
         match handle.raise_writer_epoch(generation).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Some(generation)),
             Err(error) if writer_lease_rejected(&error) => Err(error),
             Err(error) => {
                 tracing::warn!("guild writer epoch raise deferred: {error:#}");
                 self.schedule_epoch_retry(generation);
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -692,18 +755,41 @@ impl TenantRuntime {
             );
             return Ok(EpochRaise::Current);
         };
-        let handle = match open_runtime_store(&self.core, resolved, StoreOpen::Runtime).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                tracing::warn!(
-                    store_id = %id.as_str(),
-                    "guild writer epoch raise deferred: {error:#}"
-                );
-                return Ok(EpochRaise::Deferred);
+        let cached = {
+            let cache = self.inner.handles.lock().await;
+            match cache.lookup(id.as_str()) {
+                HandleLookup::Cached(entry) => Some(entry.store.clone()),
+                HandleLookup::Missing => None,
             }
         };
+        let handle = match cached {
+            Some(handle) => handle,
+            None => match open_runtime_store(&self.core, resolved, StoreOpen::Runtime).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    tracing::warn!(
+                        store_id = %id.as_str(),
+                        "guild writer epoch raise deferred: {error:#}"
+                    );
+                    return Ok(EpochRaise::Deferred);
+                }
+            },
+        };
         match handle.raise_writer_epoch(generation).await {
-            Ok(()) => Ok(EpochRaise::Current),
+            Ok(()) => {
+                let mut cache = self.inner.handles.lock().await;
+                if matches!(cache.lookup(id.as_str()), HandleLookup::Cached(_)) {
+                    cache.note_raised(id.as_str(), generation);
+                } else if cache.map.len() < self.inner.max_handles {
+                    cache.publish(
+                        id.as_str(),
+                        handle,
+                        Some(generation),
+                        self.inner.max_handles,
+                    );
+                }
+                Ok(EpochRaise::Current)
+            }
             Err(error) if writer_lease_rejected(&error) => Err(error),
             Err(error) => {
                 tracing::warn!(
@@ -1162,13 +1248,33 @@ impl TenantRuntime {
     }
 
     async fn handle(&self, id: &StoreId) -> Result<GuildDataStore> {
-        let mut cache = self.inner.handles.lock().await;
-        if let HandleLookup::Cached(handle) = cache.lookup(id.as_str()) {
-            let handle = handle.clone();
-            cache.touch(id.as_str());
-            return Ok(handle);
+        let current_generation = if self.core.is_read_only() {
+            None
+        } else {
+            self.core.leased_generation()
+        };
+        let cached_needs_raise = {
+            let mut cache = self.inner.handles.lock().await;
+            if let HandleLookup::Cached(entry) = cache.lookup(id.as_str()) {
+                let store = entry.store.clone();
+                let needs_raise =
+                    current_generation.is_some() && entry.raised_generation != current_generation;
+                cache.touch(id.as_str());
+                Some((store, needs_raise))
+            } else {
+                None
+            }
+        };
+        if let Some((store, needs_raise)) = cached_needs_raise {
+            if needs_raise && let Some(raised) = self.ensure_writer_epoch(&store).await? {
+                self.inner
+                    .handles
+                    .lock()
+                    .await
+                    .note_raised(id.as_str(), raised);
+            }
+            return Ok(store);
         }
-        drop(cache);
         let open_lock = self
             .inner
             .handle_open_locks
@@ -1177,11 +1283,26 @@ impl TenantRuntime {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
         let _opening = open_lock.lock().await;
-        let cache = self.inner.handles.lock().await;
-        if let HandleLookup::Cached(handle) = cache.lookup(id.as_str()) {
-            return Ok(handle.clone());
+        let cached_after_lock = {
+            let cache = self.inner.handles.lock().await;
+            if let HandleLookup::Cached(entry) = cache.lookup(id.as_str()) {
+                let needs_raise =
+                    current_generation.is_some() && entry.raised_generation != current_generation;
+                Some((entry.store.clone(), needs_raise))
+            } else {
+                None
+            }
+        };
+        if let Some((store, needs_raise)) = cached_after_lock {
+            if needs_raise && let Some(raised) = self.ensure_writer_epoch(&store).await? {
+                self.inner
+                    .handles
+                    .lock()
+                    .await
+                    .note_raised(id.as_str(), raised);
+            }
+            return Ok(store);
         }
-        drop(cache);
         let resolved = self
             .inner
             .credentials
@@ -1189,12 +1310,12 @@ impl TenantRuntime {
             .find(|store| store.registration.id() == id)
             .ok_or(TenantError::Offline)?;
         let handle = open_runtime_store(&self.core, resolved, StoreOpen::Runtime).await?;
-        self.ensure_writer_epoch(&handle).await?;
+        let raised = self.ensure_writer_epoch(&handle).await?;
         let mut cache = self.inner.handles.lock().await;
         if let HandleLookup::Cached(existing) = cache.lookup(id.as_str()) {
-            return Ok(existing.clone());
+            return Ok(existing.store.clone());
         }
-        cache.publish(id.as_str(), handle.clone(), self.inner.max_handles);
+        cache.publish(id.as_str(), handle.clone(), raised, self.inner.max_handles);
         Ok(handle)
     }
 
@@ -1301,9 +1422,9 @@ impl TenantRuntime {
             Ok(store.with_core_write_fence(core))
         })
         .await?;
-        self.ensure_writer_epoch(&handle).await?;
+        let raised = self.ensure_writer_epoch(&handle).await?;
         let mut cache = self.inner.handles.lock().await;
-        cache.publish(store_id.as_str(), handle, self.inner.max_handles);
+        cache.publish(store_id.as_str(), handle, raised, self.inner.max_handles);
         Ok(())
     }
 
@@ -1449,54 +1570,65 @@ enum StoreOpen {
     Runtime,
 }
 
+fn check_empty_store_unowned_sync(core: &Db, store_id: &str) -> Result<()> {
+    let owned: bool = core.with_conn_sync(|conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let owned = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM guild_store_placements WHERE store_id=?1) OR EXISTS(SELECT 1 FROM guild_erasure_jobs WHERE store_id=?1)",
+            crate::db::params![store_id],
+            |row| Ok(row.get(0)?),
+        )?;
+        tx.finish_read()?;
+        Ok(owned)
+    })?;
+    anyhow::ensure!(
+        !owned,
+        "owned guild store is missing or empty; restore its original database before retrying"
+    );
+    Ok(())
+}
+
 async fn open_runtime_store(
     core: &Db,
     store: &ResolvedStore,
     phase: StoreOpen,
 ) -> Result<GuildDataStore> {
-    let options = store.options.clone();
-    let stamped =
-        db::run_cancellable_db_work(move || GuildDataStore::existing_registration(options)).await?;
-    if stamped.is_none() {
-        use crate::db::SqlExecutor;
+    let remote = !store.options.url.trim().is_empty();
+    if !remote && !store.options.path.exists() {
         let id = store.registration.id().as_str().to_owned();
-        let owned: bool = core.with_conn(move |conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            let owned = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM guild_store_placements WHERE store_id=?1) OR EXISTS(SELECT 1 FROM guild_erasure_jobs WHERE store_id=?1)",
-                crate::db::params![id], |row| Ok(row.get(0)?),
-            )?;
-            tx.finish_read()?;
-            Ok(owned)
-        }).await?;
+        let owned: bool = core
+            .with_conn(move |conn| {
+                let tx = conn.transaction_primary_snapshot()?;
+                let owned = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM guild_store_placements WHERE store_id=?1) OR EXISTS(SELECT 1 FROM guild_erasure_jobs WHERE store_id=?1)",
+                    crate::db::params![id],
+                    |row| Ok(row.get(0)?),
+                )?;
+                tx.finish_read()?;
+                Ok(owned)
+            })
+            .await?;
         anyhow::ensure!(
             !owned,
             "owned guild store is missing or empty; restore its original database before retrying"
         );
-    }
-    let expected = if store.options.read_only {
-        let Some(stamped) = stamped else {
+        if store.options.read_only {
             return Err(crate::db::SchemaNotReady(
                 "guild store is not ready. Start the bot so it can create the store, then start the API."
                     .into(),
             )
             .into());
-        };
-        anyhow::ensure!(
-            stamped.policy() == store.registration.policy(),
-            "configured guild store ownership conflicts with the store identity"
-        );
-        stamped
-    } else {
-        store.registration.clone()
-    };
-    let options = store.options.clone();
-    let opened = db::run_cancellable_db_work(move || {
-        if phase == StoreOpen::Startup && !options.read_only {
-            GuildDataStore::initialize(options, expected)
-        } else {
-            GuildDataStore::open(options, expected)
         }
+    }
+    let options = store.options.clone();
+    let configured = store.registration.clone();
+    let create = phase == StoreOpen::Startup && !options.read_only;
+    let core_check = core.clone();
+    let store_id = store.registration.id().as_str().to_owned();
+    let opened = db::run_cancellable_db_work(move || {
+        GuildDataStore::open_checked(options, configured, create, || {
+            check_empty_store_unowned_sync(&core_check, &store_id)
+        })
     })
     .await?;
     Ok(opened.with_core_write_fence(core.clone()))

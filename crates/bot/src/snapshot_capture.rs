@@ -107,6 +107,23 @@ impl DeletionBloom {
                     .all(|position| bits[position / 8] & (1 << (position % 8)) != 0)
         })
     }
+
+    fn prune_expired(&mut self) {
+        self.prune_expired_at(self.hour());
+    }
+
+    fn prune_expired_at(&mut self, hour: u64) {
+        for (index, bits) in self.bits.iter_mut().enumerate() {
+            if !bits.is_empty()
+                && !hour
+                    .checked_sub(self.epochs[index])
+                    .is_some_and(|age| age < 24)
+            {
+                *bits = Vec::new();
+                self.epochs[index] = u64::MAX;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -166,12 +183,15 @@ impl DeletedIdentities {
 struct RecentMessages {
     entries: HashMap<Key, RecentEntry>,
     order: VecDeque<Key>,
+    /// Shared per-guild scope handle so thousands of entries do not each
+    /// allocate their own copy of placement/enrollment strings.
+    scopes: HashMap<u64, Arc<GuildDataScope>>,
     bytes: usize,
 }
 
 struct RecentEntry {
     row: MessageSnapshot,
-    scope: GuildDataScope,
+    scope: Arc<GuildDataScope>,
     size: usize,
 }
 
@@ -180,6 +200,16 @@ fn same_scope(a: &GuildDataScope, b: &GuildDataScope) -> bool {
 }
 
 impl RecentMessages {
+    fn intern_scope(&mut self, guild: u64, scope: &GuildDataScope) -> Arc<GuildDataScope> {
+        if let Some(existing) = self.scopes.get(&guild)
+            && same_scope(existing, scope)
+        {
+            return Arc::clone(existing);
+        }
+        let shared = Arc::new(scope.clone());
+        self.scopes.insert(guild, Arc::clone(&shared));
+        shared
+    }
     fn row(guild: u64, observation: &SnapshotObservation) -> MessageSnapshot {
         MessageSnapshot {
             guild_id: guild as i64,
@@ -256,9 +286,10 @@ impl RecentMessages {
             return before;
         }
         let size = fields_bytes(&row.fields);
+        let shared_scope = self.intern_scope(guild, scope);
         let entry = RecentEntry {
             row,
-            scope: scope.clone(),
+            scope: shared_scope,
             size,
         };
         if let Some(old) = self.entries.insert(key, entry) {
@@ -302,6 +333,7 @@ impl RecentMessages {
     fn clear_guild(&mut self, guild: u64) {
         self.entries.retain(|(g, _, _), _| *g != guild);
         self.order.retain(|(g, _, _)| *g != guild);
+        self.scopes.remove(&guild);
         self.bytes = self.entries.values().map(|entry| entry.size).sum();
     }
 
@@ -312,7 +344,24 @@ impl RecentMessages {
             .retain(|_, entry| entry.row.expires_at_ms > now_ms);
         let entries = &self.entries;
         self.order.retain(|key| entries.contains_key(key));
+        if !self.scopes.is_empty() {
+            let mut active_guilds =
+                HashSet::with_capacity(self.scopes.len().min(self.entries.len()));
+            for &(guild, _, _) in self.entries.keys() {
+                active_guilds.insert(guild);
+            }
+            self.scopes.retain(|guild, _| active_guilds.contains(guild));
+            if self.scopes.capacity() > self.scopes.len().saturating_mul(4).max(16) {
+                self.scopes.shrink_to_fit();
+            }
+        }
         self.bytes = self.entries.values().map(|entry| entry.size).sum();
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
+            self.entries.shrink_to_fit();
+        }
+        if self.order.capacity() > self.order.len().saturating_mul(4).max(64) {
+            self.order.shrink_to_fit();
+        }
     }
 
     /// Oldest observations leave first. Keys already taken or removed are
@@ -699,6 +748,7 @@ impl SnapshotIngress {
         self.recent
             .lock()
             .expire(now_override.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()));
+        self.deleted.lock().bloom.prune_expired();
         let stores = match app.tenant.usage_stores().await {
             Ok(stores) => stores,
             Err(error) => {
@@ -907,27 +957,35 @@ impl SnapshotIngress {
         let Some(refresh) = self.begin_scope_refresh(cache, guild) else {
             return;
         };
-        let enrollment = match crate::db::guild_enrollment(&app.db, guild_id).await {
-            Ok(Some(enrollment)) => {
-                if !scope_membership_matches(*refresh.token, enrollment.joined_at_ns) {
+        let (enrollment, placement) =
+            match crate::db::guild_stores::enrolled_guild_placement(&app.db, guild_id).await {
+                Ok(Some((enrollment, placement))) => {
+                    if !scope_membership_matches(*refresh.token, enrollment.joined_at_ns) {
+                        refresh.publish(cache, None);
+                        return;
+                    }
+                    (enrollment, placement)
+                }
+                Ok(None) => {
                     refresh.publish(cache, None);
                     return;
                 }
-                enrollment
-            }
-            Ok(None) => {
-                refresh.publish(cache, None);
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    guild_id,
-                    "snapshot scope refresh enrollment unavailable: {error:#}"
-                );
-                return;
-            }
+                Err(error) => {
+                    tracing::warn!(
+                        guild_id,
+                        "snapshot scope refresh enrollment unavailable: {error:#}"
+                    );
+                    return;
+                }
+            };
+        let Some(placement) = placement else {
+            tracing::warn!(
+                guild_id,
+                "snapshot scope refresh tenant scope unavailable: this server is not assigned a guild store"
+            );
+            return;
         };
-        match app.tenant.scope(enrollment).await {
+        match GuildDataScope::new(placement, enrollment) {
             Ok(scope) => refresh.publish(cache, Some(scope)),
             Err(error) => {
                 tracing::warn!(
@@ -6318,17 +6376,19 @@ mod tests {
             probe
                 .primary_labels()
                 .iter()
-                .filter(|label| label.starts_with("db/enrollments:"))
+                .filter(|label| {
+                    label.starts_with("db/enrollments:") || label.starts_with("db/guild_stores:")
+                })
                 .map(|label| probe.primary_statements(label))
                 .sum::<u64>()
         };
         let before_example = read_cost();
-        crate::db::guild_enrollment(&app.db, 789)
+        crate::db::guild_stores::enrolled_guild_placement(&app.db, 789)
             .await
             .unwrap()
             .unwrap();
-        let one_enrollment_read = read_cost() - before_example;
-        assert!(one_enrollment_read > 0);
+        let one_scope_read = read_cost() - before_example;
+        assert!(one_scope_read > 0);
         let before_ready = read_cost();
         let ready: Ready = serde_json::from_value(serde_json::json!({
             "v": 10,
@@ -6369,7 +6429,7 @@ mod tests {
         .await
         .expect("both startup slash registrations reach loopback HTTP");
         app.stop_startup_notice_task().await;
-        assert_eq!(read_cost() - before_ready, 2 * one_enrollment_read);
+        assert_eq!(read_cost() - before_ready, 2 * one_scope_read);
         server.abort();
         drop(app);
         remove_db_and_store(&path);

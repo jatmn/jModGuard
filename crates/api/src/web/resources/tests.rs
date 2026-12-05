@@ -905,6 +905,65 @@ async fn session_load_counts_toward_active_sessions() {
 }
 
 #[tokio::test]
+async fn expired_sessions_are_evicted_atomically_and_renewed_sessions_survive() {
+    let store = EvictingSessionStore::new();
+    let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000_000);
+    let mut expired = tower_sessions::session::Record {
+        id: tower_sessions::session::Id::default(),
+        data: std::collections::HashMap::new(),
+        expiry_date: now - time::Duration::seconds(5),
+    };
+    let mut renewed = tower_sessions::session::Record {
+        id: tower_sessions::session::Id::default(),
+        data: std::collections::HashMap::new(),
+        expiry_date: now - time::Duration::seconds(1),
+    };
+    let mut active = tower_sessions::session::Record {
+        id: tower_sessions::session::Id::default(),
+        data: std::collections::HashMap::new(),
+        expiry_date: time::Date::MAX.midnight().assume_utc(),
+    };
+    store.create(&mut expired).await.unwrap();
+    store.create(&mut renewed).await.unwrap();
+    store.create(&mut active).await.unwrap();
+
+    // Renewing an about-to-be-swept session via `save` updates the single
+    // authoritative map so the sweep preserves it.
+    renewed.expiry_date = now + time::Duration::seconds(600);
+    store.save(&renewed).await.unwrap();
+
+    let evicted = store.evict_expired_at(now);
+    assert_eq!(evicted, 1, "only the expired session must be evicted");
+
+    // Re-inserting with the evicted ID succeeds without collision because the
+    // expired record was removed from the authoritative map.
+    let original_id = expired.id;
+    expired.expiry_date = now - time::Duration::seconds(1);
+    store.create(&mut expired).await.unwrap();
+    assert_eq!(
+        expired.id, original_id,
+        "evicted ID must no longer occupy the store"
+    );
+
+    // Loading an expired row atomically removes it from the map as well.
+    assert!(store.load_at(&expired.id, now).is_none());
+    let mut reused = tower_sessions::session::Record {
+        id: original_id,
+        data: std::collections::HashMap::new(),
+        expiry_date: now + time::Duration::seconds(600),
+    };
+    store.create(&mut reused).await.unwrap();
+    assert_eq!(reused.id, original_id);
+
+    assert!(store.load_at(&renewed.id, now).is_some());
+    assert!(store.load_at(&active.id, now).is_some());
+    assert!(active_sessions() >= 1);
+    store.delete(&reused.id).await.unwrap();
+    store.delete(&renewed.id).await.unwrap();
+    store.delete(&active.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn request_counter_skips_probes_and_counts_errors() {
     let router = axum::Router::new()
         .route("/health", axum::routing::get(|| async { "ok" }))

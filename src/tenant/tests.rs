@@ -2861,6 +2861,137 @@ async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
     );
 }
 
+#[tokio::test]
+async fn startup_caches_guild_handle_activate_releases_lock_and_live_uses_one_core_snapshot() {
+    let core_probe = Arc::new(db::StartupProbe::default());
+    let path = std::env::temp_dir().join(format!(
+        "jmodguard_tenant_{:032x}.db",
+        rand::random::<u128>()
+    ));
+    let db = {
+        let _guard = db::enter_startup_probe(Some(core_probe.clone()));
+        Db::open(&path, 2).unwrap()
+    };
+    let db_cfg = DbConfig {
+        path: path.clone(),
+        pool_size: 2,
+        ..DbConfig::default()
+    };
+    let guild_probe = Arc::new(db::StartupProbe::default());
+    let tenant = {
+        let _guard = db::enter_startup_probe(Some(guild_probe.clone()));
+        TenantRuntime::open(
+            &db,
+            &db_cfg,
+            &GuildStoresConfig::default(),
+            &EvidenceConfig {
+                backend: "none".into(),
+                ..EvidenceConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let f = Fixture {
+        db,
+        path,
+        tenant,
+        extra_stores: Vec::new(),
+    };
+    assert_eq!(
+        f.tenant.cached_handle_count().await,
+        1,
+        "startup should retain the already-opened shared guild store handle"
+    );
+    let enrollment = enroll(&f, 77, 100).await;
+    assert!(
+        f.tenant.inner.locks.lock().is_empty(),
+        "activate must release idle per-guild lock entries"
+    );
+    let core_before = core_probe.transactions();
+    let guild_before = guild_probe.transactions();
+    let (_store, _scope) = f.tenant.live(enrollment).await.unwrap();
+    assert_eq!(
+        core_probe.transactions() - core_before,
+        1,
+        "TenantRuntime::live must check write fence and placement in one core snapshot transaction"
+    );
+    assert_eq!(
+        guild_probe.transactions() - guild_before,
+        1,
+        "TenantRuntime::live must reuse the startup-cached guild handle for one membership check"
+    );
+}
+
+#[test]
+fn rejected_foreign_local_guild_store_keeps_rollback_journal_mode() {
+    let dir = std::env::temp_dir().join(format!(
+        "jmodguard_foreign_journal_{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = dir.join("foreign.db");
+    let runtime = crate::db_compat::DbRuntime::new().unwrap();
+    let database = Arc::new(
+        runtime
+            .block_on(libsql::Builder::new_local(&foreign).build())
+            .unwrap(),
+    );
+    let conn = crate::db_compat::Connection::from_database(Arc::clone(&database), runtime.clone())
+        .unwrap();
+    conn.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+    conn.execute_batch_bounded("CREATE TABLE unrelated(x INTEGER);", 1024 * 1024)
+        .unwrap();
+    drop(conn);
+    drop(database);
+    drop(runtime);
+
+    let registration = StoreRegistration::from_parts(
+        StoreId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+        StorePolicy::Shared,
+    );
+    let err = GuildDataStore::open_checked(
+        GuildStoreOptions {
+            path: foreign.clone(),
+            url: String::new(),
+            token: String::new(),
+            pool_size: 2,
+            read_only: false,
+        },
+        registration,
+        true,
+        || Ok(()),
+    )
+    .err()
+    .expect("foreign SQLite file must be rejected");
+    assert!(
+        err.to_string().contains("not a jModGuard guild store"),
+        "unexpected error: {err:#}"
+    );
+
+    let runtime = crate::db_compat::DbRuntime::new().unwrap();
+    let database = Arc::new(
+        runtime
+            .block_on(libsql::Builder::new_local(&foreign).build())
+            .unwrap(),
+    );
+    let conn = crate::db_compat::Connection::from_database(Arc::clone(&database), runtime.clone())
+        .unwrap();
+    let mode: String = conn
+        .query_row("SELECT journal_mode FROM pragma_journal_mode", (), |r| {
+            Ok(r.get(0)?)
+        })
+        .unwrap();
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "delete",
+        "rejected foreign database must not be switched to WAL"
+    );
+    drop(conn);
+    drop(database);
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod user_erasure {
     use super::*;
     use crate::db::guild_data::{

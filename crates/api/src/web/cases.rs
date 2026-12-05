@@ -75,7 +75,7 @@ async fn scoped(
 pub(super) fn can_delete_cases(auth: &AuthCtx, guild_id: u64) -> bool {
     auth.guilds
         .iter()
-        .find(|guild| guild.id == guild_id.to_string())
+        .find(|guild| guild.id.parse::<u64>().ok() == Some(guild_id))
         .is_some_and(|guild| guild.administrator_permission())
 }
 

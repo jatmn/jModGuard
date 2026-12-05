@@ -2067,8 +2067,8 @@ async fn member_sync_status_uses_saved_bot_identity_and_tracks_current_progress(
     let (status, body) = f.request("GET", "/api/guilds/10/member-sync", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["run_id"], queued["run_id"]);
-    // One snapshot (BEGIN and finish), four scope checks, and four status reads.
-    assert_eq!(status_statements() - before_poll, 10);
+    // One snapshot (BEGIN and finish), three scope checks, and four status reads.
+    assert_eq!(status_statements() - before_poll, 9);
 
     store
         .claim_member_sync(scope.clone(), 42, "dashboard-test".into(), now, 90_000)

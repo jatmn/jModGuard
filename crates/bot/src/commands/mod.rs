@@ -2503,11 +2503,12 @@ async fn log_outcome(
     if cmd.log_event.is_empty() || outcome.emitted_log_events.contains(&cmd.log_event) {
         return;
     }
-    let vars = command_log_vars(
+    let vars = command_log_vars_in_guild(
         &cmd.name,
         &cmd.log_event,
         &outcome.vars,
         cache,
+        Some(guild_id),
         actor_id,
         source_channel_id,
     );
@@ -2516,6 +2517,7 @@ async fn log_outcome(
 
 /// Log identity is independent of reply identity: reply `{user}` remains the
 /// caller, while a log's user is the resolved target (or caller without one).
+#[cfg(test)]
 fn command_log_vars(
     command: &str,
     event: &str,
@@ -2524,11 +2526,40 @@ fn command_log_vars(
     actor_id: UserId,
     source_channel_id: ChannelId,
 ) -> BTreeMap<String, String> {
+    command_log_vars_in_guild(
+        command,
+        event,
+        response_vars,
+        cache,
+        None,
+        actor_id,
+        source_channel_id,
+    )
+}
+
+fn cached_username(
+    cache: &serenity::cache::Cache,
+    guild_id: Option<GuildId>,
+    user_id: UserId,
+) -> Option<String> {
+    guild_id
+        .and_then(|gid| cache.guild(gid))
+        .and_then(|guild| guild.members.get(&user_id).map(|m| m.user.name.clone()))
+        .or_else(|| cache.user(user_id).map(|user| user.name.clone()))
+}
+
+fn command_log_vars_in_guild(
+    command: &str,
+    event: &str,
+    response_vars: &BTreeMap<String, String>,
+    cache: &serenity::cache::Cache,
+    guild_id: Option<GuildId>,
+    actor_id: UserId,
+    source_channel_id: ChannelId,
+) -> BTreeMap<String, String> {
     let mut vars = response_vars.clone();
-    let actor_name = cache
-        .user(actor_id)
-        .map(|u| u.name.clone())
-        .unwrap_or_else(|| actor_id.to_string());
+    let actor_name =
+        cached_username(cache, guild_id, actor_id).unwrap_or_else(|| actor_id.to_string());
     // Behaviors already know the moderator's display name, even on a cold cache.
     vars.entry("actor".into())
         .or_insert_with(|| format!("{actor_name} (<@{actor_id}>)"));
@@ -2542,7 +2573,7 @@ fn command_log_vars(
             let name = vars
                 .get("target")
                 .cloned()
-                .or_else(|| cache.user(UserId::new(id)).map(|user| user.name.clone()))
+                .or_else(|| cached_username(cache, guild_id, UserId::new(id)))
                 .unwrap_or_else(|| id.to_string());
             (id, name)
         }
