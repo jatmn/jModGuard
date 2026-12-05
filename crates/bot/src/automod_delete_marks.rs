@@ -1812,6 +1812,10 @@ pub(crate) struct AutomodDeleteMarkAccess {
 }
 
 impl AutomodDeleteMarkAccess {
+    pub(crate) fn prune_now(&self) {
+        self.inner.lock().prune(Instant::now());
+    }
+
     pub(crate) fn observe_gateway_delete(
         &self,
         guild: u64,

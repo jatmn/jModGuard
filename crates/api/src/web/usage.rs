@@ -33,8 +33,33 @@ impl Default for UsageCache {
         Self {
             state: tokio::sync::Mutex::new(CacheState::default()),
             overview_gate: tokio::sync::Mutex::new(()),
-            detail_gates: DashMap::new(),
+            detail_gates: DashMap::with_shard_amount(8),
             probes: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+}
+
+impl UsageCache {
+    pub(super) async fn prune(&self) {
+        let mut cache = self.state.lock().await;
+        if cache
+            .overview
+            .as_ref()
+            .is_some_and(|sample| sample.cached_at.elapsed() >= OVERVIEW_TTL)
+        {
+            cache.overview = None;
+        }
+        cache
+            .detail
+            .retain(|_, sample| sample.cached_at.elapsed() < DETAIL_TTL);
+        if cache.detail.capacity() > cache.detail.len().saturating_mul(4).max(32) {
+            cache.detail.shrink_to_fit();
+        }
+        drop(cache);
+        self.detail_gates
+            .retain(|_, gate| Arc::strong_count(gate) > 1);
+        if self.detail_gates.capacity() > self.detail_gates.len().saturating_mul(4).max(32) {
+            self.detail_gates.shrink_to_fit();
         }
     }
 }

@@ -1316,9 +1316,10 @@ impl Db {
             let lease_runtime = if opts.read_only || guild_store {
                 None
             } else if remote {
-                Some(DbRuntime::with_operation_timeout(Some(
-                    crate::db_compat::INTERACTIVE_READ_BUDGET,
-                ))?)
+                Some(DbRuntime::with_operation_timeout_workers(
+                    Some(crate::db_compat::INTERACTIVE_READ_BUDGET),
+                    1,
+                )?)
             } else {
                 Some(runtime.for_operation_timeout(None))
             };

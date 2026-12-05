@@ -1634,9 +1634,22 @@ async fn record_ban_once(
 }
 
 async fn user_lookup(env: &CmdEnv<'_>, id: serenity::model::id::UserId) -> Result<UserInfo> {
-    let known_user = env.ctx.cache.user(id);
-    let known_name = known_user.as_ref().map(|u| u.name.clone());
-    let global_name = known_user.as_ref().and_then(|u| u.global_name.clone());
+    let guild_user = env.ctx.cache.guild(env.guild_id).and_then(|guild| {
+        guild
+            .members
+            .get(&id)
+            .map(|m| (m.user.name.clone(), m.user.global_name.clone()))
+    });
+    let (known_name, global_name) = match guild_user {
+        Some((name, global_name)) => (Some(name), global_name),
+        None => {
+            let known_user = env.ctx.cache.user(id);
+            (
+                known_user.as_ref().map(|u| u.name.clone()),
+                known_user.as_ref().and_then(|u| u.global_name.clone()),
+            )
+        }
+    };
     let name = known_name.clone().unwrap_or_else(|| id.to_string());
     Ok(UserInfo {
         name,

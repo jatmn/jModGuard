@@ -580,11 +580,48 @@ fn tracked_sessions() -> &'static Mutex<HashMap<Id, time::OffsetDateTime>> {
 /// Unexpired sessions this process has stored.
 fn active_sessions() -> usize {
     let now = time::OffsetDateTime::now_utc();
+    let sessions = tracked_sessions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sessions.values().filter(|expiry| **expiry > now).count()
+}
+
+/// Evict expired sessions from both the active tracker and `MemoryStore`.
+/// `tower_sessions::MemoryStore` never removes expired rows on its own, even
+/// on `load`, so periodic eviction prevents unbounded session accumulation.
+pub(super) async fn evict_expired_sessions(store: &MemoryStore) -> usize {
+    let now = time::OffsetDateTime::now_utc();
+    let expired: Vec<Id> = {
+        let sessions = tracked_sessions()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .iter()
+            .filter_map(|(id, expiry)| (*expiry <= now).then_some(*id))
+            .collect()
+    };
+    let mut removed = 0;
+    for id in expired {
+        // Confirm through `load` before deleting so a concurrently renewed
+        // session cannot be evicted.
+        if matches!(store.load(&id).await, Ok(None)) {
+            let _ = store.delete(&id).await;
+            let mut sessions = tracked_sessions()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sessions.get(&id).is_some_and(|expiry| *expiry <= now) {
+                sessions.remove(&id);
+                removed += 1;
+            }
+        }
+    }
     let mut sessions = tracked_sessions()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    sessions.retain(|_, expiry| *expiry > now);
-    sessions.len()
+    if sessions.capacity() > sessions.len().saturating_mul(4).max(64) {
+        sessions.shrink_to_fit();
+    }
+    removed
 }
 
 fn track_session(record: &Record) {
@@ -628,7 +665,12 @@ impl SessionStore for CountedStore {
     async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
         let record = self.0.load(id).await?;
         match &record {
-            None => forget_session(id),
+            None => {
+                // MemoryStore leaves expired rows in its map on load; delete
+                // them immediately so expired cookies reclaim their memory.
+                let _ = self.0.delete(id).await;
+                forget_session(id);
+            }
             Some(record) => track_session(record),
         }
         Ok(record)

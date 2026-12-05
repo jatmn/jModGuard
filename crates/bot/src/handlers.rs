@@ -247,6 +247,18 @@ pub(crate) fn note_rate_limit_wait(
     true
 }
 
+fn role_sets_differ(a: &[RoleId], b: &[RoleId]) -> bool {
+    if a == b {
+        return false;
+    }
+    if a.len() <= 16 && b.len() <= 16 {
+        return a.iter().any(|role| !b.contains(role)) || b.iter().any(|role| !a.contains(role));
+    }
+    let before: std::collections::HashSet<RoleId> = a.iter().copied().collect();
+    let after: std::collections::HashSet<RoleId> = b.iter().copied().collect();
+    before != after
+}
+
 pub(crate) fn clear_remembered_if_bot_roles_changed(
     app: &BotState,
     guild_id: u64,
@@ -258,12 +270,11 @@ pub(crate) fn clear_remembered_if_bot_roles_changed(
     if member_user_id != bot_user_id {
         return;
     }
-    use std::collections::HashSet;
-    let old: HashSet<u64> = old_roles
-        .map(|roles| roles.iter().map(|role| role.get()).collect())
-        .unwrap_or_default();
-    let new_roles: HashSet<u64> = new_roles.iter().map(|role| role.get()).collect();
-    if old != new_roles {
+    let changed = match old_roles {
+        None => !new_roles.is_empty(),
+        Some(old_roles) => role_sets_differ(old_roles, new_roles),
+    };
+    if changed {
         app.remembered_discord_targets.clear_guild(guild_id);
     }
 }
@@ -271,11 +282,7 @@ pub(crate) fn clear_remembered_if_bot_roles_changed(
 /// Whether a member update can change their WebUI access: their role set
 /// changed, or the previous roles are unknown.
 fn member_roles_may_have_changed(old: Option<&Member>, roles: &[RoleId]) -> bool {
-    old.is_none_or(|old| {
-        let before: std::collections::HashSet<RoleId> = old.roles.iter().copied().collect();
-        let after: std::collections::HashSet<RoleId> = roles.iter().copied().collect();
-        before != after
-    })
+    old.is_none_or(|old| role_sets_differ(&old.roles, roles))
 }
 
 pub(crate) fn clear_remembered_if_subject_roles_changed(
@@ -285,15 +292,7 @@ pub(crate) fn clear_remembered_if_subject_roles_changed(
     old_roles: Option<&[RoleId]>,
     new_roles: &[RoleId],
 ) {
-    use std::collections::HashSet;
-    let roles_changed = match old_roles {
-        None => true,
-        Some(old_roles) => {
-            let old: HashSet<u64> = old_roles.iter().map(|role| role.get()).collect();
-            let new_roles: HashSet<u64> = new_roles.iter().map(|role| role.get()).collect();
-            old != new_roles
-        }
-    };
+    let roles_changed = old_roles.is_none_or(|old_roles| role_sets_differ(old_roles, new_roles));
     if roles_changed {
         app.remembered_discord_targets
             .clear_member_moderation_rejections(guild_id, user_id);
@@ -1240,10 +1239,18 @@ impl EventHandler for Handler {
             if matches!(action, crate::db::guild_data::CaseAction::Ban) {
                 let guild = guild_id.get();
                 let user = target.get();
-                let joined = ctx
-                    .cache
-                    .guild(guild_id)
-                    .and_then(|guild| guild.joined_at.timestamp_nanos_opt());
+                let (joined, moderator_name) = {
+                    let guild_ref = ctx.cache.guild(guild_id);
+                    let joined = guild_ref
+                        .as_ref()
+                        .and_then(|guild| guild.joined_at.timestamp_nanos_opt());
+                    let moderator_name = guild_ref
+                        .as_ref()
+                        .and_then(|guild| guild.members.get(&entry.user_id))
+                        .map(|member| member.user.name.clone())
+                        .or_else(|| ctx.cache.user(entry.user_id).map(|user| user.name.clone()));
+                    (joined, moderator_name)
+                };
                 let persistence = crate::gateway_ban_persistence::receive_audit(
                     Arc::clone(&self.app),
                     guild,
@@ -1251,7 +1258,7 @@ impl EventHandler for Handler {
                     entry_id,
                     db::GatewayBanAuditAttribution {
                         moderator_id: entry.user_id.get() as i64,
-                        moderator_name: ctx.cache.user(entry.user_id).map(|user| user.name.clone()),
+                        moderator_name,
                         reason: entry
                             .reason
                             .as_deref()

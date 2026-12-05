@@ -905,6 +905,41 @@ async fn session_load_counts_toward_active_sessions() {
 }
 
 #[tokio::test]
+async fn expired_sessions_are_evicted_from_memory_store() {
+    let inner = MemoryStore::default();
+    let store = CountedStore(inner.clone());
+    let mut expired = tower_sessions::session::Record {
+        id: tower_sessions::session::Id::default(),
+        data: std::collections::HashMap::new(),
+        expiry_date: time::OffsetDateTime::now_utc() - time::Duration::seconds(5),
+    };
+    let mut active = tower_sessions::session::Record {
+        id: tower_sessions::session::Id::default(),
+        data: std::collections::HashMap::new(),
+        expiry_date: time::Date::MAX.midnight().assume_utc(),
+    };
+    store.create(&mut expired).await.unwrap();
+    store.create(&mut active).await.unwrap();
+    let evicted = evict_expired_sessions(&inner).await;
+    assert!(
+        evicted >= 1,
+        "expired session must be evicted from MemoryStore"
+    );
+    // Re-inserting with the same ID succeeds without collision because the
+    // expired record was actually removed from MemoryStore's map.
+    let original_id = expired.id;
+    expired.expiry_date = time::Date::MAX.midnight().assume_utc();
+    inner.create(&mut expired).await.unwrap();
+    assert_eq!(
+        expired.id, original_id,
+        "evicted ID must no longer occupy MemoryStore"
+    );
+    assert!(store.load(&active.id).await.unwrap().is_some());
+    store.delete(&expired.id).await.unwrap();
+    store.delete(&active.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn request_counter_skips_probes_and_counts_errors() {
     let router = axum::Router::new()
         .route("/health", axum::routing::get(|| async { "ok" }))

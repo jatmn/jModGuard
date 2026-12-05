@@ -172,6 +172,12 @@ impl Detector {
                 .retain(|_, w| now.duration_since(w.last_seen) < KEEP);
             !g.authors.is_empty() || !g.watermarks.is_empty()
         });
+        if guilds.capacity() > guilds.len().saturating_mul(4).max(32) {
+            guilds.shrink_to_fit();
+        }
+        if index.capacity() > index.len().saturating_mul(4).max(64) {
+            index.shrink_to_fit();
+        }
     }
     pub fn invalidate(&self, guild: u64, channel: u64, message: u64) {
         self.invalidate_message(guild, channel, message, false);

@@ -8631,8 +8631,8 @@ async fn coverage_gap_mark_batches_writes_for_remote_transport() {
         "coverage-gap mark must observe remote facade calls"
     );
     assert_eq!(
-        used, 13,
-        "coverage-gap mark facade calls (scope, revision snapshot, meta probe, write tx, bounded batch, commit)"
+        used, 12,
+        "coverage-gap mark facade calls (combined identity+scope check, revision snapshot, meta probe, write tx, bounded batch, commit)"
     );
     let status = store
         .member_sync_status(scope.clone(), 42, 122_001)

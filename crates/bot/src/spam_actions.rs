@@ -216,6 +216,14 @@ pub struct Gate {
 }
 
 impl Gate {
+    pub(crate) fn prune_now(&self) {
+        self.prune(Instant::now());
+        let mut inner = self.inner.lock();
+        if inner.capacity() > inner.len().saturating_mul(4).max(64) {
+            inner.shrink_to_fit();
+        }
+    }
+
     fn prune(&self, now: Instant) {
         self.inner.lock().retain(|_, applied| applied.until > now);
     }

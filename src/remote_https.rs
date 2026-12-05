@@ -37,12 +37,22 @@ pub(crate) fn https_connector() -> HttpsConnector<HttpConnector> {
     }
 }
 
+static SHARED_TLS: OnceLock<TlsConnector> = OnceLock::new();
+
+fn shared_tls_connector() -> Result<&'static TlsConnector> {
+    if let Some(existing) = SHARED_TLS.get() {
+        return Ok(existing);
+    }
+    let built = TlsConnector::from(Arc::new(client_config()?));
+    Ok(SHARED_TLS.get_or_init(|| built))
+}
+
 fn tls_connector(slot: &OnceLock<TlsConnector>) -> Result<TlsConnector> {
     if let Some(existing) = slot.get() {
         return Ok(existing.clone());
     }
-    let built = TlsConnector::from(Arc::new(client_config()?));
-    Ok(slot.get_or_init(|| built).clone())
+    let shared = shared_tls_connector()?;
+    Ok(slot.get_or_init(|| shared.clone()).clone())
 }
 
 fn client_config() -> Result<ClientConfig> {
@@ -279,5 +289,20 @@ mod tests {
             "plain HTTP must not load native CA roots"
         );
         drop(server);
+    }
+
+    #[test]
+    fn https_connectors_share_one_process_tls_config() {
+        let a = https_connector();
+        let b = https_connector();
+        let tls_a = tls_connector(a.tls.as_ref()).expect("shared tls a");
+        let tls_b = tls_connector(b.tls.as_ref()).expect("shared tls b");
+        assert!(a.tls.get().is_some());
+        assert!(b.tls.get().is_some());
+        assert!(std::ptr::eq(
+            shared_tls_connector().unwrap(),
+            SHARED_TLS.get().unwrap()
+        ));
+        drop((tls_a, tls_b));
     }
 }

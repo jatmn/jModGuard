@@ -158,6 +158,14 @@ impl AnalyticsCache {
         }
         entries.insert(key, (now, body));
     }
+
+    pub fn prune(&self, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < ANALYTICS_CACHE_TTL);
+        if entries.capacity() > entries.len().saturating_mul(4).max(32) {
+            entries.shrink_to_fit();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +326,9 @@ pub struct ApiState {
     config_observation: tokio::sync::Mutex<ConfigObservation>,
     /// Replaces the in-memory session store for one `web::router` build.
     session_store: std::sync::Mutex<Option<tower_sessions::MemoryStore>>,
+    /// Live in-memory session store handle for periodic expired-session eviction.
+    active_session_store: std::sync::Mutex<Option<tower_sessions::MemoryStore>>,
+    caches_swept_at: std::sync::Mutex<Option<Instant>>,
 }
 
 fn open_writer_link(cfg: &ApiProcessConfig) -> Option<jmodguard::control::WriterLink> {
@@ -365,12 +376,12 @@ impl ApiState {
             oauth,
             writer,
             guild_cache: DisplayCache::guild_lists(),
-            auth_sessions: DashMap::new(),
-            retired_auth_sessions: DashMap::new(),
+            auth_sessions: DashMap::with_shard_amount(8),
+            retired_auth_sessions: DashMap::with_shard_amount(8),
             auth_sessions_swept_at: std::sync::Mutex::new(None),
             user_cache: DisplayCache::profiles(),
             member_roles: std::sync::Mutex::new(std::collections::HashMap::new()),
-            preview: DashMap::new(),
+            preview: DashMap::with_shard_amount(8),
             usage_cache: crate::web::usage::UsageCache::default(),
             backups: crate::web::backups::BackupManager::default(),
             bunny_costs: super::bunny_costs::Cache::default(),
@@ -378,7 +389,74 @@ impl ApiState {
             analytics_cache: AnalyticsCache::default(),
             config_observation: tokio::sync::Mutex::new(ConfigObservation::from_primary(primed)),
             session_store: std::sync::Mutex::new(None),
+            active_session_store: std::sync::Mutex::new(None),
+            caches_swept_at: std::sync::Mutex::new(None),
         }))
+    }
+
+    pub(crate) fn set_active_session_store(&self, store: tower_sessions::MemoryStore) {
+        *self
+            .active_session_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+    }
+
+    /// Periodically reclaims expired sessions and bounded in-memory caches so
+    /// idle periods do not retain stale heap allocations indefinitely.
+    pub async fn sweep_caches(&self) {
+        let now = Instant::now();
+        {
+            let Ok(mut swept_at) = self.caches_swept_at.try_lock() else {
+                return;
+            };
+            if swept_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < super::AUTH_SESSION_SWEEP_INTERVAL
+            }) {
+                return;
+            }
+            *swept_at = Some(now);
+        }
+        self.sweep_auth_sessions(now);
+        if self.retired_auth_sessions.capacity()
+            > self.retired_auth_sessions.len().saturating_mul(4).max(64)
+        {
+            self.retired_auth_sessions.shrink_to_fit();
+        }
+        if self.auth_sessions.capacity() > self.auth_sessions.len().saturating_mul(4).max(64) {
+            self.auth_sessions.shrink_to_fit();
+        }
+        {
+            let mut roles = self
+                .member_roles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            roles.retain(|_, slot| {
+                if Arc::strong_count(slot) != 1 {
+                    return true;
+                }
+                let Ok(guard) = slot.try_lock() else {
+                    return true;
+                };
+                guard.as_ref().is_some_and(|(at, _, _)| {
+                    now.saturating_duration_since(*at) < super::MEMBER_ROLES_TTL
+                })
+            });
+            if roles.capacity() > roles.len().saturating_mul(4).max(64) {
+                roles.shrink_to_fit();
+            }
+        }
+        self.analytics_cache.prune(now);
+        super::preview::prune_expired_in(self, now);
+        self.usage_cache.prune().await;
+        self.oauth.prune_cooldowns();
+        let store = self
+            .active_session_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(store) = store {
+            super::resources::evict_expired_sessions(&store).await;
+        }
     }
 
     /// Called on authentication before insertion; no task or store I/O is needed.

@@ -190,18 +190,11 @@ fn verify_identity(conn: &impl SqlExecutor, expected: &StoreRegistration) -> Res
     verify_identity_version(conn, expected, VERSION)
 }
 
-fn verify_identity_row(
-    conn: &impl SqlExecutor,
+fn verify_identity_values(
+    identity: Option<(String, String, Option<i64>)>,
     expected_store_id: &str,
     expected_dedicated: Option<i64>,
 ) -> Result<()> {
-    let identity = conn
-        .query_row(
-            "SELECT schema_family,store_id,dedicated_guild_id FROM store_identity WHERE singleton=1",
-            (),
-            |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?, r.get::<Option<i64>>(2)?)),
-        )
-        .optional()?;
     let Some((family, id, dedicated)) = identity else {
         return Err(StoreCheckError::Schema(format!(
             "store {} has no identity row",
@@ -223,6 +216,21 @@ fn verify_identity_row(
     Ok(())
 }
 
+fn verify_identity_row(
+    conn: &impl SqlExecutor,
+    expected_store_id: &str,
+    expected_dedicated: Option<i64>,
+) -> Result<()> {
+    let identity = conn
+        .query_row(
+            "SELECT schema_family,store_id,dedicated_guild_id FROM store_identity WHERE singleton=1",
+            (),
+            |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?, r.get::<Option<i64>>(2)?)),
+        )
+        .optional()?;
+    verify_identity_values(identity, expected_store_id, expected_dedicated)
+}
+
 fn clear_identity_memo_for_versions(
     slot: &std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>,
     probe_schema_version: i64,
@@ -238,16 +246,27 @@ fn clear_identity_memo_for_versions(
     }
 }
 
+fn is_missing_schema_object_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("no such table") || message.contains("no such column")
+    })
+}
+
 fn verify_identity_version(
     conn: &impl SqlExecutor,
     expected: &StoreRegistration,
     wanted: i64,
 ) -> Result<()> {
     const PROBE_SQL: &str = "SELECT (SELECT schema_version FROM pragma_schema_version), (SELECT user_version FROM pragma_user_version)";
+    const FAST_VERIFY_SQL: &str = "SELECT
+        (SELECT schema_version FROM pragma_schema_version),
+        (SELECT user_version FROM pragma_user_version),
+        (SELECT schema_family FROM store_identity WHERE singleton=1),
+        (SELECT store_id FROM store_identity WHERE singleton=1),
+        (SELECT dedicated_guild_id FROM store_identity WHERE singleton=1)";
     const CATALOG_SQL: &str = "SELECT (SELECT user_version FROM pragma_user_version), (SELECT schema_version FROM pragma_schema_version), json_group_array(json_array(type,name)) FROM sqlite_master";
 
-    let (probe_schema_version, probe_user_version): (i64, i64) =
-        conn.query_row(PROBE_SQL, (), |r| Ok((r.get(0)?, r.get(1)?)))?;
     let slot = conn.schema_verification_slot();
     let cached = slot
         .lock()
@@ -255,19 +274,40 @@ fn verify_identity_version(
         .clone();
     let expected_store_id = expected.id().as_str();
     let expected_dedicated = owner(expected);
-    if let Some(memo) = cached
-        && memo.schema_version == probe_schema_version
-        && memo.user_version == probe_user_version
+
+    let (probe_schema_version, probe_user_version) = if let Some(memo) = cached
         && memo.user_version == wanted
         && memo.store_id == expected_store_id
         && memo.dedicated_guild_id == expected_dedicated
     {
-        let hit = verify_identity_row(conn, expected_store_id, expected_dedicated);
-        if hit.is_err() {
-            clear_identity_memo_for_versions(&slot, probe_schema_version, probe_user_version);
+        match conn.query_row(FAST_VERIFY_SQL, (), |r| {
+            let schema_version: i64 = r.get(0)?;
+            let user_version: i64 = r.get(1)?;
+            let family: Option<String> = r.get(2)?;
+            let store_id: Option<String> = r.get(3)?;
+            let dedicated: Option<i64> = r.get(4)?;
+            Ok((schema_version, user_version, family, store_id, dedicated))
+        }) {
+            Ok((schema_version, user_version, family, store_id, dedicated))
+                if schema_version == memo.schema_version && user_version == memo.user_version =>
+            {
+                let identity = family.zip(store_id).map(|(f, id)| (f, id, dedicated));
+                let hit = verify_identity_values(identity, expected_store_id, expected_dedicated);
+                if hit.is_err() {
+                    clear_identity_memo_for_versions(&slot, schema_version, user_version);
+                }
+                return hit;
+            }
+            Ok((schema_version, user_version, ..)) => (schema_version, user_version),
+            Err(error) if is_missing_schema_object_error(&error) => {
+                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                conn.query_row(PROBE_SQL, (), |r| Ok((r.get(0)?, r.get(1)?)))?
+            }
+            Err(error) => return Err(error),
         }
-        return hit;
-    }
+    } else {
+        conn.query_row(PROBE_SQL, (), |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
 
     let full = (|| -> Result<()> {
         let (version, schema_version, objects): (i64, i64, String) =
@@ -631,6 +671,63 @@ impl GuildDataStore {
     /// Verify an existing store without creating its schema or bindings.
     pub fn open(options: GuildStoreOptions, expected: StoreRegistration) -> Result<Self> {
         Self::connect(options, expected, false)
+    }
+
+    /// Single-open path for `TenantRuntime`: checks stamped identity on the
+    /// same bootstrap connection used for schema initialization/verification,
+    /// avoiding a separate throwaway `DbRuntime` + `libsql::Database` open.
+    pub(crate) fn open_checked(
+        options: GuildStoreOptions,
+        configured: StoreRegistration,
+        create: bool,
+        check_empty_allowed: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        let opts = DbOpenOptions {
+            path: options.path,
+            url: options.url,
+            token: options.token,
+            pool_size: options.pool_size,
+            migrate: false,
+            read_only: options.read_only,
+            default_prefix: String::new(),
+            retention_days: 0,
+        };
+        let resolved_expected = std::cell::RefCell::new(configured.clone());
+        let db = Db::open_pool(
+            &opts,
+            !opts.read_only,
+            PoolScope::GuildStore,
+            |conn| {
+                let stamped = read_existing_registration(conn)?;
+                if stamped.is_none() {
+                    check_empty_allowed()?;
+                }
+                let expected = if opts.read_only {
+                    let Some(stamped) = stamped else {
+                        return Err(SchemaNotReady(
+                            "guild store is not ready. Start the bot so it can create the store, then start the API."
+                                .into(),
+                        )
+                        .into());
+                    };
+                    anyhow::ensure!(
+                        stamped.policy() == configured.policy(),
+                        "configured guild store ownership conflicts with the store identity"
+                    );
+                    stamped
+                } else {
+                    configured.clone()
+                };
+                *resolved_expected.borrow_mut() = expected.clone();
+                initialize_store(conn, &expected, create)
+            },
+            |_| Ok(()),
+        )?;
+        Ok(Self {
+            db,
+            expected: resolved_expected.into_inner(),
+            core: None,
+        })
     }
 
     /// Build a store with the real guild migrations through `version` and stop there.

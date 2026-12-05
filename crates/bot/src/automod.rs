@@ -251,7 +251,20 @@ impl<'a> MessageText<'a> {
     }
 
     fn matches_badword(&self, patterns: &[Regex]) -> bool {
-        patterns.iter().any(|pattern| self.matches_pattern(pattern))
+        if patterns.is_empty() {
+            return false;
+        }
+        // Check raw text across all patterns first so raw matches skip
+        // Unicode normalization and space compaction completely.
+        if patterns.iter().any(|pattern| pattern.is_match(self.raw)) {
+            return true;
+        }
+        let normalized = self.normalized();
+        if patterns.iter().any(|pattern| pattern.is_match(normalized)) {
+            return true;
+        }
+        let compact = self.compact();
+        patterns.iter().any(|pattern| pattern.is_match(compact))
     }
 
     fn matches_known_spam(&self, cfg: &CachedGuildConfig) -> bool {
@@ -365,8 +378,8 @@ impl Default for AutomodEngine {
 impl AutomodEngine {
     pub fn new() -> Self {
         Self {
-            state: DashMap::new(),
-            member_joins: DashMap::new(),
+            state: DashMap::with_shard_amount(16),
+            member_joins: DashMap::with_shard_amount(8),
             onboarding_matches: Default::default(),
             last_prune: Mutex::new(AutomodInstant::now()),
             replies: channel_reply::Replies::default(),
@@ -419,6 +432,12 @@ impl AutomodEngine {
         let joined_now = Instant::now();
         self.member_joins
             .retain(|_, t| joined_now.duration_since(*t) < Duration::from_secs(24 * 3600));
+        if self.state.capacity() > self.state.len().saturating_mul(4).max(64) {
+            self.state.shrink_to_fit();
+        }
+        if self.member_joins.capacity() > self.member_joins.len().saturating_mul(4).max(64) {
+            self.member_joins.shrink_to_fit();
+        }
         self.onboarding_matches.prune();
         self.replies.prune(now);
         *self.last_prune.lock() = now;
@@ -426,9 +445,14 @@ impl AutomodEngine {
 
     /// Cheap periodic prune: only runs at most once a minute.
     pub fn maybe_prune(&self) {
-        if self.last_prune.lock().elapsed() > Duration::from_secs(60) {
-            self.prune();
+        let Some(last) = self.last_prune.try_lock() else {
+            return;
+        };
+        if last.elapsed() <= Duration::from_secs(60) {
+            return;
         }
+        drop(last);
+        self.prune();
     }
 
     /// Evaluates all enabled rules for a message. Returns the pending action
@@ -440,8 +464,8 @@ impl AutomodEngine {
         let text = MessageText::new(ctx.content);
         let literal = LazyCell::new(|| ctx.content.to_lowercase());
         let message_words = LazyCell::new(|| text.word_forms(&literal));
-        let has_url = URL_RE.is_match(ctx.content);
-        let has_invite = INVITE_RE.is_match(ctx.content);
+        let has_url = LazyCell::new(|| URL_RE.is_match(ctx.content));
+        let has_invite = LazyCell::new(|| INVITE_RE.is_match(ctx.content));
 
         let mut best: Option<PendingAction> = None;
         let mut velocity_fallback = None;
@@ -472,11 +496,11 @@ impl AutomodEngine {
                     ctx.joined_secs_ago
                         .map(|s| s <= param_u64(rule, "grace_secs", 120))
                         .unwrap_or(false)
-                        && (has_url || has_invite)
+                        && (*has_url || *has_invite)
                 }
                 "badword" => text.matches_badword(&cfg.regexes),
                 "known_spam" => text.matches_known_spam(cfg),
-                "invite" => has_invite && !self.invite_allowed(rule, ctx.content),
+                "invite" => *has_invite && !self.invite_allowed(rule, ctx.content),
                 // Velocity observes each eligible message under the strike bucket lock.
                 "velocity" => true,
                 "account_age" => ctx
@@ -604,7 +628,7 @@ impl AutomodEngine {
                     use jmodguard::custom_rules::{channel_link_blocked, content_toggle};
                     (content_toggle(rule, "attachments") && ctx.attachment_count > 0)
                         || (content_toggle(rule, "stickers") && ctx.sticker_count > 0)
-                        || (has_url
+                        || (*has_url
                             && URL_RE
                                 .find_iter(ctx.content)
                                 .any(|m| channel_link_blocked(rule, m.as_str())))
@@ -697,18 +721,19 @@ impl AutomodEngine {
     }
 
     fn invite_allowed(&self, rule: &RuleDef, content: &str) -> bool {
-        let allow: Vec<String> = rule
+        let Some(allow) = rule
             .params
             .get("allowlist_codes")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        if allow.is_empty() {
+            .and_then(serde_json::Value::as_array)
+        else {
+            return false;
+        };
+        if allow.is_empty() || !allow.iter().all(serde_json::Value::is_string) {
             return false;
         }
         INVITE_RE.captures_iter(content).any(|c| {
             c.get(1)
-                .map(|m| allow.iter().any(|a| a == m.as_str()))
-                .unwrap_or(false)
+                .is_some_and(|m| allow.iter().any(|a| a.as_str() == Some(m.as_str())))
         })
     }
 }

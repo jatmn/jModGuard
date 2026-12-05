@@ -348,6 +348,20 @@ impl PullZonePurge {
     }
 }
 
+fn purge_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(existing) = CLIENT.get() {
+        return Ok(existing);
+    }
+    let built = http_client_builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 /// Purge the WebUI Pull Zone after a successful Storage publish. Returns
 /// whether a purge was sent and accepted. Never logs the key or a response body.
 async fn purge_webui_cache(
@@ -361,10 +375,7 @@ async fn purge_webui_cache(
         );
         return Ok(false);
     };
-    let http = http_client_builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let http = purge_http_client()?;
     let url = format!("{api}/pullzone/{}/purgeCache", purge.zone);
     for attempt in 1..=PURGE_ATTEMPTS {
         match http

@@ -352,6 +352,8 @@ fn log_delivery_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
             .use_rustls_tls()
             .build()
             .expect("log delivery client")
@@ -1008,6 +1010,28 @@ impl RememberedDiscordTargets {
             .member_moderation_generation_floor
             .load(Ordering::SeqCst);
         self.insert_member_recovery_slot(state, guild, user, generation, now);
+    }
+
+    pub(crate) fn prune_now(&self) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        self.prune_recovery_metadata(&mut state, now);
+        state.expires.retain(|_, until| *until > now);
+        if state.expires.capacity() > state.expires.len().saturating_mul(4).max(64) {
+            state.expires.shrink_to_fit();
+        }
+        if state.guild_recovery.capacity() > state.guild_recovery.len().saturating_mul(4).max(64) {
+            state.guild_recovery.shrink_to_fit();
+        }
+        if state.member_moderation_recovery.capacity()
+            > state
+                .member_moderation_recovery
+                .len()
+                .saturating_mul(4)
+                .max(64)
+        {
+            state.member_moderation_recovery.shrink_to_fit();
+        }
     }
 
     fn insert_permanent(

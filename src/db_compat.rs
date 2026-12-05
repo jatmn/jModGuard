@@ -485,13 +485,25 @@ impl DbRuntime {
     }
 
     pub fn with_operation_timeout(operation_timeout: Option<Duration>) -> Result<Self> {
+        Self::with_operation_timeout_workers(operation_timeout, 2)
+    }
+
+    pub(crate) fn with_operation_timeout_workers(
+        operation_timeout: Option<Duration>,
+        worker_threads: usize,
+    ) -> Result<Self> {
+        let worker_threads = worker_threads.max(1);
+        let max_blocking = worker_threads.saturating_mul(4).max(2);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let join = std::thread::Builder::new()
             .name("jmodguard-db-owner".into())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(worker_threads)
+                    .max_blocking_threads(max_blocking)
+                    .thread_stack_size(1024 * 1024)
                     .enable_all()
                     .thread_name("jmodguard-db")
                     .build();
@@ -1425,7 +1437,8 @@ fn sql_kind(sql: &str) -> Result<SqlKind> {
                             | "freelist_count"
                             | "user_version"
                             | "query_only"
-                            | "foreign_keys",
+                            | "foreign_keys"
+                            | "cache_size",
                         None,
                     ) | (
                         "table_info" | "index_info" | "index_list",
@@ -1603,6 +1616,7 @@ fn require_connection_setup_batch(sql: &str) -> Result<()> {
                         | "foreign_keys"
                         | "recursive_triggers"
                         | "query_only"
+                        | "cache_size"
                 )
             }
             Cmd::Stmt(Stmt::Begin(..) | Stmt::Commit(..) | Stmt::Rollback { .. }) => true,

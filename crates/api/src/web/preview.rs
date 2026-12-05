@@ -222,10 +222,16 @@ fn active_grant(app: &ApiState, token: &str) -> Option<PreviewGrant> {
     None
 }
 
-fn prune_expired(app: &ApiState) {
-    let now = Instant::now();
+pub(super) fn prune_expired_in(app: &ApiState, now: Instant) {
     app.preview
         .retain(|_, grant| grant.lifetime(now) == GrantLifetime::Active);
+    if app.preview.capacity() > app.preview.len().saturating_mul(4).max(32) {
+        app.preview.shrink_to_fit();
+    }
+}
+
+fn prune_expired(app: &ApiState) {
+    prune_expired_in(app, Instant::now());
 }
 
 fn schedule_expiration(app: &Arc<ApiState>, token: String) {

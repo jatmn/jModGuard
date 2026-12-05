@@ -560,6 +560,12 @@ impl Detector {
                 || !g.watermarks.is_empty()
                 || now.duration_since(g.budget.start) < Duration::from_secs(60)
         });
+        if guilds.capacity() > guilds.len().saturating_mul(4).max(32) {
+            guilds.shrink_to_fit();
+        }
+        if index.capacity() > index.len().saturating_mul(4).max(64) {
+            index.shrink_to_fit();
+        }
     }
     pub fn author_of(&self, guild: u64, channel: u64, message: u64) -> Option<u64> {
         self.state

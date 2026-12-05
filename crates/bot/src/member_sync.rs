@@ -94,6 +94,8 @@ impl ReadyCoverage {
     }
 
     fn acknowledge(&mut self, key: (i64, String), generation: u64) {
+        self.acknowledged
+            .retain(|(guild_id, enrollment_id), _| *guild_id != key.0 || *enrollment_id == key.1);
         self.acknowledged.insert(key, generation);
     }
 }

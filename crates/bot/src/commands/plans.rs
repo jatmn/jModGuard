@@ -149,11 +149,12 @@ pub async fn run(env: &CmdEnv<'_>, steps: &[PlanStep]) -> Result<BehaviorOutcome
         .iter()
         .any(|event| event == "plan_executed")
     {
-        let log_vars = super::command_log_vars(
+        let log_vars = super::command_log_vars_in_guild(
             &env.cmd.name,
             "plan_executed",
             &vars,
             &env.ctx.cache,
+            Some(env.guild_id),
             env.actor,
             env.channel_id,
         );
@@ -381,11 +382,12 @@ async fn run_step(
             let mut v = vars.clone();
             v.insert("content".into(), text);
             require_plan_writer(&env.app.activation).await?;
-            let v = super::command_log_vars(
+            let v = super::command_log_vars_in_guild(
                 &env.cmd.name,
                 event,
                 &v,
                 &env.ctx.cache,
+                Some(guild_id),
                 env.actor,
                 env.channel_id,
             );

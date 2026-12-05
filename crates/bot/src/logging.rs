@@ -234,6 +234,17 @@ impl MemberAuditState {
 }
 
 impl MemberAuditClaims {
+    pub(crate) fn prune(&self) {
+        let mut state = self.inner.lock();
+        state.prune();
+        if state.claimed.capacity() > state.claimed.len().saturating_mul(4).max(64) {
+            state.claimed.shrink_to_fit();
+        }
+        if state.subjects.capacity() > state.subjects.len().saturating_mul(4).max(64) {
+            state.subjects.shrink_to_fit();
+        }
+    }
+
     pub(crate) fn observe_event(
         &self,
         guild: u64,
@@ -946,6 +957,20 @@ impl MemberJoinContext {
             false
         });
     }
+
+    pub(crate) fn prune(&self) {
+        let now = Instant::now();
+        let mut entries = self.inner.lock();
+        while let Some(&(seen, expired)) = entries.by_age.first()
+            && now.duration_since(seen) >= MEMBER_JOINS_KEEP
+        {
+            entries.by_age.pop_first();
+            entries.by_member.remove(&expired);
+        }
+        if entries.by_member.capacity() > entries.by_member.len().saturating_mul(4).max(64) {
+            entries.by_member.shrink_to_fit();
+        }
+    }
 }
 
 pub(crate) fn member_join_vars(
@@ -1015,6 +1040,17 @@ pub struct EditReportDedup {
 }
 
 impl EditReportDedup {
+    pub(crate) fn prune(&self) {
+        let now = tokio::time::Instant::now();
+        let mut entries = self.inner.lock();
+        entries.retain(|_, (at, window)| {
+            now.duration_since(*at) < EDIT_REPORT_KEEP || Arc::strong_count(window) > 1
+        });
+        if entries.capacity() > entries.len().saturating_mul(4).max(64) {
+            entries.shrink_to_fit();
+        }
+    }
+
     /// Partials received together share a window even if a queued store read
     /// delays admission. Only a report with a qualifying change claims its timestamp.
     pub(crate) fn window(&self, key: EditKey) -> Option<Arc<EditReportWindow>> {
@@ -1046,6 +1082,16 @@ impl EditReportDedup {
 #[derive(Default)]
 pub struct SnippetCache {
     inner: Mutex<SnippetEntries>,
+}
+
+impl SnippetCache {
+    pub(crate) fn prune(&self) {
+        let mut cache = self.inner.lock();
+        cache.expire(Instant::now());
+        if cache.by_guild.capacity() > cache.by_guild.len().saturating_mul(4).max(64) {
+            cache.by_guild.shrink_to_fit();
+        }
+    }
 }
 
 type SnippetKey = (u64, u64, u64);

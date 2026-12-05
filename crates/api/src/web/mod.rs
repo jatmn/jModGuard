@@ -386,9 +386,9 @@ impl AuthCtx {
     /// display-cached (`CachedOk`) context — that reopens the post-demotion
     /// window (see `copy_config` → source guild).
     pub fn can_manage(&self, guild_id: u64) -> bool {
-        self.manageable_guilds()
+        self.guilds
             .iter()
-            .any(|g| g.id == guild_id.to_string())
+            .any(|g| g.id.parse::<u64>().ok() == Some(guild_id) && g.manage_permission())
     }
 
     /// Discord moderation permission in this guild from the checked snapshot.
@@ -396,13 +396,13 @@ impl AuthCtx {
     pub fn can_moderate(&self, guild_id: u64) -> bool {
         self.guilds
             .iter()
-            .any(|g| g.id == guild_id.to_string() && g.moderation_permission())
+            .any(|g| g.id.parse::<u64>().ok() == Some(guild_id) && g.moderation_permission())
     }
 
     pub fn can_ban_members(&self, guild_id: u64) -> bool {
         self.guilds
             .iter()
-            .any(|g| g.id == guild_id.to_string() && g.ban_members_permission())
+            .any(|g| g.id.parse::<u64>().ok() == Some(guild_id) && g.ban_members_permission())
     }
 
     pub fn discord_user_id(&self) -> u64 {
@@ -2006,8 +2006,18 @@ where
 
 /// Keep `Cookie` on `Vary` without dropping tokens other layers already set (CORS `Origin`).
 fn vary_including_cookie<B>(response: &axum::http::Response<B>) -> Option<HeaderValue> {
+    let mut existing = response.headers().get_all(VARY).iter().peekable();
+    let Some(first) = existing.next() else {
+        return Some(HeaderValue::from_static("Cookie"));
+    };
+    if existing.peek().is_none()
+        && let Ok(text) = first.to_str()
+        && text.trim().eq_ignore_ascii_case("Cookie")
+    {
+        return Some(HeaderValue::from_static("Cookie"));
+    }
     let mut tokens = Vec::new();
-    for value in response.headers().get_all(VARY) {
+    for value in std::iter::once(first).chain(existing) {
         let Ok(text) = value.to_str() else {
             continue;
         };
@@ -2546,6 +2556,7 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
     }
     let cross_origin = !cors_origins.is_empty();
     let same_site = session_same_site(cross_origin, secure);
+    app.set_active_session_store(session_store.clone());
     let session_layer = SessionManagerLayer::new(resources::CountedStore(session_store))
         .with_name(SESSION_COOKIE_NAME)
         .with_secure(secure)
@@ -2882,7 +2893,9 @@ fn role_access_possible(auth: &AuthCtx, guild_id: u64) -> bool {
     if preview::current().is_some() {
         return auth.role_access.is_some_and(|(guild, _)| guild == guild_id);
     }
-    auth.guilds.iter().any(|g| g.id == guild_id.to_string())
+    auth.guilds
+        .iter()
+        .any(|g| g.id.parse::<u64>().ok() == Some(guild_id))
 }
 
 fn admit_role_level(
@@ -3080,18 +3093,42 @@ async fn role_access_guilds(
                 return;
             }
         };
+        const ROLE_DISCOVERY_CONCURRENCY: usize = 4;
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut handle_joined =
+            |joined: Result<(String, ApiResult<Option<AccessLevel>>), tokio::task::JoinError>| {
+                match joined {
+                    Ok((guild_id, Ok(Some(level)))) => granted.push((guild_id, level)),
+                    Ok((_, Ok(None))) => {}
+                    Ok((_, Err(error))) if error.0.is::<MemberScopeMissing>() => {
+                        scope_missing = true;
+                    }
+                    Ok((guild_id, Err(error))) => {
+                        tracing::debug!(guild_id, "role access not listed: {:#}", error.0);
+                        incomplete = true;
+                    }
+                    Err(_) => incomplete = true,
+                }
+            };
         for enrollment in enrollments {
             let guild_id = enrollment.guild_id.to_string();
             enrolled.push(guild_id.clone());
-            match guild_role_level(app, session, auth, &enrollment).await {
-                Ok(Some(level)) => granted.push((guild_id, level)),
-                Ok(None) => {}
-                Err(error) if error.0.is::<MemberScopeMissing>() => scope_missing = true,
-                Err(error) => {
-                    tracing::debug!(guild_id, "role access not listed: {:#}", error.0);
-                    incomplete = true;
+            while tasks.len() >= ROLE_DISCOVERY_CONCURRENCY {
+                match tasks.join_next().await {
+                    Some(joined) => handle_joined(joined),
+                    None => break,
                 }
             }
+            let app = Arc::clone(app);
+            let session = session.clone();
+            let auth = auth.clone();
+            tasks.spawn(async move {
+                let result = guild_role_level(&app, &session, &auth, &enrollment).await;
+                (guild_id, result)
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            handle_joined(joined);
         }
     };
     if tokio::time::timeout(ROLE_DISCOVERY_TIMEOUT, discovery)
