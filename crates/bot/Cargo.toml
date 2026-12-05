@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Control-listener fixture hooks for API handoff tests.
+test-support = []
+
 [dependencies]
 jmodguard = { path = "../.." }
 anyhow = "1"

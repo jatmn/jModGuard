@@ -417,6 +417,12 @@ impl Fixture {
         }
     }
     async fn attach_save_writer(&mut self) -> Arc<jmodguard_bot::state::BotState> {
+        self.attach_save_writer_with(Default::default()).await
+    }
+    async fn attach_save_writer_with(
+        &mut self,
+        hooks: jmodguard_bot::control_server::ListenerTestHooks,
+    ) -> Arc<jmodguard_bot::state::BotState> {
         let mut cfg = crate::config::BotProcessConfig::default();
         cfg.db.path = self.path.clone();
         cfg.bot.owner_id = 42;
@@ -440,7 +446,7 @@ impl Fixture {
             .await
             .unwrap()
         );
-        let target = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
+        let target = jmodguard_bot::control_server::spawn_with_test_hooks(Arc::clone(&bot), hooks)
             .unwrap()
             .unwrap();
         self.use_writer_link(target);
@@ -3818,36 +3824,40 @@ async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
     let mut f = Fixture::new(true).await;
     f.enroll(10).await;
     let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    let bot = f.attach_save_writer().await;
+    // The writer checks request expiry against this fixture clock. A fixed past
+    // instant precedes the expiry the API stamps on every attempt.
+    const BEFORE_EXPIRY_MS: i64 = 1_700_000_000_000;
+    let writer_clock = Arc::new(std::sync::atomic::AtomicI64::new(BEFORE_EXPIRY_MS));
+    let (completion, completed) = tokio::sync::oneshot::channel();
+    let bot = f
+        .attach_save_writer_with(jmodguard_bot::control_server::ListenerTestHooks {
+            completion: Some(completion),
+            wall_time_ms: Some(Arc::clone(&writer_clock)),
+            ..Default::default()
+        })
+        .await;
     let hold = bot.activation.hold_rule();
     let id = "d".repeat(64);
     let body = serde_json::json!({"scope":"guild", "pattern":"after-expiry"});
     let path = "/api/guilds/10/badwords";
-    let started = tokio::time::Instant::now();
     assert_eq!(
         f.request_save("POST", path, &body, (&id, false), &enrollment.id)
             .await
             .0,
         StatusCode::ACCEPTED
     );
-    tokio::time::sleep_until(
-        started
-            + std::time::Duration::from_millis(
-                jmodguard::control::CONTROL_REQUEST_LIFETIME_MS as u64 + 100,
-            ),
-    )
-    .await;
+    writer_clock.store(i64::MAX, Ordering::SeqCst);
     drop(hold);
-    let (status, rejection) = loop {
-        let reply = f
-            .request_save("POST", path, &body, (&id, true), &enrollment.id)
-            .await;
-        if reply.0 != StatusCode::ACCEPTED {
-            break reply;
-        }
-        assert!(started.elapsed() < std::time::Duration::from_secs(18));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), completed)
+        .await
+        .expect("the held save did not finish after release")
+        .expect("the writer dropped its completion signal");
+    // Lookups answer from the stored result without reading the writer clock.
+    // Reset it so the fresh submission below reaches a live expiry check.
+    writer_clock.store(BEFORE_EXPIRY_MS, Ordering::SeqCst);
+    let (status, rejection) = f
+        .request_save("POST", path, &body, (&id, true), &enrollment.id)
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejection}");
     assert_eq!(rejection["code"], "save_expired");
     assert!(db::list_badwords(&bot.db, 10).await.unwrap().is_empty());

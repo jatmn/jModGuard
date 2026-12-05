@@ -778,25 +778,20 @@ async fn background_check_records_http_429_and_does_not_retry() {
 async fn background_check_skips_record_when_update_lease_held() {
     let (bot, app, path, _enrollment) = linked_writer("bg-lease").await;
     let owner = test_release("bot", "latest", '3');
-    let now = chrono::Utc::now().timestamp();
-    app.commit(db::ControlOp::RecordUpdateCheck {
-        component: "bot".into(),
-        channel: "latest".into(),
-        candidate: Some(owner.clone()),
-        error: None,
-        now,
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        db::component_update(&bot.db, "bot")
-            .await
-            .unwrap()
-            .candidate
-            .unwrap()
-            .digest,
-        owner.digest
+    assert!(
+        record_release_checks(
+            &app,
+            |component, channel| discover_release(component, channel, '3'),
+            RELEASE_LOOKUP_TIMEOUT,
+            pending_shutdown(),
+        )
+        .await
+        .finished
     );
+    let seeded = db::component_update(&bot.db, "bot").await.unwrap();
+    assert_eq!(seeded.candidate.unwrap().digest, owner.digest);
+    // Claim at the completed check's UTC timestamp, the clock the next check uses.
+    let now = seeded.checked_at.expect("seed bot check was recorded");
     let held = "ab".repeat(16);
     let claim = app
         .commit(db::ControlOp::ClaimUpdateLease {
@@ -839,16 +834,6 @@ async fn background_check_skips_record_when_update_lease_held() {
 #[tokio::test(flavor = "multi_thread")]
 async fn background_check_skips_scheduled_install_when_update_lease_held() {
     let (bot, app, path, _enrollment) = linked_writer("bg-lease-install").await;
-    let now = chrono::Utc::now().timestamp();
-    for component in ["bot", "api"] {
-        app.commit(db::ControlOp::RecordBakedComponentRunning {
-            component: component.into(),
-            observation: running_observation(now),
-            now,
-        })
-        .await
-        .unwrap();
-    }
     app.commit(db::ControlOp::SetUpdatePolicy {
         component: "bot".into(),
         channel: "nightly".into(),
@@ -865,16 +850,7 @@ async fn background_check_skips_scheduled_install_when_update_lease_held() {
     })
     .await
     .unwrap();
-    let bot_seed = promoted_release("bot", "nightly", '0');
-    app.commit(db::ControlOp::RecordUpdateCheck {
-        component: "bot".into(),
-        channel: "nightly".into(),
-        candidate: Some(bot_seed),
-        error: None,
-        now,
-    })
-    .await
-    .unwrap();
+    let now = seed_promoted_checks(&app, &bot.db).await;
     let held = "cd".repeat(16);
     let claim = app
         .commit(db::ControlOp::ClaimUpdateLease {
@@ -1140,10 +1116,29 @@ fn promoted_release(component: &str, channel: &str, nibble: char) -> db::Compone
     release
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn background_check_still_schedules_promoted_cadences() {
-    let (bot, app, path, _enrollment) = linked_writer("bg-cadence").await;
-    let now = chrono::Utc::now().timestamp();
+/// Records promoted `'0'` candidates through a release check, then observes the
+/// bot and API at that check's UTC timestamp, the clock scheduled installs use.
+/// Returns the timestamp.
+async fn seed_promoted_checks(app: &Arc<ApiState>, writer: &Db) -> i64 {
+    assert!(
+        record_release_checks(
+            app,
+            |component, channel| {
+                let release = promoted_release(component, channel, '0');
+                Box::pin(async move { Ok(release) })
+            },
+            RELEASE_LOOKUP_TIMEOUT,
+            pending_shutdown(),
+        )
+        .await
+        .finished
+    );
+    let checked = db::component_update(writer, "bot").await.unwrap();
+    assert_eq!(
+        checked.candidate,
+        Some(promoted_release("bot", &checked.channel, '0'))
+    );
+    let now = checked.checked_at.expect("seed bot check was recorded");
     for component in ["bot", "api"] {
         app.commit(db::ControlOp::RecordBakedComponentRunning {
             component: component.into(),
@@ -1153,6 +1148,12 @@ async fn background_check_still_schedules_promoted_cadences() {
         .await
         .unwrap();
     }
+    now
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_check_still_schedules_promoted_cadences() {
+    let (bot, app, path, _enrollment) = linked_writer("bg-cadence").await;
     app.commit(db::ControlOp::SetUpdatePolicy {
         component: "bot".into(),
         channel: "nightly".into(),
@@ -1169,6 +1170,7 @@ async fn background_check_still_schedules_promoted_cadences() {
     })
     .await
     .unwrap();
+    seed_promoted_checks(&app, &bot.db).await;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // The loop reports each tick it finishes, scheduled installs included.
     let (parked_tx, mut parked_rx) = tokio::sync::watch::channel(0u32);
@@ -1228,14 +1230,6 @@ async fn background_check_still_schedules_promoted_cadences() {
 #[tokio::test(flavor = "multi_thread")]
 async fn scheduled_install_respects_active_lease_without_skip_set() {
     let (bot, app, path, _enrollment) = linked_writer("bg-active-lease").await;
-    let now = chrono::Utc::now().timestamp();
-    app.commit(db::ControlOp::RecordBakedComponentRunning {
-        component: "bot".into(),
-        observation: running_observation(now),
-        now,
-    })
-    .await
-    .unwrap();
     app.commit(db::ControlOp::SetUpdatePolicy {
         component: "bot".into(),
         channel: "stable".into(),
@@ -1244,16 +1238,7 @@ async fn scheduled_install_respects_active_lease_without_skip_set() {
     })
     .await
     .unwrap();
-    let seed = promoted_release("bot", "stable", '0');
-    app.commit(db::ControlOp::RecordUpdateCheck {
-        component: "bot".into(),
-        channel: "stable".into(),
-        candidate: Some(seed),
-        error: None,
-        now,
-    })
-    .await
-    .unwrap();
+    let now = seed_promoted_checks(&app, &bot.db).await;
     let held = "ef".repeat(16);
     app.commit(db::ControlOp::ClaimUpdateLease {
         component: "bot".into(),
@@ -1436,6 +1421,21 @@ async fn linked_writer(
     PathBuf,
     db::GuildEnrollment,
 ) {
+    let (bot, path, enrollment) = writer_bot(label).await;
+    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
+        .unwrap()
+        .expect("control listener");
+    let app = linked_api(&path, bound);
+    (bot, app, path, enrollment)
+}
+
+async fn writer_bot(
+    label: &str,
+) -> (
+    Arc<jmodguard_bot::state::BotState>,
+    PathBuf,
+    db::GuildEnrollment,
+) {
     let path = temp_db(label);
     let bot_db = Db::open(&path, 2).unwrap();
     let mut bot_cfg = BotProcessConfig::default();
@@ -1470,35 +1470,147 @@ async fn linked_writer(
             permissions: 1 << 5,
         })
     });
-    let bound = jmodguard_bot::control_server::spawn(Arc::clone(&bot))
-        .unwrap()
-        .expect("control listener");
+    (bot, path, enrollment)
+}
+
+fn linked_api(path: &Path, control_target: std::net::SocketAddr) -> Arc<ApiState> {
     let mut cfg = ApiProcessConfig::default();
-    cfg.db.path = path.clone();
+    cfg.db.path = path.to_path_buf();
     cfg.db.pool_size = 2;
     cfg.bot.control_secret = ControlSecret::new("x".repeat(32));
-    cfg.bot.control_target = bound.to_string();
+    cfg.bot.control_target = control_target.to_string();
     let db = Db::open_with(cfg.db_open_options()).unwrap();
-    let app = ApiState::new(cfg, db).unwrap();
-    (bot, app, path, enrollment)
+    ApiState::new(cfg, db).unwrap()
+}
+
+/// A verified request frame the API sent to the writer.
+struct SentFrame {
+    lookup: bool,
+    expires_ms: i64,
+}
+
+/// Forwards API control connections to the writer. Each request frame is
+/// verified with the shared secret and reported before it is forwarded.
+async fn observed_link(
+    writer: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<SentFrame>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sent, frames) = tokio::sync::mpsc::unbounded_channel();
+    let nonces = Arc::new(std::sync::Mutex::new(jmodguard::control::NonceWindow::new()));
+    tokio::spawn(async move {
+        while let Ok((mut api, _)) = listener.accept().await {
+            let sent = sent.clone();
+            let nonces = Arc::clone(&nonces);
+            tokio::spawn(async move {
+                let Ok(len) = api.read_u32().await else {
+                    return;
+                };
+                let mut body = vec![0; len as usize];
+                if api.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let (op, _, expires_ms, _) =
+                    jmodguard::control::open_frame("x".repeat(32).as_bytes(), &body, &nonces)
+                        .expect("the API sent a valid control frame");
+                let _ = sent.send(SentFrame {
+                    lookup: matches!(op, db::ControlOp::LookupResult),
+                    expires_ms,
+                });
+                let mut writer = tokio::net::TcpStream::connect(writer).await.unwrap();
+                writer.write_all(&len.to_be_bytes()).await.unwrap();
+                writer.write_all(&body).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut api, &mut writer).await;
+            });
+        }
+    });
+    (addr, frames)
+}
+
+async fn next_frame(frames: &mut tokio::sync::mpsc::UnboundedReceiver<SentFrame>) -> SentFrame {
+    tokio::time::timeout(Duration::from_secs(20), frames.recv())
+        .await
+        .expect("the API did not send the expected frame")
+        .expect("the observed link stopped")
+}
+
+/// A held write whose first reply timed out, so the API is polling for its result.
+struct HeldWrite {
+    bot: Arc<jmodguard_bot::state::BotState>,
+    app: Arc<ApiState>,
+    path: PathBuf,
+    enrollment: db::GuildEnrollment,
+    hold: jmodguard_bot::activation::RuleHold,
+    writer_clock: Arc<std::sync::atomic::AtomicI64>,
+    expires_ms: i64,
+    pending: tokio::task::JoinHandle<anyhow::Result<(bool, serde_json::Value)>>,
+}
+
+/// The writer's expiry checks read `writer_clock`; the API stamps each
+/// request's expiry from its own wall clock.
+async fn held_write(label: &str, pattern: &str) -> HeldWrite {
+    let (bot, path, enrollment) = writer_bot(label).await;
+    let writer_clock = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let (waiting, held) = tokio::sync::oneshot::channel();
+    let bound = jmodguard_bot::control_server::spawn_with_test_hooks(
+        Arc::clone(&bot),
+        jmodguard_bot::control_server::ListenerTestHooks {
+            waiting_for_moderation: Some(waiting),
+            wall_time_ms: Some(Arc::clone(&writer_clock)),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .expect("control listener");
+    let (link, mut frames) = observed_link(bound).await;
+    let app = linked_api(&path, link);
+    let hold = bot.activation.hold_rule();
+    let app_task = Arc::clone(&app);
+    let op = add_badword(&enrollment, pattern);
+    let pending = tokio::spawn(async move { app_task.commit_json_actor(7, op).await });
+    let write = next_frame(&mut frames).await;
+    assert!(!write.lookup, "the first frame is the write");
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .expect("the write did not wait behind the moderation hold")
+        .expect("the writer dropped its hold signal");
+    // The API reads the write reply for at most its socket timeout, then polls.
+    let lookup = next_frame(&mut frames).await;
+    assert!(
+        lookup.lookup,
+        "the API polls after the write reply times out"
+    );
+    assert_eq!(lookup.expires_ms, write.expires_ms);
+    HeldWrite {
+        bot,
+        app,
+        path,
+        enrollment,
+        hold,
+        writer_clock,
+        expires_ms: write.expires_ms,
+        pending,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn held_moderation_saves_one_badword_when_released_before_expiry() {
-    let (bot, app, path, enrollment) = linked_writer("hold-save").await;
-    let hold = bot.activation.hold_rule();
-    let app_task = Arc::clone(&app);
-    let op = add_badword(&enrollment, "once");
-    let pending = tokio::spawn(async move { app_task.commit_json_actor(7, op).await });
-    let admitted = std::time::Instant::now();
-    while bot.activation.in_flight() < 2 {
-        assert!(
-            admitted.elapsed() < std::time::Duration::from_secs(3),
-            "the control job was not admitted"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let HeldWrite {
+        bot,
+        app,
+        path,
+        enrollment,
+        hold,
+        writer_clock,
+        expires_ms,
+        pending,
+    } = held_write("hold-save", "once").await;
+    // Release at the expiry instant itself: the request is still live.
+    writer_clock.store(expires_ms, Ordering::SeqCst);
     drop(hold);
     let saved = pending.await.unwrap().unwrap();
     assert!(!saved.0);
@@ -1516,20 +1628,17 @@ async fn held_moderation_saves_one_badword_when_released_before_expiry() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_applies_once() {
-    let (bot, app, path, enrollment) = linked_writer("hold-expire").await;
-    let hold = bot.activation.hold_rule();
-    let app_task = Arc::clone(&app);
-    let op = add_badword(&enrollment, "late");
-    let pending = tokio::spawn(async move { app_task.commit_json_actor(7, op).await });
-    let admitted = std::time::Instant::now();
-    while bot.activation.in_flight() < 2 {
-        assert!(
-            admitted.elapsed() < std::time::Duration::from_secs(3),
-            "the control job was not admitted"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+    let HeldWrite {
+        bot,
+        app,
+        path,
+        enrollment,
+        hold,
+        writer_clock,
+        expires_ms,
+        pending,
+    } = held_write("hold-expire", "late").await;
+    writer_clock.store(expires_ms + 1, Ordering::SeqCst);
     drop(hold);
     let error = pending.await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "request expired");
@@ -1539,6 +1648,8 @@ async fn held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_
             .unwrap()
             .is_empty()
     );
+    // A fresh attempt is stamped later by the API, so it is live at this instant.
+    writer_clock.store(expires_ms, Ordering::SeqCst);
     let saved = app
         .commit_json_actor(7, add_badword(&enrollment, "late"))
         .await

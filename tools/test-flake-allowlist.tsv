@@ -1,17 +1,5 @@
 # kind<TAB>repo-relative file<TAB>test name<TAB>maximum occurrences<TAB>backlog issue
 # Existing entries may be removed or reduced as tests move to signals and fake clocks.
-clock	crates/api/src/web/enrollment_tests.rs	web::enrollment_tests::expired_save_receipt_permits_a_fresh_explicit_attempt	1	#666
-sleep	crates/api/src/web/enrollment_tests.rs	web::enrollment_tests::expired_save_receipt_permits_a_fresh_explicit_attempt	1	#666
-sleep	crates/api/tests/container_read.rs	private_container_use_accepts_a_delayed_body	1	#666
-sleep	crates/api/tests/launcher_revision.rs	revision_two_api_child_answers_health_and_does_not_exit	1	#666
-clock	crates/api/tests/writer_link.rs	background_check_skips_record_when_update_lease_held	1	#666
-clock	crates/api/tests/writer_link.rs	background_check_skips_scheduled_install_when_update_lease_held	1	#666
-clock	crates/api/tests/writer_link.rs	background_check_still_schedules_promoted_cadences	1	#666
-clock	crates/api/tests/writer_link.rs	held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_applies_once	1	#666
-sleep	crates/api/tests/writer_link.rs	held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_applies_once	2	#666
-clock	crates/api/tests/writer_link.rs	held_moderation_saves_one_badword_when_released_before_expiry	1	#666
-sleep	crates/api/tests/writer_link.rs	held_moderation_saves_one_badword_when_released_before_expiry	2	#666
-clock	crates/api/tests/writer_link.rs	scheduled_install_respects_active_lease_without_skip_set	1	#666
 clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::completed_retry_requeues_stalled_audit_recovery	2	#666
 clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::queued_retry_and_resume_after_initial_completion_keep_the_seed_checkpoint	2	#666
 clock	crates/bot/src/action_worker/tests.rs	action_worker::tests::timed_ban_expiry_directory_save_keeps_a_reban_settled_during_dispatch	1	#666
