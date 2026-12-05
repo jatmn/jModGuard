@@ -3483,13 +3483,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn command_cooldowns_admit_is_atomic_for_concurrent_callers() {
+    #[tokio::test(start_paused = true)]
+    async fn command_cooldowns_admit_is_atomic_for_concurrent_callers() {
         use std::sync::{Arc, Barrier};
 
         const THREADS: usize = 8;
         let cooldowns = Arc::new(CommandCooldowns::default());
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         for round in 0..32u64 {
             let barrier = Arc::new(Barrier::new(THREADS));
             let mut handles = Vec::with_capacity(THREADS);
