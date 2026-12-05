@@ -107,6 +107,9 @@ struct RestartPolicy {
     not_before: Option<Instant>,
     auth_failures: u32,
     auth_retry_at: Option<Instant>,
+    // Integration tests compare the scheduled hold with the actual exit observation.
+    #[cfg(test)]
+    auth_rejected_at: Option<Instant>,
 }
 
 impl RestartPolicy {
@@ -126,6 +129,10 @@ impl RestartPolicy {
                 .saturating_mul(1_u32 << self.auth_failures.min(4))
                 .min(Duration::from_secs(6 * 3600));
             self.auth_failures = self.auth_failures.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.auth_rejected_at = Some(now);
+            }
             self.auth_retry_at = Some(now + delay);
             return;
         }
@@ -239,19 +246,30 @@ enum ReceiptSchedule {
 struct ReceiptBackoff {
     attempt: u32,
     schedule: ReceiptSchedule,
+    #[cfg(test)]
+    fixed_now: Option<Instant>,
 }
 
 impl ReceiptBackoff {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.fixed_now {
+            return now;
+        }
+        Instant::now()
+    }
+
     fn defer(&mut self) {
         let delay = Duration::from_secs(1_u64 << self.attempt.min(6)).min(Duration::from_secs(60));
         self.attempt = self.attempt.saturating_add(1);
-        self.schedule = ReceiptSchedule::After(Instant::now() + delay);
+        self.schedule = ReceiptSchedule::After(self.now() + delay);
     }
     fn reset(&mut self) {
-        *self = Self::default();
+        self.attempt = 0;
+        self.schedule = ReceiptSchedule::Ready;
     }
     fn waiting(&self) -> bool {
-        matches!(self.schedule, ReceiptSchedule::After(at) if Instant::now() < at)
+        matches!(self.schedule, ReceiptSchedule::After(at) if self.now() < at)
     }
 }
 
@@ -577,7 +595,7 @@ fn addr_in_use(error: &anyhow::Error) -> bool {
 async fn bind_health_retry(
     addr: &str,
     reason: &'static str,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     cancel: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
     let mut delay = Duration::from_millis(10);
@@ -588,8 +606,9 @@ async fn bind_health_retry(
                     jmodguard::health::serve_listener_as_with_reason(listener, "launcher", reason),
                 ));
             }
-            Err(error) if addr_in_use(&error) && Instant::now() < deadline => {
-                let pause = delay.min(deadline.saturating_duration_since(Instant::now()));
+            Err(error) if addr_in_use(&error) && tokio::time::Instant::now() < deadline => {
+                let pause =
+                    delay.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
                 if pause.is_zero() {
                     tracing::warn!("launcher health bind stayed busy: {error:#}");
                     return None;
@@ -673,7 +692,7 @@ async fn watch_child_health_from(
                 if let Some(serve) = bind_health_retry(
                     &bind,
                     readiness_for_exit(code),
-                    Instant::now() + POLL,
+                    tokio::time::Instant::now() + POLL,
                     &mut cancel,
                 )
                 .await
