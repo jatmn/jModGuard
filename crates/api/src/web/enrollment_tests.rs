@@ -3852,7 +3852,8 @@ async fn expired_save_receipt_permits_a_fresh_explicit_attempt() {
         .await
         .expect("the held save did not finish after release")
         .expect("the writer dropped its completion signal");
-    // Later requests are live again, so lookups read the stored expired result.
+    // Lookups answer from the stored result without reading the writer clock.
+    // Reset it so the fresh submission below reaches a live expiry check.
     writer_clock.store(BEFORE_EXPIRY_MS, Ordering::SeqCst);
     let (status, rejection) = f
         .request_save("POST", path, &body, (&id, true), &enrollment.id)
