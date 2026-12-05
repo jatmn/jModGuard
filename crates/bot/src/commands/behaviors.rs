@@ -211,6 +211,15 @@ pub(super) async fn run_with_userinfo_identity(
     userinfo_identity: Option<super::userinfo::InvocationIdentity>,
     status_enrollment: Option<&db::GuildEnrollment>,
 ) -> Result<BehaviorOutcome> {
+    run_with_clock(env, userinfo_identity, status_enrollment, chrono::Utc::now).await
+}
+
+async fn run_with_clock(
+    env: &CmdEnv<'_>,
+    userinfo_identity: Option<super::userinfo::InvocationIdentity>,
+    status_enrollment: Option<&db::GuildEnrollment>,
+    now: fn() -> chrono::DateTime<chrono::Utc>,
+) -> Result<BehaviorOutcome> {
     let mut vars = behaviors_base_vars(env);
     let enrollment = if skips_case_enrollment(&env.cmd.behavior) {
         None
@@ -457,7 +466,7 @@ pub(super) async fn run_with_userinfo_identity(
                             enrollment,
                             ban,
                             target.get() as i64,
-                            chrono::Utc::now().timestamp() + i64::from(minutes) * 60,
+                            now().timestamp() + i64::from(minutes) * 60,
                         )
                         .await
                     }
@@ -2627,19 +2636,9 @@ mod tests {
 
     #[tokio::test]
     async fn stats_hanging_api_read_returns_within_fetch_timeout() {
-        use std::io::Read;
-        use std::net::TcpListener;
-        use std::time::Instant;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut buf = [0u8; 256];
-                while stream.read(&mut buf).unwrap_or(0) > 0 {}
-            }
-        });
-
         let path = std::env::temp_dir().join(format!(
             "stats_hanging_api_{:032x}.db",
             rand::random::<u128>()
@@ -2649,15 +2648,23 @@ mod tests {
         cfg.bot.read_target = addr.to_string();
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let app = crate::state::BotState::new(cfg, db.clone()).unwrap();
-        let started = Instant::now();
         let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let text = stats_response(&app, &enrollment, 5).await.unwrap().0;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed
-                < jmodguard::read_link::STATS_FETCH_TIMEOUT + std::time::Duration::from_millis(150),
-            "stats waited {elapsed:?} for a hung API read"
-        );
+        let (_, (text, _)) = tokio::time::timeout(
+            jmodguard::read_link::STATS_FETCH_TIMEOUT + std::time::Duration::from_millis(150),
+            async {
+                tokio::join!(
+                    async {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).await.unwrap();
+                        stream
+                    },
+                    async { stats_response(&app, &enrollment, 5).await.unwrap() }
+                )
+            },
+        )
+        .await
+        .expect("stats must return while the API peer withholds its response");
         assert!(
             stats_field(&text, "Container use").contains("**API CPU:** `unavailable`"),
             "{text:?}"
@@ -2673,13 +2680,22 @@ mod tests {
 
     #[test]
     fn status_does_not_wait_for_a_cpu_sample() {
-        let started = std::time::Instant::now();
-        let embed = crate::templates::stats_with_container_use(
-            crate::templates::stats_embed(0, Some(0), 0, 0, Some(&[]), 0),
-            &jmodguard::cgroup::latest_container_sample(),
-            None,
-        );
-        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        let (ready, running) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let render = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            let embed = crate::templates::stats_with_container_use(
+                crate::templates::stats_embed(0, Some(0), 0, 0, Some(&[]), 0),
+                &jmodguard::cgroup::latest_container_sample(),
+                None,
+            );
+            let _ = finished.send(embed);
+        });
+        running.recv().unwrap();
+        let embed = result
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .expect("status must return without waiting for a CPU sample");
+        render.join().unwrap();
         let text = stats_field(&embed, "Container use");
         assert!(text.contains("**Bot CPU:** `unavailable`"), "{text}");
         assert!(

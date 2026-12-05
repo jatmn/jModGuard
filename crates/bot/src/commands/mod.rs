@@ -3108,11 +3108,15 @@ mod tests {
             }
             assert!(!sync_slash_commands_versioned_http(&app, &http, guild, target).await);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let poll_interval = std::time::Duration::from_secs(5);
+            if status == 503 {
+                app.elapse_slash_retry_backoff_for_test(10, poll_interval);
+            }
             assert!(!app.slash_sync_due(
                 10,
                 target,
                 &app.slash_registry_revision(),
-                std::time::Instant::now() + std::time::Duration::from_secs(5)
+                app.start + poll_interval
             ));
             assert!(!sync_slash_commands_versioned_http(&app, &http, guild, target).await);
             assert_eq!(
@@ -3132,7 +3136,7 @@ mod tests {
                     !sync_slash_commands_versioned_http(&app, &http, GuildId::new(20), target)
                         .await
                 );
-                assert!(!app.slash_sync_due(10, target + 1, "changed", std::time::Instant::now()));
+                assert!(!app.slash_sync_due(10, target + 1, "changed", app.start));
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 assert!(
                     tokio::time::timeout(
@@ -3188,30 +3192,24 @@ mod tests {
                     10,
                     target,
                     &app.slash_registry_revision(),
-                    std::time::Instant::now() + std::time::Duration::from_secs(3601)
+                    // Five seconds have already elapsed on the saved retry.
+                    app.start + std::time::Duration::from_secs(3601) - poll_interval
                 ));
             } else {
                 assert!(!app.slash_sync_due(
                     10,
                     target,
                     &app.slash_registry_revision(),
-                    std::time::Instant::now() + std::time::Duration::from_secs(7200)
+                    app.start + std::time::Duration::from_secs(7200)
                 ));
-                assert!(app.slash_sync_due(10, target + 1, "changed", std::time::Instant::now()));
+                assert!(app.slash_sync_due(10, target + 1, "changed", app.start));
                 app.reset_slash_guild_retry(10);
-                assert!(app.slash_sync_due(
-                    10,
-                    target,
-                    &app.slash_registry_revision(),
-                    std::time::Instant::now()
-                ));
+                assert!(app.slash_sync_due(10, target, &app.slash_registry_revision(), app.start));
             }
             if matches!(status, 401 | 403 | 503) {
-                let mut repair = crate::enrollment_repair::EnrollmentRepair::new(
-                    Default::default(),
-                    std::time::Instant::now(),
-                )
-                .unwrap();
+                let mut repair =
+                    crate::enrollment_repair::EnrollmentRepair::new(Default::default(), app.start)
+                        .unwrap();
                 let source = crate::enrollment_repair::DiscordMembership {
                     http: &http,
                     bot_user_id: serenity::model::id::UserId::new(1),
@@ -4188,7 +4186,6 @@ mod tests {
         use crate::types::{CommandDef, GuildSettings};
         use serenity::model::guild::Role;
         use std::collections::HashMap;
-        use std::time::Instant;
 
         const ACTOR: u64 = 7;
         const MOD_ROLE: u64 = 50;
@@ -4209,7 +4206,7 @@ mod tests {
         let cfg = CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: Instant::now(),
+            loaded_at: app.start,
             settings: GuildSettings::default(),
             rules: HashMap::new(),
             commands: HashMap::new(),
@@ -5115,7 +5112,7 @@ mod tests {
         let cfg = Arc::new(CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: std::time::Instant::now(),
+            loaded_at: app.start,
             settings: crate::types::GuildSettings {
                 prefix: "!".into(),
                 ..Default::default()
@@ -5179,7 +5176,7 @@ mod tests {
         let cfg = Arc::new(CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: std::time::Instant::now(),
+            loaded_at: fixture.app.start,
             settings: crate::types::GuildSettings {
                 prefix: "!".into(),
                 ..Default::default()
@@ -5280,7 +5277,6 @@ mod tests {
         use serenity::model::user::User;
         use std::collections::HashMap;
         use std::sync::atomic::Ordering;
-        use std::time::Instant;
 
         let (http, calls, server) = discord_rejecting_proxy().await;
         let fixture = CommandTestFixture::new();
@@ -5294,7 +5290,7 @@ mod tests {
         let cfg = Arc::new(CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: Instant::now(),
+            loaded_at: app.start,
             settings,
             rules: HashMap::new(),
             commands: HashMap::new(),

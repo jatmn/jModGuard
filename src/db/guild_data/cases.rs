@@ -439,9 +439,8 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         self.db.with_conn(move |conn| {
             #[cfg(any(test, feature = "test-support"))]
-            if stall_case_source(&source) {
-                std::thread::sleep(std::time::Duration::from_millis(1_500));
-            }
+            // Dropping the receiver signals that the blocking call has exited, even on error.
+            let _call_lifetime = take_case_record_stall(&source).map(|stall| stall());
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let matched = super::case_sources::source_match(&tx, &scope, &source)?;
@@ -921,22 +920,33 @@ enum TaggedBanMatch {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) static STALL_CASE_SOURCE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-/// Hold one source-key insert inside the blocking database call.
-/// Bot tests use this to prove the ban deadline does not wait for the insert.
+type CaseRecordStall = Box<dyn FnOnce() -> tokio::sync::oneshot::Receiver<()> + Send>;
 #[cfg(any(test, feature = "test-support"))]
-pub fn set_case_record_stall(source: Option<String>) {
-    if let Ok(mut guard) = STALL_CASE_SOURCE.lock() {
-        *guard = source;
-    }
+static STALL_CASE_SOURCE: std::sync::Mutex<Option<(String, CaseRecordStall)>> =
+    std::sync::Mutex::new(None);
+
+/// Hold the next insert for this source inside its blocking database call.
+#[cfg(any(test, feature = "test-support"))]
+pub fn stall_next_case_record(
+    source: String,
+    stall: impl FnOnce() + Send + 'static,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (finished, lifetime) = tokio::sync::oneshot::channel();
+    *STALL_CASE_SOURCE.lock().unwrap() = Some((
+        source,
+        Box::new(move || {
+            stall();
+            lifetime
+        }),
+    ));
+    finished
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn stall_case_source(source: &str) -> bool {
+fn take_case_record_stall(source: &str) -> Option<CaseRecordStall> {
     STALL_CASE_SOURCE
         .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .is_some_and(|stalled| stalled == source)
+        .unwrap()
+        .take_if(|(key, _)| key == source)
+        .map(|(_, stall)| stall)
 }

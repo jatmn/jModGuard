@@ -485,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn same_millisecond_peers_remain_ambiguous_after_apply_and_restart() {
         let (dir, app, scope) = setup().await;
-        let at = chrono::Utc::now().timestamp_millis() - 20_000;
+        let at = 1_700_000_000_000;
         let mut first = ban(&scope, at);
         let mut second = ban(&scope, at);
         let peer_ids = [second.id.clone(), first.id.clone()];
@@ -756,7 +756,7 @@ mod tests {
     #[tokio::test]
     async fn saved_payload_recovers_after_restart_and_partial_case_write_without_duplicates() {
         let (dir, app, scope) = setup().await;
-        let at = chrono::Utc::now().timestamp_millis() - 20_000;
+        let at = 1_700_000_000_000;
         let mut delivery = ban(&scope, at);
         delivery.case = Some(gateway_case(&delivery.id, 55, at, CaseAction::Ban));
         let SavedDelivery(delivery) = RetainedDelivery(delivery).save(&app.db).await.unwrap();
@@ -868,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn out_of_order_recovery_preserves_ban_unban_reban_and_direct_unban() {
         let (dir, app, scope) = setup().await;
-        let at = chrono::Utc::now().timestamp_millis() - 30_000;
+        let at = 1_700_000_000_000;
         let old = db::save_gateway_ban_delivery(&app.db, ban(&scope, at))
             .await
             .unwrap();
@@ -929,7 +929,7 @@ mod tests {
     #[tokio::test]
     async fn durable_audits_outlive_cache_capacity_unban_and_restart() {
         let (dir, app, scope) = setup().await;
-        let at = chrono::Utc::now().timestamp_millis() - 400_000;
+        let at = 1_700_000_000_000;
         let mut ids = Vec::new();
         for index in 0..13 {
             let time = at + index * 10_000;
@@ -1079,13 +1079,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn restart_remembers_a_competing_callback_that_has_not_reached_storage() {
         let (dir, app, scope) = setup().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
         let first = app.begin_gateway_ban_observation(10, 55).await;
         let first_at = first.observed.timestamp_millis();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
         let second = app.begin_gateway_ban_observation(10, 55).await;
         let second_at = second.observed.timestamp_millis();
         let user: serenity::model::user::User = serde_json::from_value(serde_json::json!({"id":"55","username":"received-name","discriminator":"0","avatar":null})).unwrap();
@@ -1217,7 +1217,7 @@ mod tests {
     async fn replay_preserves_an_existing_audit_case_with_no_reason() {
         let (dir, app, scope) = setup().await;
         app.tenant.activate(scope.clone()).await.unwrap();
-        let at = chrono::Utc::now().timestamp_millis() - 20_000;
+        let at = 1_700_000_000_000;
         let entry_id = ((at - 1_420_070_400_000) << 22) + 1;
         let existing = CaseData {
             redacted: Default::default(),

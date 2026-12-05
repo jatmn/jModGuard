@@ -396,13 +396,21 @@ impl AuditValidity {
 }
 
 #[derive(Default)]
-struct AuditRetrySlot(AtomicBool);
+struct AuditRetrySlot {
+    active: AtomicBool,
+    #[cfg(test)]
+    sql_started: tokio::sync::Notify,
+    #[cfg(test)]
+    claimed: tokio::sync::Notify,
+}
 
 impl AuditRetrySlot {
     fn try_claim(self: &Arc<Self>) -> Option<GatewayBanAuditRetry> {
-        self.0
+        self.active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        #[cfg(test)]
+        self.claimed.notify_one();
         Some(GatewayBanAuditRetry {
             slot: Arc::clone(self),
         })
@@ -434,7 +442,7 @@ struct GatewayBanAuditRetry {
 
 impl Drop for GatewayBanAuditRetry {
     fn drop(&mut self) {
-        self.slot.0.store(false, Ordering::Release);
+        self.slot.active.store(false, Ordering::Release);
     }
 }
 
@@ -1063,6 +1071,8 @@ pub struct BotState {
     pub(crate) member_sync_rate_limit_until_ms: AtomicI64,
     pub(crate) member_sync_rate_limit_epoch: AtomicU64,
     pub(crate) member_sync_rate_limit_persisted_epoch: AtomicU64,
+    #[cfg(test)]
+    pub(crate) member_sync_pacing_persisted: tokio::sync::Notify,
     member_sync_rate_limit_persist_notify: tokio::sync::Notify,
     pub(crate) member_sync_rate_limit_persist_running: AtomicBool,
     pub(crate) member_sync_bot_id: AtomicI64,
@@ -1153,6 +1163,14 @@ impl BotState {
     }
 
     pub fn new(cfg: BotProcessConfig, db: Db) -> Result<Arc<Self>> {
+        Self::new_with_start_clock(cfg, db, || chrono::Utc::now().timestamp_millis())
+    }
+
+    fn new_with_start_clock(
+        cfg: BotProcessConfig,
+        db: Db,
+        now_ms: fn() -> i64,
+    ) -> Result<Arc<Self>> {
         anyhow::ensure!(
             cfg.log.discord_concurrency > 0
                 && cfg.log.discord_concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
@@ -1188,7 +1206,7 @@ impl BotState {
         // Pure bot reads serve only a few rare queries; keep the pool minimal.
         read_opts.pool_size = read_opts.pool_size.min(2);
         let reads = Db::open_with(read_opts).context("failed to open the bot read database")?;
-        let started_at_ms = chrono::Utc::now().timestamp_millis();
+        let started_at_ms = now_ms();
         Ok(Arc::new(Self {
             db,
             reads,
@@ -1249,6 +1267,8 @@ impl BotState {
             member_sync_rate_limit_until_ms: AtomicI64::new(0),
             member_sync_rate_limit_epoch: AtomicU64::new(0),
             member_sync_rate_limit_persisted_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            member_sync_pacing_persisted: tokio::sync::Notify::new(),
             member_sync_rate_limit_persist_notify: tokio::sync::Notify::new(),
             member_sync_rate_limit_persist_running: AtomicBool::new(false),
             member_sync_bot_id: AtomicI64::new(0),
@@ -1320,6 +1340,8 @@ impl BotState {
             Ok(()) => {
                 self.member_sync_rate_limit_persisted_epoch
                     .fetch_max(epoch, Ordering::Release);
+                #[cfg(test)]
+                self.member_sync_pacing_persisted.notify_one();
             }
             Err(error) => {
                 if warn_on_failure {
@@ -2064,6 +2086,8 @@ impl BotState {
                         #[cfg(test)]
                         let wall_clock = self.gateway_ban_wall_clock;
                         #[cfg(test)]
+                        let retry_slot = Arc::clone(&retrying);
+                        #[cfg(test)]
                         let runtime = tokio::runtime::Handle::current();
                         move |conn| {
                             {
@@ -2093,6 +2117,8 @@ impl BotState {
                             }
                             // The inclusive match window is closed. SQL serializes
                             // concurrent passes without holding the registration lock.
+                            #[cfg(test)]
+                            retry_slot.sql_started.notify_one();
                             db::reconcile_gateway_manual_ban_audit_entry_conn(
                                 conn,
                                 &enrollment,
@@ -3553,10 +3579,14 @@ mod tests {
             std::env::temp_dir().join(format!("ban_flight_{:032x}", rand::random::<u128>()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("core.db");
-        let before_start = chrono::Utc::now().timestamp_millis();
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
+        const FIRST: i64 = 1_700_000_000_000;
+        let app =
+            BotState::new_with_start_clock(Default::default(), Db::open(&path, 2).unwrap(), || {
+                FIRST
+            })
+            .unwrap();
         let observation = app.begin_gateway_ban_observation(10, 55).await;
-        assert!(observation.audit_after_ms() >= before_start);
+        assert_eq!(observation.audit_after_ms(), FIRST);
         drop(observation);
         assert!(app.gateway_ban_flight(10, 55).lock().subjects.is_empty());
         // Completed observations release their per-subject registrations.
@@ -3572,10 +3602,14 @@ mod tests {
             assert!(flight.subjects.values().all(|subject| subject.active == 0));
         }
         drop(app);
-        let before_restart = chrono::Utc::now().timestamp_millis();
-        let app = BotState::new(Default::default(), Db::open(&path, 2).unwrap()).unwrap();
+        const RESTART: i64 = FIRST + 60_000;
+        let app =
+            BotState::new_with_start_clock(Default::default(), Db::open(&path, 2).unwrap(), || {
+                RESTART
+            })
+            .unwrap();
         let next = app.begin_gateway_ban_observation(10, 55).await;
-        assert!(next.audit_after_ms() >= before_restart);
+        assert_eq!(next.audit_after_ms(), RESTART);
         next.finish().await;
         drop(app);
         std::fs::remove_dir_all(directory).unwrap();
@@ -4297,14 +4331,9 @@ mod tests {
             .await
             .unwrap();
             app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
-            if outcome == "expire" {
-                app.gateway_manual_ban_audit_entries
-                    .lock()
-                    .entries
-                    .get_mut(&(10, 55))
-                    .unwrap()[0]
-                    .expires -= GATEWAY_MANUAL_BAN_AUDIT_TTL - Duration::from_secs(6);
-            }
+            let retry_slot = Arc::clone(
+                &app.gateway_manual_ban_audit_entries.lock().entries[&(10, 55)][0].retrying,
+            );
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let blocker = {
@@ -4322,6 +4351,11 @@ mod tests {
                 })
             };
             entered_rx.await.unwrap();
+            // With the writer checked out, this is the other connection in the two-slot pool.
+            app.db
+                .with_conn(|conn| conn.execute_batch("PRAGMA busy_timeout=0"))
+                .await
+                .unwrap();
             let callback = {
                 let app = Arc::clone(&app);
                 let scope = scope.clone();
@@ -4335,9 +4369,16 @@ mod tests {
                     .await;
                 })
             };
-            // Hold past SQLite's five-second busy deadline: the first attempt must fail.
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            let stopped_after_error = callback.is_finished();
+            // Keep the actual writer locked until SQLite fails and the callback owns the retry.
+            tokio::time::timeout(Duration::from_secs(6), retry_slot.claimed.notified())
+                .await
+                .expect("SQLite busy must establish the retry owner");
+            assert!(!callback.is_finished());
+            if outcome == "expire" {
+                tokio::time::pause();
+                tokio::time::advance(GATEWAY_MANUAL_BAN_AUDIT_TTL).await;
+                tokio::time::resume();
+            }
             if outcome == "clear" {
                 app.clear_gateway_manual_ban_audit_entries(10, 55);
                 app.queue_gateway_manual_ban_audit_entry(10, 55, audit);
@@ -4348,12 +4389,6 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if outcome != "expire" {
-                assert!(
-                    !stopped_after_error,
-                    "transient failure must retain an independent retry"
-                );
-            }
             let known = db::gateway_manual_ban_audit_entry_is_known(
                 &app.db,
                 Some(scope.clone()),
@@ -4557,7 +4592,7 @@ mod tests {
         )
         .unwrap();
         let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let old_time = chrono::Utc::now() - chrono::Duration::seconds(10);
+        let old_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         db::record_gateway_ban(
             &app.db,
             Some(scope.clone()),
@@ -4588,6 +4623,8 @@ mod tests {
         };
         entered_rx.await.unwrap();
         app.queue_gateway_manual_ban_audit_entry(10, 55, audit_id_at(old_time.timestamp_millis()));
+        let retry_slot =
+            Arc::clone(&app.gateway_manual_ban_audit_entries.lock().entries[&(10, 55)][0].retrying);
         let reconciliation = {
             let app = Arc::clone(&app);
             let scope = scope.clone();
@@ -4601,19 +4638,31 @@ mod tests {
                 .await
             })
         };
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(1), retry_slot.sql_started.notified())
+            .await
+            .expect("reconciliation must enter SQL while the writer is held");
         let mut observation = tokio::time::timeout(
             Duration::from_secs(1),
-            app.begin_gateway_ban_observation(10, 55),
+            tokio::task::spawn_blocking({
+                let app = Arc::clone(&app);
+                move || {
+                    tokio::runtime::Handle::current()
+                        .block_on(app.begin_gateway_ban_observation(10, 55))
+                }
+            }),
         )
         .await
-        .expect("SQL must not hold the callback registration lock");
+        .expect("SQL must not hold the callback registration lock")
+        .unwrap();
         observation.enrollment = Some(scope.clone());
         let audit = audit_id_at(observation.observed.timestamp_millis());
-        tokio::time::sleep(Duration::from_millis(5_200)).await;
-        assert!(
-            chrono::Utc::now().timestamp_millis() - observation.observed.timestamp_millis() > 5_000
-        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(5_200)).await;
+        tokio::time::resume();
+        assert!(app.gateway_ban_now_ms() - observation.observed.timestamp_millis() > 5_000);
+        tokio::time::timeout(Duration::from_secs(6), retry_slot.claimed.notified())
+            .await
+            .expect("stalled reconciliation must acquire its retry");
         release_tx.send(()).unwrap();
         blocker.await.unwrap().unwrap();
         db::record_gateway_ban_with_audit(
@@ -4692,7 +4741,7 @@ mod tests {
             )
             .unwrap();
             let old = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-            let base = chrono::Utc::now().timestamp_millis() - 20_000;
+            let base = 1_700_000_000_000;
             app.gateway_ban_flight(10, users[0]).lock().started_at_ms = base - 1;
             let mut observation = app.begin_gateway_ban_observation(10, users[0]).await;
             observation.observed = chrono::DateTime::from_timestamp_millis(base + 1_000).unwrap();
@@ -4774,7 +4823,7 @@ mod tests {
         )
         .unwrap();
         let scope = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let at_ms = (chrono::Utc::now().timestamp() - 20) * 1000;
+        let at_ms = 1_700_000_000_000;
         let at = chrono::DateTime::from_timestamp_millis(at_ms)
             .unwrap()
             .to_rfc3339();
