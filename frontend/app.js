@@ -4633,8 +4633,7 @@ function isUnauthenticated(err) {
     err.code === "auth_lost" ||
     msg.includes("discord authorization failed") ||
     msg.includes("not authenticated") ||
-    msg === "session expired" ||
-    msg.includes("401")
+    msg === "session expired"
   );
 }
 

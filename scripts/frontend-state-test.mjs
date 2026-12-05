@@ -5,7 +5,6 @@ import test, { afterEach, after } from 'node:test';
 import vm from 'node:vm';
 import { performance } from 'node:perf_hooks';
 import { renderToStaticMarkup } from '../tools/webui/node_modules/react-dom/server.node.js';
-import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import os from 'node:os';
@@ -15,8 +14,8 @@ import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
 import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId } from '../tools/webui/node_modules/react/index.js';
 
 
-// Node's WebSocket dispatches with the global Event; keep Node's before jsdom replaces it.
-const { WebSocket: NodeWebSocket, Event: NodeEvent } = globalThis;
+// Keep the host implementations before the harness installs jsdom globals and its fixture clock.
+const { WebSocket: NodeWebSocket, Event: NodeEvent, AbortSignal: NodeAbortSignal } = globalThis;
 const bootDom = new JSDOM('<html><body></body></html>', {pretendToBeVisual: true});
 activate(bootDom.window);
 const { createRoot: reactRoot } = await import('../tools/webui/node_modules/react-dom/client.js');
@@ -59,7 +58,7 @@ afterEach(async () => {
   }
 });
 async function settle() { for (let i = 0; i < 3; i++) { await new Promise(resolve => setImmediate(resolve)); flushSync(() => {}); } }
-function fire(element, type, props = {}) {
+function dispatch(element, type, props = {}) {
   assert.ok(element, `event ${type} needs a mounted element`);
   activate(element.ownerDocument.defaultView);
   // React's value tracker must observe a browser edit, not a scripted setter.
@@ -72,6 +71,9 @@ function fire(element, type, props = {}) {
   const EventType = type === 'click' || type.startsWith('mouse') ? window.MouseEvent : type.startsWith('key') ? window.KeyboardEvent : window.Event;
   const bubbles = !['mouseenter', 'mouseleave'].includes(type);
   flushSync(() => element.dispatchEvent(new EventType(type, { bubbles, cancelable: true, ...props })));
+}
+function fire(element, type, props) {
+  dispatch(element, type, props);
   return settle();
 }
 async function openTooltip(trigger) {
@@ -163,7 +165,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     confirm: () => { throw new Error('native confirm() must not be called'); },
     alert: () => { throw new Error('native alert() must not be called'); },
     prompt: () => { throw new Error('native prompt() must not be called'); },
-    crypto: {randomUUID}, navigator: win.navigator,
+    crypto: win.crypto, navigator: win.navigator,
   });
   const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
   let handlingConfirm = false;
@@ -17375,7 +17377,50 @@ test('a zero-removal result with a retained ban does not claim nothing was store
   assert.match(text, /active ban keeps only your Discord ID/);
 });
 
-test('an owner request recovers a partial create under the same ID and reports the last completion', async () => {
+async function openOwnerDeletionForm(h, t) {
+  const input = () => h.document.querySelector('#content input[placeholder="123456789012345678"]');
+  const button = label => [...h.document.querySelectorAll('#content button')].find(n => n.textContent === label);
+  const content = () => h.nodes.get('#content').textContent;
+
+  async function waitForRender(description, ready) {
+    const rendered = Promise.withResolvers();
+    const check = () => {
+      if (h.nodes.get('#login-view')) rendered.reject(new Error(`Signed out while waiting for ${description}`));
+      else if (ready()) rendered.resolve();
+    };
+    const observer = new h.window.MutationObserver(check);
+    observer.observe(h.document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    const deadline = NodeAbortSignal.timeout(5000);
+    const timedOut = () => rendered.reject(new Error(`Did not render ${description}`));
+    deadline.addEventListener('abort', timedOut);
+    try {
+      check();
+      await rendered.promise;
+    } finally {
+      observer.disconnect();
+      deadline.removeEventListener('abort', timedOut);
+    }
+  }
+
+  async function record({ saved }) {
+    dispatch(button('Record request'), 'click');
+    await waitForRender(saved ? 'the saved request' : 'the new request form', () =>
+      button('Record request')?.disabled === false && Boolean(button('Start a new request instead')) === saved);
+  }
+
+  async function refresh(status) {
+    dispatch(button('Refresh'), 'click');
+    await waitForRender(status, () => content().includes(status));
+  }
+
+  h.app.navigate('owner-deletions');
+  await waitForRender('the initial deletion list', () => content().includes('No operator deletion requests.'));
+  // The partial-create error quotes this reference. Its digits must not sign the owner out.
+  t.mock.method(h.window.crypto, 'randomUUID', () => 'ab401cde-1234-4567-89ab-0123456789ab', { times: 1 });
+  return { input, button, content, record, refresh, waitForRender };
+}
+
+test('an owner request recovers a partial create under the same ID and reports the last completion', async t => {
   const id = 'e'.repeat(32);
   const puts = [];
   let firstPut = true;
@@ -17403,18 +17448,12 @@ test('an owner request recovers a partial create under the same ID and reports t
     }
     return new Promise(() => {});
   });
-  h.app.navigate('owner-deletions');
-  await settle();
-  const content = () => h.nodes.get('#content').textContent;
-  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
-  const input = () => [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  const { input, button, content, record, refresh, waitForRender } = await openOwnerDeletionForm(h, t);
   input().value = '4242';
-  await fire(input(), 'input');
-  await fire(button('Record request'), 'click');
-  await settle();
+  dispatch(input(), 'input');
+  await record({ saved: true });
   assert.equal(input().value, '4242', 'a partial create keeps the entered account');
-  await fire(button('Record request'), 'click');
-  await settle();
+  await record({ saved: false });
   assert.equal(puts.length, 2);
   assert.equal(puts[1][0], puts[0][0], 'the retry reuses the original request ID');
   assert.equal(input().value, '', 'a finished create clears the form');
@@ -17422,18 +17461,17 @@ test('an owner request recovers a partial create under the same ID and reports t
   // An unfinished request missing a server offers to record it under the same ID.
   rows = [{ guild_id: '10', request: { request_id: id, state: 'verifying', subject_id: '4242', created_at_ms: day(1), result: {} } }];
   recoveryOpen = true;
-  await fire(button('Refresh'), 'click');
-  await settle();
+  await refresh('Waiting for verification');
   assert.match(content(), /Not recorded in 1 server: 20\./);
-  await fire(button('Record in the missing servers'), 'click');
-  await settle();
+  dispatch(button('Record in the missing servers'), 'click');
+  await waitForRender('the missing-server receipt', () =>
+    button('Refresh')?.disabled === false && h.toast()?.textContent === 'Request recorded in the missing servers');
   assert.deepEqual(puts[2], [id, { subject_id: '4242' }]);
 
   // Once the API reports the window closed it can take no more servers.
   rows = [{ guild_id: '10', request: { request_id: id, state: 'queued', subject_id: '4242', created_at_ms: day(1), result: {} } }];
   recoveryOpen = false;
-  await fire(button('Refresh'), 'click');
-  await settle();
+  await refresh('In progress');
   assert.match(content(), /Not recorded in 1 server: 20\. Record a new request to cover them\./);
   assert.equal(button('Record in the missing servers'), undefined);
 
@@ -17442,15 +17480,14 @@ test('an owner request recovers a partial create under the same ID and reports t
     { guild_id: '10', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(3), result: { warnings: 1 } } },
     { guild_id: '20', request: { request_id: id, state: 'complete', subject_id: null, created_at_ms: day(1), completed_at_ms: day(9), result: {} } },
   ];
-  await fire(button('Refresh'), 'click');
-  await settle();
+  await refresh('Account ID removed');
   assert.doesNotMatch(content(), /their status is unknown/, 'a later-joined unreadable server does not block');
   assert.match(content(), /Result for the requester/);
   const last = new Date(day(9)).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
   assert.ok(content().includes(`completed on ${last}`), 'the receipt uses the last completion');
 });
 
-test('an owner create whose saved request ID has closed starts a new request', async () => {
+test('an owner create whose saved request ID has closed starts a new request', async t => {
   const puts = [];
   const h = ownerHarness(async (url, options) => {
     const method = options.method || 'GET';
@@ -17469,35 +17506,27 @@ test('an owner create whose saved request ID has closed starts a new request', a
     }
     return new Promise(() => {});
   });
-  h.app.navigate('owner-deletions');
-  await settle();
-  const content = () => h.nodes.get('#content').textContent;
-  const button = (label) => [...h.document.querySelectorAll('#content button')].find((n) => n.textContent === label);
-  const input = () => [...h.document.querySelectorAll('#content input')].find((n) => n.placeholder === '123456789012345678');
+  const { input, button, content, record } = await openOwnerDeletionForm(h, t);
   input().value = '4242';
-  await fire(input(), 'input');
-  await fire(button('Record request'), 'click');
-  await settle();
-  assert.match(content(), /Record request finishes request [0-9A-F]{8} for account 4242/);
+  dispatch(input(), 'input');
+  await record({ saved: true });
+  assert.match(content(), /Record request finishes request AB401CDE for account 4242/);
   assert.ok(button('Start a new request instead'), 'the owner can leave the saved request explicitly');
-  await fire(button('Record request'), 'click');
-  await settle();
+  await record({ saved: false });
   assert.equal(puts[1], puts[0], 'a recoverable create keeps its ID');
   assert.doesNotMatch(content(), /Record request finishes request/, 'a closed ID is dropped');
   assert.equal(input().value, '4242', 'the account stays entered');
-  await fire(button('Record request'), 'click');
-  await settle();
+  await record({ saved: false });
+  assert.equal(puts.length, 3);
   assert.notEqual(puts[2], puts[0], 'the next attempt starts a new request');
   assert.equal(input().value, '');
 
   // Leaving a saved request explicitly also starts a new one.
   input().value = '5353';
-  await fire(input(), 'input');
+  dispatch(input(), 'input');
   puts.length = 0;
-  await fire(button('Record request'), 'click');
-  await settle();
-  await fire(button('Start a new request instead'), 'click');
-  await settle();
+  await record({ saved: true });
+  dispatch(button('Start a new request instead'), 'click');
   assert.doesNotMatch(content(), /Record request finishes request/);
 });
 
