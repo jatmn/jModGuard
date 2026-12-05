@@ -218,8 +218,9 @@ fn main() {
         }
         while root.join(format!("hold-{name}-ready")).exists() && !STOP.load(Ordering::SeqCst) { std::thread::sleep(std::time::Duration::from_millis(5)); }
         if STOP.load(Ordering::SeqCst) { event("stop"); return; }
-        std::fs::write(std::env::var("JMODGUARD_READY_FILE").unwrap(), "ready").unwrap();
+        // The supervisor may start the dependent child as soon as the marker exists.
         event("ready");
+        std::fs::write(std::env::var("JMODGUARD_READY_FILE").unwrap(), "ready").unwrap();
     }
     while !STOP.load(Ordering::SeqCst) {
         if let Some(listener) = &maintenance_listener
@@ -3457,7 +3458,7 @@ async fn baked_bot_migrates_queued_protocol3_core_baseline_without_starting_api_
                 .unwrap()
                 .parse()
                 .unwrap();
-            assert!(launcher_health_responds(addr).await);
+            assert!(read_launcher_health(addr).await);
         })
         .await
         .expect("the launcher keeps a live maintenance child while waiting");
@@ -4020,26 +4021,26 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
 }
 
 async fn launcher_health_responds(addr: std::net::SocketAddr) -> bool {
+    tokio::time::timeout(Duration::from_millis(200), read_launcher_health(addr))
+        .await
+        .unwrap_or(false)
+}
+
+async fn read_launcher_health(addr: std::net::SocketAddr) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_millis(200), async {
-        let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
-            return false;
-        };
-        if stream
-            .write_all(b"GET /health HTTP/1.0\r\n\r\n")
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        let mut buf = [0u8; 64];
-        let Ok(n) = stream.read(&mut buf).await else {
-            return false;
-        };
-        std::str::from_utf8(&buf[..n]).is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
-    })
-    .await
-    .unwrap_or(false)
+    let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
+        return false;
+    };
+    if stream
+        .write_all(b"GET /health HTTP/1.0\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    const OK: &[u8] = b"HTTP/1.1 200";
+    let mut prefix = [0; OK.len()];
+    stream.read_exact(&mut prefix).await.is_ok() && prefix == OK
 }
 
 async fn assert_launcher_health(addr: std::net::SocketAddr, reason: &str) {
