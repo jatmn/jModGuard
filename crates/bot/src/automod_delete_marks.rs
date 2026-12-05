@@ -2138,6 +2138,20 @@ impl AutomodDeleteMarkAccess {
     }
 
     #[cfg(test)]
+    pub(crate) fn bulk_settled_at(
+        &self,
+        guild: u64,
+        channel: u64,
+        message: u64,
+    ) -> Option<Instant> {
+        self.inner
+            .lock()
+            .bulk_logs
+            .get(&(guild, channel, message))?
+            .terminal_at
+    }
+
+    #[cfg(test)]
     pub(crate) fn prune_at(&self, now: Instant) {
         self.inner.lock().prune(now);
     }

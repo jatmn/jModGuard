@@ -1,5 +1,6 @@
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
+use tokio::time::Instant as TokioInstant;
 struct Fixture {
     db: Db,
     tenant: crate::tenant::TenantRuntime,
@@ -77,10 +78,10 @@ fn config() -> EnrollmentConfig {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bounded_pages_repair_missing_joins_and_wait_between_sweeps() {
     let f = Fixture::new();
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     let source = Source::new(vec![20, 10]);
     let report = repair
         .step(&f.db, &f.tenant, &source)
@@ -100,26 +101,29 @@ async fn bounded_pages_repair_missing_joins_and_wait_between_sweeps() {
             .unwrap()
             .is_none()
     );
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     let last = Source::new(vec![30]);
     let report = repair.step(&f.db, &f.tenant, &last).await.unwrap().unwrap();
     assert_eq!(*last.calls.lock().unwrap(), vec![(Some(20), 2)]);
     assert!(report.sweep_complete);
     assert_eq!(repair.cursor, SweepCursor::Beginning);
-    assert!(repair.next > Instant::now() + Duration::from_secs(3500));
+    assert_eq!(
+        repair.next,
+        TokioInstant::now().into_std() + Duration::from_secs(3600)
+    );
     for guild in [10, 20, 30] {
         assert!(db::guild_enrollment(&f.db, guild).await.unwrap().is_some());
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn omitted_and_unreadable_memberships_are_never_retired() {
     let f = Fixture::new();
     let first = db::enroll_guild(&f.db, 10, 100).await.unwrap();
     let omitted = db::enroll_guild(&f.db, 30, 100).await.unwrap();
     let mut source = Source::new(vec![10, 20]);
     source.joins.remove(&10);
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     let report = repair
         .step(&f.db, &f.tenant, &source)
         .await
@@ -129,7 +133,7 @@ async fn omitted_and_unreadable_memberships_are_never_retired() {
     assert_eq!(report.confirmed, 1);
     assert_eq!(db::guild_enrollment(&f.db, 10).await.unwrap(), first);
     assert_eq!(db::guild_enrollment(&f.db, 30).await.unwrap(), omitted);
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert!(
         repair
             .step(&f.db, &f.tenant, &Source::new(vec![]))
@@ -141,7 +145,7 @@ async fn omitted_and_unreadable_memberships_are_never_retired() {
     assert_eq!(db::guild_enrollment(&f.db, 30).await.unwrap(), omitted);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn invalid_pages_fail_before_any_observation_and_back_off() {
     let f = Fixture::new();
     for page in [
@@ -151,7 +155,7 @@ async fn invalid_pages_fail_before_any_observation_and_back_off() {
         vec![u64::MAX],
         vec![5],
     ] {
-        let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+        let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
         repair.cursor = SweepCursor::After(5);
         let source = Source::new(page);
         assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
@@ -168,11 +172,11 @@ async fn invalid_pages_fail_before_any_observation_and_back_off() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rest_repair_cannot_resurrect_retired_membership_but_recovers_new_join() {
     let f = Fixture::new();
     db::retire_guild_enrollment(&f.db, 10, 100).await.unwrap();
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     let mut source = Source::new(vec![10]);
     assert_eq!(
         repair
@@ -185,7 +189,7 @@ async fn rest_repair_cannot_resurrect_retired_membership_but_recovers_new_join()
     );
     assert!(db::guild_enrollment(&f.db, 10).await.unwrap().is_none());
     source.joins.insert(10, 101);
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert_eq!(
         repair
             .step(&f.db, &f.tenant, &source)
@@ -205,7 +209,7 @@ async fn rest_repair_cannot_resurrect_retired_membership_but_recovers_new_join()
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn healthy_repair_does_not_write_enrollment_or_nickname_state() {
     use crate::db::SqlExecutor;
     let f = Fixture::new();
@@ -216,7 +220,7 @@ async fn healthy_repair_does_not_write_enrollment_or_nickname_state() {
         conn.execute_batch_bounded("CREATE TRIGGER block_enrollment BEFORE UPDATE ON guild_enrollments BEGIN SELECT RAISE(ABORT,'unexpected enrollment write'); END;
             CREATE TRIGGER block_nickname BEFORE UPDATE ON nickname_reconcile BEGIN SELECT RAISE(ABORT,'unexpected nickname write'); END",65_536)
     }).await.unwrap();
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     assert_eq!(
         repair
             .step(&f.db, &f.tenant, &Source::new(vec![10]))
@@ -229,10 +233,10 @@ async fn healthy_repair_does_not_write_enrollment_or_nickname_state() {
     assert_eq!(db::guild_enrollment(&f.db, 10).await.unwrap(), before);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timeouts_and_listing_failures_are_bounded_and_non_destructive() {
     let f = Fixture::new();
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     let mut source = Source::new(vec![10]);
     source.fail_page = true;
     assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
@@ -240,7 +244,7 @@ async fn timeouts_and_listing_failures_are_bounded_and_non_destructive() {
     assert!(source.member_calls.lock().unwrap().is_empty());
     source.fail_page = false;
     source.stall_member = true;
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     let report = tokio::time::timeout(
         Duration::from_secs(3),
         repair.step(&f.db, &f.tenant, &source),
@@ -253,7 +257,7 @@ async fn timeouts_and_listing_failures_are_bounded_and_non_destructive() {
     assert!(db::guild_enrollment(&f.db, 10).await.unwrap().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn database_failure_preserves_cursor_then_a_later_pass_repairs_the_join() {
     let f = Fixture::new();
     f.db.with_conn(|conn| {
@@ -265,16 +269,19 @@ async fn database_failure_preserves_cursor_then_a_later_pass_repairs_the_join() 
     })
     .await
     .unwrap();
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     let source = Source::new(vec![10, 20]);
     assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
     assert_eq!(repair.cursor, SweepCursor::Beginning);
     assert_eq!(source.member_calls.lock().unwrap().as_slice(), &[10]);
-    assert!(repair.next > Instant::now() + Duration::from_secs(50));
+    assert!(
+        repair.next
+            >= TokioInstant::now().into_std() + Duration::from_secs(u64::from(config().retry_secs))
+    );
     f.db.with_conn(|conn| conn.execute_batch_bounded("DROP TRIGGER fail_insert", 65_536))
         .await
         .unwrap();
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert_eq!(
         repair
             .step(&f.db, &f.tenant, &source)
@@ -354,7 +361,7 @@ fn discovery_uses_the_bot_identity_from_gateway_ready() {
     assert_eq!(membership.bot_user_id, UserId::new(4242));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bot_cache_invalidation_tracks_committed_membership_changes() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
@@ -365,7 +372,7 @@ async fn bot_cache_invalidation_tracks_committed_membership_changes() {
     app.tenant.activate(enrollment).await.unwrap();
     let epoch = app.member_scope_epoch.load(Ordering::SeqCst);
     let mut source = Source::new(vec![10]);
-    let mut repair = EnrollmentRepair::new(config(), Instant::now()).unwrap();
+    let mut repair = EnrollmentRepair::new(config(), TokioInstant::now().into_std()).unwrap();
     assert_eq!(
         repair
             .step_for_bot(&app, &source)
@@ -382,12 +389,12 @@ async fn bot_cache_invalidation_tracks_committed_membership_changes() {
     );
 
     source.fail_page = true;
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert!(repair.step_for_bot(&app, &source).await.is_err());
     assert_eq!(app.member_scope_epoch.load(Ordering::SeqCst), epoch);
     source.fail_page = false;
     source.joins.clear();
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert_eq!(
         repair
             .step_for_bot(&app, &source)
@@ -409,7 +416,7 @@ async fn bot_cache_invalidation_tracks_committed_membership_changes() {
         })
         .await
         .unwrap();
-    repair.next = Instant::now();
+    tokio::time::sleep_until(repair.next.into()).await;
     assert!(
         repair
             .step_for_bot(&app, &Source::new(vec![20, 30]))

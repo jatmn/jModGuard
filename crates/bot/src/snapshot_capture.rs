@@ -506,6 +506,8 @@ pub struct SnapshotIngress {
     deleted: Mutex<DeletedIdentities>,
     recent: Mutex<RecentMessages>,
     content_access: Mutex<HashSet<u64>>,
+    #[cfg(test)]
+    clearing_recent: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     contexts: Mutex<HashMap<u64, (u64, Context)>>,
     collectors: Mutex<HashMap<u64, u64>>,
     cleanup_paused: Mutex<HashSet<String>>,
@@ -581,6 +583,8 @@ impl Default for SnapshotIngress {
             deleted: Mutex::new(DeletedIdentities::default()),
             recent: Mutex::new(RecentMessages::default()),
             content_access: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            clearing_recent: Mutex::default(),
             contexts: Mutex::new(HashMap::new()),
             collectors: Mutex::new(HashMap::new()),
             cleanup_paused: Mutex::new(HashSet::new()),
@@ -1031,6 +1035,10 @@ impl SnapshotIngress {
             known.order.retain(|((g, _, _), _)| *g != guild);
         }
         self.content_access.lock().remove(&guild);
+        #[cfg(test)]
+        if let Some(clearing) = self.clearing_recent.lock().take() {
+            clearing.send(()).unwrap();
+        }
         self.recent.lock().clear_guild(guild);
         self.gap();
     }
@@ -2851,7 +2859,7 @@ mod tests {
             .await
             .unwrap();
         app.invalidate_configs();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |id| SnapshotObservation {
             channel_id: 456,
             message_id: id,
@@ -3010,7 +3018,7 @@ mod tests {
             .await
             .unwrap();
         app.invalidate_configs();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |id| SnapshotObservation {
             channel_id: 456,
             message_id: id,
@@ -3130,7 +3138,7 @@ mod tests {
             .scopes
             .lock()
             .insert(789, (scope.enrollment().joined_at_ns, scope.clone()));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |id| SnapshotObservation {
             channel_id: 456,
             message_id: id,
@@ -3267,7 +3275,7 @@ mod tests {
             "",
         );
         store.close_membership(scope.clone()).await.unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let epoch = app.snapshots.epoch.current();
         assert!(
             store
@@ -3601,7 +3609,7 @@ mod tests {
             .await
             .unwrap();
         app.invalidate_configs();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |id| SnapshotObservation {
             channel_id: 456,
             message_id: id,
@@ -3716,7 +3724,7 @@ mod tests {
         assert!(capture_enabled(
             &app.configs.get(&app.db, 789).await.unwrap()
         ));
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |id| SnapshotObservation {
             channel_id: 456,
             message_id: id,
@@ -4855,7 +4863,7 @@ mod tests {
     async fn memory_cache_releases_expired_entries_out_of_order_and_when_idle() {
         let (app, path) = temp_app("snapshot_memory_cache_expiry");
         let scope = cache_scope(&app, 100).await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let old = now - RECENT_LIFETIME_MS + 1000;
         let mut recent = RecentMessages::default();
         recent.observe(&scope, &cache_observation(1, now, "live head"), true, now);
@@ -4885,9 +4893,11 @@ mod tests {
         );
 
         app.snapshots
-            .remember_recent(&scope, &cache_observation(4, old, "idle message"), true);
+            .remember_recent(&scope, &cache_observation(4, now, "idle message"), true);
         assert_eq!(app.snapshots.recent.lock().entries.len(), 1);
-        app.snapshots.maintain_at(&app, Some(later)).await;
+        app.snapshots
+            .maintain_at(&app, Some(now + RECENT_LIFETIME_MS))
+            .await;
         let recent = app.snapshots.recent.lock();
         assert!(
             recent.entries.is_empty(),
@@ -4978,7 +4988,7 @@ mod tests {
     async fn memory_cache_merges_edits_and_never_keeps_deleted_messages() {
         let (app, path) = temp_app("snapshot_memory_cache_edits");
         let scope = cache_scope(&app, 100).await;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let observation = |edit_at_ms: Option<i64>, content: Option<&str>| SnapshotObservation {
             channel_id: 456,
             message_id: 1,
@@ -5048,7 +5058,7 @@ mod tests {
         let cache = Cache::new();
         let guild = GuildId::new(789);
         cache_fixture_guild(&cache, guild.get(), 100);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = app.snapshots.started_at_ms;
         let create = |id: i64, text: &str| cache_observation(id, now, text);
         let edit = |id: i64| SnapshotObservation {
             edit_at_ms: Some(now + 1),
@@ -5140,15 +5150,16 @@ mod tests {
         app.snapshots.content_access.lock().insert(789);
         app.snapshots.remember_human((789, 456, 1));
         let recent = app.snapshots.recent.lock();
+        let (clearing_tx, clearing_rx) = std::sync::mpsc::channel();
+        *app.snapshots.clearing_recent.lock() = Some(clearing_tx);
         let clearing = {
             let app = Arc::clone(&app);
             std::thread::spawn(move || app.snapshots.clear_guild(&Cache::new(), GuildId::new(789)))
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.snapshots.content_access.lock().contains(&789) {
-            assert!(Instant::now() < deadline, "guild clear did not start");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        clearing_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("guild clear did not reach the recent cache");
+        assert!(!app.snapshots.content_access.lock().contains(&789));
         let deleted = app.snapshots.deleted.lock();
         let known = app
             .snapshots
@@ -5540,23 +5551,12 @@ mod tests {
             .unwrap();
         app.snapshots
             .on_gateway_event(&app, ctx, &Event::MessageDeleteBulk(bulk));
-        // On paused time each poll waits until the spawned bulk task is idle.
-        tokio::time::pause();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let observed = app
-                .automod_delete_marks
-                .gateway_observed_unsettled(789, 456, 123);
-            let reserved = app.automod_delete_marks.bulk_log_contains(789, 456, 123);
-            if observed && !reserved {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "unqueued bulk did not observe and settle the pending automod id"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(
+            app.automod_delete_marks
+                .gateway_observed_unsettled(789, 456, 123),
+            "the saturated gateway path must observe the pending delete inline"
+        );
+        assert!(!app.automod_delete_marks.bulk_log_contains(789, 456, 123));
         let removal = app
             .automod_delete_marks
             .remove_unconfirmed(789, 456, 123, attempt);
@@ -5890,7 +5890,6 @@ mod tests {
     #[tokio::test]
     async fn settled_ambiguous_rows_release_capacity_for_the_next_bulk_delete() {
         use crate::automod_delete_marks::MAX_AUTOMOD_DELETE_MARKS;
-        use std::time::{Duration, Instant};
         let (app, path) = temp_app("snapshot_ambiguous_cap");
         crate::db::upsert_log_channel(&app.db, 789, "message_bulk_delete", 903)
             .await
@@ -5998,8 +5997,12 @@ mod tests {
             !reserved,
             "the suppression window released capacity immediately"
         );
+        let settled = app
+            .automod_delete_marks
+            .bulk_settled_at(789, 456, 1)
+            .unwrap();
         app.automod_delete_marks
-            .prune_at(Instant::now() + Duration::from_secs(10 * 60 + 5));
+            .prune_at(settled + Duration::from_secs(10 * 60));
         let recovered = still + 1;
         app.automod_delete_marks
             .prepare_delete(789, 456, recovered, "badword", "Bad words", "");
