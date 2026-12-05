@@ -762,8 +762,10 @@ fn api_open_retries_while_bot_holds_sqlite_lock() {
         tokio::select! {
             result = &mut open => panic!("open finished before the retry: {:?}", result.err()),
             () = async {
+                let mut check = tokio::time::interval(Duration::from_millis(5));
+                check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 while probe.runtime_starts() < 2 {
-                    tokio::task::yield_now().await;
+                    check.tick().await;
                 }
             } => {}
         }

@@ -962,7 +962,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (release, hold) = mpsc::channel::<()>();
+        let (listening, peer_ready) = mpsc::sync_channel(0);
         let peer = std::thread::spawn(move || {
+            listening.send(()).unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             let _ = read_request(&mut stream);
             let body = vec![b'x'; 64 * 1024];
@@ -976,8 +978,14 @@ mod tests {
             hold.recv_timeout(Duration::from_secs(3))
         });
 
+        peer_ready.recv().unwrap();
+        let (ready, running) = mpsc::sync_channel(0);
         let (done, result) = mpsc::channel();
-        let fetch = std::thread::spawn(move || done.send(fetch_blocking(addr, &test_key())));
+        let fetch = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            done.send(fetch_blocking(addr, &test_key()))
+        });
+        running.recv().unwrap();
         let reading = result
             .recv_timeout(Duration::from_millis(400))
             .expect("oversized response held the fetch until its socket deadline");
@@ -1024,8 +1032,6 @@ mod tests {
         }
         let _clear_ready = ClearReady;
 
-        // The listener is already bound and accepts in arrival order, so
-        // these connections take every permit before the probe below.
         // Fill the slots without successful probes: response EOF can arrive
         // before a probe's blocking handler releases its permit.
         let mut held = Vec::new();
@@ -1036,6 +1042,16 @@ mod tests {
                 .expect("timeout");
             held.push(stream);
         }
+        // connect() can complete while the socket is still queued for accept.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut check = tokio::time::interval(Duration::from_millis(5));
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while permits.available_permits() != 0 {
+                check.tick().await;
+            }
+        })
+        .await
+        .expect("the listener did not admit all held connections");
         match sealed_read_exchange(addr, &secret) {
             Exchange::Dropped => {}
             Exchange::Served => panic!("a connection past the cap was served"),

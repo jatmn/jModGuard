@@ -2773,8 +2773,13 @@ async fn read_only_evidence_retries_until_storage_id_appears() {
     crate::evidence_transfer::LocalEvidenceStore::initialize(PathBuf::from(root), id, 65536)
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !reader_tenant.evidence_enabled() {
-            tokio::task::yield_now().await;
+        let mut retry = tokio::time::interval(evidence_retry_cap());
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            retry.tick().await;
+            if reader_tenant.evidence_enabled() {
+                break;
+            }
         }
     })
     .await

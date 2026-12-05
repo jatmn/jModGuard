@@ -1794,11 +1794,14 @@ mod tests {
                 usage: Duration::from_millis(1_000),
             }),
         };
+        let (ready, running) = std::sync::mpsc::sync_channel(0);
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            ready.send(()).unwrap();
             let first = fold_sample(&mut rate, None, baseline, Some(1), started);
             done.send((rate, first))
         });
+        running.recv().unwrap();
         let (mut rate, first) = result
             .recv_timeout(Duration::from_millis(200))
             .expect("the first reading must not wait for a second sample");
@@ -2044,8 +2047,13 @@ mod tests {
 
     #[test]
     fn latest_sample_does_not_wait_and_starts_unavailable() {
+        let (ready, running) = std::sync::mpsc::sync_channel(0);
         let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(latest_container_sample()));
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            done.send(latest_container_sample())
+        });
+        running.recv().unwrap();
         let sample = result
             .recv_timeout(Duration::from_millis(200))
             .expect("the cached reading must be available before the sampler starts");

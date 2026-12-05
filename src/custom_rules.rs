@@ -801,8 +801,13 @@ mod tests {
     fn catastrophic_pattern_finishes_quickly() {
         let re = normalize::compile_user_regex("(a+)+b").unwrap();
         let hay = "a".repeat(50_000);
+        let (ready, running) = std::sync::mpsc::sync_channel(0);
         let (done, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(re.is_match(&hay)));
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            done.send(re.is_match(&hay))
+        });
+        running.recv().unwrap();
         assert!(
             !result
                 .recv_timeout(std::time::Duration::from_secs(1))
