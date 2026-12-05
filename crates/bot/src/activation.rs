@@ -102,7 +102,7 @@ pub struct Activation {
     moderation_depth: std::sync::atomic::AtomicUsize,
     recovery: AtomicU8,
     backup_paused: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     recovery_finished: tokio::sync::Notify,
     #[cfg(test)]
     recovery_read_pause: Mutex<Option<RecoveryReadPause>>,
@@ -180,7 +180,7 @@ impl Activation {
             moderation_depth: std::sync::atomic::AtomicUsize::new(0),
             recovery: AtomicU8::new(RecoveryState::Idle as u8),
             backup_paused: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             recovery_finished: tokio::sync::Notify::new(),
             #[cfg(test)]
             recovery_read_pause: Mutex::new(None),
@@ -241,7 +241,7 @@ impl Activation {
             RecoveryState::Idle
         };
         self.recovery.store(state as u8, Ordering::Release);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if !active {
             self.recovery_finished.notify_waiters();
         }
@@ -269,8 +269,8 @@ impl Activation {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_recovery_finish(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_recovery_finish(&self) {
         loop {
             let finished = self.recovery_finished.notified();
             tokio::pin!(finished);
