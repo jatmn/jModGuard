@@ -76,6 +76,30 @@ fn wait_log(running: &Running, needle: &str) -> String {
     }
 }
 
+/// Waits until the child has installed its SIGTERM handler, so the signal
+/// reaches the shutdown path rather than the default disposition.
+fn wait_sigterm_handler(running: &Running) {
+    let status = format!("/proc/{}/status", running.child.id());
+    let started = Instant::now();
+    loop {
+        let caught = std::fs::read_to_string(&status)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("SigCgt:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap();
+        // SigCgt bit n - 1 is signal n; SIGTERM is 15.
+        if caught & (1 << 14) != 0 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the child did not install a SIGTERM handler"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Waits for the child to close its output, then reaps it within the same budget.
 fn wait_exit(running: &mut Running, failure: &str, log: &str) -> ExitStatus {
     let budget = Duration::from_secs(10);
@@ -151,6 +175,7 @@ fn revision_two_api_child_answers_health_and_does_not_exit() {
     assert!(running.child.try_wait().unwrap().is_none());
     // The refused child idles until it is told to stop: its exit follows the
     // stop signal rather than the launcher gate.
+    wait_sigterm_handler(&running);
     assert!(
         Command::new("kill")
             .arg("-TERM")

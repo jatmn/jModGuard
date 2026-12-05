@@ -103,9 +103,9 @@ async fn loopback_listener_rejects_oversized_content_length_without_buffering_bo
     assert!(text.contains("HTTP/1.1 413"), "{text}");
 }
 
-/// Send and receive queue lengths of one IPv4 TCP socket, from the kernel
-/// socket table: (unacknowledged sent bytes, unread received bytes).
-fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
+/// One IPv4 TCP socket's kernel table fields:
+/// (unacknowledged sent bytes, unread received bytes, inode).
+fn socket_entry(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64, u64)> {
     let entry = |addr: SocketAddr| match addr {
         SocketAddr::V4(addr) => format!(
             "{:08X}:{:04X}",
@@ -126,8 +126,35 @@ fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
         Some((
             u64::from_str_radix(unacked, 16).ok()?,
             u64::from_str_radix(unread, 16).ok()?,
+            fields.get(9)?.parse().ok()?,
         ))
     })
+}
+
+/// Send and receive queue lengths of one IPv4 TCP socket.
+fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
+    socket_entry(local, remote).map(|(unacked, unread, _)| (unacked, unread))
+}
+
+/// Whether this process holds the socket open in nonblocking mode, or `None`
+/// once it has closed the socket.
+fn socket_is_nonblocking(local: SocketAddr, remote: SocketAddr) -> Option<bool> {
+    let (_, _, inode) = socket_entry(local, remote)?;
+    let target = std::path::PathBuf::from(format!("socket:[{inode}]"));
+    let fd = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == target))?
+        .file_name();
+    let info =
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.to_string_lossy())).ok()?;
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+        .expect("fdinfo flags");
+    // O_NONBLOCK on Linux.
+    Some(flags & 0o4000 != 0)
 }
 
 async fn wait_for_socket_queues(
@@ -175,6 +202,14 @@ async fn private_container_use_accepts_a_delayed_body() {
     )
     .await;
     wait_for_socket_queues(addr, client, |(_, unread)| unread == 0, "headers read").await;
+    // The handler may not have reached its body read yet, so a nonblocking
+    // socket could still receive the body in time. Check the mode it reads in.
+    // A listener that already closed the socket fails the HTTP assertion below.
+    assert_ne!(
+        socket_is_nonblocking(addr, client),
+        Some(true),
+        "the listener reads the delayed body from a nonblocking socket"
+    );
     // Read even if the peer has closed, so failure reports the missing HTTP 200.
     let body_write = stream.write_all(&body);
     let mut response = Vec::new();
