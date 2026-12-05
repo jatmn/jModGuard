@@ -17404,13 +17404,18 @@ async function openOwnerDeletionForm(h, t) {
 
   async function record({ saved }) {
     dispatch(button('Record request'), 'click');
-    await waitForRender(saved ? 'the saved request' : 'the new request form', () =>
-      button('Record request')?.disabled === false && Boolean(button('Start a new request instead')) === saved);
+    await waitForRender(saved ? 'the partial-create error and saved request' : 'the new request form', () =>
+      button('Record request')?.disabled === false &&
+      Boolean(button('Start a new request instead')) === saved &&
+      (!saved || h.toast()?.textContent.includes('Select Record request again to finish request ')));
   }
 
   async function refresh(status) {
+    const hasUpdatedRow = () => [...h.document.querySelectorAll('#content tbody tr')].some(row =>
+      row.textContent.includes(status));
+    assert.equal(hasUpdatedRow(), false, `the old list already contains ${status}`);
     dispatch(button('Refresh'), 'click');
-    await waitForRender(status, () => content().includes(status));
+    await waitForRender(status, hasUpdatedRow);
   }
 
   h.app.navigate('owner-deletions');
