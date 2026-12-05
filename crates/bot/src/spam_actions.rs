@@ -211,6 +211,8 @@ impl Applied {
 
 #[derive(Default)]
 pub struct Gate {
+    #[cfg(test)]
+    capture_probe: Mutex<Option<CaptureProbe>>,
     inner: Mutex<HashMap<(u64, u64), Applied>>,
 }
 
@@ -1126,8 +1128,9 @@ impl Drop for RemoveCapture {
 }
 
 #[cfg(test)]
-tokio::task_local! {
-    static CAPTURE_PHASES: (tokio::sync::mpsc::UnboundedSender<&'static str>, Arc<tokio::sync::Notify>);
+struct CaptureProbe {
+    phases: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// Discord ban, then the case and the core mirror. Capture is last so a slow
@@ -1231,11 +1234,11 @@ async fn capture_attachments(
     attachments: &[ProvingAttachment],
 ) {
     #[cfg(test)]
-    if let Ok(release) = CAPTURE_PHASES.try_with(|(phases, release)| {
-        phases.send("capture-start").unwrap();
-        Arc::clone(release)
-    }) {
-        release.notified().await;
+    let probe = app.spam_gate.capture_probe.lock().take();
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        probe.phases.send("capture-start").unwrap();
+        let _ = probe.release.await;
     }
     if !app.tenant.evidence_enabled() {
         return;
@@ -1447,7 +1450,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn image_ban_future_finishes_before_capture_starts() {
         let (phases, mut observed) = tokio::sync::mpsc::unbounded_channel();
-        let release = Arc::new(tokio::sync::Notify::new());
+        let (finish_ban, pending_ban) = tokio::sync::oneshot::channel();
+        let (release, pending_capture) = tokio::sync::oneshot::channel();
         let path =
             std::env::temp_dir().join(format!("spam_order_{:032x}.db", rand::random::<u128>()));
         let app =
@@ -1470,64 +1474,76 @@ pub(crate) mod tests {
         app.tenant.activate(enrollment.clone()).await.unwrap();
         let app_ban = std::sync::Arc::clone(&app);
         let enrollment_ban = enrollment.clone();
-        let task = tokio::spawn(CAPTURE_PHASES.scope(
-            (phases.clone(), Arc::clone(&release)),
-            async move {
-                let pending = crate::member_directory::begin_ban_attempt(&app_ban, 10, 99).await;
-                let operation =
-                    crate::db::guild_data::CaseId::try_from(pending.operation_id().to_owned())
-                        .unwrap();
-                let attempted = crate::cases::begin_application_attempt(
-                    &app_ban,
-                    Some(enrollment_ban.clone()),
-                    CaseAction::Ban,
-                    99,
-                    None,
-                    Some("image spam".into()),
-                    CaseEvidence::Unavailable,
-                    operation,
-                )
-                .await;
-                let found = Match {
-                    kind: Kind::Image,
-                    guild: 10,
-                    author: 99,
-                    channel: 5,
-                    policy: MatchPolicy::Image(jmodguard::image_spam::Policy {
-                        mode: "exact_image_test".into(),
-                        window_secs: 60,
-                        min_channels: 3,
-                        min_attachments: 2,
-                        known_bad_hashes: Default::default(),
-                        enforce: true,
-                    }),
-                    token: (0, 0),
-                    messages: Vec::new(),
-                    excerpts: Vec::new(),
-                    proving_hashes: Vec::new(),
-                    attachments: Vec::new(),
-                    reason: "image spam".into(),
-                };
-                dispatch_spam_ban(
-                    &app_ban,
-                    enrollment_ban,
-                    &found,
-                    "attachment_flood",
-                    app_ban.start,
-                    pending,
-                    attempted,
-                    None,
-                    async {
-                        phases.send("ban-enter").unwrap();
-                        phases.send("ban-complete").unwrap();
-                        Ok(())
-                    },
-                )
-                .await
-            },
-        ));
+        *app.spam_gate.capture_probe.lock() = Some(CaptureProbe {
+            phases: phases.clone(),
+            release: pending_capture,
+        });
+        let task = tokio::spawn(async move {
+            let pending = crate::member_directory::begin_ban_attempt(&app_ban, 10, 99).await;
+            let operation =
+                crate::db::guild_data::CaseId::try_from(pending.operation_id().to_owned()).unwrap();
+            let attempted = crate::cases::begin_application_attempt(
+                &app_ban,
+                Some(enrollment_ban.clone()),
+                CaseAction::Ban,
+                99,
+                None,
+                Some("image spam".into()),
+                CaseEvidence::Unavailable,
+                operation,
+            )
+            .await;
+            let found = Match {
+                kind: Kind::Image,
+                guild: 10,
+                author: 99,
+                channel: 5,
+                policy: MatchPolicy::Image(jmodguard::image_spam::Policy {
+                    mode: "exact_image_test".into(),
+                    window_secs: 60,
+                    min_channels: 3,
+                    min_attachments: 2,
+                    known_bad_hashes: Default::default(),
+                    enforce: true,
+                }),
+                token: (0, 0),
+                messages: Vec::new(),
+                excerpts: Vec::new(),
+                proving_hashes: Vec::new(),
+                attachments: Vec::new(),
+                reason: "image spam".into(),
+            };
+            dispatch_spam_ban(
+                &app_ban,
+                enrollment_ban,
+                &found,
+                "attachment_flood",
+                app_ban.start,
+                pending,
+                attempted,
+                None,
+                async {
+                    phases.send("ban-enter").unwrap();
+                    pending_ban.await.unwrap();
+                    phases.send("ban-complete").unwrap();
+                    Ok(())
+                },
+            )
+            .await
+        });
         tokio::time::timeout(Duration::from_secs(3), async {
-            for phase in ["ban-enter", "ban-complete", "capture-start"] {
+            assert_eq!(observed.recv().await, Some("ban-enter"));
+            // On this current-thread runtime the paused timer can advance only after
+            // runnable tasks (including a prematurely spawned capture) have been polled.
+            tokio::time::pause();
+            let early = tokio::time::timeout(Duration::from_millis(1), observed.recv()).await;
+            tokio::time::resume();
+            assert!(
+                early.is_err(),
+                "capture started while the ban was pending: {early:?}"
+            );
+            finish_ban.send(()).unwrap();
+            for phase in ["ban-complete", "capture-start"] {
                 assert_eq!(observed.recv().await, Some(phase));
             }
         })
@@ -1561,7 +1577,7 @@ pub(crate) mod tests {
             analytics.series[0].automod, 1,
             "dedicated spam enforcement counts as a spam hit"
         );
-        release.notify_one();
+        release.send(()).unwrap();
         let outcome = task.await.unwrap();
         assert_eq!(outcome, Some(CaseOutcome::Succeeded));
         let (store, scope) = app.tenant.live(enrollment).await.unwrap();

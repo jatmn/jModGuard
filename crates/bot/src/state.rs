@@ -399,8 +399,6 @@ impl AuditValidity {
 struct AuditRetrySlot {
     active: AtomicBool,
     #[cfg(test)]
-    sql_started: tokio::sync::Notify,
-    #[cfg(test)]
     claimed: tokio::sync::Notify,
 }
 
@@ -2086,8 +2084,6 @@ impl BotState {
                         #[cfg(test)]
                         let wall_clock = self.gateway_ban_wall_clock;
                         #[cfg(test)]
-                        let retry_slot = Arc::clone(&retrying);
-                        #[cfg(test)]
                         let runtime = tokio::runtime::Handle::current();
                         move |conn| {
                             {
@@ -2117,8 +2113,6 @@ impl BotState {
                             }
                             // The inclusive match window is closed. SQL serializes
                             // concurrent passes without holding the registration lock.
-                            #[cfg(test)]
-                            retry_slot.sql_started.notify_one();
                             db::reconcile_gateway_manual_ban_audit_entry_conn(
                                 conn,
                                 &enrollment,
@@ -4622,6 +4616,19 @@ mod tests {
             })
         };
         entered_rx.await.unwrap();
+        let (sql_entered, sql_started) = tokio::sync::oneshot::channel();
+        let (resume_sql, wait_for_observation) = std::sync::mpsc::channel();
+        // The writer owns the other pool connection. SQLite calls this while
+        // preparing the reconciliation transaction on the remaining connection.
+        app.db
+            .with_conn(move |conn| {
+                conn.on_next_transaction_for_test(move || {
+                    let _ = sql_entered.send(());
+                    let _ = wait_for_observation.recv();
+                })
+            })
+            .await
+            .unwrap();
         app.queue_gateway_manual_ban_audit_entry(10, 55, audit_id_at(old_time.timestamp_millis()));
         let retry_slot =
             Arc::clone(&app.gateway_manual_ban_audit_entries.lock().entries[&(10, 55)][0].retrying);
@@ -4638,9 +4645,10 @@ mod tests {
                 .await
             })
         };
-        tokio::time::timeout(Duration::from_secs(1), retry_slot.sql_started.notified())
+        tokio::time::timeout(Duration::from_secs(1), sql_started)
             .await
-            .expect("reconciliation must enter SQL while the writer is held");
+            .expect("SQLite must enter the reconciliation transaction")
+            .unwrap();
         let mut observation = tokio::time::timeout(
             Duration::from_secs(1),
             tokio::task::spawn_blocking({
@@ -4654,6 +4662,7 @@ mod tests {
         .await
         .expect("SQL must not hold the callback registration lock")
         .unwrap();
+        resume_sql.send(()).unwrap();
         observation.enrollment = Some(scope.clone());
         let audit = audit_id_at(observation.observed.timestamp_millis());
         tokio::time::pause();

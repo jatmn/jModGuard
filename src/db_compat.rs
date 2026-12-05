@@ -1629,6 +1629,21 @@ fn require_connection_setup_batch(sql: &str) -> Result<()> {
 }
 
 impl Connection {
+    /// Run a one-shot fixture callback inside SQLite as it authorizes a transaction.
+    #[cfg(feature = "test-support")]
+    pub fn on_next_transaction_for_test(&self, hook: impl FnOnce() + Send + 'static) -> Result<()> {
+        let hook = std::sync::Mutex::new(Some(hook));
+        self.inner.authorizer(Some(Arc::new(move |ctx| {
+            if matches!(ctx.action, libsql::AuthAction::Transaction { .. })
+                && let Some(hook) = hook.lock().unwrap().take()
+            {
+                hook();
+            }
+            libsql::Authorization::Allow
+        })))?;
+        Ok(())
+    }
+
     pub(crate) fn capacity_growth_limit(&self) -> u64 {
         self.capacity_limits.growth
     }

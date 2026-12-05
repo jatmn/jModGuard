@@ -2649,22 +2649,28 @@ mod tests {
         cfg.bot.control_secret = jmodguard::config::ControlSecret::new("x".repeat(32));
         let app = crate::state::BotState::new(cfg, db.clone()).unwrap();
         let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
-        let (_, (text, _)) = tokio::time::timeout(
-            jmodguard::read_link::STATS_FETCH_TIMEOUT + std::time::Duration::from_millis(150),
-            async {
-                tokio::join!(
-                    async {
-                        let (mut stream, _) = listener.accept().await.unwrap();
-                        let mut byte = [0];
-                        stream.read_exact(&mut byte).await.unwrap();
-                        stream
-                    },
-                    async { stats_response(&app, &enrollment, 5).await.unwrap() }
-                )
-            },
-        )
+        let budget =
+            jmodguard::read_link::STATS_FETCH_TIMEOUT + std::time::Duration::from_millis(150);
+        let deadline = crossbeam_channel::after(budget);
+        let (_, (text, _)) = tokio::time::timeout(budget, async {
+            tokio::join!(
+                async {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    stream
+                },
+                async { stats_response(&app, &enrollment, 5).await.unwrap() }
+            )
+        })
         .await
         .expect("stats must return while the API peer withholds its response");
+        // A final synchronous poll can finish late even when Tokio returns Ok.
+        assert_eq!(
+            deadline.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "stats returned after the fetch deadline"
+        );
         assert!(
             stats_field(&text, "Container use").contains("**API CPU:** `unavailable`"),
             "{text:?}"
@@ -2680,22 +2686,17 @@ mod tests {
 
     #[test]
     fn status_does_not_wait_for_a_cpu_sample() {
-        let (ready, running) = std::sync::mpsc::channel();
-        let (finished, result) = std::sync::mpsc::channel();
-        let render = std::thread::spawn(move || {
-            ready.send(()).unwrap();
-            let embed = crate::templates::stats_with_container_use(
-                crate::templates::stats_embed(0, Some(0), 0, 0, Some(&[]), 0),
-                &jmodguard::cgroup::latest_container_sample(),
-                None,
-            );
-            let _ = finished.send(embed);
-        });
-        running.recv().unwrap();
-        let embed = result
-            .recv_timeout(std::time::Duration::from_millis(200))
-            .expect("status must return without waiting for a CPU sample");
-        render.join().unwrap();
+        let deadline = crossbeam_channel::after(std::time::Duration::from_millis(200));
+        let embed = crate::templates::stats_with_container_use(
+            crate::templates::stats_embed(0, Some(0), 0, 0, Some(&[]), 0),
+            &jmodguard::cgroup::latest_container_sample(),
+            None,
+        );
+        assert_eq!(
+            deadline.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "status must return without waiting for a CPU sample"
+        );
         let text = stats_field(&embed, "Container use");
         assert!(text.contains("**Bot CPU:** `unavailable`"), "{text}");
         assert!(
