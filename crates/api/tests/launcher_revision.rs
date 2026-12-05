@@ -2,7 +2,7 @@
 //! Revision 7 and a standalone start pass the gate.
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,7 @@ fn wait_log(running: &Running, needle: &str) -> String {
 }
 
 /// Waits for the child to close its output, then reaps it within the same budget.
-fn wait_exit(running: &mut Running, failure: &str, log: &str) {
+fn wait_exit(running: &mut Running, failure: &str, log: &str) -> ExitStatus {
     let budget = Duration::from_secs(10);
     let deadline = Instant::now() + budget;
     let closed = running.pipes_closed.recv_timeout(budget);
@@ -88,7 +88,7 @@ fn wait_exit(running: &mut Running, failure: &str, log: &str) {
     );
     loop {
         match running.child.try_wait() {
-            Ok(Some(_)) => return,
+            Ok(Some(status)) => return status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = running.child.kill();
@@ -148,8 +148,30 @@ fn revision_two_api_child_answers_health_and_does_not_exit() {
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     let ready = get(&addr, "/ready");
     assert!(ready.starts_with("HTTP/1.1 503"), "{ready}");
-    std::thread::sleep(Duration::from_secs(2));
     assert!(running.child.try_wait().unwrap().is_none());
+    // The refused child idles until it is told to stop: its exit follows the
+    // stop signal rather than the launcher gate.
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(running.child.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = wait_exit(&mut running, "refused API did not stop on SIGTERM", &log);
+    let log = running.log.lock().unwrap().clone();
+    let signal = log.find("stop signal arrived (api)").expect(&log);
+    let stopped = log.find("API process stopped").expect(&log);
+    assert!(
+        signal < stopped,
+        "the API stopped before the stop signal\n{log}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM is an intentional clean exit\n{log}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

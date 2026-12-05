@@ -13,7 +13,7 @@ use jmodguard::set_process_ready;
 use jmodguard_api::config::ApiProcessConfig;
 use jmodguard_api::process_ready_test_lock::ProcessReadyTestGuard;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -103,6 +103,48 @@ async fn loopback_listener_rejects_oversized_content_length_without_buffering_bo
     assert!(text.contains("HTTP/1.1 413"), "{text}");
 }
 
+/// Send and receive queue lengths of one IPv4 TCP socket, from the kernel
+/// socket table: (unacknowledged sent bytes, unread received bytes).
+fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
+    let entry = |addr: SocketAddr| match addr {
+        SocketAddr::V4(addr) => format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(addr.ip().octets()),
+            addr.port()
+        ),
+        SocketAddr::V6(_) => panic!("the listener binds IPv4 loopback"),
+    };
+    let (local, remote) = (entry(local), entry(remote));
+    let table = std::fs::read_to_string("/proc/net/tcp").expect("kernel socket table");
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Any state: a listener that closes early still reaches the HTTP assertion.
+        if fields.get(1..3)? != [local.as_str(), remote.as_str()] {
+            return None;
+        }
+        let (unacked, unread) = fields.get(4)?.split_once(':')?;
+        Some((
+            u64::from_str_radix(unacked, 16).ok()?,
+            u64::from_str_radix(unread, 16).ok()?,
+        ))
+    })
+}
+
+async fn wait_for_socket_queues(
+    local: SocketAddr,
+    remote: SocketAddr,
+    reached: impl Fn((u64, u64)) -> bool,
+    what: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !socket_queues(local, remote).is_some_and(&reached) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("socket state not reached: {what}"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_container_use_accepts_a_delayed_body() {
     let secret = "d".repeat(32);
@@ -122,7 +164,17 @@ async fn private_container_use_accepts_a_delayed_body() {
         body.len(),
     );
     stream.write_all(headers.as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    // Send the body only after the listener has read every header byte, so
+    // its next read waits on an empty socket.
+    let client = stream.local_addr().unwrap();
+    wait_for_socket_queues(
+        client,
+        addr,
+        |(unacked, _)| unacked == 0,
+        "headers delivered",
+    )
+    .await;
+    wait_for_socket_queues(addr, client, |(_, unread)| unread == 0, "headers read").await;
     // Read even if the peer has closed, so failure reports the missing HTTP 200.
     let body_write = stream.write_all(&body);
     let mut response = Vec::new();

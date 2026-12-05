@@ -167,22 +167,35 @@ fn forget(results: &Results, request_id: &str) {
 pub fn spawn(app: Arc<BotState>) -> anyhow::Result<Option<std::net::SocketAddr>> {
     spawn_listener(
         app,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         ListenerTestHooks::default(),
     )
 }
 
-#[cfg(test)]
+/// Start the listener with fixture hooks. API handoff tests use this to drive
+/// the writer's expiry clock and wait for an applied job.
+#[cfg(feature = "test-support")]
+pub fn spawn_with_test_hooks(
+    app: Arc<BotState>,
+    hooks: ListenerTestHooks,
+) -> anyhow::Result<Option<std::net::SocketAddr>> {
+    spawn_listener(app, hooks)
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-struct ListenerTestHooks {
-    completion: Option<tokio::sync::oneshot::Sender<String>>,
-    waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
-    wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
+pub struct ListenerTestHooks {
+    /// Receives the request ID after the first job's reply is stored.
+    pub completion: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Fires once when a job first waits behind held moderation.
+    pub waiting_for_moderation: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Replaces the wall clock in the worker's request-expiry checks.
+    pub wall_time_ms: Option<Arc<std::sync::atomic::AtomicI64>>,
 }
 
 fn spawn_listener(
     app: Arc<BotState>,
-    #[cfg(test)] mut hooks: ListenerTestHooks,
+    #[cfg(any(test, feature = "test-support"))] mut hooks: ListenerTestHooks,
 ) -> anyhow::Result<Option<std::net::SocketAddr>> {
     let key = match control::load_writer_key(app.cfg.bot.control_secret.as_str()) {
         Ok(key) => key,
@@ -223,7 +236,7 @@ fn spawn_listener(
     let worker_backup = Arc::clone(&backup_state);
     tokio::spawn(async move {
         let now_ms = || {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(clock) = &hooks.wall_time_ms {
                 return clock.load(Ordering::SeqCst);
             }
@@ -233,7 +246,7 @@ fn spawn_listener(
             let is_backup_op = crate::backup_control::is_backup_control_op(&job.op);
             if !is_backup_op {
                 while worker.activation.moderation_depth() > 0 && worker.activation.may_record() {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     if let Some(waiting) = hooks.waiting_for_moderation.take() {
                         let _ = waiting.send(());
                     }
@@ -298,7 +311,7 @@ fn spawn_listener(
             };
             remember(&worker_results, &job.request_id, &reply, Instant::now);
             let _ = job.reply.send(reply);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(completion) = hooks.completion.take() {
                 let _ = completion.send(job.request_id);
             }
