@@ -1488,7 +1488,6 @@ const JOINED_AT_WITH_HIDDEN_CHANNEL_DIGITS: &str = "2024-01-01T00:00:00.802Z";
 #[tokio::test]
 async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
     use crate::commands::voice_lookup::{VoiceLookupSnapshot, snapshot_cached_voice};
-    use crate::state::CachedGuildConfig;
     use serenity::model::channel::{
         ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
     };
@@ -1533,34 +1532,7 @@ async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
     let (http, captured, server) = capturing_proxy().await;
     let http = Arc::new(http);
     let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
-    let commands = jmodguard::defaults::default_commands()
-        .into_iter()
-        .map(|mut cmd| {
-            if matches!(cmd.behavior, jmodguard::types::Behavior::UserInfo) {
-                cmd.log_event.clear();
-            }
-            (cmd.name.clone(), cmd)
-        })
-        .collect();
-    let cfg = Arc::new(CachedGuildConfig {
-        version: 1,
-        durable_version: 1,
-        loaded_at: std::time::Instant::now(),
-        settings: crate::types::GuildSettings {
-            prefix: "!".into(),
-            ..Default::default()
-        },
-        rules: Default::default(),
-        commands,
-        templates: Default::default(),
-        log_channels: Default::default(),
-        known_bad_hashes: Default::default(),
-        known_spam: Default::default(),
-        log_filters: Default::default(),
-        regexes: Vec::new(),
-        custom_words: Default::default(),
-        custom_patterns: Default::default(),
-    });
+    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
 
     let install = |name: Option<&str>, hidden: bool| {
         let mut guild = Guild::default();
@@ -1785,7 +1757,6 @@ async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
 
 #[tokio::test]
 async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
-    use crate::state::CachedGuildConfig;
     use serenity::model::channel::GuildChannel;
     use serenity::model::permissions::Permissions;
     const GUILD: u64 = 10;
@@ -1860,34 +1831,7 @@ async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
             "{token}"
         );
     }
-    let commands = jmodguard::defaults::default_commands()
-        .into_iter()
-        .map(|mut cmd| {
-            if matches!(cmd.behavior, jmodguard::types::Behavior::UserInfo) {
-                cmd.log_event.clear();
-            }
-            (cmd.name.clone(), cmd)
-        })
-        .collect();
-    let cfg = Arc::new(CachedGuildConfig {
-        version: 1,
-        durable_version: 1,
-        loaded_at: std::time::Instant::now(),
-        settings: crate::types::GuildSettings {
-            prefix: "!".into(),
-            ..Default::default()
-        },
-        rules: Default::default(),
-        commands,
-        templates: Default::default(),
-        log_channels: Default::default(),
-        known_bad_hashes: Default::default(),
-        known_spam: Default::default(),
-        log_filters: Default::default(),
-        regexes: Vec::new(),
-        custom_words: Default::default(),
-        custom_patterns: Default::default(),
-    });
+    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
     let mut author = User::default();
     author.id = UserId::new(ACTOR);
     author.name = "mod".into();
@@ -1980,7 +1924,6 @@ async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
 
 #[tokio::test]
 async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
-    use crate::state::CachedGuildConfig;
     use serenity::model::channel::{
         ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType,
     };
@@ -2026,34 +1969,7 @@ async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
     let (http, captured, server) = capturing_proxy().await;
     let http = Arc::new(http);
     let ctx = test_context(Arc::clone(&cache), Arc::clone(&http)).await;
-    let commands = jmodguard::defaults::default_commands()
-        .into_iter()
-        .map(|mut cmd| {
-            if matches!(cmd.behavior, jmodguard::types::Behavior::UserInfo) {
-                cmd.log_event.clear();
-            }
-            (cmd.name.clone(), cmd)
-        })
-        .collect();
-    let cfg = Arc::new(CachedGuildConfig {
-        version: 1,
-        durable_version: 1,
-        loaded_at: std::time::Instant::now(),
-        settings: crate::types::GuildSettings {
-            prefix: "!".into(),
-            ..Default::default()
-        },
-        rules: Default::default(),
-        commands,
-        templates: Default::default(),
-        log_channels: Default::default(),
-        known_bad_hashes: Default::default(),
-        known_spam: Default::default(),
-        log_filters: Default::default(),
-        regexes: Vec::new(),
-        custom_words: Default::default(),
-        custom_patterns: Default::default(),
-    });
+    let cfg = app.configs.get(&app.db, GUILD).await.unwrap();
 
     let thread = |id: u64, kind: ChannelType, name: &str, archived: bool| {
         let mut channel = GuildChannel::default();
