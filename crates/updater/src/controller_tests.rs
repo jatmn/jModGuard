@@ -4100,30 +4100,35 @@ async fn assert_health_after(
     );
 }
 
-/// A readable pidfd signals exit without consuming wait status. The synchronous
-/// wait also lets current-thread tests keep the launcher watcher unscheduled.
-fn wait_for_pidfd_exit(pidfd: &std::fs::File, limit: Duration) {
-    let started = Instant::now();
-    let mut fd = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let remaining = limit
-            .checked_sub(started.elapsed())
-            .expect("child exit deadline expired");
-        // Round up to the millisecond used by poll(2).
-        let millis = remaining.as_nanos().div_ceil(1_000_000).try_into().unwrap();
-        // SAFETY: fd describes one live pollfd and the borrowed pidfd remains open.
-        let rc = unsafe { libc::poll(&mut fd, 1, millis) };
-        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        assert_eq!(rc, 1, "pidfd did not report exit: {rc}");
-        assert_ne!(fd.revents & libc::POLLIN, 0, "unexpected pidfd events");
-        break;
-    }
+/// Observe the owned child's exit without reaping it or yielding the current
+/// Tokio thread to the launcher's watcher. P_PID also works without pidfd_open.
+fn wait_for_child_exit(pid: u32, limit: Duration) {
+    let (send, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // SAFETY: info is writable and WNOWAIT leaves this child for its owner.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = send.send(result);
+    });
+    exit.recv_timeout(limit)
+        .expect("child exit deadline expired")
+        .expect("waitid failed to observe the owned child");
 }
 
 #[tokio::test]
@@ -4586,7 +4591,7 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
     )
     .await;
-    wait_for_pidfd_exit(&open_pidfd(pid).unwrap(), POLL);
+    wait_for_child_exit(pid, POLL);
     assert!(child_is_zombie(pid));
     let mut read = Box::pin(async move { control.component("bot").await });
     assert!(
@@ -4738,7 +4743,7 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
     );
     let exit = root.join(format!("exit-code-{name}"));
     publish_exit_code(&exit, 1).await;
-    wait_for_pidfd_exit(&open_pidfd(pid).unwrap(), POLL);
+    wait_for_child_exit(pid, POLL);
     assert!(child_is_zombie(pid));
     release_gate.send(()).unwrap();
     tokio::time::timeout(POLL, assert_health_after(handoff, addr))
@@ -4912,6 +4917,7 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
         .await
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
+    bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     let bound = root.join("health-bound-health-receipt");
     tokio::time::timeout(POLL, wait_for_marker(&bound))
         .await
@@ -4949,6 +4955,7 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
     // Use the receipt policy's capped one-minute delay.
     bot.activation_receipts.attempt = 6;
     bot.activation_receipts.defer();
+    let retry_at = advance_to_before_crash_retry(&mut bot);
     assert!(
         !bot.tick().await.unwrap(),
         "crash backoff still holds the restart"
@@ -4957,7 +4964,7 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
     assert_eq!(child_start_count(&root, "health-receipt"), 1);
     assert_launcher_health(addr, "not ready").await;
 
-    bot.restart.not_before = None;
+    bot.restart.crash_clock = Some(retry_at);
     tokio::fs::remove_file(&exit).await.unwrap();
     tokio::fs::remove_file(&bound).await.unwrap();
     let mut releases = Vec::new();
@@ -5459,7 +5466,7 @@ async fn supervisor_reap_binds_health_before_stalled_exit_control_read() {
         .expect("live child pid");
     // Block this thread so the watcher cannot observe the exit before the reap.
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-    wait_for_pidfd_exit(&open_pidfd(pid).unwrap(), Duration::from_secs(2));
+    wait_for_child_exit(pid, Duration::from_secs(2));
     assert!(
         bot.running
             .as_mut()
@@ -5687,7 +5694,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
             .expect("recovery must be parked before idle");
         publish_exit_code_sync(&root.join(format!("exit-code-{name}")), 78);
         std::fs::remove_file(&hold).unwrap();
-        wait_for_pidfd_exit(&open_pidfd(pid).unwrap(), POLL);
+        wait_for_child_exit(pid, POLL);
         assert!(child_is_zombie(pid));
         release.send(()).unwrap();
         // The second check must reap/classify the exit before the watcher runs.
@@ -5704,7 +5711,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     let (root, db, mut bot, candidate, server) =
         independent_exiting_bot_prepared(78, |bot| bot.fail_rejected_candidate_write = true).await;
@@ -5735,6 +5742,10 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     drop(reserved);
     bot.health_bind = Some(addr.to_string());
     let pid = bot.running.as_ref().unwrap().child.id().unwrap();
+    assert!(
+        bot.child_watch.is_none(),
+        "normal must handle this exit with no health watcher armed"
+    );
     let (entered, reached) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
     bot.readiness_error_gate = Some((entered, gate));
@@ -5745,7 +5756,7 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
     publish_exit_code(&exit, 78).await;
     tokio::fs::remove_file(&hold).await.unwrap();
-    wait_for_pidfd_exit(&open_pidfd(pid).unwrap(), POLL);
+    wait_for_child_exit(pid, POLL);
     assert!(child_is_zombie(pid));
     release.send(()).unwrap();
     let (mut bot, result) = tokio::time::timeout(POLL, normal).await.unwrap().unwrap();
@@ -6009,7 +6020,7 @@ fn child_liveness_observes_exit_without_reaping() {
     assert!(child.try_wait().unwrap().is_none());
     let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     assert_eq!(rc, 0);
-    wait_for_pidfd_exit(&pidfd, Duration::from_secs(2));
+    wait_for_child_exit(pid, Duration::from_secs(2));
     assert!(
         matches!(
             child_liveness(pidfd.as_raw_fd()).unwrap(),
