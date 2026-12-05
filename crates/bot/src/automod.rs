@@ -3503,8 +3503,8 @@ mod tests {
         assert!(!engine.invite_allowed(&rule, "https://discord.gg/9007199254740993"));
     }
 
-    #[test]
-    fn releasing_a_fired_ban_lets_the_next_message_select_it_again() {
+    #[tokio::test(start_paused = true)]
+    async fn releasing_a_fired_ban_lets_the_next_message_select_it_again() {
         let engine = AutomodEngine::new();
         let mut rules = HashMap::new();
         rules.insert(
@@ -3535,7 +3535,7 @@ mod tests {
         let cfg = CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: Instant::now(),
+            loaded_at: tokio::time::Instant::now().into_std(),
             settings: GuildSettings::default(),
             rules,
             commands: HashMap::new(),
@@ -4551,10 +4551,16 @@ mod tests {
                 open_case: true,
             },
         );
+        let path = std::env::temp_dir().join(format!(
+            "mention_unknown_{:032x}.db",
+            rand::random::<u128>()
+        ));
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
         let cfg = CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: Instant::now(),
+            loaded_at: app.start,
             settings: GuildSettings::default(),
             rules,
             commands: HashMap::new(),
@@ -4594,12 +4600,6 @@ mod tests {
         assert!(pending.mention_permission_unknown);
         assert_eq!(pending.action.action, "ban");
 
-        let path = std::env::temp_dir().join(format!(
-            "mention_unknown_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
         assert!(
             crate::db::claim_active_bot(
                 &app.db,

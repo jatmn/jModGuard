@@ -196,9 +196,11 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             false,
             None,
         );
-        let before = chrono::Utc::now().timestamp();
-        let outcome = run(&env).await;
-        let after = chrono::Utc::now().timestamp();
+        const NOW_SECS: i64 = 1_700_000_000;
+        let outcome = run_with_clock(&env, None, None, || {
+            chrono::DateTime::from_timestamp(NOW_SECS, 0).unwrap()
+        })
+        .await;
         server.abort();
         let _ = server.await;
         let requests = requests.lock().unwrap().clone();
@@ -243,10 +245,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             // An already recorded ban takes the new deadline; nothing new is logged.
             assert_eq!(Some(active.0), observed);
             let deadline = active.1.expect("deadline saved on the observed ban");
-            assert!(
-                (before + 3600..=after + 3600).contains(&deadline),
-                "deadline {deadline} outside [{before}, {after}] + 1h"
-            );
+            assert_eq!(deadline, NOW_SECS + 3600);
             assert!(seen_at_log.lock().unwrap().is_empty(), "{requests:?}");
         }
         if scenario == "lagging" {
@@ -254,10 +253,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             // recorded it again: the new row is that ban and takes the deadline.
             assert_ne!(Some(active.0), observed);
             let deadline = active.1.expect("deadline saved on the re-recorded ban");
-            assert!(
-                (before + 3600..=after + 3600).contains(&deadline),
-                "deadline {deadline} outside [{before}, {after}] + 1h"
-            );
+            assert_eq!(deadline, NOW_SECS + 3600);
             assert_eq!(
                 *seen_at_log.lock().unwrap(),
                 [Some(deadline)],
@@ -291,10 +287,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
         let seen = seen_at_log.lock().unwrap().clone();
         assert_eq!(seen.len(), 1, "one moderation log delivery: {requests:?}");
         let deadline = seen[0].expect("deadline saved before log delivery");
-        assert!(
-            (before + 3600..=after + 3600).contains(&deadline),
-            "deadline {deadline} outside [{before}, {after}] + 1h"
-        );
+        assert_eq!(deadline, NOW_SECS + 3600);
         drop(env);
         drop(config);
         drop(app);

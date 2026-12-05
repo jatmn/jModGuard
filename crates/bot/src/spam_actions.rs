@@ -211,6 +211,8 @@ impl Applied {
 
 #[derive(Default)]
 pub struct Gate {
+    #[cfg(test)]
+    capture_probe: Mutex<Option<CaptureProbe>>,
     inner: Mutex<HashMap<(u64, u64), Applied>>,
 }
 
@@ -1126,9 +1128,10 @@ impl Drop for RemoveCapture {
 }
 
 #[cfg(test)]
-static HOLD_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(test)]
-static SPAM_PHASES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+struct CaptureProbe {
+    phases: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
 
 /// Discord ban, then the case and the core mirror. Capture is last so a slow
 /// download cannot delay or drop the mirror.
@@ -1231,11 +1234,11 @@ async fn capture_attachments(
     attachments: &[ProvingAttachment],
 ) {
     #[cfg(test)]
-    {
-        SPAM_PHASES.lock().push("capture-start");
-        while HOLD_CAPTURE.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let probe = app.spam_gate.capture_probe.lock().take();
+    #[cfg(test)]
+    if let Some(probe) = probe {
+        probe.phases.send("capture-start").unwrap();
+        let _ = probe.release.await;
     }
     if !app.tenant.evidence_enabled() {
         return;
@@ -1418,10 +1421,10 @@ pub(crate) mod tests {
         assert!(!fetched_matches_proving(&other, &proving));
     }
 
-    #[test]
-    fn failed_delete_and_ban_claims_can_be_retried() {
+    #[tokio::test(start_paused = true)]
+    async fn failed_delete_and_ban_claims_can_be_retried() {
         let gate = Gate::default();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         assert!(gate.claim_delete(1, 2, 10, 100, now));
         assert!(!gate.claim_delete(1, 2, 10, 100, now));
         gate.finish_delete(1, 2, 10, 100, now, false);
@@ -1446,18 +1449,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn image_ban_future_finishes_before_capture_starts() {
-        let _serial = IMAGE_ENFORCEMENT_TEST_LOCK.lock().await;
-        use std::sync::atomic::Ordering;
-        struct ReleaseHold;
-        impl Drop for ReleaseHold {
-            fn drop(&mut self) {
-                HOLD_CAPTURE.store(false, Ordering::SeqCst);
-                SPAM_PHASES.lock().clear();
-            }
-        }
-        let _release = ReleaseHold;
-        HOLD_CAPTURE.store(true, Ordering::SeqCst);
-        SPAM_PHASES.lock().clear();
+        let (phases, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let (finish_ban, pending_ban) = tokio::sync::oneshot::channel();
+        let (release, pending_capture) = tokio::sync::oneshot::channel();
         let path =
             std::env::temp_dir().join(format!("spam_order_{:032x}.db", rand::random::<u128>()));
         let app =
@@ -1480,6 +1474,10 @@ pub(crate) mod tests {
         app.tenant.activate(enrollment.clone()).await.unwrap();
         let app_ban = std::sync::Arc::clone(&app);
         let enrollment_ban = enrollment.clone();
+        *app.spam_gate.capture_probe.lock() = Some(CaptureProbe {
+            phases: phases.clone(),
+            release: pending_capture,
+        });
         let task = tokio::spawn(async move {
             let pending = crate::member_directory::begin_ban_attempt(&app_ban, 10, 99).await;
             let operation =
@@ -1520,36 +1518,37 @@ pub(crate) mod tests {
                 enrollment_ban,
                 &found,
                 "attachment_flood",
-                Instant::now(),
+                app_ban.start,
                 pending,
                 attempted,
                 None,
                 async {
-                    SPAM_PHASES.lock().push("ban-enter");
-                    SPAM_PHASES.lock().push("ban-complete");
+                    phases.send("ban-enter").unwrap();
+                    pending_ban.await.unwrap();
+                    phases.send("ban-complete").unwrap();
                     Ok(())
                 },
             )
             .await
         });
-        // On paused time each poll waits until the enforcement task is idle.
-        tokio::time::pause();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if SPAM_PHASES.lock().contains(&"capture-start") {
-                break;
-            }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(observed.recv().await, Some("ban-enter"));
+            // On this current-thread runtime the paused timer can advance only after
+            // runnable tasks (including a prematurely spawned capture) have been polled.
+            tokio::time::pause();
+            let early = tokio::time::timeout(Duration::from_millis(1), observed.recv()).await;
+            tokio::time::resume();
             assert!(
-                std::time::Instant::now() < deadline,
-                "capture did not start: {:?}",
-                SPAM_PHASES.lock().clone()
+                early.is_err(),
+                "capture started while the ban was pending: {early:?}"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            SPAM_PHASES.lock().clone(),
-            vec!["ban-enter", "ban-complete", "capture-start"]
-        );
+            finish_ban.send(()).unwrap();
+            for phase in ["ban-complete", "capture-start"] {
+                assert_eq!(observed.recv().await, Some(phase));
+            }
+        })
+        .await
+        .expect("capture must start after the ban completes");
         let mirrored: i64 = app
             .db
             .with_conn(|conn| {
@@ -1578,7 +1577,7 @@ pub(crate) mod tests {
             analytics.series[0].automod, 1,
             "dedicated spam enforcement counts as a spam hit"
         );
-        HOLD_CAPTURE.store(false, Ordering::SeqCst);
+        release.send(()).unwrap();
         let outcome = task.await.unwrap();
         assert_eq!(outcome, Some(CaseOutcome::Succeeded));
         let (store, scope) = app.tenant.live(enrollment).await.unwrap();
@@ -2337,7 +2336,7 @@ pub(crate) mod tests {
         let cfg = app.configs.get(&app.db, 10).await.unwrap();
         let token = (cfg.version, cfg.durable_version);
         let policy = jmodguard::text_spam::Policy::parse(&cfg.rules["repeat_text"]).unwrap();
-        let now = Instant::now();
+        let now = cfg.loaded_at;
         let text = "abcdefghijklmnopqrst";
         let messages = app
             .text_spam

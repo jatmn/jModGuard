@@ -860,7 +860,7 @@ mod tests {
             outcome: CaseOutcome::Succeeded,
             subject_id: 99,
             actor_id: Some(42),
-            occurred_at_ms: chrono::Utc::now().timestamp_millis().max(1),
+            occurred_at_ms: 1_700_000_000_000,
             reason: Some("kick".into()),
             evidence: CaseEvidence::Unavailable,
         };
@@ -974,7 +974,7 @@ mod tests {
             outcome: CaseOutcome::Succeeded,
             subject_id: 99,
             actor_id: Some(42),
-            occurred_at_ms: chrono::Utc::now().timestamp_millis().max(1),
+            occurred_at_ms: 1_700_000_000_000,
             reason: Some("first".into()),
             evidence: CaseEvidence::Unavailable,
         };
@@ -1468,7 +1468,6 @@ mod tests {
         )
         .await
         .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let attempt = begin_application_attempt(
             &app,
             Some(enrollment.clone()),
@@ -1627,13 +1626,6 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_attempted_case_insert_does_not_delay_the_ban_and_settles_once() {
-        struct ClearStall;
-        impl Drop for ClearStall {
-            fn drop(&mut self) {
-                db::guild_data::set_case_record_stall(None);
-            }
-        }
-        let _clear = ClearStall;
         let path =
             std::env::temp_dir().join(format!("ban_stall_{:032x}.db", rand::random::<u128>()));
         let app = BotState::new(Default::default(), db::Db::open(&path, 2).unwrap()).unwrap();
@@ -1641,27 +1633,42 @@ mod tests {
         let enrollment = db::enroll_guild(&app.db, 10, 100).await.unwrap().unwrap();
         app.tenant.activate(enrollment.clone()).await.unwrap();
         let operation = CaseId::new();
-        db::guild_data::set_case_record_stall(Some(format!("app:{}", operation.as_str())));
-        let started = std::time::Instant::now();
-        let attempt = begin_application_attempt(
-            &app,
-            Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("raid".into()),
-            CaseEvidence::Unavailable,
-            operation.clone(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1_400),
-            "the ban deadline must not wait for the stalled case insert"
+        let (entered, stalled) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut finished = db::guild_data::stall_next_case_record(
+            format!("app:{}", operation.as_str()),
+            move || {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            },
         );
+        let attempt = tokio::time::timeout(std::time::Duration::from_millis(1_400), async {
+            let (attempt, ()) = tokio::join!(
+                begin_application_attempt(
+                    &app,
+                    Some(enrollment.clone()),
+                    CaseAction::Ban,
+                    99,
+                    Some(42),
+                    Some("raid".into()),
+                    CaseEvidence::Unavailable,
+                    operation.clone(),
+                ),
+                async {
+                    stalled
+                        .await
+                        .expect("the attempted insert must reach the database");
+                }
+            );
+            attempt.unwrap()
+        })
+        .await
+        .expect("the ban deadline must expire with the insert still blocked");
         assert!(matches!(attempt.record, super::AttemptRecord::Unconfirmed));
-        db::guild_data::set_case_record_stall(None);
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(800), finished.closed())
+            .await
+            .expect("the original insert must leave the database before settlement");
         attempt.finish(&app, CaseOutcome::Succeeded).await.unwrap();
         let cases = stored_cases(&app, enrollment).await;
         assert_eq!(cases.len(), 1);

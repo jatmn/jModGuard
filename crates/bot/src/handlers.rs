@@ -4620,18 +4620,17 @@ mod rate_limit_tests {
     }
 
     async fn wait_epoch_persisted(app: &BotState, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
-            if app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
-                == app
+        tokio::time::timeout(timeout, async {
+            while app.member_sync_rate_limit_epoch.load(Ordering::Acquire)
+                != app
                     .member_sync_rate_limit_persisted_epoch
                     .load(Ordering::Acquire)
             {
-                return;
+                app.member_sync_pacing_persisted.notified().await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("member sync pacing epoch did not persist within {timeout:?}");
+        })
+        .await
+        .expect("member sync pacing epoch must be acknowledged");
     }
 
     async fn pacing_deadline(app: &BotState, bot_id: i64) -> Option<i64> {
@@ -4667,14 +4666,15 @@ mod rate_limit_tests {
             "/guilds/1/members",
             false,
         );
-        let before = chrono::Utc::now().timestamp_millis();
-        handler
-            .record_rate_limit_wait(member_wait.clone())
-            .with_subscriber(log.dispatch())
-            .await;
-        let after = chrono::Utc::now().timestamp_millis();
+        const NOW_MS: i64 = 1_900_000_000_000;
+        super::with_member_sync_fixture_now(
+            NOW_MS,
+            handler.record_rate_limit_wait(member_wait.clone()),
+        )
+        .with_subscriber(log.dispatch())
+        .await;
         let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        assert!(stored >= before + 60_000 && stored <= after + 60_000);
+        assert_eq!(stored, NOW_MS + 60_000);
         assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
         let text = log.text();
         assert_eq!(rate_limit_wait_lines(&text), 1);
@@ -4683,12 +4683,14 @@ mod rate_limit_tests {
         assert!(text.contains("Get"));
         assert!(!text.contains("429"));
         let first_stored = stored;
-        handler
-            .record_rate_limit_wait(member_wait)
+        super::with_member_sync_fixture_now(NOW_MS, handler.record_rate_limit_wait(member_wait))
             .with_subscriber(log.dispatch())
             .await;
         assert_eq!(rate_limit_wait_lines(&log.text()), 1);
-        assert!(app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed) >= first_stored);
+        assert_eq!(
+            app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed),
+            first_stored
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -4868,6 +4870,7 @@ mod rate_limit_tests {
         let log = CapturedLog::default();
         let dispatch = log.dispatch();
         let handler = Arc::new(handler);
+        const NOW_MS: i64 = 1_900_000_000_000;
         let tasks = [
             (Duration::from_secs(30), "/guilds/1/members"),
             (Duration::from_secs(90), "/guilds/1/bans"),
@@ -4878,22 +4881,19 @@ mod rate_limit_tests {
             let handler = Arc::clone(&handler);
             let dispatch = dispatch.clone();
             joins.push(tokio::spawn(async move {
-                handler
-                    .record_rate_limit_wait(wait(timeout, LightMethod::Get, path, false))
-                    .with_subscriber(dispatch)
-                    .await;
+                super::with_member_sync_fixture_now(
+                    NOW_MS,
+                    handler.record_rate_limit_wait(wait(timeout, LightMethod::Get, path, false)),
+                )
+                .with_subscriber(dispatch)
+                .await;
             }));
         }
         for join in joins {
             join.await.unwrap();
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
         let stored = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        let bans_deadline = member_sync_deadline_ms(now_ms, Duration::from_secs(90));
-        let messages_deadline = member_sync_deadline_ms(now_ms, Duration::from_secs(120));
-        assert!(stored >= member_sync_deadline_ms(now_ms, Duration::from_secs(30)));
-        assert!(stored <= bans_deadline + 2_000);
-        assert!(stored < messages_deadline - 10_000);
+        assert_eq!(stored, NOW_MS + 90_000);
         assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
         assert_eq!(rate_limit_wait_lines(&log.text()), 3);
         std::fs::remove_dir_all(directory).unwrap();
@@ -5074,22 +5074,15 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             Arc::new(serenity::http::Http::new("unused")),
             cache,
         ));
-        let poll = tokio::time::timeout(Duration::from_secs(5), async {
-            // The committed row can be visible before the worker resumes to
-            // acknowledge it. Wait for that acknowledgement before aborting.
-            while app
-                .member_sync_rate_limit_persisted_epoch
-                .load(Ordering::Acquire)
-                != epoch
-                || pacing_deadline(&app, 42).await != Some(stored)
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        // The committed row can be visible before the worker acknowledges it.
+        wait_epoch_persisted(&app, Duration::from_secs(5)).await;
         worker.abort();
         let _ = worker.await;
-        assert!(poll.is_ok());
+        assert_eq!(
+            app.member_sync_rate_limit_persisted_epoch
+                .load(Ordering::Acquire),
+            epoch
+        );
         assert_eq!(pacing_deadline(&app, 42).await, Some(stored));
         assert_eq!(
             app.member_sync_rate_limit_epoch.load(Ordering::Relaxed),
@@ -5168,10 +5161,19 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
     #[tokio::test(flavor = "multi_thread")]
     async fn member_sync_rate_limit_persist_exit_reclaims_epoch_armed_during_handoff() {
         use super::observe_member_sync_rate_limit_wait;
-        use std::sync::atomic::AtomicBool;
-
         let (directory, app, handler) = test_state().await;
         app.member_sync_bot_id.store(42, Ordering::Relaxed);
+        let at_exit = Arc::new(tokio::sync::Notify::new());
+        // Dropping the sender releases this and every later exit handoff.
+        let (release_exit, exit_released) = std::sync::mpsc::channel::<()>();
+        let exit_released = std::sync::Mutex::new(exit_released);
+        app.set_member_sync_rate_limit_persist_exit_hook(Some(Arc::new({
+            let at_exit = Arc::clone(&at_exit);
+            move || {
+                at_exit.notify_one();
+                let _ = exit_released.lock().unwrap().recv();
+            }
+        })));
         handler
             .record_rate_limit_wait(wait(
                 Duration::from_secs(2),
@@ -5180,29 +5182,14 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
                 false,
             ))
             .await;
-        wait_epoch_persisted(&app, Duration::from_secs(5)).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-
-        let at_exit = Arc::new(AtomicBool::new(false));
-        // Dropping the sender releases this and every later exit handoff.
-        let (release_exit, exit_released) = std::sync::mpsc::channel::<()>();
-        let exit_released = std::sync::Mutex::new(exit_released);
-        app.set_member_sync_rate_limit_persist_exit_hook(Some(Arc::new({
-            let at_exit = Arc::clone(&at_exit);
-            move || {
-                at_exit.store(true, Ordering::SeqCst);
-                let _ = exit_released.lock().unwrap().recv();
-            }
-        })));
-
-        app.ensure_member_sync_rate_limit_persist_task();
-        let wait_until = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !at_exit.load(Ordering::SeqCst) {
-            if tokio::time::Instant::now() > wait_until {
-                panic!("persist task did not reach exit handoff");
-            }
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), at_exit.notified())
+            .await
+            .expect("persist task must reach exit handoff");
+        assert_eq!(
+            app.member_sync_rate_limit_epoch.load(Ordering::Acquire),
+            app.member_sync_rate_limit_persisted_epoch
+                .load(Ordering::Acquire)
+        );
 
         observe_member_sync_rate_limit_wait(
             &app,
@@ -5278,14 +5265,8 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             .await
             .unwrap();
         let target = app.member_sync_rate_limit_until_ms.load(Ordering::Relaxed);
-        let poll = tokio::time::timeout(Duration::from_secs(5), async {
-            while pacing_deadline(&app, 42).await != Some(target) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await;
-        assert!(poll.is_ok());
         wait_epoch_persisted(&app, Duration::from_secs(5)).await;
+        assert_eq!(pacing_deadline(&app, 42).await, Some(target));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
