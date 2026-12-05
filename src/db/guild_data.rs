@@ -674,8 +674,10 @@ impl GuildDataStore {
     }
 
     /// Single-open path for `TenantRuntime`: checks stamped identity on the
-    /// same bootstrap connection used for schema initialization/verification,
-    /// avoiding a separate throwaway `DbRuntime` + `libsql::Database` open.
+    /// same bootstrap connection used for schema initialization/verification
+    /// before persistent pragmas (such as `PRAGMA journal_mode=WAL`) run,
+    /// avoiding a separate throwaway `DbRuntime` + `libsql::Database` open
+    /// without mutating a rejected rollback-journal database.
     pub(crate) fn open_checked(
         options: GuildStoreOptions,
         configured: StoreRegistration,
@@ -693,7 +695,7 @@ impl GuildDataStore {
             retention_days: 0,
         };
         let resolved_expected = std::cell::RefCell::new(configured.clone());
-        let db = Db::open_pool(
+        let db = Db::open_pool_with_precheck(
             &opts,
             !opts.read_only,
             PoolScope::GuildStore,
@@ -716,9 +718,22 @@ impl GuildDataStore {
                     );
                     stamped
                 } else {
+                    if let Some(stamped) = &stamped {
+                        anyhow::ensure!(stamped == &configured, StoreCheckError::Identity);
+                    } else if !create {
+                        return Err(StoreCheckError::Schema(format!(
+                            "store {} is empty",
+                            store_label(configured.id().as_str(), owner(&configured))
+                        ))
+                        .into());
+                    }
                     configured.clone()
                 };
-                *resolved_expected.borrow_mut() = expected.clone();
+                *resolved_expected.borrow_mut() = expected;
+                Ok(())
+            },
+            |conn| {
+                let expected = resolved_expected.borrow().clone();
                 initialize_store(conn, &expected, create)
             },
             |_| Ok(()),

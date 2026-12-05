@@ -326,8 +326,8 @@ pub struct ApiState {
     config_observation: tokio::sync::Mutex<ConfigObservation>,
     /// Replaces the in-memory session store for one `web::router` build.
     session_store: std::sync::Mutex<Option<tower_sessions::MemoryStore>>,
-    /// Live in-memory session store handle for periodic expired-session eviction.
-    active_session_store: std::sync::Mutex<Option<tower_sessions::MemoryStore>>,
+    /// Live production session store handle for periodic expired-session eviction.
+    active_session_store: std::sync::Mutex<Option<super::resources::EvictingSessionStore>>,
     caches_swept_at: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -394,7 +394,7 @@ impl ApiState {
         }))
     }
 
-    pub(crate) fn set_active_session_store(&self, store: tower_sessions::MemoryStore) {
+    pub(crate) fn set_active_session_store(&self, store: super::resources::EvictingSessionStore) {
         *self
             .active_session_store
             .lock()
@@ -455,7 +455,7 @@ impl ApiState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(store) = store {
-            super::resources::evict_expired_sessions(&store).await;
+            store.evict_expired();
         }
     }
 

@@ -2070,8 +2070,14 @@ fn recovery_control(app: &ApiState) -> crate::db::UpdateControl {
 pub fn router(app: Arc<ApiState>) -> Router {
     // In-memory sessions are intentional for a single API replica.
     // Sessions are lost on API restart; multi-replica needs a shared store.
-    let store = app.take_session_store().unwrap_or_default();
-    router_with_store(app, store)
+    match app.take_session_store() {
+        Some(store) => router_with_store(app, store),
+        None => {
+            let store = resources::EvictingSessionStore::new();
+            app.set_active_session_store(store.clone());
+            router_with_session_store(app, store)
+        }
+    }
 }
 
 /// Thin `Router` wrapper that records every registered path under `#[cfg(test)]`
@@ -2523,6 +2529,13 @@ fn sessioned_route_builder(app: &Arc<ApiState>) -> RouteBuilder<Arc<ApiState>> {
 }
 
 fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
+    router_with_session_store(app, resources::CountedStore(session_store))
+}
+
+fn router_with_session_store<S>(app: Arc<ApiState>, session_store: S) -> Router
+where
+    S: tower_sessions::SessionStore + Clone,
+{
     // Secure cookies when the public URL is HTTPS (deploy behind TLS).
     let secure = app
         .cfg
@@ -2556,8 +2569,7 @@ fn router_with_store(app: Arc<ApiState>, session_store: MemoryStore) -> Router {
     }
     let cross_origin = !cors_origins.is_empty();
     let same_site = session_same_site(cross_origin, secure);
-    app.set_active_session_store(session_store.clone());
-    let session_layer = SessionManagerLayer::new(resources::CountedStore(session_store))
+    let session_layer = SessionManagerLayer::new(session_store)
         .with_name(SESSION_COOKIE_NAME)
         .with_secure(secure)
         .with_same_site(same_site)

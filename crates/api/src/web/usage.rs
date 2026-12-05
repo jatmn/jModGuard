@@ -40,22 +40,10 @@ impl Default for UsageCache {
 }
 
 impl UsageCache {
+    /// Reclaim idle per-store probe gates without dropping bounded last-known
+    /// `overview` / `detail` snapshots, which serve as stale fallbacks when a
+    /// subsequent refresh hits a catalog or probe failure.
     pub(super) async fn prune(&self) {
-        let mut cache = self.state.lock().await;
-        if cache
-            .overview
-            .as_ref()
-            .is_some_and(|sample| sample.cached_at.elapsed() >= OVERVIEW_TTL)
-        {
-            cache.overview = None;
-        }
-        cache
-            .detail
-            .retain(|_, sample| sample.cached_at.elapsed() < DETAIL_TTL);
-        if cache.detail.capacity() > cache.detail.len().saturating_mul(4).max(32) {
-            cache.detail.shrink_to_fit();
-        }
-        drop(cache);
         self.detail_gates
             .retain(|_, gate| Arc::strong_count(gate) > 1);
         if self.detail_gates.capacity() > self.detail_gates.len().saturating_mul(4).max(32) {
@@ -71,7 +59,7 @@ pub struct CacheState {
 }
 
 struct UsageSnapshot {
-    cached_at: Instant,
+    cached_at: Option<Instant>,
     value: Value,
 }
 
@@ -84,7 +72,15 @@ enum CachedUsage<'a> {
 impl UsageSnapshot {
     fn new(value: Value) -> Self {
         Self {
-            cached_at: Instant::now(),
+            cached_at: Some(Instant::now()),
+            value,
+        }
+    }
+
+    #[cfg(test)]
+    fn expired(value: Value) -> Self {
+        Self {
+            cached_at: None,
             value,
         }
     }
@@ -94,7 +90,9 @@ impl UsageSnapshot {
     fn lookup(sample: Option<&Self>, ttl: Duration) -> CachedUsage<'_> {
         match sample {
             None => CachedUsage::Missing,
-            Some(sample) if sample.cached_at.elapsed() < ttl => CachedUsage::Fresh(&sample.value),
+            Some(sample) if sample.cached_at.is_some_and(|at| at.elapsed() < ttl) => {
+                CachedUsage::Fresh(&sample.value)
+            }
             Some(_) => CachedUsage::Expired,
         }
     }
@@ -852,6 +850,92 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(response.0["databases"][0]["id"], "core");
+        drop(app);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        jmodguard::tenant::remove_sidecars(&path);
+    }
+
+    #[tokio::test]
+    async fn prune_preserves_stale_usage_fallbacks_past_refresh_ttl_and_cleans_idle_gates() {
+        let (app, path) = fixture();
+        let store_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        {
+            let mut cache = app.usage_cache.state.lock().await;
+            cache.overview = Some(UsageSnapshot::expired(json!({
+                "databases": [{
+                    "id": "core",
+                    "usage": {"allocated_bytes": 16384},
+                    "status": "normal",
+                    "stale": false
+                }],
+                "catalog_status": "available",
+                "generated_at": 1
+            })));
+            cache.detail.insert(
+                store_id.to_owned(),
+                UsageSnapshot::expired(json!({
+                    "id": store_id,
+                    "usage": {"allocated_bytes": 8192},
+                    "status": "normal",
+                    "stale": false
+                })),
+            );
+        }
+        app.usage_cache
+            .detail_gates
+            .insert(store_id.to_owned(), Arc::new(tokio::sync::Mutex::new(())));
+        // Sweep after refresh deadlines have passed: idle gate is reclaimed,
+        // while bounded last-known overview and detail snapshots survive.
+        app.usage_cache.prune().await;
+        assert!(
+            app.usage_cache.detail_gates.is_empty(),
+            "idle detail gate must be reclaimed"
+        );
+
+        // Break the catalog so both refreshes fail and must fall back to stale.
+        app.db
+            .with_conn(|conn| {
+                conn.execute_batch_bounded("DROP TABLE guild_store_catalog", 64_000_000)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let session = signed_in(&app, 99).await;
+        let mut headers = HeaderMap::new();
+        let origin = reqwest::Url::parse(&app.cfg.web.base_url)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        headers.insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+
+        let overview_reply = overview(State(app.clone()), session.clone(), headers.clone())
+            .await
+            .expect("overview must fall back to stale measurements after sweep");
+        assert_eq!(overview_reply.0["catalog_status"], "unavailable");
+        assert_eq!(
+            overview_reply.0["databases"][0]["usage"]["allocated_bytes"],
+            16384
+        );
+        assert_eq!(overview_reply.0["databases"][0]["status"], "stale");
+        assert_eq!(
+            overview_reply.0["databases"][0]["measurement"]["stale"],
+            true
+        );
+
+        let detail_reply = detail(
+            State(app.clone()),
+            Path(store_id.to_owned()),
+            session,
+            headers,
+        )
+        .await
+        .expect("detail must fall back to stale measurements after sweep");
+        assert_eq!(detail_reply.0["usage"]["allocated_bytes"], 8192);
+        assert_eq!(detail_reply.0["status"], "stale");
+        assert_eq!(detail_reply.0["measurement"]["stale"], true);
+
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

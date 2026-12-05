@@ -292,9 +292,11 @@ pub fn history_limits() -> crate::db::guild_data::CaseHistoryLimits {
 }
 
 fn block_on<T: Send>(fut: impl std::future::Future<Output = Result<T>> + Send) -> Result<T> {
+    let probe = crate::db_compat::current_startup_probe();
     std::thread::scope(|scope| {
         scope
-            .spawn(|| {
+            .spawn(move || {
+                let _probe = crate::db_compat::enter_startup_probe(probe);
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()

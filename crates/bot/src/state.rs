@@ -912,6 +912,15 @@ pub(crate) enum ControlMemberFetch {
 type MemberLookup =
     dyn Fn(u64, u64) -> Pin<Box<dyn Future<Output = ControlMemberFetch> + Send>> + Send + Sync;
 
+/// Per-`(guild, user, command)` command cooldown admissions.
+///
+/// Each entry records the admission timestamp and the cooldown interval that was
+/// active when admitted. Periodic pruning removes entries once their admitted
+/// cooldown window has elapsed so expired admissions do not accumulate in RAM:
+/// lowering a cooldown applies immediately on the next admission check, while
+/// raising a cooldown applies to still-active (unpruned) admissions and all
+/// subsequent admissions (already-expired pruned admissions are not
+/// retroactively re-blocked).
 pub struct CommandCooldowns {
     admitted: DashMap<(u64, u64, String), (Instant, Duration)>,
 }
@@ -3390,10 +3399,10 @@ impl ConfigCache {
 mod tests {
     use super::*;
 
-    #[test]
-    fn command_cooldowns_prune_evicts_expired_entries_and_retains_active() {
+    #[tokio::test(start_paused = true)]
+    async fn command_cooldowns_prune_evicts_expired_entries_and_retains_active() {
         let cooldowns = CommandCooldowns::default();
-        let start = Instant::now();
+        let start = tokio::time::Instant::now().into_std();
         assert!(
             cooldowns.admit((1, 10, "ping".into()), start, Duration::from_secs(5))
                 == CommandAdmission::Allowed
@@ -3409,11 +3418,36 @@ mod tests {
                 Duration::from_secs(5),
             ) == CommandAdmission::CoolingDown
         );
+        // Raising cooldown on an active (unpruned) entry enforces the new longer interval.
+        assert!(
+            cooldowns.admit(
+                (1, 20, "help".into()),
+                start + Duration::from_secs(70),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Pruning evicts entries whose admitted cooldown window has elapsed.
         cooldowns.prune_at(start + Duration::from_secs(10));
         assert_eq!(cooldowns.admitted.len(), 1);
         assert!(!cooldowns.admitted.contains_key(&(1, 10, "ping".into())));
         assert!(cooldowns.admitted.contains_key(&(1, 20, "help".into())));
-        // Dynamic lower interval still overrides stored interval on admit.
+        // Once an expired entry has been pruned, raising the cooldown applies
+        // starting from the next admission rather than retroactively re-blocking.
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(10),
+                Duration::from_secs(300),
+            ) == CommandAdmission::Allowed
+        );
+        assert!(
+            cooldowns.admit(
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(200),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
+        // Lowering a cooldown applies immediately to still-active entries.
         assert!(
             cooldowns.admit(
                 (1, 20, "help".into()),

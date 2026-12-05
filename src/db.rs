@@ -1061,6 +1061,24 @@ impl CloseBootstrap {
         })
     }
 
+    fn prepare_for_precheck(
+        &mut self,
+        remote: bool,
+        read_only: bool,
+        scope: PoolScope,
+    ) -> Result<&mut Connection> {
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("bootstrap connection is installed");
+        connection.set_read_only(read_only);
+        connection.set_guild_store(scope == PoolScope::GuildStore);
+        if !remote {
+            connection.execute_batch("PRAGMA busy_timeout=5000;")?;
+        }
+        Ok(connection)
+    }
+
     fn configure(
         &mut self,
         remote: bool,
@@ -1262,6 +1280,20 @@ impl Db {
         initialize: impl FnOnce(&mut Connection) -> Result<()>,
         ready: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Self> {
+        Self::open_pool_with_precheck(opts, bot_writer, scope, |_| Ok(()), initialize, ready)
+    }
+
+    // Runs `pre_check` on the raw bootstrap connection before `configure`
+    // applies persistent pragmas (such as `PRAGMA journal_mode=WAL`) so a
+    // rejected local rollback-journal database is never mutated.
+    fn open_pool_with_precheck(
+        opts: &DbOpenOptions,
+        bot_writer: bool,
+        scope: PoolScope,
+        pre_check: impl FnOnce(&mut Connection) -> Result<()>,
+        initialize: impl FnOnce(&mut Connection) -> Result<()>,
+        ready: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Self> {
         let remote = !opts.url.trim().is_empty();
         let open_started = Instant::now();
         let (database, runtime) = Self::open_database(opts, remote)?;
@@ -1274,6 +1306,10 @@ impl Db {
         {
             let mut held = CloseBootstrap::connect(&database, &runtime)?;
             let step_started = Instant::now();
+            {
+                let pre = held.prepare_for_precheck(remote, opts.read_only, scope)?;
+                pre_check(pre)?;
+            }
             let bootstrap = held.configure(remote, opts.read_only, scope)?;
             initialize(bootstrap)?;
             let step_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);

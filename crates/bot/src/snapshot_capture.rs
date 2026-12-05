@@ -344,8 +344,17 @@ impl RecentMessages {
             .retain(|_, entry| entry.row.expires_at_ms > now_ms);
         let entries = &self.entries;
         self.order.retain(|key| entries.contains_key(key));
-        self.scopes
-            .retain(|guild, _| self.entries.keys().any(|(g, _, _)| g == guild));
+        if !self.scopes.is_empty() {
+            let mut active_guilds =
+                HashSet::with_capacity(self.scopes.len().min(self.entries.len()));
+            for &(guild, _, _) in self.entries.keys() {
+                active_guilds.insert(guild);
+            }
+            self.scopes.retain(|guild, _| active_guilds.contains(guild));
+            if self.scopes.capacity() > self.scopes.len().saturating_mul(4).max(16) {
+                self.scopes.shrink_to_fit();
+            }
+        }
         self.bytes = self.entries.values().map(|entry| entry.size).sum();
         if self.entries.capacity() > self.entries.len().saturating_mul(4).max(64) {
             self.entries.shrink_to_fit();
@@ -6367,17 +6376,19 @@ mod tests {
             probe
                 .primary_labels()
                 .iter()
-                .filter(|label| label.starts_with("db/enrollments:"))
+                .filter(|label| {
+                    label.starts_with("db/enrollments:") || label.starts_with("db/guild_stores:")
+                })
                 .map(|label| probe.primary_statements(label))
                 .sum::<u64>()
         };
         let before_example = read_cost();
-        crate::db::guild_enrollment(&app.db, 789)
+        crate::db::guild_stores::enrolled_guild_placement(&app.db, 789)
             .await
             .unwrap()
             .unwrap();
-        let one_enrollment_read = read_cost() - before_example;
-        assert!(one_enrollment_read > 0);
+        let one_scope_read = read_cost() - before_example;
+        assert!(one_scope_read > 0);
         let before_ready = read_cost();
         let ready: Ready = serde_json::from_value(serde_json::json!({
             "v": 10,
@@ -6418,7 +6429,7 @@ mod tests {
         .await
         .expect("both startup slash registrations reach loopback HTTP");
         app.stop_startup_notice_task().await;
-        assert_eq!(read_cost() - before_ready, 2 * one_enrollment_read);
+        assert_eq!(read_cost() - before_ready, 2 * one_scope_read);
         server.abort();
         drop(app);
         remove_db_and_store(&path);
