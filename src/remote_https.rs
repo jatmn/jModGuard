@@ -37,22 +37,24 @@ pub(crate) fn https_connector() -> HttpsConnector<HttpConnector> {
     }
 }
 
-static SHARED_TLS: OnceLock<TlsConnector> = OnceLock::new();
+static SHARED_TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
-fn shared_tls_connector() -> Result<&'static TlsConnector> {
+fn shared_tls_config() -> Result<&'static Arc<ClientConfig>> {
     if let Some(existing) = SHARED_TLS.get() {
         return Ok(existing);
     }
-    let built = TlsConnector::from(Arc::new(client_config()?));
+    let built = Arc::new(client_config()?);
     Ok(SHARED_TLS.get_or_init(|| built))
 }
 
-fn tls_connector(slot: &OnceLock<TlsConnector>) -> Result<TlsConnector> {
-    if let Some(existing) = slot.get() {
-        return Ok(existing.clone());
-    }
-    let shared = shared_tls_connector()?;
-    Ok(slot.get_or_init(|| shared.clone()).clone())
+fn tls_connector(slot: &OnceLock<Arc<ClientConfig>>) -> Result<TlsConnector> {
+    let config = if let Some(existing) = slot.get() {
+        Arc::clone(existing)
+    } else {
+        let shared = shared_tls_config()?;
+        Arc::clone(slot.get_or_init(|| Arc::clone(shared)))
+    };
+    Ok(TlsConnector::from(config))
 }
 
 fn client_config() -> Result<ClientConfig> {
@@ -106,7 +108,7 @@ fn server_name_from_uri_host(host: &str) -> Result<ServerName<'static>, io::Erro
 #[derive(Clone)]
 pub(crate) struct HttpsConnector<T> {
     http: T,
-    tls: Arc<OnceLock<TlsConnector>>,
+    tls: Arc<OnceLock<Arc<ClientConfig>>>,
 }
 
 pub(crate) enum MaybeHttpsStream<T> {
@@ -297,12 +299,12 @@ mod tests {
         let b = https_connector();
         let tls_a = tls_connector(a.tls.as_ref()).expect("shared tls a");
         let tls_b = tls_connector(b.tls.as_ref()).expect("shared tls b");
-        assert!(a.tls.get().is_some());
-        assert!(b.tls.get().is_some());
-        assert!(std::ptr::eq(
-            shared_tls_connector().unwrap(),
-            SHARED_TLS.get().unwrap()
-        ));
+        let shared = SHARED_TLS.get().expect("shared tls config");
+        let config_a = a.tls.get().expect("connector a tls config");
+        let config_b = b.tls.get().expect("connector b tls config");
+        assert!(Arc::ptr_eq(config_a, shared));
+        assert!(Arc::ptr_eq(config_b, shared));
+        assert!(Arc::ptr_eq(config_a, config_b));
         drop((tls_a, tls_b));
     }
 }

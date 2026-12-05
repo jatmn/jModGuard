@@ -2863,7 +2863,40 @@ async fn cold_store_open_yields_to_deadline_and_cancels_remote_probe() {
 
 #[tokio::test]
 async fn startup_caches_guild_handle_activate_releases_lock_and_live_uses_one_core_snapshot() {
-    let f = Fixture::new();
+    let core_probe = Arc::new(db::StartupProbe::default());
+    let path = std::env::temp_dir().join(format!(
+        "jmodguard_tenant_{:032x}.db",
+        rand::random::<u128>()
+    ));
+    let db = {
+        let _guard = db::enter_startup_probe(Some(core_probe.clone()));
+        Db::open(&path, 2).unwrap()
+    };
+    let db_cfg = DbConfig {
+        path: path.clone(),
+        pool_size: 2,
+        ..DbConfig::default()
+    };
+    let guild_probe = Arc::new(db::StartupProbe::default());
+    let tenant = {
+        let _guard = db::enter_startup_probe(Some(guild_probe.clone()));
+        TenantRuntime::open(
+            &db,
+            &db_cfg,
+            &GuildStoresConfig::default(),
+            &EvidenceConfig {
+                backend: "none".into(),
+                ..EvidenceConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let f = Fixture {
+        db,
+        path,
+        tenant,
+        extra_stores: Vec::new(),
+    };
     assert_eq!(
         f.tenant.cached_handle_count().await,
         1,
@@ -2874,33 +2907,19 @@ async fn startup_caches_guild_handle_activate_releases_lock_and_live_uses_one_co
         f.tenant.inner.locks.lock().is_empty(),
         "activate must release idle per-guild lock entries"
     );
-    let probe = Arc::new(db::StartupProbe::default());
-    let _guard = db::enter_startup_probe(Some(probe.clone()));
-    let core_before = probe.transactions();
+    let core_before = core_probe.transactions();
+    let guild_before = guild_probe.transactions();
     let (_store, _scope) = f.tenant.live(enrollment).await.unwrap();
-    // Only one core snapshot (fence + placement) plus one guild-store membership check.
     assert_eq!(
-        probe.transactions() - core_before,
-        0,
-        "probe attached after pool open tracks only newly created connections"
-    );
-    drop(_guard);
-
-    // Verify directly on a probed core DB that guild_live_placement runs one transaction.
-    let probe = Arc::new(db::StartupProbe::default());
-    let _guard = db::enter_startup_probe(Some(probe.clone()));
-    let probed_core = Db::open(&f.path, 2).unwrap();
-    let tx_before = probe.transactions();
-    let placement = crate::db::guild_stores::guild_live_placement(&probed_core, 77)
-        .await
-        .unwrap();
-    assert!(placement.is_some());
-    assert_eq!(
-        probe.transactions() - tx_before,
+        core_probe.transactions() - core_before,
         1,
-        "fence check and placement lookup must share one core snapshot transaction"
+        "TenantRuntime::live must check write fence and placement in one core snapshot transaction"
     );
-    drop(probed_core);
+    assert_eq!(
+        guild_probe.transactions() - guild_before,
+        1,
+        "TenantRuntime::live must reuse the startup-cached guild handle for one membership check"
+    );
 }
 
 #[test]

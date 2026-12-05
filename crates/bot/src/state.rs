@@ -914,13 +914,14 @@ type MemberLookup =
 
 /// Per-`(guild, user, command)` command cooldown admissions.
 ///
-/// Each entry records the admission timestamp and the cooldown interval that was
-/// active when admitted. Periodic pruning removes entries once their admitted
-/// cooldown window has elapsed so expired admissions do not accumulate in RAM:
-/// lowering a cooldown applies immediately on the next admission check, while
-/// raising a cooldown applies to still-active (unpruned) admissions and all
-/// subsequent admissions (already-expired pruned admissions are not
-/// retroactively re-blocked).
+/// Each entry records the admission timestamp and the longest cooldown interval
+/// enforced for that active admission. Periodic pruning removes entries once
+/// their stored cooldown window has elapsed so expired admissions do not
+/// accumulate in RAM: lowering a cooldown applies immediately on the next
+/// admission check, while raising a cooldown applies to still-active (unpruned)
+/// admissions — extending the stored prune window when a check returns
+/// `CoolingDown` under the longer interval — and to all subsequent admissions
+/// (already-expired pruned admissions are not retroactively re-blocked).
 pub struct CommandCooldowns {
     admitted: DashMap<(u64, u64, String), (Instant, Duration)>,
 }
@@ -946,15 +947,26 @@ impl CommandCooldowns {
         now: Instant,
         interval: Duration,
     ) -> CommandAdmission {
-        if let Some(previous) = self.admitted.get(&key)
-            && now.duration_since(previous.value().0) < interval
-        {
-            return CommandAdmission::CoolingDown;
+        match self.admitted.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let (admitted_at, stored_interval) = entry.get_mut();
+                if now.saturating_duration_since(*admitted_at) < interval {
+                    if interval > *stored_interval {
+                        *stored_interval = interval;
+                    }
+                    return CommandAdmission::CoolingDown;
+                }
+                // Admission precedes execution; command failure does not release it.
+                *admitted_at = now;
+                *stored_interval = interval;
+                CommandAdmission::Allowed
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                // Admission precedes execution; command failure does not release it.
+                entry.insert((now, interval));
+                CommandAdmission::Allowed
+            }
         }
-        // Admission precedes execution; command failure does not release it.
-        // Preserve the existing map read/insert boundaries.
-        self.admitted.insert(key, (now, interval));
-        CommandAdmission::Allowed
     }
 
     pub fn prune(&self) {
@@ -962,8 +974,9 @@ impl CommandCooldowns {
     }
 
     pub(crate) fn prune_at(&self, now: Instant) {
-        self.admitted
-            .retain(|_, (admitted_at, interval)| now.duration_since(*admitted_at) < *interval);
+        self.admitted.retain(|_, (admitted_at, interval)| {
+            now.saturating_duration_since(*admitted_at) < *interval
+        });
         if self.admitted.capacity() > self.admitted.len().saturating_mul(4).max(64) {
             self.admitted.shrink_to_fit();
         }
@@ -3418,7 +3431,8 @@ mod tests {
                 Duration::from_secs(5),
             ) == CommandAdmission::CoolingDown
         );
-        // Raising cooldown on an active (unpruned) entry enforces the new longer interval.
+        // Raising cooldown on an active (unpruned) entry enforces the new longer
+        // interval and extends its stored prune window so periodic pruning keeps it.
         assert!(
             cooldowns.admit(
                 (1, 20, "help".into()),
@@ -3426,17 +3440,25 @@ mod tests {
                 Duration::from_secs(300),
             ) == CommandAdmission::CoolingDown
         );
-        // Pruning evicts entries whose admitted cooldown window has elapsed.
-        cooldowns.prune_at(start + Duration::from_secs(10));
+        // Pruning after the original 60s window still retains `help` under its
+        // extended 300s window, while evicting expired `ping`.
+        cooldowns.prune_at(start + Duration::from_secs(75));
         assert_eq!(cooldowns.admitted.len(), 1);
         assert!(!cooldowns.admitted.contains_key(&(1, 10, "ping".into())));
         assert!(cooldowns.admitted.contains_key(&(1, 20, "help".into())));
+        assert!(
+            cooldowns.admit(
+                (1, 20, "help".into()),
+                start + Duration::from_secs(80),
+                Duration::from_secs(300),
+            ) == CommandAdmission::CoolingDown
+        );
         // Once an expired entry has been pruned, raising the cooldown applies
         // starting from the next admission rather than retroactively re-blocking.
         assert!(
             cooldowns.admit(
                 (1, 10, "ping".into()),
-                start + Duration::from_secs(10),
+                start + Duration::from_secs(80),
                 Duration::from_secs(300),
             ) == CommandAdmission::Allowed
         );
@@ -3447,14 +3469,46 @@ mod tests {
                 Duration::from_secs(300),
             ) == CommandAdmission::CoolingDown
         );
+        // Pruning once the extended 300s window has elapsed evicts `help`.
+        cooldowns.prune_at(start + Duration::from_secs(300));
+        assert!(!cooldowns.admitted.contains_key(&(1, 20, "help".into())));
+        assert!(cooldowns.admitted.contains_key(&(1, 10, "ping".into())));
         // Lowering a cooldown applies immediately to still-active entries.
         assert!(
             cooldowns.admit(
-                (1, 20, "help".into()),
-                start + Duration::from_secs(10),
+                (1, 10, "ping".into()),
+                start + Duration::from_secs(305),
                 Duration::from_secs(5),
             ) == CommandAdmission::Allowed
         );
+    }
+
+    #[test]
+    fn command_cooldowns_admit_is_atomic_for_concurrent_callers() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let cooldowns = Arc::new(CommandCooldowns::default());
+        let now = Instant::now();
+        for round in 0..32u64 {
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let cooldowns = Arc::clone(&cooldowns);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    cooldowns.admit((1, round, "ping".into()), now, Duration::from_secs(60))
+                        == CommandAdmission::Allowed
+                }));
+            }
+            let allowed = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|admitted| *admitted)
+                .count();
+            assert_eq!(allowed, 1, "round {round} must admit exactly one caller");
+        }
     }
 
     #[test]

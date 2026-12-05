@@ -414,10 +414,34 @@ mod tests {
 
     #[test]
     fn compile_user_regex_reuses_cached_entries_and_stays_bounded() {
-        let first = compile_user_regex(r"\bscam\b").unwrap();
-        let second = compile_user_regex(r"\bscam\b").unwrap();
-        assert_eq!(first.as_str(), second.as_str());
-        assert!(second.is_match("scam"));
+        let unique = r"\bcache_reuse_oracle_pattern\b";
+        assert!(
+            !COMPILED_REGEX_CACHE.lock().entries.contains_key(unique),
+            "unique test pattern should not be pre-populated"
+        );
+        let first = compile_user_regex(unique).unwrap();
+        let cached_ptr = COMPILED_REGEX_CACHE
+            .lock()
+            .entries
+            .get(unique)
+            .expect("first compile must populate the regex cache")
+            .as_str()
+            .as_ptr();
+        assert!(
+            std::ptr::eq(first.as_str().as_ptr(), cached_ptr),
+            "returned regex must share the cached compilation"
+        );
+        let second = compile_user_regex(unique).unwrap();
+        assert!(
+            std::ptr::eq(first.as_str().as_ptr(), second.as_str().as_ptr()),
+            "second compile must reuse the cached regex instead of recompiling"
+        );
+        let fresh = regex::Regex::new(unique).unwrap();
+        assert!(
+            !std::ptr::eq(first.as_str().as_ptr(), fresh.as_str().as_ptr()),
+            "independent compilations must have distinct allocations for the reuse oracle"
+        );
+        assert!(second.is_match("cache_reuse_oracle_pattern"));
         for idx in 0..=COMPILED_REGEX_CACHE_MAX + 16 {
             let pattern = format!(r"\bcache_bound_{idx}\b");
             assert!(compile_user_regex(&pattern).is_ok());
