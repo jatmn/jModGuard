@@ -7,9 +7,10 @@ use crate::config::ApiProcessConfig;
 use crate::db::{self, Db};
 use crate::web::state::ApiState;
 use anyhow::{Context as _, Result};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn write_probe_marker(dir: &Path, name: &str, contents: &str) -> Result<()> {
     let path = dir.join(name);
@@ -20,6 +21,14 @@ fn write_probe_marker(dir: &Path, name: &str, contents: &str) -> Result<()> {
 }
 
 pub async fn open_database(cfg: &ApiProcessConfig) -> Result<Db> {
+    open_database_with_sleep(cfg, tokio::time::sleep).await
+}
+
+async fn open_database_with_sleep<F, Fut>(cfg: &ApiProcessConfig, mut sleep: F) -> Result<Db>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let opts = cfg.db_open_options();
     let remote = !opts.url.trim().is_empty();
     let budget = db::startup_open_retry(&opts);
@@ -50,7 +59,7 @@ pub async fn open_database(cfg: &ApiProcessConfig) -> Result<Db> {
                     kind = ?db::startup_retry_kind(&error, remote),
                     "API database is not ready; retrying without migrating"
                 );
-                tokio::time::sleep(db::startup_backoff(
+                sleep(db::startup_backoff(
                     attempt,
                     budget.initial_backoff,
                     budget.max_backoff,
@@ -87,6 +96,18 @@ fn local_database_is_missing(path: &Path) -> bool {
 /// Prime API state. An older schema or a retryable read waits with a capped
 /// delay. The API does not migrate. An incompatible schema still returns.
 pub async fn build_state(cfg: ApiProcessConfig, db: Db) -> Result<Arc<ApiState>> {
+    build_state_with_sleep(cfg, db, tokio::time::sleep).await
+}
+
+async fn build_state_with_sleep<F, Fut>(
+    cfg: ApiProcessConfig,
+    db: Db,
+    mut sleep: F,
+) -> Result<Arc<ApiState>>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let budget = db::startup_open_retry(&cfg.db_open_options());
     let remote = !cfg.db.url.trim().is_empty();
     let started = Instant::now();
@@ -123,7 +144,7 @@ pub async fn build_state(cfg: ApiProcessConfig, db: Db) -> Result<Arc<ApiState>>
             Ok(Err(error)) => return Err(error),
             Err(error) => return Err(error),
         }
-        tokio::time::sleep(db::startup_backoff(
+        sleep(db::startup_backoff(
             attempt,
             budget.initial_backoff,
             budget.max_backoff,
@@ -480,6 +501,10 @@ mod tests {
         cleanup(&path);
     }
 
+    fn forbid_retry(message: &'static str) -> impl FnMut(Duration) -> std::future::Ready<()> {
+        move |delay| panic!("{message} (attempted backoff {delay:?})")
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn newer_schema_exits_instead_of_waiting() {
         let path = temp_db("newer");
@@ -487,8 +512,12 @@ mod tests {
         drop(prepared);
         db::set_user_version_unfenced(&path, db::CORE_SCHEMA_VERSION + 1).unwrap();
         let cfg = api_config(&path);
-        let opened = tokio::time::timeout(Duration::from_secs(3), open_database(&cfg)).await;
-        assert!(opened.unwrap().is_err(), "a newer schema must exit");
+        let opened =
+            open_database_with_sleep(&cfg, forbid_retry("a newer schema must not wait")).await;
+        let Err(error) = opened else {
+            panic!("a newer schema must exit");
+        };
+        assert!(!db::is_startup_retryable(&error, false), "{error:#}");
         cleanup(&path);
     }
 
@@ -517,16 +546,20 @@ mod tests {
             foreign,
         ] {
             let cfg = api_config(&path);
-            let result = tokio::time::timeout(Duration::from_secs(3), open_database(&cfg))
-                .await
-                .expect("invalid local databases must fail, not retry");
+            let result = open_database_with_sleep(
+                &cfg,
+                forbid_retry("invalid local databases must fail, not retry"),
+            )
+            .await;
             assert!(result.is_err(), "unexpectedly opened {}", path.display());
         }
         let mut cfg = api_config(&root.join("absent.db"));
         cfg.db.token = "token-without-url".into();
-        let result = tokio::time::timeout(Duration::from_secs(3), open_database(&cfg))
-            .await
-            .expect("invalid database configuration must fail, not retry");
+        let result = open_database_with_sleep(
+            &cfg,
+            forbid_retry("invalid database configuration must fail, not retry"),
+        )
+        .await;
         assert!(result.err().unwrap().to_string().contains("db.url"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -535,29 +568,38 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn inaccessible_parent_and_dangling_database_symlink_do_not_retry() {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        struct RestorePermissions<'a>(&'a Path);
+        impl Drop for RestorePermissions<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let root = temp_db("denied_paths");
         std::fs::create_dir(&root).unwrap();
         let link = root.join("dangling.db");
         symlink(root.join("absent.db"), &link).unwrap();
         let cfg = api_config(&link);
-        let result = tokio::time::timeout(Duration::from_secs(3), open_database(&cfg)).await;
-        assert!(result.expect("dangling link must fail promptly").is_err());
+        let result =
+            open_database_with_sleep(&cfg, forbid_retry("dangling link must fail, not retry"))
+                .await;
+        assert!(result.is_err());
         let denied = root.join("denied");
         std::fs::create_dir(&denied).unwrap();
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
-        let path = denied.join("app.db");
-        // Root may bypass mode bits; only claim a permission failure when real.
-        if std::fs::metadata(&path).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied {
-            let cfg = api_config(&path);
-            let result = tokio::time::timeout(Duration::from_secs(3), open_database(&cfg)).await;
-            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                result
-                    .expect("permission error must fail promptly")
-                    .is_err()
-            );
-        } else {
-            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let _restore = RestorePermissions(&denied);
+            let path = denied.join("app.db");
+            // Root may bypass mode bits; only claim a permission failure when real.
+            if std::fs::metadata(&path).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied
+            {
+                let cfg = api_config(&path);
+                let result = open_database_with_sleep(
+                    &cfg,
+                    forbid_retry("permission error must fail, not retry"),
+                )
+                .await;
+                assert!(result.is_err());
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -699,8 +741,9 @@ mod tests {
         db::set_user_version_unfenced(&guild, db::guild_data::SCHEMA_VERSION + 1).unwrap();
         let cfg = api_config(&path);
         let db = open_database(&cfg).await.unwrap();
-        let opened = tokio::time::timeout(Duration::from_secs(3), build_state(cfg, db)).await;
-        let built = opened.expect("a newer guild schema must not wait");
+        let built =
+            build_state_with_sleep(cfg, db, forbid_retry("a newer guild schema must not wait"))
+                .await;
         let Err(error) = built else {
             panic!("a newer guild schema must exit");
         };
