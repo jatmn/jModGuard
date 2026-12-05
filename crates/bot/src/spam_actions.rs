@@ -85,15 +85,14 @@ impl MatchPolicy {
         }
     }
 
-    fn still_proving(&self, app: &BotState, found: &Match, now: Instant) -> bool {
-        self.still_proving_with_deletes(app, found, now, &OwnDeletes::default())
+    fn still_proving(&self, app: &BotState, found: &Match) -> bool {
+        self.still_proving_with_deletes(app, found, &OwnDeletes::default())
     }
 
     fn still_proving_with_deletes(
         &self,
         app: &BotState,
         found: &Match,
-        now: Instant,
         own_deletes: &OwnDeletes,
     ) -> bool {
         match self {
@@ -103,7 +102,7 @@ impl MatchPolicy {
                     messages: &found.messages,
                     evidence: &found.excerpts,
                     policy,
-                    now,
+                    now: app.image_spam.now(),
                 };
                 if let Self::ImageMetadata { serials, .. } = self {
                     app.image_spam.metadata_still_proving(
@@ -130,7 +129,7 @@ impl MatchPolicy {
                 found.token,
                 &found.messages,
                 policy,
-                now,
+                Instant::now(),
                 &own_deletes.text,
             ),
         }
@@ -297,7 +296,7 @@ pub(crate) async fn report(app: &Arc<BotState>, ctx: &Context, found: Match) -> 
         Kind::Text => ("repeat_text", "Repeated text"),
     };
     if !found.policy.enforce() {
-        if !found.policy.still_proving(app, &found, Instant::now()) {
+        if !found.policy.still_proving(app, &found) {
             return ReportDisposition::Retryable;
         }
         let vars = BTreeMap::from([
@@ -372,12 +371,11 @@ pub(crate) async fn enforce(
     if app.tenant.live(enrollment.clone()).await.is_err() {
         return ReportDisposition::Consumed;
     }
-    let now = Instant::now();
     let token = (cfg.version, cfg.durable_version);
     if token != found.token {
         return ReportDisposition::Consumed;
     }
-    if !policy.still_proving(app, &found, now) {
+    if !policy.still_proving(app, &found) {
         let vars = BTreeMap::from([
             ("rule".into(), name.into()),
             ("mention".into(), format!("<@{}>", found.author)),
@@ -420,7 +418,7 @@ async fn proven_match_is_current(
         (found.kind != Kind::Image || (cfg.version, cfg.durable_version) == found.token)
             && found
                 .policy
-                .still_proving_with_deletes(app, found, Instant::now(), own_deletes)
+                .still_proving_with_deletes(app, found, own_deletes)
     })
     .await
 }
@@ -468,11 +466,7 @@ async fn punish_proven_match(
         .await;
         return ReportDisposition::Consumed;
     }
-    if !found
-        .policy
-        .clone()
-        .still_proving(app, &found, Instant::now())
-    {
+    if !found.policy.clone().still_proving(app, &found) {
         let vars = BTreeMap::from([
             ("rule".into(), name.into()),
             ("mention".into(), format!("<@{}>", found.author)),

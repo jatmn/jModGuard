@@ -724,9 +724,13 @@ mod tests {
                             hits.fetch_add(1, Ordering::SeqCst);
                             async move {
                                 let response = match request.uri().path() {
-                                    "/too_many" => {
-                                        Response::builder().status(429).body(Body::empty()).unwrap()
-                                    }
+                                    // A client that honored this backoff would hit the
+                                    // caller's deadline instead of returning the status.
+                                    "/too_many" => Response::builder()
+                                        .status(429)
+                                        .header("retry-after", "3600")
+                                        .body(Body::empty())
+                                        .unwrap(),
                                     "/redirect" => Response::builder()
                                         .status(302)
                                         .header("location", "/ok")
@@ -768,15 +772,11 @@ mod tests {
             hash_body(Body::from("abc"), 3).await.unwrap()
         );
         source.uri = format!("http://{address}/too_many").parse().unwrap();
-        let started = std::time::Instant::now();
         assert_eq!(
             client
                 .hash(&source, Duration::from_secs(1), 10, |bytes| bytes <= 10)
                 .await,
-            Err(DownloadError::HttpStatus(429))
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
+            Err(DownloadError::HttpStatus(429)),
             "429 must not backoff"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2, "429 is a single request");

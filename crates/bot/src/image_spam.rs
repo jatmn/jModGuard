@@ -291,6 +291,9 @@ pub struct Detector {
     slots: Arc<tokio::sync::Semaphore>,
     metadata_slots: Arc<tokio::sync::Semaphore>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Fixture time for the clock reads behind `Detector::now`.
+    #[cfg(test)]
+    fixed_now: std::sync::OnceLock<Instant>,
 }
 #[derive(Clone)]
 struct Job {
@@ -497,8 +500,28 @@ impl Detector {
             }),
             hasher: Hasher::default(),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fixed_now: std::sync::OnceLock::new(),
         })
     }
+
+    /// Monotonic time for observation windows and download budgets.
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.fixed_now.get() {
+            return *now;
+        }
+        Instant::now()
+    }
+
+    /// Use this detector's initial budget timestamp for all observations in the test.
+    #[cfg(test)]
+    fn freeze_clock(&self) -> Instant {
+        *self
+            .fixed_now
+            .get_or_init(|| self.state.lock().budget.start)
+    }
+
     pub(crate) fn hasher(&self) -> &Hasher {
         &self.hasher
     }
@@ -517,7 +540,7 @@ impl Detector {
     }
     /// Timer-only global scan; event work touches just one bounded author bucket.
     pub fn prune(&self) {
-        self.prune_at(Instant::now());
+        self.prune_at(self.now());
     }
     fn prune_at(&self, now: Instant) {
         let mut state = self.state.lock();
@@ -1656,7 +1679,7 @@ fn dispatch_observation(
             (channel, message),
             token,
             &policy,
-            Instant::now(),
+            detector.now(),
         )
     {
         let app = Arc::clone(app);
@@ -1723,7 +1746,7 @@ async fn report_metadata_match(
         author,
         found.reservation,
         disposition,
-        Instant::now(),
+        app.image_spam.now(),
     );
 }
 
@@ -2158,7 +2181,7 @@ impl Detector {
     /// charged only when the byte budget can cover a non-empty body.
     fn admit_exact_retry(&self, account: DownloadAccount) -> RetryAdmit {
         let mut state = self.state.lock();
-        let now = Instant::now();
+        let now = self.now();
         if !state.budget.fits(
             now,
             1,
@@ -2223,7 +2246,7 @@ impl Detector {
             return Ok(());
         }
         let mut state = self.state.lock();
-        let now = Instant::now();
+        let now = self.now();
         if !state.budget.fits(
             now,
             0,
@@ -2360,7 +2383,7 @@ async fn run_job(
     let job_timeout = Duration::from_secs(timeout_secs);
     let mut job_gate = AnalysisGate::Transport;
     let mut failed = false;
-    match detector.reserve(&mut job, &policy, started) {
+    match detector.reserve(&mut job, &policy, detector.now()) {
         ReserveOutcome::Ok => {}
         ReserveOutcome::Stale => return,
         ReserveOutcome::Miss(gate) => {
@@ -2457,7 +2480,7 @@ async fn run_job(
             )
         })
         .collect();
-    let completed_at = Instant::now();
+    let completed_at = detector.now();
     let outcome = detector.complete(job, &policy, failed, job_gate.clone(), completed_at);
     let report = match outcome {
         CompleteOutcome::Dropped => {
@@ -2496,7 +2519,7 @@ async fn run_job(
             )
             .await;
             if delivery != crate::logging::Delivery::Sent {
-                detector.release_incomplete_notice(guild, author, report_window, Instant::now());
+                detector.release_incomplete_notice(guild, author, report_window, detector.now());
             }
         }
         Report::Verified(image_match) => {
@@ -2537,7 +2560,7 @@ async fn run_job(
                 author,
                 report_window,
                 disposition,
-                Instant::now(),
+                detector.now(),
             );
         }
     }
@@ -3997,8 +4020,8 @@ mod tests {
             policy.known_bad_hashes.as_ref().unwrap(),
         ));
         assert_eq!(minimum_files(&policy), 1);
-        let now = Instant::now();
         let detector = Detector::new(Limits::default()).unwrap();
+        let now = detector.freeze_clock();
         let token = (cfg.version, cfg.durable_version);
         let AdmitOutcome::Matched(job) =
             detector.admit(1, 2, post(1, 10, now, &[1]), token, &policy, now, false)
@@ -6071,7 +6094,7 @@ mod tests {
             ..Limits::default()
         })
         .await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         for post in &mut job.posts {
@@ -6090,7 +6113,7 @@ mod tests {
             ..Limits::default()
         })
         .await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         for post in &mut job.posts {
@@ -6109,7 +6132,7 @@ mod tests {
             ..Limits::default()
         })
         .await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         for post in &mut job.posts {
@@ -6204,7 +6227,7 @@ mod tests {
                     ..Limits::default()
                 })
                 .await;
-                let now = Instant::now();
+                let now = app.image_spam.freeze_clock();
                 let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
                 clear_stored_hashes(&app.image_spam);
                 rewrite_job_downloads(
@@ -6273,7 +6296,7 @@ mod tests {
                     ..Limits::default()
                 })
                 .await;
-                let now = Instant::now();
+                let now = app.image_spam.freeze_clock();
                 let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
                 clear_stored_hashes(&app.image_spam);
                 let path = match ending {
@@ -6344,7 +6367,7 @@ mod tests {
         let logs = with_captured_logs(async {
             let fixture = LoopbackFixture::start();
             let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads(&mut job, &fixture.url("/short"), 3);
@@ -6379,7 +6402,7 @@ mod tests {
         let logs = with_captured_logs(async {
             let fixture = LoopbackFixture::start();
             let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads_shared_pair(&mut job, &fixture);
@@ -6412,7 +6435,7 @@ mod tests {
         let logs = with_captured_logs(async {
             let fixture = LoopbackFixture::start();
             let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads_pair(&mut job, &fixture, 3, "/long0", "/long1");
@@ -6452,7 +6475,7 @@ mod tests {
         let logs = with_captured_logs(async {
             let fixture = LoopbackFixture::start();
             let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads_pair(&mut job, &fixture, 3, "/retry0", "/retry1");
@@ -6660,7 +6683,7 @@ mod tests {
                 ..Limits::default()
             })
             .await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads(&mut job, &fixture.url("/short"), 3);
@@ -6691,7 +6714,7 @@ mod tests {
                 ..Limits::default()
             })
             .await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads(&mut job, &fixture.url("/short"), 3);
@@ -6718,7 +6741,7 @@ mod tests {
                 ..Limits::default()
             })
             .await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads(&mut job, &fixture.url("/short"), 3);
@@ -6743,7 +6766,7 @@ mod tests {
                 ..Limits::default()
             })
             .await;
-            let now = Instant::now();
+            let now = app.image_spam.freeze_clock();
             let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
             clear_stored_hashes(&app.image_spam);
             rewrite_job_downloads_pair(&mut job, &fixture, 3, "/long0", "/long1");
@@ -6911,7 +6934,7 @@ mod tests {
             runtime.block_on(async {
                 let fixture = LoopbackFixture::start();
                 let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-                let now = Instant::now();
+                let now = app.image_spam.freeze_clock();
                 let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
                 clear_stored_hashes(&app.image_spam);
                 rewrite_job_downloads(&mut job, &fixture.body_read_url(), 3);
@@ -6947,7 +6970,7 @@ mod tests {
             ..Limits::default()
         })
         .await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
         for post in &mut job.posts {
             post.hashes = Some(vec![[1; 32], [2; 32]]);
@@ -6994,7 +7017,7 @@ mod tests {
                     ..Limits::default()
                 })
                 .await;
-                let now = Instant::now();
+                let now = app.image_spam.freeze_clock();
                 let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
                 clear_stored_hashes(&app.image_spam);
                 for post in &mut first.posts {
@@ -7009,15 +7032,9 @@ mod tests {
                 crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
                     let permit = app.image_spam.try_acquire_job_slot();
                     run_job(&app, &ctx, first, policy.clone(), 102, permit).await;
-                    let mut second = admit_channel_with_token(
-                        &app.image_spam,
-                        13,
-                        103,
-                        Instant::now(),
-                        token,
-                        &policy,
-                    )
-                    .expect("incomplete window still starts a job");
+                    let mut second =
+                        admit_channel_with_token(&app.image_spam, 13, 103, now, token, &policy)
+                            .expect("incomplete window still starts a job");
                     for post in &mut second.posts {
                         post.hashes = None;
                     }
@@ -7679,7 +7696,7 @@ mod tests {
     #[tokio::test]
     async fn undelivered_incomplete_notice_can_be_retried() {
         let (app, policy, token) = image_run_job_test_app(budget_miss_limits()).await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         for post in &mut first.posts {
@@ -7699,9 +7716,8 @@ mod tests {
                 .is_incomplete(),
             "a notice that was not sent must not suppress the window"
         );
-        let mut second =
-            admit_channel_with_token(&app.image_spam, 13, 103, Instant::now(), token, &policy)
-                .expect("undelivered window still starts a job");
+        let mut second = admit_channel_with_token(&app.image_spam, 13, 103, now, token, &policy)
+            .expect("undelivered window still starts a job");
         clear_stored_hashes(&app.image_spam);
         for post in &mut second.posts {
             post.hashes = None;
@@ -7720,9 +7736,8 @@ mod tests {
                 .notice
                 .is_incomplete()
         );
-        let mut third =
-            admit_channel_with_token(&app.image_spam, 14, 104, Instant::now(), token, &policy)
-                .expect("delivered window still starts a job");
+        let mut third = admit_channel_with_token(&app.image_spam, 14, 104, now, token, &policy)
+            .expect("delivered window still starts a job");
         clear_stored_hashes(&app.image_spam);
         for post in &mut third.posts {
             post.hashes = None;
@@ -7750,7 +7765,7 @@ mod tests {
         let cfg = app.configs.get(&app.db, 1).await.unwrap();
         let policy = policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
         let token = (cfg.version, cfg.durable_version);
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         for post in &mut first.posts {
@@ -7786,14 +7801,9 @@ mod tests {
         let policy = policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
         let token = (cfg.version, cfg.durable_version);
         // A new configuration token retires the previous posts, so this is a new window.
-        let later = Instant::now();
-        assert!(
-            admit_channel_with_token(&app.image_spam, 30, 300, later, token, &policy).is_none()
-        );
-        assert!(
-            admit_channel_with_token(&app.image_spam, 31, 301, later, token, &policy).is_none()
-        );
-        let mut second = admit_channel_with_token(&app.image_spam, 32, 302, later, token, &policy)
+        assert!(admit_channel_with_token(&app.image_spam, 30, 300, now, token, &policy).is_none());
+        assert!(admit_channel_with_token(&app.image_spam, 31, 301, now, token, &policy).is_none());
+        let mut second = admit_channel_with_token(&app.image_spam, 32, 302, now, token, &policy)
             .expect("channel configured later can still notify");
         clear_stored_hashes(&app.image_spam);
         for post in &mut second.posts {
@@ -7814,7 +7824,7 @@ mod tests {
     async fn incomplete_window_followup_can_still_verify_with_sha256_notice() {
         let fixture = LoopbackFixture::start();
         let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         let mut pending = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
         rewrite_job_downloads(&mut pending, &fixture.url("/too_many"), 3);
@@ -7928,7 +7938,7 @@ mod tests {
     #[tokio::test]
     async fn verified_match_during_incomplete_delivery_does_not_send_the_stale_notice() {
         let (app, policy, token) = image_run_job_test_app(budget_miss_limits()).await;
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         seed_incomplete_notice(&app.image_spam, 3, token, now);
         let mut incomplete = admit_three_channel_job(&app.image_spam, token, &policy, now);
         clear_stored_hashes(&app.image_spam);
@@ -8026,7 +8036,7 @@ mod tests {
     async fn edit_clears_only_an_incomplete_notice_reservation() {
         let (app, _policy, token) = image_run_job_test_app(Limits::default()).await;
         app.activation.mark_lock_held(true);
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         seed_incomplete_notice(&app.image_spam, 2, token, now);
         let reservation = {
             let bucket = &app.image_spam.state.lock().guilds[&1].authors[&2];
@@ -8066,7 +8076,7 @@ mod tests {
         );
         assert_eq!(sink.sent.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        let verified = Detector::new(Limits::default()).unwrap();
+        let verified = Detector::new_at(Limits::default(), now).unwrap();
         let window = complete_verified_window(&verified, now);
         let until = verified.state.lock().guilds[&1].authors[&2].reported_until;
         assert!(
@@ -8091,7 +8101,7 @@ mod tests {
     async fn parked_author_keeps_incomplete_notice_and_still_sends() {
         let (app, _policy, token) = image_run_job_test_app(Limits::default()).await;
         app.activation.mark_lock_held(true);
-        let now = Instant::now();
+        let now = app.image_spam.freeze_clock();
         seed_incomplete_notice(&app.image_spam, 2, token, now);
         let reservation = {
             let bucket = &app.image_spam.state.lock().guilds[&1].authors[&2];
@@ -8141,6 +8151,9 @@ mod tests {
             crate::db::Db::open(&path, 2).unwrap(),
         )
         .unwrap();
+        let now = app.image_spam.freeze_clock();
+        // Discord create time and handler receipt time are the same fixture instant.
+        let received_at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let http = Arc::new(
@@ -8153,7 +8166,7 @@ mod tests {
         let cfg = crate::state::CachedGuildConfig {
             version: 0,
             durable_version: 0,
-            loaded_at: Instant::now(),
+            loaded_at: now,
             settings: crate::types::GuildSettings::default(),
             rules: HashMap::from([(
                 "attachment_flood".into(),
@@ -8182,7 +8195,9 @@ mod tests {
                 )
                 .unwrap(),
             ));
-            msg.timestamp = serenity::model::timestamp::Timestamp::now();
+            msg.timestamp =
+                serenity::model::timestamp::Timestamp::from_millis(received_at.timestamp_millis())
+                    .unwrap();
             msg.attachments = vec![
                 serde_json::from_value(serde_json::json!({
                     "id": attachment.to_string(),
@@ -8198,7 +8213,6 @@ mod tests {
             ];
             msg
         };
-        let now = Instant::now();
         let captured_revision = app.image_spam.revision();
         // The create handler is waiting on its configuration read; delete arrives first.
         app.image_spam.deleted(1, 10, 100);
@@ -8208,7 +8222,7 @@ mod tests {
             &cfg,
             &post(10, 100, 1000),
             now,
-            chrono::Utc::now(),
+            received_at,
             captured_revision,
         );
         assert_eq!(app.image_spam.author_of(1, 10, 100), None);
@@ -8218,7 +8232,7 @@ mod tests {
             &cfg,
             &post(11, 101, 1001),
             now,
-            chrono::Utc::now(),
+            received_at,
             app.image_spam.revision(),
         );
         assert_eq!(app.image_spam.author_of(1, 11, 101), Some(author));
@@ -8230,7 +8244,7 @@ mod tests {
                     (11, 101),
                     (cfg.version, cfg.durable_version),
                     &policy_for_config(&cfg, &cfg.rules["attachment_flood"]).unwrap(),
-                    Instant::now(),
+                    now,
                 )
                 .is_none(),
             "deleted create must not prove a metadata match"
