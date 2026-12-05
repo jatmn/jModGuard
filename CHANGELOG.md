@@ -4,6 +4,32 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.5](https://github.com/jatmn/jModGuard/compare/v0.2.4...v0.2.5) (2026-12-05)
+
+
+### Features
+
+* **webui:** larger server icons and expandable server rail ([#1173](https://github.com/jatmn/jModGuard/issues/1173)) ([ec0bc49](https://github.com/jatmn/jModGuard/commit/ec0bc499cac1d0aa0beaab2a2b5be6b5988da417))
+* **webui:** owner database backup export and restore ([#1164](https://github.com/jatmn/jModGuard/issues/1164)) ([0659b2d](https://github.com/jatmn/jModGuard/commit/0659b2d4d4d2e56ac04d6bf13f8d1e3d919d17a0))
+* **webui:** redesign the Your servers page ([#1182](https://github.com/jatmn/jModGuard/issues/1182)) ([357a2c7](https://github.com/jatmn/jModGuard/commit/357a2c7132be6c716183ca50bc11fb52f0c84704))
+
+
+### Bug Fixes
+
+* **ci:** separate workflow shell steps from literal arguments ([#1181](https://github.com/jatmn/jModGuard/issues/1181)) ([9fe2abc](https://github.com/jatmn/jModGuard/commit/9fe2abcb658cea23737e845400855e21667038c8))
+* **webui:** apply Sentinel redesign styling to remaining pages and replace native confirm dialogs ([#1180](https://github.com/jatmn/jModGuard/issues/1180)) ([660dbdb](https://github.com/jatmn/jModGuard/commit/660dbdbbcc5838cd5155e4f32731da0e9633ec7f))
+* **webui:** increase overall UI scale via root percentage and rem tokens ([#1171](https://github.com/jatmn/jModGuard/issues/1171)) ([eda2d5c](https://github.com/jatmn/jModGuard/commit/eda2d5c5baca3b679240e46d19497b4d4da9a138))
+* **webui:** keep workspace navigation visible on scroll ([#1158](https://github.com/jatmn/jModGuard/issues/1158)) ([3cf5bc3](https://github.com/jatmn/jModGuard/commit/3cf5bc3c5b6db5d3d79d22744cefd3602e97530c))
+* **webui:** restore workspace routes with browser history ([#1159](https://github.com/jatmn/jModGuard/issues/1159)) ([0053a1d](https://github.com/jatmn/jModGuard/commit/0053a1d6f1f21681feb677da9826e72b24f2f2a2))
+* **webui:** rework dark mode color palette and button affordance contrast ([#1170](https://github.com/jatmn/jModGuard/issues/1170)) ([5c6a07d](https://github.com/jatmn/jModGuard/commit/5c6a07d48649607c57fada6b86bf8ee8da519fbb))
+
+
+### Performance Improvements
+
+* **bot,api:** fix memory leaks, reduce RAM bloat, and optimize hot paths ([#1185](https://github.com/jatmn/jModGuard/issues/1185)) ([bb64957](https://github.com/jatmn/jModGuard/commit/bb64957dda6abf393cb06c48dc63f70e61c0c804))
+* **db:** box apply_control_as so callers share one compiled state machine ([#1163](https://github.com/jatmn/jModGuard/issues/1163)) ([c65ac37](https://github.com/jatmn/jModGuard/commit/c65ac375e1d96e8547bafca9eb56502189a21f77))
+* **docker:** cache dependency and unchanged-crate compiles in image builds ([#1152](https://github.com/jatmn/jModGuard/issues/1152)) ([8cd42d7](https://github.com/jatmn/jModGuard/commit/8cd42d78b6ff24e9cd1c5f02f1e5fa4b63449a47))
+
 ## [0.2.4](https://github.com/jatmn/jModGuard/compare/v0.2.3...v0.2.4) (2026-12-03)
 
 
