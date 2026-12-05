@@ -254,46 +254,48 @@ fn old_or_unknown_launcher_child_is_refused_without_readiness_and_exits_cleanly(
     }
 }
 
-#[test]
-fn revision_seven_launcher_child_starts_and_claims_the_lease() {
-    let root = temp_root("rev7");
+fn assert_child_claims_lease(root: &Path, launcher_env: &[(&str, &str)]) {
     let db_path = root.join("core.db");
-    let mut running = spawn(&[
+    // Hold the child's Discord HTTPS tunnel open without replying. A dummy-token
+    // rejection must not release a valid lease before the parent can read it.
+    let proxy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut envs = vec![
         ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
         ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
         ("JMODGUARD_HEALTH_BIND", "127.0.0.1:0"),
-        ("JMODGUARD_READY_FILE", root.join("ready").to_str().unwrap()),
-        ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
-        ("JMODGUARD_LAUNCHER_REVISION", "7"),
-    ]);
+        ("HTTPS_PROXY", proxy_url.as_str()),
+    ];
+    envs.extend_from_slice(launcher_env);
+    let mut running = spawn(&envs);
     let log = running.wait_log("database ready", Duration::from_secs(20));
     assert!(!log.contains("requires launcher revision"));
     let log = running.wait_log("active-bot lease held", Duration::from_secs(10));
     assert!(
         read_lease(&db_path).expect("the claimed lease row must be readable"),
-        "revision 7 child did not claim the writer lease\n{log}"
+        "child did not claim the writer lease\n{log}"
     );
     drop(running);
+}
+
+#[test]
+fn revision_seven_launcher_child_starts_and_claims_the_lease() {
+    let root = temp_root("rev7");
+    assert_child_claims_lease(
+        &root,
+        &[
+            ("JMODGUARD_READY_FILE", root.join("ready").to_str().unwrap()),
+            ("JMODGUARD_UPDATE_MAINTENANCE", "0"),
+            ("JMODGUARD_LAUNCHER_REVISION", "7"),
+        ],
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn standalone_bot_without_launcher_markers_is_not_gated() {
     let root = temp_root("standalone");
-    let db_path = root.join("core.db");
-    let mut running = spawn(&[
-        ("JMODGUARD_DISCORD_TOKEN", "dummy-token"),
-        ("JMODGUARD_DB_PATH", db_path.to_str().unwrap()),
-        ("JMODGUARD_HEALTH_BIND", "127.0.0.1:0"),
-    ]);
-    let log = running.wait_log("database ready", Duration::from_secs(20));
-    assert!(!log.contains("requires launcher revision"));
-    let log = running.wait_log("active-bot lease held", Duration::from_secs(10));
-    assert!(
-        read_lease(&db_path).expect("the claimed lease row must be readable"),
-        "standalone bot did not claim the writer lease\n{log}"
-    );
-    drop(running);
+    assert_child_claims_lease(&root, &[]);
     let _ = std::fs::remove_dir_all(&root);
 }
 
