@@ -120,7 +120,13 @@ async fn dual_process_readonly_api_delegates_backup_pause_and_restore_to_bot_wri
     api_state.install_session_store((*store).clone());
     let router = jmodguard_api::web::router(Arc::clone(&api_state));
 
-    bot_state.activation.wait_for_recovery_finish().await;
+    // Direct cargo test runs have no outer CI watchdog.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        bot_state.activation.wait_for_recovery_finish(),
+    )
+    .await
+    .expect("bot startup recovery stalled before backup export");
 
     // 1. Export from read-only API (pauses bot writes via WriterLink, reads, resumes).
     let (st, body) = send(
