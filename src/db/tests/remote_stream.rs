@@ -127,7 +127,7 @@ struct ProviderModel {
     clock: ProviderClock,
     timeouts: AtomicUsize,
     committed_durations: Mutex<Vec<Duration>>,
-    stall_owned: AtomicBool,
+    stall_select_cursor: AtomicBool,
 }
 
 enum ProviderClock {
@@ -151,7 +151,7 @@ impl ProviderModel {
             clock,
             timeouts: AtomicUsize::new(0),
             committed_durations: Mutex::new(Vec::new()),
-            stall_owned: AtomicBool::new(false),
+            stall_select_cursor: AtomicBool::new(false),
         })
     }
 
@@ -220,10 +220,11 @@ async fn provider_response(
         }
     }
     let owns_transaction = model.transactions.lock().unwrap().contains_key(&baton);
-    let transaction_edge = first_sql.starts_with("BEGIN")
-        || first_sql.starts_with("COMMIT")
-        || first_sql.starts_with("ROLLBACK");
-    if owns_transaction && !transaction_edge && model.stall_owned.swap(false, Ordering::SeqCst) {
+    if owns_transaction
+        && path == "/v3/cursor"
+        && first_sql.trim_end_matches(';') == "SELECT 1"
+        && model.stall_select_cursor.swap(false, Ordering::SeqCst)
+    {
         {
             let mut guard = state.lock().unwrap();
             guard.statement_hung = true;
@@ -4375,7 +4376,7 @@ async fn assert_stalled_snapshot_releases_lease(
 async fn stalled_snapshot_does_not_drop_the_lease_inside_the_ttl() {
     assert_stalled_snapshot_releases_lease(|conn, model| {
         let tx = conn.transaction_primary_snapshot()?;
-        model.stall_owned.store(true, Ordering::SeqCst);
+        model.stall_select_cursor.store(true, Ordering::SeqCst);
         tx.query_row("SELECT 1", (), |_| Ok(()))?;
         Ok(())
     })
@@ -4387,7 +4388,7 @@ async fn prepared_snapshot_query_stops_inside_the_read_budget() {
     assert_stalled_snapshot_releases_lease(|conn, model| {
         let tx = conn.transaction_primary_snapshot()?;
         let mut stmt = tx.prepare("SELECT 1")?;
-        model.stall_owned.store(true, Ordering::SeqCst);
+        model.stall_select_cursor.store(true, Ordering::SeqCst);
         stmt.query_map((), |row| Ok(row.get::<i64>(0)?))?
             .collect::<Result<Vec<_>>>()?;
         tx.finish_read()
@@ -4710,22 +4711,79 @@ async fn lease_window_expired_never_sends_cas() {
     let clock = install_lease_clock(&remote);
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     remote.arm_writer_term(instance, 1);
+    let refuse = Arc::new(AtomicBool::new(false));
     let window = Duration::from_secs(10);
     let deadline = clock.now().into_std() + window;
     clock.advance(window);
-    let result = renew_active_bot(
-        &remote,
-        instance,
-        1_000_000,
-        deadline,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
-    .await;
+    let result = renew_active_bot(&remote, instance, 1_000_000, deadline, refuse.clone()).await;
     assert_eq!(
         result.unwrap_err().to_string(),
         "active-bot lease authority window expired"
     );
     assert_eq!(fixture.state.lock().unwrap().requests, 0);
+
+    // Admit a second renewal while its connection is busy. The blocking worker
+    // must check the time left before sending to the provider.
+    let queued = renew_active_bot(
+        &remote,
+        instance,
+        1_000_001,
+        clock.now().into_std() + window,
+        refuse,
+    );
+    tokio::pin!(queued);
+    {
+        let _held = remote.lease_connection.lock().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        clock.advance(window);
+    }
+    let error = queued.await.unwrap_err();
+    assert_eq!(error.to_string(), "lease CAS authority window expired");
+    assert_eq!(fixture.state.lock().unwrap().requests, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
+    let path = super::tmp_db_path("lease_applied_at_deadline");
+    let local = Db::open(&path, 2).unwrap();
+    let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let initial = 1_000_000;
+    let refuse = Arc::new(AtomicBool::new(false));
+    assert!(
+        claim_active_bot(&local, owner, initial, refuse.clone())
+            .await
+            .unwrap()
+    );
+    let (fixture, remote) = HranaFixture::sqlite_backed_database(&path).await;
+    remote.arm_writer_term(owner, local.leased_generation().unwrap());
+    let clock = install_lease_clock(&remote);
+    let window = Duration::from_secs(1);
+    let deadline = clock.now().into_std() + window;
+    clock.advance_at_operation("lease CAS", window);
+
+    let renewed_at = initial + 1;
+    let error = renew_active_bot(&remote, owner, renewed_at, deadline, refuse)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "active-bot lease renewal completed too late"
+    );
+    assert_eq!(clock.now().into_std(), deadline);
+    assert_eq!(fixture.state.lock().unwrap().requests, 1);
+    let stored = local
+        .with_conn_sync(|conn| meta_string_conn(conn, "active_bot_lease"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored,
+        format!("{owner} {}", renewed_at + ACTIVE_BOT_LEASE_TTL_MS)
+    );
+    drop(remote);
+    drop(fixture);
+    drop(local);
+    super::cleanup_db(&path);
 }
 
 #[tokio::test(flavor = "multi_thread")]
