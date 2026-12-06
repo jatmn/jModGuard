@@ -71,9 +71,32 @@ method_contains() {
   impl_text="$(impl_body "$file" "$impl")"
   [[ -n "$impl_text" ]] || return 1
   method_text="$(printf '%s\n' "$impl_text" | awk -v method="$method" '
+    function stripped(line,    text) {
+      text = line
+      gsub(/"[^"\\]*(\\.[^"\\]*)*"/, "", text)
+      return text
+    }
+    function delta(line,    text, i, c, n) {
+      text = stripped(line)
+      n = 0
+      for (i = 1; i <= length(text); i++) {
+        c = substr(text, i, 1)
+        if (c == "{") n++
+        else if (c == "}") n--
+      }
+      return n
+    }
+    function opens(line,    text) {
+      text = stripped(line)
+      return gsub(/\{/, "{", text)
+    }
     $0 ~ "^[[:space:]]*(pub(\\([^)]*\\))?[[:space:]]+)?fn " method "\\(" { grab = 1 }
-    grab { print }
-    grab && /^[[:space:]]*}[[:space:]]*$/ { exit }
+    grab {
+      print
+      depth += delta($0)
+      if (opens($0) > 0) opened = 1
+      if (opened && depth <= 0) exit
+    }
   ')"
   [[ "$method_text" == *"$needle"* ]]
 }
@@ -157,6 +180,18 @@ EOF
   fi
   method_contains "$impl_file" ApiProcessConfig db_open_options 'open_options(&self.bot, true)' \
     || fail "self-test: missed the API db_open_options flag"
+  cat >"$impl_file" <<'EOF'
+impl BotProcessConfig {
+    pub fn db_open_options(&self) -> DbOpenOptions {
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!("opening {db}");
+        }
+        self.db.open_options(&self.bot, true)
+    }
+}
+EOF
+  method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, true)' \
+    || fail "self-test: a nested block hid the migrate call"
 
   cat >"$impl_file" <<'EOF'
 FROM rust:1.100.0-trixie@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder
