@@ -765,10 +765,13 @@ test('the ban dialog finds current members by name and says when the search fail
   search = () => response({ members: [], next_cursor: null, total: null });
   await type('nobody');
   assert.equal(results(), 'No matching members.');
-  search = () => ({ ok: false, status: 503, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'Members request timed out. Please try again.' }) });
-  await type('jatm');
-  assert.equal(results(), "Couldn't search members: Members request timed out. Please try again. Paste their ID instead.");
-  assert.equal(dialog.querySelector('ul.picker-results [role="alert"]') !== null, true);
+  for (const status of [500, 502, 503, 504]) {
+    const message = `Members request failed (${status}). Please try again.`;
+    search = () => ({ ok: false, status, headers: { get: () => null }, text: async () => JSON.stringify({ error: message }) });
+    await type(`member ${status}`);
+    assert.equal(results(), `Couldn't search members: ${message} Paste their ID instead.`);
+    assert.ok(dialog.querySelector('ul.picker-results [role="alert"]'));
+  }
   search = () => { throw new TypeError('Failed to fetch'); };
   await type('offline');
   assert.equal(results(), "Couldn't search members: Failed to fetch. Paste their ID instead.");

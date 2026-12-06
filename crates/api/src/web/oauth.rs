@@ -1404,15 +1404,34 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn discord_retry_after_honors_header_and_json_seconds() {
-        assert_eq!(discord_retry_after(Some("2"), b"{}").as_secs(), 2);
-        assert_eq!(
-            discord_retry_after(Some("2"), br#"{"retry_after":4.5}"#).as_millis(),
-            4500
-        );
-        assert_eq!(discord_retry_after(None, b"{}").as_secs(), 1);
-        assert_eq!(discord_retry_after(Some("0"), b"{}").as_secs(), 1);
-        assert_eq!(discord_retry_after(Some("120"), b"{}").as_secs(), 120);
-        assert_eq!(discord_retry_after(Some("90000"), b"{}").as_secs(), 90000);
+        // Eighth-seconds are exactly representable on the wire. Compute the
+        // expected wait in integer milliseconds independently of the parser.
+        let waits = [
+            None,
+            Some(0u32),
+            Some(4),
+            Some(8),
+            Some(16),
+            Some(36),
+            Some(960),
+            Some(720_000),
+        ];
+        for header in waits {
+            for body in waits {
+                let header_value = header.map(|n| (f64::from(n) / 8.0).to_string());
+                let body_value =
+                    serde_json::json!({"retry_after": body.map(|n| f64::from(n) / 8.0)});
+                let expected_ms = header.into_iter().chain(body).max().unwrap_or(0).max(8) * 125;
+                assert_eq!(
+                    discord_retry_after(
+                        header_value.as_deref(),
+                        &serde_json::to_vec(&body_value).unwrap()
+                    ),
+                    Duration::from_millis(u64::from(expected_ms))
+                );
+            }
+        }
+        assert_eq!(discord_retry_after(None, b"{}"), Duration::from_secs(1));
         for invalid in ["-1", "NaN", "inf", "-inf"] {
             assert_eq!(
                 discord_retry_after(Some(invalid), b"{}"),
