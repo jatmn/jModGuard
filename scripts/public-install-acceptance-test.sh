@@ -263,6 +263,6 @@ require_contains .github/workflows/publish.yml "googleapis/release-please-action
 require_contains .github/workflows/ci.yml "bash scripts/ci-preflight.sh"
 require_contains docs/RELEASES.md "Release Please action"
 require_contains docs/CI.md "bash scripts/publish-image-test.sh"
-require_contains AGENTS.md "bash scripts/check-service-boundaries.sh"
+require_contains scripts/ci-preflight.sh "bash scripts/check-pinned-facts.sh"
 
 echo 'public-install-acceptance-test: ok'

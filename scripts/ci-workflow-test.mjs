@@ -1592,7 +1592,7 @@ try {
     fs.copyFileSync(path.join(root, "scripts", file), path.join(repo, "scripts", file));
   }
   const record = name => `printf '%s\\n' ${name} >>"$AFFECTED_CALLS"\n`;
-  const contractGates = ["select-checks-test.sh", "public-install-acceptance-test.sh", "dependabot-config-test.sh"];
+  const contractGates = ["select-checks-test.sh", "check-pinned-facts.sh", "public-install-acceptance-test.sh", "dependabot-config-test.sh"];
   for (const gate of contractGates) fs.writeFileSync(path.join(repo, "scripts", gate), record(gate));
   const nodeContractGates = ["ci-workflow-test.mjs", "check-test-flakes.test.mjs", "check-test-flakes.mjs"];
   for (const gate of nodeContractGates) {

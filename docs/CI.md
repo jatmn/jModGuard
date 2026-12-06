@@ -22,7 +22,7 @@ commit's checks. New commits and reopened PRs still run affected checks.
 
 | Touched surface | Checks |
 |---|---|
-| Documentation or sample configuration | Contracts, plus `runner-tests` for `AGENTS.md` and `docs/CI.md` because the audit-expiry self-check reads them |
+| Documentation or sample configuration | Contracts. `docs/CI.md` also runs `runner-tests` because the audit-expiry self-check reads that file for the enforced date |
 | Frontend | Frontend and the default-feature API checks that embed the generated UI (`api-embed-clippy`, `api-test`, `api-build`); the API built without the UI cannot observe these files |
 | API or bot | That service, integration, boundaries, formatting, scoped Dylint and supply chain, plus the API, updater and remote database groups for bot changes |
 | Shared root source or migrations | Core plus bot/API/updater/integration consumers and remote databases |

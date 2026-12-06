@@ -30,7 +30,7 @@ cargo test --locked -p jmodguard-bot dry_run_known_spam_does_not_displace_a_live
 cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
 cargo fmt --check
 # The API has two feature modes; lint both when you change it. The default
-# mode embeds the WebUI, so build it first (see AGENTS.md Commands):
+# mode embeds the WebUI, so build it first (see docs/SETUP.md):
 cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings
 cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings
 # Documentation or sample configuration:
