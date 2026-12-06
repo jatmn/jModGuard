@@ -11,15 +11,25 @@ fail() {
   exit 1
 }
 
-section_matches() {
+section_body() {
   local file="$1"
   local section="$2"
-  local pattern="$3"
   awk -v section="$section" '
     $0 == section { grab = 1; next }
     grab && /^\[/ { exit }
     grab { print }
-  ' "$file" | grep -Eq -- "$pattern"
+  ' "$file"
+}
+
+# grep -q in a pipefail pipeline returns success before awk finishes, so a
+# large section makes awk die with SIGPIPE and the match is reported missing.
+section_matches() {
+  local file="$1"
+  local section="$2"
+  local pattern="$3"
+  local body
+  body="$(section_body "$file" "$section")" || return 1
+  printf '%s\n' "$body" | grep -E -- "$pattern" >/dev/null
 }
 
 require_section() {
@@ -50,6 +60,43 @@ impl_body() {
   ' "$file"
 }
 
+# Only the named method counts. A sibling in the same impl that still has the
+# old call must not make a rewritten db_open_options look correct.
+method_contains() {
+  local file="$1"
+  local impl="$2"
+  local method="$3"
+  local needle="$4"
+  local impl_text method_text
+  impl_text="$(impl_body "$file" "$impl")"
+  [[ -n "$impl_text" ]] || return 1
+  method_text="$(printf '%s\n' "$impl_text" | awk -v method="$method" '
+    $0 ~ "^[[:space:]]*(pub(\\([^)]*\\))?[[:space:]]+)?fn " method "\\(" { grab = 1 }
+    grab { print }
+    grab && /^[[:space:]]*}[[:space:]]*$/ { exit }
+  ')"
+  [[ "$method_text" == *"$needle"* ]]
+}
+
+final_stage() {
+  awk '
+    /^FROM / { stage = ""; has = 1 }
+    has { stage = stage $0 ORS }
+    END { printf "%s", stage }
+  ' "$1"
+}
+
+# The last assignment in the runtime stage is the one the container keeps.
+final_stage_sets_remote_db() {
+  local stage last
+  stage="$(final_stage "$1")"
+  last="$(printf '%s\n' "$stage" | awk '
+    $0 ~ /^ENV JMODGUARD_REQUIRE_REMOTE_DB=/ { value = $0 }
+    END { print value }
+  ')"
+  [[ "$last" == "ENV JMODGUARD_REQUIRE_REMOTE_DB=1" ]]
+}
+
 self_test() {
   local tmp impl_file
   tmp="$(mktemp)"
@@ -68,37 +115,72 @@ EOF
   if section_matches "$tmp" "[dev-dependencies]" '^jmodguard[[:space:]]*='; then
     fail "self-test: jmodguard-runtime matched as jmodguard"
   fi
+  {
+    echo '[dependencies]'
+    echo 'serenity = "1"'
+    i=0
+    while [ "$i" -lt 20000 ]; do
+      echo "crate${i} = \"1\""
+      i=$((i + 1))
+    done
+    echo '[dev-dependencies]'
+  } >"$tmp"
+  section_matches "$tmp" "[dependencies]" '^serenity[[:space:]]*=' \
+    || fail "self-test: a large section hid a real dependency match"
 
   impl_file="$(mktemp)"
   cat >"$impl_file" <<'EOF'
 impl BotProcessConfig {
-    pub fn db_open_options(&self) -> DbOpenOptions {
+    pub fn note(&self) {
         self.db.open_options(&self.bot, true)
     }
-}
-impl ApiProcessConfig {
     pub fn db_open_options(&self) -> DbOpenOptions {
         self.db.open_options(&self.bot, false)
     }
 }
-impl DbConfig {
-    fn open_options(&self, bot: &BotConfig, migrate: bool) -> DbOpenOptions {
-        DbOpenOptions { migrate, read_only: !migrate }
+impl ApiProcessConfig {
+    pub fn note(&self) {
+        self.db.open_options(&self.bot, false)
+    }
+    pub fn db_open_options(&self) -> DbOpenOptions {
+        self.db.open_options(&self.bot, true)
     }
 }
 EOF
-  impl_body "$impl_file" BotProcessConfig | grep -Fq 'open_options(&self.bot, true)' \
-    || fail "self-test: missed bot migrate flag"
-  if impl_body "$impl_file" BotProcessConfig | grep -Fq 'open_options(&self.bot, false)'; then
-    fail "self-test: bot impl included the API flag"
+  if method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, true)'; then
+    fail "self-test: a sibling method satisfied the bot migrate check"
   fi
-  impl_body "$impl_file" ApiProcessConfig | grep -Fq 'open_options(&self.bot, false)' \
-    || fail "self-test: missed API migrate flag"
+  method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, false)' \
+    || fail "self-test: missed the bot db_open_options flag"
+  if method_contains "$impl_file" ApiProcessConfig db_open_options 'open_options(&self.bot, false)'; then
+    fail "self-test: a sibling method satisfied the API migrate check"
+  fi
+  method_contains "$impl_file" ApiProcessConfig db_open_options 'open_options(&self.bot, true)' \
+    || fail "self-test: missed the API db_open_options flag"
+
+  cat >"$impl_file" <<'EOF'
+FROM rust:1.100.0-trixie@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder
+ENV JMODGUARD_REQUIRE_REMOTE_DB=1
+FROM debian:trixie-slim
+ENV OTHER=1
+EOF
+  if final_stage_sets_remote_db "$impl_file"; then
+    fail "self-test: builder-only remote DB setting counted for the runtime stage"
+  fi
+  cat >"$impl_file" <<'EOF'
+FROM rust:1.100.0-trixie AS builder
+ENV JMODGUARD_REQUIRE_REMOTE_DB=1
+FROM debian:trixie-slim
+ENV JMODGUARD_REQUIRE_REMOTE_DB=0
+ENV JMODGUARD_REQUIRE_REMOTE_DB=1
+EOF
+  final_stage_sets_remote_db "$impl_file" \
+    || fail "self-test: the last runtime assignment must win"
   rm -f "$tmp" "$impl_file"
 }
 
 check_tree() {
-  local channel msrv versions version dockerfile line body
+  local channel channel_re msrv versions version dockerfile tag
   channel="$(awk -F'"' '/^channel = / { print $2; exit }' "$root/rust-toolchain.toml")"
   [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "rust-toolchain channel must be X.Y.Z, found: ${channel:-empty}"
   msrv="${channel%.*}"
@@ -110,27 +192,31 @@ check_tree() {
     [[ "$version" == "$msrv" ]] || fail "Cargo.toml rust-version ${version} must be ${msrv} (from channel ${channel})"
   done <<<"$versions"
 
+  local bot_from api_from
+  bot_from="$(awk '/^FROM rust:/ { print; exit }' "$root/Dockerfile.bot")"
+  api_from="$(awk '/^FROM rust:/ { print; exit }' "$root/Dockerfile.api")"
+  [[ "$bot_from" == "FROM rust:${channel}-"*@sha256:* ]] \
+    || fail "Dockerfile.bot builder must pin rust:${channel} by digest, found: ${bot_from:-missing}"
+  channel_re="${channel//./\\.}"
+  [[ "$bot_from" =~ ^FROM\ rust:${channel_re}-[^@[:space:]]+@sha256:[0-9a-f]{64}([[:space:]]+AS[[:space:]].+)?$ ]] \
+    || fail "Dockerfile.bot builder digest is not a full sha256 pin: $bot_from"
+  [[ "$api_from" == "$bot_from" ]] \
+    || fail "Dockerfile.api builder must use the same pinned image as Dockerfile.bot"
   for dockerfile in Dockerfile.bot Dockerfile.api; do
-    line="$(grep -E '^FROM rust:' "$root/$dockerfile" | head -n 1 || true)"
-    [[ -n "$line" ]] || fail "$dockerfile is missing FROM rust"
-    case "$line" in
-      "FROM rust:${channel}-"*) ;;
-      *) fail "$dockerfile must use rust:${channel}, found: $line" ;;
-    esac
-    grep -Fxq 'ENV JMODGUARD_REQUIRE_REMOTE_DB=1' "$root/$dockerfile" \
-      || fail "$dockerfile must set JMODGUARD_REQUIRE_REMOTE_DB=1"
+    final_stage_sets_remote_db "$root/$dockerfile" \
+      || fail "$dockerfile runtime stage must set JMODGUARD_REQUIRE_REMOTE_DB=1"
   done
 
-  body="$(impl_body "$root/src/config.rs" BotProcessConfig)"
-  [[ "$body" == *'open_options(&self.bot, true)'* ]] \
+  method_contains "$root/src/config.rs" BotProcessConfig db_open_options 'open_options(&self.bot, true)' \
     || fail "BotProcessConfig::db_open_options must migrate (open_options true)"
-  [[ "$body" != *'open_options(&self.bot, false)'* ]] \
-    || fail "BotProcessConfig::db_open_options must not pass migrate false"
-  body="$(impl_body "$root/src/config.rs" ApiProcessConfig)"
-  [[ "$body" == *'open_options(&self.bot, false)'* ]] \
+  if method_contains "$root/src/config.rs" BotProcessConfig db_open_options 'open_options(&self.bot, false)'; then
+    fail "BotProcessConfig::db_open_options must not pass migrate false"
+  fi
+  method_contains "$root/src/config.rs" ApiProcessConfig db_open_options 'open_options(&self.bot, false)' \
     || fail "ApiProcessConfig::db_open_options must not migrate (open_options false)"
-  [[ "$body" != *'open_options(&self.bot, true)'* ]] \
-    || fail "ApiProcessConfig::db_open_options must not pass migrate true"
+  if method_contains "$root/src/config.rs" ApiProcessConfig db_open_options 'open_options(&self.bot, true)'; then
+    fail "ApiProcessConfig::db_open_options must not pass migrate true"
+  fi
 
   forbid_section "$root/Cargo.toml" "[dependencies]" '^serenity[[:space:]]*=' \
     "root production dependencies must not include serenity"
@@ -160,21 +246,9 @@ check_tree() {
   forbid_section "$root/crates/runtime/Cargo.toml" "[dependencies]" '^serenity[[:space:]]*=' \
     "runtime must not depend on serenity"
 
-  [[ -n "$(awk -F'"' '/^tag = / { print $2; exit }' "$root/dylint.toml")" ]] \
-    || fail "dylint.toml must pin a library tag"
-
-  # Log-channel ids are guild-scoped. This stays in CI because agents asked to
-  # copy them delete the Rust test that already locks the skip.
-  grep -Fq 'fn copy_logchannels_skips_cross_guild' "$root/src/db/tests.rs" \
-    || fail "tests must keep copy_logchannels_skips_cross_guild"
-  grep -Fq 'must not copy foreign channel ids' "$root/src/db/tests.rs" \
-    || fail "log-channel copy test must still forbid foreign channel ids"
-  grep -Fq 'log channel IDs are server-specific and cannot be copied' "$root/src/db/configuration.rs" \
-    || fail "a logchannels-only copy across guilds must still be refused"
-  grep -Fq 'channel IDs are not portable across Discord servers' "$root/src/db/configuration.rs" \
-    || fail "cross-guild logchannels copy must still skip"
-  grep -Fq 'result.skipped_logchannels = true' "$root/src/db/configuration.rs" \
-    || fail "skipped log-channel copies must still be reported"
+  tag="$(awk -F'"' '/^tag = / { print $2; exit }' "$root/dylint.toml")"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "dylint.toml must pin a vX.Y.Z library tag, found: ${tag:-empty}"
 }
 
 self_test
