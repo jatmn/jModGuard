@@ -18,6 +18,7 @@ pub mod evidence_transfer;
 pub mod launcher_child;
 pub mod launcher_link;
 pub mod read_link;
+pub use jmodguard_runtime::arm_shutdown_listener;
 pub use jmodguard_runtime::cgroup;
 pub use jmodguard_runtime::health;
 pub use jmodguard_runtime::log_shutdown_finished;

@@ -113,12 +113,30 @@ fn shutdown_latch() -> &'static ShutdownLatch {
     LATCH.get_or_init(ShutdownLatch::new)
 }
 
-fn arm_shutdown_listener() {
+/// Starts the shared listener on the current Tokio runtime. On Unix, register
+/// SIGTERM before returning so it can arrive before the listener task runs.
+pub fn arm_shutdown_listener() {
     static ARMED: std::sync::Once = std::sync::Once::new();
     ARMED.call_once(|| {
         let latch = shutdown_latch();
+        #[cfg(unix)]
+        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
         tokio::spawn(async move {
-            wait_for_os_shutdown().await;
+            #[cfg(unix)]
+            match sigterm {
+                Ok(mut sigterm) => tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = wait_for_ctrl_c() => {}
+                },
+                Err(error) => {
+                    tracing::error!(
+                        "failed to install SIGTERM handler: {error}; waiting for Ctrl+C"
+                    );
+                    wait_for_ctrl_c().await;
+                }
+            }
+            #[cfg(not(unix))]
+            wait_for_ctrl_c().await;
             tracing::info!("stop signal arrived ({})", shutdown_context());
             if let Ok(mut slot) = SIGNAL_AT.lock() {
                 *slot = Some(Instant::now());
@@ -128,34 +146,8 @@ fn arm_shutdown_listener() {
     });
 }
 
-async fn wait_for_os_shutdown() {
-    let ctrl_c = tokio::signal::ctrl_c();
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(error) => {
-                    tracing::error!(
-                        "failed to install SIGTERM handler: {error}; waiting for Ctrl+C"
-                    );
-                    if let Err(error) = ctrl_c.await {
-                        tracing::error!("ctrl_c handler failed: {error}");
-                    }
-                    return;
-                }
-            };
-        tokio::select! {
-            result = ctrl_c => {
-                if let Err(error) = result {
-                    tracing::error!("ctrl_c handler failed: {error}");
-                }
-            }
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    if let Err(error) = ctrl_c.await {
+async fn wait_for_ctrl_c() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::error!("ctrl_c handler failed: {error}");
     }
 }
@@ -163,7 +155,7 @@ async fn wait_for_os_shutdown() {
 /// Completes when the process should stop (Ctrl+C or SIGTERM).
 ///
 /// Magic Containers sends SIGTERM on restart/redeploy. The first waiter
-/// arms the OS handler; later waiters share the same latch so a signal
+/// arms the OS handler if needed; later waiters share the same latch so a signal
 /// during remote database retry still stops the Discord gateway and API
 /// listener after that work unwinds.
 pub async fn shutdown_signal() {
