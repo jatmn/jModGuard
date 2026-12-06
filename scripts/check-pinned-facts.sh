@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Executable stand-in for agent-doc claims that are facts about this tree:
-# the Rust pin, which process migrates, and production dependency edges.
+# the Rust pin, the runtime image, and production dependency edges.
+# Which process migrates is asserted by process_options_fix_migration_role_and_keep_shared_settings.
 # Operator manuals are not the source of these facts.
 set -euo pipefail
 
@@ -48,57 +49,6 @@ forbid_section() {
   if section_matches "$file" "$section" "$pattern"; then
     fail "$message"
   fi
-}
-
-impl_body() {
-  local file="$1"
-  local name="$2"
-  awk -v name="$name" '
-    $0 ~ "^impl " name " " { grab = 1 }
-    grab && seen && /^impl / { exit }
-    grab { print; seen = 1 }
-  ' "$file"
-}
-
-# Only the named method counts. A sibling in the same impl that still has the
-# old call must not make a rewritten db_open_options look correct.
-method_contains() {
-  local file="$1"
-  local impl="$2"
-  local method="$3"
-  local needle="$4"
-  local impl_text method_text
-  impl_text="$(impl_body "$file" "$impl")"
-  [[ -n "$impl_text" ]] || return 1
-  method_text="$(printf '%s\n' "$impl_text" | awk -v method="$method" '
-    function stripped(line,    text) {
-      text = line
-      gsub(/"[^"\\]*(\\.[^"\\]*)*"/, "", text)
-      return text
-    }
-    function delta(line,    text, i, c, n) {
-      text = stripped(line)
-      n = 0
-      for (i = 1; i <= length(text); i++) {
-        c = substr(text, i, 1)
-        if (c == "{") n++
-        else if (c == "}") n--
-      }
-      return n
-    }
-    function opens(line,    text) {
-      text = stripped(line)
-      return gsub(/\{/, "{", text)
-    }
-    $0 ~ "^[[:space:]]*(pub(\\([^)]*\\))?[[:space:]]+)?fn " method "\\(" { grab = 1 }
-    grab {
-      print
-      depth += delta($0)
-      if (opens($0) > 0) opened = 1
-      if (opened && depth <= 0) exit
-    }
-  ')"
-  [[ "$method_text" == *"$needle"* ]]
 }
 
 final_stage() {
@@ -153,47 +103,6 @@ EOF
 
   impl_file="$(mktemp)"
   cat >"$impl_file" <<'EOF'
-impl BotProcessConfig {
-    pub fn note(&self) {
-        self.db.open_options(&self.bot, true)
-    }
-    pub fn db_open_options(&self) -> DbOpenOptions {
-        self.db.open_options(&self.bot, false)
-    }
-}
-impl ApiProcessConfig {
-    pub fn note(&self) {
-        self.db.open_options(&self.bot, false)
-    }
-    pub fn db_open_options(&self) -> DbOpenOptions {
-        self.db.open_options(&self.bot, true)
-    }
-}
-EOF
-  if method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, true)'; then
-    fail "self-test: a sibling method satisfied the bot migrate check"
-  fi
-  method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, false)' \
-    || fail "self-test: missed the bot db_open_options flag"
-  if method_contains "$impl_file" ApiProcessConfig db_open_options 'open_options(&self.bot, false)'; then
-    fail "self-test: a sibling method satisfied the API migrate check"
-  fi
-  method_contains "$impl_file" ApiProcessConfig db_open_options 'open_options(&self.bot, true)' \
-    || fail "self-test: missed the API db_open_options flag"
-  cat >"$impl_file" <<'EOF'
-impl BotProcessConfig {
-    pub fn db_open_options(&self) -> DbOpenOptions {
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!("opening {db}");
-        }
-        self.db.open_options(&self.bot, true)
-    }
-}
-EOF
-  method_contains "$impl_file" BotProcessConfig db_open_options 'open_options(&self.bot, true)' \
-    || fail "self-test: a nested block hid the migrate call"
-
-  cat >"$impl_file" <<'EOF'
 FROM rust:1.100.0-trixie@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS builder
 ENV JMODGUARD_REQUIRE_REMOTE_DB=1
 FROM debian:trixie-slim
@@ -241,17 +150,6 @@ check_tree() {
     final_stage_sets_remote_db "$root/$dockerfile" \
       || fail "$dockerfile runtime stage must set JMODGUARD_REQUIRE_REMOTE_DB=1"
   done
-
-  method_contains "$root/src/config.rs" BotProcessConfig db_open_options 'open_options(&self.bot, true)' \
-    || fail "BotProcessConfig::db_open_options must migrate (open_options true)"
-  if method_contains "$root/src/config.rs" BotProcessConfig db_open_options 'open_options(&self.bot, false)'; then
-    fail "BotProcessConfig::db_open_options must not pass migrate false"
-  fi
-  method_contains "$root/src/config.rs" ApiProcessConfig db_open_options 'open_options(&self.bot, false)' \
-    || fail "ApiProcessConfig::db_open_options must not migrate (open_options false)"
-  if method_contains "$root/src/config.rs" ApiProcessConfig db_open_options 'open_options(&self.bot, true)'; then
-    fail "ApiProcessConfig::db_open_options must not pass migrate true"
-  fi
 
   forbid_section "$root/Cargo.toml" "[dependencies]" '^serenity[[:space:]]*=' \
     "root production dependencies must not include serenity"
