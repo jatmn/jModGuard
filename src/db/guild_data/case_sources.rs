@@ -74,16 +74,7 @@ impl GuildDataStore {
     ) -> Result<Option<CaseSourceMatch>> {
         self.check_target(&scope.placement)?;
         let key = source.key()?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let result = source_match(&tx, &scope, &key)?;
-                tx.finish_read()?;
-                Ok(result)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| source_match(tx, scope, &key)).await
     }
 
     /// Bind a proven counterpart to an existing case using an already-bound anchor.

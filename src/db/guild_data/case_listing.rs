@@ -1,6 +1,5 @@
 //! Indexed keyset queries for the live moderation case list.
 use super::cases::{CASE_SUMMARY_SQL, parse_case_summary};
-use super::tenant_logs::verify_scope;
 use super::*;
 use crate::db_compat::{Value, params_from_iter};
 use serde::Deserialize;
@@ -31,8 +30,8 @@ impl CaseSort {
     fn accepts(self, position: &CaseListPosition) -> bool {
         use CaseSortValue::{Number, Text};
         match (self, &position.value) {
-            (Self::Date | Self::Subject, Number(value)) => *value > 0,
-            (Self::Actor, Number(value)) => *value >= 0,
+            (Self::Date, Number(value)) => *value > 0,
+            (Self::Subject | Self::Actor, Number(value)) => *value >= 0,
             (Self::Case, Text(value)) => value == position.case_id.as_str(),
             (Self::Action, Text(value)) => {
                 serde_json::from_value::<CaseAction>(serde_json::Value::String(value.clone()))
@@ -118,6 +117,11 @@ impl CaseListQuery {
         limits: CaseLimits,
     ) -> Result<(String, Vec<Value>)> {
         let (column, index) = self.sort.column_and_index();
+        let index = if self.sort == CaseSort::Date && self.filter.subject_id.is_some() {
+            "guild_cases_subject_date"
+        } else {
+            index
+        };
         let (direction, cmp) = if self.descending {
             ("DESC", "<")
         } else {
@@ -215,54 +219,47 @@ impl GuildDataStore {
             .then(|| query.count_statement(&scope))
             .transpose()?;
         let (sql, params) = query.statement(&scope, count, limits)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let total = count_statement
-                    .map(|(sql, params)| {
-                        tx.query_row(&sql, params_from_iter(params), |row| Ok(row.get(0)?))
-                    })
-                    .transpose()?;
-                let mut stmt = tx.prepare(&sql)?;
-                let mut rows = stmt
-                    .query_map(params_from_iter(params), |row| {
-                        Ok((
-                            row.get::<String>(0)?,
-                            row.get::<Option<String>>(1)?,
-                            row.get_value(2)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>>>()?;
-                let has_next = rows.len() > count as usize;
-                if has_next {
-                    rows.pop();
-                }
-                let next = rows
-                    .last()
-                    .filter(|_| has_next)
-                    .map(|(id, _, key)| {
-                        Ok::<_, anyhow::Error>(CaseListPosition {
-                            value: CaseSortValue::try_from(key.clone())?,
-                            case_id: CaseId::try_from(id.clone())?,
-                        })
-                    })
-                    .transpose()?;
-                let entries = rows
-                    .into_iter()
-                    .map(|(id, payload, _)| {
-                        Ok((CaseId::try_from(id)?, parse_case_summary(payload)?))
-                    })
-                    .collect::<Result<_>>()?;
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(CaseListPage {
-                    entries,
-                    next,
-                    total,
+        read_active_scope!(self, scope, move |tx, _| {
+            let total = count_statement
+                .map(|(sql, params)| {
+                    tx.query_row(&sql, params_from_iter(params), |row| Ok(row.get(0)?))
                 })
+                .transpose()?;
+            let mut stmt = tx.prepare_read_template(&sql)?;
+            let mut rows = stmt
+                .query_map(params_from_iter(params), |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        row.get::<Option<String>>(1)?,
+                        row.get_value(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>>>()?;
+            let has_next = rows.len() > count as usize;
+            if has_next {
+                rows.pop();
+            }
+            let next = rows
+                .last()
+                .filter(|_| has_next)
+                .map(|(id, _, key)| {
+                    Ok::<_, anyhow::Error>(CaseListPosition {
+                        value: CaseSortValue::try_from(key.clone())?,
+                        case_id: CaseId::try_from(id.clone())?,
+                    })
+                })
+                .transpose()?;
+            let entries = rows
+                .into_iter()
+                .map(|(id, payload, _)| Ok((CaseId::try_from(id)?, parse_case_summary(payload)?)))
+                .collect::<Result<_>>()?;
+
+            Ok(CaseListPage {
+                entries,
+                next,
+                total,
             })
-            .await
+        })
+        .await
     }
 }

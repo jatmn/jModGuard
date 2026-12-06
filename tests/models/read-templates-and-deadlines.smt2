@@ -1,0 +1,45 @@
+; A cache entry is the complete SQL byte string. read models the (deterministic)
+; acceptance predicate of require_read_sql. This is a proof of reuse, independent
+; of whether the SQL parser implements the intended SQLite grammar.
+(set-logic ALL)
+(declare-fun read (String) Bool)
+(declare-const old (Array Int String))
+(declare-const n Int)
+(declare-const incoming String)
+(declare-const i Int)
+(define-fun cap () Int 16)
+(assert (and (<= 0 n) (<= n cap)))
+(assert (forall ((j Int)) (=> (and (<= 0 j) (< j n)) (read (select old j)))))
+; A hit has a concrete index in the queue and compares its entire string.
+(push)
+(assert (and (<= 0 i) (< i n) (= incoming (select old i)) (not (read incoming))))
+(check-sat)
+(pop)
+; A miss only inserts after successful validation, removing the oldest at capacity.
+(push)
+(assert (read incoming))
+(define-fun count2 () Int (ite (= n cap) cap (+ n 1)))
+(define-fun slot ((k Int)) String
+  (ite (= k (- count2 1)) incoming (select old (ite (= n cap) (+ 1 k) k))))
+(assert (or (> count2 cap) (and (<= 0 i) (< i count2) (not (read (slot i))))))
+(check-sat)
+(pop)
+; Splitting a fixed database time budget across read, promotion and checkout
+; cannot create additional time when all phases keep the original deadline.
+(declare-const start Int)
+(declare-const budget Int)
+(declare-const spent Int)
+(declare-const elapsed Int)
+(assert (and (> budget 0) (>= spent 0) (>= elapsed 0)))
+(push)
+(assert (distinct (< (+ start spent elapsed) (+ start budget)) (< elapsed (- budget spent))))
+(check-sat)
+(pop)
+; Counterexample to resetting the budget at promotion, with no wall-clock jitter.
+(push)
+(assert (< spent budget))
+(assert (< elapsed budget))
+(assert (>= (+ spent elapsed) budget))
+(check-sat)
+(get-value (budget spent elapsed))
+(pop)

@@ -693,6 +693,41 @@ impl HranaFixture {
             .collect()
     }
 
+    pub(in crate::db) async fn assert_checkout_deadline<T: std::fmt::Debug>(
+        &self,
+        db: &Db,
+        limit: Duration,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) {
+        let clock = install_clock(db);
+        let _held = Arc::clone(&db.permits).try_acquire_many_owned(2).unwrap();
+        tokio::pin!(operation);
+        // Poll at admission, just before expiry, and exactly at the original
+        // deadline. The pool's independent timeout stays paused throughout.
+        for elapsed in [Duration::ZERO, limit - Duration::from_millis(1)] {
+            clock.advance(elapsed);
+            tokio::select! {
+                biased;
+                result = &mut operation => panic!("checkout returned early: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        clock.advance(Duration::from_millis(1));
+        let error = tokio::select! {
+            biased;
+            result = &mut operation => result.expect_err("checkout succeeded at expiry"),
+            () = std::future::ready(()) => panic!("checkout still waiting at its deadline"),
+        };
+        assert_eq!(
+            local_database_timeout_operation(&error),
+            Some(WAIT_FOR_CONNECTION),
+            "{error:#}"
+        );
+        assert_eq!(db.connections.outage.failure_count(), 0);
+        assert!(self.take_statements().is_empty(), "checkout started SQL");
+        assert_eq!(db.permits.available_permits(), 0);
+    }
+
     pub(in crate::db) fn take_statements(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().statements)
     }
@@ -1614,46 +1649,13 @@ async fn assert_advised_fallback_checkout_timeout(
 #[tokio::test(start_paused = true)]
 async fn advised_claim_promote_permit_wait_uses_the_captured_write_deadline() {
     let fixture = HranaFixture::start().await;
-    let write_limit = Duration::from_millis(100);
-    let remote = fixture.db_with_operation_timeout(write_limit);
-    let clock = install_clock(&remote);
-    let _held = Arc::clone(&remote.permits)
-        .try_acquire_many_owned(2)
-        .unwrap();
-    let claim = claim_advised_bot_action(&remote, 100);
-    tokio::pin!(claim);
-
-    // Poll with both permits held so the claim captures its deadline and queues.
-    tokio::select! {
-        biased;
-        result = &mut claim => panic!("claim returned before checkout queued: {result:?}"),
-        () = std::future::ready(()) => {}
+    for millis in [2, 100, 251] {
+        let write_limit = Duration::from_millis(millis);
+        let remote = fixture.db_with_operation_timeout(write_limit);
+        fixture
+            .assert_checkout_deadline(&remote, write_limit, claim_advised_bot_action(&remote, 100))
+            .await;
     }
-    // Advance only the write clock. The separate pool timeout stays paused.
-    clock.advance(write_limit - Duration::from_millis(1));
-    tokio::select! {
-        biased;
-        result = &mut claim => panic!("checkout returned before the write deadline: {result:?}"),
-        () = std::future::ready(()) => {}
-    }
-    clock.advance(Duration::from_millis(1));
-    let error = tokio::select! {
-        biased;
-        result = &mut claim => result.expect_err("promotion claimed work at the deadline"),
-        () = std::future::ready(()) => panic!("promotion still waiting at the captured write deadline"),
-    };
-
-    assert_eq!(
-        local_database_timeout_operation(&error),
-        Some(WAIT_FOR_CONNECTION),
-        "{error:#}"
-    );
-    assert_eq!(remote.connections.outage.failure_count(), 0);
-    assert!(
-        fixture.take_statements().is_empty(),
-        "promotion started SQL"
-    );
-    assert_eq!(remote.permits.available_permits(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1829,11 +1831,20 @@ async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_claim_busy_fallback_times_out_at_original_deadline() {
+    for spent in [
+        Duration::from_millis(1),
+        Duration::from_secs(3),
+        Duration::from_secs(4),
+    ] {
+        check_busy_fallback_deadline(spent).await;
+    }
+}
+
+async fn check_busy_fallback_deadline(spent: Duration) {
     let path = super::tmp_db_path("remote_action_claim_fallback_deadline");
     let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
     invalidate_advised_claim_snapshot(&fixture, &path, &action.id);
     let clock = install_clock(&remote);
-    let spent = Duration::from_secs(3);
     let write_limit = remote.connections.runtime.operation_limit().unwrap();
     let due_clock = Arc::clone(&clock);
     *remote.after_advised_due_read.lock().unwrap() = Some(Box::new(move || {
@@ -2158,8 +2169,10 @@ async fn advised_claim_promotes_after_the_interactive_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advised_claim_aborts_promotion_after_the_write_deadline() {
-    advised_claim_after_due_read(Duration::from_millis(5500), false).await;
+async fn advised_claim_promotion_changes_outcome_at_the_original_write_deadline() {
+    for millis in [4999, 5000, 5001, 5500] {
+        advised_claim_after_due_read(Duration::from_millis(millis), millis < 5000).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -33,10 +33,6 @@ where
         fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
             v.trim().parse().map_err(E::custom)
         }
-
-        fn visit_string<E: de::Error>(self, v: String) -> Result<u64, E> {
-            self.visit_str(&v)
-        }
     }
     deserializer.deserialize_any(U64Visitor)
 }
@@ -64,10 +60,6 @@ where
 
         fn visit_str<E: de::Error>(self, v: &str) -> Result<i64, E> {
             v.trim().parse().map_err(E::custom)
-        }
-
-        fn visit_string<E: de::Error>(self, v: String) -> Result<i64, E> {
-            self.visit_str(&v)
         }
     }
     deserializer.deserialize_any(I64Visitor)
@@ -139,10 +131,6 @@ where
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<i64>, E> {
             v.trim().parse().map(Some).map_err(E::custom)
         }
-
-        fn visit_string<E: de::Error>(self, v: String) -> Result<Option<i64>, E> {
-            self.visit_str(&v)
-        }
     }
     deserializer.deserialize_any(OptVisitor)
 }
@@ -190,10 +178,6 @@ where
             }
             t.parse().map(Some).map_err(E::custom)
         }
-
-        fn visit_string<E: de::Error>(self, v: String) -> Result<Option<u64>, E> {
-            self.visit_str(&v)
-        }
     }
     deserializer.deserialize_any(OptVisitor)
 }
@@ -213,7 +197,7 @@ where
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u64>, A::Error> {
             let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-            while let Some(v) = seq.next_element::<SnowflakeU64>()? {
+            while let Some(v) = seq.next_element::<Snowflake>()? {
                 out.push(v.0);
             }
             Ok(out)
@@ -232,16 +216,6 @@ where
         seq.serialize_element(&id.to_string())?;
     }
     seq.end()
-}
-
-/// Newtype used only inside `de_u64_vec`.
-#[derive(Debug)]
-struct SnowflakeU64(u64);
-
-impl<'de> Deserialize<'de> for SnowflakeU64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(de_u64(deserializer)?))
-    }
 }
 
 /// Transparent u64 that serializes as a string and deserializes from string|int.
@@ -281,31 +255,24 @@ pub const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 /// `JSON.parse` without corrupting Discord snowflakes (`channel_id`,
 /// `message_id`, …). Values already strings / small numbers are unchanged.
 pub fn stringify_js_unsafe_integers(value: &serde_json::Value) -> serde_json::Value {
-    use serde_json::{Map, Value};
+    let mut result = value.clone();
+    stringify_in_place(&mut result);
+    result
+}
+
+fn stringify_in_place(value: &mut serde_json::Value) {
+    use serde_json::Value;
     match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), stringify_js_unsafe_integers(v));
-            }
-            Value::Object(out)
+        Value::Object(map) => map.values_mut().for_each(stringify_in_place),
+        Value::Array(items) => items.iter_mut().for_each(stringify_in_place),
+        Value::Number(n)
+            if n.as_u64().is_some_and(|v| v > JS_MAX_SAFE_INTEGER)
+                || n.as_i64()
+                    .is_some_and(|v| v.unsigned_abs() > JS_MAX_SAFE_INTEGER) =>
+        {
+            *value = Value::String(n.to_string());
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(stringify_js_unsafe_integers).collect()),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                if u > JS_MAX_SAFE_INTEGER {
-                    return Value::String(u.to_string());
-                }
-            } else if let Some(i) = n.as_i64() {
-                let abs = i.unsigned_abs();
-                if abs > JS_MAX_SAFE_INTEGER {
-                    return Value::String(i.to_string());
-                }
-            }
-            // Preserve exact representation for safe integers / floats.
-            Value::Number(n.clone())
-        }
-        other => other.clone(),
+        _ => {}
     }
 }
 
@@ -313,7 +280,10 @@ pub fn stringify_js_unsafe_integers(value: &serde_json::Value) -> serde_json::Va
 /// WebUI wire. Non-JSON blobs are returned unchanged.
 pub fn wire_safe_event_data_json(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(v) => stringify_js_unsafe_integers(&v).to_string(),
+        Ok(mut value) => {
+            stringify_in_place(&mut value);
+            value.to_string()
+        }
         Err(_) => raw.to_string(),
     }
 }
@@ -403,6 +373,35 @@ mod tests {
         assert_eq!(n.user, Some(99));
     }
 
+    #[test]
+    fn wire_event_integers_preserve_the_exact_value_at_every_bit_boundary() {
+        // Both sides of every power of two, including the JS precision boundary
+        // and the extremes of serde_json's integer domain.
+        for bit in 0..=64 {
+            for offset in -1..=1 {
+                for sign in [-1, 1] {
+                    let n = sign * ((1_i128 << bit) + offset);
+                    if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n) {
+                        continue;
+                    }
+                    let raw = format!(r#"{{"rows":[{n},"{n}",null,true,1.5]}}"#);
+                    let wire = wire_safe_event_data_json(&raw);
+                    let parsed: serde_json::Value = serde_json::from_str(&wire).unwrap();
+                    let exact = if n.abs() < (1_i128 << 53) {
+                        serde_json::from_str(&n.to_string()).unwrap()
+                    } else {
+                        json!(n.to_string())
+                    };
+                    assert_eq!(
+                        parsed,
+                        json!({"rows": [exact, n.to_string(), null, true, 1.5]})
+                    );
+                    assert_eq!(wire_safe_event_data_json(&wire), wire);
+                }
+            }
+        }
+        assert_eq!(wire_safe_event_data_json("legacy text"), "legacy text");
+    }
     #[test]
     fn stringify_js_unsafe_integers_rewrites_snowflakes_only() {
         let v = json!({

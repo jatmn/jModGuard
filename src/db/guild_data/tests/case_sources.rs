@@ -39,8 +39,7 @@ fn found(id: &CaseId, removed: bool) -> CaseSourceMatch {
 #[tokio::test]
 async fn sources_resolve_both_orders_without_replacing_original_facts() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     for (original, counterpart) in [(app(), audit(10)), (audit(20), app())] {
         let id = record(&store, &a, original.clone()).await;
@@ -97,8 +96,7 @@ async fn sources_resolve_both_orders_without_replacing_original_facts() {
 #[tokio::test]
 async fn concurrent_links_conflicts_and_retries_do_not_rewrite_or_add_receipts() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let original = app();
     let id = record(&store, &a, original.clone()).await;
@@ -170,8 +168,7 @@ async fn concurrent_links_conflicts_and_retries_do_not_rewrite_or_add_receipts()
 #[tokio::test]
 async fn late_link_and_removal_race_preserve_replay_suppression_without_content() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     for entry in [1, 2] {
         let original = app();
@@ -247,8 +244,7 @@ async fn late_link_and_removal_race_preserve_replay_suppression_without_content(
 #[tokio::test]
 async fn competing_record_or_link_never_steals_source_or_merges_cases() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let original = app();
     let id = record(&store, &a, original.clone()).await;
@@ -287,8 +283,7 @@ async fn competing_record_or_link_never_steals_source_or_merges_cases() {
 #[tokio::test]
 async fn source_cleanup_is_atomic_owned_and_refuses_closed_or_wrong_scopes() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let original = app();
@@ -416,8 +411,7 @@ async fn source_cleanup_is_atomic_owned_and_refuses_closed_or_wrong_scopes() {
 #[tokio::test]
 async fn raw_sql_guards_protect_sources_and_rollback_parent_insert() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let id = record(&store, &a, audit(1)).await;
     let original = app();

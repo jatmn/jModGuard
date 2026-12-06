@@ -223,16 +223,23 @@ grep -Fq 'docker "$@" || publish_fail "docker failed: $*"' "$root/scripts/publis
   sleep() { printf 'sleep %s\n' "$1" >>"$push_trace"; }
 
   build_fails=0
-  push_failures=1
-  run_docker "${push[@]}" 2>"$TEST_SIGNING_DIR/push-output"
-  assert_eq "$(<"$push_trace")" $'build\npush\nsleep 5\npush'
-  assert_eq "$(<"$push_metadata")" complete
-  grep -Fxq "$push_error" "$TEST_SIGNING_DIR/push-output" || fail 'failed attempt must retain its registry diagnostic'
-
-  push_failures=3
-  : >"$push_trace"
-  if (run_docker "${push[@]}") >/dev/null 2>&1; then fail 'persistent registry errors must fail'; fi
-  assert_eq "$(<"$push_trace")" $'build\npush\nsleep 5\npush\nsleep 10\npush'
+  expected_traces=($'build\npush' $'build\npush\nsleep 5\npush' $'build\npush\nsleep 5\npush\nsleep 10\npush')
+  for push_failures in 0 1 2 3 4; do
+    : >"$push_trace"
+    status=0
+    (run_docker "${push[@]}") 2>"$TEST_SIGNING_DIR/push-output" || status=$?
+    if (( push_failures < 3 )); then
+      assert_eq "$status" 0
+      assert_eq "$(<"$push_metadata")" complete
+    else
+      [[ "$status" != 0 ]] || fail 'persistent registry errors must fail'
+    fi
+    expected_index=$((push_failures < 2 ? push_failures : 2))
+    assert_eq "$(<"$push_trace")" "${expected_traces[expected_index]}"
+    if (( push_failures > 0 )); then
+      grep -Fxq "$push_error" "$TEST_SIGNING_DIR/push-output" || fail 'failed attempt must retain its registry diagnostic'
+    fi
+  done
 
   build_fails=1
   push_failures=0
@@ -421,7 +428,7 @@ grep_array webui_cache_args -q ':buildcache' \
   && fail 'webui must not use :buildcache'
 
 # Migration origins are distinct from exact application runtime ranges.
-for field in update-control=3 upgrade-min-core=23 upgrade-min-guild=17 guild-schema=25; do
+for field in update-control=3 upgrade-min-core=23 upgrade-min-guild=17 guild-schema=26; do
   contains_arg "io.jmodguard.${field}" "${schema_args[@]}" || fail "missing coordinated metadata ${field}"
 done
 

@@ -5426,12 +5426,18 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
 
     #[test]
     fn deadline_millis_clamps_to_i64() {
-        assert_eq!(member_sync_deadline_ms(10, Duration::MAX), i64::MAX);
-        assert_eq!(member_sync_deadline_ms(10, Duration::from_millis(5)), 15);
-        assert_eq!(
-            member_sync_deadline_ms(i64::MAX, Duration::from_millis(1)),
-            i64::MAX
-        );
+        let max = i64::MAX;
+        for now in [0, 10, max / 2, max - 1, max] {
+            let room = (max - now) as u64;
+            for millis in [0, 1, 5, room.saturating_sub(1), room, room + 1, u64::MAX] {
+                for nanos in [0, 999_999] {
+                    let wait = Duration::from_millis(millis) + Duration::from_nanos(nanos);
+                    let expected = (u128::from(now as u64) + u128::from(millis)).min(max as u128);
+                    assert_eq!(member_sync_deadline_ms(now, wait) as u128, expected);
+                }
+            }
+            assert_eq!(member_sync_deadline_ms(now, Duration::MAX), max);
+        }
     }
 
     const TOKEN_A: &str = "synthetic_token_r4303412353";

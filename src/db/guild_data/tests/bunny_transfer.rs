@@ -5,8 +5,7 @@ use super::*;
 #[tokio::test]
 async fn bunny_attempts_are_single_use_scoped_and_guard_generic_settlement() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let case = CaseId::new();

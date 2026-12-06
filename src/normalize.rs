@@ -389,26 +389,21 @@ mod tests {
     }
 
     #[test]
-    fn ascii_normalize_matches_unicode_pipeline_for_all_ascii_bytes() {
-        let all_ascii: String = (0u8..128).map(char::from).collect();
-        for collapse in [false, true] {
-            let expected: String = {
-                let mut out = String::new();
-                let mut prev: Option<char> = None;
-                for c in all_ascii.nfd().flat_map(|c| c.to_lowercase()) {
-                    if is_zero_width(c) || is_combining_mark(c) {
-                        continue;
-                    }
-                    let c = leetspeak(c).unwrap_or(c);
-                    if collapse && prev == Some(c) {
-                        continue;
-                    }
-                    prev = Some(c);
-                    out.push(c);
+    fn ascii_normalize_matches_unicode_pipeline_for_every_adjacent_pair() {
+        for a in 0..=127u8 {
+            for b in 0..=127u8 {
+                let pair = [a, b];
+                let input = std::str::from_utf8(&pair).unwrap();
+                // The stripped prefix selects the general Unicode implementation.
+                let unicode = format!("\u{200b}{input}");
+                for collapse in [false, true] {
+                    assert_eq!(
+                        normalize_text(input, collapse),
+                        normalize_text(&unicode, collapse),
+                        "pair {pair:?}, collapse {collapse}"
+                    );
                 }
-                out
-            };
-            assert_eq!(normalize_text(&all_ascii, collapse), expected);
+            }
         }
     }
 

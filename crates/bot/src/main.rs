@@ -850,35 +850,40 @@ mod tests {
 
     #[test]
     fn planned_stop_needs_every_ready_shard_connected() {
-        use serenity::gateway::ConnectionStage::{Connected, Connecting, Resuming};
-        let runners = |stages: &[(u32, serenity::gateway::ConnectionStage)]| {
-            stages
-                .iter()
-                .copied()
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-        assert!(super::gateway_covered(&runners(&[(0, Connected)]), &[0]));
-        assert!(
-            !super::gateway_covered(&runners(&[(0, Connected)]), &[]),
-            "never reached Ready"
-        );
-        assert!(
-            !super::gateway_covered(&runners(&[]), &[0]),
-            "restarting shard has no runner"
-        );
-        assert!(!super::gateway_covered(&runners(&[(0, Resuming)]), &[0]));
-        assert!(!super::gateway_covered(
-            &runners(&[(0, Connected), (1, Connecting)]),
-            &[0, 1]
-        ));
-        assert!(
-            !super::gateway_covered(&runners(&[(1, Connected)]), &[0]),
-            "another shard's runner cannot stand in for a Ready shard"
-        );
-        assert!(super::gateway_covered(
-            &runners(&[(0, Connected), (1, Connecting)]),
-            &[0]
-        ));
+        use serenity::gateway::ConnectionStage::*;
+        let stages = [
+            None,
+            Some(Connected),
+            Some(Connecting),
+            Some(Disconnected),
+            Some(Handshake),
+            Some(Identifying),
+            Some(Resuming),
+        ];
+        for ready_mask in 0..8 {
+            let ready = (0..3)
+                .filter(|shard| ready_mask & (1 << shard) != 0)
+                .collect::<Vec<_>>();
+            for mut layout in 0..stages.len().pow(3) {
+                let mut runners = std::collections::HashMap::new();
+                let mut connected_mask = 0;
+                for shard in 0..3 {
+                    if let Some(stage) = stages[layout % stages.len()] {
+                        runners.insert(shard, stage);
+                        if stage == Connected {
+                            connected_mask |= 1 << shard;
+                        }
+                    }
+                    layout /= stages.len();
+                }
+                let expected = ready_mask != 0 && ready_mask & !connected_mask == 0;
+                assert_eq!(
+                    super::gateway_covered(&runners, &ready),
+                    expected,
+                    "ready {ready:?}, runners {runners:?}"
+                );
+            }
+        }
     }
 
     use super::*;

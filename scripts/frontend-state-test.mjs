@@ -765,10 +765,13 @@ test('the ban dialog finds current members by name and says when the search fail
   search = () => response({ members: [], next_cursor: null, total: null });
   await type('nobody');
   assert.equal(results(), 'No matching members.');
-  search = () => ({ ok: false, status: 503, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'Members request timed out. Please try again.' }) });
-  await type('jatm');
-  assert.equal(results(), "Couldn't search members: Members request timed out. Please try again. Paste their ID instead.");
-  assert.equal(dialog.querySelector('ul.picker-results [role="alert"]') !== null, true);
+  for (const status of [500, 502, 503, 504]) {
+    const message = `Members request failed (${status}). Please try again.`;
+    search = () => ({ ok: false, status, headers: { get: () => null }, text: async () => JSON.stringify({ error: message }) });
+    await type(`member ${status}`);
+    assert.equal(results(), `Couldn't search members: ${message} Paste their ID instead.`);
+    assert.ok(dialog.querySelector('ul.picker-results [role="alert"]'));
+  }
   search = () => { throw new TypeError('Failed to fetch'); };
   await type('offline');
   assert.equal(results(), "Couldn't search members: Failed to fetch. Paste their ID instead.");
@@ -1604,15 +1607,26 @@ test('analytics distinguishes missing daily data from observed zeros and single 
   assert.deepEqual([...panel.querySelectorAll('.an-panel .an-empty')].map((n) => n.textContent),
     ['No automod enforcement in this range.', 'No mod actions in this range.', 'No attributed mod actions in this range.']);
   assert.match(panel.querySelector('#an-heatmap-readout').textContent, /No enforcement actions in this range\./);
-  const single = harness(async () => response(analyticsSummary(30, { series: analyticsDays(1, () => ({ warns: 2, joins: 1 })) })));
-  single.app.state.config = ANALYTICS_CONFIG;
-  const one = single.app.tabAnalytics();
-  await settle();
-  const membership = one.querySelectorAll('svg[role="img"]')[1];
-  assert.equal(membership.querySelector('polyline'), null, 'one day draws a point, not a line');
-  assert.equal(membership.querySelectorAll('circle').length, 1);
-  assert.equal(one.querySelectorAll('svg[role="img"]')[0].querySelectorAll('.an-bar').length, 1);
-  assert.doesNotMatch(one.innerHTML, /NaN|Infinity|undefined/);
+  for (const days of [1, 2, 6, 7, 29, 30]) {
+    const h = harness(async () => response(analyticsSummary(30, {
+      series: analyticsDays(days, (i) => i % 2 === 0 ? { warns: 2, joins: 1 } : {}),
+    })));
+    h.app.state.config = ANALYTICS_CONFIG;
+    const trend = h.app.tabAnalytics();
+    await settle();
+    const [enforcement, membership] = trend.querySelectorAll('svg[role="img"]');
+    for (const chart of [enforcement, membership]) {
+      assert.equal(chart.querySelectorAll('.an-hit').length, days);
+    }
+    assert.equal(enforcement.querySelectorAll('.an-bar').length, Math.ceil(days / 2));
+    if (days === 1) {
+      assert.equal(membership.querySelector('polyline'), null);
+      assert.equal(membership.querySelectorAll('circle').length, 1);
+    } else {
+      assert.ok(membership.querySelector('polyline'));
+    }
+    assert.doesNotMatch(trend.innerHTML, /NaN|Infinity|undefined/);
+  }
 });
 
 test('analytics formats very large numbers compactly and keeps exact values in labels', () => {
@@ -6406,7 +6420,7 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
   { defaultFontSize: 24, heatmapOnly: true, widths: [360, 320, 390, 480, 1280] },
   { defaultFontSize: 32, widths: [1280, 320] },
   { defaultFontSize: 48, heatmapOnly: true, widths: [1280, 320] },
-  { defaultFontSize: 64, resourceOnly: true, widths: [308, 320, 418, 419] },
+  { defaultFontSize: 64, resourceOnly: true, widths: [308, 319, 320, 321, 417, 418, 419, 420] },
 ]) test(`${heatmapOnly ? 'heatmap cells and labels' : 'chart plots and labels'} fit with a ${defaultFontSize}px browser default font`, { timeout: 120000 }, async t => {
   if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
     assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
@@ -7329,6 +7343,20 @@ test('Markdown preview preserves main output for valid and malformed syntax', ()
   }
 });
 
+test('Markdown preview keeps nested emphasis and literal code in their original order', () => {
+  const parser = previewParser();
+  for (const [outer, inner, innerTag] of [['*', '**', 'strong'], ['_', '__', 'u']]) {
+    for (const word of ['one', 'two words', 'café', '東京']) {
+      for (const ticks of ['`', '``']) {
+        const code = ticks + outer + ticks;
+        const input = outer + 'a ' + inner + word + inner + ' ' + code + ' z' + outer;
+        const html = renderToStaticMarkup(React.createElement(React.Fragment, null, parser.plain(input)));
+        assert.equal(html, `<div><em>a <${innerTag}>${word}</${innerTag}> <code>${outer}</code> z</em></div>`, input);
+      }
+    }
+  }
+});
+
 test('Markdown preview preserves the complete long template on edit and save', async () => {
   let stored = '['.repeat(64000), saved;
   const config = () => ({enrollment_id: 'original', templates: [{event: 'automod', effective: stored}]});
@@ -7677,14 +7705,17 @@ test('unauthenticated log-channel mutation returns to login', async () => {
 
 test('rule badges separate status from heading and preserve distinct semantic variants', () => {
   const { app } = harness();
-  for (const [enabled, dry_run, variant] of [[true, false, 'rule-badge-on'], [true, true, 'rule-badge-dry'], [false, false, 'rule-badge-off']]) {
-    const card = app.ruleCard({ name: 'Mention spam', rule_id: 'mention_spam', global: {}, guild_override: {}, effective: { enabled, dry_run } });
-    assert.equal(textOf(findNode(card, n => n.localName === 'h3')), 'Mention spam');
-    const badge = findNode(card, n => String(n.className).split(/\s+/).includes(variant));
-    assert.ok(badge, variant);
-    assert.equal(badge.getAttribute('data-variant'), 'outline');
-    assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('scope-tag')));
-    assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('override-tag')));
+  for (const enabled of [false, true]) {
+    for (const dry_run of [false, true]) {
+      const variant = enabled ? (dry_run ? 'rule-badge-dry' : 'rule-badge-on') : 'rule-badge-off';
+      const card = app.ruleCard({ name: 'Mention spam', rule_id: 'mention_spam', global: {}, guild_override: {}, effective: { enabled, dry_run } });
+      assert.equal(textOf(findNode(card, n => n.localName === 'h3')), 'Mention spam');
+      const badge = findNode(card, n => String(n.className).split(/\s+/).includes(variant));
+      assert.ok(badge, variant);
+      assert.equal(badge.getAttribute('data-variant'), 'outline');
+      assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('scope-tag')));
+      assert.ok(findNode(card, n => String(n.className).split(/\s+/).includes('override-tag')));
+    }
   }
 });
 
@@ -9471,6 +9502,22 @@ test('No links or media reports removed channels and uses the saved disabled sta
   assert.equal(h.toast().textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
 });
 
+test('a request reference in an ordinary API error preserves the session', () => {
+  const h = harness();
+  const me = { id: "42", owner: true };
+  h.app.state.me = me;
+  const references = ['401', '(401)', 'req-401/ref', 'ref 401 retry'];
+  for (let at = 0; at <= 5; at++) {
+    references.push('abcde'.slice(0, at) + '401' + 'abcde'.slice(at));
+  }
+  for (const status of [400, 403, 404, 409, 429, 500, 503]) {
+    for (const reference of references) {
+      assert.equal(h.app.handleAuthLoss({ status, message: `Request ${reference} is unavailable` }), false, `${status}: ${reference}`);
+      assert.equal(h.app.state.me, me);
+    }
+  }
+});
+
 for (const failure of [
   { status: 401, error: 'authorization expired' },
   { status: 400, error: 'authorization expired', code: 'auth_lost' },
@@ -9505,11 +9552,11 @@ test('transient Discord errors leave Members polling and sign-in state unchanged
   h.app.state.config = { enrollment_id: 'member-enrollment' };
   h.app.tabMembers();
   await settle();
-  for (const status of [429, 503]) {
+  for (const status of [429, ...Array.from({ length: 100 }, (_, offset) => 500 + offset)]) {
     assert.equal(h.app.handleAuthLoss(Object.assign(new Error('temporary failure'), { status })), false);
+    assert.ok([...h.timers.values()].some(timer => timer.delay === 10000), String(status));
+    assert.ok(h.app.state.me, String(status));
   }
-  assert.ok([...h.timers.values()].some(timer => timer.delay === 10000));
-  assert.ok(h.app.state.me);
 });
 
 // Known-bad images: the list search (shown once it has items), then the add form's hash and note.
@@ -16929,13 +16976,26 @@ test('Bot Resources renders scoped CDN usage and includes its estimates in curre
 
 test('Bot Resources rounds combined memory up from bytes, including zero and block boundaries', async () => {
   const mib = 2 ** 20;
-  for (const [botBytes, apiBytes, blocks, capacity, headroom] of [
+  const cases = [
     [0, 0, 1, '64', '64'],
     [40 * mib, 24 * mib, 1, '64', '0'],
     [40 * mib, 24 * mib + 1, 2, '128', '63.99'],
     [50 * mib, 60 * mib, 2, '128', '18'],
     [1024 ** 4, 1, 16385, '1,048,640', '63.99'],
-  ]) {
+  ];
+  // On each side of an exact block, the displayed capacity depends only on
+  // the combined byte count, regardless of which process owns the last byte.
+  for (const boundary of [1, 2, 7, 16]) {
+    for (const delta of [-1, 0, 1]) {
+      const total = boundary * 64 * mib + delta;
+      const blocks = boundary + Number(delta > 0);
+      const headroom = delta < 0 ? '<0.01' : delta > 0 ? '63.99' : '0';
+      for (const bot of [0, Math.floor(total / 2), total]) {
+        cases.push([bot, total - bot, blocks, (blocks * 64).toLocaleString('en-US'), headroom]);
+      }
+    }
+  }
+  for (const [botBytes, apiBytes, blocks, capacity, headroom] of cases) {
     const snapshot = resourceSnapshot({
       bot: { current: resourceCurrent({ memory: { program_bytes: botBytes } }) },
       api: { current: resourceCurrent({ memory: { program_bytes: apiBytes } }) },

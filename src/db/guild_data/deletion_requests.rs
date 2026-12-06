@@ -342,43 +342,40 @@ fn require_queued(
 
 /// Replace `<@ID>`, `<@!ID>` and the bare decimal ID (not part of a longer number).
 pub fn redact_mentions(text: &str, subject: i64) -> Option<String> {
-    let id = subject.to_string();
-    if subject <= 0 || !text.contains(&id) {
+    if subject <= 0 {
         return None;
     }
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    let mut changed = false;
-    while index < text.len() {
-        let rest = &text[index..];
-        let mention = ["<@!", "<@"].into_iter().find_map(|prefix| {
-            let after = rest.strip_prefix(prefix)?;
-            let tail = after.strip_prefix(id.as_str())?;
-            tail.starts_with('>').then_some(prefix.len() + id.len() + 1)
-        });
-        if let Some(length) = mention {
-            out.push_str("[removed]");
-            index += length;
-            changed = true;
-            continue;
-        }
-        if rest.starts_with(id.as_str())
-            && (index == 0 || !bytes[index - 1].is_ascii_digit())
-            && bytes
-                .get(index + id.len())
-                .is_none_or(|next| !next.is_ascii_digit())
+    let id = subject.to_string();
+    let mut out = String::new();
+    let mut copied = 0;
+    for (start, _) in text.match_indices(&id) {
+        let end = start + id.len();
+        let before = &text[copied..start];
+        let after = &text[end..];
+        if before.as_bytes().last().is_some_and(u8::is_ascii_digit)
+            || after.as_bytes().first().is_some_and(u8::is_ascii_digit)
         {
-            out.push_str("[removed]");
-            index += id.len();
-            changed = true;
             continue;
         }
-        let ch = rest.chars().next().unwrap_or_default();
-        out.push(ch);
-        index += ch.len_utf8().max(1);
+        let opener = before
+            .strip_suffix("<@!")
+            .or_else(|| before.strip_suffix("<@"));
+        if let Some(prefix) = opener
+            && after.starts_with('>')
+        {
+            out.push_str(prefix);
+            copied = end + 1;
+        } else {
+            out.push_str(before);
+            copied = end;
+        }
+        out.push_str("[removed]");
     }
-    changed.then_some(out)
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 /// What redacting one case removes.
@@ -486,21 +483,6 @@ pub fn redact_history_entry(data: &mut CaseHistoryData, subject: i64, about_subj
         CaseHistoryBody::Removed {} => {}
     }
     changed
-}
-
-/// Serialize a case in its stored layout, keeping the private ban attempt tag.
-fn stored_case_payload(data: &CaseData) -> Result<String> {
-    #[derive(Serialize)]
-    struct StoredCase<'a> {
-        #[serde(flatten)]
-        data: &'a CaseData,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        ban_attempt_tag: Option<&'a crate::ban_reason::BanAttemptTag>,
-    }
-    Ok(serde_json::to_string(&StoredCase {
-        data,
-        ban_attempt_tag: data.ban_attempt_tag.as_ref(),
-    })?)
 }
 
 struct ScannedCase {
@@ -860,17 +842,11 @@ impl GuildDataStore {
         id: DeletionRequestId,
         now_ms: i64,
     ) -> Result<Option<DeletionRequest>> {
-        self.check_target(&scope.placement)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let request = visible(load_request(&tx, &scope, &id)?, origin, now_ms);
-                tx.finish_read()?;
-                Ok(request)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let request = visible(load_request(tx, scope, &id)?, origin, now_ms);
+            Ok(request)
+        })
+        .await
     }
 
     /// Requests of one origin, excluding expired rows: every unfinished request
@@ -882,34 +858,28 @@ impl GuildDataStore {
         origin: DeletionOrigin,
         now_ms: i64,
     ) -> Result<Vec<DeletionRequest>> {
-        self.check_target(&scope.placement)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT {REQUEST_COLUMNS} FROM guild_deletion_requests
+        read_active_scope!(self, scope, move |tx, scope| {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {REQUEST_COLUMNS} FROM guild_deletion_requests
                      WHERE guild_id=?1 AND enrollment_id=?2 AND origin=?3
                        AND (expires_at_ms IS NULL OR expires_at_ms>?4)
                      ORDER BY state='complete', created_at_ms DESC, request_id LIMIT ?5"
-                ))?;
-                let rows = stmt.query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        origin.as_sql(),
-                        now_ms,
-                        LIST_LIMIT
-                    ],
-                    read_request,
-                )?;
-                let requests = rows.collect::<Result<Vec<_>>>()?;
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(requests)
-            })
-            .await
+            ))?;
+            let rows = stmt.query_map(
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    origin.as_sql(),
+                    now_ms,
+                    LIST_LIMIT
+                ],
+                read_request,
+            )?;
+            let requests = rows.collect::<Result<Vec<_>>>()?;
+
+            Ok(requests)
+        })
+        .await
     }
 
     /// Confirmed requests waiting for erasure, oldest first.
@@ -917,31 +887,25 @@ impl GuildDataStore {
         &self,
         scope: GuildDataScope,
     ) -> Result<Vec<(DeletionRequestId, i64)>> {
-        self.check_target(&scope.placement)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let mut stmt = tx.prepare(
-                    "SELECT request_id,subject_id FROM guild_deletion_requests
+        read_active_scope!(self, scope, move |tx, scope| {
+            let mut stmt = tx.prepare(
+                "SELECT request_id,subject_id FROM guild_deletion_requests
                      WHERE guild_id=?1 AND enrollment_id=?2 AND state='queued'
                      ORDER BY confirmed_at_ms, request_id LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![scope.guild_id(), scope.enrollment.id.as_str(), LIST_LIMIT],
-                    |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?)),
-                )?;
-                let mut queued = Vec::new();
-                for row in rows {
-                    let (id, subject) = row?;
-                    queued.push((CaseId::try_from(id)?, subject));
-                }
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(queued)
-            })
-            .await
+            )?;
+            let rows = stmt.query_map(
+                params![scope.guild_id(), scope.enrollment.id.as_str(), LIST_LIMIT],
+                |r| Ok((r.get::<String>(0)?, r.get::<i64>(1)?)),
+            )?;
+            let mut queued = Vec::new();
+            for row in rows {
+                let (id, subject) = row?;
+                queued.push((CaseId::try_from(id)?, subject));
+            }
+
+            Ok(queued)
+        })
+        .await
     }
 
     /// What an erasure for `subject` would change in this guild store. Reads only.
@@ -1007,34 +971,29 @@ impl GuildDataStore {
         subject: i64,
         after: Option<CaseId>,
     ) -> Result<(Vec<ScannedCase>, Option<CaseId>)> {
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let page = candidate_cases(&tx, &scope, subject, after.as_ref(), CASE_BATCH)?;
-                let next = (page.len() == CASE_BATCH as usize)
-                    .then(|| page.last().map(|(case, _)| case.clone()))
-                    .flatten();
-                let mut scanned = Vec::new();
-                for (case, payload) in &page {
-                    let Some(planned) = plan_case(&tx, &scope, case, payload, subject)? else {
-                        continue;
-                    };
-                    let messages = serde_json::to_string(&planned.removed_messages)?;
-                    let attachments =
-                        live_evidence_count(&tx, &scope, case, planned.about_subject, &messages)?;
-                    scanned.push(ScannedCase {
-                        about_subject: planned.about_subject,
-                        history_entries: planned.history.len() as u64,
-                        evidence_items: planned.removed_messages.len() as u64
-                            + attachments.max(0) as u64,
-                    });
-                }
-                tx.finish_read()?;
-                Ok((scanned, next))
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let page = candidate_cases(tx, scope, subject, after.as_ref(), CASE_BATCH)?;
+            let next = (page.len() == CASE_BATCH as usize)
+                .then(|| page.last().map(|(case, _)| case.clone()))
+                .flatten();
+            let mut scanned = Vec::new();
+            for (case, payload) in &page {
+                let Some(planned) = plan_case(tx, scope, case, payload, subject)? else {
+                    continue;
+                };
+                let messages = serde_json::to_string(&planned.removed_messages)?;
+                let attachments =
+                    live_evidence_count(tx, scope, case, planned.about_subject, &messages)?;
+                scanned.push(ScannedCase {
+                    about_subject: planned.about_subject,
+                    history_entries: planned.history.len() as u64,
+                    evidence_items: planned.removed_messages.len() as u64
+                        + attachments.max(0) as u64,
+                });
+            }
+            Ok((scanned, next))
+        })
+        .await
     }
 
     /// Count an attempt. Returns the subject and attempt number while the request is queued.

@@ -3202,7 +3202,14 @@ impl StatsDispatch {
                 "data": {"id": "3", "name": name, "type": 1, "options": options, "resolved": resolved}
             }))
             .unwrap();
-        crate::commands::handle_interaction(&self.app, &self.ctx, interaction).await;
+        // Several fixture helpers await this dispatch. Keep its future on the heap
+        // so their nested debug frames fit on the normal Rust test thread.
+        Box::pin(crate::commands::handle_interaction(
+            &self.app,
+            &self.ctx,
+            interaction,
+        ))
+        .await;
     }
 
     /// Reply bodies sent to Discord (non-empty content or embeds), in order,

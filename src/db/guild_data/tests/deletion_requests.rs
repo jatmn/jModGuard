@@ -18,8 +18,7 @@ fn now_ms() -> i64 {
 
 async fn ready() -> (Fixture, GuildDataStore, GuildDataScope) {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let scope = scope(&f, &store, &reg, 10).await;
     (f, store, scope)
 }
@@ -899,13 +898,31 @@ async fn interrupted_erasure_resumes_without_double_counting_or_early_completion
 }
 
 #[test]
-fn mention_redaction_keeps_longer_ids_and_other_text() {
-    assert_eq!(
-        redact_mentions("<@42> 42 <@!42>.", 42).as_deref(),
-        Some("[removed] [removed] [removed].")
-    );
-    assert_eq!(redact_mentions("142 421 <@420>", 42), None);
-    assert_eq!(redact_mentions("é42é", 42).as_deref(), Some("é[removed]é"));
+fn mention_redaction_preserves_surrounding_text_and_other_decimal_ids() {
+    for subject in [1, 11, 42, 9007199254740993, i64::MAX] {
+        let id = subject.to_string();
+        let parts = [
+            (id.clone(), "[removed]".to_owned()),
+            (format!("<@{id}>"), "[removed]".into()),
+            (format!("<@!{id}>"), "[removed]".into()),
+            (format!("1{id}"), format!("1{id}")),
+            (format!("<@{id}0>"), format!("<@{id}0>")),
+            ("already [removed]".into(), "already [removed]".into()),
+        ];
+        for (a, ar) in &parts {
+            for (b, br) in &parts {
+                for separator in [" ", "é", "。", "."] {
+                    let original = format!("{a}{separator}{b}");
+                    let expected = format!("{ar}{separator}{br}");
+                    assert_eq!(
+                        redact_mentions(&original, subject),
+                        (original != expected).then_some(expected.clone())
+                    );
+                    assert_eq!(redact_mentions(&expected, subject), None);
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1081,4 +1098,102 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
         .unwrap();
     assert_eq!(replayed.state, DeletionState::Queued);
     assert_eq!(replayed.request_id, row.request_id);
+}
+
+#[tokio::test]
+async fn case_pages_partition_the_sorted_rows_after_redaction() {
+    let (_f, store, scope) = ready().await;
+    let limits = CaseLimits::default();
+    let mut facts = Vec::new();
+    for n in 1..=12 {
+        let id = CaseId::try_from(format!("{n:032x}")).unwrap();
+        let mut case = data(n);
+        case.subject_id = [11, 22, i64::MAX][n as usize % 3];
+        case.occurred_at_ms = 1000 + n % 2;
+        store
+            .record_case(scope.clone(), id.clone(), case.clone(), limits)
+            .await
+            .unwrap();
+        if case.subject_id == 11 {
+            case.subject_id = 0;
+        }
+        facts.push((id, case));
+    }
+    let request = confirmed(&store, &scope, 11).await;
+    store
+        .begin_deletion_attempt(scope.clone(), request.clone(), NOW)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .redact_subject_cases(scope.clone(), request, 11, None, NOW)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for sort in [CaseSort::Date, CaseSort::Subject] {
+        for subject_id in [None, Some(22), Some(i64::MAX), Some(99)] {
+            let mut expected: Vec<_> = facts
+                .iter()
+                .filter(|(_, case)| subject_id.is_none_or(|id| id == case.subject_id))
+                .collect();
+            expected.sort_by_key(|(id, case)| {
+                (
+                    if sort == CaseSort::Subject {
+                        case.subject_id
+                    } else {
+                        case.occurred_at_ms
+                    },
+                    id.as_str(),
+                )
+            });
+            for descending in [false, true] {
+                if descending {
+                    expected.reverse();
+                }
+                for size in [1, 2, 3, 4, 5, 12] {
+                    let mut cursor = None;
+                    let mut actual = Vec::new();
+                    loop {
+                        let page = store
+                            .list_cases(
+                                scope.clone(),
+                                CaseListQuery {
+                                    filter: CaseFilter {
+                                        subject_id,
+                                        ..Default::default()
+                                    },
+                                    sort,
+                                    descending,
+                                    after: cursor,
+                                    search: None,
+                                    from_ms: None,
+                                    until_ms: None,
+                                    include_total: true,
+                                },
+                                size,
+                                limits,
+                            )
+                            .await
+                            .unwrap();
+                        assert!(page.next.is_none() || page.entries.len() == size as usize);
+                        assert_eq!(page.total, Some(expected.len() as i64));
+                        actual.extend(page.entries.into_iter().map(|(id, _)| id));
+                        assert_eq!(page.next.is_some(), actual.len() < expected.len());
+                        if page.next.is_none() {
+                            break;
+                        }
+                        cursor = page.next;
+                    }
+                    assert_eq!(
+                        actual,
+                        expected
+                            .iter()
+                            .map(|(id, _)| id.clone())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
 }

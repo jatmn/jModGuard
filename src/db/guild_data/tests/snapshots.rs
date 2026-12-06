@@ -16,8 +16,7 @@ fn at(offset_ms: i64) -> i64 {
 
 async fn ready() -> (Fixture, StoreRegistration, GuildDataStore, GuildDataScope) {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let placement = f.placement(&reg, 10).await;
     store
         .bind_initial_placement(placement.clone())
@@ -1415,47 +1414,17 @@ async fn remote_capture_permit_wait_uses_the_captured_write_deadline() {
         Default::default(),
     )
     .await;
-    let write_limit = Duration::from_millis(100);
-    let remote = GuildDataStore {
-        db: fixture.db_with_operation_timeout(write_limit),
-        expected: local.expected.clone(),
-        core: None,
-    };
-    let clock = crate::db_compat::ManualClock::new();
-    remote
-        .db
-        .runtime
-        .install_manual_clock(Some(std::sync::Arc::clone(&clock)));
-    let _held = std::sync::Arc::clone(&remote.db.permits)
-        .try_acquire_many_owned(2)
-        .unwrap();
-    let capture = remote.observe_snapshot(scope, observation(41, Some("queued"), None, 1));
-    tokio::pin!(capture);
-
-    tokio::select! {
-        biased;
-        result = &mut capture => panic!("capture returned before checkout queued: {result:?}"),
-        () = std::future::ready(()) => {}
+    for millis in [2, 100, 251] {
+        let write_limit = Duration::from_millis(millis);
+        let remote = GuildDataStore {
+            db: fixture.db_with_operation_timeout(write_limit),
+            expected: local.expected.clone(),
+            core: None,
+        };
+        let capture =
+            remote.observe_snapshot(scope.clone(), observation(41, Some("queued"), None, 1));
+        fixture
+            .assert_checkout_deadline(&remote.db, write_limit, capture)
+            .await;
     }
-    clock.advance(write_limit - Duration::from_millis(1));
-    tokio::select! {
-        biased;
-        result = &mut capture => panic!("checkout returned before the write deadline: {result:?}"),
-        () = std::future::ready(()) => {}
-    }
-    clock.advance(Duration::from_millis(1));
-    let error = tokio::select! {
-        biased;
-        result = &mut capture => result.expect_err("capture succeeded at the deadline"),
-        () = std::future::ready(()) => panic!("capture still waiting at the captured write deadline"),
-    };
-
-    assert_eq!(
-        crate::db_compat::local_database_timeout_operation(&error),
-        Some(crate::db::WAIT_FOR_CONNECTION),
-        "{error:#}"
-    );
-    assert_eq!(remote.db.connections.outage.failure_count(), 0);
-    assert!(fixture.take_statements().is_empty(), "capture started SQL");
-    assert_eq!(remote.db.permits.available_permits(), 0);
 }

@@ -1,27 +1,6 @@
+use super::bound_guild_fixture as ready;
 use super::*;
 use crate::db::guild_data::server_names::{SERVER_NAME_CHANNEL_LIMIT, SERVER_NAME_ROLE_LIMIT};
-
-async fn ready() -> (Fixture, GuildDataStore, GuildDataScope) {
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
-    let placement = f.placement(&reg, 10).await;
-    store
-        .bind_initial_placement(placement.clone())
-        .await
-        .unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    store.bind_initial_membership(scope.clone()).await.unwrap();
-    (f, store, scope)
-}
 
 fn role(id: &str, name: &str, position: i64) -> ServerRoleName {
     ServerRoleName {

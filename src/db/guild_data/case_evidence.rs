@@ -339,26 +339,19 @@ impl GuildDataStore {
         case: CaseId,
         id: CaseId,
     ) -> Result<Option<AvailableEvidence>> {
-        self.check_target(&scope.placement)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                if !live(&tx, &scope, &case)? {
-                    tx.finish_read()?;
-                    return Ok(None);
+        read_active_scope!(self, scope, move |tx, scope| {
+            if !live(tx, scope, &case)? {
+                return Ok(None);
+            }
+            let result = match record(tx, scope, &id)? {
+                Some(r) if r.job.case_id == case && r.job.state == EvidenceState::Available => {
+                    Some(r.into_available()?)
                 }
-                let result = match record(&tx, &scope, &id)? {
-                    Some(r) if r.job.case_id == case && r.job.state == EvidenceState::Available => {
-                        Some(r.into_available()?)
-                    }
-                    _ => None,
-                };
-                tx.finish_read()?;
-                Ok(result)
-            })
-            .await
+                _ => None,
+            };
+            Ok(result)
+        })
+        .await
     }
 
     pub async fn case_evidence_index(
@@ -369,36 +362,30 @@ impl GuildDataStore {
     ) -> Result<Vec<AvailableEvidence>> {
         self.check_target(&scope.placement)?;
         limits.validate()?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                if !live(&tx, &scope, &case)? {
-                    tx.finish_read()?;
-                    return Ok(Vec::new());
-                }
-                let mut stmt = tx.prepare(
-                    "SELECT case_id,evidence_id,storage_id,reserved_bytes,state,cancelled,channel_id,message_id,attachment_id,sha256
-                     FROM guild_case_evidence
-                     WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND state=1 AND cancelled=0
-                     ORDER BY evidence_id LIMIT ?4",
-                )?;
-                let rows = stmt.query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        case.as_str(),
-                        limits.max_page_size as i64
-                    ],
-                    |row| decode_record(row, &scope)?.into_available(),
-                )?;
-                let items = rows.collect::<Result<Vec<_>>>()?;
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(items)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            if !live(tx, scope, &case)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare(
+                "SELECT case_id,evidence_id,storage_id,reserved_bytes,state,cancelled,channel_id,message_id,attachment_id,sha256
+                 FROM guild_case_evidence
+                 WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND state=1 AND cancelled=0
+                 ORDER BY evidence_id LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    case.as_str(),
+                    limits.max_page_size as i64
+                ],
+                |row| decode_record(row, scope)?.into_available(),
+            )?;
+            let items = rows.collect::<Result<Vec<_>>>()?;
+
+            Ok(items)
+        })
+        .await
     }
 
     /// Prepare closed-membership object cleanup in bounded batches. Closure itself
