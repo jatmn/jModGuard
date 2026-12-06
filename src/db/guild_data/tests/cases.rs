@@ -1174,3 +1174,20 @@ async fn case_listing_migration_indexes_existing_guild_rows_for_every_seek() {
         }
     }
 }
+
+#[tokio::test]
+async fn scoped_case_reads_map_rows_on_the_pooled_blocking_worker() -> Result<()> {
+    let f = Fixture::new();
+    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
+    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let scope = scope(&f, &store, &reg, 10).await;
+    read_active_scope!(store, scope, |tx, _| {
+        let worker = std::thread::current().id();
+        let mapped = tx.query_row("SELECT 1", (), |_| Ok(std::thread::current().id()))?;
+        assert_eq!(mapped, worker);
+        Ok(())
+    })
+    .await
+}
+
+mod latency;

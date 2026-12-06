@@ -225,7 +225,7 @@ impl GuildDataStore {
                     tx.query_row(&sql, params_from_iter(params), |row| Ok(row.get(0)?))
                 })
                 .transpose()?;
-            let mut stmt = tx.prepare(&sql)?;
+            let mut stmt = tx.prepare_read_template(&sql)?;
             let mut rows = stmt
                 .query_map(params_from_iter(params), |row| {
                     Ok((

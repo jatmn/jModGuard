@@ -1207,6 +1207,7 @@ pub struct Connection {
     config_version: Arc<std::sync::atomic::AtomicU64>,
     capacity_limits: CapacityLimits,
     read_only: bool,
+    pub(crate) local_file: bool,
     /// Copied from the pool at checkout. `None` leaves commits unchanged.
     expected_lease_owner: Option<String>,
     /// Guild-store writer generation snapshotted at checkout. `None` skips the epoch check.
@@ -1703,6 +1704,7 @@ impl Connection {
             config_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             capacity_limits: CapacityLimits::default(),
             read_only: false,
+            local_file: true,
             expected_lease_owner: None,
             expected_writer_generation: None,
             expected_launcher: None,
@@ -1726,6 +1728,8 @@ impl Connection {
             config_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             capacity_limits: CapacityLimits::default(),
             read_only: false,
+            // The public constructor accepts an opaque libSQL database.
+            local_file: false,
             expected_lease_owner: None,
             expected_writer_generation: None,
             expected_launcher: None,
@@ -1733,6 +1737,15 @@ impl Connection {
             schema_verification: Arc::new(Mutex::new(None)),
             guild_store: false,
         })
+    }
+
+    /// Enter only from a pooled blocking worker, for the duration of a local
+    /// store read. The synchronous SQL facade can then use that same worker.
+    pub(crate) fn enter_local_read_worker(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        (self.local_file
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::CurrentThread)
+            .then(|| self.runtime.handle.enter())
     }
 
     pub(crate) fn set_expected_lease_owner(&mut self, owner: Option<String>) {
@@ -2035,6 +2048,7 @@ impl Connection {
             },
             primary,
             inner: TransactionHandle::Active(inner),
+            local_file: self.local_file,
             database: Arc::clone(&self.database),
             connection_health: Arc::clone(&self.health),
             connection_config_version: Arc::clone(&self.config_version),
@@ -2453,6 +2467,7 @@ enum PrimaryReceipt {
 }
 
 pub struct Transaction {
+    local_file: bool,
     inner: TransactionHandle,
     database: Arc<libsql::Database>,
     runtime: DbRuntime,
@@ -3211,7 +3226,13 @@ impl Transaction {
             self.note_remote_stream_loss(error);
         }
         let inner = self.inner.take();
-        self.runtime.drop_transaction(inner);
+        if self.local_file && result.is_ok() {
+            // Local libSQL has no asynchronous close callback. ROLLBACK above
+            // finished the transaction, so its handle can drop on this worker.
+            drop(inner);
+        } else {
+            self.runtime.drop_transaction(inner);
+        }
         match result {
             Ok(_) => Ok(()),
             // The rows were already collected. The provider closing the stream
@@ -3230,6 +3251,41 @@ impl Transaction {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Reuse the parser verdict for parameterized, application-generated
+    /// templates. Bindings and database results never enter this cache.
+    pub(crate) fn prepare_read_template(&self, sql: &str) -> Result<Statement> {
+        use std::collections::VecDeque;
+        const CAPACITY: usize = 16;
+        static TEMPLATES: parking_lot::RwLock<VecDeque<Box<str>>> =
+            parking_lot::RwLock::new(VecDeque::new());
+        if sql.len() > 4096 {
+            return self.prepare(sql);
+        }
+        if !TEMPLATES.read().iter().any(|entry| entry.as_ref() == sql) {
+            require_read_sql(sql)?;
+            let mut templates = TEMPLATES.write();
+            if !templates.iter().any(|entry| entry.as_ref() == sql) {
+                if templates.len() == CAPACITY {
+                    templates.pop_front();
+                }
+                templates.push_back(sql.into());
+            }
+        }
+        self.prepare_validated_read(sql)
+    }
+
+    fn prepare_validated_read(&self, sql: &str) -> Result<Statement> {
+        let inner =
+            self.map_stream(self.drive("transaction prepare", self.inner().prepare(sql)))?;
+        Ok(Statement {
+            inner: RuntimeOwned::new(inner, &self.runtime),
+            runtime: self.runtime.clone(),
+            read_deadline: self.active_read_deadline(),
+            write_deadline: self.write_deadline,
+            stream: Arc::clone(&self.stream),
+        })
     }
 
     fn inner(&self) -> &libsql::Transaction {
@@ -3559,15 +3615,7 @@ impl SqlExecutor for Transaction {
 
     fn prepare(&self, sql: &str) -> Result<Statement> {
         require_read_sql(sql)?;
-        let inner =
-            self.map_stream(self.drive("transaction prepare", self.inner().prepare(sql)))?;
-        Ok(Statement {
-            inner: RuntimeOwned::new(inner, &self.runtime),
-            runtime: self.runtime.clone(),
-            read_deadline: self.active_read_deadline(),
-            write_deadline: self.write_deadline,
-            stream: Arc::clone(&self.stream),
-        })
+        self.prepare_validated_read(sql)
     }
 
     fn record_config_version(&self, version: u64) {

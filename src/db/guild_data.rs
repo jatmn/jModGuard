@@ -36,6 +36,7 @@ macro_rules! read_active_scope {
         $store.check_target(&scope.placement)?;
         let expected = $store.expected.clone();
         $store.db.with_conn(move |conn| {
+            let _runtime = conn.enter_local_read_worker();
             let tx = conn.transaction_primary_snapshot()?;
             GuildDataStore::read_active_scope(tx, &expected, &scope, $read)
         })

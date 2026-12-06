@@ -983,6 +983,7 @@ impl ConnectionLease {
                 connection
             }
         };
+        connection.local_file = !pool.remote;
         if pool.remote {
             // Successful autocommit reads can leave an Hrana cursor baton on
             // this connection. Never carry that potentially expired server
