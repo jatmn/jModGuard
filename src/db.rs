@@ -30,6 +30,32 @@ use crate::types::{
     CommandDef, GLOBAL_SCOPE, GuildSettings, GuildSettingsOverride, RuleDef, resolve_settings,
 };
 
+mod bounded_write {
+    use tokio::time::Instant;
+
+    /// Proof that [`super::Db::with_conn_before`] bounded connection checkout by this deadline.
+    ///
+    /// [`crate::db_compat::Connection::transaction_capture_before`] accepts only this proof.
+    /// Pass [`crate::db_compat::DbRuntime::capture_write_deadline`] to `with_conn_before`.
+    /// `Db::with_conn` does not mint it, so a capture transaction cannot skip the deadline
+    /// while it waits for a pool permit or a connection.
+    #[derive(Clone, Copy)]
+    pub struct BoundedWriteDeadline {
+        deadline: Option<Instant>,
+    }
+
+    impl BoundedWriteDeadline {
+        pub(super) fn mint(deadline: Option<Instant>) -> Self {
+            Self { deadline }
+        }
+
+        pub(crate) fn instant(self) -> Option<Instant> {
+            self.deadline
+        }
+    }
+}
+pub(crate) use bounded_write::BoundedWriteDeadline;
+
 mod primary_outage;
 use primary_outage::{Admission, PrimaryBackoff, PrimaryOutageGate, PrimaryOutageReported};
 
@@ -1600,10 +1626,29 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.with_conn_before(None, f).await
+        self.with_conn_deadline(None, f).await
     }
 
-    async fn with_conn_before<T, F>(
+    /// Runs `f` after bounding permit waits and connection checkout by `write_deadline`.
+    ///
+    /// The closure receives a [`BoundedWriteDeadline`]. Capture transactions accept
+    /// only that proof, so `DbRuntime::capture_write_deadline` must be passed here
+    /// instead of into `Db::with_conn`.
+    pub(crate) async fn with_conn_before<T, F>(
+        &self,
+        write_deadline: Option<tokio::time::Instant>,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(&mut Connection, BoundedWriteDeadline) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let bounded = bounded_write::BoundedWriteDeadline::mint(write_deadline);
+        self.with_conn_deadline(write_deadline, move |conn| f(conn, bounded))
+            .await
+    }
+
+    async fn with_conn_deadline<T, F>(
         &self,
         write_deadline: Option<tokio::time::Instant>,
         f: F,

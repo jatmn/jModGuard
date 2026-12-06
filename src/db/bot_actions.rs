@@ -473,12 +473,12 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
         #[cfg(test)]
         let after_due_read = db.after_advised_due_read.lock().unwrap().take();
         let result = db
-            .with_conn_before(write_deadline, move |conn| {
+            .with_conn_before(write_deadline, move |conn, bounded| {
                 claim_advised_bot_action_conn(
                     conn,
                     now,
                     true,
-                    write_deadline,
+                    bounded,
                     #[cfg(test)]
                     after_due_read,
                 )
@@ -499,12 +499,12 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
     } else {
         None
     };
-    db.with_conn_before(write_deadline, move |conn| {
+    db.with_conn_before(write_deadline, move |conn, bounded| {
         claim_advised_bot_action_conn(
             conn,
             now,
             false,
-            write_deadline,
+            bounded,
             #[cfg(test)]
             None,
         )
@@ -516,13 +516,13 @@ fn claim_advised_bot_action_conn(
     conn: &Connection,
     now: i64,
     promote: bool,
-    write_deadline: Option<tokio::time::Instant>,
+    write_deadline: super::BoundedWriteDeadline,
     #[cfg(test)] after_due_read: Option<super::AdvisedClaimHook>,
 ) -> Result<Option<BotAction>> {
     let mut tx = if promote {
         conn.transaction_capture_before(write_deadline, false)?
     } else {
-        conn.transaction_primary_snapshot_before(write_deadline)?
+        conn.transaction_primary_snapshot_before(write_deadline.instant())?
     };
     let due: bool = tx.query_row(&poll_due_sql(), params![now], |r| Ok(r.get(0)?))?;
     if !due {
@@ -539,7 +539,7 @@ fn claim_advised_bot_action_conn(
         tx
     } else {
         tx.finish_read()?;
-        conn.transaction_immediate_before(write_deadline)?
+        conn.transaction_immediate_before(write_deadline.instant())?
     };
     claim_bot_action_tx(tx, now)
 }

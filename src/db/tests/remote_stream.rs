@@ -2003,8 +2003,8 @@ async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
     let deadline = remote.connections.runtime.capture_write_deadline();
 
     remote
-        .with_conn(move |conn| {
-            let mut tx = conn.transaction_capture_before(deadline, false)?;
+        .with_conn_before(deadline, move |conn, bounded| {
+            let mut tx = conn.transaction_capture_before(bounded, false)?;
             let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
             // The final read succeeded before the interactive deadline.
             clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500));
@@ -2041,8 +2041,8 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
         let clock = Arc::clone(&clock);
         let deadline = remote.runtime.capture_write_deadline();
         let error = remote
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_capture_before(deadline, false)?;
+            .with_conn_before(deadline, move |conn, bounded| {
+                let mut tx = conn.transaction_capture_before(bounded, false)?;
                 let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
                 // Preflight returned successfully, then the budget expired
                 // before the first required write.
