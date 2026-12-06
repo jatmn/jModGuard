@@ -2179,94 +2179,107 @@ async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban(
 }
 
 #[tokio::test]
-async fn same_timestamp_redelivery_and_distinct_reban_diverge_by_audit_entry_id() {
+async fn known_audit_deliveries_preserve_history_and_the_active_ban_after_every_prefix() {
+    const IDS: [Option<i64>; 3] = [Some(101), Some(9_007_199_254_740_993), None];
     let f = Fixture::new();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let at = "2024-03-01T00:00:30+00:00";
-    let first = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(at),
-        false,
-        None,
-        false,
-        Some(5_501),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id } = first else {
-        panic!("first delivery must insert, got {first:?}");
-    };
-    let redelivery = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(at),
-        false,
-        None,
-        false,
-        Some(5_501),
-    )
-    .await
-    .unwrap();
-    assert_eq!(redelivery, GatewayBanWrite::Existing { row_id });
-    assert_eq!(
-        member_ban_events(
-            &query_enrolled_events(&f.db, scope.clone(), Some("member_ban"), Some(55), 50)
-                .await
-                .unwrap()
-        ),
-        1
-    );
-
-    let first = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        56,
-        None,
-        None,
-        Some(at),
-        false,
-        None,
-        true,
-        Some(5_601),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: old_id } = first else {
-        panic!("first ban must insert, got {first:?}");
-    };
-    let second = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        56,
-        None,
-        None,
-        Some(at),
-        false,
-        None,
-        true,
-        Some(5_602),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: new_id } = second else {
-        panic!("distinct audit id at the same timestamp must insert, got {second:?}");
-    };
-    assert_ne!(old_id, new_id);
-    assert_eq!(
-        member_ban_events(
-            &query_enrolled_events(&f.db, scope, Some("member_ban"), Some(56), 50)
-                .await
-                .unwrap()
-        ),
-        2
-    );
+    let mut guild = 10;
+    // Two distinct audit identities and an unban. Reusing an identity
+    // leaves the current mirror alone, even after the original row closed.
+    for times in [[30, 30, 30], [0, 30, 31], [0, 30, 45]] {
+        for prechecks in [[false; 3], [false, true, true], [true; 3]] {
+            for second in IDS {
+                for third in IDS {
+                    guild += 1;
+                    let enrollment = enroll_guild(&f.db, guild, 100).await.unwrap().unwrap();
+                    let mut seen = std::collections::BTreeMap::new();
+                    let mut active = None;
+                    let trace = [Some(101), second, third];
+                    for ((audit, time), was_banned) in trace.into_iter().zip(times).zip(prechecks) {
+                        if let Some(id) = audit {
+                            let at = format!("2024-03-01T00:00:{time:02}+00:00");
+                            let result = record_gateway_ban_with_audit(
+                                &f.db,
+                                Some(enrollment.clone()),
+                                55,
+                                was_banned.then_some("member"),
+                                None,
+                                Some(&at),
+                                false,
+                                None,
+                                was_banned,
+                                Some(id),
+                            )
+                            .await
+                            .unwrap();
+                            if let Some(&original) = seen.get(&id) {
+                                assert_eq!(
+                                    result,
+                                    GatewayBanWrite::Existing {
+                                        row_id: active.unwrap_or(original)
+                                    },
+                                    "{trace:?}"
+                                );
+                            } else {
+                                let GatewayBanWrite::Recorded { row_id } = result else {
+                                    panic!("new audit id {id} in {trace:?}: {result:?}");
+                                };
+                                assert!(!seen.values().any(|&previous| previous == row_id));
+                                seen.insert(id, row_id);
+                                active = Some(row_id);
+                            }
+                        } else {
+                            mark_enrolled_unbanned(&f.db, Some(enrollment.clone()), 55)
+                                .await
+                                .unwrap();
+                            active = None;
+                        }
+                        let rows = list_enrolled_bans(&f.db, enrollment.clone(), 10)
+                            .await
+                            .unwrap();
+                        assert_eq!(rows.len(), seen.len());
+                        assert_eq!(
+                            rows.iter()
+                                .filter(|r| r.active)
+                                .map(|r| r.id)
+                                .collect::<Vec<_>>(),
+                            active.into_iter().collect::<Vec<_>>(),
+                            "{trace:?}"
+                        );
+                        let events = query_enrolled_events(
+                            &f.db,
+                            enrollment.clone(),
+                            Some("member_ban"),
+                            Some(55),
+                            50,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(events.len(), seen.len(), "{trace:?}");
+                        let payloads: Vec<serde_json::Value> = events
+                            .iter()
+                            .map(|event| {
+                                serde_json::from_str(event.data.as_deref().unwrap()).unwrap()
+                            })
+                            .collect();
+                        for (id, row) in &seen {
+                            let wire_id = if *id == 101 {
+                                serde_json::json!(101)
+                            } else {
+                                serde_json::json!(id.to_string())
+                            };
+                            assert!(
+                                payloads
+                                    .iter()
+                                    .any(|event| event["audit_entry_id"] == wire_id
+                                        && event["ban_id"] == *row),
+                                "{trace:?}: expected audit {id} for ban {row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2382,108 +2395,6 @@ async fn stale_queued_audit_id_does_not_attach_to_later_ban_within_sixty_seconds
     .await
     .unwrap();
     assert_eq!(second, GatewayBanWrite::Existing { row_id: first_id });
-}
-
-#[tokio::test]
-async fn replay_with_known_audit_and_no_active_mirror_stays_idempotent() {
-    let f = Fixture::new();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
-        Some(50_001),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id } = first else {
-        panic!("first manual ban must insert, got {first:?}");
-    };
-    mark_enrolled_unbanned(&f.db, Some(scope.clone()), 55)
-        .await
-        .unwrap();
-    let replay = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:45+00:00"),
-        false,
-        None,
-        false,
-        Some(50_001),
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay, GatewayBanWrite::Existing { row_id });
-    assert_eq!(
-        list_enrolled_bans(&f.db, scope, 10)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|row| row.active)
-            .count(),
-        0
-    );
-}
-
-#[tokio::test]
-async fn distinct_manual_gateway_bans_within_sixty_seconds_use_audit_entry_ids() {
-    let f = Fixture::new();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
-        Some(10_001),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: old_id } = first else {
-        panic!("first manual ban must insert, got {first:?}");
-    };
-    let replacement = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        true,
-        Some(10_002),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: new_id } = replacement else {
-        panic!("distinct audit ids within 60s must insert, got {replacement:?}");
-    };
-    assert_ne!(new_id, old_id);
-    assert_eq!(
-        member_ban_events(
-            &query_enrolled_events(&f.db, scope.clone(), Some("member_ban"), Some(55), 50)
-                .await
-                .unwrap()
-        ),
-        2
-    );
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-    assert_eq!(rows.iter().find(|row| row.active).unwrap().id, new_id);
 }
 
 #[tokio::test]
@@ -2609,73 +2520,6 @@ async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_
     let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
     assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
     assert_eq!(rows.iter().find(|row| row.active).unwrap().id, new_id);
-}
-
-#[tokio::test]
-async fn replay_of_superseded_audit_id_leaves_newer_active_mirror() {
-    let f = Fixture::new();
-    let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
-    let first = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
-        Some(12_001),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: first_id } = first else {
-        panic!("first ban must insert, got {first:?}");
-    };
-    let second = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        true,
-        Some(12_002),
-    )
-    .await
-    .unwrap();
-    let GatewayBanWrite::Recorded { row_id: active_id } = second else {
-        panic!("second ban must insert, got {second:?}");
-    };
-    assert_ne!(first_id, active_id);
-    let replay = record_gateway_ban_with_audit(
-        &f.db,
-        Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:31+00:00"),
-        false,
-        None,
-        true,
-        Some(12_001),
-    )
-    .await
-    .unwrap();
-    assert_eq!(replay, GatewayBanWrite::Existing { row_id: active_id });
-    assert_eq!(
-        member_ban_events(
-            &query_enrolled_events(&f.db, scope.clone(), Some("member_ban"), Some(55), 50)
-                .await
-                .unwrap()
-        ),
-        2
-    );
-    let rows = list_enrolled_bans(&f.db, scope, 10).await.unwrap();
-    assert_eq!(rows.iter().filter(|row| row.active).count(), 1);
-    assert_eq!(rows.iter().find(|row| row.active).unwrap().id, active_id);
 }
 
 #[tokio::test]

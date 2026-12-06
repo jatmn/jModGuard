@@ -2734,6 +2734,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_reading_agrees_across_limit_and_stat_boundaries() {
+        for (v1, usage, limit_file) in [
+            (true, "memory.usage_in_bytes", "memory.limit_in_bytes"),
+            (false, "memory.current", "memory.max"),
+        ] {
+            for (stat, expected_usage) in [
+                (None, Some((10, MemorySource::CgroupUsage))),
+                (Some("inactive_file 4"), Some((6, MemorySource::CgroupStat))),
+                (
+                    Some("inactive_file 11"),
+                    Some((0, MemorySource::CgroupStat)),
+                ),
+                (Some("file 100"), None),
+            ] {
+                let tree = temp_tree();
+                write_files(&tree.path, &[(usage, "10")]);
+                if let Some(stat) = stat {
+                    write_files(&tree.path, &[("memory.stat", stat)]);
+                }
+                for limit in [
+                    None,
+                    Some(0),
+                    Some(63),
+                    Some(64),
+                    Some(65),
+                    Some((1u64 << 62) - 1),
+                    Some(1 << 62),
+                    Some(u64::MAX),
+                ] {
+                    if let Some(limit) = limit {
+                        write_files(&tree.path, &[(limit_file, &limit.to_string())]);
+                    }
+                    for host in [None, Some(64)] {
+                        let cap =
+                            limit.filter(|&n| !v1 || (n < 1 << 62 && host.is_none_or(|h| n < h)));
+                        let expected = expected_usage.map(|(program_bytes, source)| MemoryUse {
+                            program_bytes,
+                            source,
+                            limit: cap.map_or(MemoryLimit::Unlimited, MemoryLimit::Bytes),
+                        });
+                        assert_eq!(
+                            read_memory(&tree.path, || host),
+                            expected,
+                            "v1 {v1}, limit {limit:?}, host {host:?}, stat {stat:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // A v1 memory controller mounted at `cgroup_dir`, with an optional
     // host `MemTotal` line, as read through the production /proc layout.
     fn v1_proc_fixture(cgroup_dir: &Path, meminfo: Option<&str>) -> TempTree {

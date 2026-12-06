@@ -409,32 +409,38 @@ mod tests {
     #[tokio::test]
     async fn health_request_line_can_span_multiple_reads() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-        client.write_all(b"GET ").await.unwrap();
-        server.readable().await.unwrap();
-        server.writable().await.unwrap();
+        for (method, body) in [("GET", "ok"), ("HEAD", "")] {
+            let line = format!("{method} /health HTTP/1.1\r\n");
+            for split in 1..line.len() {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                client.write_all(&line.as_bytes()[..split]).await.unwrap();
+                server.readable().await.unwrap();
+                server.writable().await.unwrap();
 
-        let response = super::answer_connection(server);
-        tokio::pin!(response);
-        // Poll the handler with only the first fragment available.
-        tokio::select! {
-            biased;
-            result = &mut response => panic!("answered before the request line was complete: {result:?}"),
-            () = std::future::ready(()) => {}
+                let response = super::answer_connection(server);
+                tokio::pin!(response);
+                // Poll the handler with only the first fragment available.
+                tokio::select! {
+                    biased;
+                    result = &mut response => panic!("answered before the request line was complete: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+
+                client.write_all(&line.as_bytes()[split..]).await.unwrap();
+                response.await.unwrap();
+                let mut text = String::new();
+                client.read_to_string(&mut text).await.unwrap();
+                assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected: {text}");
+                assert_eq!(
+                    text.split_once("\r\n\r\n").unwrap().1,
+                    body,
+                    "split {split}"
+                );
+            }
         }
-
-        client
-            .write_all(b"/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
-        response.await.unwrap();
-        let mut text = String::new();
-        client.read_to_string(&mut text).await.unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 OK"), "unexpected: {text}");
-        assert!(text.ends_with("\r\n\r\nok"), "unexpected: {text}");
     }
 
     // Paused time fires the sleep below only after every ready accept and

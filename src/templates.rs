@@ -994,6 +994,44 @@ mod presentation_tests {
         }
     }
 
+    #[test]
+    fn compact_duration_recovers_seconds_and_keeps_all_intermediate_units() {
+        let units = [
+            ("y", 31_104_000u64),
+            ("mo", 2_592_000),
+            ("w", 604_800),
+            ("d", 86_400),
+            ("h", 3600),
+            ("m", 60),
+            ("s", 1),
+        ];
+        for (_, scale) in units {
+            for multiple in [1, 2, 7, 12, 30, 59, 60, u64::MAX / scale] {
+                let base = multiple * scale;
+                for seconds in [base.saturating_sub(1), base, base.saturating_add(1)] {
+                    let rendered = format_duration(seconds);
+                    let mut total = 0u64;
+                    let mut previous = None;
+                    for token in rendered.split_whitespace() {
+                        let end = token.find(|c: char| !c.is_ascii_digit()).unwrap();
+                        let value: u64 = token[..end].parse().unwrap();
+                        let index = units
+                            .iter()
+                            .position(|(unit, _)| unit == &&token[end..])
+                            .unwrap();
+                        if let Some(last) = previous {
+                            assert_eq!(index, last + 1, "{rendered}");
+                        }
+                        total += value * units[index].1;
+                        previous = Some(index);
+                    }
+                    assert_eq!(total, seconds, "{rendered}");
+                    assert_eq!(format_compact_duration(seconds), rendered);
+                }
+            }
+        }
+    }
+
     /// Discord snowflakes (application, client, server and user IDs) are 17+ digits.
     fn has_snowflake(text: &str) -> bool {
         text.split(|c: char| !c.is_ascii_digit())

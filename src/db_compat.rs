@@ -3667,6 +3667,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_read_templates_use_current_snapshot_and_parameters() -> Result<()> {
+        let conn = Connection::open(":memory:")?;
+        conn.execute_batch_bounded(
+            "CREATE TABLE counter(value INTEGER); INSERT INTO counter VALUES(1)",
+            2_000_000,
+        )?;
+        for stored in [1i64, 2, 3] {
+            conn.execute_bounded("UPDATE counter SET value=?1", params![stored], 2_000_000)?;
+            let tx = conn.transaction_primary_snapshot()?;
+            for padding in [0, 1, 4096, 0] {
+                let sql = format!("SELECT value + ?1 FROM counter{}", " ".repeat(padding));
+                for bound in [-2i64, 0, 2] {
+                    let values = tx
+                        .prepare_read_template(&sql)?
+                        .query_map(params![bound], |row| Ok(row.get::<i64>(0)?))?
+                        .collect::<Result<Vec<_>>>()?;
+                    assert_eq!(values, [stored + bound]);
+                }
+            }
+            assert!(
+                tx.prepare_read_template("UPDATE counter SET value=0")
+                    .is_err()
+            );
+            tx.finish_read()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn read_only_connection_opens_primary_snapshot_and_refuses_primary_write() {
         let mut connection = Connection::open(":memory:").unwrap();
         connection.set_read_only(true);

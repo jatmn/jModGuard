@@ -1930,31 +1930,42 @@ fn event_row_snowflakes_serialize_as_strings() {
 fn insert_event_query_events_roundtrips_data_snowflakes_as_strings() {
     let tmp = tmp_db_path("event_data_sf");
     let db = Db::open(&tmp, 2).unwrap();
-    let guild = 11i64;
-    let snow = 9007199254740993u64;
-    tokio_test_block_on(crate::db::insert_event(
-        &db,
-        guild,
-        "message_delete",
-        Some(snow as i64),
-        None,
-        &serde_json::json!({
-            "channel_id": snow,
-            "message_id": 99,
-            "nested": { "id": snow + 1 },
-        }),
-    ))
-    .unwrap();
-
-    let rows = tokio_test_block_on(crate::db::query_events(&db, guild, None, None, 10)).unwrap();
-    assert_eq!(rows.len(), 1);
-    let data: serde_json::Value = serde_json::from_str(rows[0].data.as_deref().unwrap()).unwrap();
-    assert_eq!(data["channel_id"], "9007199254740993");
-    assert_eq!(data["message_id"], 99);
-    assert_eq!(data["nested"]["id"], "9007199254740994");
-    // Top-level EventRow IDs are also strings on the wire.
-    let wire = serde_json::to_value(&rows[0]).unwrap();
-    assert_eq!(wire["user_id"], "9007199254740993");
+    let safe = (1i64 << 53) - 1;
+    for (index, id) in [1, safe - 1, safe, safe + 1, safe + 2, i64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let guild = 11 + index as i64;
+        let nested = id as u64 + 1;
+        tokio_test_block_on(crate::db::insert_event(
+            &db,
+            guild,
+            "message_delete",
+            Some(id),
+            None,
+            &serde_json::json!({"channel_id": id, "message_id": 99, "nested": {"id": nested}}),
+        ))
+        .unwrap();
+        let rows =
+            tokio_test_block_on(crate::db::query_events(&db, guild, None, None, 10)).unwrap();
+        assert_eq!(rows.len(), 1);
+        let data: serde_json::Value =
+            serde_json::from_str(rows[0].data.as_deref().unwrap()).unwrap();
+        for (actual, value) in [
+            (&data["channel_id"], id as u64),
+            (&data["nested"]["id"], nested),
+        ] {
+            let expected = if value <= safe as u64 {
+                serde_json::json!(value)
+            } else {
+                serde_json::json!(value.to_string())
+            };
+            assert_eq!(actual, &expected);
+        }
+        assert_eq!(data["message_id"], 99);
+        let wire = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(wire["user_id"], id.to_string());
+    }
     cleanup_db(&tmp);
 }
 

@@ -101,21 +101,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            store_deadlines(
-                &db,
-                r#"{"g:7":1710000000000,"t:7":1710000001000,"token":1710000001000,"nope":5,"m:bad":9}"#.into(),
-            )
-            .await
-            .unwrap();
-        });
-        let loaded = load_deadlines_sync(&Db::open(&path, 2).unwrap()).unwrap();
-        assert_eq!(loaded.get("g:7"), Some(&1_710_000_000_000));
-        assert_eq!(loaded.get("t:7"), Some(&1_710_000_001_000));
-        assert!(!loaded.contains_key("token"));
-        assert!(!loaded.contains_key("nope"));
-        assert!(!loaded.contains_key("m:bad"));
+        for length in 0..=21 {
+            let id = "7".repeat(length);
+            let keys = [
+                format!("g:{id}"),
+                format!("t:{id}"),
+                format!("m:{id}"),
+                format!("r:{id}:9"),
+                format!("r:9:{id}"),
+            ];
+            for millis in [i64::MIN, 0, 1, 1_710_000_000_000, i64::MAX] {
+                let mut record = serde_json::json!({"global": millis, "token": 5, "m:bad": 9});
+                let mut expected = BTreeMap::new();
+                if millis > 0 {
+                    expected.insert("global".to_owned(), millis);
+                }
+                for key in keys.iter() {
+                    record[key] = millis.into();
+                    if (1..=20).contains(&length) && millis > 0 {
+                        expected.insert(key.clone(), millis);
+                    }
+                }
+                runtime
+                    .block_on(store_deadlines(&db, record.to_string()))
+                    .unwrap();
+                assert_eq!(
+                    load_deadlines_sync(&db).unwrap(),
+                    expected,
+                    "id length {length}, deadline {millis}"
+                );
+            }
+        }
         drop(db);
+        let reopened = Db::open(&path, 2).unwrap();
+        assert_eq!(
+            load_deadlines_sync(&reopened).unwrap(),
+            BTreeMap::from([("global".to_owned(), i64::MAX)])
+        );
+        drop(reopened);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
