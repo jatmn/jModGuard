@@ -240,10 +240,22 @@ async fn async_main() -> Result<()> {
     jmodguard::resources::set_build_commit(option_env!("JMODGUARD_BUILD_SHA"));
     jmodguard::resources::process_started_at_ms();
 
+    if offline_cache {
+        jmodguard_bot::startup::observe_shared_config(cfg).await?;
+        tracing::info!("bot process stopped");
+        return Ok(());
+    }
+
+    let launcher_refusal = jmodguard::launcher_child::refusal_message();
+    if launcher_refusal.is_some() {
+        // A launcher can stop the held bot as soon as health or refusal is visible.
+        jmodguard::arm_shutdown_listener();
+    }
+
     // Liveness must accept before database retry. Platform probes hit this
     // port while `open_with_until_ready` waits on a waking database or a
     // local SQLite lock.
-    if !offline_cache && let Some(bind) = cfg.health_bind() {
+    if let Some(bind) = cfg.health_bind() {
         let listener = jmodguard_bot::health::bind(&bind).await?;
         tokio::spawn(async move {
             if let Err(error) = jmodguard_bot::health::serve_listener_as(listener, "bot").await {
@@ -252,13 +264,7 @@ async fn async_main() -> Result<()> {
         });
     }
 
-    if offline_cache {
-        jmodguard_bot::startup::observe_shared_config(cfg).await?;
-        tracing::info!("bot process stopped");
-        return Ok(());
-    }
-
-    if let Some(message) = jmodguard::launcher_child::refusal_message() {
+    if let Some(message) = launcher_refusal {
         tracing::error!("{message}");
         idle_until_shutdown().await;
         return Ok(());
