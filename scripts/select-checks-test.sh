@@ -48,7 +48,8 @@ all="contracts frontend fmt dylint $api_groups $bot_groups runtime updater core 
 expect "contracts" docs/INSTALL.md
 expect "contracts" README.md
 expect "contracts" config.example.toml
-expect_each "contracts runner-tests" AGENTS.md docs/CI.md
+expect "contracts" AGENTS.md
+expect "contracts runner-tests" docs/CI.md
 # Browser files reach Rust only through the default embed-ui feature, so they
 # skip the API built without it. A real API change still runs both halves once,
 # and integration subsumes the standalone default-feature API/bot builds.
@@ -83,7 +84,7 @@ expect "contracts remote-database supply-chain" scripts/ci-remote-database.sh
 expect "contracts boundaries supply-chain" scripts/check-service-boundaries.sh
 expect_each "contracts pullfrog" \
   scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs .github/workflows/pullfrog.yml .github/dependabot.yml
-expect_each "contracts" scripts/public-install-acceptance-test.sh scripts/dependabot-config-test.sh .githooks/pre-push scripts/install-git-hooks.sh
+expect_each "contracts" scripts/public-install-acceptance-test.sh scripts/dependabot-config-test.sh scripts/check-pinned-facts.sh .githooks/pre-push scripts/install-git-hooks.sh
 # The runner regression suites follow their own inputs, not application code.
 expect "contracts runner-tests supply-chain" scripts/ci-ensure-cargo-tool.sh
 expect "contracts frontend runner-tests" scripts/ci-frontend-node-timeout.sh

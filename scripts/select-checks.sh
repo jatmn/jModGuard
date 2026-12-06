@@ -236,8 +236,8 @@ classify() {
       add runner-tests
       return
       ;;
-    AGENTS.md|docs/CI.md)
-      # The runner's audit-expiry self-check verifies both documents.
+    docs/CI.md)
+      # The audit-expiry self-check reads this file for the enforced date.
       add runner-tests
       return
       ;;
@@ -293,7 +293,7 @@ classify() {
       add boundaries
       return
       ;;
-    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|.githooks/*|scripts/install-git-hooks.sh)
+    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|.githooks/*|scripts/install-git-hooks.sh)
       add contracts
       return
       ;;

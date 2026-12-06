@@ -46,7 +46,6 @@ yaml=".github/dependabot.yml"
 development="development.md"
 ci="docs/CI.md"
 deploy="docs/DEPLOY-BUNNY.md"
-agents="AGENTS.md"
 preflight="scripts/ci-preflight.sh"
 
 for needle in \
@@ -119,7 +118,7 @@ require_contains "$socket_workflow" 'group: socket-scan-${{ github.ref }}'
 require_contains "$socket_workflow" "cancel-in-progress: true"
 # The exact ref-based group above cancels superseded scans. github.sha is valid
 # in the diff's head binding and must not be banned throughout the workflow.
-for doc in AGENTS.md development.md docs/CI.md docs/DEPLOY-BUNNY.md docs/PULLFROG.md; do
+for doc in development.md docs/CI.md docs/DEPLOY-BUNNY.md docs/PULLFROG.md; do
   require_contains "$doc" "SOCKET_SECURITY_API_KEY"
   require_contains "$doc" "not stored in git."
   require_contains "$doc" "uploads discovered Cargo and npm manifests outside ignored paths to Socket"
@@ -138,7 +137,7 @@ do
   require_contains "$yaml" "$needle"
 done
 
-for path in "$development" "$ci" "$deploy" "$agents"; do
+for path in "$development" "$ci" "$deploy"; do
   require_contains "$path" "Dependabot"
 done
 
@@ -156,15 +155,10 @@ require_contains "$deploy" "standard GitHub-hosted runners"
 require_contains "$deploy" "Dependabot on self-hosted runners"
 require_absent "$deploy" "still use GitHub-hosted"
 require_absent "$deploy" "This repository has no GitHub Actions jobs"
-require_contains "$agents" "bash scripts/dependabot-config-test.sh"
-require_contains "$agents" "Dependabot on self-hosted runners"
-require_contains "$agents" "24 hours"
-require_contains "$agents" "no GitHub Actions self-hosted"
 require_contains "$preflight" "bash scripts/dependabot-config-test.sh"
 require_contains "$preflight" "Shared selected GitHub Actions check groups"
 require_contains "$preflight" "Dependabot Updates dynamic workflows are not CI"
 require_contains "$preflight" "npm audit --prefix tools/eslint --audit-level=high"
-require_contains "$agents" "npm audit --prefix tools/eslint --audit-level=high"
 require_contains "$ci" "npm audit --prefix tools/eslint --audit-level=high"
 require_contains "$development" "five open version-update PRs per ecosystem"
 

@@ -390,7 +390,6 @@ if [ "${1:-}" = "--audit-expiry-self-check" ]; then
   [ -n "$rustsec_expiry" ] || fail 'real audit-expiries must list RUSTSEC-2026-0258'
   data_lines="$(grep -cE '^RUSTSEC-' "$real_expiries" || true)"
   [ "$data_lines" = 1 ] || fail 'audit-expiries must contain exactly one advisory line'
-  grep -F "$rustsec_expiry" "$self_root/AGENTS.md" >/dev/null || fail 'AGENTS.md must document the enforced expiry'
   grep -F "$rustsec_expiry" "$self_root/docs/CI.md" >/dev/null || fail 'docs/CI.md must document the enforced expiry'
   grep -F "$rustsec_expiry" "$self_root/.cargo/audit.toml" >/dev/null || fail 'audit.toml must document the enforced expiry'
   day_before="$(TZ=UTC date -u -d "${rustsec_expiry}T00:00:00Z - 1 day" +%Y-%m-%d)"
@@ -1019,6 +1018,9 @@ if should_run boundaries; then
 fi
 
 if should_run contracts; then
+  echo 'ci-preflight: bash scripts/check-pinned-facts.sh'
+  bash scripts/check-pinned-facts.sh
+
   echo 'ci-preflight: bash scripts/public-install-acceptance-test.sh'
   bash scripts/public-install-acceptance-test.sh
 
