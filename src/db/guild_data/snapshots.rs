@@ -514,16 +514,18 @@ impl GuildDataStore {
         let first = operation.clone();
         match self
             .db
-            .with_conn(move |conn| first(conn.transaction_capture_before(deadline, false)?))
+            .with_conn_before(deadline, move |conn| {
+                first(conn.transaction_capture(false)?)
+            })
             .await
         {
             Err(error) if crate::db_compat::is_database_busy(&error) => {
-                // The failed transaction was rolled back before with_conn
+                // The failed transaction was rolled back before checkout
                 // returned. Re-read everything under the existing writer path
                 // once, instead of repeatedly trying to promote stale reads.
                 self.db
-                    .with_conn(move |conn| {
-                        operation(conn.transaction_capture_before(deadline, true)?)
+                    .with_conn_before(deadline, move |conn| {
+                        operation(conn.transaction_capture(true)?)
                     })
                     .await
             }

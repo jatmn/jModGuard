@@ -30,6 +30,47 @@ use crate::types::{
     CommandDef, GLOBAL_SCOPE, GuildSettings, GuildSettingsOverride, RuleDef, resolve_settings,
 };
 
+mod bounded_write {
+    use super::{Connection, Db, Result};
+    use tokio::time::Instant;
+
+    /// Borrows the connection checked out by [`Db::with_conn_before`] with its deadline.
+    pub(crate) struct BoundedConnection<'conn> {
+        connection: &'conn Connection,
+        write_deadline: Option<Instant>,
+    }
+
+    impl BoundedConnection<'_> {
+        pub(crate) fn connection_and_deadline(&self) -> (&Connection, Option<Instant>) {
+            (self.connection, self.write_deadline)
+        }
+    }
+
+    impl Db {
+        /// Applies the pinned write deadline to pool waits, checkout, and the connection
+        /// passed to `f`. Use [`crate::db_compat::DbRuntime::capture_write_deadline`]
+        /// to pin the deadline before the first checkout attempt.
+        pub(crate) async fn with_conn_before<T, F>(
+            &self,
+            write_deadline: Option<Instant>,
+            f: F,
+        ) -> Result<T>
+        where
+            F: FnOnce(BoundedConnection<'_>) -> Result<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.with_conn_deadline(write_deadline, move |connection| {
+                f(BoundedConnection {
+                    connection,
+                    write_deadline,
+                })
+            })
+            .await
+        }
+    }
+}
+pub(crate) use bounded_write::BoundedConnection;
+
 mod primary_outage;
 use primary_outage::{Admission, PrimaryBackoff, PrimaryOutageGate, PrimaryOutageReported};
 
@@ -1600,10 +1641,10 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.with_conn_before(None, f).await
+        self.with_conn_deadline(None, f).await
     }
 
-    async fn with_conn_before<T, F>(
+    async fn with_conn_deadline<T, F>(
         &self,
         write_deadline: Option<tokio::time::Instant>,
         f: F,

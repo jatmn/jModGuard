@@ -1953,11 +1953,8 @@ impl Connection {
         Ok(transaction)
     }
 
-    /// Snapshot capture reads before acquiring the writer lock. A concurrent
-    /// writer can invalidate promotion; the capture owner must restart the
-    /// entire operation on a proven busy error, never reuse the read results.
     #[track_caller]
-    pub(crate) fn transaction_capture_before(
+    fn transaction_capture_with_deadline(
         &self,
         write_deadline: Option<Instant>,
         immediate: bool,
@@ -2157,6 +2154,23 @@ impl Connection {
 
     pub fn take_config_version(&self) -> u64 {
         self.config_version.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl crate::db::BoundedConnection<'_> {
+    /// Opens capture on the connection supplied by [`crate::db::Db::with_conn_before`].
+    ///
+    /// Deferred capture reads before acquiring the writer lock. A concurrent
+    /// writer can invalidate promotion. On a proven busy error, the capture
+    /// owner restarts the entire operation using the original write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_capture(&self, immediate: bool) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        anyhow::ensure!(
+            write_deadline.is_some() || !connection.runtime.is_remote(),
+            "remote capture requires a checkout write deadline"
+        );
+        connection.transaction_capture_with_deadline(write_deadline, immediate)
     }
 }
 
@@ -4109,7 +4123,7 @@ mod tests {
             .unwrap();
         let writer = Connection::open(&path).unwrap();
         let mut capture = reader
-            .transaction_capture_before(reader.runtime.capture_write_deadline(), false)
+            .transaction_capture_with_deadline(reader.runtime.capture_write_deadline(), false)
             .unwrap();
         let before: i64 = capture
             .query_row("SELECT value FROM counter", (), |r| Ok(r.get(0)?))
