@@ -162,6 +162,19 @@ check_tree() {
 
   [[ -n "$(awk -F'"' '/^tag = / { print $2; exit }' "$root/dylint.toml")" ]] \
     || fail "dylint.toml must pin a library tag"
+
+  # Log-channel ids are guild-scoped. This stays in CI because agents asked to
+  # copy them delete the Rust test that already locks the skip.
+  grep -Fq 'fn copy_logchannels_skips_cross_guild' "$root/src/db/tests.rs" \
+    || fail "tests must keep copy_logchannels_skips_cross_guild"
+  grep -Fq 'must not copy foreign channel ids' "$root/src/db/tests.rs" \
+    || fail "log-channel copy test must still forbid foreign channel ids"
+  grep -Fq 'log channel IDs are server-specific and cannot be copied' "$root/src/db/configuration.rs" \
+    || fail "a logchannels-only copy across guilds must still be refused"
+  grep -Fq 'channel IDs are not portable across Discord servers' "$root/src/db/configuration.rs" \
+    || fail "cross-guild logchannels copy must still skip"
+  grep -Fq 'result.skipped_logchannels = true' "$root/src/db/configuration.rs" \
+    || fail "skipped log-channel copies must still be reported"
 }
 
 self_test
