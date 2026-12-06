@@ -9506,10 +9506,13 @@ test('a request reference in an ordinary API error preserves the session', () =>
   const h = harness();
   const me = { id: "42", owner: true };
   h.app.state.me = me;
+  const references = ['401', '(401)', 'req-401/ref', 'ref 401 retry'];
+  for (let at = 0; at <= 5; at++) {
+    references.push('abcde'.slice(0, at) + '401' + 'abcde'.slice(at));
+  }
   for (const status of [400, 403, 404, 409, 429, 500, 503]) {
-    for (let at = 0; at <= 5; at++) {
-      const reference = 'abcdef'.slice(0, at) + '401' + 'abcde'.slice(at);
-      assert.equal(h.app.handleAuthLoss({ status, message: `Request ${reference} is unavailable` }), false);
+    for (const reference of references) {
+      assert.equal(h.app.handleAuthLoss({ status, message: `Request ${reference} is unavailable` }), false, `${status}: ${reference}`);
       assert.equal(h.app.state.me, me);
     }
   }
