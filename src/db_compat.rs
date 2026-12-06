@@ -1953,24 +1953,6 @@ impl Connection {
         Ok(transaction)
     }
 
-    /// Snapshot capture reads before acquiring the writer lock. A concurrent
-    /// writer can invalidate promotion; the capture owner must restart the
-    /// entire operation on a proven busy error, never reuse the read results.
-    ///
-    /// Requires a [`crate::db::BoundedWriteDeadline`] from
-    /// [`crate::db::Db::with_conn_before`] so connection checkout, permit waits, and
-    /// recovery probes share the same pinned write deadline. Pass
-    /// [`DbRuntime::capture_write_deadline`] to that checkout; a raw instant cannot
-    /// open this transaction.
-    #[track_caller]
-    pub(crate) fn transaction_capture_before(
-        &self,
-        write_deadline: crate::db::BoundedWriteDeadline,
-        immediate: bool,
-    ) -> Result<Transaction> {
-        self.transaction_capture_with_deadline(write_deadline.instant(), immediate)
-    }
-
     #[track_caller]
     fn transaction_capture_with_deadline(
         &self,
@@ -2172,6 +2154,23 @@ impl Connection {
 
     pub fn take_config_version(&self) -> u64 {
         self.config_version.swap(0, Ordering::AcqRel)
+    }
+}
+
+impl crate::db::BoundedConnection<'_> {
+    /// Opens capture on the connection supplied by [`crate::db::Db::with_conn_before`].
+    ///
+    /// Deferred capture reads before acquiring the writer lock. A concurrent
+    /// writer can invalidate promotion. On a proven busy error, the capture
+    /// owner restarts the entire operation using the original write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_capture(&self, immediate: bool) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        anyhow::ensure!(
+            write_deadline.is_some() || !connection.runtime.is_remote(),
+            "remote capture requires a checkout write deadline"
+        );
+        connection.transaction_capture_with_deadline(write_deadline, immediate)
     }
 }
 

@@ -514,8 +514,8 @@ impl GuildDataStore {
         let first = operation.clone();
         match self
             .db
-            .with_conn_before(deadline, move |conn, bounded| {
-                first(conn.transaction_capture_before(bounded, false)?)
+            .with_conn_before(deadline, move |conn| {
+                first(conn.transaction_capture(false)?)
             })
             .await
         {
@@ -524,8 +524,8 @@ impl GuildDataStore {
                 // returned. Re-read everything under the existing writer path
                 // once, instead of repeatedly trying to promote stale reads.
                 self.db
-                    .with_conn_before(deadline, move |conn, bounded| {
-                        operation(conn.transaction_capture_before(bounded, true)?)
+                    .with_conn_before(deadline, move |conn| {
+                        operation(conn.transaction_capture(true)?)
                     })
                     .await
             }

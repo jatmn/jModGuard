@@ -1994,6 +1994,23 @@ async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_capture_requires_a_checkout_write_deadline() {
+    let fixture = HranaFixture::start().await;
+    let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
+
+    let error = remote
+        .with_conn_before(None, |conn| conn.transaction_capture(false)?.finish_read())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "remote capture requires a checkout write deadline"
+    );
+    assert!(fixture.take_statements().is_empty(), "capture started SQL");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
     let path = super::tmp_db_path("remote_capture_promotion");
     let local = Db::open(&path, 2).unwrap();
@@ -2003,8 +2020,8 @@ async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
     let deadline = remote.connections.runtime.capture_write_deadline();
 
     remote
-        .with_conn_before(deadline, move |conn, bounded| {
-            let mut tx = conn.transaction_capture_before(bounded, false)?;
+        .with_conn_before(deadline, move |conn| {
+            let mut tx = conn.transaction_capture(false)?;
             let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
             // The final read succeeded before the interactive deadline.
             clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET + Duration::from_millis(500));
@@ -2041,8 +2058,8 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
         let clock = Arc::clone(&clock);
         let deadline = remote.runtime.capture_write_deadline();
         let error = remote
-            .with_conn_before(deadline, move |conn, bounded| {
-                let mut tx = conn.transaction_capture_before(bounded, false)?;
+            .with_conn_before(deadline, move |conn| {
+                let mut tx = conn.transaction_capture(false)?;
                 let _: i64 = tx.query_row("SELECT 1", (), |row| Ok(row.get(0)?))?;
                 // Preflight returned successfully, then the budget expired
                 // before the first required write.

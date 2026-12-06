@@ -31,30 +31,45 @@ use crate::types::{
 };
 
 mod bounded_write {
+    use super::{Connection, Db, Result};
     use tokio::time::Instant;
 
-    /// Proof that [`super::Db::with_conn_before`] bounded connection checkout by this deadline.
-    ///
-    /// [`crate::db_compat::Connection::transaction_capture_before`] accepts only this proof.
-    /// Pass [`crate::db_compat::DbRuntime::capture_write_deadline`] to `with_conn_before`.
-    /// `Db::with_conn` does not mint it, so a capture transaction cannot skip the deadline
-    /// while it waits for a pool permit or a connection.
-    #[derive(Clone, Copy)]
-    pub struct BoundedWriteDeadline {
-        deadline: Option<Instant>,
+    /// Borrows the connection checked out by [`Db::with_conn_before`] with its deadline.
+    pub(crate) struct BoundedConnection<'conn> {
+        connection: &'conn Connection,
+        write_deadline: Option<Instant>,
     }
 
-    impl BoundedWriteDeadline {
-        pub(super) fn mint(deadline: Option<Instant>) -> Self {
-            Self { deadline }
+    impl BoundedConnection<'_> {
+        pub(crate) fn connection_and_deadline(&self) -> (&Connection, Option<Instant>) {
+            (self.connection, self.write_deadline)
         }
+    }
 
-        pub(crate) fn instant(self) -> Option<Instant> {
-            self.deadline
+    impl Db {
+        /// Applies the pinned write deadline to pool waits, checkout, and the connection
+        /// passed to `f`. Use [`crate::db_compat::DbRuntime::capture_write_deadline`]
+        /// to pin the deadline before the first checkout attempt.
+        pub(crate) async fn with_conn_before<T, F>(
+            &self,
+            write_deadline: Option<Instant>,
+            f: F,
+        ) -> Result<T>
+        where
+            F: FnOnce(BoundedConnection<'_>) -> Result<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.with_conn_deadline(write_deadline, move |connection| {
+                f(BoundedConnection {
+                    connection,
+                    write_deadline,
+                })
+            })
+            .await
         }
     }
 }
-pub(crate) use bounded_write::BoundedWriteDeadline;
+pub(crate) use bounded_write::BoundedConnection;
 
 mod primary_outage;
 use primary_outage::{Admission, PrimaryBackoff, PrimaryOutageGate, PrimaryOutageReported};
@@ -1627,25 +1642,6 @@ impl Db {
         T: Send + 'static,
     {
         self.with_conn_deadline(None, f).await
-    }
-
-    /// Runs `f` after bounding permit waits and connection checkout by `write_deadline`.
-    ///
-    /// The closure receives a [`BoundedWriteDeadline`]. Capture transactions accept
-    /// only that proof, so `DbRuntime::capture_write_deadline` must be passed here
-    /// instead of into `Db::with_conn`.
-    pub(crate) async fn with_conn_before<T, F>(
-        &self,
-        write_deadline: Option<tokio::time::Instant>,
-        f: F,
-    ) -> Result<T>
-    where
-        F: FnOnce(&mut Connection, BoundedWriteDeadline) -> Result<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let bounded = bounded_write::BoundedWriteDeadline::mint(write_deadline);
-        self.with_conn_deadline(write_deadline, move |conn| f(conn, bounded))
-            .await
     }
 
     async fn with_conn_deadline<T, F>(

@@ -473,12 +473,11 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
         #[cfg(test)]
         let after_due_read = db.after_advised_due_read.lock().unwrap().take();
         let result = db
-            .with_conn_before(write_deadline, move |conn, bounded| {
+            .with_conn_before(write_deadline, move |conn| {
                 claim_advised_bot_action_conn(
                     conn,
                     now,
                     true,
-                    bounded,
                     #[cfg(test)]
                     after_due_read,
                 )
@@ -499,12 +498,11 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
     } else {
         None
     };
-    db.with_conn_before(write_deadline, move |conn, bounded| {
+    db.with_conn_before(write_deadline, move |conn| {
         claim_advised_bot_action_conn(
             conn,
             now,
             false,
-            bounded,
             #[cfg(test)]
             None,
         )
@@ -513,16 +511,16 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
 }
 
 fn claim_advised_bot_action_conn(
-    conn: &Connection,
+    conn: super::BoundedConnection<'_>,
     now: i64,
     promote: bool,
-    write_deadline: super::BoundedWriteDeadline,
     #[cfg(test)] after_due_read: Option<super::AdvisedClaimHook>,
 ) -> Result<Option<BotAction>> {
+    let (connection, deadline) = conn.connection_and_deadline();
     let mut tx = if promote {
-        conn.transaction_capture_before(write_deadline, false)?
+        conn.transaction_capture(false)?
     } else {
-        conn.transaction_primary_snapshot_before(write_deadline.instant())?
+        connection.transaction_primary_snapshot_before(deadline)?
     };
     let due: bool = tx.query_row(&poll_due_sql(), params![now], |r| Ok(r.get(0)?))?;
     if !due {
@@ -539,7 +537,7 @@ fn claim_advised_bot_action_conn(
         tx
     } else {
         tx.finish_read()?;
-        conn.transaction_immediate_before(write_deadline.instant())?
+        connection.transaction_immediate_before(deadline)?
     };
     claim_bot_action_tx(tx, now)
 }
