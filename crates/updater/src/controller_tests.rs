@@ -345,6 +345,8 @@ fn controller(
         maintenance: None,
         health: None,
         health_bind: None,
+        control_read_entered: None,
+        health_handoff: None,
         exit_control_gate: None,
         readiness_error_gate: None,
         before_idle_gate: None,
@@ -4066,6 +4068,69 @@ async fn assert_launcher_health(addr: std::net::SocketAddr, reason: &str) {
     }
 }
 
+/// A ready future can win Tokio's timeout even when its last poll returned late.
+async fn within_restart_budget<T>(budget: Duration, work: impl Future<Output = T>) -> T {
+    let started = Instant::now();
+    let value = tokio::time::timeout(budget, work)
+        .await
+        .expect("restart deadline expired");
+    assert!(
+        started.elapsed() < budget,
+        "restart completed after {budget:?}"
+    );
+    value
+}
+
+fn observe_once(
+    slot: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    *slot = Some(send);
+    receive
+}
+
+async fn assert_health_after(
+    event: tokio::sync::oneshot::Receiver<()>,
+    addr: std::net::SocketAddr,
+) {
+    event.await.expect("supervisor dropped the health handoff");
+    assert!(
+        read_launcher_health(addr).await,
+        "launcher did not answer /health"
+    );
+}
+
+/// Observe the owned child's exit without reaping it or yielding the current
+/// Tokio thread to the launcher's watcher. P_PID also works without pidfd_open.
+fn wait_for_child_exit(pid: u32, limit: Duration) {
+    let (send, exit) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // SAFETY: info is writable and WNOWAIT leaves this child for its owner.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                break Err(error);
+            }
+        };
+        let _ = send.send(result);
+    });
+    exit.recv_timeout(limit)
+        .expect("child exit deadline expired")
+        .expect("waitid failed to observe the owned child");
+}
+
 #[tokio::test]
 async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     let root = std::env::temp_dir().join(format!("health-stall-{:032x}", rand::random::<u128>()));
@@ -4082,13 +4147,9 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join("health-bound-health-child");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4127,23 +4188,21 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
         }));
         ready.await.unwrap();
     }
-    let tick = tokio::spawn(async move {
+    let control_read = observe_once(&mut bot.control_read_entered);
+    let mut tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
     tokio::time::timeout(POLL, async {
-        loop {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        control_read.await.unwrap();
         assert_launcher_health(addr, "not ready").await;
     })
     .await
     .expect("health remained unbound behind the stalled database step");
-    tokio::time::sleep(POLL).await;
-    assert!(!tick.is_finished(), "database step must still be stalled");
+    assert!(
+        tokio::time::timeout(POLL, &mut tick).await.is_err(),
+        "database step must remain stalled for a poll"
+    );
     assert_launcher_health(addr, "not ready").await;
     drop(releases);
     for blocker in blockers {
@@ -4195,13 +4254,9 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
         "control error must not skip the local restart"
     );
     assert!(bot.health.is_none(), "live child owns health");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("restarted child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("restarted child never bound health");
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
             .await
@@ -4216,13 +4271,9 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
     tokio::fs::remove_file(&bound).await.unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     assert!(bot.health.is_none());
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("replacement never acquired health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("replacement never acquired health");
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
             .await
@@ -4255,13 +4306,9 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
     .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join("health-bound-health-live");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4274,9 +4321,8 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
     bot.idle().await.unwrap();
     assert!(bot.health.is_none(), "live child owns health");
 
-    // Hold every pool permit before the tick. One current-thread yield then
-    // polls tick() through its live-child check and parks it on the database
-    // acquire, before this test is allowed to exit the child.
+    // On this current-thread runtime the test resumes after the tick reaches
+    // its upgrade read and parks on the two occupied pool connections.
     let mut releases = Vec::new();
     let mut blockers = Vec::new();
     for _ in 0..2 {
@@ -4295,11 +4341,16 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
         }));
         ready.await.unwrap();
     }
+    let handoff = observe_once(&mut bot.health_handoff);
+    let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !tick.is_finished(),
         "database step must stall while the child is still running"
@@ -4309,19 +4360,9 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
         "launcher must not own health before the live child exits"
     );
     publish_exit_code(root.join("exit-code-health-live"), 1).await;
-    let recovered = tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(
-        recovered.is_ok(),
-        "health remained unbound after the child exited during the stalled database step"
-    );
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health remained unbound after the child exited during the stalled database step");
     assert_launcher_health(addr, "not ready").await;
     assert!(
         !tick.is_finished(),
@@ -4392,13 +4433,9 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join("health-bound-health-token");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4428,11 +4465,16 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
         }));
         ready.await.unwrap();
     }
+    let handoff = observe_once(&mut bot.health_handoff);
+    let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !tick.is_finished(),
         "database step must stall while the child is running"
@@ -4442,16 +4484,9 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
     )
     .await;
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("health remained unbound after token rejection during the stalled step");
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health remained unbound after token rejection during the stalled step");
     assert_launcher_health(addr, "discord token rejected").await;
     assert!(!tick.is_finished());
     drop(releases);
@@ -4493,13 +4528,9 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4518,8 +4549,9 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
         .child
         .id()
         .expect("live child pid");
+    let (entered, reached) = tokio::sync::oneshot::channel();
     let (release_gate, gate) = tokio::sync::oneshot::channel();
-    bot.before_idle_gate = Some(gate);
+    bot.before_idle_gate = Some((entered, gate));
     let control = bot.control.clone();
 
     let mut releases = Vec::new();
@@ -4540,11 +4572,12 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
         }));
         ready.await.unwrap();
     }
+    let handoff = observe_once(&mut bot.health_handoff);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
     assert!(
         !tick.is_finished(),
         "tick must wait after the hold check while the child is still alive"
@@ -4558,33 +4591,23 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
         jmodguard::launcher_child::DISCORD_TOKEN_REJECTED_EXIT_CODE,
     )
     .await;
-    tokio::time::timeout(POLL, async {
-        loop {
-            if child_is_zombie(pid) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child did not exit 78 before idle");
-    let stalled = tokio::spawn(async move { control.component("bot").await });
-    tokio::task::yield_now().await;
+    wait_for_child_exit(pid, POLL);
+    assert!(child_is_zombie(pid));
+    let mut read = Box::pin(async move { control.component("bot").await });
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    let stalled = tokio::spawn(read);
     assert!(
         !stalled.is_finished(),
         "control read must be stalled before idle runs"
     );
     release_gate.send(()).unwrap();
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("health stayed down after exit 78 while the control read was stalled");
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health stayed down after exit 78 while the control read was stalled");
     assert!(
         !stalled.is_finished(),
         "control read must still be stalled after health returns"
@@ -4645,6 +4668,18 @@ async fn block_sqlite_pool(
     (releases, blockers)
 }
 
+/// Move the fixture clock to the last instant before the first retry is due.
+fn advance_to_before_crash_retry(bot: &mut Supervisor) -> Instant {
+    let retry_at = bot.restart.crash_clock.unwrap() + POLL;
+    assert_eq!(
+        bot.restart.not_before,
+        Some(retry_at),
+        "first crash must defer restart by one poll"
+    );
+    bot.restart.crash_clock = Some(retry_at - Duration::from_nanos(1));
+    retry_at
+}
+
 /// Exit 1 lands after `idle` saw the child alive and before the pre-control hold
 /// check. That check reaps it. `/health` has to answer within one poll while the
 /// SQLite pool is still blocked, and the exit is counted once for restart.
@@ -4664,14 +4699,11 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
         .await
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
+    bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4690,14 +4722,17 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
         .child
         .id()
         .expect("live child pid");
+    let (entered, reached) = tokio::sync::oneshot::channel();
     let (release_gate, gate) = tokio::sync::oneshot::channel();
-    bot.after_idle_gate = Some(gate);
+    bot.after_idle_gate = Some((entered, gate));
     let (releases, blockers) = block_sqlite_pool(&db).await;
+    let handoff = observe_once(&mut bot.health_handoff);
+    let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
     assert!(
         !tick.is_finished(),
         "tick must wait after idle while the child is still alive"
@@ -4708,27 +4743,16 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
     );
     let exit = root.join(format!("exit-code-{name}"));
     publish_exit_code(&exit, 1).await;
-    tokio::time::timeout(POLL, async {
-        loop {
-            if child_is_zombie(pid) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child did not exit 1 before the pre-control hold check");
+    wait_for_child_exit(pid, POLL);
+    assert!(child_is_zombie(pid));
     release_gate.send(()).unwrap();
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("health stayed down after exit 1 while the database was blocked");
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health stayed down after exit 1 while the database was blocked");
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !tick.is_finished(),
         "database must still be blocked after health returns"
@@ -4747,7 +4771,7 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
     );
     assert_launcher_health(addr, "not ready").await;
     assert!(bot.restart_intent == RestartIntent::Retry);
-    assert!(bot.restart.waiting(Instant::now()));
+    let retry_at = advance_to_before_crash_retry(&mut bot);
     assert_eq!(bot.restart.failures, 1);
     assert!(bot.running.is_none());
     assert_eq!(child_start_count(&root, name), 1);
@@ -4757,26 +4781,14 @@ async fn ordinary_exit_after_idle_keeps_health_during_stalled_control() {
         1,
         "backoff must hold the restart"
     );
-    bot.restart.not_before = None;
+    bot.restart.crash_clock = Some(retry_at);
     tokio::fs::remove_file(&exit).await.unwrap();
     tokio::fs::remove_file(&bound).await.unwrap();
-    let marker_changes = watch_fixture_changes(&root, libc::IN_MOVED_TO).unwrap();
     bot.tick().await.unwrap();
     // The child records its start before publishing the health-bound marker.
-    tokio::time::timeout(POLL, async {
-        use std::io::Read;
-        let mut events = [0; 4096];
-        while !bound.exists() {
-            marker_changes
-                .async_io(tokio::io::Interest::READABLE, |mut file| {
-                    file.read(&mut events)
-                })
-                .await
-                .unwrap();
-        }
-    })
-    .await
-    .expect("restarted child never published its health-bound marker");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("restarted child never published its health-bound marker");
     assert_eq!(child_start_count(&root, name), 2);
     bot.stop_application().await.unwrap();
     bot.end_idle().await.unwrap();
@@ -4802,14 +4814,11 @@ async fn ordinary_exit_during_blocked_pool_restores_health() {
         .await
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
+    bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4829,11 +4838,16 @@ async fn ordinary_exit_during_blocked_pool_restores_health() {
         .id()
         .expect("live child pid");
     let (releases, blockers) = block_sqlite_pool(&db).await;
+    let handoff = observe_once(&mut bot.health_handoff);
+    let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !tick.is_finished(),
         "database step must stall while the child is still running"
@@ -4847,16 +4861,9 @@ async fn ordinary_exit_during_blocked_pool_restores_health() {
         "launcher must not own health before the live child exits"
     );
     publish_exit_code(root.join(format!("exit-code-{name}")), 1).await;
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("health stayed down after exit 1 while the database was blocked");
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health stayed down after exit 1 while the database was blocked");
     assert!(
         !tick.is_finished(),
         "database must still be blocked after health returns"
@@ -4875,7 +4882,11 @@ async fn ordinary_exit_during_blocked_pool_restores_health() {
     );
     assert_launcher_health(addr, "not ready").await;
     assert!(bot.restart_intent == RestartIntent::Retry);
-    assert!(bot.restart.waiting(Instant::now()));
+    advance_to_before_crash_retry(&mut bot);
+    assert!(
+        !bot.tick().await.unwrap(),
+        "crash backoff must hold the restart"
+    );
     assert_eq!(bot.restart.failures, 1);
     assert!(bot.running.is_none());
     assert_eq!(child_start_count(&root, name), 1);
@@ -4906,14 +4917,11 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
         .await
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
+    bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     let bound = root.join("health-bound-health-receipt");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -4944,8 +4952,10 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
         )),
         launcher: None,
     });
-    bot.activation_receipts.schedule =
-        ReceiptSchedule::After(Instant::now() + Duration::from_secs(60));
+    // Use the receipt policy's capped one-minute delay.
+    bot.activation_receipts.attempt = 6;
+    bot.activation_receipts.defer();
+    let retry_at = advance_to_before_crash_retry(&mut bot);
     assert!(
         !bot.tick().await.unwrap(),
         "crash backoff still holds the restart"
@@ -4954,7 +4964,7 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
     assert_eq!(child_start_count(&root, "health-receipt"), 1);
     assert_launcher_health(addr, "not ready").await;
 
-    bot.restart.not_before = None;
+    bot.restart.crash_clock = Some(retry_at);
     tokio::fs::remove_file(&exit).await.unwrap();
     tokio::fs::remove_file(&bound).await.unwrap();
     let mut releases = Vec::new();
@@ -4975,23 +4985,24 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
         }));
         ready.await.unwrap();
     }
-    let started = Instant::now();
-    let tick = tokio::spawn(async move {
+    let control_read = observe_once(&mut bot.control_read_entered);
+    let mut tick = Box::pin(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            assert!(
-                !tick.is_finished(),
-                "database step finished before the child restarted"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    within_restart_budget(POLL, async {
+        tokio::select! {
+            biased;
+            _ = &mut tick => panic!("database step finished before the child restarted"),
+            () = wait_for_marker(&bound) => {}
         }
     })
-    .await
-    .expect("child was not restarted while the receipt database call was stalled");
-    assert!(started.elapsed() < POLL);
+    .await;
+    let tick = tokio::spawn(tick);
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!tick.is_finished());
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
@@ -5067,24 +5078,18 @@ async fn control_link_unavailable_receipt_restarts_without_waiting() {
     });
     bot.idle().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
-    let started = Instant::now();
-    assert!(!bot.tick().await.unwrap());
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "receipt failure delayed restart by {:?}",
-        started.elapsed()
+        !within_restart_budget(Duration::from_secs(2), bot.tick())
+            .await
+            .unwrap()
     );
     assert!(bot.running.as_ref().unwrap().child.id().is_some());
     assert!(bot.health.is_none());
     assert!(bot.pending_failure.is_some());
     let bound = root.join("health-bound-health-link");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("restarted child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("restarted child never bound health");
     assert_eq!(
         tokio::net::TcpListener::bind(addr)
             .await
@@ -5142,14 +5147,11 @@ async fn exit_during_invalid_upgrade(
     .await
     .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
+    bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -5179,11 +5181,16 @@ async fn exit_during_invalid_upgrade(
         }));
         ready.await.unwrap();
     }
+    let handoff = observe_once(&mut bot.health_handoff);
+    let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
         (bot, result)
     });
-    tokio::task::yield_now().await;
+    tokio::time::timeout(POLL, control_read)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         !tick.is_finished(),
         "database step must stall while the child is still running"
@@ -5193,16 +5200,9 @@ async fn exit_during_invalid_upgrade(
         "launcher must not own health before the live child exits"
     );
     publish_exit_code(root.join(format!("exit-code-{name}")), code).await;
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("health remained unbound after the child exited during the failed read");
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
+        .await
+        .expect("health remained unbound after the child exited during the failed read");
     assert!(!tick.is_finished(), "database step must still be stalled");
     drop(releases);
     for blocker in blockers {
@@ -5221,10 +5221,15 @@ async fn control_error_after_exit_during_stall_still_restarts() {
     let (mut bot, db, root, addr) = exit_during_invalid_upgrade(name, "1").await;
     assert!(bot.running.is_none());
     assert!(bot.restart_intent == RestartIntent::Retry);
-    assert!(bot.restart.waiting(Instant::now()));
+    let retry_at = advance_to_before_crash_retry(&mut bot);
+    assert!(
+        !bot.tick().await.unwrap(),
+        "crash backoff must hold the restart"
+    );
+    assert!(bot.running.is_none());
     assert_launcher_health(addr, "not ready").await;
     // Backoff has elapsed. The same control error must not block the restart.
-    bot.restart.not_before = None;
+    bot.restart.crash_clock = Some(retry_at);
     tokio::fs::remove_file(root.join(format!("exit-code-{name}")))
         .await
         .unwrap();
@@ -5234,24 +5239,11 @@ async fn control_error_after_exit_during_stall_still_restarts() {
     let error = bot.tick().await.unwrap_err();
     assert!(error.to_string().contains("expected value"), "{error:#}");
     assert!(bot.running.as_ref().unwrap().child.id().is_some());
-    // Spawn returns before the child writes its start line. Wait for that
-    // event instead of assuming the process has been scheduled.
-    tokio::time::timeout(POLL, async {
-        while child_start_count(&root, name) < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("restarted child never published its start");
-    assert_eq!(child_start_count(&root, name), 2);
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("restarted child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("restarted child never bound health");
+    assert_eq!(child_start_count(&root, name), 2);
     assert!(bot.health.is_none(), "restarted child owns health");
     // A later failed read must leave that child running.
     let error = bot.tick().await.unwrap_err();
@@ -5301,13 +5293,9 @@ async fn standby_child_is_not_restarted_when_control_fails() {
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     let addr: std::net::SocketAddr = tokio::fs::read_to_string(&bound)
         .await
         .unwrap()
@@ -5383,15 +5371,11 @@ async fn failed_restart_keeps_launcher_health() {
     bot.restart_target.as_mut().unwrap().path = child;
     assert!(!bot.tick().await.unwrap());
     assert!(bot.running.as_ref().unwrap().child.id().is_some());
-    assert_eq!(child_start_count(&root, "health-re"), 1);
     let bound = root.join("health-bound-health-re");
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("retried child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("retried child never bound health");
+    assert_eq!(child_start_count(&root, "health-re"), 1);
     assert!(bot.health.is_none(), "retried child owns health");
     bot.stop_application().await.unwrap();
     assert_launcher_health(addr, "not ready").await;
@@ -5418,12 +5402,8 @@ async fn child_exit_without_pidfd_still_binds_health() {
     });
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        watch.await.unwrap();
+        assert!(read_launcher_health(addr).await);
     })
     .await
     .expect("pid fallback did not bind health");
@@ -5436,8 +5416,7 @@ async fn child_exit_without_pidfd_still_binds_health() {
         child_liveness_pid(pid).unwrap(),
         ChildLiveness::Reaped
     ));
-    let _ = cancel.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), watch).await;
+    drop(cancel);
     let serve = bound.lock().unwrap().take();
     if let Some(serve) = serve {
         serve.abort();
@@ -5464,13 +5443,9 @@ async fn supervisor_reap_binds_health_before_stalled_exit_control_read() {
         .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
     let bound = root.join(format!("health-bound-{name}"));
-    tokio::time::timeout(POLL, async {
-        while !bound.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("child never bound health");
+    tokio::time::timeout(POLL, wait_for_marker(&bound))
+        .await
+        .expect("child never bound health");
     bot.health_bind = Some(addr.to_string());
     bot.arm_child_health_watch();
     assert!(
@@ -5491,64 +5466,38 @@ async fn supervisor_reap_binds_health_before_stalled_exit_control_read() {
         .expect("live child pid");
     // Block this thread so the watcher cannot observe the exit before the reap.
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if bot
-            .running
+    wait_for_child_exit(pid, Duration::from_secs(2));
+    assert!(
+        bot.running
             .as_mut()
             .unwrap()
             .child
             .try_wait()
             .unwrap()
             .is_some()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "supervisor did not reap the killed child"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    tokio::time::timeout(POLL, async {
-        loop {
-            if bot
-                .child_watch
-                .as_ref()
-                .unwrap()
-                .task
-                .as_ref()
-                .unwrap()
-                .is_finished()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("watcher did not exit after the supervisor reaped first");
+    );
+    let watcher = bot.child_watch.as_mut().unwrap().task.take().unwrap();
+    tokio::time::timeout(POLL, watcher)
+        .await
+        .expect("watcher did not exit after the supervisor reaped first")
+        .unwrap();
     assert!(
         !launcher_health_responds(addr).await,
         "a reaped observation must not bind health"
     );
 
     let (release, gate) = tokio::sync::oneshot::channel();
-    bot.exit_control_gate = Some(gate);
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    bot.exit_control_gate = Some((entered, gate));
+    let handoff = observe_once(&mut bot.health_handoff);
     let normal = tokio::spawn(async move {
         let result = bot.normal().await;
         (bot, result)
     });
-    tokio::time::timeout(POLL, async {
-        loop {
-            if launcher_health_responds(addr).await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(POLL, assert_health_after(handoff, addr))
     .await
     .expect("health stays unbound after normal() reaps the child and stalls on the error-path upgrade lookup");
+    tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
     assert!(
         !normal.is_finished(),
         "post-exit control read must still be stalled"
@@ -5728,7 +5677,8 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
     bot.arm_child_health_watch();
     let pid = bot.running.as_ref().unwrap().child.id().unwrap();
     let (release, gate) = tokio::sync::oneshot::channel();
-    bot.before_idle_gate = Some(gate);
+    let (entered, mut reached) = tokio::sync::oneshot::channel();
+    bot.before_idle_gate = Some((entered, gate));
     {
         let recovery = bot.bind_health_after_observed_exit();
         tokio::pin!(recovery);
@@ -5739,13 +5689,13 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
                 .await
                 .is_pending()
         );
+        reached
+            .try_recv()
+            .expect("recovery must be parked before idle");
         publish_exit_code_sync(&root.join(format!("exit-code-{name}")), 78);
         std::fs::remove_file(&hold).unwrap();
-        let deadline = Instant::now() + POLL;
-        while !child_is_zombie(pid) {
-            assert!(Instant::now() < deadline, "fixture child did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_child_exit(pid, POLL);
+        assert!(child_is_zombie(pid));
         release.send(()).unwrap();
         // The second check must reap/classify the exit before the watcher runs.
         tokio::time::timeout(POLL, recovery).await.unwrap().unwrap();
@@ -5761,7 +5711,7 @@ async fn readiness_recovery_holds_token_exit_between_status_checks() {
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     let (root, db, mut bot, candidate, server) =
         independent_exiting_bot_prepared(78, |bot| bot.fail_rejected_candidate_write = true).await;
@@ -5771,7 +5721,10 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     tokio::fs::remove_file(&exit).await.unwrap();
     let hold = root.join("hold-desired-bot-ready");
     tokio::fs::write(&hold, "hold").await.unwrap();
-    bot.restart.auth_retry_at = Some(Instant::now());
+    *bot.restart
+        .auth_retry_at
+        .as_mut()
+        .expect("first token hold") -= Duration::from_secs(30 * 60);
     bot.tick().await.unwrap();
     assert!(bot.standby.is_some());
     assert!(
@@ -5789,6 +5742,10 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     drop(reserved);
     bot.health_bind = Some(addr.to_string());
     let pid = bot.running.as_ref().unwrap().child.id().unwrap();
+    assert!(
+        bot.child_watch.is_none(),
+        "normal must handle this exit with no health watcher armed"
+    );
     let (entered, reached) = tokio::sync::oneshot::channel();
     let (release, gate) = tokio::sync::oneshot::channel();
     bot.readiness_error_gate = Some((entered, gate));
@@ -5799,13 +5756,8 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     tokio::time::timeout(POLL, reached).await.unwrap().unwrap();
     publish_exit_code(&exit, 78).await;
     tokio::fs::remove_file(&hold).await.unwrap();
-    tokio::time::timeout(POLL, async {
-        while !child_is_zombie(pid) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_child_exit(pid, POLL);
+    assert!(child_is_zombie(pid));
     release.send(()).unwrap();
     let (mut bot, result) = tokio::time::timeout(POLL, normal).await.unwrap().unwrap();
     assert!(bot.restart.auth_admission == AuthAdmission::Held);
@@ -5828,7 +5780,10 @@ async fn readiness_recovery_keeps_unsaved_candidate_through_auth_retry() {
     // Marker writes still fail: retry must use retained candidate/standby,
     // not restore the installed or baked release.
     tokio::fs::remove_file(&exit).await.unwrap();
-    bot.restart.auth_retry_at = Some(Instant::now());
+    *bot.restart
+        .auth_retry_at
+        .as_mut()
+        .expect("second token hold") -= Duration::from_secs(60 * 60);
     bot.tick().await.unwrap();
     assert_eq!(
         bot.running.as_ref().unwrap().release.as_ref(),
@@ -6020,24 +5975,13 @@ async fn settled_exit_keeps_the_backoff_report_ready_already_recorded() {
     )
     .unwrap();
     bot.start(&child, &"b".repeat(40), None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if bot
-                .running
-                .as_mut()
-                .unwrap()
-                .child
-                .try_wait()
-                .unwrap()
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        bot.running.as_mut().unwrap().child.wait(),
+    )
     .await
-    .expect("child did not exit");
+    .expect("child did not exit")
+    .unwrap();
     let error = bot.report_ready().await.unwrap_err();
     assert!(
         error.to_string().contains("application exited"),
@@ -6076,17 +6020,14 @@ fn child_liveness_observes_exit_without_reaping() {
     assert!(child.try_wait().unwrap().is_none());
     let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     assert_eq!(rc, 0);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let code = loop {
-        match child_liveness(pidfd.as_raw_fd()).unwrap() {
-            ChildLiveness::Exited(code) => break code,
-            ChildLiveness::Running if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            other => panic!("unexpected liveness after kill: {other:?}"),
-        }
-    };
-    assert!(code.is_none(), "signal death is not an exit code");
+    wait_for_child_exit(pid, Duration::from_secs(2));
+    assert!(
+        matches!(
+            child_liveness(pidfd.as_raw_fd()).unwrap(),
+            ChildLiveness::Exited(None)
+        ),
+        "signal death must be observed without an exit code"
+    );
     assert!(
         child.try_wait().unwrap().is_some(),
         "supervisor can still reap"
