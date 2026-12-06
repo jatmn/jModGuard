@@ -25,8 +25,7 @@ pub(super) fn data(source: i64) -> CaseData {
 #[tokio::test]
 async fn onboarding_case_uses_the_legacy_payload_and_survives_legacy_backfill() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let scope = scope(&f, &store, &reg, 10).await;
     let id = CaseId::try_from("a".repeat(32)).unwrap();
     let data = CaseData {
@@ -187,8 +186,7 @@ async fn onboarding_case_uses_the_legacy_payload_and_survives_legacy_backfill() 
 #[tokio::test]
 async fn cases_are_scoped_persistent_and_paginated_without_payloads() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let limits = CaseLimits::default();
@@ -254,8 +252,7 @@ async fn cases_are_scoped_persistent_and_paginated_without_payloads() {
 #[tokio::test]
 async fn source_retries_conflicts_and_removed_replays_preserve_canonical_identity() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let limits = CaseLimits::default();
     let id = CaseId::new();
@@ -326,8 +323,7 @@ async fn source_retries_conflicts_and_removed_replays_preserve_canonical_identit
 #[tokio::test]
 async fn concurrent_recording_has_one_row_and_noop_paths_are_write_free() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let limits = CaseLimits::default();
     let x = CaseId::new();
@@ -374,8 +370,7 @@ async fn concurrent_recording_has_one_row_and_noop_paths_are_write_free() {
 #[tokio::test]
 async fn record_budgets_reject_oversize_reads_without_erasing_records() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let limits = CaseLimits::default();
     let id = CaseId::new();
@@ -435,8 +430,7 @@ async fn record_budgets_reject_oversize_reads_without_erasing_records() {
 #[tokio::test]
 async fn closed_memberships_deny_every_case_operation_and_cleanup_is_bounded() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let limits = CaseLimits::default();
@@ -497,8 +491,7 @@ async fn closed_memberships_deny_every_case_operation_and_cleanup_is_bounded() {
 #[tokio::test]
 async fn sql_guards_prevent_overwrite_replacement_and_live_replay_key_deletion() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let limits = CaseLimits::default();
     let id = CaseId::new();
@@ -544,8 +537,7 @@ async fn sql_guards_prevent_overwrite_replacement_and_live_replay_key_deletion()
 #[tokio::test]
 async fn wrong_captured_membership_and_changed_identity_deny_empty_case_paths() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let wrong = GuildDataScope::new(
         f.placement(&reg, 10).await,
@@ -723,8 +715,7 @@ async fn tagged_attempt_survives_reopen_and_cannot_be_retagged_or_exposed() {
 #[tokio::test]
 async fn matching_case_ids_filter_live_facts_and_keep_the_id_cursor() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let limits = CaseLimits::default();
@@ -760,102 +751,72 @@ async fn matching_case_ids_filter_live_facts_and_keep_the_id_cursor() {
             .unwrap();
         by_fact.push(id);
     }
-    let sorted = |picks: &[usize]| {
-        let mut ids: Vec<CaseId> = picks.iter().map(|i| by_fact[*i].clone()).collect();
-        ids.sort_by(|x, y| x.as_str().cmp(y.as_str()));
-        ids
-    };
-    let page = |filter: CaseFilter, after: Option<CaseId>, count: u32| {
+    let page = |filter: CaseFilter, after, count| {
         let store = &store;
-        let a = a.clone();
+        let scope = a.clone();
         async move {
             store
-                .matching_case_ids(a, after, count, filter, limits)
+                .matching_case_ids(scope, after, count, filter, limits)
                 .await
-                .unwrap()
         }
     };
-    let bans = CaseFilter {
-        action: Some(CaseAction::Ban),
-        ..CaseFilter::default()
-    };
-    assert_eq!(page(bans.clone(), None, 10).await, sorted(&[0, 2, 3]));
+    // Each subset of the four fields intersects the stored facts. A second guild has
+    // the same facts under other IDs, and the removed row must disappear from every page.
+    for removed in [false, true] {
+        if removed {
+            store
+                .remove_case(a.clone(), by_fact[0].clone())
+                .await
+                .unwrap();
+        }
+        for (action, outcome, subject, actor) in &facts {
+            for mask in 0..16 {
+                let filter = CaseFilter {
+                    action: (mask & 1 != 0).then_some(action.clone()),
+                    outcome: (mask & 2 != 0).then_some(outcome.clone()),
+                    subject_id: (mask & 4 != 0).then_some(*subject),
+                    actor_id: actor.filter(|_| mask & 8 != 0),
+                };
+                let mut expected: Vec<_> = facts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, (a, o, s, m))| {
+                        (!removed || *i != 0)
+                            && filter.action.as_ref().is_none_or(|x| x == a)
+                            && filter.outcome.as_ref().is_none_or(|x| x == o)
+                            && filter.subject_id.is_none_or(|x| x == *s)
+                            && filter.actor_id.is_none_or(|x| Some(x) == *m)
+                    })
+                    .map(|(i, _)| by_fact[i].clone())
+                    .collect();
+                expected.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                let first = page(filter.clone(), None, 2).await.unwrap();
+                let split = expected.len().min(2);
+                assert_eq!(first, expected[..split]);
+                if let Some(last) = first.last() {
+                    assert_eq!(
+                        page(filter, Some(last.clone()), 10).await.unwrap(),
+                        expected[split..]
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(
-        page(
-            CaseFilter {
-                outcome: Some(CaseOutcome::Failed),
-                ..CaseFilter::default()
-            },
-            None,
-            10
-        )
-        .await,
-        sorted(&[2])
-    );
-    assert_eq!(
-        page(
-            CaseFilter {
-                subject_id: Some(7),
-                ..CaseFilter::default()
-            },
-            None,
-            10
-        )
-        .await,
-        sorted(&[0, 1])
-    );
-    // Snowflakes above 2^53 are stored as strings and still match exactly.
-    assert_eq!(
-        page(
-            CaseFilter {
-                actor_id: Some(i64::MAX),
-                ..CaseFilter::default()
-            },
-            None,
-            10
-        )
-        .await,
-        sorted(&[4])
-    );
-    let combined = CaseFilter {
-        action: Some(CaseAction::Ban),
-        outcome: Some(CaseOutcome::Succeeded),
-        actor_id: Some(42),
-        ..CaseFilter::default()
-    };
-    assert_eq!(page(combined, None, 10).await, sorted(&[0]));
-    // The ID cursor pages through matches only.
-    let all_bans = sorted(&[0, 2, 3]);
-    let first = page(bans.clone(), None, 2).await;
-    assert_eq!(first, all_bans[..2]);
-    assert_eq!(
-        page(bans.clone(), Some(first[1].clone()), 2).await,
-        all_bans[2..]
-    );
-    // An empty filter is the unfiltered page; removed records never match.
-    assert_eq!(
-        page(CaseFilter::default(), None, 10).await,
+        page(CaseFilter::default(), None, 10).await.unwrap(),
         store.case_ids(a.clone(), None, 10, limits).await.unwrap()
     );
-    store
-        .remove_case(a.clone(), by_fact[0].clone())
-        .await
-        .unwrap();
-    assert_eq!(page(bans, None, 10).await, sorted(&[2, 3]));
     assert!(
-        store
-            .matching_case_ids(
-                a,
-                None,
-                10,
-                CaseFilter {
-                    subject_id: Some(0),
-                    ..CaseFilter::default()
-                },
-                limits
-            )
-            .await
-            .is_err()
+        page(
+            CaseFilter {
+                subject_id: Some(0),
+                ..Default::default()
+            },
+            None,
+            10
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -864,8 +825,7 @@ async fn summary_pages_are_bounded_scoped_and_use_constant_database_calls() {
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let limits = CaseLimits::default();
@@ -1119,37 +1079,51 @@ async fn case_listing_migration_indexes_existing_guild_rows_for_every_seek() {
     assert!(GuildDataStore::open(f.options(), reg.clone()).is_err());
     let store = GuildDataStore::initialize(f.options(), reg).unwrap();
     let limits = CaseLimits::default();
-    for (sort, index, seek) in [
+    for (sort, subject_id, index, seek) in [
         (
             CaseSort::Date,
+            None,
             "guild_cases_list_date",
             "(list_date,case_id)",
         ),
-        (CaseSort::Case, "guild_cases_visible", "case_id"),
+        (CaseSort::Case, None, "guild_cases_visible", "case_id"),
         (
             CaseSort::Action,
+            None,
             "guild_cases_list_action",
             "(list_action,case_id)",
         ),
         (
             CaseSort::Subject,
+            None,
             "guild_cases_list_subject",
             "(list_subject,case_id)",
         ),
         (
             CaseSort::Actor,
+            None,
             "guild_cases_list_actor",
             "(list_actor,case_id)",
         ),
         (
             CaseSort::Outcome,
+            None,
             "guild_cases_list_outcome",
             "(list_outcome,case_id)",
+        ),
+        (
+            CaseSort::Date,
+            Some(i64::MAX),
+            "guild_cases_subject_date",
+            "(list_date,case_id)",
         ),
     ] {
         for descending in [false, true] {
             let query = |after| CaseListQuery {
-                filter: CaseFilter::default(),
+                filter: CaseFilter {
+                    subject_id,
+                    ..Default::default()
+                },
                 search: None,
                 from_ms: None,
                 until_ms: None,
@@ -1185,6 +1159,9 @@ async fn case_listing_migration_indexes_existing_guild_rows_for_every_seek() {
                     range.contains(index) && range.contains("guild_id=? AND enrollment_id=?"),
                     "{plan:?}"
                 );
+                if subject_id.is_some() {
+                    assert!(range.contains("list_subject=?"), "{plan:?}");
+                }
                 if has_cursor {
                     let comparison = if descending { '<' } else { '>' };
                     assert!(range.contains(&format!("{seek}{comparison}")), "{plan:?}");

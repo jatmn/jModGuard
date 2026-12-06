@@ -218,6 +218,21 @@ pub struct CaseData {
     pub redacted: CaseRedaction,
 }
 
+/// Serialize a case in its stored layout, keeping the private ban attempt tag.
+pub(super) fn stored_case_payload(data: &CaseData) -> Result<String> {
+    #[derive(Serialize)]
+    struct StoredCase<'a> {
+        #[serde(flatten)]
+        data: &'a CaseData,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ban_attempt_tag: Option<&'a crate::ban_reason::BanAttemptTag>,
+    }
+    Ok(serde_json::to_string(&StoredCase {
+        data,
+        ban_attempt_tag: data.ban_attempt_tag.as_ref(),
+    })?)
+}
+
 /// Private list fields only; reason, source identifiers and evidence remain detail-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseSummary {
@@ -420,18 +435,7 @@ impl GuildDataStore {
         data.reason = data
             .reason
             .map(|reason| crate::ban_reason::without_tag(&reason).to_owned());
-        // Preserve the legacy field order for exact-payload replay comparisons.
-        #[derive(Serialize)]
-        struct StoredCase<'a> {
-            #[serde(flatten)]
-            data: &'a CaseData,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            ban_attempt_tag: Option<&'a crate::ban_reason::BanAttemptTag>,
-        }
-        let payload = serde_json::to_string(&StoredCase {
-            data: &data,
-            ban_attempt_tag: data.ban_attempt_tag.as_ref(),
-        })?;
+        let payload = stored_case_payload(&data)?;
         anyhow::ensure!(
             payload.len() <= limits.max_record_bytes as usize,
             CaseError::Limit
@@ -561,19 +565,16 @@ impl GuildDataStore {
     ) -> Result<Option<CaseData>> {
         self.check_target(&scope.placement)?;
         limits.validate()?;
-        let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            verify_scope(&tx, &expected, &scope, true)?;
+        read_active_scope!(self, scope, move |tx, scope| {
             let row = tx.query_row("SELECT CASE WHEN length(CAST(payload AS BLOB))<=?4 THEN payload ELSE NULL END FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND deleted=0", params![scope.guild_id(),scope.enrollment.id.as_str(),id.as_str(),limits.max_record_bytes as i64], |r| Ok(r.get::<Option<String>>(0)?)).optional()?;
             let result = match row {
                 None => None,
                 Some(None) => return Err(CaseError::Limit.into()),
                 Some(Some(payload)) => { let data = serde_json::from_str(&payload)?; validate_data(&data, limits)?; Some(data) }
             };
-            tx.finish_read()?;
             Ok(result)
-        }).await
+        })
+        .await
     }
 
     /// Read a bounded ID page's summaries in one scoped snapshot, including empty pages.
@@ -588,35 +589,30 @@ impl GuildDataStore {
         limits.validate()?;
         anyhow::ensure!(ids.len() <= limits.max_page_size as usize, CaseError::Limit);
         let ids = serde_json::to_string(&ids)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT case_id, {CASE_SUMMARY_SQL}
+        read_active_scope!(self, scope, move |tx, scope| {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT case_id, {CASE_SUMMARY_SQL}
                      FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND deleted=0
                        AND case_id IN (SELECT value FROM json_each(?4))",
-                ))?;
-                let rows = stmt.query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        i64::from(limits.max_record_bytes),
-                        ids
-                    ],
-                    |r| Ok((r.get::<String>(0)?, r.get::<Option<String>>(1)?)),
-                )?;
-                let mut summaries = std::collections::BTreeMap::new();
-                for row in rows {
-                    let (id, payload) = row?;
-                    summaries.insert(id, parse_case_summary(payload)?);
-                }
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(summaries)
-            })
-            .await
+            ))?;
+            let rows = stmt.query_map(
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    i64::from(limits.max_record_bytes),
+                    ids
+                ],
+                |r| Ok((r.get::<String>(0)?, r.get::<Option<String>>(1)?)),
+            )?;
+            let mut summaries = std::collections::BTreeMap::new();
+            for row in rows {
+                let (id, payload) = row?;
+                summaries.insert(id, parse_case_summary(payload)?);
+            }
+
+            Ok(summaries)
+        })
+        .await
     }
 
     /// Keyset page in opaque ID order, not chronology. Never loads evidence payloads.
@@ -697,10 +693,7 @@ impl GuildDataStore {
     ) -> Result<Vec<CaseId>> {
         self.check_target(&scope.placement)?;
         let [action, outcome, subject, actor] = filter.sql_values()?;
-        let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
-            let tx = conn.transaction_primary_snapshot()?;
-            verify_scope(&tx, &expected, &scope, true)?;
+        read_active_scope!(self, scope, move |tx, scope| {
             // Removed rows keep no payload, so callers filter live pages only.
             let mut stmt = tx.prepare("SELECT case_id FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND deleted=?5 AND case_id>?3
                 AND (?6 IS NULL OR json_extract(payload,'$.action')=?6)
@@ -711,29 +704,24 @@ impl GuildDataStore {
             let rows = stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),after.as_ref().map_or("",CaseId::as_str),count,removed,action,outcome,subject,actor], |r| Ok(r.get::<String>(0)?))?;
             let mut ids = Vec::new();
             for row in rows { ids.push(CaseId::try_from(row?)?); }
-            drop(stmt);
-            tx.finish_read()?;
+
             Ok(ids)
-        }).await
+        })
+        .await
     }
 
     pub async fn case_count(&self, scope: GuildDataScope, limits: CaseLimits) -> Result<i64> {
         self.check_target(&scope.placement)?;
         limits.validate()?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let count: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND deleted=0",
-                    params![scope.guild_id(), scope.enrollment.id.as_str()],
-                    |r| Ok(r.get(0)?),
-                )?;
-                tx.finish_read()?;
-                Ok(count)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND deleted=0",
+                params![scope.guild_id(), scope.enrollment.id.as_str()],
+                |r| Ok(r.get(0)?),
+            )?;
+            Ok(count)
+        })
+        .await
     }
 
     /// Remove retained text/reason/actor/subject/outcome atomically. Keep only replay

@@ -120,8 +120,8 @@ across guilds ([MEMBERS.md](MEMBERS.md)).
 
 ## Separate guild-store family
 
-The `GuildDataStore` library initializes/verifies `jmodguard-guild-1`, version 25,
-using `migrations/guild/0016_baseline.sql` through `0024_deletion_requests.sql`.
+The `GuildDataStore` library initializes/verifies `jmodguard-guild-1`, version 26,
+using `migrations/guild/0016_baseline.sql` through `0025_subject_case_dates.sql`.
 The v0.2.0 baseline includes the version 16 payload format with optional immutable
 ban attempt tags, and the version 17 `guild_member_pending_rejoin_notes` table for
 durable member-rejoin log delivery.
@@ -142,12 +142,13 @@ Version 25 adds [deletion requests](DELETION-REQUESTS.md) and the
 transaction-scoped grants that let an erasure redact one person's data from
 cases, case history, evidence and unresolved audits. Existing rows are not
 changed. For stores on schema 24, use the same paired upgrade.
+Version 26 indexes live cases by subject, date and case ID for chronological member case lists.
 Earlier binaries must not open stores that use a newer guild schema. This separate
 database holds identity, placement bindings, receipts, membership/log-channel
 settings, selected cases, history, sources, evidence ownership, Bunny transfer
 progress, tenant settings, bounded latest-message snapshots and the bounded
 [member directory](MEMBERS.md). Initialize verifies and upgrades a matching earlier
-store atomically at bot startup. Ordinary opens require version 25. See
+store atomically at bot startup. Ordinary opens require version 26. See
 [tenant runtime](TENANT-RUNTIME.md). Core is at schema 35. Each opener refuses
 the other family. No records are moved by startup.
 Guild migration 0009 adds bounded latest-message snapshots with fixed 24-hour expiry

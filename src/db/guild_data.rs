@@ -26,6 +26,22 @@ const ONBOARDING_TRAP_SCHEMA: &str =
     include_str!("../../migrations/guild/0023_onboarding_trap.sql");
 const DELETION_REQUESTS_SCHEMA: &str =
     include_str!("../../migrations/guild/0024_deletion_requests.sql");
+const SUBJECT_CASE_DATES_SCHEMA: &str =
+    include_str!("../../migrations/guild/0025_subject_case_dates.sql");
+// Start the snapshot at the consumer's call site so primary-statement metrics
+// keep the operation's file and line when the membership check is shared.
+macro_rules! read_active_scope {
+    ($store:expr, $scope:expr, $read:expr) => {{
+        let scope = $scope;
+        $store.check_target(&scope.placement)?;
+        let expected = $store.expected.clone();
+        $store.db.with_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            GuildDataStore::read_active_scope(tx, &expected, &scope, $read)
+        })
+    }};
+}
+
 mod bunny_transfer;
 #[cfg(any(test, feature = "test-support"))]
 mod historical_schema;
@@ -421,6 +437,7 @@ fn verify_identity_version(
                 "trigger",
                 "guild_deletion_request_insert guild_deletion_request_update guild_erasure_grant_insert",
             ),
+            (26, "index", "guild_cases_subject_date"),
         ];
         let missing = |kind: &str, name: &str| {
             StoreCheckError::Schema(format!(
@@ -612,6 +629,19 @@ fn initialize_store(
         if version < 25 {
             tx.execute_batch_bounded(DELETION_REQUESTS_SCHEMA, 1024 * 1024)?;
         }
+        if version < 26 {
+            // One scoped index entry per live case. Use the same per-entry
+            // allowance as the version 21 indexes, including B-tree overhead.
+            let live_cases: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM guild_cases WHERE deleted=0",
+                (),
+                |row| Ok(row.get(0)?),
+            )?;
+            let index_bound = (live_cases as u64)
+                .saturating_mul(256)
+                .saturating_add(1024 * 1024);
+            tx.execute_batch_bounded(SUBJECT_CASE_DATES_SCHEMA, index_bound)?;
+        }
         tx.pragma_update(None, "user_version", VERSION)?;
         verify_identity(&tx, expected)?;
         return tx.commit();
@@ -630,6 +660,7 @@ fn initialize_store(
     tx.execute_batch_bounded(MEMBER_NAME_SCHEMA, 1024 * 1024)?;
     tx.execute_batch_bounded(ONBOARDING_TRAP_SCHEMA, 1024 * 1024)?;
     tx.execute_batch_bounded(DELETION_REQUESTS_SCHEMA, 1024 * 1024)?;
+    tx.execute_batch_bounded(SUBJECT_CASE_DATES_SCHEMA, 1024 * 1024)?;
     tx.ensure_mutation_receipt()?;
     tx.execute_rows(
         "INSERT INTO store_identity(singleton,schema_family,store_id,dedicated_guild_id) VALUES(1,?1,?2,?3)",
@@ -652,6 +683,19 @@ fn initialize_store(
 }
 
 impl GuildDataStore {
+    /// Run a read against the same primary snapshot that verified the active membership.
+    fn read_active_scope<T>(
+        tx: crate::db_compat::Transaction,
+        expected: &StoreRegistration,
+        scope: &GuildDataScope,
+        read: impl FnOnce(&crate::db_compat::Transaction, &GuildDataScope) -> Result<T>,
+    ) -> Result<T> {
+        tenant_logs::verify_scope(&tx, expected, scope, true)?;
+        let result = read(&tx, scope)?;
+        tx.finish_read()?;
+        Ok(result)
+    }
+
     pub fn capacity_runtime_status(&self) -> crate::db::CapacityRuntimeStatus {
         self.db.capacity_runtime_status()
     }

@@ -2266,16 +2266,10 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
             expected_bot_id.is_none_or(|id| id > 0),
             MemberSyncError::Invalid
         );
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let out = status(&tx, &scope, expected_bot_id, now_ms, true)?;
-                tx.finish_read()?;
-                Ok(out)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            status(tx, scope, expected_bot_id, now_ms, true)
+        })
+        .await
     }
 
     /// Idle-loop status. Scheduling uses phase, state, and the saved attempt
@@ -2449,16 +2443,10 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
     ) -> Result<Option<String>> {
         checked_scope(self, &scope)?;
         anyhow::ensure!(user_id > 0, MemberSyncError::Invalid);
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let stay = current_member_stay_id_tx(&tx, &scope, user_id)?;
-                tx.finish_read()?;
-                Ok(stay)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            current_member_stay_id_tx(tx, scope, user_id)
+        })
+        .await
     }
 
     pub async fn has_pending_rejoin_note(
@@ -2468,24 +2456,19 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
     ) -> Result<bool> {
         checked_scope(self, &scope)?;
         anyhow::ensure!(user_id > 0, MemberSyncError::Invalid);
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let pending: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM guild_member_pending_rejoin_notes p JOIN guild_member_directory d ON d.guild_id=p.guild_id AND d.enrollment_id=p.enrollment_id AND d.user_id=p.user_id WHERE p.guild_id=?1 AND p.enrollment_id=?2 AND p.user_id=?3 AND d.is_current=1 AND d.current_stay_id=p.stay_id)",
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        user_id
-                    ],
-                    |r| Ok(r.get(0)?),
-                )?;
-                tx.finish_read()?;
-                Ok(pending)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guild_member_pending_rejoin_notes p JOIN guild_member_directory d ON d.guild_id=p.guild_id AND d.enrollment_id=p.enrollment_id AND d.user_id=p.user_id WHERE p.guild_id=?1 AND p.enrollment_id=?2 AND p.user_id=?3 AND d.is_current=1 AND d.current_stay_id=p.stay_id)",
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    user_id
+                ],
+                |r| Ok(r.get(0)?),
+            )?;
+            Ok(pending)
+        })
+        .await
     }
 
     pub async fn clear_pending_rejoin_note(
@@ -2521,23 +2504,18 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
 
     pub async fn member_case_index_complete(&self, scope: GuildDataScope) -> Result<bool> {
         checked_scope(self, &scope)?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let progress: BackfillProgress = tx
-                    .query_row(
-                        "SELECT case_backfill_done FROM guild_member_seed WHERE guild_id=?1 AND enrollment_id=?2",
-                        params![scope.guild_id(), scope.enrollment.id.as_str()],
-                        |r| Ok(BackfillProgress::from(r.get::<bool>(0)?)),
-                    )
-                    .optional()?
-                    .unwrap_or(BackfillProgress::Pending);
-                tx.finish_read()?;
-                Ok(progress == BackfillProgress::Complete)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let progress: BackfillProgress = tx
+                .query_row(
+                    "SELECT case_backfill_done FROM guild_member_seed WHERE guild_id=?1 AND enrollment_id=?2",
+                    params![scope.guild_id(), scope.enrollment.id.as_str()],
+                    |r| Ok(BackfillProgress::from(r.get::<bool>(0)?)),
+                )
+                .optional()?
+                .unwrap_or(BackfillProgress::Pending);
+            Ok(progress == BackfillProgress::Complete)
+        })
+        .await
     }
 
     pub async fn depart_member(
@@ -4044,70 +4022,65 @@ impl GuildDataStore {
             };
             (key, Some(anchor.user_id))
         });
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let total = count_sql
-                    .map(|sql| {
-                        tx.query_row(
-                            &sql,
-                            params![
-                                scope.guild_id(),
-                                scope.enrollment.id.as_str(),
-                                search.as_str(),
-                                mention_id,
-                                query.joined_from_ms,
-                                query.joined_to_ms
-                            ],
-                            |row| Ok(row.get(0)?),
-                        )
-                    })
-                    .transpose()?;
-                let mut stmt = tx.prepare(&sql)?;
-                let rows = stmt.query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        search,
-                        mention_id,
-                        query.joined_from_ms,
-                        query.joined_to_ms,
-                        after_key,
-                        after_id,
-                        i64::from(query.limit) + 1
-                    ],
-                    |row| {
-                        let key = match query.sort {
-                            MemberSort::Name => MemberSortValue::Name(row.get(12)?),
-                            _ => MemberSortValue::Number(row.get(12)?),
-                        };
-                        Ok((
-                            profile(row)?,
-                            MemberListAnchor {
-                                key,
-                                user_id: row.get(0)?,
-                            },
-                        ))
-                    },
-                )?;
-                let mut rows = rows.collect::<Result<Vec<_>>>()?;
-                drop(stmt);
-                let next_anchor = if rows.len() > query.limit as usize {
-                    rows.pop();
-                    rows.last().map(|(_, anchor)| anchor.clone())
-                } else {
-                    None
-                };
-                tx.finish_read()?;
-                Ok(MemberPage {
-                    members: rows.into_iter().map(|(member, _)| member).collect(),
-                    next_anchor,
-                    total,
+        read_active_scope!(self, scope, move |tx, scope| {
+            let total = count_sql
+                .map(|sql| {
+                    tx.query_row(
+                        &sql,
+                        params![
+                            scope.guild_id(),
+                            scope.enrollment.id.as_str(),
+                            search.as_str(),
+                            mention_id,
+                            query.joined_from_ms,
+                            query.joined_to_ms
+                        ],
+                        |row| Ok(row.get(0)?),
+                    )
                 })
+                .transpose()?;
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    search,
+                    mention_id,
+                    query.joined_from_ms,
+                    query.joined_to_ms,
+                    after_key,
+                    after_id,
+                    i64::from(query.limit) + 1
+                ],
+                |row| {
+                    let key = match query.sort {
+                        MemberSort::Name => MemberSortValue::Name(row.get(12)?),
+                        _ => MemberSortValue::Number(row.get(12)?),
+                    };
+                    Ok((
+                        profile(row)?,
+                        MemberListAnchor {
+                            key,
+                            user_id: row.get(0)?,
+                        },
+                    ))
+                },
+            )?;
+            let mut rows = rows.collect::<Result<Vec<_>>>()?;
+
+            let next_anchor = if rows.len() > query.limit as usize {
+                rows.pop();
+                rows.last().map(|(_, anchor)| anchor.clone())
+            } else {
+                None
+            };
+            Ok(MemberPage {
+                members: rows.into_iter().map(|(member, _)| member).collect(),
+                next_anchor,
+                total,
             })
-            .await
+        })
+        .await
     }
 
     pub async fn get_member(
@@ -4162,35 +4135,29 @@ impl GuildDataStore {
             user_ids.len() <= DIRECTORY_PROFILE_LOOKUP_LIMIT && user_ids.iter().all(|id| *id > 0),
             MemberSyncError::Invalid
         );
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                if user_ids.is_empty() {
-                    tx.finish_read()?;
-                    return Ok(Vec::new());
-                }
-                let ids = serde_json::to_string(&user_ids)?;
-                let sql = format!(
-                    "SELECT {columns} FROM guild_member_directory
+        read_active_scope!(self, scope, move |tx, scope| {
+            if user_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids = serde_json::to_string(&user_ids)?;
+            let sql = format!(
+                "SELECT {columns} FROM guild_member_directory
                      WHERE guild_id=?1 AND enrollment_id=?2
                      AND user_id IN (SELECT value FROM json_each(?3)) ORDER BY user_id"
-                );
-                let mut stmt = tx.prepare(&sql)?;
-                let rows = stmt.query_map(
-                    params![scope.guild_id(), scope.enrollment.id.as_str(), ids],
-                    decode,
-                )?;
-                let mut found = Vec::new();
-                for row in rows {
-                    found.push(row?);
-                }
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(found)
-            })
-            .await
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![scope.guild_id(), scope.enrollment.id.as_str(), ids],
+                decode,
+            )?;
+            let mut found = Vec::new();
+            for row in rows {
+                found.push(row?);
+            }
+
+            Ok(found)
+        })
+        .await
     }
 
     /// Bounded directory counts for the analytics views: current members,
@@ -4388,49 +4355,42 @@ impl GuildDataStore {
         );
         let fetch = i64::from(limit) + 1;
         let max_record_bytes = i64::from(limits.max_record_bytes);
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let backfill_done: bool = tx
-                    .query_row(
-                        "SELECT case_backfill_done FROM guild_member_seed WHERE guild_id=?1 AND enrollment_id=?2",
-                        params![scope.guild_id(), scope.enrollment.id.as_str()],
-                        |r| Ok(r.get(0)?),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if !backfill_done {
-                    tx.finish_read()?;
-                    return Err(MemberSyncError::Stale.into());
-                }
-                let index_gap: bool = tx.query_row(
-                    GuildDataStore::member_case_entries_index_gap_sql(),
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        user_id,
-                        fetch
-                    ],
+        read_active_scope!(self, scope, move |tx, scope| {
+            let backfill_done: bool = tx
+                .query_row(
+                    "SELECT case_backfill_done FROM guild_member_seed WHERE guild_id=?1 AND enrollment_id=?2",
+                    params![scope.guild_id(), scope.enrollment.id.as_str()],
                     |r| Ok(r.get(0)?),
-                )?;
-                if index_gap {
-                    tx.finish_read()?;
-                    return Err(MemberSyncError::Stale.into());
-                }
-                let page = Self::collect_member_case_page(
-                    &tx,
-                    &scope,
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !backfill_done {
+                return Err(MemberSyncError::Stale.into());
+            }
+            let index_gap: bool = tx.query_row(
+                GuildDataStore::member_case_entries_index_gap_sql(),
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
                     user_id,
-                    fetch,
-                    limit,
-                    max_record_bytes,
-                )?;
-                tx.finish_read()?;
-                Ok(page)
-            })
-            .await
+                    fetch
+                ],
+                |r| Ok(r.get(0)?),
+            )?;
+            if index_gap {
+                return Err(MemberSyncError::Stale.into());
+            }
+            let page = Self::collect_member_case_page(
+                tx,
+                scope,
+                user_id,
+                fetch,
+                limit,
+                max_record_bytes,
+            )?;
+            Ok(page)
+        })
+        .await
     }
 
     /// Reads indexed cases for one member while backfill is still running.
@@ -4447,23 +4407,12 @@ impl GuildDataStore {
         );
         let fetch = i64::from(limit) + 1;
         let max_record_bytes = i64::from(CaseLimits::default().max_record_bytes);
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let page = Self::collect_member_case_page(
-                    &tx,
-                    &scope,
-                    user_id,
-                    fetch,
-                    limit,
-                    max_record_bytes,
-                )?;
-                tx.finish_read()?;
-                Ok(page)
-            })
-            .await
+        read_active_scope!(self, scope, move |tx, scope| {
+            let page =
+                Self::collect_member_case_page(tx, scope, user_id, fetch, limit, max_record_bytes)?;
+            Ok(page)
+        })
+        .await
     }
 
     fn collect_member_case_page(

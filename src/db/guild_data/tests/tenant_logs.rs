@@ -26,8 +26,7 @@ pub(super) async fn scope(
 #[tokio::test]
 async fn activity_log_events_are_not_guild_store_log_channels() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let scope = scope(&f, &store, &reg, 10).await;
     let revision = store
         .log_channels(scope.clone())
@@ -49,8 +48,7 @@ async fn activity_log_events_are_not_guild_store_log_channels() {
 #[tokio::test]
 async fn log_mappings_are_membership_scoped_persistent_and_bounded_by_event_types() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let snapshot = store.log_channels(a.clone()).await.unwrap();
@@ -101,8 +99,7 @@ async fn log_mappings_are_membership_scoped_persistent_and_bounded_by_event_type
 #[tokio::test]
 async fn invalid_missing_and_different_membership_never_read_or_mutate() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let p = f.placement(&reg, 10).await;
     let e = enrollment(10, 100);
     let s = GuildDataScope::new(p.clone(), e.clone()).unwrap();
@@ -172,8 +169,7 @@ async fn invalid_missing_and_different_membership_never_read_or_mutate() {
 #[tokio::test]
 async fn scoped_data_rechecks_store_and_placement_inside_transaction() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let rev = store
         .log_channels(a.clone())
@@ -209,8 +205,7 @@ async fn scoped_data_rechecks_store_and_placement_inside_transaction() {
 #[tokio::test]
 async fn concurrent_edits_use_revision_cas_and_noop_edits_write_nothing() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let rev = store
         .log_channels(a.clone())
@@ -267,8 +262,7 @@ async fn concurrent_edits_use_revision_cas_and_noop_edits_write_nothing() {
 #[tokio::test]
 async fn closing_a_membership_removes_mappings_and_cannot_be_reopened() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     for s in [&a, &b] {
@@ -328,8 +322,7 @@ async fn closing_a_membership_removes_mappings_and_cannot_be_reopened() {
 #[tokio::test]
 async fn sql_scope_guards_work_without_foreign_keys_and_events_match_shared_types() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let revision = store
         .log_channels(a.clone())
@@ -422,8 +415,7 @@ async fn version_one_upgrade_preserves_identity_bindings_and_refuses_wrong_ident
 #[tokio::test]
 async fn failed_close_rolls_back_mapping_removal_and_repeated_close_is_write_free() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let revision = store
         .log_channels(a.clone())

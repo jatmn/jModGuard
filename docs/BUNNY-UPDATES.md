@@ -276,7 +276,7 @@ the new base image's baked bot before the API. On a managed installation, a
 same-ABI base-image swap restores the pinned bot and leaves the core schema
 unchanged.
 
-For the guild schema 23 → 24 and 24 → 25 upgrades, use a revision-49 or newer
+For the guild schema 23 → 24, 24 → 25, and 25 → 26 upgrades, use a revision-49 or newer
 bot launcher. Apply one guild schema step at a time.
 If the running bot launcher is older, check the matching release in
 Administration and use **Advanced launcher controls** to update the bot

@@ -75,6 +75,7 @@ pub(super) fn apply(tx: &crate::db_compat::Transaction, from: i64, to: i64) -> R
         (23, MEMBER_NAME_SCHEMA),
         (24, ONBOARDING_TRAP_SCHEMA),
         (25, DELETION_REQUESTS_SCHEMA),
+        (26, SUBJECT_CASE_DATES_SCHEMA),
     ];
     for &(version, sql) in steps {
         if (from + 1..=to).contains(&version) {

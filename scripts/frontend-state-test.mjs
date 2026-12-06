@@ -9471,6 +9471,19 @@ test('No links or media reports removed channels and uses the saved disabled sta
   assert.equal(h.toast().textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
 });
 
+test('a request reference in an ordinary API error preserves the session', () => {
+  const h = harness();
+  const me = { id: "42", owner: true };
+  h.app.state.me = me;
+  for (const status of [400, 403, 404, 409, 429, 500, 503]) {
+    for (let at = 0; at <= 5; at++) {
+      const reference = 'abcdef'.slice(0, at) + '401' + 'abcde'.slice(at);
+      assert.equal(h.app.handleAuthLoss({ status, message: `Request ${reference} is unavailable` }), false);
+      assert.equal(h.app.state.me, me);
+    }
+  }
+});
+
 for (const failure of [
   { status: 401, error: 'authorization expired' },
   { status: 400, error: 'authorization expired', code: 'auth_lost' },

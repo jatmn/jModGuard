@@ -65,11 +65,10 @@ pub fn without_tag(mut reason: &str) -> &str {
 
 pub fn discord_reason(reason: &str, tag: Option<&BanAttemptTag>) -> String {
     let reason = without_tag(reason);
-    let tagged = match tag {
-        Some(tag) => format!("[jmg:{}] {reason}", tag.as_str()),
-        None => reason.to_owned(),
-    };
-    tagged.chars().take(512).collect()
+    let mut tagged = tag.map_or_else(String::new, |tag| format!("[jmg:{}] ", tag.as_str()));
+    // The generated prefix is ASCII, so its byte length is also its character count.
+    tagged.extend(reason.chars().take(512 - tagged.len()));
+    tagged
 }
 
 #[cfg(test)]
@@ -80,13 +79,23 @@ mod tests {
     fn maximum_reason_keeps_identity_and_copied_prefixes_do_not_stack() {
         let tag = BanAttemptTag::new();
         let other = BanAttemptTag::new();
-        let text = "💬".repeat(512);
-        let sent = discord_reason(&text, Some(&tag));
-        assert_eq!(sent.chars().count(), 512);
-        assert_eq!(attempt_tag(&sent), Some(tag.as_str()));
-        assert_eq!(without_tag(&sent), "💬".repeat(485));
-        let copied = format!("[jmg:{}] {sent}", other.as_str());
-        assert_eq!(discord_reason(&copied, Some(&tag)), sent);
+        for width in [0, 1, 484, 485, 486, 511, 512, 513, 2048] {
+            for symbol in ["x", "é", "💬"] {
+                let text = symbol.repeat(width);
+                let sent = discord_reason(&text, Some(&tag));
+                assert_eq!(attempt_tag(&sent), Some(tag.as_str()));
+                assert_eq!(without_tag(&sent), symbol.repeat(width.min(485)));
+                assert_eq!(discord_reason(&sent, None), without_tag(&sent));
+                assert_eq!(discord_reason(&text, None), symbol.repeat(width.min(512)));
+                for depth in 0..=4 {
+                    let copied = format!(
+                        "{}{sent}",
+                        format!("[jmg:{}] ", other.as_str()).repeat(depth)
+                    );
+                    assert_eq!(discord_reason(&copied, Some(&tag)), sent);
+                }
+            }
+        }
         assert_eq!(
             without_tag("[jmg:not-an-attempt] reason"),
             "[jmg:not-an-attempt] reason"

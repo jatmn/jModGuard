@@ -299,53 +299,47 @@ impl GuildDataStore {
         limits.validate()?;
         limits.entry.page(count)?;
         anyhow::ensure!(after_sequence >= 0, CaseError::Invalid);
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                if history_parent(&tx, &scope, &case)? == HistoryParent::Unavailable {
-                    tx.finish_read()?;
-                    return Ok(Vec::new());
-                }
-                let mut stmt = tx.prepare(
-                    "SELECT entry_id, sequence,
+        read_active_scope!(self, scope, move |tx, scope| {
+            if history_parent(tx, scope, &case)? == HistoryParent::Unavailable {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare(
+                "SELECT entry_id, sequence,
                         CASE WHEN length(CAST(payload AS BLOB))<=?6 THEN payload END
                  FROM guild_case_history
                  WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND sequence>?4
                  ORDER BY sequence LIMIT ?5",
-                )?;
-                let rows = stmt.query_map(
-                    params![
-                        scope.guild_id(),
-                        scope.enrollment.id.as_str(),
-                        case.as_str(),
-                        after_sequence,
-                        i64::from(count),
-                        i64::from(limits.entry.max_record_bytes)
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<String>(0)?,
-                            row.get::<i64>(1)?,
-                            row.get::<Option<String>>(2)?,
-                        ))
-                    },
-                )?;
-                let mut page = Vec::new();
-                for row in rows {
-                    let (id, sequence, payload) = row?;
-                    let reference = CaseHistoryRef {
-                        id: CaseId::try_from(id)?,
-                        sequence,
-                    };
-                    page.push((reference, decode_history_payload(payload, limits)?));
-                }
-                drop(stmt);
-                tx.finish_read()?;
-                Ok(page)
-            })
-            .await
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    case.as_str(),
+                    after_sequence,
+                    i64::from(count),
+                    i64::from(limits.entry.max_record_bytes)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        row.get::<i64>(1)?,
+                        row.get::<Option<String>>(2)?,
+                    ))
+                },
+            )?;
+            let mut page = Vec::new();
+            for row in rows {
+                let (id, sequence, payload) = row?;
+                let reference = CaseHistoryRef {
+                    id: CaseId::try_from(id)?,
+                    sequence,
+                };
+                page.push((reference, decode_history_payload(payload, limits)?));
+            }
+
+            Ok(page)
+        })
+        .await
     }
 
     /// Sequence keyset page of IDs only. Missing/removed parent yields an empty page;

@@ -39,8 +39,7 @@ async fn parent(store: &GuildDataStore, a: &GuildDataScope, n: i64) -> CaseId {
 #[tokio::test]
 async fn reservation_ready_read_and_retries_preserve_one_owned_object() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let case = parent(&store, &a, 1).await;
     let id = CaseId::new();
@@ -142,8 +141,7 @@ async fn reservation_ready_read_and_retries_preserve_one_owned_object() {
 #[tokio::test]
 async fn removed_inflight_upload_must_settle_before_delete_and_parent_purge() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let case = parent(&store, &a, 1).await;
     let id = CaseId::new();
@@ -249,8 +247,7 @@ async fn removed_inflight_upload_must_settle_before_delete_and_parent_purge() {
 #[tokio::test]
 async fn closure_preparation_is_bounded_and_keeps_neighbor_evidence() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let case = parent(&store, &a, 1).await;
@@ -367,8 +364,7 @@ async fn closure_preparation_is_bounded_and_keeps_neighbor_evidence() {
 #[tokio::test]
 async fn budgets_and_identity_reject_churn_and_cross_case_reuse() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let case = parent(&store, &a, 1).await;
     let other = parent(&store, &a, 2).await;
@@ -485,8 +481,7 @@ async fn budgets_and_identity_reject_churn_and_cross_case_reuse() {
 #[tokio::test]
 async fn removal_racing_settlement_always_hides_evidence_and_schedules_cleanup() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let case = parent(&store, &a, 1).await;
     let id = CaseId::new();
@@ -524,8 +519,7 @@ async fn removal_racing_settlement_always_hides_evidence_and_schedules_cleanup()
 #[tokio::test]
 async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let case = parent(&store, &a, 1).await;
     let id = CaseId::new();
@@ -605,8 +599,7 @@ async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
 #[tokio::test]
 async fn empty_and_completion_paths_require_exact_scope_and_valid_inputs() {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let a = scope(&f, &store, &reg, 10).await;
     let b = scope(&f, &store, &reg, 20).await;
     let case = parent(&store, &a, 1).await;

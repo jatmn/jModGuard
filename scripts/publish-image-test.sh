@@ -421,7 +421,7 @@ grep_array webui_cache_args -q ':buildcache' \
   && fail 'webui must not use :buildcache'
 
 # Migration origins are distinct from exact application runtime ranges.
-for field in update-control=3 upgrade-min-core=23 upgrade-min-guild=17 guild-schema=25; do
+for field in update-control=3 upgrade-min-core=23 upgrade-min-guild=17 guild-schema=26; do
   contains_arg "io.jmodguard.${field}" "${schema_args[@]}" || fail "missing coordinated metadata ${field}"
 done
 

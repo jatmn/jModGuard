@@ -1,29 +1,8 @@
+use super::bound_guild_fixture as ready;
 use super::*;
 use crate::db::write_budget::MemberSqlWrites;
 
 const SCHEMA_BATCH_LIMIT: u64 = 64 * 1024 * 1024;
-
-async fn ready() -> (Fixture, GuildDataStore, GuildDataScope) {
-    let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
-    let placement = f.placement(&reg, 10).await;
-    store
-        .bind_initial_placement(placement.clone())
-        .await
-        .unwrap();
-    let scope = GuildDataScope::new(
-        placement,
-        crate::db::GuildEnrollment {
-            guild_id: 10,
-            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            joined_at_ns: 100,
-        },
-    )
-    .unwrap();
-    store.bind_initial_membership(scope.clone()).await.unwrap();
-    (f, store, scope)
-}
 
 #[tokio::test]
 async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
@@ -339,23 +318,34 @@ async fn member_name_sort_key_skips_empty_names_after_schema_22_upgrade() {
     let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
     GuildDataStore::create_historical_store(f.options(), reg.clone(), 22).unwrap();
     let raw = Connection::open(&f.store_path).unwrap();
-    raw.execute_batch_bounded(
-        "INSERT INTO guild_member_directory (
-            guild_id, enrollment_id, user_id, username, global_name, nickname,
-            is_current, observed_at_ms
-         ) VALUES
-            (10, 'members', 11, 'Zulu', 'Alpha', '', 1, 3000),
-            (10, 'members', 12, 'Bravo', '', NULL, 1, 3000),
-            (10, 'members', 13, '', '', '', 1, 3000)",
-        SCHEMA_BATCH_LIMIT,
-    )
-    .unwrap();
+    let mut expected = Vec::new();
+    for nickname in [None, Some(""), Some("Zulu")] {
+        for global in [None, Some(""), Some("ÉLI")] {
+            for username in [None, Some(""), Some("Alpha")] {
+                let id = 11 + expected.len() as i64;
+                raw.execute_bounded(
+                    "INSERT INTO guild_member_directory
+                       (guild_id,enrollment_id,user_id,username,global_name,nickname,is_current,observed_at_ms)
+                     VALUES (10,'members',?1,?2,?3,?4,1,3000)",
+                    params![id, username, global, nickname], SCHEMA_BATCH_LIMIT,
+                ).unwrap();
+                let key = [nickname, global, username]
+                    .into_iter()
+                    .flatten()
+                    .find(|name| !name.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| id.to_string());
+                expected.push((id, key));
+            }
+        }
+    }
+    expected.sort_by(|(aid, a), (bid, b)| a.cmp(b).then(aid.cmp(bid)));
     drop(raw);
 
     let store = GuildDataStore::initialize(f.options(), reg).unwrap();
     store
         .db
-        .with_conn(|conn| {
+        .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT user_id, name_sort_key FROM guild_member_directory
                  INDEXED BY guild_member_sort_current_name
@@ -365,14 +355,7 @@ async fn member_name_sort_key_skips_empty_names_after_schema_22_upgrade() {
             let rows = stmt
                 .query_map((), |row| Ok((row.get::<i64>(0)?, row.get::<String>(1)?)))?
                 .collect::<Result<Vec<_>>>()?;
-            assert_eq!(
-                rows,
-                [
-                    (13, "13".into()),
-                    (11, "alpha".into()),
-                    (12, "bravo".into())
-                ]
-            );
+            assert_eq!(rows, expected);
             Ok(())
         })
         .await
@@ -7501,8 +7484,7 @@ fn member_statement_bound(members: u64) -> u64 {
 
 async fn ready_guild(guild_id: i64) -> (Fixture, GuildDataStore, GuildDataScope) {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let placement = f.placement(&reg, guild_id).await;
     store
         .bind_initial_placement(placement.clone())
@@ -7580,8 +7562,7 @@ async fn ready_with_probe(
 ) -> (Fixture, GuildDataStore, GuildDataScope) {
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let placement = f.placement(&reg, 10).await;
     store
         .bind_initial_placement(placement.clone())

@@ -16,6 +16,11 @@ impl Fixture {
             store_path: path("store"),
         }
     }
+    async fn shared_store(&self) -> (StoreRegistration, GuildDataStore) {
+        let reg = self.registration(StoreId::new(), StorePolicy::Shared).await;
+        let store = GuildDataStore::initialize(self.options(), reg.clone()).unwrap();
+        (reg, store)
+    }
     fn options(&self) -> GuildStoreOptions {
         options(&self.store_path)
     }
@@ -34,6 +39,27 @@ impl Drop for Fixture {
         clean(&self.store_path);
     }
 }
+async fn bound_guild_fixture() -> (Fixture, GuildDataStore, GuildDataScope) {
+    let f = Fixture::new();
+    let (reg, store) = f.shared_store().await;
+    let placement = f.placement(&reg, 10).await;
+    store
+        .bind_initial_placement(placement.clone())
+        .await
+        .unwrap();
+    let scope = GuildDataScope::new(
+        placement,
+        crate::db::GuildEnrollment {
+            guild_id: 10,
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            joined_at_ns: 100,
+        },
+    )
+    .unwrap();
+    store.bind_initial_membership(scope.clone()).await.unwrap();
+    (f, store, scope)
+}
+
 fn path(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "jmodguard_guild_{label}_{:032x}.db",
@@ -1654,12 +1680,8 @@ async fn released_guild_stores_upgrade_with_data_and_reopen() {
     )
     .unwrap();
 
-    for (released, draft_extension) in [
-        (GUILD_BASELINE_VERSION, false),
-        (V0_2_1_GUILD_VERSION, false),
-        (23, false),
-        (23, true),
-    ] {
+    let supported = (GUILD_BASELINE_VERSION..VERSION).map(|version| (version, false));
+    for (released, draft_extension) in supported.chain([(23, true)]) {
         let historical = path("released_guild_upgrade");
         let opts = options(&historical);
         GuildDataStore::create_historical_store(opts.clone(), registration.clone(), released)

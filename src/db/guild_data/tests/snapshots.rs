@@ -16,8 +16,7 @@ fn at(offset_ms: i64) -> i64 {
 
 async fn ready() -> (Fixture, StoreRegistration, GuildDataStore, GuildDataScope) {
     let f = Fixture::new();
-    let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
-    let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
+    let (reg, store) = f.shared_store().await;
     let placement = f.placement(&reg, 10).await;
     store
         .bind_initial_placement(placement.clone())
