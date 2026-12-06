@@ -245,6 +245,14 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     instrument(() => { ++renders; });
     return () => renders;
   }
+  function measureManagedServerSorts() {
+    let count = 0;
+    vm.runInContext(`observe => {
+      const sort = sortManagedServerEntries;
+      sortManagedServerEntries = (...args) => { observe(); return sort(...args); };
+    }`, context)(() => { count++; });
+    return () => count;
+  }
   function measureResourceChartRenders() {
     let renders = 0;
     const instrument = vm.runInContext(`(count) => {
@@ -274,7 +282,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   }
   vm.runInContext('root.render(h(App));', context);
   pages.push({dom, roots});
-  return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
+  return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureManagedServerSorts, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
 }
 
 const response = (data) => ({ ok: true, text: async () => JSON.stringify(data) });
@@ -16019,7 +16027,49 @@ test('Your servers renders Sentinel cards, roles, member counts, search, and sor
   assert.equal(h.document.activeElement, search, 'Clear search returns keyboard focus to the search input');
 });
 
-test('Your servers default sort puts rows with available actions ahead of unrequestable servers during a pending reservation', async () => {
+test('Your servers search preserves the selected order across locale and rank ties', async () => {
+  const servers = ['école Nord', 'Ecole Nord', 'École Sud', 'Atelier Nord', 'ATELIER nord', '東京'].map((name, i) => ({
+    id: String([70, 20, 50, 80, 10, 60][i]), name,
+    status: i % 2 ? 'pending' : 'not_enrolled', can_request: i % 2 === 0,
+    member_count: [null, 12, 0, 12, null, 0][i],
+  }));
+  const h = harness(async url => {
+    if (url === '/api/me') return response({ user: { id: '42' }, guilds: [], can_request_server_enrollment: true });
+    if (url === '/api/server-enrollments') return response({ managed_servers: servers, requests: [] });
+    assert.fail(url);
+  });
+  const sorts = h.measureManagedServerSorts();
+  await h.app.init();
+  await settle();
+  const page = h.nodes.get('#content');
+  const select = page.querySelector('select[aria-label="Sort servers"]');
+  const search = page.querySelector('input[aria-label="Search servers by name"]');
+  for (const mode of ['name', 'actionable', 'status', 'members']) {
+    select.value = mode;
+    await fire(select, 'change');
+    const sortsBeforeTyping = sorts();
+    assert.ok(sortsBeforeTyping > 0);
+    for (const text of ['nord', ' ÉCOLE ', '東京', 'absent', '']) {
+      search.value = text;
+      await fire(search, 'input');
+      const expected = servers.filter(row => row.name.toLowerCase().includes(text.trim().toLowerCase()));
+      const rank = row => {
+        if (mode === 'members') return row.member_count === null ? Infinity : -row.member_count;
+        if (mode === 'status') return Number(row.status !== 'pending');
+        if (mode === 'actionable') return Number(!row.can_request);
+        return 0;
+      };
+      expected.sort((a, b) => rank(a) - rank(b)
+        || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        || a.id.localeCompare(b.id));
+      const names = [...page.querySelectorAll('.sf-enrollment-name')].map(node => node.textContent);
+      assert.deepEqual(names, expected.map(row => row.name), mode + ' ' + text);
+      assert.equal(sorts(), sortsBeforeTyping, 'typing only filters the current ranking');
+    }
+  }
+});
+
+test('Your servers default sort agrees with the available actions across grants and reservations', async () => {
   const servers = [
     { id: '10', name: 'Alpha Unenrolled', status: 'not_enrolled', role: 'owner', can_request: true },
     { id: '20', name: 'Bravo Uninvited', status: 'bot_not_invited', role: 'administrator', can_request: true },
@@ -16027,30 +16077,33 @@ test('Your servers default sort puts rows with available actions ahead of unrequ
     { id: '40', name: 'Zulu Removable', status: 'set_up', role: 'owner', can_request: false, removal: { enrollment_id: 'e40', request_id: 'r40' } },
     { id: '50', name: 'Omega Active', status: 'set_up', role: 'manage_server', can_request: false },
   ];
-  const h = harness(async (url) => {
-    if (url === '/api/me') return response({
-      user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
-    });
-    if (url === '/api/server-enrollments') return response({
-      grant: null,
-      managed_servers: servers,
-      requests: [{ guild_id: '30', request_id: 'req-30', status: 'pending' }],
-    });
-    assert.fail(`unexpected request ${url}`);
-  });
-  await h.app.init();
-  await settle();
-  const content = h.nodes.get('#content');
-  const rows = [...content.querySelectorAll('.sf-enrollment-row')];
-  assert.deepEqual(
-    rows.map((item) => item.querySelector('.sf-enrollment-name').textContent),
-    ['Zulu Removable', 'Charlie Pending', 'Alpha Unenrolled', 'Bravo Uninvited', 'Omega Active'],
-  );
-  // Only Zulu Removable has an action button because the pending reservation blocks requesting without a grant.
-  assert.deepEqual(
-    rows.map((item) => [...item.querySelectorAll('button')].map((btn) => btn.textContent)),
-    [['Remove from system'], [], [], [], []],
-  );
+  for (const grant of [null, { grant_id: 'grant' }]) {
+    for (const reservation of ['none', 'pending', 'ended', 'denied', 'hidden']) {
+      const requests = ['none', 'hidden'].includes(reservation) ? []
+        : [{ guild_id: '30', request_id: 'req-30', status: reservation }];
+      const h = harness(async url => {
+        if (url === '/api/me') return response({
+          user: { id: '42' }, guilds: [], can_request_server_enrollment: true,
+        });
+        if (url === '/api/server-enrollments') return response({
+          grant, managed_servers: servers, requests, unavailable_reservations: Number(reservation === 'hidden'),
+        });
+        assert.fail(url);
+      });
+      await h.app.init();
+      await settle();
+      const rows = [...h.nodes.get('#content').querySelectorAll('.sf-enrollment-row')];
+      const requestable = grant !== null || ['none', 'ended', 'denied'].includes(reservation);
+      const names = requestable
+        ? ['Alpha Unenrolled', 'Bravo Uninvited', 'Zulu Removable', 'Charlie Pending', 'Omega Active']
+        : ['Zulu Removable', 'Charlie Pending', 'Alpha Unenrolled', 'Bravo Uninvited', 'Omega Active'];
+      const buttons = requestable
+        ? [['Request enrollment'], ['Request enrollment'], ['Remove from system'], [], []]
+        : [['Remove from system'], [], [], [], []];
+      assert.deepEqual(rows.map(row => row.querySelector('.sf-enrollment-name').textContent), names);
+      assert.deepEqual(rows.map(row => [...row.querySelectorAll('button')].map(btn => btn.textContent)), buttons);
+    }
+  }
 });
 
 test('Your servers omits Most members sort when no server provides member_count and renders designed loading, empty, error, and denied states', async () => {

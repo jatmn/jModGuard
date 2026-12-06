@@ -1144,7 +1144,10 @@ const MANAGED_SERVER_STATUS_RANK = {
   bot_not_invited: 3,
 };
 
-function managedServerActionableRank(entry) {
+function managedServerRank(entry, sort) {
+  if (sort === "name") return 0;
+  if (sort === "status") return MANAGED_SERVER_STATUS_RANK[entry.status] ?? 99;
+  if (sort === "members") return -(entry.memberCount ?? -1);
   if (entry.canInstall || entry.canFinish) return 0;
   if (entry.canRequest) return entry.status === "not_enrolled" ? 1 : 2;
   if (entry.canRemove) return 3;
@@ -1162,30 +1165,13 @@ function managedServerMemberCount(count) {
   return typeof count === "number" && Number.isFinite(count) && count >= 0 ? count : null;
 }
 
-function compareManagedServerName(a, b) {
-  return String(a.guild.name || "").localeCompare(String(b.guild.name || ""), undefined, { sensitivity: "base" })
-    || String(a.guild.id || "").localeCompare(String(b.guild.id || ""));
-}
-
 function sortManagedServerEntries(entries, sort) {
   const ranked = [...entries];
-  ranked.sort((a, b) => {
-    if (sort === "name") return compareManagedServerName(a, b);
-    if (sort === "status") {
-      const rankA = MANAGED_SERVER_STATUS_RANK[a.status] ?? 99;
-      const rankB = MANAGED_SERVER_STATUS_RANK[b.status] ?? 99;
-      return rankA - rankB || compareManagedServerName(a, b);
-    }
-    if (sort === "members") {
-      if (a.memberCount !== null && b.memberCount !== null && a.memberCount !== b.memberCount) {
-        return b.memberCount - a.memberCount;
-      }
-      if (a.memberCount !== null && b.memberCount === null) return -1;
-      if (a.memberCount === null && b.memberCount !== null) return 1;
-      return compareManagedServerName(a, b);
-    }
-    return managedServerActionableRank(a) - managedServerActionableRank(b) || compareManagedServerName(a, b);
-  });
+  if (ranked.length < 2) return ranked;
+  const compare = new Intl.Collator(undefined, { sensitivity: "base" }).compare;
+  ranked.sort((a, b) => managedServerRank(a, sort) - managedServerRank(b, sort)
+    || compare(String(a.guild.name || ""), String(b.guild.name || ""))
+    || String(a.guild.id || "").localeCompare(String(b.guild.id || "")));
   return ranked;
 }
 
@@ -1209,19 +1195,51 @@ function managedServerRows(profile, requests) {
   return [...rows.values()];
 }
 
+function rankedManagedServerPage(profile, hasError, sort) {
+  const requests = profile?.requests || [];
+  const reserved = requests.some((request) => request.status !== "ended" && request.status !== "denied");
+  const maySubmit = Boolean(profile?.grant) || (!reserved && !profile?.unavailable_reservations);
+  const guilds = managedServerRows(profile, requests);
+  const requestsByGuild = new Map(requests.map((request) => [request.guild_id, request]));
+  const entries = guilds.map((guild) => {
+    const request = requestsByGuild.get(guild.id);
+    const approved = guild.status === "pending" && request?.status === "approved";
+    const status = approved
+      ? request.needs_install ? "bot_not_invited" : "not_enrolled"
+      : guild.status;
+    const detail = {
+      pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
+      approved: "Enrollment approved",
+      ended: "Membership changed. Request approval again.",
+      denied: "Enrollment denied",
+    }[request?.status];
+    const canRequest = !hasError && maySubmit && Boolean(guild.can_request);
+    const canInstall = !hasError && approved && Boolean(request.needs_install);
+    const canFinish = !hasError && approved && !request.needs_install;
+    const canRemove = !hasError && Boolean(guild.removal);
+    return {
+      guild,
+      searchName: String(guild.name || "").toLowerCase(),
+      request,
+      approved,
+      status,
+      detail,
+      role: managedServerRoleLabel(guild.role),
+      memberCount: managedServerMemberCount(guild.member_count),
+      canRequest,
+      canInstall,
+      canFinish,
+      canRemove,
+    };
+  });
+  const hasMemberCounts = entries.some((entry) => entry.memberCount !== null);
+  const effectiveSort = sort === "members" && !hasMemberCounts ? "actionable" : sort;
+  return { entries: sortManagedServerEntries(entries, effectiveSort), hasMemberCounts, effectiveSort };
+}
+
 function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
-  const [query, setQuery] = useState("");
-  const [sort, setSort] = useState("actionable");
-  const searchInputRef = useRef(null);
   const grant = result.data?.grant;
-  const application = result.data?.admin_request;
-  const requests = result.data?.requests || [];
-  const hiddenReservations = result.data?.unavailable_reservations || 0;
-  const reserved = requests.some((request) => request.status !== "ended" && request.status !== "denied");
-  const maySubmit = Boolean(grant) || (!reserved && hiddenReservations === 0);
-  const guilds = managedServerRows(result.data, requests);
-  const requestsByGuild = new Map(requests.map((request) => [request.guild_id, request]));
   const refresh = async () => {
     await init();
     result.refresh();
@@ -1244,43 +1262,24 @@ function TabServerEnrollment() {
     toast("Server enrollment removed.", "success");
   };
 
-  const entries = guilds.map((guild) => {
-    const request = requestsByGuild.get(guild.id);
-    const approved = guild.status === "pending" && request?.status === "approved";
-    const status = approved
-      ? request.needs_install ? "bot_not_invited" : "not_enrolled"
-      : guild.status;
-    const detail = {
-      pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
-      approved: "Enrollment approved",
-      ended: "Membership changed. Request approval again.",
-      denied: "Enrollment denied",
-    }[request?.status];
-    const canRequest = !result.error && maySubmit && Boolean(guild.can_request);
-    const canInstall = !result.error && approved && Boolean(request.needs_install);
-    const canFinish = !result.error && approved && !request.needs_install;
-    const canRemove = !result.error && Boolean(guild.removal);
-    return {
-      guild,
-      request,
-      approved,
-      status,
-      detail,
-      role: managedServerRoleLabel(guild.role),
-      memberCount: managedServerMemberCount(guild.member_count),
-      canRequest,
-      canInstall,
-      canFinish,
-      canRemove,
-    };
-  });
-  const hasMemberCounts = entries.some((entry) => entry.memberCount !== null);
-  const effectiveSort = sort === "members" && !hasMemberCounts ? "actionable" : sort;
+  return h(ManagedServerPage, { result, refresh, requestEnrollment, removeEnrollment });
+}
+
+function ManagedServerPage({ result, refresh, requestEnrollment, removeEnrollment }) {
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState("actionable");
+  const searchInputRef = useRef(null);
+  const grant = result.data?.grant;
+  const application = result.data?.admin_request;
+  const hiddenReservations = result.data?.unavailable_reservations || 0;
+  const { entries, hasMemberCounts, effectiveSort } = React.useMemo(
+    () => rankedManagedServerPage(result.data, Boolean(result.error), sort),
+    [result.data, result.error, sort, navigator.language],
+  );
   const needle = query.trim().toLowerCase();
-  const filtered = needle
-    ? entries.filter((entry) => String(entry.guild.name || "").toLowerCase().includes(needle))
+  const visible = needle
+    ? entries.filter((entry) => entry.searchName.includes(needle))
     : entries;
-  const visible = sortManagedServerEntries(filtered, effectiveSort);
 
   const notices = [
     state.me?.role_scope_missing && {
@@ -1445,124 +1444,78 @@ function TabServerEnrollment() {
           : h(
               "ul",
               { className: "sf-list sf-enrollment-list" },
-              ...visible.map(({ guild, request, approved, status, detail, role, memberCount, canRequest, canInstall, canFinish, canRemove }) => {
-                const statusTone = approved ? "badge-info" : (MANAGED_SERVER_STATUS_TONE[status] || "");
-                const metaItems = [];
-                if (role) {
-                  metaItems.push(h("span", { key: "role", className: "sf-enrollment-meta-item" }, role));
-                }
-                if (memberCount !== null) {
-                  metaItems.push(
-                    h(
-                      "span",
-                      { key: "members", className: "sf-enrollment-meta-item" },
-                      `${memberCount.toLocaleString()} ${memberCount === 1 ? "member" : "members"}`,
-                    ),
-                  );
-                }
-                if (detail) {
-                  metaItems.push(
-                    h(
-                      "span",
-                      {
-                        key: "detail",
-                        className: `sf-enrollment-meta-item sf-enrollment-detail${request?.status === "denied" ? " err" : ""}`,
-                      },
-                      detail,
-                    ),
-                  );
-                }
-                const metaNodes = [];
-                metaItems.forEach((item, index) => {
-                  if (index > 0) {
-                    metaNodes.push(
-                      h("span", { key: `sep-${index}`, className: "sf-enrollment-sep", "aria-hidden": "true" }, " · "),
-                    );
-                  }
-                  metaNodes.push(item);
-                });
-                const actions = [];
-                if (canRequest) {
-                  actions.push(
-                    h(ActionButton, {
-                      key: "request",
-                      variant: "filled",
-                      size: "sm",
-                      onClick: () => requestEnrollment(guild.id),
-                    }, "Request enrollment"),
-                  );
-                }
-                if (canInstall) {
-                  actions.push(
-                    h(ActionButton, {
-                      key: "install",
-                      variant: "filled",
-                      size: "sm",
-                      onClick: async () => {
-                        const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", {
-                          request_id: request.request_id,
-                        });
-                        window.location.assign(install_url);
-                      },
-                    }, "Invite bot"),
-                  );
-                }
-                if (canFinish) {
-                  actions.push(
-                    h(ActionButton, {
-                      key: "finish",
-                      variant: "filled",
-                      size: "sm",
-                      onClick: async () => {
-                        await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
-                        await refresh();
-                        toast("Server enrolled.", "success");
-                      },
-                    }, "Finish enrollment"),
-                  );
-                }
-                if (canRemove) {
-                  actions.push(
-                    h(ActionButton, {
-                      key: "remove",
-                      variant: "outline",
-                      color: "red",
-                      size: "sm",
-                      onClick: () => removeEnrollment(guild),
-                    }, "Remove from system"),
-                  );
-                }
-                return h(
-                  "li",
-                  { key: guild.id, className: "sf-list-row sf-enrollment-row" },
-                  h(
-                    "div",
-                    { className: "sf-enrollment-identity" },
-                    h(ServerIcon, { guild, size: 40 }),
-                    h(
-                      "div",
-                      { className: "sf-list-main sf-enrollment-main" },
-                      h(
-                        "div",
-                        { className: "sf-enrollment-head" },
-                        h("strong", { className: "sf-enrollment-name" }, guild.name),
-                        h(
-                          Badge,
-                          { component: "span", className: `badge${statusTone ? ` ${statusTone}` : ""}` },
-                          MANAGED_SERVER_STATUS[status] || status,
-                        ),
-                      ),
-                      metaNodes.length > 0 && h("div", { className: "sf-enrollment-meta" }, ...metaNodes),
-                    ),
-                  ),
-                  actions.length > 0 && h("div", { className: "sf-list-actions sf-enrollment-actions" }, ...actions),
-                );
-              }),
+              ...visible.map(entry => h(ManagedServerCard, { key: entry.guild.id, entry, refresh, requestEnrollment, removeEnrollment })),
             ),
       ),
     ),
   );
 }
+
+const ManagedServerCard = React.memo(function ManagedServerCard({ entry, refresh, requestEnrollment, removeEnrollment }) {
+  const { guild, request, approved, status, detail, role, memberCount, canRequest, canInstall, canFinish, canRemove } = entry;
+  const statusTone = approved ? "badge-info" : (MANAGED_SERVER_STATUS_TONE[status] || "");
+  const metaItems = [
+    role && h("span", { key: "role", className: "sf-enrollment-meta-item" }, role),
+    memberCount !== null && h("span", { key: "members", className: "sf-enrollment-meta-item" },
+      `${memberCount.toLocaleString()} ${memberCount === 1 ? "member" : "members"}`),
+    detail && h("span", {
+      key: "detail", className: `sf-enrollment-meta-item sf-enrollment-detail${request?.status === "denied" ? " err" : ""}`,
+    }, detail),
+  ].filter(Boolean);
+  const actions = [
+    canRequest && h(ActionButton, {
+      key: "request", variant: "filled", size: "sm", onClick: () => requestEnrollment(guild.id),
+    }, "Request enrollment"),
+    canInstall && h(ActionButton, {
+      key: "install", variant: "filled", size: "sm",
+      onClick: async () => {
+        const { install_url } = await api(`/api/server-enrollments/${guild.id}/install`, "POST", { request_id: request.request_id });
+        window.location.assign(install_url);
+      },
+    }, "Invite bot"),
+    canFinish && h(ActionButton, {
+      key: "finish", variant: "filled", size: "sm",
+      onClick: async () => {
+        await api(`/api/server-enrollments/${guild.id}/finish`, "POST", { request_id: request.request_id });
+        await refresh();
+        toast("Server enrolled.", "success");
+      },
+    }, "Finish enrollment"),
+    canRemove && h(ActionButton, {
+      key: "remove", variant: "outline", color: "red", size: "sm", onClick: () => removeEnrollment(guild),
+    }, "Remove from system"),
+  ].filter(Boolean);
+  return h(
+    "li",
+    { className: "sf-list-row sf-enrollment-row" },
+    h(
+      "div",
+      { className: "sf-enrollment-identity" },
+      h(ServerIcon, { guild, size: 40 }),
+      h(
+        "div",
+        { className: "sf-list-main sf-enrollment-main" },
+        h(
+          "div",
+          { className: "sf-enrollment-head" },
+          h("strong", { className: "sf-enrollment-name" }, guild.name),
+          h(
+            Badge,
+            { component: "span", className: `badge${statusTone ? ` ${statusTone}` : ""}` },
+            MANAGED_SERVER_STATUS[status] || status,
+          ),
+        ),
+        metaItems.length > 0 && h("div", { className: "sf-enrollment-meta" }, ...metaItems.map((item, index) =>
+          h(React.Fragment, { key: item.key },
+            index > 0 && h("span", { className: "sf-enrollment-sep", "aria-hidden": "true" }, " · "),
+            item,
+          ),
+        )),
+      ),
+    ),
+    actions.length > 0 && h("div", { className: "sf-list-actions sf-enrollment-actions" }, ...actions),
+  );
+});
 
 function ownerAccessRequired() {
   return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
