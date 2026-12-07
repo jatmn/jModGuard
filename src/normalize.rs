@@ -67,10 +67,17 @@ fn is_combining_mark(c: char) -> bool {
 /// - leetspeak digits/symbols substituted
 /// - repeated characters collapsed when `collapse_repeats` is true
 pub fn normalize_text(input: &str, collapse_repeats: bool) -> String {
+    normalized::<false>(input, collapse_repeats)
+}
+
+fn normalized<const COMPACT: bool>(input: &str, collapse_repeats: bool) -> String {
     if input.is_ascii() {
         let mut out = String::with_capacity(input.len());
         let mut prev: Option<u8> = None;
         for b in input.bytes() {
+            if COMPACT && matches!(b, b' ' | b'\t'..=b'\r') {
+                continue;
+            }
             let b = match b.to_ascii_lowercase() {
                 b'0' => b'o',
                 b'1' | b'!' => b'i',
@@ -95,7 +102,7 @@ pub fn normalize_text(input: &str, collapse_repeats: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev: Option<char> = None;
     for c in input.nfd().flat_map(|c| c.to_lowercase()) {
-        if is_zero_width(c) || is_combining_mark(c) {
+        if is_zero_width(c) || is_combining_mark(c) || (COMPACT && c.is_whitespace()) {
             continue;
         }
         let c = leetspeak(c).unwrap_or(c);
@@ -118,7 +125,7 @@ pub fn normalize_lenient(input: &str) -> String {
 /// Fully compacted form: leetspeak + all whitespace removed, so spaced-out
 /// bypass attempts like "s c a m" match `scam`.
 pub fn normalize_compact(input: &str) -> String {
-    compact_normalized(&normalize_lenient(input))
+    normalized::<true>(input, false)
 }
 
 /// Removes whitespace from an already lenient-normalized string.
@@ -329,6 +336,22 @@ mod tests {
     fn repeated_chars_collapse() {
         let n = normalize_text("hheellllooo", true);
         assert_eq!(n, "helo");
+    }
+
+    #[test]
+    fn compact_matches_filtering_the_normalized_form() {
+        for n in (0..=0x3000).chain([0xfeff, 0x1f980]) {
+            let ch = char::from_u32(n).unwrap();
+            let text = format!("A{ch}7{ch}é");
+            let ascii_or_unicode = format!("A{ch}7");
+            for input in [text, ascii_or_unicode] {
+                assert_eq!(
+                    normalize_compact(&input),
+                    compact_normalized(&normalize_lenient(&input)),
+                    "{n:#x}"
+                );
+            }
+        }
     }
 
     #[test]
