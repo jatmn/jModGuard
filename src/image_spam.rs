@@ -306,9 +306,12 @@ impl Attachment {
         ensure!(
             !tail.is_empty()
                 && !tail.contains('/')
-                && !["%2f", "%5c", "%2e"]
-                    .iter()
-                    .any(|part| tail.to_ascii_lowercase().contains(part))
+                && !tail.as_bytes().windows(3).any(|part| {
+                    part[0] == b'%'
+                        && (part.eq_ignore_ascii_case(b"%2f")
+                            || part.eq_ignore_ascii_case(b"%5c")
+                            || part.eq_ignore_ascii_case(b"%2e"))
+                })
                 && !tail.contains('\\'),
             "attachment path does not match Discord identifiers"
         );
