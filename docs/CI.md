@@ -308,7 +308,16 @@ serialize per component, and trusted workflow runs share a concurrency group.
 The pinned Release Please action uses `release-please-config.json` and
 `.release-please-manifest.json` on trusted main pushes, beside the checks. It opens/updates
 Stable release PRs and creates releases after the owner merges them. It never
-merges a PR. Enable GitHub Actions permission to create pull requests if using
+merges a PR.
+
+Use a Conventional Commit title for PRs targeting `main`, such as
+`fix(api): keep member history available` or `test: cover writer recovery`.
+CI checks the title again after an edit. When squash merging, keep that format
+in the final commit subject. Release Please reads the commit on `main`.
+`feat`, `fix`, `perf`, and `revert` appear in stable release notes.
+Routine changes such as `test` or `ci` do not start a release on their own.
+
+Enable GitHub Actions permission to create pull requests if using
 the default token. PRs created with `GITHUB_TOKEN` do not automatically trigger
 new PR workflows: the owner must close/reopen the release PR to start CI before
 merging it. A release created by this action is published within the same trusted

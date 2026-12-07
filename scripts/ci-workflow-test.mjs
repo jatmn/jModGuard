@@ -142,7 +142,7 @@ for (const name of ["plan", "ci"]) {
   assert.match(jobs.get(name), /!github\.event\.repository\.private \|\| vars\.JMODGUARD_ENABLE_PRIVATE_CI == 'true'/);
 }
 assert.match(workflow, /^  pull_request:/m);
-assert.match(workflow, /^    types: \[opened, synchronize, reopened\]$/m);
+assert.match(workflow, /^    types: \[opened, synchronize, reopened, edited\]$/m);
 assert.match(workflow, /^  workflow_call:/m);
 assert.doesNotMatch(workflow, /(?:contents|packages|pull-requests): write/);
 assert.match(workflow, /cancel-in-progress: \$\{\{ github.event_name == 'pull_request' \}\}/);
@@ -161,6 +161,35 @@ function condition(job, context) {
   assert.ok(match, "job must have an explicit guard");
   return Boolean(expression((match[1] || match[2]).trim(), context));
 }
+const titleStep = jobs.get("plan").match(/^      - name: Check pull request title\n([\s\S]*?)(?=^      - )/m)?.[1];
+assert.ok(titleStep);
+const titleGuard = titleStep.match(/^        if: (.+)$/m)?.[1];
+const titleBinding = titleStep.match(/^          PR_TITLE: \$\{\{ (.+) \}\}$/m)?.[1];
+assert.ok(titleGuard && titleBinding);
+const checkTitle = stepScript(jobs.get("plan"), "Check pull request title");
+for (const [title, expected] of [
+  ["Speed up server ranking and search on the Your servers dashboard", 1],
+  ["samwise: bound snapshot capture checkout by its write deadline", 1],
+  ["fix:   ", 1],
+  ["perf(bot,api): reduce memory usage", 0],
+  ["feat(api)!: remove an outdated option", 0],
+  ["test: synchronize writer recovery tests", 0],
+  ["build(deps): bump rcgen", 0],
+  ["chore(main): release 0.2.6", 0],
+]) {
+  const context = {
+    github: { event_name: "pull_request", event: { pull_request: { title, base: { ref: "main" } } } },
+  };
+  assert.equal(expression(titleGuard, context), true);
+  const result = spawnSync("bash", ["-c", checkTitle], {
+    encoding: "utf8", env: { ...process.env, PR_TITLE: expression(titleBinding, context) },
+  });
+  assert.equal(result.status, expected, title);
+}
+assert.equal(expression(titleGuard, {
+  github: { event_name: "pull_request", event: { pull_request: { base: { ref: "maintenance" } } } },
+}), false);
+assert.equal(expression(titleGuard, { github: { event_name: "push", event: {} } }), false);
 const tagPush = {
   github: {
     repository: "jatmn/jModGuard", event_name: "push", ref: "refs/tags/v1", ref_type: "tag",
