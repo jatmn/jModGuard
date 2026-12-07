@@ -2176,14 +2176,25 @@ function platformRankRows(rows, value, text) {
 // previous window, and which servers drive a metric's fleet total.
 function platformRankings(rows, totals) {
   const byName = (a, b) => platformServerLabel(a).localeCompare(platformServerLabel(b)) || a.guild_id.localeCompare(b.guild_id);
-  const active = rows.filter((row) => row.active);
-  const most = active.filter((row) => row.actions > 0).sort((a, b) => b.actions - a.actions || byName(a, b)).slice(0, 5);
-  const least = [...active].sort((a, b) => a.actions - b.actions || byName(a, b)).slice(0, 5);
+  // Keep the first five in comparator order. Later ties stay behind earlier rows.
+  const leaders = (include, compare) => {
+    const best = [];
+    for (const row of rows) {
+      if (!include(row) || (best.length === 5 && compare(row, best[4]) >= 0)) continue;
+      let index = best.length;
+      while (index > 0 && compare(row, best[index - 1]) < 0) index--;
+      best.splice(index, 0, row);
+      if (best.length > 5) best.pop();
+    }
+    return best;
+  };
+  const most = leaders((row) => row.active && row.actions > 0, (a, b) => b.actions - a.actions || byName(a, b));
+  const least = leaders((row) => row.active, (a, b) => a.actions - b.actions || byName(a, b));
   const change = (row) => row.actions - row.previousActions;
-  const movers = rows.filter((row) => change(row) !== 0).sort((a, b) => Math.abs(change(b)) - Math.abs(change(a)) || byName(a, b)).slice(0, 5);
+  const movers = leaders((row) => change(row) !== 0, (a, b) => Math.abs(change(b)) - Math.abs(change(a)) || byName(a, b));
   const share = (field) =>
     platformRankRows(
-      rows.filter((row) => row[field] > 0).sort((a, b) => b[field] - a[field] || byName(a, b)).slice(0, 5),
+      leaders((row) => row[field] > 0, (a, b) => b[field] - a[field] || byName(a, b)),
       (row) => row[field],
       (row) => sharePercentText(row[field], totals[field]),
     );
