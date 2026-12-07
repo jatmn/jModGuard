@@ -422,20 +422,31 @@ mod tests {
     }
 
     #[test]
-    fn long_channel_names_are_clipped() {
-        let long = "x".repeat(CHANNEL_NAME_CLIP + 10);
-        let mut states = HashMap::new();
-        states.insert(
-            UserId::new(TARGET),
-            voice_state(TARGET, Some(VOICE_CHANNEL)),
-        );
-        let cache = cache_with_guild(states, vec![voice_channel(&long)]);
-        let snapshot = snapshot_for_mod(&cache, UserId::new(TARGET));
-        let VoiceLookupSnapshot::InChannel { channel_name, .. } = snapshot else {
-            panic!("expected in-channel snapshot");
-        };
-        assert!(channel_name.ends_with('…'));
-        assert_eq!(channel_name.chars().count(), CHANNEL_NAME_CLIP + 1);
+    fn channel_names_clip_only_past_the_scalar_limit() {
+        let ascii_prefix = "x".repeat(CHANNEL_NAME_CLIP);
+        let emoji_prefix = "🦀".repeat(CHANNEL_NAME_CLIP);
+        for (name, expected) in [
+            (
+                format!("{ascii_prefix}xxxxxxxxxx"),
+                format!("{ascii_prefix}…"),
+            ),
+            (emoji_prefix.clone(), emoji_prefix.clone()),
+            (format!("{emoji_prefix}🚀"), format!("{emoji_prefix}…")),
+        ] {
+            let mut states = HashMap::new();
+            states.insert(
+                UserId::new(TARGET),
+                voice_state(TARGET, Some(VOICE_CHANNEL)),
+            );
+            let cache = cache_with_guild(states, vec![voice_channel(&name)]);
+            assert_eq!(
+                snapshot_for_mod(&cache, UserId::new(TARGET)),
+                VoiceLookupSnapshot::InChannel {
+                    channel_id: VOICE_CHANNEL,
+                    channel_name: expected,
+                }
+            );
+        }
     }
 
     #[test]
