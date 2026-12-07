@@ -2634,16 +2634,16 @@ fn user_id_from_token(trimmed: &str) -> Option<UserId> {
 }
 
 fn member_matches_name_token(member: &serenity::model::guild::Member, lower: &str) -> bool {
-    member.user.name.to_lowercase() == lower
-        || member
-            .nick
-            .as_deref()
-            .is_some_and(|n| n.to_lowercase() == lower)
-        || member
-            .user
-            .global_name
-            .as_deref()
-            .is_some_and(|g| g.to_lowercase() == lower)
+    let matches = |name: &str| {
+        if name.is_ascii() {
+            name.eq_ignore_ascii_case(lower)
+        } else {
+            name.to_lowercase() == lower
+        }
+    };
+    matches(&member.user.name)
+        || member.nick.as_deref().is_some_and(matches)
+        || member.user.global_name.as_deref().is_some_and(matches)
 }
 
 pub fn resolve_user_name_in_guild(
@@ -2655,16 +2655,15 @@ pub fn resolve_user_name_in_guild(
         return UserNameMatch::Unique(id);
     }
     let lower = trimmed.to_lowercase();
-    let matches = guild
+    let mut matches = guild
         .members
         .values()
         .filter(|member| member_matches_name_token(member, &lower))
-        .map(|member| member.user.id)
-        .collect::<Vec<_>>();
-    match matches.len() {
-        0 => UserNameMatch::NotFound,
-        1 => UserNameMatch::Unique(matches[0]),
-        _ => UserNameMatch::Ambiguous,
+        .map(|member| member.user.id);
+    match matches.next() {
+        None => UserNameMatch::NotFound,
+        Some(id) if matches.next().is_none() => UserNameMatch::Unique(id),
+        Some(_) => UserNameMatch::Ambiguous,
     }
 }
 
