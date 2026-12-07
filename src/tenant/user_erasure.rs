@@ -125,10 +125,20 @@ impl TenantRuntime {
     /// guild. Returns the guilds that could not be swept, so the bot retries
     /// just those soon instead of waiting an hour.
     pub async fn prune_user_erasure_requests(&self, retry: Option<&[i64]>) -> Result<Vec<i64>> {
+        // A short retry list is cheaper to scan than to hash for a small fleet.
+        let index = retry.filter(|ids| ids.len() > 32).map(|ids| {
+            ids.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+        });
         let mut failed = Vec::new();
         for enrollment in db::list_active_guild_enrollments(&self.core).await? {
             let guild = enrollment.guild_id;
-            if retry.is_some_and(|retry| !retry.contains(&guild)) {
+            if retry.is_some_and(|ids| {
+                !index
+                    .as_ref()
+                    .map_or_else(|| ids.contains(&guild), |set| set.contains(&guild))
+            }) {
                 continue;
             }
             let pruned = async {

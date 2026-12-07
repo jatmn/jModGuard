@@ -3414,9 +3414,21 @@ mod user_erasure {
         // the membership check succeeds.
         super::super::user_erasure::PRUNE_OUTAGE_GUILD
             .store(61, std::sync::atomic::Ordering::Relaxed);
+        // Guild 61 exposes whether the retry sweep visited it. Check both small
+        // and large retry lists, including duplicates and unrelated guilds.
+        let mut retries = Vec::new();
+        for size in [1, 64] {
+            let mut guilds = vec![999; size];
+            retries.push(f.tenant.prune_user_erasure_requests(Some(&guilds)).await);
+            guilds[size - 1] = 61;
+            retries.push(f.tenant.prune_user_erasure_requests(Some(&guilds)).await);
+        }
         let failed = f.tenant.prune_user_erasure_requests(None).await;
         super::super::user_erasure::PRUNE_OUTAGE_GUILD
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        for (result, expected) in retries.into_iter().zip([&[][..], &[61], &[], &[61]]) {
+            assert_eq!(result.unwrap(), expected);
+        }
         assert_eq!(failed.unwrap(), [61]);
         let (store, scope) = &scopes[1];
         let left = store
