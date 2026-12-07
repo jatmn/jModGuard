@@ -1615,6 +1615,63 @@ async fn stale_attributed_manual_mirror_after_unban_records_a_distinct_gateway_b
         ),
         2
     );
+
+    record_enrolled_ban(&f.db, Some(scope.clone()), 56, None, "other member")
+        .await
+        .unwrap();
+    for sort in [
+        BanListSort::Subject,
+        BanListSort::Id,
+        BanListSort::Actor,
+        BanListSort::Reason,
+        BanListSort::Date,
+        BanListSort::Status,
+    ] {
+        // The replacement sorts first by moderator because it has none.
+        // Both subject names and IDs tie, so the row ID orders those sorts.
+        let ascending = if sort == BanListSort::Actor {
+            [new_id, old_id]
+        } else {
+            [old_id, new_id]
+        };
+        for descending in [false, true] {
+            let mut expected = ascending;
+            if descending {
+                expected.reverse();
+            }
+            let mut after = None;
+            for (index, id) in expected.into_iter().enumerate() {
+                // Exercise both an omitted total and the full filtered total on the last page.
+                let skip_metadata = index != 0 && descending;
+                let page = page_enrolled_bans(
+                    &f.db,
+                    scope.clone(),
+                    BanListRequest {
+                        filters: BanListFilters {
+                            subject: Some(BanListSubject::Id(55)),
+                            ..Default::default()
+                        },
+                        sort,
+                        descending,
+                        after,
+                        limit: 1,
+                        skip_metadata,
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(
+                    (page.rows[0].id, page.rows[0].active),
+                    (id, id == new_id),
+                    "{sort:?} descending={descending}"
+                );
+                assert_eq!(page.total, (!skip_metadata).then_some(2));
+                after = page.next;
+                assert_eq!(after.is_some(), index == 0);
+            }
+        }
+    }
 }
 
 #[tokio::test]

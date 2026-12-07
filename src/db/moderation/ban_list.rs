@@ -139,28 +139,71 @@ pub async fn page_enrolled_bans(
     .await
 }
 
-fn list_page(conn: &impl SqlExecutor, guild: i64, request: BanListRequest) -> Result<BanListPage> {
+fn list_moderators(
+    conn: &crate::db_compat::Transaction,
+    guild: i64,
+) -> Result<Vec<BanListModerator>> {
+    // Seek across repeated actors in a small moderation team. Once the prefix is
+    // full, group the remaining index range in one pass for large teams.
+    const SEEK_LIMIT: usize = 64;
+    let decode = |row: &crate::db_compat::Row| {
+        Ok(BanListModerator {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    };
+    // The first index entry for each ID has its greatest name. With BINARY
+    // collation every nonempty name precedes empty and NULL in descending order.
+    let first_actors = "
+        WITH RECURSIVE actors(id, name) AS (
+            VALUES (0, NULL)
+            UNION ALL
+            SELECT b.moderator_id, b.moderator_name FROM actors JOIN bans b ON b.id = (
+                SELECT id FROM bans WHERE guild_id = ?1 AND moderator_id > actors.id
+                ORDER BY moderator_id, moderator_name DESC LIMIT 1
+            )
+            LIMIT ?2
+        )
+        SELECT id, NULLIF(name, '') FROM actors WHERE id > 0";
+    let mut actors = conn
+        .prepare_read_template(first_actors)?
+        .query_map(params![guild, (SEEK_LIMIT + 1) as i64], decode)?
+        .collect::<Result<Vec<_>>>()?;
+    // The limit includes the initial zero sentinel. Sort this bounded prefix
+    // explicitly before using its last ID as the boundary on the next read.
+    actors.sort_unstable_by_key(|actor| actor.id);
+    if actors.len() == SEEK_LIMIT {
+        let last_id = actors[SEEK_LIMIT - 1].id;
+        let tail = conn
+            .prepare_read_template(
+                "SELECT moderator_id, NULLIF(MAX(moderator_name), '') FROM bans
+                 WHERE guild_id = ?1 AND moderator_id > ?2 GROUP BY moderator_id ORDER BY moderator_id",
+            )?
+            .query_map(params![guild, last_id], decode)?;
+        for actor in tail {
+            actors.push(actor?);
+        }
+    }
+    Ok(actors)
+}
+
+fn list_page(
+    conn: &crate::db_compat::Transaction,
+    guild: i64,
+    request: BanListRequest,
+) -> Result<BanListPage> {
     let after = request
         .after
         .as_ref()
         .map(|anchor| anchor.seek_value(conn, guild, request.sort))
         .transpose()?;
     let (predicate, values) = filters_sql(guild, &request.filters);
-    let total = (!request.skip_metadata)
-        .then(|| {
-            conn.query_row(
-                &format!("SELECT COUNT(*) FROM bans WHERE {predicate}"),
-                params_from_iter(values.iter().cloned()),
-                |r| Ok(r.get::<i64>(0)?),
-            )
-        })
-        .transpose()?;
-    let (sql, params) = page_sql(&request, &predicate, values, after);
+    let (sql, params) = page_sql(&request, &predicate, values.clone(), after);
     let limit = request.limit.clamp(1, i64::from(DASHBOARD_LIST_PAGE_LIMIT)) as usize;
     let mut seen = 0;
     let mut boundary = None;
     let mut rows = conn
-        .prepare(&sql)?
+        .prepare_read_template(&sql)?
         .query_map(params_from_iter(params), |r| {
             let mut ban = decode_ban_row(r)?;
             ban.edited_reason = r.get(10)?;
@@ -182,20 +225,21 @@ fn list_page(conn: &impl SqlExecutor, guild: i64, request: BanListRequest) -> Re
 
     let next = if rows.len() > limit { boundary } else { None };
     rows.truncate(limit);
+    let total = if request.skip_metadata {
+        None
+    } else if request.after.is_none() && next.is_none() {
+        Some(rows.len() as i64)
+    } else {
+        Some(conn.query_row(
+            &format!("SELECT COUNT(*) FROM bans WHERE {predicate}"),
+            params_from_iter(values),
+            |r| Ok(r.get::<i64>(0)?),
+        )?)
+    };
     let moderators = if request.skip_metadata {
         Vec::new()
     } else {
-        conn.prepare(
-            "SELECT moderator_id, MAX(NULLIF(moderator_name, '')) FROM bans
-             WHERE guild_id = ?1 AND moderator_id > 0 GROUP BY moderator_id",
-        )?
-        .query_map(params![guild], |r| {
-            Ok(BanListModerator {
-                id: r.get(0)?,
-                name: r.get(1)?,
-            })
-        })?
-        .collect::<Result<Vec<_>>>()?
+        list_moderators(conn, guild)?
     };
     Ok(BanListPage {
         rows,
@@ -261,7 +305,13 @@ fn page_sql(
     mut values: Vec<Value>,
     after: Option<(Value, i64)>,
 ) -> (String, Vec<Value>) {
-    let (key, index) = request.sort.order();
+    let (key, sort_index) = request.sort.order();
+    // Sort one user's ban history instead of scanning the guild in display order.
+    let index = if matches!(request.filters.subject, Some(BanListSubject::Id(_))) {
+        "idx_bans_guild"
+    } else {
+        sort_index
+    };
     let (dir, seek) = if request.descending {
         ("DESC", "<")
     } else {
@@ -313,8 +363,9 @@ mod tests {
         ] {
             conn.execute_batch_bounded(sql, migration_budget).unwrap();
         }
+        let tx = conn.transaction_primary_snapshot().unwrap();
         let page = list_page(
-            &conn,
+            &tx,
             10,
             BanListRequest {
                 filters: BanListFilters {
@@ -338,8 +389,89 @@ mod tests {
             row.reason_edited_at.as_deref(),
             Some("2026-01-03T00:00:00Z")
         );
+        tx.finish_read().unwrap();
         drop(conn);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ban_list_moderators_preserve_names_and_guild_scope_across_team_sizes() -> Result<()> {
+        let mut conn = crate::db::Connection::open(":memory:")?;
+        crate::db::migrate_conn(&mut conn)?;
+        for size in [0, 1, 63, 64, 65, 1024] {
+            // Include system entries, gaps, repeated actors, renamed actors and
+            // actors whose names have only ever been empty or NULL.
+            conn.execute_batch_bounded(
+                &format!(
+                    "WITH RECURSIVE n(i) AS (VALUES(-1) UNION ALL SELECT i+1 FROM n WHERE i<{size}),
+                     names(value) AS (VALUES(NULL), (''), ('alpha{size}'), ('Zulu'))
+                     INSERT INTO bans(guild_id,user_id,moderator_id,moderator_name,created_at,active)
+                     SELECT {size}, 1, 3*i, CASE WHEN i%2=0 AND value<>'' THEN NULL ELSE value END, '', 0
+                     FROM n CROSS JOIN names"
+                ),
+                8 * 1024 * 1024,
+            )?;
+            let tx = conn.transaction_primary_snapshot()?;
+            let page = list_page(
+                &tx,
+                size,
+                BanListRequest {
+                    filters: BanListFilters {
+                        subject: Some(BanListSubject::Id(2)),
+                        ..Default::default()
+                    },
+                    sort: BanListSort::Date,
+                    descending: false,
+                    after: None,
+                    limit: 1,
+                    skip_metadata: false,
+                },
+            )?;
+            tx.finish_read()?;
+            assert_eq!(page.total, Some(0));
+            let actual: Vec<_> = page
+                .moderators
+                .iter()
+                .map(|m| (m.id, m.name.as_deref()))
+                .collect();
+            let name = format!("alpha{size}");
+            let expected: Vec<_> = (1..=size)
+                .map(|i| (3 * i, (i % 2 == 1).then_some(name.as_str())))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_ban_subject_date_pages_seek_by_guild_and_user() -> Result<()> {
+        let mut conn = crate::db::Connection::open(":memory:")?;
+        crate::db::migrate_conn(&mut conn)?;
+        let request = BanListRequest {
+            filters: BanListFilters {
+                subject: Some(BanListSubject::Id(55)),
+                ..Default::default()
+            },
+            sort: BanListSort::Date,
+            descending: true,
+            after: None,
+            limit: 25,
+            skip_metadata: true,
+        };
+        let (predicate, values) = filters_sql(10, &request.filters);
+        for after in [None, Some((Value::Integer(1000), 5))] {
+            let (sql, args) = page_sql(&request, &predicate, values.clone(), after);
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(params_from_iter(args), |row| Ok(row.get::<String>(3)?))?
+                .collect::<Result<Vec<_>>>()?;
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("(guild_id=? AND user_id=?)")),
+                "{plan:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

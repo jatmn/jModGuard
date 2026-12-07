@@ -4,9 +4,9 @@ The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate com
 
 | Evidence | Commits |
 | --- | ---: |
-| Property added or extended during the audit | 39 |
+| Property added or extended during the audit | 40 |
 | Existing bounded property inspected | 72 |
-| Historical test observed passing, domain still to examine | 236 |
+| Historical test observed passing, domain still to examine | 235 |
 | Missing or unmatched historical test, patch still to trace | 40 |
 | Documentation, dependency, merge or retired pipeline | 12 |
 
