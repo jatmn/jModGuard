@@ -760,12 +760,18 @@ fn param_u64(rule: &RuleDef, key: &str, default: u64) -> u64 {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    let t: String = s.chars().take(max).collect();
-    if t.chars().count() >= max {
-        format!("{t}…")
-    } else {
-        t
+    if s.len() < max {
+        return s.to_owned();
     }
+    let mut chars = s.chars();
+    if max > 0 && chars.nth(max - 1).is_none() {
+        return s.to_owned();
+    }
+    let end = s.len() - chars.as_str().len();
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&s[..end]);
+    out.push('…');
+    out
 }
 
 pub(crate) fn automod_delete_target(guild: u64, channel: u64) -> crate::discord::DiscordRestTarget {
@@ -2576,6 +2582,20 @@ mod tests {
     use crate::types::{ActionDef, GuildSettings, RuleDef};
 
     use super::{AutomodEngine, MsgCtx, PendingAction, execute_pending_with};
+
+    #[test]
+    fn report_excerpt_marks_the_exact_scalar_limit() {
+        for input in ["", "abc", "🦀éx", "👩‍🔧"] {
+            let chars: Vec<_> = input.chars().collect();
+            for limit in 0..=chars.len() + 1 {
+                let mut expected: String = chars[..chars.len().min(limit)].iter().collect();
+                if chars.len() >= limit {
+                    expected.push('…');
+                }
+                assert_eq!(super::truncate(input, limit), expected);
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn default_velocity_counts_plain_messages_and_escalates() {
