@@ -142,10 +142,6 @@ function runnerFile(file) {
         /^\.github\/workflows\//.test(file) || /^scripts\/ci-[^/]*\.(?:mjs|sh)$/.test(file);
 }
 
-function lineNumber(text, index) {
-    return text.slice(0, index).split("\n").length;
-}
-
 const rustUnit = { nanos: 1e-6, micros: 1e-3, millis: 1, secs: 1000, secs_f64: 1000, secs_f32: 1000, mins: 60000 };
 const rustDuration = String.raw`(?:(?:std|tokio)::time::)?Duration::from_(nanos|micros|millis|secs_f64|secs_f32|secs|mins)\s*\(\s*([\d_]+(?:\.\d+)?)\s*\)`;
 const budgetName = String.raw`\w*(?:timeout|deadline|time_budget)`;
@@ -191,14 +187,25 @@ function rustTestSection(file, text) {
     return (index) => sections.some(([start, end]) => index >= start && index < end);
 }
 
-export function timeoutBudgets(file, text) {
+export function timeoutBudgets(file, text, firstLine = 1, lastLine = Infinity) {
     const found = [];
     function collect(regex, classify, inScope = () => true) {
+        // Both ends of every match advance in source order within this regex pass.
+        let line = 1;
+        let newline = text.indexOf("\n");
+        function lineAt(offset) {
+            while (newline !== -1 && newline < offset) {
+                line++;
+                newline = text.indexOf("\n", newline + 1);
+            }
+            return line;
+        }
         for (const match of text.matchAll(regex)) {
-            if (!inScope(match.index)) continue;
+            const start = lineAt(match.index);
+            if (start > lastLine) break;
+            const end = lineAt(match.index + match[0].length);
+            if (end < firstLine || !inScope(match.index)) continue;
             const [name, value] = classify(match);
-            const start = lineNumber(text, match.index);
-            const end = start + match[0].split("\n").length - 1;
             found.push({ name, value, start, end });
         }
     }
@@ -213,8 +220,8 @@ export function timeoutBudgets(file, text) {
             ([, unit, value]) => ["elapsed budget", duration(value, unit)], inTest);
     }
     if (frontendTest(file)) {
-        collect(/\b(?:timeout|\w*(?:Timeout|Deadline)(?:Ms)?)\s*[:=]\s*(\d+(?:_\d+)*)(?:\s*\*\s*(\d+(?:_\d+)*))?/g,
-            ([text, value, scale]) => [text.split(/[:=]/)[0].trim(), Number(value.replaceAll("_", "")) * Number((scale ?? "1").replaceAll("_", ""))]);
+        collect(/\b(timeout|\w*(?:Timeout|Deadline)(?:Ms)?)\s*[:=]\s*(\d+(?:_\d+)*)(?:\s*\*\s*(\d+(?:_\d+)*))?/g,
+            ([, name, value, scale]) => [name, Number(value.replaceAll("_", "")) * Number((scale ?? "1").replaceAll("_", ""))]);
     }
     if (runnerFile(file)) {
         collect(/\b(period)\s*=\s*"(\d+)\s*(ms|s|m|h)"/g,
@@ -247,10 +254,12 @@ function contracts(repo, beforeList, afterList) {
             if (repo.modified(file, line)) errors.push(`${file}:${line}: nextest retries mask test failures`);
         }
 
-        const before = timeoutBudgets(file, repo.before(file));
-        const current = timeoutBudgets(file, after);
-        for (const { oldStart, oldCount, start, count } of hunks) {
-            if (!oldCount || !count) continue;
+        const paired = hunks.filter(({ oldCount, count }) => oldCount && count);
+        if (!paired.length) continue;
+        const first = paired[0], last = paired.at(-1);
+        const before = timeoutBudgets(file, repo.before(file), first.oldStart, last.oldStart + last.oldCount - 1);
+        const current = timeoutBudgets(file, after, first.start, last.start + last.count - 1);
+        for (const { oldStart, oldCount, start, count } of paired) {
             const replaced = before.filter((budget) => budget.start < oldStart + oldCount && budget.end >= oldStart);
             const replacements = current.filter((budget) => budget.start < start + count && budget.end >= start);
             for (const budget of replacements) {
