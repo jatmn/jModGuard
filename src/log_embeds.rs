@@ -98,24 +98,36 @@ fn continues_sequence(ch: char) -> bool {
 /// Clip Unicode scalar boundaries, counting UTF-16 units like Discord content.
 /// A cut never splits an emoji sequence such as `🧑‍⚖️` or `ℹ️`.
 pub fn clip(text: &str, limit: usize) -> String {
-    if text.encode_utf16().count() <= limit {
+    if text.len() <= limit {
         return text.into();
     }
-    if limit == 0 {
-        return String::new();
+    let mut used = 0;
+    let mut cut = None;
+    for (index, ch) in text.char_indices() {
+        used += ch.len_utf16();
+        if used >= limit && cut.is_none() {
+            cut = Some(index);
+        }
+        if used > limit {
+            if limit == 0 {
+                return String::new();
+            }
+            let mut end = cut.expect("the prefix reached the limit");
+            let mut next = text[end..].chars().next().unwrap();
+            for (index, previous) in text[..end].char_indices().rev() {
+                if !continues_sequence(next) && previous != '\u{200D}' {
+                    break;
+                }
+                end = index;
+                next = previous;
+            }
+            let mut out = String::with_capacity(end + '…'.len_utf8());
+            out.push_str(&text[..end]);
+            out.push('…');
+            return out;
+        }
     }
-    let chars = text.chars().collect::<Vec<_>>();
-    let (mut end, mut units) = (0, 0);
-    while units + chars[end].len_utf16() < limit {
-        units += chars[end].len_utf16();
-        end += 1;
-    }
-    while end > 0 && (continues_sequence(chars[end]) || chars[end - 1] == '\u{200D}') {
-        end -= 1;
-    }
-    let mut out = chars[..end].iter().collect::<String>();
-    out.push('…');
-    out
+    text.into()
 }
 
 impl LogEmbed {
