@@ -107,19 +107,16 @@ fn due_work(
     status: &db::guild_data::MemberSyncStatus,
     now_ms: i64,
     pace_ms: i64,
-) -> Vec<ReadyWork> {
-    let mut work = Vec::with_capacity(2);
+) -> impl Iterator<Item = ReadyWork> {
     let import = status.import_scheduled()
         && status
             .next_attempt_at
             .is_none_or(|next| next <= now_ms.saturating_add(pace_ms));
-    if import {
-        work.push(ReadyWork::Import);
-    }
-    if status.audit_recovery_pending && !status.audit_pagination_stalled() {
-        work.push(ReadyWork::AuditRecovery);
-    }
-    work
+    let recovery = status.audit_recovery_pending && !status.audit_pagination_stalled();
+    import
+        .then_some(ReadyWork::Import)
+        .into_iter()
+        .chain(recovery.then_some(ReadyWork::AuditRecovery))
 }
 
 // Import and audit recovery share one guild in persisted pacing/ETA metadata.
@@ -2374,7 +2371,10 @@ mod tests {
     #[test]
     fn audit_only_recovery_is_ready_after_completed_import() {
         let status = completed_import_with_audit_recovery();
-        assert_eq!(due_work(&status, 3, 15_000), vec![ReadyWork::AuditRecovery]);
+        assert_eq!(
+            due_work(&status, 3, 15_000).collect::<Vec<_>>(),
+            vec![ReadyWork::AuditRecovery]
+        );
     }
 
     #[test]
@@ -2384,7 +2384,7 @@ mod tests {
         status.status = "queued".into();
         status.phase = Some("members".into());
         status.run_kind = Some("reconcile".into());
-        let work = due_work(&status, 3, 15_000);
+        let work = due_work(&status, 3, 15_000).collect::<Vec<_>>();
         assert_eq!(work, vec![ReadyWork::Import, ReadyWork::AuditRecovery]);
         let mut ready: Vec<_> = work
             .into_iter()
@@ -2395,7 +2395,6 @@ mod tests {
         // Another guild with only audit recovery adds one scheduling share.
         ready.extend(
             due_work(&completed_import_with_audit_recovery(), 3, 15_000)
-                .into_iter()
                 .map(|work| (GuildId::new(11), work)),
         );
         assert_eq!(ready.len(), 3);
@@ -2454,7 +2453,7 @@ mod tests {
             unseen_candidate_count: 0,
         };
         assert!(status.audit_pagination_stalled());
-        assert!(due_work(&status, 0, 15_000).is_empty());
+        assert!(due_work(&status, 0, 15_000).next().is_none());
     }
 
     const SCAN_TIME_MS: i64 = 1_700_000_000_000;
