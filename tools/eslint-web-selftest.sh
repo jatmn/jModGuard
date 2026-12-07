@@ -101,6 +101,27 @@ then
 fi
 echo "PASS: ESLint accepts a numeric status lookup"
 
+string_number_status=0
+string_number_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return msg.includes(401) || msg.indexOf(401) >= 0 || err.message.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-string-number.js 2>&1)" || string_number_status=$?
+if [ "$string_number_status" -ne 1 ] || ! printf '%s\n' "$string_number_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a numeric search of message text (exit ${string_number_status})" >&2
+    printf '%s\n' "$string_number_out" >&2
+    exit 1
+fi
+string_number_hits="$(printf '%s\n' "$string_number_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$string_number_hits" -ne 3 ]; then
+    echo "FAIL: ESLint reported ${string_number_hits} numeric message searches, expected 3" >&2
+    printf '%s\n' "$string_number_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a numeric search of message text"
+
 if ! printf '%s\n' \
     'function isUnauthenticated(err) {' \
     '  const msg = String(err && err.message);' \
