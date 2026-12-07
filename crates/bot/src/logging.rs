@@ -156,10 +156,13 @@ impl Drop for MemberAuditFetchGuard<'_> {
     }
 }
 
+// Inserts and replacements occur under the claims lock, in timestamp order.
+type AuditRecords<K, V> = hashlink::LinkedHashMap<K, V, std::collections::hash_map::RandomState>;
+
 #[derive(Default)]
 struct MemberAuditState {
-    claimed: HashMap<(u64, u64), Instant>,
-    subjects: HashMap<MemberAuditKey, MemberAuditSubject>,
+    claimed: AuditRecords<(u64, u64), Instant>,
+    subjects: AuditRecords<MemberAuditKey, MemberAuditSubject>,
     next_generation: u64,
     saturated_until: Option<Instant>,
 }
@@ -216,20 +219,31 @@ impl MemberAuditState {
         {
             return None;
         }
-        // Expired receipts free capacity. Skip the scan while the table has room.
+        // A full table has room for a claim if its oldest receipt has expired.
         (self.claimed.len() < MEMBER_AUDIT_LIMIT
             || self
                 .claimed
-                .values()
-                .any(|at| at.elapsed() >= MEMBER_AUDIT_KEEP))
+                .front()
+                .is_some_and(|(_, at)| at.elapsed() >= MEMBER_AUDIT_KEEP))
         .then_some(subject)
     }
 
     fn prune(&mut self) {
-        self.claimed
-            .retain(|_, at| at.elapsed() < MEMBER_AUDIT_KEEP);
-        self.subjects
-            .retain(|_, subject| subject.at.elapsed() < MEMBER_AUDIT_KEEP);
+        let now = Instant::now();
+        while self
+            .claimed
+            .front()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= MEMBER_AUDIT_KEEP)
+        {
+            self.claimed.pop_front();
+        }
+        while self
+            .subjects
+            .front()
+            .is_some_and(|(_, subject)| now.duration_since(subject.at) >= MEMBER_AUDIT_KEEP)
+        {
+            self.subjects.pop_front();
+        }
     }
 }
 

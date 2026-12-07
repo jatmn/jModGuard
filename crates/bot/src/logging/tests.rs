@@ -3864,6 +3864,28 @@ fn unresolved_observations_fence_old_handlers_and_overlapping_audit_windows() {
 }
 
 #[test]
+fn member_audit_prune_preserves_a_refreshed_observation() {
+    let claims = MemberAuditClaims::default();
+    let action = member_audit_action("member_ban").unwrap();
+    let first = claims.observe(1, action, 10, AUDIT_FIXTURE_MS);
+    let other = claims.observe(1, action, 20, AUDIT_FIXTURE_MS);
+    let refreshed = claims.observe(1, action, 10, AUDIT_FIXTURE_MS + 1);
+    // Only the middle observation is now old enough to prune.
+    claims
+        .inner
+        .lock()
+        .subjects
+        .get_mut(&(1, 20, action.num()))
+        .unwrap()
+        .at -= MEMBER_AUDIT_KEEP;
+    claims.prune();
+    assert!(!claims.can_claim(&first));
+    assert!(!claims.can_claim(&other));
+    assert!(claims.can_claim(&refreshed));
+    assert_eq!(claims.inner.lock().subjects.len(), 1);
+}
+
+#[test]
 fn untracked_observation_temporarily_disables_attribution_without_evicting_uncertainty() {
     let claims = MemberAuditClaims::default();
     let action = member_audit_action("member_ban").unwrap();
