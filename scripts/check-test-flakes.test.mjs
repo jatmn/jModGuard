@@ -26,6 +26,14 @@ async fn example() {
 }
 `;
 
+function frontendBudgets(first, second) {
+    return `// Frontend budgets
+test("first", { timeout: ${first} }, run);
+
+test("second", { timeout: ${second} }, run);
+`;
+}
+
 function fixture(t) {
     const cwd = mkdtempSync(join(tmpdir(), "test-flake-policy-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -54,7 +62,7 @@ function fixture(t) {
     write(allowlist, entry);
     write("src/service.rs", sample("1_000"));
     write("src/test.rs", compilerSource);
-    write("scripts/frontend-budget-test.mjs", '// Frontend budgets\ntest("frontend", { timeout: 1_000 }, run);\n');
+    write("scripts/frontend-budget-test.mjs", frontendBudgets(1000, 1000));
     git("add", ".");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qm", "base");
     git("update-ref", "refs/remotes/origin/main", "HEAD");
@@ -82,12 +90,12 @@ test("a shorter test budget and allowlist and ordinary production budget changes
     assert.equal(result.status, 0, result.stderr);
 });
 
-test("the contracts gate locates a frontend budget increase after inserted lines", (t) => {
+test("the contracts gate reports a budget increase in the later of two shifted hunks", (t) => {
     const { write, run } = fixture(t);
-    write("scripts/frontend-budget-test.mjs", '\n\n\n// Frontend budgets\ntest("frontend", { timeout: 1_001 }, run);\n');
+    write("scripts/frontend-budget-test.mjs", "\n\n\n" + frontendBudgets(999, 1001));
     const result = run("contracts");
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /^scripts\/frontend-budget-test\.mjs:5: timeout increased;/m);
+    assert.equal(result.stderr, "scripts/frontend-budget-test.mjs:7: timeout increased; fix the test's synchronization\n");
 });
 
 test("the contracts gate rejects nonzero nextest retries in a workflow", (t) => {
