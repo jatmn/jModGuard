@@ -15061,7 +15061,7 @@ function TabOwnerDeletions() {
       setPreviews((current) => ({ ...current, [id]: undefined }));
       throw new Error("This request names more than one account. Cancel it and record a new one.");
     }
-    const sum = { guild: {}, core: {}, guilds: covered, subject_id: [...accounts][0] };
+    const sum = { guild: {}, core: {}, guilds: covered, coveredGuilds: new Set(covered), subject_id: [...accounts][0] };
     for (const guild of response?.guilds || []) {
       for (const part of ["guild", "core"]) {
         for (const [key, value] of Object.entries(guild.ok?.[part] || {})) {
@@ -15157,8 +15157,8 @@ function TabOwnerDeletions() {
           // A preview covers only the servers it counted; a server that became
           // ready afterwards needs a fresh preview before anything is confirmed.
           const preview = previews[group.request_id];
-          const ready = group.guilds.filter((guild) => guild.request.state === "verified").map((guild) => guild.guild_id);
-          const stale = Boolean(preview) && ready.some((guild) => !preview.guilds.includes(guild));
+          const stale = Boolean(preview) && group.guilds.some((guild) =>
+            guild.request.state === "verified" && !preview.coveredGuilds.has(guild.guild_id));
           // The whole request finished when its last server did.
           const finished = rows.map((row) => row.completed_at_ms).filter(Number.isFinite);
           const total = { ...lead, result: {}, completed_at_ms: finished.length ? Math.max(...finished) : lead.completed_at_ms };
