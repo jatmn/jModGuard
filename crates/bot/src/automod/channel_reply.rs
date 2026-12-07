@@ -79,6 +79,9 @@ impl Replies {
             };
             Some(permit)
         };
+        if !self.reserve((guild, channel, user), Instant::now()) {
+            return None;
+        }
         let vars = BTreeMap::from([
             ("user".into(), format!("<@{user}>")),
             ("channel".into(), format!("<#{channel}>")),
@@ -89,9 +92,6 @@ impl Replies {
                 .users([user])
                 .replied_user(false),
         );
-        if !self.reserve((guild, channel, user), Instant::now()) {
-            return None;
-        }
         let sent = match tokio::time::timeout(
             HTTP_TIMEOUT,
             race_discord_call(activation, channel.send_message(http.as_ref(), message)),
