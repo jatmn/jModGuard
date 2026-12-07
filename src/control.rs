@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Mutex;
@@ -360,8 +360,8 @@ pub fn public_error(err: &anyhow::Error) -> String {
     "write failed".to_owned()
 }
 
+#[derive(Default)]
 pub struct NonceWindow {
-    seen: HashSet<String>,
     order: VecDeque<(String, i64)>,
 }
 
@@ -376,18 +376,9 @@ pub enum NonceAdmission {
     Replay,
 }
 
-impl Default for NonceWindow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl NonceWindow {
     pub fn new() -> Self {
-        Self {
-            seen: HashSet::new(),
-            order: VecDeque::new(),
-        }
+        Self::default()
     }
 
     pub fn accept(&mut self, nonce: &str, expires_ms: i64, now_ms: i64) -> bool {
@@ -406,17 +397,13 @@ impl NonceWindow {
         }
         self.order
             .retain(|(_, exp)| *exp >= now_ms.saturating_sub(SKEW_MS));
-        self.seen
-            .retain(|item| self.order.iter().any(|(n, _)| n == item));
-        if !self.seen.insert(nonce.to_owned()) {
+        if self.order.iter().any(|(seen, _)| seen == nonce) {
             return NonceAdmission::Replay;
         }
-        self.order.push_back((nonce.to_owned(), expires_ms));
-        while self.order.len() > SEEN_LIMIT {
-            if let Some((old, _)) = self.order.pop_front() {
-                self.seen.remove(&old);
-            }
+        if self.order.len() == SEEN_LIMIT {
+            self.order.pop_front();
         }
+        self.order.push_back((nonce.to_owned(), expires_ms));
         NonceAdmission::Accepted
     }
 }
@@ -798,6 +785,58 @@ mod tests {
         assert!(!window.accept(&nonce, 1_000_060_000, 1_000_000_000));
         assert!(!window.accept(&nonce[..5], 1_000_060_000, 1_000_000_000));
         assert!(!window.accept(&nonce, 1, 1_000_000_000));
+    }
+
+    #[test]
+    fn nonce_replays_respect_original_expiries_in_any_order() {
+        let seed = rand::random::<u128>();
+        let ids = [seed, seed ^ 1].map(|n| format!("{n:032x}"));
+        let now = 1_000_000;
+        for first in 0..=2 {
+            for second in 0..=2 {
+                for elapsed in 0..=3 {
+                    let mut window = NonceWindow::new();
+                    for (id, offset) in ids.iter().zip([first, second]) {
+                        assert_eq!(
+                            window.admit(id, now + offset, now),
+                            NonceAdmission::Accepted
+                        );
+                        assert_eq!(
+                            window.admit(id, now + MAX_AGE_MS, now),
+                            NonceAdmission::Replay
+                        );
+                    }
+                    let later = now + SKEW_MS + elapsed;
+                    for (id, offset) in ids.iter().zip([first, second]) {
+                        let expected = if elapsed <= offset {
+                            NonceAdmission::Replay
+                        } else {
+                            NonceAdmission::Accepted
+                        };
+                        assert_eq!(window.admit(id, later, later), expected);
+                        assert_eq!(window.admit(id, later, later), NonceAdmission::Replay);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonce_capacity_evicts_the_oldest_admission_even_after_a_replay() {
+        let seed = rand::random::<u128>();
+        let id = |index: usize| format!("{:032x}", seed.wrapping_add(index as u128));
+        let mut window = NonceWindow::new();
+        let now = 1_000_000;
+        for index in 0..SEEN_LIMIT {
+            assert!(window.accept(&id(index), now, now));
+        }
+        // The first replay must leave the oldest entry in the full window.
+        for _ in 0..2 {
+            assert_eq!(window.admit(&id(0), now, now), NonceAdmission::Replay);
+        }
+        assert!(window.accept(&id(SEEN_LIMIT), now, now));
+        assert!(!window.accept(&id(1), now, now));
+        assert!(window.accept(&id(0), now, now));
     }
 
     fn fixture_secret() -> String {
