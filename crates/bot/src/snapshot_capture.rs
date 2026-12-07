@@ -2585,7 +2585,6 @@ fn dispatch_delivery_admitted_report(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_observed_bulk_member(
     transcript: &mut logging::BulkTranscript,
     id: MessageId,
@@ -2661,7 +2660,7 @@ fn bulk_ignored_authors(config: Option<&crate::state::CachedGuildConfig>) -> Has
 
 /// A bulk member the guild store could not read. A memory-cache row is
 /// recorded like a retained row; without one the member stays storage unknown.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn record_unread_bulk_member(
     app: &Arc<BotState>,
     guild: GuildId,

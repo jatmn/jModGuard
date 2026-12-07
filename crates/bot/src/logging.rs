@@ -1822,7 +1822,7 @@ async fn emit_to_observed(
     .0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn emit_to_observed_with_audit(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
@@ -2948,7 +2948,6 @@ fn fallback_bulk_parts(
     parts
 }
 
-#[allow(clippy::too_many_arguments)]
 fn attachment_permission_denied(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<serenity::Error>()
@@ -3039,7 +3038,7 @@ struct TextFallbackDelivery {
     recovery: crate::discord::RecoveryEpoch,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn deliver_bulk_text_fallback_parts(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
@@ -3115,7 +3114,7 @@ async fn deliver_bulk_text_fallback_parts(
 /// Send one bulk transcript. A definite attachment 403 uses the bounded
 /// plain-text chunks. A timeout, cancellation, or partial fallback is ambiguous
 /// and must not be retried or followed by a deferred replay.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn deliver_attached_bulk(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
@@ -3649,7 +3648,7 @@ pub(crate) fn message_delete_report_peek(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn automod_delete_report(
     app: &BotState,
     guild_id: GuildId,
@@ -3799,7 +3798,7 @@ pub(crate) async fn emit_replayed_plain_delete(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn emit_failure_bulk(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
@@ -4036,7 +4035,7 @@ fn classify_observed_delete(
 
 /// After REST confirms an automod delete that already produced a plain gateway
 /// `message_delete`, emit the dedicated `automod_delete` report.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn emit_reconciled_automod_delete(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
@@ -4066,7 +4065,7 @@ pub(crate) async fn emit_reconciled_automod_delete(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn emit_reconciled_automod_delete_with(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
@@ -4144,7 +4143,7 @@ async fn emit_reconciled_automod_delete_with(
 /// Delivery or bounded waiting capacity is reserved before the spawn.
 /// Report-slot pressure does not apply; a queued report expires if no delivery
 /// slot becomes available within the configured timeout.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn spawn_reconciled_automod_delete(
     app: std::sync::Arc<BotState>,
     sink: std::sync::Arc<impl LogDelivery + Send + 'static>,
@@ -4185,7 +4184,7 @@ pub(crate) fn spawn_reconciled_automod_delete(
 /// REST succeeded. Stored marks reconcile through the placement owner. A delete
 /// with an overflow row emits `automod_delete` itself when an individual
 /// route exists. A delete with no correlation row leaves reporting to the gateway.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn complete_prepared_automod_delete(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
@@ -4243,7 +4242,7 @@ pub(crate) async fn complete_prepared_automod_delete(
 
 /// Same settlement as [`complete_prepared_automod_delete`], but the Discord send
 /// is spawned so enforcement does not wait on it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn spawn_prepared_automod_delete(
     app: Arc<BotState>,
     sink: Arc<impl LogDelivery + Send + 'static>,
@@ -4299,7 +4298,7 @@ pub(crate) async fn spawn_prepared_automod_delete(
 }
 
 /// Emits a mod-action event with actor context (used by command behaviors).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn emit_mod_action(
     app: &Arc<BotState>,
     enrollment: Option<db::GuildEnrollment>,

@@ -339,7 +339,6 @@ async fn run_guarded_case_step(
     result.map_err(|error| anyhow!("{error}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_step(
     env: &CmdEnv<'_>,
     enrollment: Option<db::GuildEnrollment>,

@@ -661,7 +661,7 @@ pub struct CmdEnv<'a> {
 }
 
 impl<'a> CmdEnv<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         app: &'a Arc<BotState>,
         ctx: &'a Context,
@@ -981,7 +981,7 @@ pub async fn handle_prefix(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn prefix_unknown_command_reply(
     app: &Arc<BotState>,
     channel_id: serenity::model::id::ChannelId,
@@ -2443,7 +2443,7 @@ async fn raced_status_dm(
     RacedWrite::Finished
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn send_outcome(
     app: &Arc<BotState>,
     http: &serenity::http::Http,
@@ -2489,7 +2489,7 @@ async fn send_outcome(
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn log_outcome(
     app: &Arc<BotState>,
     http: &serenity::http::Http,

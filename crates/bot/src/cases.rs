@@ -139,7 +139,7 @@ pub async fn retry_deferred_discord_audit_links(app: &BotState, guild: Option<u6
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn remember_owned_application(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
@@ -199,7 +199,7 @@ pub(crate) async fn remember_recorded_application(
 }
 
 /// Bot-owned Ban/Unban/Kick recording that later Discord audit events can bind.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_application(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
@@ -293,7 +293,7 @@ impl ApplicationAttempt {
 /// Persist the original application facts before Discord is called.
 /// An attempted case is not an audit binding; settlement does that.
 /// The insert is bounded by the ban-marker deadline and does not hold the ban.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn begin_application_attempt(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
@@ -458,7 +458,7 @@ pub fn text_excerpt(channel_id: u64, message_id: u64, author_id: u64, text: &str
     }])
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,

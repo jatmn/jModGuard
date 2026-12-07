@@ -896,7 +896,7 @@ fn aliases_for(name: &str) -> Vec<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn cmd(
     name: &str,
     category: &str,

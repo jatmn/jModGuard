@@ -816,7 +816,7 @@ pub(crate) struct SweepDeleteDispatch<'a> {
 pub(crate) type SweepDeleteRefresh<'a> =
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> + Sync + 'a;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn automod_try_delete_message(
     app: &std::sync::Arc<BotState>,
     http: &serenity::http::Http,
@@ -1156,7 +1156,7 @@ pub(crate) fn action_vars(
 
 /// Executes a decided automod action. Returns true if the action entered the
 /// live path, even when an execution guard later skips the Discord action.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn execute_pending(
     app: &Arc<BotState>,
     ctx: &Context,
@@ -1184,7 +1184,7 @@ pub async fn execute_pending(
 }
 
 /// [`execute_pending`] for a caller that already holds the HTTP client and cache.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn execute_pending_with(
     app: &Arc<BotState>,
     http: &Arc<serenity::http::Http>,
@@ -1510,7 +1510,6 @@ impl ConfigDispatch {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn recheck_preset(
     app: &BotState,
     cache: &serenity::cache::Cache,
@@ -1700,7 +1699,7 @@ enum RuleExemption {
     Unknown(&'static str),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn resolve_rule_member(
     app: &BotState,
     http: &serenity::http::Http,
@@ -1828,7 +1827,7 @@ async fn resolve_rule_member(
 }
 
 /// The enforcement path of [`execute_pending_with`], after the dry-run decision.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn execute_live<'a>(
     app: &Arc<BotState>,
     http: &Arc<serenity::http::Http>,

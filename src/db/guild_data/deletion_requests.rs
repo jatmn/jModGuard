@@ -648,7 +648,7 @@ impl GuildDataStore {
     /// row with the same start time, including rows added later to servers the
     /// first attempt missed, so the request keeps one participation cutoff and
     /// one unconfirmed-retention deadline whichever rows remain readable.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn create_deletion_request_at(
         &self,
         scope: GuildDataScope,
@@ -749,7 +749,6 @@ impl GuildDataStore {
 
     /// Apply one handler step. Returns the request afterwards, or `None` after Cancel.
     /// Repeating a step that already happened returns the stored request.
-    #[allow(clippy::too_many_arguments)]
     pub async fn step_deletion_request(
         &self,
         scope: GuildDataScope,

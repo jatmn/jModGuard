@@ -822,7 +822,10 @@ impl Detector {
             }
         }
     }
-    #[allow(clippy::too_many_arguments)] // Private bounded admission tuple, no external API.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Private bounded admission tuple, no external API."
+    )]
     fn admit(
         &self,
         guild: u64,
@@ -1372,7 +1375,10 @@ fn candidate_job(
     })
 }
 
-#[allow(clippy::too_many_arguments)] // Update the owned observation and its existing budget.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Update the owned observation and its existing budget."
+)]
 fn replace_existing(
     state: &mut State,
     guild: u64,
@@ -1657,7 +1663,10 @@ struct MetadataMatch {
     reservation: ReportWindow,
 }
 
-#[allow(clippy::too_many_arguments)] // Same admitted observation passed to either matcher.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Same admitted observation passed to either matcher."
+)]
 fn dispatch_observation(
     app: &Arc<BotState>,
     ctx: &Context,

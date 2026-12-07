@@ -425,7 +425,7 @@ async fn proven_match_is_current(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn punish_proven_match(
     app: &Arc<BotState>,
     http: Arc<serenity::http::Http>,
@@ -1135,7 +1135,7 @@ struct CaptureProbe {
 
 /// Discord ban, then the case and the core mirror. Capture is last so a slow
 /// download cannot delay or drop the mirror.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn dispatch_spam_ban<B>(
     app: &Arc<BotState>,
     enrollment: crate::db::GuildEnrollment,

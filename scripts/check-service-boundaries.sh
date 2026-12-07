@@ -10,6 +10,49 @@ fail() {
   exit 1
 }
 
+# #[allow(clippy::too_many_arguments)] never fails when the function shrinks.
+# #1164 added three of those on the backup restore path. #[expect] is the budget:
+# the lint must still fire, or the arguments belong in a struct.
+argument_budget_hits() {
+  awk '
+    /allow\(clippy::too_many_arguments\)/ {
+      printf "%s:%d: use #[expect(clippy::too_many_arguments)] so a function that fits the threshold fails the build, or group the arguments into a struct\n", FILENAME, FNR
+      bad = 1
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$@"
+}
+
+argument_fixture="$(mktemp)"
+cat >"$argument_fixture" <<'EOF'
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_restore_to_deployment() {}
+    #[allow(clippy::too_many_arguments)]
+    async fn send_req() {}
+EOF
+argument_past="$(argument_budget_hits "$argument_fixture" || true)"
+rm -f "$argument_fixture"
+if [ "$(printf '%s\n' "$argument_past" | grep -c 'group the arguments' || true)" -ne 2 ]; then
+  printf '%s\n' "$argument_past" >&2
+  fail 'argument budget no longer rejects the allows added in #1164 (0659b2d)'
+fi
+argument_tree=()
+while IFS= read -r path; do
+  case "$path" in
+    vendor/*) continue ;;
+  esac
+  argument_tree+=("$path")
+done < <(git ls-files '*.rs')
+if [ "${#argument_tree[@]}" -eq 0 ]; then
+  fail 'argument budget found no Rust sources'
+fi
+argument_now="$(argument_budget_hits "${argument_tree[@]}" || true)"
+if [ -n "$argument_now" ]; then
+  printf '%s\n' "$argument_now" >&2
+  fail 'argument budget failed'
+fi
+echo 'Argument-count suppressions use #[expect(clippy::too_many_arguments)]'
+
 api_paths=()
 while IFS= read -r -d '' path; do
   api_paths+=("$path")

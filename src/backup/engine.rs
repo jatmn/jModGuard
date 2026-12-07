@@ -880,7 +880,7 @@ pub enum RestorePhase {
 /// 6. On ANY failure after the pre-restore backup, automatically replays the
 ///    verified pre-restore backup and re-bootstraps, returning typed status
 ///    that always preserves the verified pre-restore backup summary.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn apply_restore_to_deployment<F>(
     core: &Db,
     tenant: &TenantRuntime,
@@ -1445,7 +1445,7 @@ pub async fn recover_interrupted_restore_on_startup(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn apply_archive_contents<F>(
     core: &Db,
     tenant: &TenantRuntime,

@@ -1575,7 +1575,7 @@ async fn target_and_reason(
     Ok((target, reason))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn continue_present_command_ban(
     app: &crate::state::BotState,
     enrollment: Option<db::GuildEnrollment>,
@@ -1702,7 +1702,7 @@ fn say_target_and_text(args: &Args, invocation: ChannelId) -> Result<(ChannelId,
     Ok((target, text.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn log_mod(
     env: &CmdEnv<'_>,
     enrollment: Option<db::GuildEnrollment>,
