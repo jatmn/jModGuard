@@ -448,12 +448,20 @@ fn role_list(ids: &[u64]) -> String {
     if ids.is_empty() {
         return "none".into();
     }
-    let text = ids
-        .iter()
-        .map(|id| role_mention(*id))
-        .collect::<Vec<_>>()
-        .join(" ");
-    bound_text(&text, LIST_UNITS)
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for id in ids {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        write!(text, "<@&{id}>").expect("writing to a string");
+        // Mentions and separators are ASCII. Once over budget, later IDs
+        // cannot affect the displayed prefix or the clipping decision.
+        if text.len() > LIST_UNITS {
+            return bound_text(&text, LIST_UNITS);
+        }
+    }
+    text
 }
 
 fn role_mention(id: u64) -> String {
@@ -688,6 +696,20 @@ mod tests {
         assert_eq!(reports[0].vars["added"], "<@&3>");
         assert_eq!(reports[0].vars["removed"], "<@&1>");
         assert!(!reports[0].vars.contains_key("content"));
+    }
+
+    #[test]
+    fn role_list_matches_the_bounded_full_list_across_cutoffs() {
+        let ids: Vec<_> = (1..100).map(|n| u64::MAX - n).collect();
+        for size in 1..=ids.len() {
+            let full = ids[..size]
+                .iter()
+                .map(|id| role_mention(*id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(role_list(&ids[..size]), bound_text(&full, LIST_UNITS));
+        }
+        assert_eq!(role_list(&[]), "none");
     }
 
     #[test]
