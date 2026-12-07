@@ -26,6 +26,14 @@ async fn example() {
 }
 `;
 
+function frontendBudgets(first, second) {
+    return `// Frontend budgets
+test("first", { timeout: ${first} }, run);
+
+test("second", { timeout: ${second} }, run);
+`;
+}
+
 function fixture(t) {
     const cwd = mkdtempSync(join(tmpdir(), "test-flake-policy-"));
     t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -54,7 +62,7 @@ function fixture(t) {
     write(allowlist, entry);
     write("src/service.rs", sample("1_000"));
     write("src/test.rs", compilerSource);
-    write("scripts/frontend-budget-test.mjs", 'test("frontend", { timeout: 1_000 }, run);\n');
+    write("scripts/frontend-budget-test.mjs", frontendBudgets(1000, 1000));
     git("add", ".");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-qm", "base");
     git("update-ref", "refs/remotes/origin/main", "HEAD");
@@ -82,12 +90,12 @@ test("a shorter test budget and allowlist and ordinary production budget changes
     assert.equal(result.status, 0, result.stderr);
 });
 
-test("the contracts gate rejects a frontend budget increase", (t) => {
+test("the contracts gate reports a budget increase in the later of two shifted hunks", (t) => {
     const { write, run } = fixture(t);
-    write("scripts/frontend-budget-test.mjs", 'test("frontend", { timeout: 1_001 }, run);\n');
+    write("scripts/frontend-budget-test.mjs", "\n\n\n" + frontendBudgets(999, 1001));
     const result = run("contracts");
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /^scripts\/frontend-budget-test\.mjs:1: timeout increased;/m);
+    assert.equal(result.stderr, "scripts/frontend-budget-test.mjs:7: timeout increased; fix the test's synchronization\n");
 });
 
 test("the contracts gate rejects nonzero nextest retries in a workflow", (t) => {
@@ -155,6 +163,39 @@ fn production() {
     assert.deepEqual(timeoutBudgets("src/service.rs", source).map(({ name, value }) => [name, value]), [
         ["timeout", 100], ["TEST_TIMEOUT", 1000], ["read_deadline", 20],
     ]);
+});
+
+test("timeout budget spans track source lines independently in each pattern pass", () => {
+    for (const separator of ["\n", "\r\n"]) {
+        for (const padding of [0, 1, 7]) {
+            const lines = [
+                ...Array(padding).fill("// 🕰"),
+                "fn production() { timeout(Duration::from_secs(90), work()); }",
+                "#[test]",
+                "fn test_limits() {",
+                "    let read_deadline = Duration::from_secs(2);",
+                "    timeout(",
+                "        Duration::from_millis(5), work()); recv_timeout(Duration::from_secs(1));",
+                "    assert!(timer.elapsed() <= Duration::from_secs(3));",
+                "}",
+            ];
+            const span = (name, value, start, end = start) => ({ name, value, start: padding + start, end: padding + end });
+            const expected = [
+                span("timeout", 5, 5, 6), span("recv_timeout", 1000, 6),
+                span("read_deadline", 2000, 4), span("elapsed budget", 3000, 7),
+            ];
+            const source = lines.join(separator);
+            assert.deepEqual(timeoutBudgets("src/service.rs", source), expected);
+            for (let line = 1; line <= lines.length; line++) {
+                assert.deepEqual(timeoutBudgets("src/service.rs", source, line, line),
+                    expected.filter(budget => budget.start <= line && line <= budget.end));
+            }
+            const js = [...Array(padding).fill(""), "const readDeadlineMs", " = 1_000 *", " 2; run({ timeout: 5 });"];
+            assert.deepEqual(timeoutBudgets("scripts/frontend-budget-test.mjs", js.join(separator)), [
+                span("readDeadlineMs", 2000, 1, 3), span("timeout", 5, 3),
+            ]);
+        }
+    }
 });
 
 test("the contracts gate finishes on a long malformed Rust attribute run", (t) => {

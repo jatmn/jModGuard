@@ -4,10 +4,10 @@ The [coverage ledger](historical-fix-coverage.tsv) inventories 399 candidate com
 
 | Evidence | Commits |
 | --- | ---: |
-| Property added or extended in this PR | 36 |
-| Existing bounded property inspected | 71 |
-| Historical test observed passing, domain still to examine | 239 |
-| Missing or unmatched historical test, patch still to trace | 41 |
+| Property added or extended during the audit | 37 |
+| Existing bounded property inspected | 72 |
+| Historical test observed passing, domain still to examine | 238 |
+| Missing or unmatched historical test, patch still to trace | 40 |
 | Documentation, dependency, merge or retired pipeline | 12 |
 
 The ban-delivery model compares each prefix of generated audit delivery and unban sequences with durable history, the active ban and its event mirror. The cgroup properties exercise real temporary v1 and v2 filesystem trees. The checkout tests hold a real connection permit while advancing Tokio time past the original write deadline. The combined-memory UI property redistributes a byte total between processes around multiple billing block boundaries. These properties cover their stated domains. They do not establish correctness for arbitrary event interleavings or provider implementations.
