@@ -3647,7 +3647,7 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     {
         let mut state = claims.inner.lock();
         // Fill the table with receipts as live as the ones just claimed.
-        let live = *state.claimed.values().next().unwrap();
+        let live = *state.claimed.back().unwrap().1;
         for id in 0..MEMBER_AUDIT_LIMIT as u64 - 2 {
             state.claimed.insert((3, id), live);
         }
@@ -3657,12 +3657,11 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     assert!(!claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_none());
     assert!(claims.claim(&first, &logs).is_none());
-    for at in claims.inner.lock().claimed.values_mut() {
-        *at -= MEMBER_AUDIT_KEEP;
-    }
+    // Only the oldest receipt has expired. All other claims must survive.
+    *claims.inner.lock().claimed.values_mut().next().unwrap() -= MEMBER_AUDIT_KEEP;
     assert!(claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_some());
-    assert_eq!(claims.inner.lock().claimed.len(), 1);
+    assert_eq!(claims.inner.lock().claimed.len(), MEMBER_AUDIT_LIMIT);
 }
 
 struct UnavailableAuditSink {
@@ -3861,6 +3860,28 @@ fn unresolved_observations_fence_old_handlers_and_overlapping_audit_windows() {
                 .is_some()
         );
     }
+}
+
+#[test]
+fn member_audit_prune_preserves_a_refreshed_observation() {
+    let claims = MemberAuditClaims::default();
+    let action = member_audit_action("member_ban").unwrap();
+    let first = claims.observe(1, action, 10, AUDIT_FIXTURE_MS);
+    let other = claims.observe(1, action, 20, AUDIT_FIXTURE_MS);
+    let refreshed = claims.observe(1, action, 10, AUDIT_FIXTURE_MS + 1);
+    // Only the middle observation is now old enough to prune.
+    claims
+        .inner
+        .lock()
+        .subjects
+        .get_mut(&(1, 20, action.num()))
+        .unwrap()
+        .at -= MEMBER_AUDIT_KEEP;
+    claims.prune();
+    assert!(!claims.can_claim(&first));
+    assert!(!claims.can_claim(&other));
+    assert!(claims.can_claim(&refreshed));
+    assert_eq!(claims.inner.lock().subjects.len(), 1);
 }
 
 #[test]
