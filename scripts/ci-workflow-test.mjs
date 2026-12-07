@@ -670,7 +670,7 @@ try {
   git("add", "."); git("commit", "-qm", "sibling release");
   const sibling = git("rev-parse", "HEAD");
   git("checkout", "-q", "--detach", base);
-  git("commit", "-q", "--allow-empty", "-m", "fix(db): preserve case history");
+  git("commit", "-q", "--allow-empty", "-m", "fix(case history & db): preserve case history");
   const fixHead = git("rev-parse", "HEAD");
   git("checkout", "-q", "--detach", base);
   git("commit", "-q", "--allow-empty", "-m", "feat(api)!: retire an outdated option");
@@ -679,6 +679,9 @@ try {
     ["Speed up server ranking and search on the Your servers dashboard", release, 1],
     ["samwise: bound snapshot capture checkout by its write deadline", release, 1],
     ["fix:   ", release, 1],
+    ["fix(nested(scope)): preserve history", release, 1],
+    ["fix(case\nhistory): preserve history", release, 1],
+    ["fix(case history & db): preserve history", release, 0],
     ["perf(bot,api): reduce memory usage", release, 0],
     ["test: synchronize writer recovery tests", release, 0],
     ["build(deps): bump rcgen", release, 0],
