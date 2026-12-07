@@ -7837,7 +7837,9 @@ test('rule exception pickers show server names and save only the chosen IDs', as
   assert.deepEqual(chips('Skip channels'), ['#mod-chat']);
   // IDs the snapshot lacks, such as a thread, can still be added by ID.
   const channelId = findNode(modal, n => n.getAttribute?.('aria-label') === 'Add a channel by ID');
-  channelId.value = 'https://discord.com/channels/987654321098765432/9007199254741000'; await fire(channelId, 'input');
+  channelId.value = ['<#9007199254740995>', 'https://discord.com/channels/987654321098765432/9007199254741000',
+    ...Array(40).fill('9007199254741000')].join(', ');
+  await fire(channelId, 'input');
   await fire(channelId, 'keydown', { key: 'Enter' });
   assert.deepEqual(chips('Skip channels'), ['#mod-chat', 'Channel 9007199254741000']);
   await fire(findNode(modal, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove @Moderators'), 'click');

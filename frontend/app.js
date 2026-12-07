@@ -7188,7 +7188,19 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
       return false;
     }
     setError("");
-    update(single ? [typed.at(-1)] : [...ids, ...typed.filter((id, i) => !ids.includes(id) && typed.indexOf(id) === i)]);
+    if (single) {
+      update([typed.at(-1)]);
+    } else {
+      const next = [...ids];
+      // A short list is cheaper to scan than to copy into a set.
+      const seen = ids.length + typed.length > 32 ? new Set(ids) : null;
+      for (const id of typed) {
+        if (seen ? seen.has(id) : next.includes(id)) continue;
+        next.push(id);
+        seen?.add(id);
+      }
+      update(next);
+    }
     setText("");
     clearSearch();
     return true;
