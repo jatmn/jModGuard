@@ -310,6 +310,9 @@ classify() {
       add fmt
       add dylint
       add remote-database
+      # The argument-count scan reads these files. Skipping boundaries here lets
+      # an allow(clippy::too_many_arguments) land, then fail the next full run.
+      add boundaries
       return
       ;;
   esac
@@ -340,7 +343,7 @@ classify() {
         bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
         runtime) add fmt; add dylint; add runtime; add boundaries; runtime_consumers ;;
         updater) add fmt; add dylint; add updater; updater_consumers ;;
-        integration-tests) add fmt; add dylint; add_integration ;;
+        integration-tests) add fmt; add dylint; add_integration; add boundaries ;;
         *) all_groups "unclassified path: $path" ;;
       esac
       ;;

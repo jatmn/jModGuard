@@ -65,9 +65,10 @@ expect_each "contracts frontend" \
 expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/lib.rs
 expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/Cargo.toml
 expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/web/template_preview_cases.json
-expect "contracts fmt dylint $integration_groups supply-chain" crates/integration-tests/tests/dual_process_smoke.rs
+expect_each "contracts fmt dylint $integration_groups boundaries supply-chain" \
+  crates/integration-tests/src/lib.rs crates/integration-tests/tests/dual_process_smoke.rs
 expect "contracts fmt dylint $integration_groups remote-database supply-chain" crates/integration-tests/Cargo.toml
-expect_each "contracts fmt dylint remote-database supply-chain" \
+expect_each "contracts fmt dylint remote-database boundaries supply-chain" \
   crates/integration-tests/tests/remote_database_smoke.rs crates/integration-tests/tests/guild_store_smoke.rs
 expect "contracts frontend publish-tests supply-chain" Dockerfile.webui
 expect_each "contracts fmt dylint $bot_groups $api_groups updater boundaries $integration_groups supply-chain remote-database" \

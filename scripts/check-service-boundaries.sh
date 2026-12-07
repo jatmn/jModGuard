@@ -15,9 +15,80 @@ fail() {
 # the lint must still fire, or the arguments belong in a struct.
 argument_budget_hits() {
   awk '
-    /allow\(clippy::too_many_arguments\)/ {
-      printf "%s:%d: use #[expect(clippy::too_many_arguments)] so a function that fits the threshold fails the build, or group the arguments into a struct\n", FILENAME, FNR
+    function report() {
+      printf "%s:%d: use #[expect(clippy::too_many_arguments)] so a function that fits the threshold fails the build, or group the arguments into a struct\n", FILENAME, start_line
       bad = 1
+    }
+    function finish_allow() {
+      if (body ~ /clippy::too_many_arguments([^[:alnum:]_]|$)/) report()
+      capturing = 0
+      body = ""
+    }
+    function end_word() {
+      if (word == "allow") after_allow = 1
+      word = ""
+    }
+    function take(c,    two) {
+      if (in_block) {
+        if (c == "*" && rest ~ /^\//) { in_block = 0; skip = 1 }
+        return
+      }
+      if (in_string) {
+        if (c == "\\") { skip = 1; return }
+        if (c == "\"") in_string = 0
+        return
+      }
+      two = c rest
+      if (substr(two, 1, 2) == "//") { stop = 1; return }
+      if (substr(two, 1, 2) == "/*") { in_block = 1; skip = 1; return }
+      if (c == "\"") { in_string = 1; return }
+      if (after_allow) {
+        if (c ~ /[[:space:]]/) return
+        after_allow = 0
+        if (c == "(") {
+          capturing = 1
+          depth = 1
+          body = ""
+          start_line = FNR
+          return
+        }
+      }
+      if (capturing) {
+        if (c == "(") { depth++; return }
+        if (c == ")") {
+          depth--
+          if (depth == 0) finish_allow()
+          return
+        }
+        body = body c
+        return
+      }
+      if (c ~ /[[:alnum:]_]/) { word = word c; return }
+      end_word()
+      if (after_allow && c == "(") {
+        after_allow = 0
+        capturing = 1
+        depth = 1
+        body = ""
+        start_line = FNR
+      }
+    }
+    FNR == 1 {
+      in_block = 0; in_string = 0; capturing = 0; after_allow = 0
+      depth = 0; body = ""; word = ""
+    }
+    {
+      n = length($0)
+      rest = (n > 1) ? substr($0, 2) : ""
+      for (i = 1; i <= n; i++) {
+        skip = 0
+        stop = 0
+        take(substr($0, i, 1))
+        if (stop) break
+        if (skip) { i++; rest = substr($0, i + 2); continue }
+        rest = (i < n) ? substr($0, i + 2) : ""
+      }
+      if (!in_string && !in_block && !capturing) end_word()
     }
     END { exit bad ? 1 : 0 }
   ' "$@"
@@ -29,17 +100,39 @@ cat >"$argument_fixture" <<'EOF'
 pub async fn apply_restore_to_deployment() {}
     #[allow(clippy::too_many_arguments)]
     async fn send_req() {}
+#[allow(clippy::too_many_arguments, reason = "Existing signature")]
+fn with_reason() {}
+#[allow(dead_code, clippy::too_many_arguments)]
+fn listed() {}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Existing signature"
+)]
+fn multiline() {}
+#[expect(clippy::too_many_arguments)]
+fn budgeted() {}
+#[expect(clippy::too_many_arguments, reason = "Existing signature")]
+fn budgeted_reason() {}
+/// allow(clippy::too_many_arguments)
+fn documented() {}
+#[allow(clippy::too_many_lines)]
+fn other_lint() {}
+#[allow(clippy::too_many_arguments)] // Private bounded admission tuple, no external API.
+fn commented() {}
 EOF
 argument_past="$(argument_budget_hits "$argument_fixture" || true)"
 rm -f "$argument_fixture"
-if [ "$(printf '%s\n' "$argument_past" | grep -c 'group the arguments' || true)" -ne 2 ]; then
+argument_lines="$(printf '%s\n' "$argument_past" | cut -d: -f2 | paste -sd, -)"
+if [ "$argument_lines" != "1,3,5,7,9,22" ]; then
   printf '%s\n' "$argument_past" >&2
-  fail 'argument budget no longer rejects the allows added in #1164 (0659b2d)'
+  fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, and a split attribute (lines: ${argument_lines:-none})"
 fi
 argument_tree=()
 while IFS= read -r path; do
+  # tools/dylint edits do not select the boundaries group. Scanning them
+  # would fail a later full run after those PR checks had passed.
   case "$path" in
-    vendor/*) continue ;;
+    vendor/*|tools/*) continue ;;
   esac
   argument_tree+=("$path")
 done < <(git ls-files '*.rs')
