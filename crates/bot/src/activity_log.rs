@@ -713,6 +713,25 @@ mod tests {
     }
 
     #[test]
+    fn role_list_clips_when_another_role_follows_an_exact_fit() {
+        let mut ids: Vec<_> = (0..24)
+            .map(|n| 1_000_000_000_000_000_000 + n)
+            .chain((0..5).map(|n| u64::MAX - n))
+            .collect();
+        let exact = ids
+            .iter()
+            .map(|id| role_mention(*id))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(exact.len(), LIST_UNITS);
+        assert_eq!(role_list(&ids), exact);
+
+        ids.push(1);
+        let full = format!("{exact} {}", role_mention(1));
+        assert_eq!(role_list(&ids), bound_text(&full, LIST_UNITS));
+    }
+
+    #[test]
     fn long_role_lists_stay_inside_the_discord_limit() {
         let old = member(42, "oldname", None, None, &[]);
         let ids: Vec<u64> = (0..80).map(|n| 1_000_000_000_000_000_000u64 + n).collect();
