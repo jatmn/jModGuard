@@ -207,12 +207,12 @@ pub fn decorate_template(title: Option<&str>, template: &str) -> String {
     };
     for line in lines {
         out.push('\n');
-        match line_label(line).map(|name| (name, label(name))) {
-            Some((name, Some(_))) => {
+        match line_label(line).and_then(label) {
+            Some(emoji) => {
                 let bold = line.starts_with("**");
                 let start = if bold { 2 } else { 0 };
                 out.push_str(&line[..start]);
-                out.push_str(&decorate(label(name), &line[start..]));
+                out.push_str(&decorate(Some(emoji), &line[start..]));
             }
             _ => out.push_str(line),
         }
@@ -254,7 +254,12 @@ pub fn preview(event: &str, shipped: &str) -> PreviewEmoji {
 /// Prefix `text` with `emoji` once; text already starting with a map emoji is unchanged.
 pub fn decorate(emoji: Option<&str>, text: &str) -> String {
     match emoji {
-        Some(emoji) if !all().any(|known| text.starts_with(known)) => format!("{emoji} {text}"),
+        Some(emoji)
+            if text.as_bytes().first().is_none_or(u8::is_ascii)
+                || !all().any(|known| text.starts_with(known)) =>
+        {
+            format!("{emoji} {text}")
+        }
         _ => text.to_string(),
     }
 }
