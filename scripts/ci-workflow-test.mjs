@@ -168,6 +168,12 @@ assert.ok(titleGuard);
 const checkTitle = stepScript(jobs.get("plan"), "Check pull request title");
 const concurrencyGroup = workflow.match(/^  group: ci-\$\{\{ (.+) \}\}$/m)?.[1];
 assert.ok(concurrencyGroup);
+const reuseGuard = jobs.get("plan").match(/^      - id: reuse\n        name: Verify earlier PR validation\n        if: (.+)$/m)?.[1];
+assert.ok(reuseGuard);
+assert.match(jobs.get("ci"), /^    name: CI passed$/m);
+for (const caller of [publishValidate[1], jobs.get("release-ci")]) {
+  assert.match(caller, /^    permissions:\n      contents: read\n      actions: read$/m);
+}
 for (const [action, changes, validates] of [
   ["opened", undefined, true],
   ["synchronize", undefined, true],
@@ -181,9 +187,9 @@ for (const [action, changes, validates] of [
       repository: "jatmn/jModGuard", event: { action, changes, repository: { private: false } } },
   };
   assert.equal(expression(concurrencyGroup, context), validates ? "refs/pull/7/merge" : "123");
-  assert.equal(condition(jobs.get("plan"), context), validates);
-  assert.equal(condition(jobs.get("ci"), context), validates);
-  assert.equal(binding(jobs.get("ci"), "name", context), validates ? "CI passed" : "CI metadata");
+  assert.equal(condition(jobs.get("plan"), context), true);
+  assert.equal(condition(jobs.get("ci"), context), true);
+  assert.equal(expression(reuseGuard, context), !validates);
 }
 assert.equal(expression(titleGuard, {
   github: { event_name: "pull_request", event: { pull_request: { base: { ref: "maintenance" } } } },
@@ -735,7 +741,8 @@ try {
   const selectAt = planSteps.findIndex(step => step.startsWith("id: select"));
   assert.ok(selectAt >= 0 && selectAt < recordAt && recordAt < uploadAt, "evidence must follow selection, then upload");
   for (const step of [planSteps[recordAt], planSteps[uploadAt]]) {
-    assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, "evidence is recorded only for PR runs");
+    assert.match(step, /^        if: github\.event_name == 'pull_request' && steps\.reuse\.outputs\.reused != 'true'$/m,
+      "only runs that perform the selected validation record evidence");
     assert.match(step, /^        continue-on-error: true$/m, "missing evidence must not fail PR CI");
   }
   const upload = planSteps[uploadAt];
@@ -774,6 +781,20 @@ try {
   });
   assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_BASE", prCtx), base);
   assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_HEAD", prCtx), head);
+  const editOutput = path.join(scratch, "edit-matrix");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.copyFileSync(path.join(root, "scripts/select-checks.sh"), path.join(repo, "scripts/select-checks.sh"));
+  for (const reused of ["true", "false"]) {
+    fs.writeFileSync(editOutput, "");
+    runWorkflowStep(stepScript(planJob, "Select affected jobs"), { cwd: repo, env: {
+      ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_OUTPUT: editOutput,
+      GITHUB_STEP_SUMMARY: editOutput + "-summary", JMODGUARD_REQUIRE_DESCENDANT: "0",
+      JMODGUARD_DIFF_BASE: base, JMODGUARD_DIFF_HEAD: release, REUSED_PR_VALIDATION: reused,
+    } });
+    const lanes = JSON.parse(fs.readFileSync(editOutput, "utf8").trim().slice("matrix=".length)).include;
+    if (reused === "true") assert.deepEqual(lanes.map(({ lane, groups }) => [lane, groups]), [["quick", "contracts"]]);
+    else assert.ok(lanes.some(({ lane }) => lane === "rust-api"), "without proof, run the affected matrix");
+  }
 
   context.needs["release-ci"].result = "failure";
   context.needs["publish-build"] = { result: "success", outputs: {} };

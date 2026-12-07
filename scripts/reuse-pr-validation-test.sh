@@ -134,6 +134,7 @@ if [[ "$1" == api ]]; then
     */issues/*/timeline*) file=timeline.json ;;
     */actions/workflows/ci.yml/runs\?*) file=runs.json ;;
     */actions/runs/*/jobs\?filter=latest*) id="${2#*/actions/runs/}"; file="jobs-${id%%/*}.json" ;;
+    */actions/runs/*) file="run-${2##*/}.json" ;;
     *) echo "unexpected gh api $2" >&2; exit 2 ;;
   esac
   [[ -f "$API_DIR/$file" ]] || { echo "HTTP 404 for $2" >&2; exit 1; }
@@ -423,6 +424,31 @@ check 'conflicting merge-tree' false "$conflict_merge" "$conflict_before" 'confl
 # merge, but the PR selection never classified that path.
 setup_match 4 "$p4" "$rename_merge" "$rename_before"
 check 'merge moves a PR edit onto a renamed path' false "$rename_merge" "$rename_before" 'outside the PR diff'
+
+# A description run needs its own successful check but can rely on the newest
+# earlier code run, never on an older green run after a current failure.
+setup_match 1 "$p1" "$mergecommit" "$base"
+edit_run() {
+  node -e 'const [id, label, pr, head, base] = process.argv.slice(1);
+    console.log(JSON.stringify({ id: Number(id), run_number: Number(id), display_title: label,
+      event: "pull_request", path: ".github/workflows/ci.yml", head_sha: head,
+      head_repository: { full_name: "jatmn/jModGuard" },
+      pull_requests: [{number: Number(pr), head: {sha: head}, base: {sha: base}}] }));' \
+    "$1" "$2" "$3" "$p1" "$base"
+}
+write_runs "$(edit_run 500 'Validate PR #1: code' 1),$(edit_run 501 'Validate PR #1: code' 1),$(edit_run 502 'Check description edit for PR #1' 1),$(edit_run 503 'Validate PR #1: code' 2)"
+edit_env=(JMODGUARD_REUSE_PR_EDIT=1 GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/merge
+  GITHUB_RUN_NUMBER=505 JMODGUARD_PR_BASE="$base" JMODGUARD_PR_HEAD="$p1")
+printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run-501.json"
+check 'description edit reuses the latest matching code run' true:501 "$mergecommit" "$base" \
+  'after a description edit' "${edit_env[@]}"
+printf '%s\n' '{"status":"completed","conclusion":"failure"}' >"$scratch/api/run-501.json"
+check 'description edit cannot reuse an earlier green result after a failure' false "$mergecommit" "$base" \
+  'CI run 501 did not pass' "${edit_env[@]}"
+printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run-501.json"
+write_evidence 501 "$(tree_of "$moved_squash")" "$base" "$p1"
+check 'description edit cannot reuse a different tested tree' false "$mergecommit" "$base" \
+  'CI run 501 tested different inputs' "${edit_env[@]}"
 
 # A failed output write must not be read as permission to skip validation.
 setup_match 1 "$p1" "$squash" "$base"
