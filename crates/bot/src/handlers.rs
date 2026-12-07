@@ -253,12 +253,10 @@ pub(crate) fn note_rate_limit_wait(
 ) -> bool {
     let path = redact_rate_limit_path(&wait.path);
     let key = rate_limit_throttle_key(wait.method, wait.global, &path);
-    let mut logged_at = app.rate_limit_wait_logged_at.lock();
-    logged_at.retain(|_, logged| now.saturating_duration_since(*logged) < Duration::from_secs(60));
-    if logged_at.contains_key(&key) {
+    let mut waits = app.rate_limit_waits.lock();
+    if !waits.admit(key, now) {
         return false;
     }
-    logged_at.insert(key, now);
     tracing::warn!(
         method = ?wait.method,
         path = %path,
@@ -5344,7 +5342,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
             ));
         });
         let keys = app
-            .rate_limit_wait_logged_at
+            .rate_limit_waits
             .lock()
             .keys()
             .cloned()
@@ -5405,7 +5403,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         let text = log.text();
         assert!(!text.contains(TOKEN_A));
         let keys = app
-            .rate_limit_wait_logged_at
+            .rate_limit_waits
             .lock()
             .keys()
             .cloned()
@@ -5723,7 +5721,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         assert!(!text.contains("429"));
 
         let keys = app
-            .rate_limit_wait_logged_at
+            .rate_limit_waits
             .lock()
             .keys()
             .cloned()
