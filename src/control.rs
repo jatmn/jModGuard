@@ -830,7 +830,10 @@ mod tests {
         for index in 0..SEEN_LIMIT {
             assert!(window.accept(&id(index), now, now));
         }
-        assert!(!window.accept(&id(0), now, now));
+        // The first replay must leave the oldest entry in the full window.
+        for _ in 0..2 {
+            assert_eq!(window.admit(&id(0), now, now), NonceAdmission::Replay);
+        }
         assert!(window.accept(&id(SEEN_LIMIT), now, now));
         assert!(!window.accept(&id(1), now, now));
         assert!(window.accept(&id(0), now, now));
