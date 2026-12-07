@@ -794,15 +794,27 @@ pub fn render(template: &str, vars: &BTreeMap<String, String>) -> String {
 /// Render a Discord-sized report without first allocating an expanded message.
 /// The limit counts UTF-16 units; unknown tokens retain the normal renderer's behavior.
 pub fn render_bounded(template: &str, vars: &BTreeMap<String, String>, max_units: usize) -> String {
-    let (mut out, remaining, complete) = expand_within(template, vars, max_units);
+    bounded_output(template, max_units, |key| vars.get(key).map(String::as_str)).0
+}
+
+fn bounded_output<'a>(
+    template: &str,
+    max_units: usize,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> (String, usize) {
+    let (mut out, mut remaining, complete) = expand_within(template, max_units, lookup);
     if !complete && max_units > 0 {
         // Make room for the marker even if the previous character used two units.
         if remaining == 0 {
-            out.pop();
+            remaining = out
+                .pop()
+                .expect("nonempty output used the positive budget")
+                .len_utf16();
         }
         out.push('…');
+        remaining -= 1;
     }
-    out
+    (out, remaining)
 }
 
 /// The complete rendering when it fits in `max_units` UTF-16 units, otherwise `None`.
@@ -812,15 +824,16 @@ pub fn render_within(
     vars: &BTreeMap<String, String>,
     max_units: usize,
 ) -> Option<String> {
-    let (out, _, complete) = expand_within(template, vars, max_units);
+    let (out, _, complete) =
+        expand_within(template, max_units, |key| vars.get(key).map(String::as_str));
     complete.then_some(out)
 }
 
 /// Expanded prefix that fits, the units left, and whether the whole template fit.
-fn expand_within(
+fn expand_within<'a>(
     template: &str,
-    vars: &BTreeMap<String, String>,
     max_units: usize,
+    lookup: impl Fn(&str) -> Option<&'a str>,
 ) -> (String, usize, bool) {
     let mut out = String::new();
     let mut remaining = max_units;
@@ -837,7 +850,7 @@ fn expand_within(
     for chunk in template.split_inclusive('}') {
         let complete = if chunk.ends_with('}') {
             if let Some(start) = chunk.rfind('{') {
-                if let Some(value) = vars.get(&chunk[start + 1..chunk.len() - 1]) {
+                if let Some(value) = lookup(&chunk[start + 1..chunk.len() - 1]) {
                     append(&chunk[..start]) && append(value)
                 } else {
                     append(chunk)
@@ -862,12 +875,14 @@ pub fn substitution_budget(
     key: &str,
     max_units: usize,
 ) -> usize {
-    let mut without = vars.clone();
-    without.insert(key.to_string(), String::new());
-    let used = render_bounded(template, &without, max_units)
-        .encode_utf16()
-        .count();
-    max_units.saturating_sub(used)
+    bounded_output(template, max_units, |token| {
+        if key == token {
+            Some("")
+        } else {
+            vars.get(token).map(String::as_str)
+        }
+    })
+    .1
 }
 
 /// Builds the standard variable map for a user.
@@ -933,6 +948,35 @@ mod bounded_tests {
             }
         }
     }
+    #[test]
+    fn substitution_budget_matches_rendering_with_an_empty_value() {
+        for template in [
+            "{key}💬{key}",
+            "{{key}} {missing}",
+            "{key}{other}",
+            "{key",
+            "",
+        ] {
+            for key in ["key", "missing", "other"] {
+                let vars = BTreeMap::from([
+                    ("other".into(), "🦀🦀x".into()),
+                    ("key".into(), "saved".into()),
+                ]);
+                let mut blank = vars.clone();
+                blank.insert(key.into(), String::new());
+                for limit in 0..12 {
+                    let used = render_bounded(template, &blank, limit)
+                        .encode_utf16()
+                        .count();
+                    assert_eq!(
+                        substitution_budget(template, &vars, key, limit),
+                        limit - used
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn render_within_reports_whether_the_complete_expansion_fit() {
         let exact_ellipsis = format!("{}…", "a".repeat(1999));
