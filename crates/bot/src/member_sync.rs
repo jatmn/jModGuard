@@ -81,22 +81,25 @@ const SHORT_RESTART_GAP_MS: i64 = 10 * 60 * 1_000;
 
 #[derive(Default)]
 struct ReadyCoverage {
-    acknowledged: HashMap<(i64, String), u64>,
+    acknowledged: HashMap<i64, (String, u64)>,
 }
 
 impl ReadyCoverage {
     fn pending(&self, key: &(i64, String), generation: u64) -> ReadyObservation {
-        match self.acknowledged.get(key) {
-            None => ReadyObservation::First,
-            Some(previous) if *previous != generation => ReadyObservation::Replaced,
-            Some(_) => ReadyObservation::Unchanged,
+        match self.acknowledged.get(&key.0) {
+            Some((enrollment, previous)) if enrollment == &key.1 => {
+                if *previous == generation {
+                    ReadyObservation::Unchanged
+                } else {
+                    ReadyObservation::Replaced
+                }
+            }
+            _ => ReadyObservation::First,
         }
     }
 
-    fn acknowledge(&mut self, key: (i64, String), generation: u64) {
-        self.acknowledged
-            .retain(|(guild_id, enrollment_id), _| *guild_id != key.0 || *enrollment_id == key.1);
-        self.acknowledged.insert(key, generation);
+    fn acknowledge(&mut self, (guild, enrollment): (i64, String), generation: u64) {
+        self.acknowledged.insert(guild, (enrollment, generation));
     }
 }
 
@@ -1202,7 +1205,9 @@ async fn run_loop(
                     continue;
                 }
             }
-            ready_coverage.acknowledge(key.clone(), ready_generation);
+            if observation != ReadyObservation::Unchanged {
+                ready_coverage.acknowledge(key.clone(), ready_generation);
+            }
             if gap_recorded {
                 match store
                     .member_sync_worker_status(scope.clone(), bot_id, now_ms)
@@ -2256,6 +2261,41 @@ mod tests {
             coverage.pending(&(10, "new-enrollment".to_owned()), 2),
             ReadyObservation::First
         );
+    }
+
+    #[test]
+    fn ready_observations_follow_only_the_latest_acknowledgement_for_the_guild() {
+        let events: Vec<_> = [10, 11]
+            .into_iter()
+            .flat_map(|guild| {
+                ["old", "new"].into_iter().flat_map(move |enrollment| {
+                    [0, 1].map(|generation| ((guild, enrollment.to_owned()), generation))
+                })
+            })
+            .collect();
+        for first in &events {
+            for second in &events {
+                let mut coverage = ReadyCoverage::default();
+                for (key, generation) in [first, second] {
+                    coverage.acknowledge(key.clone(), *generation);
+                }
+                for (key, generation) in &events {
+                    let latest = [second, first].into_iter().find(|(ack, _)| ack.0 == key.0);
+                    let expected = match latest {
+                        Some((ack, previous)) if ack == key && previous == generation => {
+                            ReadyObservation::Unchanged
+                        }
+                        Some((ack, _)) if ack == key => ReadyObservation::Replaced,
+                        _ => ReadyObservation::First,
+                    };
+                    assert_eq!(
+                        coverage.pending(key, *generation),
+                        expected,
+                        "acknowledged {first:?} then {second:?}, observed {key:?} at {generation}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
