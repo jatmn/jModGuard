@@ -162,6 +162,8 @@ impl GuildDataStore {
             .map(|setup| serde_json::to_string(&setup))
             .transpose()?;
         let encoded = serde_json::to_string(&names)?;
+        // Owned names may retain capacity after truncation. The write only needs JSON.
+        drop(names);
         anyhow::ensure!(encoded.len() <= NAMES_MAX_BYTES, TenantDataError::Setting);
         self.refuse_fenced_guild_write(scope.guild_id()).await?;
         let expected = self.expected.clone();
