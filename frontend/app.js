@@ -7295,14 +7295,17 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
         if (parseSnowflake(text)) addTyped();
       },
     });
-  const categories = new Map(names.channels.filter((c) => c.kind === "category").map((c) => [c.id, c.name]));
-  const channelGroups = [];
+  const channelGroups = new Map();
   if (kind === "channel") {
+    const categories = new Map();
+    for (const channel of names.channels) {
+      if (channel.kind === "category") categories.set(channel.id, channel.name);
+    }
     for (const channel of options) {
       const group = categories.get(channel.parent_id) ?? "";
-      let entry = channelGroups.find((g) => g.name === group);
-      if (!entry) channelGroups.push((entry = { name: group, channels: [] }));
-      entry.channels.push(channel);
+      const members = channelGroups.get(group);
+      if (members) members.push(channel);
+      else channelGroups.set(group, [channel]);
     }
   }
   const optionFor = (item) =>
@@ -7329,10 +7332,10 @@ function IdPicker({ kind, label, hint, ids, names, rememberUser, onChange, pendi
             h("option", { value: "" }, single ? `Choose a ${noun}…` : `Add a ${noun}…`),
             kind === "role"
               ? options.map(optionFor)
-              : channelGroups.map((group) =>
-                  group.name
-                    ? h("optgroup", { key: group.name, label: group.name }, group.channels.map(optionFor))
-                    : group.channels.map(optionFor),
+              : Array.from(channelGroups, ([name, members]) =>
+                  name
+                    ? h("optgroup", { key: name, label: name }, members.map(optionFor))
+                    : members.map(optionFor),
                 ),
           )
         : textBox(true),
