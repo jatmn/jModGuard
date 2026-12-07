@@ -371,10 +371,12 @@ pub(crate) fn format_case_line(
 }
 
 fn clip_reason(reason: &str, max_chars: usize) -> String {
-    if reason.chars().count() <= max_chars {
+    let (prefix, fit) = jmodguard::scalars::clip(reason, max_chars);
+    if fit != jmodguard::scalars::ScalarFit::Over {
         return reason.to_string();
     }
-    let mut out: String = reason.chars().take(max_chars).collect();
+    let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+    out.push_str(prefix);
     out.push('…');
     out
 }

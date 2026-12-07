@@ -10,6 +10,65 @@ fail() {
   exit 1
 }
 
+# Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
+# grew a private prefix instead, and other call sites kept the old iterator.
+scalar_clip_hits() {
+  awk '
+    FNR == 1 { pending = 0 }
+    {
+      if (pending && $0 ~ /\.take\(/) {
+        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
+        bad = 1
+      }
+      pending = 0
+      if ($0 ~ /\.chars\(\)[[:space:]]*\.take\(/) {
+        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
+        bad = 1
+      } else if ($0 ~ /\.chars\(\)[[:space:]]*$/) {
+        pending = 1
+      }
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$@"
+}
+
+scalar_fixture="$(mktemp)"
+cat >"$scalar_fixture" <<'EOF'
+fn short(name: &str) -> String {
+    name.chars().take(NAME_CHARS).collect()
+}
+fn truncate(s: &str, max: usize) -> String {
+    let t: String = s.chars().take(max).collect();
+    if t.chars().count() >= max {
+        format!("{t}…")
+    } else {
+        t
+    }
+}
+EOF
+scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
+rm -f "$scalar_fixture"
+if [ "$(printf '%s\n' "$scalar_past" | grep -c 'jmodguard::scalars::clip' || true)" -ne 2 ]; then
+  printf '%s\n' "$scalar_past" >&2
+  fail 'scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^)'
+fi
+scalar_tree=()
+while IFS= read -r path; do
+  case "$path" in
+    vendor/*) continue ;;
+  esac
+  scalar_tree+=("$path")
+done < <(git ls-files '*.rs')
+if [ "${#scalar_tree[@]}" -eq 0 ]; then
+  fail 'scalar clip check found no Rust sources'
+fi
+scalar_now="$(scalar_clip_hits "${scalar_tree[@]}" || true)"
+if [ -n "$scalar_now" ]; then
+  printf '%s\n' "$scalar_now" >&2
+  fail 'scalar clip check failed'
+fi
+echo 'Scalar prefixes use jmodguard::scalars::clip'
+
 api_paths=()
 while IFS= read -r -d '' path; do
   api_paths+=("$path")

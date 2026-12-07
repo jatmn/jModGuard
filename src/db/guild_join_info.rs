@@ -29,7 +29,7 @@ pub struct OwnerServerRow {
 }
 
 fn bound_text(value: &str, max: usize) -> String {
-    value.chars().take(max.max(1)).collect()
+    crate::scalars::clip(value, max.max(1)).0.to_owned()
 }
 
 /// Record the guild facts observed at `observed_at_ns`. A fresher stored

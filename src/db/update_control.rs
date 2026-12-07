@@ -1842,7 +1842,7 @@ impl UpdateControl {
     }
 
     pub async fn upgrade_error(&self, id: &str, error: &str) -> Result<()> {
-        let (id, error) = (id.to_owned(), error.chars().take(300).collect::<String>());
+        let (id, error) = (id.to_owned(), crate::scalars::clip(error, 300).0.to_owned());
         if !self.writes_locally() {
             return self
                 .forward_upgrade(ControlOp::RecordUpgradeError { id, error })

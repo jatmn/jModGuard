@@ -1760,7 +1760,7 @@ async fn run_template(env: &CmdEnv<'_>, default_action: &str) -> Result<Behavior
             let response = tpl
                 .iter()
                 .map(|(e, t)| {
-                    let snippet: String = t.chars().take(60).collect();
+                    let snippet = jmodguard::scalars::clip(t, 60).0;
                     format!("`{e}` — {snippet}…")
                 })
                 .collect::<Vec<_>>()

@@ -760,16 +760,12 @@ fn param_u64(rule: &RuleDef, key: &str, default: u64) -> u64 {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() < max {
-        return s.to_owned();
+    let (prefix, fit) = jmodguard::scalars::clip(s, max);
+    if fit == jmodguard::scalars::ScalarFit::Under {
+        return prefix.to_owned();
     }
-    let mut chars = s.chars();
-    if max > 0 && chars.nth(max - 1).is_none() {
-        return s.to_owned();
-    }
-    let end = s.len() - chars.as_str().len();
-    let mut out = String::with_capacity(end + '…'.len_utf8());
-    out.push_str(&s[..end]);
+    let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+    out.push_str(prefix);
     out.push('…');
     out
 }

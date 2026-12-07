@@ -1187,7 +1187,7 @@ fn slash_commands(registry: &std::collections::HashMap<String, CommandDef>) -> V
 }
 
 fn sanitize_slash_name(name: &str) -> String {
-    let out: String = name
+    let lowered: String = name
         .to_lowercase()
         .chars()
         .map(|c| {
@@ -1197,11 +1197,10 @@ fn sanitize_slash_name(name: &str) -> String {
                 '-'
             }
         })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(32)
         .collect();
+    let out = jmodguard::scalars::clip(lowered.trim_matches('-'), 32)
+        .0
+        .to_owned();
     if out.is_empty() {
         "command".to_string()
     } else {
@@ -1213,11 +1212,13 @@ fn slash_description(description: &str) -> String {
     if description.is_empty() {
         return "Custom command".to_string();
     }
-    let count = description.chars().count();
-    if count <= 100 {
+    let (_, fit) = jmodguard::scalars::clip(description, 100);
+    if fit != jmodguard::scalars::ScalarFit::Over {
         return description.to_string();
     }
-    let mut out: String = description.chars().take(99).collect();
+    let (cut, _) = jmodguard::scalars::clip(description, 99);
+    let mut out = String::with_capacity(cut.len() + '…'.len_utf8());
+    out.push_str(cut);
     out.push('…');
     out
 }
@@ -2119,10 +2120,7 @@ async fn deliver_slash_success(
 // ---------------------------------------------------------------------------
 
 fn truncate_to_char_limit(text: &str, max_units: usize) -> String {
-    if text.chars().count() <= max_units {
-        return text.to_string();
-    }
-    text.chars().take(max_units).collect()
+    jmodguard::scalars::clip(text, max_units).0.to_owned()
 }
 
 const DISCORD_MESSAGE_LIMIT: usize = 2000;
