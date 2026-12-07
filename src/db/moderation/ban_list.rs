@@ -315,13 +315,17 @@ fn filters_sql(guild: i64, filters: &BanListFilters) -> (String, Vec<Value>) {
               OR instr(CAST(moderator_id AS TEXT), $) > 0)",
         );
     }
-    if let Some(from) = filters.from_ms {
-        bind(Value::Integer(from), "list_date >= $");
-    }
-    if let Some(until) = filters.until_ms {
-        bind(Value::Integer(until), "list_date < $");
-    }
+    append_date_bounds(&mut predicate, &mut values, filters);
     (predicate, values)
+}
+
+fn append_date_bounds(sql: &mut String, values: &mut Vec<Value>, filters: &BanListFilters) {
+    for (operator, bound) in [(">=", filters.from_ms), ("<", filters.until_ms)] {
+        if let Some(bound) = bound {
+            values.push(Value::Integer(bound));
+            sql.push_str(&format!(" AND list_date {operator} ?{}", values.len()));
+        }
+    }
 }
 
 // Use ID order if the next page and its lookahead are already inside the
@@ -412,12 +416,20 @@ fn page_sql(
         // Hrana describes and executes each statement over HTTP. Keep the
         // bounded ID probe and any date-index fallback on the server.
         // Matches in this prefix are exactly the first matches in ID order.
+        // Count at most one page plus one entry in the covering date index.
+        // Residual filters and the cursor must not turn this probe into a scan.
+        let mut window = String::from("guild_id=?1 AND user_id=?2");
+        append_date_bounds(&mut window, &mut values, &request.filters);
         let source = format!(
             "bans WHERE id IN (
                 WITH prefix AS MATERIALIZED (
                     SELECT CASE WHEN {predicate} THEN id END AS matched_id
                     FROM bans INDEXED BY idx_bans_guild
-                    WHERE guild_id=?1 AND user_id=?2{cursor} ORDER BY id {dir} LIMIT ?{n}
+                    WHERE guild_id=?1 AND user_id=?2{cursor} ORDER BY id {dir}
+                    LIMIT CASE WHEN EXISTS (
+                        SELECT 1 FROM bans INDEXED BY idx_bans_subject_date
+                        WHERE {window} LIMIT 1 OFFSET ?{n}
+                    ) THEN ?{n} ELSE 0 END
                 ), tail AS (
                     SELECT id FROM {source} ORDER BY id {dir}
                     LIMIT (?{n} - (SELECT count(matched_id) FROM prefix))
@@ -701,6 +713,54 @@ mod tests {
                     (expected.len() > 2).then(|| expected[1])
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_remote_date_windows_only_evaluate_rows_inside_the_window() -> Result<()> {
+        let mut conn = crate::db::Connection::open(":memory:")?;
+        crate::db::migrate_conn(&mut conn)?;
+        conn.execute_batch_bounded(
+            "INSERT INTO bans(id,guild_id,user_id,created_at,active) VALUES
+             (1,10,55,'2026-01-01',0), (2,10,55,'2026-01-02',0),
+             (3,10,55,'2026-01-02',0), (4,10,55,'2026-01-03',0)",
+            1024 * 1024,
+        )?;
+        let jan2 = 1_767_312_000_000;
+        for (start, expected) in [(jan2, vec![2, 3]), (jan2 + 3 * 86_400_000, vec![])] {
+            let request = BanListRequest {
+                filters: BanListFilters {
+                    subject: Some(BanListSubject::Id(55)),
+                    from_ms: Some(start),
+                    until_ms: Some(start + 86_400_000),
+                    ..Default::default()
+                },
+                sort: BanListSort::Id,
+                descending: false,
+                after: None,
+                limit: 1,
+                skip_metadata: true,
+            };
+            let (predicate, args) = filters_sql(10, &request.filters);
+            // The real date bounds still drive the index. Make any residual
+            // predicate evaluation on an out-of-window row observable.
+            let checked = format!(
+                "CASE WHEN {predicate} THEN 1 ELSE abs(-9223372036854775808) END AND {predicate}"
+            );
+            let (sql, args) = page_sql(
+                &conn,
+                &request,
+                &checked,
+                args,
+                None,
+                PagePlan::RemoteDatedId,
+            )?;
+            let ids = conn
+                .prepare(&sql)?
+                .query_map(params_from_iter(args), |r| Ok(r.get::<i64>(0)?))?
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(ids, expected);
         }
         Ok(())
     }
