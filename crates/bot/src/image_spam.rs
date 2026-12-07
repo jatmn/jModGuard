@@ -4950,6 +4950,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_image_still_present_dispatches_deletes_and_ban() {
+        image_dispatch_race(false, DispatchChange::None, "GET", "/members/99", 3, 1).await;
+    }
+
+    #[tokio::test]
     async fn repeated_image_enforcement_survives_slow_automod_log_post() {
         image_dispatch_race_with_log_delay(
             false,
