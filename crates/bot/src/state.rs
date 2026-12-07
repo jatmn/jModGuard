@@ -3467,9 +3467,9 @@ impl ConfigCache {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rate_limit_waits_match_eager_expiry_for_reordered_timestamps() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_waits_match_eager_expiry_for_reordered_timestamps() {
+        let start = tokio::time::Instant::now().into_std();
         let mut waits = RateLimitWaits::default();
         let mut expected = HashMap::new();
         for (key, seconds) in [(1, 0), (2, 50), (2, 61), (1, 59), (3, 5), (2, 69), (3, 30)]
