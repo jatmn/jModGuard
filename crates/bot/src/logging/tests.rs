@@ -715,6 +715,67 @@ async fn edit_window_capacity_preserves_pending_claims_and_reuses_idle_slots() {
     assert!(dedup.window(key(1)).unwrap().claim(42));
 }
 
+#[tokio::test(start_paused = true)]
+async fn edit_replay_history_survives_while_fresh_or_pinned() {
+    let key = (GuildId::new(7), ChannelId::new(8), MessageId::new(9));
+    let tick = Duration::from_millis(1);
+    for elapsed in [
+        EDIT_REPORT_KEEP - tick,
+        EDIT_REPORT_KEEP,
+        EDIT_REPORT_KEEP + tick,
+    ] {
+        for pinned in [false, true] {
+            for prune in [false, true] {
+                let dedup = EditReportDedup::default();
+                let window = dedup.window(key).unwrap();
+                for stamp in 0..65 {
+                    assert!(window.claim(stamp));
+                }
+                let pending = pinned.then_some(window);
+                tokio::time::advance(elapsed).await;
+                if prune {
+                    dedup.prune();
+                }
+                let current = dedup.window(key).unwrap();
+                if let Some(pending) = pending {
+                    assert!(Arc::ptr_eq(&current, &pending));
+                }
+                for stamp in (1..65).rev() {
+                    assert_eq!(current.claim(stamp), !pinned && elapsed >= EDIT_REPORT_KEEP);
+                }
+                assert!(
+                    current.claim(0),
+                    "only the last 64 distinct claims are retained"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_window_capacity_evicts_the_oldest_idle_message_after_refresh() {
+    let dedup = EditReportDedup::default();
+    let key = |id| (GuildId::new(7), ChannelId::new(8), MessageId::new(id));
+    let pinned = dedup.window(key(1)).unwrap();
+    assert!(pinned.claim(7));
+    for id in 2..=EDIT_REPORT_LIMIT as u64 {
+        assert!(dedup.window(key(id)).unwrap().claim(7));
+        if id <= 3 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    }
+    assert!(!dedup.window(key(2)).unwrap().claim(7));
+    assert!(
+        dedup
+            .window(key(EDIT_REPORT_LIMIT as u64 + 1))
+            .unwrap()
+            .claim(7)
+    );
+    assert!(!dedup.window(key(1)).unwrap().claim(7));
+    assert!(!dedup.window(key(2)).unwrap().claim(7));
+    assert!(dedup.window(key(3)).unwrap().claim(7));
+}
+
 #[test]
 fn partial_fields_for_one_edit_are_one_observation() {
     let dedup = EditReportDedup::default();

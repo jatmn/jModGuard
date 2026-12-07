@@ -15,6 +15,7 @@ jmodguard = { path = "../.." }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
+hashlink = "0.12"
 http-body-util = "0.1"
 hyper1 = { package = "hyper", version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
