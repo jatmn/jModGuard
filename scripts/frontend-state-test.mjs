@@ -15221,6 +15221,17 @@ test('Platform analytics ranks active servers, movers and each server\'s share o
   assert.doesNotMatch(platformPage(quiet).innerHTML, /NaN|Infinity|undefined/);
 });
 
+test('Platform analytics resolves fifth-place ties by name and then guild ID', async () => {
+  const guilds = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Foxtrot', 'Echo', 'Echo'].map((name, i) =>
+    platformGuild(0, { name, guild_id: String(900000000000000007n - BigInt(i)), mod_actions: 1 }));
+  const h = ownerHarness(async url => platformReply(url, platformSnapshot(30, { guilds })));
+  h.app.navigate('platform-analytics');
+  await settle();
+  const leaders = platformPanel(h, 'Most active servers').querySelectorAll('.an-rank-row');
+  assert.deepEqual([...leaders].map(row => row.getAttribute('title')),
+    [0, 1, 2, 3, 6].map(i => `${guilds[i].name} (${guilds[i].guild_id}): 1`));
+});
+
 test('Platform analytics server table sorts by any column and filters by name, ID and status', async () => {
   const h = ownerHarness(async url => platformReply(url, platformSnapshot()));
   h.app.navigate('platform-analytics');
