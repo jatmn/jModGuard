@@ -126,19 +126,23 @@ switch (env.JSON_MODE) {
       .forEach(run => console.log(run.id));
     break;
   }
-  case "edit-run": {
+  case "edit-runs": {
     const runs = data?.workflow_runs;
     if (!Array.isArray(runs)) fail("workflow run list is malformed");
-    const candidate = runs.filter(run => Number.isSafeInteger(run?.id) && run.id > 0 &&
+    const codeTitle = `Validate PR #${env.PR_NUMBER}: `;
+    const editTitle = `Check description edit for PR #${env.PR_NUMBER}`;
+    const candidates = runs.filter(run => Number.isSafeInteger(run?.id) && run.id > 0 &&
       Number.isSafeInteger(run.run_number) && run.run_number < Number(env.GITHUB_RUN_NUMBER) &&
       run.event === "pull_request" && run.path === ".github/workflows/ci.yml" &&
       run.head_sha === env.HEAD && run.head_repository?.full_name === env.REPO &&
-      run.display_title?.startsWith(`Validate PR #${env.PR_NUMBER}: `) &&
+      (run.display_title?.startsWith(codeTitle) ||
+        (run.display_title === editTitle && run.status === "completed")) &&
       run.pull_requests?.some(pr => pr.number === Number(env.PR_NUMBER) &&
         pr.head?.sha === env.HEAD && pr.base?.sha === env.BEFORE))
-      .sort((a, b) => b.run_number - a.run_number)[0];
-    if (!candidate) fail("no earlier code validation for this PR and base");
-    console.log(candidate.id);
+      .sort((a, b) => b.run_number - a.run_number);
+    for (const run of candidates) {
+      console.log(run.id, run.display_title === editTitle ? "edit" : "code");
+    }
     break;
   }
   case "jobs": {
@@ -180,8 +184,23 @@ if [[ "${JMODGUARD_REUSE_PR_EDIT:-}" == 1 ]]; then
   [[ "$(git rev-parse HEAD)" == "$sha" ]] || fallback "checkout is not the event merge commit"
   runs="$(gh_get "repos/$repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=100")" \
     || fallback "cannot list earlier CI runs"
-  id="$(JSON_MODE=edit-run REPO="$repo" PR_NUMBER="$number" BEFORE="$before" HEAD="$head" node -e "$json_program" <<<"$runs")" \
-    || fallback "no earlier code validation for this PR and base"
+  candidates="$(JSON_MODE=edit-runs REPO="$repo" PR_NUMBER="$number" BEFORE="$before" HEAD="$head" node -e "$json_program" <<<"$runs")" \
+    || fallback "cannot identify earlier CI runs"
+  id=""
+  while read -r candidate kind; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$kind" == edit ]]; then
+      # Contracts-only edits never publish full-validation evidence.
+      artifacts="$(gh_get "repos/$repo/actions/runs/$candidate/artifacts?name=ci-validated-tree")" \
+        || fallback "cannot list evidence for CI run $candidate"
+      count="$(jq -er '.total_count | numbers' <<<"$artifacts")" \
+        || fallback "cannot read evidence count for CI run $candidate"
+      [[ "$count" != 0 ]] || continue
+    fi
+    id="$candidate"
+    break
+  done <<<"$candidates"
+  [[ -n "$id" ]] || fallback "no earlier full validation for this PR and base"
   # An edit can arrive while the code run is executing. It stays in its own
   # concurrency group and uses that run's result once it has settled.
   deadline=$((SECONDS + 720))

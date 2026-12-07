@@ -134,6 +134,7 @@ if [[ "$1" == api ]]; then
     */issues/*/timeline*) file=timeline.json ;;
     */actions/workflows/ci.yml/runs\?*) file=runs.json ;;
     */actions/runs/*/jobs\?filter=latest*) id="${2#*/actions/runs/}"; file="jobs-${id%%/*}.json" ;;
+    */actions/runs/*/artifacts\?name=ci-validated-tree) id="${2#*/actions/runs/}"; file="artifacts-${id%%/*}.json" ;;
     */actions/runs/*) file="run-${2##*/}.json" ;;
     *) echo "unexpected gh api $2" >&2; exit 2 ;;
   esac
@@ -430,7 +431,7 @@ check 'merge moves a PR edit onto a renamed path' false "$rename_merge" "$rename
 setup_match 1 "$p1" "$mergecommit" "$base"
 edit_run() {
   node -e 'const [id, label, pr, head, base] = process.argv.slice(1);
-    console.log(JSON.stringify({ id: Number(id), run_number: Number(id), display_title: label,
+    console.log(JSON.stringify({ id: Number(id), run_number: Number(id), display_title: label, status: "completed",
       event: "pull_request", path: ".github/workflows/ci.yml", head_sha: head,
       head_repository: { full_name: "jatmn/jModGuard" },
       pull_requests: [{number: Number(pr), head: {sha: head}, base: {sha: base}}] }));' \
@@ -439,6 +440,7 @@ edit_run() {
 write_runs "$(edit_run 500 'Validate PR #1: code' 1),$(edit_run 501 'Validate PR #1: code' 1),$(edit_run 502 'Check description edit for PR #1' 1),$(edit_run 503 'Validate PR #1: code' 2)"
 edit_env=(JMODGUARD_REUSE_PR_EDIT=1 GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/merge
   GITHUB_RUN_NUMBER=505 JMODGUARD_PR_BASE="$base" JMODGUARD_PR_HEAD="$p1")
+printf '%s\n' '{"total_count":0}' >"$scratch/api/artifacts-502.json"
 printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run-501.json"
 check 'description edit reuses the latest matching code run' true:501 "$mergecommit" "$base" \
   'after a description edit' "${edit_env[@]}"
@@ -449,6 +451,15 @@ printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run
 write_evidence 501 "$(tree_of "$moved_squash")" "$base" "$p1"
 check 'description edit cannot reuse a different tested tree' false "$mergecommit" "$base" \
   'CI run 501 tested different inputs' "${edit_env[@]}"
+printf '%s\n' '{"total_count":1}' >"$scratch/api/artifacts-502.json"
+printf '%s\n' '{"status":"completed","conclusion":"success"}' >"$scratch/api/run-502.json"
+write_jobs 502 success
+write_evidence 502 "$(tree_of "$mergecommit")" "$base" "$p1"
+check 'description edit reuses a newer full fallback' true:502 "$mergecommit" "$base" \
+  'after a description edit' "${edit_env[@]}"
+printf '%s\n' '{"status":"completed","conclusion":"failure"}' >"$scratch/api/run-502.json"
+check 'description edit cannot bypass a failed full fallback' false "$mergecommit" "$base" \
+  'CI run 502 did not pass' "${edit_env[@]}"
 
 # A failed output write must not be read as permission to skip validation.
 setup_match 1 "$p1" "$squash" "$base"
