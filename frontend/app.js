@@ -2860,10 +2860,12 @@ const BUNNY_COST_SERVICES = [
 
 const bunnyCpuFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
 
+const bunnyUsdFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 function bunnyUsd(amount) {
   if (!Number.isFinite(amount) || amount < 0) return "Not available";
   if (amount > 0 && amount < 0.01) return "<$0.01";
-  return `$${amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `$${bunnyUsdFormat.format(amount)}`;
 }
 
 function BunnyCostHistory({ history, services, configured }) {
