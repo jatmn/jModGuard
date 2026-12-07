@@ -773,21 +773,20 @@ pub fn about_text(about: &About<'_>) -> String {
 /// Unknown tokens are left untouched so template mistakes are visible.
 pub fn render(template: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(template.len());
-    let chars: Vec<char> = template.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '{'
-            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '}')
-        {
-            let key: String = chars[i + 1..i + 1 + end].iter().collect();
-            if let Some(v) = vars.get(&key) {
-                out.push_str(v);
-                i += end + 2;
+    for chunk in template.split_inclusive('}') {
+        if let Some(body) = chunk.strip_suffix('}') {
+            // The first recognized opening brace wins, even when a key
+            // itself contains an opening brace.
+            if let Some((start, value)) = body
+                .match_indices('{')
+                .find_map(|(start, _)| vars.get(&body[start + 1..]).map(|value| (start, value)))
+            {
+                out.push_str(&body[..start]);
+                out.push_str(value);
                 continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        out.push_str(chunk);
     }
     out
 }
@@ -884,6 +883,23 @@ pub fn user_vars(user_id: u64, username: &str, display_name: &str) -> BTreeMap<S
 #[cfg(test)]
 mod bounded_tests {
     use super::*;
+    #[test]
+    fn render_uses_the_first_recognized_opening_before_each_close() {
+        let vars = BTreeMap::from([
+            ("".into(), "empty".into()),
+            ("名".into(), "{raw}".into()),
+            ("a{名".into(), "outer".into()),
+        ]);
+        for (template, expected) in [
+            ("{} {名}", "empty {raw}"),
+            ("{a{名}}", "outer}"),
+            ("{x{名}}", "{x{raw}}"),
+            ("before}{unfinished{{", "before}{unfinished{{"),
+        ] {
+            assert_eq!(render(template, &vars), expected);
+        }
+    }
+
     #[test]
     fn bounded_render_preserves_template_semantics() {
         // Expected text follows docs/TEMPLATES.md: unknown variables and stray braces
