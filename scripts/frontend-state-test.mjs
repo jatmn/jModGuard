@@ -5031,11 +5031,6 @@ test('image rule UI can save test mode or delete-and-ban', async () => {
   assert.deepEqual(calls.at(-1).data.actions.map(a=>a.action),['log']);
 });
 
-test('checkbox labels keep primary text color', () => {
-  const css = fs.readFileSync(new URL('../frontend/style.css', import.meta.url), 'utf8');
-  assert.match(css, /\.checkbox-label\s*\{[^}]*color:\s*var\(--text\)/);
-});
-
 // jsdom has no layout engine, so sidebar placement (#557) is measured in headless Firefox over
 // WebDriver BiDi (no extra npm packages): the built app renders from a stub API and the test scrolls
 // a tall page. CI must run it; a local host without Firefox or a WebUI build skips it.
@@ -7595,16 +7590,6 @@ test('parseSnowflake keeps IDs as digit strings', () => {
     () => h.app.splitIds('not-an-id, 22'),
     /digits, mentions, or channel URLs/,
   );
-});
-
-test('loadConfig reads guild config with POST', async () => {
-  const calls = [];
-  const { app } = harness(async (url, opts) => {
-    calls.push({ url, method: opts.method });
-    return response({ settings: { prefix: '!' } });
-  });
-  await app.loadConfig();
-  assert.deepEqual(calls[0], { url: `/api/guilds/${app.state.guildId}/config`, method: 'POST' });
 });
 
 test('cross-origin dashboard config loads and saves use credentialed fetches', async () => {

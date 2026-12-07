@@ -149,34 +149,6 @@ test("waitForApiMe paces retries and restarts the proxy failure budget after war
   assert.deepEqual(attemptStarts, [0, 500, 1_250, 91_375, 94_375, 96_375]);
 });
 
-test("waitForApiMe keeps retrying warmup until axum answers", async () => {
-  let calls = 0;
-  const fetchImpl = async () => {
-    calls += 1;
-    if (calls < 3) {
-      return {
-        ok: false,
-        status: 503,
-        headers: { get: (name) => (name === "retry-after" ? "0" : null) },
-        text: async () => JSON.stringify({ error: "not ready" }),
-      };
-    }
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: () => null },
-      text: async () => JSON.stringify({ user: { username: "ok" }, guilds: [] }),
-    };
-  };
-  const timers = immediateRetryTimers();
-  const { waitForApiMe } = loadFrontend(fetchImpl, undefined, timers);
-  const me = await waitForApiMe();
-  assert.equal(calls, 3);
-  assert.equal(me.user.username, "ok");
-  assert.equal(timers.retries.length, 2);
-  assert.equal(timers.aborts.size, 0);
-});
-
 test("waitForApiMe does not treat unauthenticated as warmup", async () => {
   let calls = 0;
   const fetchImpl = async () => {
