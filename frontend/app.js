@@ -399,10 +399,14 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     const list = listRef.current;
     const viewport = picker.ownerDocument.documentElement;
     let listHeight = 0;
+    // clientHeight can exceed the visible viewport; the list must stay inside
+    // the shorter of the two or the last option paints below the screen.
+    const visibleHeight = () => Math.min(window.innerHeight, viewport.clientHeight || window.innerHeight);
     const measure = () => {
       const { top, bottom } = picker.getBoundingClientRect();
+      const viewportHeight = visibleHeight();
       // The popup has a four-pixel gap from the trigger and the viewport edge.
-      const below = (viewport.clientHeight || window.innerHeight) - bottom - 8;
+      const below = viewportHeight - bottom - 8;
       const above = top - 8;
       const first = list.firstElementChild;
       const borderAndPadding = 10;
@@ -410,12 +414,28 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
       const placeAbove = below < optionHeight && above > below;
       list.toggleAttribute("data-picker-above", placeAbove);
       list.style.setProperty("--picker-space", `${Math.max(0, placeAbove ? above : below)}px`);
+      const fitted = list.getBoundingClientRect();
+      const past = Math.max(fitted.bottom - viewportHeight, -fitted.top, 0);
+      if (past > 0.5) {
+        const current = parseFloat(list.style.getPropertyValue("--picker-space")) || 0;
+        list.style.setProperty("--picker-space", `${Math.max(0, current - past)}px`);
+      }
       const height = list.clientHeight;
       // Scrolling the page can remeasure a sticky list without moving its scrollport.
       if (height < listHeight) revealActivePickerOption(list);
       listHeight = height;
     };
     measure();
+    // The trigger can move after the first layout without a resize notification.
+    let frame = 0;
+    let frames = 0;
+    const follow = () => {
+      if (!list.isConnected) return;
+      measure();
+      frames += 1;
+      if (frames < 8) frame = window.requestAnimationFrame(follow);
+    };
+    frame = window.requestAnimationFrame(follow);
     const observer = window.ResizeObserver && new window.ResizeObserver(measure);
     const workspace = picker.closest("#main-view");
     // Wrapping in nearby rows can move the picker without resizing its own box.
@@ -428,6 +448,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
     window.addEventListener("resize", measure);
     window.addEventListener("scroll", measure, { passive: true });
     return () => {
+      window.cancelAnimationFrame(frame);
       observer?.disconnect();
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure);
