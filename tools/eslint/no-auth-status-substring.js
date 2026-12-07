@@ -1,11 +1,22 @@
 function searchedText(node) {
     if (!node) return undefined;
     if (node.type === "Literal") {
-        if (typeof node.value === "string" || typeof node.value === "number") return String(node.value);
+        if (node.regex) return { text: node.regex.pattern, kind: "regex" };
+        if (typeof node.value === "string") return { text: node.value, kind: "text" };
+        if (typeof node.value === "number") return { text: String(node.value), kind: "number" };
         return undefined;
     }
     if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
-        return node.quasis[0].value.cooked ?? "";
+        return { text: node.quasis[0].value.cooked ?? "", kind: "text" };
+    }
+    if (
+        (node.type === "NewExpression" || node.type === "CallExpression") &&
+        node.callee.type === "Identifier" &&
+        node.callee.name === "RegExp"
+    ) {
+        const pattern = searchedText(node.arguments[0]);
+        if (!pattern) return undefined;
+        return { text: pattern.text, kind: "regex" };
     }
     return undefined;
 }
@@ -36,11 +47,14 @@ export default {
     create(context) {
         return {
             CallExpression(node) {
-                if (!searchMethods.has(methodName(node.callee))) return;
-                const value = searchedText(node.arguments[0]);
-                if (value !== undefined && mentions401(value)) {
-                    context.report({ node, messageId: "substring" });
-                }
+                const method = methodName(node.callee);
+                if (!searchMethods.has(method)) return;
+                const found = searchedText(node.arguments[0]);
+                if (!found || !mentions401(found.text)) return;
+                // includes(401) and indexOf(401) compare a status value. search and
+                // match coerce a number or a regex into a text search (#1190).
+                if ((method === "includes" || method === "indexOf") && found.kind !== "text") return;
+                context.report({ node, messageId: "substring" });
             },
         };
     },

@@ -68,6 +68,39 @@ if ! printf '%s\n' "$auth_probe_out" | grep -q 'err.status === 401'; then
 fi
 echo "PASS: ESLint rejects a message search for 401"
 
+regex_probe_status=0
+regex_probe_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return msg.search(/401/) >= 0 || Boolean(msg.match(/AB401CDE/)) || msg.search(new RegExp("401")) >= 0 || msg.search(new RegExp(401)) >= 0;' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-regex.js 2>&1)" || regex_probe_status=$?
+if [ "$regex_probe_status" -ne 1 ] || ! printf '%s\n' "$regex_probe_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a regex search for 401 (exit ${regex_probe_status})" >&2
+    printf '%s\n' "$regex_probe_out" >&2
+    exit 1
+fi
+regex_hits="$(printf '%s\n' "$regex_probe_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$regex_hits" -ne 4 ]; then
+    echo "FAIL: ESLint reported ${regex_hits} regex 401 searches, expected 4" >&2
+    printf '%s\n' "$regex_probe_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a regex search for 401"
+
+if ! printf '%s\n' \
+    'function sawStatus(recentStatuses) {' \
+    '  return recentStatuses.includes(401) || recentStatuses.indexOf(401) >= 0;' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-status-list.js
+then
+    echo "FAIL: ESLint rejected a numeric status lookup" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts a numeric status lookup"
+
 if ! printf '%s\n' \
     'function isUnauthenticated(err) {' \
     '  const msg = String(err && err.message);' \
