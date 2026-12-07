@@ -46,4 +46,38 @@ then
     exit 1
 fi
 echo "PASS: ESLint accepts an ordinary browser script"
+
+# #1190: a deletion reference containing 401 was treated as a lost session.
+auth_probe_status=0
+auth_probe_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return err.status === 401 || msg === "session expired" || msg.includes("401");' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-probe.js 2>&1)" || auth_probe_status=$?
+if [ "$auth_probe_status" -ne 1 ] || ! printf '%s\n' "$auth_probe_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search for 401 (exit ${auth_probe_status})" >&2
+    printf '%s\n' "$auth_probe_out" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$auth_probe_out" | grep -q 'err.status === 401'; then
+    echo "FAIL: 401 search error does not name err.status === 401" >&2
+    printf '%s\n' "$auth_probe_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search for 401"
+
+if ! printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return err.status === 401 || err.code === "auth_lost" || msg === "session expired";' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-ok.js
+then
+    echo "FAIL: ESLint rejected an HTTP status comparison" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts err.status === 401"
 echo "ESLint web self-test: PASS"
