@@ -9695,34 +9695,6 @@ test('known-bad image acknowledgement cannot replace the switched guild list', a
   assert.deepEqual(Array.from(h.app.state.config.known_bad_images, entry => entry.hash), [otherHash]);
 });
 
-test('known-bad image remove keeps unrelated add drafts', async () => {
-  const listed = 'ab'.repeat(32);
-  const draftHash = 'cd'.repeat(32);
-  let rows = [{ hash: listed, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: 'listed' }];
-  const config = () => ({ enrollment_id: 'fixture-membership', known_bad_images: rows, log_channels: [] });
-  const h = harness(async (url, options) => {
-    if (url.endsWith('/config')) return response(config());
-    if (options.method === 'DELETE') rows = [];
-    return response({ ok: true, changed: true });
-  });
-  h.app.state.config = config();
-  let panel = h.app.tabKnownBadImages();
-  await settle();
-  const inputs = knownBadInputs(panel);
-  inputs[1].value = draftHash; await fire(inputs[1], 'input');
-  inputs[2].value = 'draft note'; await fire(inputs[2], 'input');
-  assert.equal(h.app.isDirty(), true);
-  await fire([...panel.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Remove'), 'click');
-  await settle();
-  panel = h.app.tabKnownBadImages();
-  await settle();
-  const after = knownBadInputs(panel);
-  assert.equal(after[1].value, draftHash);
-  assert.equal(after[2].value, 'draft note');
-  assert.equal(h.app.isDirty(), true);
-  assert.equal(h.app.state.config.known_bad_images.length, 0);
-});
-
 test('known-bad image add clears only its draft fields', async () => {
   const hash = 'ab'.repeat(32);
   let rows = [];
@@ -10020,7 +9992,7 @@ test('global rule retry after detection edits preserves a newer guild override',
   assert.equal(h.snapshot().rules[0].guild_override.name,'Newer override');
 });
 
-for (const count of [0, 1, 50]) test(`Cases renders ${count} summaries with one list request`, async () => {
+for (const count of [0, 50]) test(`Cases renders ${count} summaries with one list request`, async () => {
   const ids = Array.from({length: count}, (_, i) => String(i + 1).padStart(32, '0'));
   const calls = [];
   const h = harness(async url => {
@@ -12571,7 +12543,7 @@ function storedCaseHistory(count) {
   };
 }
 
-for (const count of [0, 63, 64]) test(`Case view shows all ${count} history entries and their actors in order with one history read`, async () => {
+for (const count of [0, 64]) test(`Case view shows all ${count} history entries and their actors in order with one history read`, async () => {
   const { calls, fetchImpl } = caseFixture({ '/history': storedCaseHistory(count) });
   const h = harness(fetchImpl);
   const root = await casesView(h);

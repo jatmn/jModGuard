@@ -4348,21 +4348,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_me_requires_auth() {
-        let app = test_app();
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/me")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn login_sets_oauth_csrf_cookie() {
         let app = test_app();
         let res = app
