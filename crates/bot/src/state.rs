@@ -995,6 +995,43 @@ enum GuildActorCache {
     GuildMissing,
 }
 
+#[derive(Default)]
+pub(crate) struct RateLimitWaits {
+    logged_at: hashlink::LinkedHashMap<String, Instant, std::collections::hash_map::RandomState>,
+}
+
+impl RateLimitWaits {
+    fn prune(&mut self, now: Instant) {
+        while self
+            .logged_at
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.logged_at.pop_front();
+        }
+    }
+
+    pub(crate) fn admit(&mut self, key: String, now: Instant) -> bool {
+        self.prune(now);
+        if self.logged_at.contains_key(&key) {
+            return false;
+        }
+        // Normally append. A wait stamped before it acquired the lock belongs
+        // before any later timestamps so the front always expires first.
+        let mut cursor = self.logged_at.cursor_back_mut();
+        while cursor.current().is_some_and(|(_, at)| *at > now) {
+            cursor.move_prev();
+        }
+        cursor.insert_after(key, now);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.logged_at.keys()
+    }
+}
+
 /// Discord runtime state has no dashboard OAuth client.
 /// ```compile_fail
 /// fn dashboard(state: &jmodguard_bot::state::BotState) {
@@ -1074,7 +1111,7 @@ pub struct BotState {
     member_sync_rate_limit_persist_notify: tokio::sync::Notify,
     pub(crate) member_sync_rate_limit_persist_running: AtomicBool,
     pub(crate) member_sync_bot_id: AtomicI64,
-    pub(crate) rate_limit_wait_logged_at: parking_lot::Mutex<HashMap<String, Instant>>,
+    pub(crate) rate_limit_waits: Mutex<RateLimitWaits>,
     ban_observations: Mutex<HashMap<(u64, u64), usize>>,
     /// Timed-ban expiry: per-guild retry time after a failed membership check.
     pub(crate) expiry_check_retries: crate::action_worker::ExpiryCheckRetries,
@@ -1143,12 +1180,10 @@ impl BotState {
             }
         }
         {
-            let mut logged_at = self.rate_limit_wait_logged_at.lock();
-            logged_at.retain(|_, logged| {
-                now.saturating_duration_since(*logged) < Duration::from_secs(60)
-            });
-            if logged_at.capacity() > logged_at.len().saturating_mul(4).max(64) {
-                logged_at.shrink_to_fit();
+            let mut waits = self.rate_limit_waits.lock();
+            waits.prune(now);
+            if waits.logged_at.capacity() > waits.logged_at.len().saturating_mul(4).max(64) {
+                waits.logged_at.shrink_to_fit();
             }
         }
         self.spam_gate.prune_now();
@@ -1270,7 +1305,7 @@ impl BotState {
             member_sync_rate_limit_persist_notify: tokio::sync::Notify::new(),
             member_sync_rate_limit_persist_running: AtomicBool::new(false),
             member_sync_bot_id: AtomicI64::new(0),
-            rate_limit_wait_logged_at: parking_lot::Mutex::new(HashMap::new()),
+            rate_limit_waits: Default::default(),
             ban_observations: Mutex::new(HashMap::new()),
             expiry_check_retries: Default::default(),
             ready_shards: Mutex::new(ShardSessions::default()),
@@ -3431,6 +3466,33 @@ impl ConfigCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_waits_match_eager_expiry_for_reordered_timestamps() {
+        let start = tokio::time::Instant::now().into_std();
+        let mut waits = RateLimitWaits::default();
+        let mut expected = HashMap::new();
+        for (key, seconds) in [(1, 0), (2, 50), (2, 61), (1, 59), (3, 5), (2, 69), (3, 30)]
+            .into_iter()
+            .chain((0..2000).map(|i| (i % 17, (i * 37) % 421)))
+        {
+            let now = start + Duration::from_secs(seconds);
+            expected.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+            let key = key.to_string();
+            let admit = !expected.contains_key(&key);
+            if admit {
+                expected.insert(key.clone(), now);
+            }
+            assert_eq!(waits.admit(key, now), admit);
+            assert_eq!(waits.logged_at.len(), expected.len());
+            assert!(
+                expected
+                    .iter()
+                    .all(|(key, at)| waits.logged_at.get(key) == Some(at))
+            );
+            assert!(waits.logged_at.values().is_sorted());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn command_cooldowns_prune_evicts_expired_entries_and_retains_active() {
