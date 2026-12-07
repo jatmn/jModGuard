@@ -115,11 +115,20 @@ fn actor_can_view_channel(
 }
 
 fn clip_channel_name(name: &str) -> String {
-    if name.chars().count() <= CHANNEL_NAME_CLIP {
-        return name.to_string();
+    // UTF-8 uses one to four bytes per scalar. Count only ambiguous lengths.
+    if name.len() <= CHANNEL_NAME_CLIP
+        || (name.len() <= 4 * CHANNEL_NAME_CLIP && name.chars().count() <= CHANNEL_NAME_CLIP)
+    {
+        return name.to_owned();
     }
-    let clipped: String = name.chars().take(CHANNEL_NAME_CLIP).collect();
-    format!("{clipped}…")
+    let (end, _) = name
+        .char_indices()
+        .nth(CHANNEL_NAME_CLIP)
+        .expect("name exceeds the scalar limit");
+    let mut clipped = String::with_capacity(end + '…'.len_utf8());
+    clipped.push_str(&name[..end]);
+    clipped.push('…');
+    clipped
 }
 
 #[cfg(test)]
