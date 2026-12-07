@@ -333,11 +333,11 @@ impl CompiledList {
                 continue;
             };
             if entry.kind == "sample" {
+                let normalized = crate::normalize::normalize_lenient(&entry.value);
                 out.raw.insert(entry.value.clone());
-                out.normalized
-                    .insert(crate::normalize::normalize_lenient(&entry.value));
                 out.compact
-                    .insert(crate::normalize::normalize_compact(&entry.value));
+                    .insert(crate::normalize::compact_normalized(&normalized));
+                out.normalized.insert(normalized);
             } else if let Ok(pattern) = UrlPattern::parse(&entry.value) {
                 out.urls.push(pattern);
             }
@@ -480,6 +480,19 @@ mod tests {
             assert!(!compiled.matches(""));
         }
     }
+
+    #[test]
+    fn cached_compact_sample_reserves_from_the_normalized_text() {
+        let sample = format!("a{}b c", "\u{0301}".repeat(128));
+        let compiled = list("sample", &sample);
+        let compact = compiled.compact.get("abc").unwrap();
+        assert_eq!(
+            compact.capacity(),
+            crate::normalize::compact_normalized("ab c").capacity()
+        );
+        assert!(compiled.matches("ABC"));
+    }
+
     #[test]
     fn known_spam_urls_have_host_boundaries_and_case_sensitive_paths() {
         let compiled = list("url", "https://TinyURL.com/*");
