@@ -17418,6 +17418,40 @@ test('fleet deletions never report completion or success for servers that did no
   assert.doesNotMatch(h.toast().textContent, /Request recorded/);
 });
 
+test('fleet deletion participation follows the earliest request time and preserves unknown server status', async () => {
+  const requestId = 'c'.repeat(32);
+  const complete = (created_at_ms) => ({
+    request_id: requestId, state: 'complete', subject_id: null, created_at_ms, completed_at_ms: 30, result: {},
+  });
+  let hosted = [];
+  let unavailable = [];
+  const h = ownerHarness(async (url) => url.endsWith('/api/owner/deletions') ? response({
+    requests: [{ request_id: requestId, guilds: [
+      { guild_id: '10', request: complete(20) }, { guild_id: '11', request: complete(10) },
+    ] }],
+    hosted_guilds: [{ guild_id: '10', joined_at_ms: 1 }, { guild_id: '11', joined_at_ms: 2 }, ...hosted],
+    unavailable_guilds: unavailable,
+  }) : new Promise(() => {}));
+  h.app.navigate('owner-deletions');
+  await settle();
+  for (const [joined, participates] of [[9, true], [10, true], [11, false], [null, true]]) {
+    for (const status of ['readable', 'unreadable', 'absent from roster']) {
+      hosted = status === 'absent from roster' ? [] : ['42', '33'].map(guild_id => ({ guild_id, joined_at_ms: joined }));
+      unavailable = status === 'readable' ? [] : ['42', '33'];
+      const refresh = [...h.document.querySelectorAll('#content button')].find(n => n.textContent === 'Refresh');
+      await fire(refresh, 'click');
+      const content = h.nodes.get('#content').textContent;
+      const missing = participates && status === 'readable';
+      const unknown = status === 'absent from roster' || (participates && status === 'unreadable');
+      const context = JSON.stringify({ joined, status });
+      assert.equal(content.includes('Not recorded in'), missing, context);
+      if (missing) assert.ok(content.includes('Not recorded in 2 servers: 42, 33.'), context);
+      assert.equal(content.includes('Some servers could not be read; their status is unknown.'), unknown, context);
+      assert.equal(content.includes('Result for the requester'), !missing && !unknown, context);
+    }
+  }
+});
+
 test('a partly finished fleet request confirms only previewed servers and keeps each stop reason', async () => {
   const id = 'd'.repeat(32);
   const row = (state, extra = {}) => ({ request_id: id, state, subject_id: state === 'complete' ? null : '4242', created_at_ms: 10, result: {}, ...extra });

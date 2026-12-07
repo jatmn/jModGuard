@@ -15064,8 +15064,8 @@ function TabOwnerDeletions() {
       h(ActionButton, { size: "sm", onClick: result.refresh }, "Refresh"),
     ),
     h(DeletionIntro, { retention: result.data?.retention, operator: true }),
-    (result.data?.unavailable_guilds || []).length > 0 &&
-      h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${result.data.unavailable_guilds.join(", ")}`),
+    unavailable.length > 0 &&
+      h("p", { className: "err", role: "alert" }, `Some servers could not be read: ${unavailable.join(", ")}`),
     h(
       SentinelCard,
       { component: "section" },
@@ -15109,15 +15109,15 @@ function TabOwnerDeletions() {
           // first recorded; the API records it again only there. So join time
           // decides participation even for a server that cannot be read.
           const recordedAt = Math.min(...rows.map((row) => row.created_at_ms));
-          const joinedBefore = (guildId) => {
-            const joined = hosted.find((guild) => guild.guild_id === guildId)?.joined_at_ms;
-            return !Number.isFinite(joined) || joined <= recordedAt;
-          };
-          const missing = hosted
-            .filter((guild) => !present.has(guild.guild_id) && !unavailable.includes(guild.guild_id) && joinedBefore(guild.guild_id))
-            .map((guild) => guild.guild_id);
-          const unreadable = unavailable.filter(joinedBefore);
-          const incomplete = missing.length > 0 || unreadable.length > 0;
+          const missing = [];
+          // Unreadable IDs stay unknown unless the roster proves they joined later.
+          const unreadable = new Set(unavailable);
+          for (const { guild_id, joined_at_ms } of hosted) {
+            const takesPart = !Number.isFinite(joined_at_ms) || joined_at_ms <= recordedAt;
+            if (!takesPart) unreadable.delete(guild_id);
+            else if (!present.has(guild_id) && !unreadable.has(guild_id)) missing.push(guild_id);
+          }
+          const incomplete = missing.length > 0 || unreadable.size > 0;
           // The servers a request missed can join it while the API reports
           // recovery open, decided by the server clock; the PUT stays the final
           // authority if the window closes after the list loads.
@@ -15170,7 +15170,7 @@ function TabOwnerDeletions() {
                   toast("Request recorded in the missing servers", "success");
                 },
               }, "Record in the missing servers"),
-              unreadable.length > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
+              unreadable.size > 0 && h("p", { className: "err" }, "Some servers could not be read; their status is unknown.")),
             h(Table.Td, null,
               stale && lead.state === "verified" && h("p", { className: "muted" }, "Another server is ready since the preview. Preview again before confirming."),
               h(DeletionRequestControls, {
