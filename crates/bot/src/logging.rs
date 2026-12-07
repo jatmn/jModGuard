@@ -2870,34 +2870,32 @@ fn fallback_bulk_parts(
     transcript: &BulkTranscript,
 ) -> Vec<String> {
     let mut parts = vec![String::new()];
+    let mut used = 0usize;
     let mut shown = 0usize;
     let mut clipped = 0usize;
     for entry in &transcript.entries {
         let entry = &entry.text;
         let slot = parts.len() - 1;
         let limit = if slot == 0 { 1100 } else { 1700 };
-        if !parts[slot].is_empty()
-            && parts[slot].encode_utf16().count() + entry.encode_utf16().count() > limit
-        {
+        let entry_units = entry.encode_utf16().count();
+        if used > 0 && used + entry_units > limit {
             if parts.len() == 3 {
                 break;
             }
             parts.push(String::new());
+            used = 0;
         }
         let slot = parts.len() - 1;
-        let available = (if slot == 0 { 1100usize } else { 1700usize })
-            .saturating_sub(parts[slot].encode_utf16().count());
-        let (prefix, rest) = take_utf16_prefix(
-            entry,
-            if entry.encode_utf16().count() <= available {
-                available
-            } else {
-                available.saturating_sub(24)
-            },
-        );
-        parts[slot].push_str(prefix);
-        if !rest.is_empty() {
-            parts[slot].push_str(" [entry clipped]\n");
+        let available = (if slot == 0 { 1100usize } else { 1700usize }).saturating_sub(used);
+        if entry_units <= available {
+            parts[slot].push_str(entry);
+            used += entry_units;
+        } else {
+            let (prefix, _) = take_utf16_prefix(entry, available.saturating_sub(24));
+            const MARKER: &str = " [entry clipped]\n";
+            parts[slot].push_str(prefix);
+            parts[slot].push_str(MARKER);
+            used += prefix.encode_utf16().count() + MARKER.len();
             clipped += 1;
         }
         shown += 1;
