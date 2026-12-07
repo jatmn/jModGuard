@@ -15,16 +15,58 @@ fail() {
 # Comments between `.chars()` and `.take(` are still the call. Doc text is not.
 scalar_clip_hits() {
   awk '
-    function strip_code(line,    i, n, c, out, two) {
+    function char_len(s, i,    n, c, j, q) {
+      q = sprintf("%c", 39)
+      n = length(s)
+      if (substr(s, i, 1) != q || i >= n) return 0
+      c = substr(s, i + 1, 1)
+      if (c == "" || c == q) return 0
+      if (c != "\\") return substr(s, i + 2, 1) == q ? 3 : 0
+      c = substr(s, i + 2, 1)
+      if (c == "u") {
+        if (substr(s, i + 3, 1) != "{") return 0
+        j = i + 4
+        if (substr(s, j, 1) !~ /[0-9a-fA-F]/) return 0
+        while (j <= n && substr(s, j, 1) ~ /[0-9a-fA-F]/) j++
+        if (substr(s, j, 1) != "}" || substr(s, j + 1, 1) != q) return 0
+        return j + 2 - i
+      }
+      if (c == "x") {
+        if (substr(s, i + 3, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/ && substr(s, i + 5, 1) == q) return 6
+        return 0
+      }
+      return substr(s, i + 3, 1) == q ? 4 : 0
+    }
+    function opening_raw_hashes(s, q,    k, hashes) {
+      k = q - 1
+      hashes = 0
+      while (k >= 1 && substr(s, k, 1) == "#") { hashes++; k-- }
+      if (k < 1 || substr(s, k, 1) != "r") return -1
+      k--
+      if (k >= 1 && (substr(s, k, 1) == "b" || substr(s, k, 1) == "c")) k--
+      if (k >= 1 && substr(s, k, 1) ~ /[[:alnum:]_]/) return -1
+      return hashes
+    }
+    function raw_close_len(s, i,    h) {
+      if (substr(s, i, 1) != "\"") return 0
+      for (h = 1; h <= raw_need; h++) if (substr(s, i + h, 1) != "#") return 0
+      return 1 + raw_need
+    }
+    function strip_code(line,    i, n, c, out, clen, hashes) {
       n = length(line)
       out = ""
       i = 1
       while (i <= n) {
-        if (in_block) {
-          if (substr(line, i, 2) == "*/") {
-            in_block = 0
-            i += 2
-          } else i++
+        if (in_raw) {
+          clen = raw_close_len(line, i)
+          if (clen) { in_raw = 0; i += clen; continue }
+          i++
+          continue
+        }
+        if (block_depth > 0) {
+          if (substr(line, i, 2) == "/*") { block_depth++; i += 2; continue }
+          if (substr(line, i, 2) == "*/") { block_depth--; i += 2; continue }
+          i++
           continue
         }
         if (in_string) {
@@ -34,17 +76,24 @@ scalar_clip_hits() {
           i++
           continue
         }
-        two = substr(line, i, 2)
-        if (two == "//") break
-        if (two == "/*") { in_block = 1; i += 2; continue }
+        if (substr(line, i, 2) == "//") break
+        if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
+        clen = char_len(line, i)
+        if (clen) { i += clen; continue }
         c = substr(line, i, 1)
-        if (c == "\"") { in_string = 1; i++; continue }
+        if (c == "\"") {
+          hashes = opening_raw_hashes(line, i)
+          if (hashes >= 0) { in_raw = 1; raw_need = hashes; i++; continue }
+          in_string = 1
+          i++
+          continue
+        }
         out = out c
         i++
       }
       return out
     }
-    FNR == 1 { pending = 0; in_block = 0; in_string = 0 }
+    FNR == 1 { pending = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
@@ -90,13 +139,22 @@ fn blocked(label: &str) -> String {
 fn documented() {}
 #[doc = "label.chars().take(limit)"]
 fn documented_attr() {}
+fn after_quote(text: &str) -> String {
+    let trimmed = text.trim_matches('"');
+    trimmed.chars().take(3).collect()
+}
+#[doc = r#"Avoid writing "text.chars().take(3)" here."#]
+fn raw_doc() {}
+/** outer /* text.chars().take(3) */ still doc */
+fn nested_doc() {}
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
 # 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
-# The doc lines after them must not be reported.
+# 27 is the call after a character quote. Doc text, raw docs, and nested
+# block comments must not be reported.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19" ]; then
+if [ "$scalar_lines" != "2,5,15,19,27" ]; then
   printf '%s\n' "$scalar_past" >&2
   fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
 fi
