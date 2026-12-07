@@ -15,8 +15,9 @@ fail() {
 # Comments between `.chars()` and `.take(` are still the call. Doc text is not.
 scalar_clip_hits() {
   awk '
+    BEGIN { apos = sprintf("%c", 39) }
     function char_len(s, i,    n, c, j, q) {
-      q = sprintf("%c", 39)
+      q = apos
       n = length(s)
       if (substr(s, i, 1) != q || i >= n) return 0
       c = substr(s, i + 1, 1)
@@ -78,8 +79,10 @@ scalar_clip_hits() {
         }
         if (substr(line, i, 2) == "//") break
         if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
-        clen = char_len(line, i)
-        if (clen) { i += clen; continue }
+        if (substr(line, i, 1) == apos) {
+          clen = char_len(line, i)
+          if (clen) { i += clen; continue }
+        }
         c = substr(line, i, 1)
         if (c == "\"") {
           hashes = opening_raw_hashes(line, i)
@@ -145,14 +148,14 @@ fn after_quote(text: &str) -> String {
 }
 #[doc = r#"Avoid writing "text.chars().take(3)" here."#]
 fn raw_doc() {}
-/** outer /* text.chars().take(3) */ still doc */
+/** outer /* inner */ text.chars().take(3) still doc */
 fn nested_doc() {}
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
 # 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
-# 27 is the call after a character quote. Doc text, raw docs, and nested
-# block comments must not be reported.
+# 27 is the call after a character quote. Doc text, raw docs, and the call
+# after an inner */ inside an outer block comment must not be reported.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
 if [ "$scalar_lines" != "2,5,15,19,27" ]; then
   printf '%s\n' "$scalar_past" >&2
