@@ -28,20 +28,7 @@ argument_budget_hits() {
       if (word == "allow") after_allow = 1
       word = ""
     }
-    function take(c,    two) {
-      if (in_block) {
-        if (c == "*" && rest ~ /^\//) { in_block = 0; skip = 1 }
-        return
-      }
-      if (in_string) {
-        if (c == "\\") { skip = 1; return }
-        if (c == "\"") in_string = 0
-        return
-      }
-      two = c rest
-      if (substr(two, 1, 2) == "//") { stop = 1; return }
-      if (substr(two, 1, 2) == "/*") { in_block = 1; skip = 1; return }
-      if (c == "\"") { in_string = 1; return }
+    function feed(c) {
       if (after_allow) {
         if (c ~ /[[:space:]]/) return
         after_allow = 0
@@ -73,22 +60,85 @@ argument_budget_hits() {
         start_line = FNR
       }
     }
+    function char_len(s, i,    n, c, j, q) {
+      q = sprintf("%c", 39)
+      n = length(s)
+      if (substr(s, i, 1) != q || i >= n) return 0
+      c = substr(s, i + 1, 1)
+      if (c == "" || c == q) return 0
+      if (c != "\\") return substr(s, i + 2, 1) == q ? 3 : 0
+      c = substr(s, i + 2, 1)
+      if (c == "u") {
+        if (substr(s, i + 3, 1) != "{") return 0
+        j = i + 4
+        if (substr(s, j, 1) !~ /[0-9a-fA-F]/) return 0
+        while (j <= n && substr(s, j, 1) ~ /[0-9a-fA-F]/) j++
+        if (substr(s, j, 1) != "}" || substr(s, j + 1, 1) != q) return 0
+        return j + 2 - i
+      }
+      if (c == "x") {
+        if (substr(s, i + 3, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/ && substr(s, i + 5, 1) == q) return 6
+        return 0
+      }
+      return substr(s, i + 3, 1) == q ? 4 : 0
+    }
+    function opening_raw_hashes(s, q,    k, hashes) {
+      k = q - 1
+      hashes = 0
+      while (k >= 1 && substr(s, k, 1) == "#") { hashes++; k-- }
+      if (k < 1 || substr(s, k, 1) != "r") return -1
+      k--
+      if (k >= 1 && (substr(s, k, 1) == "b" || substr(s, k, 1) == "c")) k--
+      if (k >= 1 && substr(s, k, 1) ~ /[[:alnum:]_]/) return -1
+      return hashes
+    }
+    function raw_close_len(s, i,    h) {
+      if (substr(s, i, 1) != "\"") return 0
+      for (h = 1; h <= raw_need; h++) if (substr(s, i + h, 1) != "#") return 0
+      return 1 + raw_need
+    }
     FNR == 1 {
-      in_block = 0; in_string = 0; capturing = 0; after_allow = 0
-      depth = 0; body = ""; word = ""
+      block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0
+      capturing = 0; after_allow = 0; depth = 0; body = ""; word = ""
     }
     {
-      n = length($0)
-      rest = (n > 1) ? substr($0, 2) : ""
-      for (i = 1; i <= n; i++) {
-        skip = 0
-        stop = 0
-        take(substr($0, i, 1))
-        if (stop) break
-        if (skip) { i++; rest = substr($0, i + 2); continue }
-        rest = (i < n) ? substr($0, i + 2) : ""
+      line = $0
+      n = length(line)
+      i = 1
+      while (i <= n) {
+        if (in_raw) {
+          clen = raw_close_len(line, i)
+          if (clen) { in_raw = 0; i += clen; continue }
+          i++
+          continue
+        }
+        if (block_depth > 0) {
+          if (substr(line, i, 2) == "/*") { block_depth++; i += 2; continue }
+          if (substr(line, i, 2) == "*/") { block_depth--; i += 2; continue }
+          i++
+          continue
+        }
+        if (in_string) {
+          if (substr(line, i, 1) == "\\") { i += 2; continue }
+          if (substr(line, i, 1) == "\"") { in_string = 0; i++; continue }
+          i++
+          continue
+        }
+        if (substr(line, i, 2) == "//") break
+        if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
+        clen = char_len(line, i)
+        if (clen) { i += clen; continue }
+        if (substr(line, i, 1) == "\"") {
+          hashes = opening_raw_hashes(line, i)
+          if (hashes >= 0) { in_raw = 1; raw_need = hashes; i++; continue }
+          in_string = 1
+          i++
+          continue
+        }
+        feed(substr(line, i, 1))
+        i++
       }
-      if (!in_string && !in_block && !capturing) end_word()
+      if (!in_string && !in_raw && block_depth == 0 && !capturing) end_word()
     }
     END { exit bad ? 1 : 0 }
   ' "$@"
@@ -119,13 +169,24 @@ fn documented() {}
 fn other_lint() {}
 #[allow(clippy::too_many_arguments)] // Private bounded admission tuple, no external API.
 fn commented() {}
+const QUOTE: char = '"';
+#[allow(clippy::too_many_arguments)]
+fn after_char_quote() {}
+const SAMPLE: &str = r#"#[allow(clippy::too_many_arguments)]"#;
+fn raw_string_is_not_an_attribute() {}
+const NESTED: &str = r##"say "#[allow(clippy::too_many_arguments)]" please"##;
+#[allow(clippy::too_many_arguments)]
+fn after_raw() {}
+/* outer /* #[allow(clippy::too_many_arguments)] */ still a comment */
+#[allow(clippy::too_many_arguments)]
+fn after_nested_comment() {}
 EOF
 argument_past="$(argument_budget_hits "$argument_fixture" || true)"
 rm -f "$argument_fixture"
 argument_lines="$(printf '%s\n' "$argument_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$argument_lines" != "1,3,5,7,9,22" ]; then
+if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33" ]; then
   printf '%s\n' "$argument_past" >&2
-  fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, and a split attribute (lines: ${argument_lines:-none})"
+  fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, a split attribute, and an allow after a character quote (lines: ${argument_lines:-none})"
 fi
 argument_tree=()
 while IFS= read -r path; do
