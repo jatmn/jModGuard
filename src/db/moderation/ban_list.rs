@@ -133,8 +133,9 @@ pub async fn page_enrolled_bans(
     enrollment: GuildEnrollment,
     request: BanListRequest,
 ) -> Result<BanListPage> {
+    let remote = db.is_remote();
     enrolled_moderation_read(db, enrollment, move |tx, guild| {
-        list_page(tx, guild, request)
+        list_page(tx, guild, &request, remote)
     })
     .await
 }
@@ -190,7 +191,8 @@ fn list_moderators(
 fn list_page(
     conn: &crate::db_compat::Transaction,
     guild: i64,
-    request: BanListRequest,
+    request: &BanListRequest,
+    remote: bool,
 ) -> Result<BanListPage> {
     let after = request
         .after
@@ -199,15 +201,8 @@ fn list_page(
         .transpose()?;
     let (predicate, values) = filters_sql(guild, &request.filters);
     let limit = request.limit.clamp(1, i64::from(DASHBOARD_LIST_PAGE_LIMIT)) as usize;
-    let fetch = |sample_dates, cursor| -> Result<_> {
-        let (sql, params) = page_sql(
-            conn,
-            &request,
-            &predicate,
-            values.clone(),
-            cursor,
-            sample_dates,
-        )?;
+    let fetch = |plan, cursor| -> Result<_> {
+        let (sql, params) = page_sql(conn, request, &predicate, values.clone(), cursor, plan)?;
         let mut seen = 0;
         let mut boundary = None;
         let mut rows = conn
@@ -235,15 +230,16 @@ fn list_page(
         rows.truncate(limit);
         Ok((rows, next))
     };
-    // Exhausting the date range before the lookahead means these are all
-    // remaining matches. Small windows can then be sorted in memory.
-    let sample_dates = matches!(request.filters.subject, Some(BanListSubject::Id(_)))
+    let dated_id = matches!(request.filters.subject, Some(BanListSubject::Id(_)))
         && request.sort == BanListSort::Id
         && (request.filters.from_ms.is_some() || request.filters.until_ms.is_some());
-    let (rows, next) = if sample_dates {
-        let (mut rows, next) = fetch(true, after.clone())?;
+    let (rows, next) = if dated_id && remote {
+        fetch(PagePlan::RemoteDatedId, after)?
+    } else if dated_id {
+        // A local sample that exhausts the date range contains every remaining match.
+        let (mut rows, next) = fetch(PagePlan::DateSample, after.clone())?;
         if next.is_some() {
-            fetch(false, after)?
+            fetch(PagePlan::Ordered, after)?
         } else {
             rows.sort_unstable_by_key(|r| r.id);
             if request.descending {
@@ -252,7 +248,7 @@ fn list_page(
             (rows, None)
         }
     } else {
-        fetch(false, after)?
+        fetch(PagePlan::Ordered, after)?
     };
     let total = if request.skip_metadata {
         None
@@ -358,13 +354,20 @@ fn dated_id_index(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PagePlan {
+    Ordered,
+    DateSample,
+    RemoteDatedId,
+}
+
 fn page_sql(
     conn: &impl SqlExecutor,
     request: &BanListRequest,
     predicate: &str,
     mut values: Vec<Value>,
     after: Option<(Value, i64)>,
-    sample_dates: bool,
+    plan: PagePlan,
 ) -> Result<(String, Vec<Value>)> {
     let (key, sort_index) = request.sort.order();
     let (dir, seek) = if request.descending {
@@ -390,7 +393,7 @@ fn page_sql(
     let date_range = request.filters.from_ms.is_some() || request.filters.until_ms.is_some();
     let index = match request.filters.subject {
         Some(BanListSubject::Id(_))
-            if date_range && request.sort == BanListSort::Id && !sample_dates =>
+            if date_range && request.sort == BanListSort::Id && plan == PagePlan::Ordered =>
         {
             dated_id_index(conn, request, predicate, &values, &cursor, dir)?
         }
@@ -405,7 +408,27 @@ fn page_sql(
     ));
     let n = values.len();
     let source = format!("bans INDEXED BY {index} WHERE {predicate}{cursor}");
-    let (source, order) = if sample_dates {
+    let (source, order) = if plan == PagePlan::RemoteDatedId {
+        // Hrana describes and executes each statement over HTTP. Keep the
+        // bounded ID probe and any date-index fallback on the server.
+        // Matches in this prefix are exactly the first matches in ID order.
+        let source = format!(
+            "bans WHERE id IN (
+                WITH prefix AS MATERIALIZED (
+                    SELECT CASE WHEN {predicate} THEN id END AS matched_id
+                    FROM bans INDEXED BY idx_bans_guild
+                    WHERE guild_id=?1 AND user_id=?2{cursor} ORDER BY id {dir} LIMIT ?{n}
+                ), tail AS (
+                    SELECT id FROM {source} ORDER BY id {dir}
+                    LIMIT (?{n} - (SELECT count(matched_id) FROM prefix))
+                    OFFSET (SELECT count(matched_id) FROM prefix)
+                )
+                SELECT matched_id FROM prefix WHERE matched_id IS NOT NULL
+                UNION ALL SELECT id FROM tail
+            )"
+        );
+        (source, format!(" ORDER BY id {dir}"))
+    } else if plan == PagePlan::DateSample {
         (source, String::new())
     } else if request.sort == BanListSort::Id && index == "idx_bans_subject_date" {
         // Sort only row IDs from the range. Load wide ban records after LIMIT.
@@ -453,7 +476,7 @@ mod tests {
         let page = list_page(
             &tx,
             10,
-            BanListRequest {
+            &BanListRequest {
                 filters: BanListFilters {
                     reason: Some("latest".into()),
                     ..Default::default()
@@ -464,6 +487,7 @@ mod tests {
                 limit: 50,
                 skip_metadata: false,
             },
+            false,
         )
         .unwrap();
         assert_eq!(page.total, Some(1));
@@ -501,7 +525,7 @@ mod tests {
             let page = list_page(
                 &tx,
                 size,
-                BanListRequest {
+                &BanListRequest {
                     filters: BanListFilters {
                         subject: Some(BanListSubject::Id(2)),
                         ..Default::default()
@@ -512,6 +536,7 @@ mod tests {
                     limit: 1,
                     skip_metadata: false,
                 },
+                false,
             )?;
             tx.finish_read()?;
             assert_eq!(page.total, Some(0));
@@ -561,8 +586,14 @@ mod tests {
                         Value::Text("reason".into())
                     };
                     for after in [None, Some((key, 5))] {
-                        let (sql, args) =
-                            page_sql(&conn, &request, &predicate, values.clone(), after, false)?;
+                        let (sql, args) = page_sql(
+                            &conn,
+                            &request,
+                            &predicate,
+                            values.clone(),
+                            after,
+                            PagePlan::Ordered,
+                        )?;
                         let plan = conn
                             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                             .query_map(params_from_iter(args), |row| Ok(row.get::<String>(3)?))?
@@ -590,7 +621,18 @@ mod tests {
 
     #[test]
     fn dated_id_pages_use_id_order_when_the_next_subject_rows_pass_all_filters() -> Result<()> {
-        let mut conn = crate::db::Connection::open(":memory:")?;
+        let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
+        let mut conn = {
+            let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
+            crate::db::Connection::open(":memory:")?
+        };
+        let statements = || {
+            probe
+                .primary_labels()
+                .iter()
+                .map(|label| probe.primary_statements(label))
+                .sum::<u64>()
+        };
         crate::db::migrate_conn(&mut conn)?;
         // Eight early rows share a date. Only the first of those has actor 7.
         conn.execute_batch_bounded(
@@ -613,6 +655,8 @@ mod tests {
             (false, None, Some(jan3), None, None, false, vec![9, 12]),
             (true, None, Some(jan3), None, None, false, vec![12, 9]),
             (false, None, None, Some(jan2), Some(7), false, vec![1]),
+            // The ID prefix contributes 2 and 3. The date range supplies lookahead 4.
+            (false, None, None, Some(jan2), Some(8), false, vec![2, 3, 4]),
         ] {
             let request = BanListRequest {
                 filters: BanListFilters {
@@ -633,24 +677,30 @@ mod tests {
             };
             let (predicate, args) = filters_sql(10, &request.filters);
             let cursor = after.map(|id| (Value::Integer(55), id));
-            let (sql, _) = page_sql(&conn, &request, &predicate, args, cursor, false)?;
+            let (sql, _) = page_sql(&conn, &request, &predicate, args, cursor, PagePlan::Ordered)?;
             let index = if ordered {
                 "idx_bans_guild"
             } else {
                 "idx_bans_subject_date"
             };
             assert!(sql.contains(&format!("INDEXED BY {index}")), "{sql}");
-            let tx = conn.transaction_primary_snapshot()?;
-            let page = list_page(&tx, 10, request)?;
-            tx.finish_read()?;
-            assert_eq!(
-                page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
-                expected[..expected.len().min(2)]
-            );
-            assert_eq!(
-                page.next.map(|anchor| anchor.id),
-                (expected.len() > 2).then(|| expected[1])
-            );
+            for remote in [false, true] {
+                let tx = conn.transaction_primary_snapshot()?;
+                let before = statements();
+                let page = list_page(&tx, 10, &request, remote)?;
+                if remote {
+                    assert_eq!(statements() - before, 1, "remote page selection");
+                }
+                tx.finish_read()?;
+                assert_eq!(
+                    page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                    expected[..expected.len().min(2)]
+                );
+                assert_eq!(
+                    page.next.map(|anchor| anchor.id),
+                    (expected.len() > 2).then(|| expected[1])
+                );
+            }
         }
         Ok(())
     }
@@ -684,16 +734,28 @@ mod tests {
                         limit: 50,
                         skip_metadata: false,
                     };
-                    let (sql, args) =
-                        page_sql(conn, &request, &predicate, values.clone(), None, false)?;
+                    let (sql, args) = page_sql(
+                        conn,
+                        &request,
+                        &predicate,
+                        values.clone(),
+                        None,
+                        PagePlan::Ordered,
+                    )?;
                     crate::db::tests::assert_index_plan(conn, &sql, params_from_iter(args), true);
                     let key = if sort.is_text() {
                         Value::Text("same".into())
                     } else {
                         Value::Integer(5)
                     };
-                    let (sql, args) =
-                        page_sql(conn, &request, &predicate, values, Some((key, 1)), false)?;
+                    let (sql, args) = page_sql(
+                        conn,
+                        &request,
+                        &predicate,
+                        values,
+                        Some((key, 1)),
+                        PagePlan::Ordered,
+                    )?;
                     crate::db::tests::assert_index_plan(conn, &sql, params_from_iter(args), true);
                 }
             }
