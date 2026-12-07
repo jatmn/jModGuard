@@ -37,7 +37,7 @@ function isStringExpr(node, lookup) {
     if (!node) return false;
     if (node.type === "Literal") return typeof node.value === "string";
     if (node.type === "TemplateLiteral") return true;
-    if (node.type === "Identifier") return isStringExpr(lookup(node.name), lookup);
+    if (node.type === "Identifier") return lookup(node.name) === true;
     if (node.type === "CallExpression") {
         if (node.callee.type === "Identifier" && node.callee.name === "String") return true;
         if (methodName(node.callee) === "toString") return true;
@@ -75,28 +75,98 @@ export default {
         schema: [],
     },
     create(context) {
-        const scopes = [new Map()];
+        const scopes = [{ kind: "program", names: new Map() }];
+        function push(kind) {
+            scopes.push({ kind, names: new Map() });
+        }
         function lookup(name) {
             for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].has(name)) return scopes[i].get(name);
+                if (scopes[i].names.has(name)) return scopes[i].names.get(name);
             }
             return undefined;
+        }
+        function functionScope() {
+            for (let i = scopes.length - 1; i >= 0; i--) {
+                if (scopes[i].kind === "function") return scopes[i];
+            }
+            return scopes[0];
+        }
+        function bind(name, isString, hoisted) {
+            const scope = hoisted ? functionScope() : scopes[scopes.length - 1];
+            scope.names.set(name, isString);
+        }
+        function write(name, isString) {
+            for (let i = scopes.length - 1; i >= 0; i--) {
+                if (scopes[i].names.has(name)) {
+                    scopes[i].names.set(name, isString);
+                    return;
+                }
+            }
+            scopes[scopes.length - 1].names.set(name, isString);
+        }
+        function bindPattern(pattern, isString, hoisted) {
+            if (!pattern) return;
+            if (pattern.type === "Identifier") bind(pattern.name, isString, hoisted);
+            else if (pattern.type === "AssignmentPattern") bindPattern(pattern.left, isStringExpr(pattern.right, lookup), hoisted);
+            else if (pattern.type === "RestElement") bindPattern(pattern.argument, false, hoisted);
+            else if (pattern.type === "ObjectPattern") {
+                for (const prop of pattern.properties) {
+                    bindPattern(prop.type === "RestElement" ? prop : prop.value, false, hoisted);
+                }
+            } else if (pattern.type === "ArrayPattern") {
+                for (const element of pattern.elements) bindPattern(element, false, hoisted);
+            }
+        }
+        function bindParam(param) {
+            if (!param) return;
+            if (param.type === "AssignmentPattern") bindPattern(param.left, isStringExpr(param.right, lookup), false);
+            else if (param.type === "RestElement") bindPattern(param.argument, false, false);
+            else bindPattern(param, false, false);
         }
         function isMessage(node) {
             return isStringExpr(node, lookup);
         }
         return {
-            "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression"() {
-                scopes.push(new Map());
+            "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression"(node) {
+                push("function");
+                if (node.id?.type === "Identifier") bind(node.id.name, false, false);
+                for (const param of node.params) bindParam(param);
             },
             "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression:exit"() {
                 scopes.pop();
             },
+            BlockStatement() {
+                push("block");
+            },
+            "BlockStatement:exit"() {
+                scopes.pop();
+            },
+            "ForStatement, ForInStatement, ForOfStatement"() {
+                push("block");
+            },
+            "ForStatement, ForInStatement, ForOfStatement:exit"() {
+                scopes.pop();
+            },
+            SwitchStatement() {
+                push("block");
+            },
+            "SwitchStatement:exit"() {
+                scopes.pop();
+            },
+            CatchClause(node) {
+                push("block");
+                bindParam(node.param);
+            },
+            "CatchClause:exit"() {
+                scopes.pop();
+            },
             VariableDeclarator(node) {
-                if (node.id.type === "Identifier") scopes[scopes.length - 1].set(node.id.name, node.init);
+                const hoisted = node.parent?.kind === "var";
+                if (node.id.type === "Identifier") bind(node.id.name, isStringExpr(node.init, lookup), hoisted);
+                else bindPattern(node.id, false, hoisted);
             },
             AssignmentExpression(node) {
-                if (node.left.type === "Identifier") scopes[scopes.length - 1].set(node.left.name, node.right);
+                if (node.left.type === "Identifier") write(node.left.name, isStringExpr(node.right, lookup));
             },
             CallExpression(node) {
                 const method = methodName(node.callee);

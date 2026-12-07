@@ -123,6 +123,45 @@ fi
 echo "PASS: ESLint rejects a numeric search of message text"
 
 if ! printf '%s\n' \
+    'function sawStatus(err) {' \
+    '  const values = [200, 401];' \
+    '  { const values = String(err.message); void values; }' \
+    '  return values.includes(401);' \
+    '}' \
+    'function sawCallback(lists) {' \
+    '  const values = String(lists);' \
+    '  void values;' \
+    '  return lists.some(values => values.includes(401));' \
+    '}' \
+    'function sawAlias(statuses) {' \
+    '  const cached = statuses;' \
+    '  statuses = cached;' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus; void sawCallback; void sawAlias;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-status-scopes.js
+then
+    echo "FAIL: ESLint rejected a scoped numeric status lookup" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps numeric status lookups across blocks, callbacks, and aliases"
+
+scope_string_status=0
+scope_string_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const values = [200, 401];' \
+    '  { const values = String(err.message); return values.includes(401); }' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-block-string.js 2>&1)" || scope_string_status=$?
+if [ "$scope_string_status" -ne 1 ] || ! printf '%s\n' "$scope_string_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a block-local message search (exit ${scope_string_status})" >&2
+    printf '%s\n' "$scope_string_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a block-local numeric message search"
+
+if ! printf '%s\n' \
     'function isUnauthenticated(err) {' \
     '  const msg = String(err && err.message);' \
     '  return err.status === 401 || err.code === "auth_lost" || msg === "session expired";' \
