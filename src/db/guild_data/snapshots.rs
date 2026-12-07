@@ -424,6 +424,9 @@ fn merged(
 
 const INSERT_SNAPSHOT: &str = "INSERT INTO guild_message_snapshots(guild_id,enrollment_id,channel_id,message_id,author_id,author_name,content,content_truncated,content_original_bytes,attachments,attachments_truncated,attachments_omitted,content_supplied,attachments_supplied,created_at_ms,first_observed_at_ms,last_observed_at_ms,edit_at_ms,expires_at_ms,generation,coverage_epoch,continuous,encoded_bytes,reservation_bytes)";
 
+// Both insert paths bind these columns positionally in insert_values order.
+const SNAPSHOT_PARAMS: &str = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
 fn insert_values(
     scope: &GuildDataScope,
     row: &MessageSnapshot,
@@ -474,12 +477,8 @@ fn insert(
 ) -> Result<()> {
     let reserve = growth_reserve(tx)?;
     let values = insert_values(scope, row, bytes, reserve)?;
-    let placeholders = (1..=values.len())
-        .map(|n| format!("?{n}"))
-        .collect::<Vec<_>>()
-        .join(",");
     tx.execute_bounded(
-        &format!("{INSERT_SNAPSHOT} VALUES({placeholders})"),
+        &format!("{INSERT_SNAPSHOT} VALUES {SNAPSHOT_PARAMS}"),
         params_from_iter(values),
         reserve,
     )?;
@@ -662,7 +661,7 @@ impl GuildDataStore {
             let now = write_clock()?;
             let reserve = growth_reserve(&tx)?;
             let mut values = Vec::new();
-            let mut placeholders = Vec::new();
+            let mut count = 0u64;
             let mut bytes_total = 0;
             let mut observed_at = 0;
             for (i, (observation, expires, bytes)) in batch.iter().enumerate() {
@@ -683,16 +682,14 @@ impl GuildDataStore {
                         continuous: true, content_supplied: false, attachments_supplied: false,
                     };
                     let row_values = insert_values(scope, &row, *bytes, reserve)?;
-                    let first = values.len()+1;
-                    placeholders.push(format!("({})", (first..first+row_values.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(",")));
+                    count += 1;
                     values.extend(row_values);
                     bytes_total += *bytes as u64;
                     observed_at = observed_at.max(observation.observed_at_ms);
                     SnapshotOutcome::Stored
                 };
             }
-            if placeholders.is_empty() { tx.finish_read()?; return Ok(Some(outcomes)); }
-            let count = placeholders.len() as u64;
+            if count == 0 { tx.finish_read()?; return Ok(Some(outcomes)); }
             // Aggregate worst-case reservations can exceed the global budget
             // even when individual rows fit (notably with 64 KiB pages).
             // Split before mutation; never turn batching into lost captures.
@@ -716,7 +713,7 @@ impl GuildDataStore {
                 return Ok(Some(outcomes));
             }
             tx.prepare_capture_write()?;
-            tx.execute_bounded(&format!("{INSERT_SNAPSHOT} VALUES {}", placeholders.join(",")), params_from_iter(values), reserve * count)?;
+            tx.execute_bounded(&format!("{INSERT_SNAPSHOT} VALUES {}", std::iter::repeat_n(SNAPSHOT_PARAMS, count as usize).collect::<Vec<_>>().join(",")), params_from_iter(values), reserve * count)?;
             tx.commit()?;
             Ok(Some(outcomes))
         }).await
