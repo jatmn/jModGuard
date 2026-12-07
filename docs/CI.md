@@ -312,8 +312,12 @@ merges a PR.
 
 Use a Conventional Commit title for PRs targeting `main`, such as
 `fix(api): keep member history available` or `test: cover writer recovery`.
-CI checks the title again after an edit. When squash merging, keep that format
-in the final commit subject. Release Please reads the commit on `main`.
+Title edits and base-branch changes rerun CI. Description edits leave the
+existing validation in place. GitHub uses the commit subject for a one-commit
+squash and the PR title for a multi-commit squash. For a one-commit PR,
+CI checks that the title and subject use the same type and breaking-change
+marker. Keep that format if you edit the squash subject because Release Please
+reads the commit on `main`.
 `feat`, `fix`, `perf`, and `revert` appear in stable release notes.
 Routine changes such as `test` or `ci` do not start a release on their own.
 

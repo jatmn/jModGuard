@@ -19,9 +19,10 @@ on:
 permissions:
   contents: read
 
-# PRs cancel obsolete work. Trusted callers own their publication queue.
+# PR validation cancels obsolete work. Description edits and trusted callers
+# use their run ID so they cannot cancel validation for a PR.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.title != null || github.event.changes.base != null) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -40,6 +41,8 @@ env:
 jobs:
   plan:
     if: >-
+      (github.event_name != 'pull_request' || github.event.action != 'edited' ||
+       github.event.changes.title != null || github.event.changes.base != null) &&
       (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
       github.repository == 'jatmn/jModGuard' &&
       (github.event_name != 'workflow_dispatch' ||
@@ -50,21 +53,35 @@ jobs:
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
     steps:
-      - name: Check pull request title
-        if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          title_pattern='^(feat|fix|perf|revert|build|chore|ci|docs|refactor|style|test)(\([[:alnum:]_./,@+-]+\))?!?: [^[:space:]]'
-          if ! [[ "$PR_TITLE" =~ $title_pattern ]]; then
-            echo '::error::Use a Conventional Commit title, such as fix(api): handle expired sessions or test: cover writer recovery.'
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Check pull request title
+        if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          subject_pattern='^(feat|fix|perf|revert|build|chore|ci|docs|refactor|style|test)(\([[:alnum:]_./,@+-]+\))?(!)?: [^[:space:]]'
+          if ! [[ "$PR_TITLE" =~ $subject_pattern ]]; then
+            echo '::error::Use a Conventional Commit title, such as fix(api): handle expired sessions or test: cover writer recovery.'
+            exit 1
+          fi
+          title_type="${BASH_REMATCH[1]}"
+          title_breaking="${BASH_REMATCH[3]}"
+          # GitHub defaults to the commit subject for a one-commit squash.
+          commit_count="$(git rev-list --count --max-count=2 "$PR_BASE..$PR_HEAD")"
+          if [ "$commit_count" -eq 1 ]; then
+            subject="$(git show -s --format=%s "$PR_HEAD")"
+            if ! [[ "$subject" =~ $subject_pattern && "${BASH_REMATCH[1]}" == "$title_type" &&
+                    "${BASH_REMATCH[3]}" == "$title_breaking" ]]; then
+              echo '::error::For a one-commit PR, use the same Conventional Commit type and breaking-change marker in the commit subject and PR title.'
+              exit 1
+            fi
+          fi
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
@@ -208,9 +225,13 @@ jobs:
           fi
 
   ci:
-    name: CI passed
+    # A skipped metadata-only job must never satisfy the required CI check.
+    name: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.title == null && github.event.changes.base == null && 'CI metadata' || 'CI passed' }}
     needs: [plan, checks]
-    if: always() && (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true')
+    if: >-
+      always() && (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      (github.event_name != 'pull_request' || github.event.action != 'edited' ||
+       github.event.changes.title != null || github.event.changes.base != null)
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

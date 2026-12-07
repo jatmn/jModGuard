@@ -29,7 +29,7 @@ assert.match(jobs.get("checks"), /matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\
 assert.match(jobs.get("checks"), /bash scripts\/ci-preflight\.sh "\$\{args\[@\]\}"/);
 assert.match(jobs.get("checks"), /bash scripts\/ci-remote-database\.sh/);
 assert.match(jobs.get("ci"), /needs: \[plan, checks\]/);
-assert.match(jobs.get("ci"), /if: .*always\(\)/);
+assert.match(jobs.get("ci"), /^    if: (?:>-\n      )?always\(\)/m);
 assert.match(jobs.get("ci"), /test "\$PLAN_RESULT" = success && test "\$CHECK_RESULT" = success/);
 // Release Please, source pinning and the staging builds run beside Validate;
 // only publish-promote (signing and tag moves) waits for every check.
@@ -164,27 +164,26 @@ function condition(job, context) {
 const titleStep = jobs.get("plan").match(/^      - name: Check pull request title\n([\s\S]*?)(?=^      - )/m)?.[1];
 assert.ok(titleStep);
 const titleGuard = titleStep.match(/^        if: (.+)$/m)?.[1];
-const titleBinding = titleStep.match(/^          PR_TITLE: \$\{\{ (.+) \}\}$/m)?.[1];
-assert.ok(titleGuard && titleBinding);
+assert.ok(titleGuard);
 const checkTitle = stepScript(jobs.get("plan"), "Check pull request title");
-for (const [title, expected] of [
-  ["Speed up server ranking and search on the Your servers dashboard", 1],
-  ["samwise: bound snapshot capture checkout by its write deadline", 1],
-  ["fix:   ", 1],
-  ["perf(bot,api): reduce memory usage", 0],
-  ["feat(api)!: remove an outdated option", 0],
-  ["test: synchronize writer recovery tests", 0],
-  ["build(deps): bump rcgen", 0],
-  ["chore(main): release 0.2.6", 0],
+const concurrencyGroup = workflow.match(/^  group: ci-\$\{\{ (.+) \}\}$/m)?.[1];
+assert.ok(concurrencyGroup);
+for (const [action, changes, validates] of [
+  ["opened", undefined, true],
+  ["synchronize", undefined, true],
+  ["reopened", undefined, true],
+  ["edited", { title: { from: "Old title" } }, true],
+  ["edited", { base: { ref: { from: "staging" } } }, true],
+  ["edited", { body: { from: "Old description" } }, false],
 ]) {
   const context = {
-    github: { event_name: "pull_request", event: { pull_request: { title, base: { ref: "main" } } } },
+    github: { event_name: "pull_request", ref: "refs/pull/7/merge", run_id: "123",
+      repository: "jatmn/jModGuard", event: { action, changes, repository: { private: false } } },
   };
-  assert.equal(expression(titleGuard, context), true);
-  const result = spawnSync("bash", ["-c", checkTitle], {
-    encoding: "utf8", env: { ...process.env, PR_TITLE: expression(titleBinding, context) },
-  });
-  assert.equal(result.status, expected, title);
+  assert.equal(expression(concurrencyGroup, context), validates ? "refs/pull/7/merge" : "123");
+  assert.equal(condition(jobs.get("plan"), context), validates);
+  assert.equal(condition(jobs.get("ci"), context), validates);
+  assert.equal(binding(jobs.get("ci"), "name", context), validates ? "CI passed" : "CI metadata");
 }
 assert.equal(expression(titleGuard, {
   github: { event_name: "pull_request", event: { pull_request: { base: { ref: "maintenance" } } } },
@@ -670,6 +669,41 @@ try {
   fs.writeFileSync(path.join(repo, "CHANGELOG.md"), "sibling\n");
   git("add", "."); git("commit", "-qm", "sibling release");
   const sibling = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", base);
+  git("commit", "-q", "--allow-empty", "-m", "fix(db): preserve case history");
+  const fixHead = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", base);
+  git("commit", "-q", "--allow-empty", "-m", "feat(api)!: retire an outdated option");
+  const breakingHead = git("rev-parse", "HEAD");
+  for (const [title, prHead, expected] of [
+    ["Speed up server ranking and search on the Your servers dashboard", release, 1],
+    ["samwise: bound snapshot capture checkout by its write deadline", release, 1],
+    ["fix:   ", release, 1],
+    ["perf(bot,api): reduce memory usage", release, 0],
+    ["test: synchronize writer recovery tests", release, 0],
+    ["build(deps): bump rcgen", release, 0],
+    ["chore(main): release 0.2.6", release, 0],
+    ["fix: preserve case history after erasure", head, 1],
+    ["fix(api): preserve case history after erasure", fixHead, 0],
+    ["perf: preserve case history after erasure", fixHead, 1],
+    ["feat(api)!: remove an outdated option", breakingHead, 0],
+    ["feat(api): remove an outdated option", breakingHead, 1],
+  ]) {
+    const titleContext = {
+      github: { event_name: "pull_request", event: { pull_request: {
+        title, base: { ref: "main", sha: base }, head: { sha: prHead },
+      } } },
+    };
+    assert.equal(expression(titleGuard, titleContext), true);
+    const result = spawnSync("bash", ["-e", "-c", checkTitle], {
+      cwd: repo, encoding: "utf8", env: { ...process.env,
+        PR_TITLE: binding(jobs.get("plan"), "PR_TITLE", titleContext),
+        PR_BASE: binding(jobs.get("plan"), "PR_BASE", titleContext),
+        PR_HEAD: binding(jobs.get("plan"), "PR_HEAD", titleContext),
+      },
+    });
+    assert.equal(result.status, expected, title);
+  }
   const context = {
     github: { sha: head, event_name: "push", ref: "refs/heads/main", ref_type: "branch",
       repository: "jatmn/jModGuard", run_attempt: 1,
