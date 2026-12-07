@@ -308,7 +308,24 @@ serialize per component, and trusted workflow runs share a concurrency group.
 The pinned Release Please action uses `release-please-config.json` and
 `.release-please-manifest.json` on trusted main pushes, beside the checks. It opens/updates
 Stable release PRs and creates releases after the owner merges them. It never
-merges a PR. Enable GitHub Actions permission to create pull requests if using
+merges a PR.
+
+Use a Conventional Commit title for PRs targeting `main`, such as
+`fix(api): keep member history available` or `test: cover writer recovery`.
+Title edits and base-branch changes rerun CI. Wait for the new **CI passed**
+result before merging. A description edit keeps any active code run going.
+When CI can verify successful validation for the same PR head, base, and
+tested tree, it runs only the contracts lane and reports a fresh **CI passed**
+result. Without that evidence it runs the normal validation. With this
+repository's squash settings, GitHub uses the commit subject
+for a one-commit squash and the PR title for a multi-commit squash. For a
+one-commit PR, CI checks that the title and subject use the same type and
+breaking-change marker. Keep that format if you edit the squash subject because
+Release Please reads the commit on `main`.
+`feat`, `fix`, `perf`, and `revert` appear in stable release notes.
+Routine changes such as `test` or `ci` do not start a release on their own.
+
+Enable GitHub Actions permission to create pull requests if using
 the default token. PRs created with `GITHUB_TOKEN` do not automatically trigger
 new PR workflows: the owner must close/reopen the release PR to start CI before
 merging it. A release created by this action is published within the same trusted

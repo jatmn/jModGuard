@@ -126,6 +126,25 @@ switch (env.JSON_MODE) {
       .forEach(run => console.log(run.id));
     break;
   }
+  case "edit-runs": {
+    const runs = data?.workflow_runs;
+    if (!Array.isArray(runs)) fail("workflow run list is malformed");
+    const codeTitle = `Validate PR #${env.PR_NUMBER}: `;
+    const editTitle = `Check description edit for PR #${env.PR_NUMBER}`;
+    const candidates = runs.filter(run => Number.isSafeInteger(run?.id) && run.id > 0 &&
+      Number.isSafeInteger(run.run_number) && run.run_number < Number(env.GITHUB_RUN_NUMBER) &&
+      run.event === "pull_request" && run.path === ".github/workflows/ci.yml" &&
+      run.head_sha === env.HEAD && run.head_repository?.full_name === env.REPO &&
+      (run.display_title?.startsWith(codeTitle) ||
+        (run.display_title === editTitle && run.status === "completed")) &&
+      run.pull_requests?.some(pr => pr.number === Number(env.PR_NUMBER) &&
+        pr.head?.sha === env.HEAD && pr.base?.sha === env.BEFORE))
+      .sort((a, b) => b.run_number - a.run_number);
+    for (const run of candidates) {
+      console.log(run.id, run.display_title === editTitle ? "edit" : "code");
+    }
+    break;
+  }
   case "jobs": {
     const jobs = data?.jobs;
     if (!Array.isArray(jobs)) fail("job list is malformed");
@@ -152,6 +171,57 @@ JS
 repo="${GITHUB_REPOSITORY:-}"
 sha="${GITHUB_SHA:-}"
 before="${JMODGUARD_PUSH_BEFORE:-}"
+
+if [[ "${JMODGUARD_REUSE_PR_EDIT:-}" == 1 ]]; then
+  before="${JMODGUARD_PR_BASE:-}"
+  head="${JMODGUARD_PR_HEAD:-}"
+  [[ "${GITHUB_EVENT_NAME:-}" == pull_request && "${GITHUB_REF:-}" =~ ^refs/pull/([1-9][0-9]*)/merge$ ]] \
+    || fallback "not a pull request merge checkout"
+  number="${BASH_REMATCH[1]}"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$sha" =~ $hex && "$before" =~ $hex && "$head" =~ $hex ]] \
+    || fallback "invalid PR repository or revision"
+  tree="$(git rev-parse --verify "${sha}^{tree}")" || fallback "cannot read tested tree"
+  [[ "$(git rev-parse HEAD)" == "$sha" ]] || fallback "checkout is not the event merge commit"
+  runs="$(gh_get "repos/$repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=100")" \
+    || fallback "cannot list earlier CI runs"
+  candidates="$(JSON_MODE=edit-runs REPO="$repo" PR_NUMBER="$number" BEFORE="$before" HEAD="$head" node -e "$json_program" <<<"$runs")" \
+    || fallback "cannot identify earlier CI runs"
+  id=""
+  while read -r candidate kind; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$kind" == edit ]]; then
+      # Contracts-only edits never publish full-validation evidence.
+      artifacts="$(gh_get "repos/$repo/actions/runs/$candidate/artifacts?name=ci-validated-tree")" \
+        || fallback "cannot list evidence for CI run $candidate"
+      count="$(jq -er '.total_count | numbers' <<<"$artifacts")" \
+        || fallback "cannot read evidence count for CI run $candidate"
+      [[ "$count" != 0 ]] || continue
+    fi
+    id="$candidate"
+    break
+  done <<<"$candidates"
+  [[ -n "$id" ]] || fallback "no earlier full validation for this PR and base"
+  # An edit can arrive while the code run is executing. It stays in its own
+  # concurrency group and uses that run's result once it has settled.
+  deadline=$((SECONDS + 720))
+  while :; do
+    run="$(gh_get "repos/$repo/actions/runs/$id")" || fallback "cannot read CI run $id"
+    [[ "$(jq -r .status <<<"$run")" != completed ]] || break
+    (( SECONDS < deadline )) || fallback "CI run $id is still in progress"
+    sleep 15
+  done
+  [[ "$(jq -r .conclusion <<<"$run")" == success ]] || fallback "CI run $id did not pass"
+  jobs="$(gh_get "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100")" || fallback "cannot list CI jobs for run $id"
+  JSON_MODE='jobs' node -e "$json_program" <<<"$jobs" || fallback "CI passed did not succeed on run $id"
+  scratch="$(mktemp -d)"
+  gh run download "$id" --repo "$repo" --name ci-validated-tree --dir "$scratch" >&2 \
+    || fallback "CI run $id has no tested-tree evidence"
+  JSON_MODE=evidence JSON_FILE="$scratch/evidence.json" TREE="$tree" BEFORE="$before" HEAD="$head" node -e "$json_program" \
+    || fallback "CI run $id tested different inputs"
+  decide true "$id"
+  summary "reuse-pr-validation: reusing PR #$number CI run $id for tree $tree after a description edit"
+  exit 0
+fi
 
 [[ "${GITHUB_EVENT_NAME:-}" == push ]] || fallback "event ${GITHUB_EVENT_NAME:-unset} is not a push"
 [[ "${GITHUB_REF:-}" == refs/heads/main ]] || fallback "ref ${GITHUB_REF:-unset} is not refs/heads/main"

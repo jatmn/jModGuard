@@ -29,7 +29,7 @@ assert.match(jobs.get("checks"), /matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\
 assert.match(jobs.get("checks"), /bash scripts\/ci-preflight\.sh "\$\{args\[@\]\}"/);
 assert.match(jobs.get("checks"), /bash scripts\/ci-remote-database\.sh/);
 assert.match(jobs.get("ci"), /needs: \[plan, checks\]/);
-assert.match(jobs.get("ci"), /if: .*always\(\)/);
+assert.match(jobs.get("ci"), /^    if: (?:>-\n      )?always\(\)/m);
 assert.match(jobs.get("ci"), /test "\$PLAN_RESULT" = success && test "\$CHECK_RESULT" = success/);
 // Release Please, source pinning and the staging builds run beside Validate;
 // only publish-promote (signing and tag moves) waits for every check.
@@ -142,7 +142,7 @@ for (const name of ["plan", "ci"]) {
   assert.match(jobs.get(name), /!github\.event\.repository\.private \|\| vars\.JMODGUARD_ENABLE_PRIVATE_CI == 'true'/);
 }
 assert.match(workflow, /^  pull_request:/m);
-assert.match(workflow, /^    types: \[opened, synchronize, reopened\]$/m);
+assert.match(workflow, /^    types: \[opened, synchronize, reopened, edited\]$/m);
 assert.match(workflow, /^  workflow_call:/m);
 assert.doesNotMatch(workflow, /(?:contents|packages|pull-requests): write/);
 assert.match(workflow, /cancel-in-progress: \$\{\{ github.event_name == 'pull_request' \}\}/);
@@ -161,6 +161,40 @@ function condition(job, context) {
   assert.ok(match, "job must have an explicit guard");
   return Boolean(expression((match[1] || match[2]).trim(), context));
 }
+const titleStep = jobs.get("plan").match(/^      - name: Check pull request title\n([\s\S]*?)(?=^      - )/m)?.[1];
+assert.ok(titleStep);
+const titleGuard = titleStep.match(/^        if: (.+)$/m)?.[1];
+assert.ok(titleGuard);
+const checkTitle = stepScript(jobs.get("plan"), "Check pull request title");
+const concurrencyGroup = workflow.match(/^  group: ci-\$\{\{ (.+) \}\}$/m)?.[1];
+assert.ok(concurrencyGroup);
+const reuseGuard = jobs.get("plan").match(/^      - id: reuse\n        name: Verify earlier PR validation\n        if: (.+)$/m)?.[1];
+assert.ok(reuseGuard);
+assert.match(jobs.get("ci"), /^    name: CI passed$/m);
+for (const caller of [publishValidate[1], jobs.get("release-ci")]) {
+  assert.match(caller, /^    permissions:\n      contents: read\n      actions: read$/m);
+}
+for (const [action, changes, validates] of [
+  ["opened", undefined, true],
+  ["synchronize", undefined, true],
+  ["reopened", undefined, true],
+  ["edited", { title: { from: "Old title" } }, true],
+  ["edited", { base: { ref: { from: "staging" } } }, true],
+  ["edited", { body: { from: "Old description" } }, false],
+]) {
+  const context = {
+    github: { event_name: "pull_request", ref: "refs/pull/7/merge", run_id: "123",
+      repository: "jatmn/jModGuard", event: { action, changes, repository: { private: false } } },
+  };
+  assert.equal(expression(concurrencyGroup, context), validates ? "refs/pull/7/merge" : "123");
+  assert.equal(condition(jobs.get("plan"), context), true);
+  assert.equal(condition(jobs.get("ci"), context), true);
+  assert.equal(expression(reuseGuard, context), !validates);
+}
+assert.equal(expression(titleGuard, {
+  github: { event_name: "pull_request", event: { pull_request: { base: { ref: "maintenance" } } } },
+}), false);
+assert.equal(expression(titleGuard, { github: { event_name: "push", event: {} } }), false);
 const tagPush = {
   github: {
     repository: "jatmn/jModGuard", event_name: "push", ref: "refs/tags/v1", ref_type: "tag",
@@ -641,6 +675,44 @@ try {
   fs.writeFileSync(path.join(repo, "CHANGELOG.md"), "sibling\n");
   git("add", "."); git("commit", "-qm", "sibling release");
   const sibling = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", base);
+  git("commit", "-q", "--allow-empty", "-m", "fix(case history & db): preserve case history");
+  const fixHead = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", base);
+  git("commit", "-q", "--allow-empty", "-m", "feat(api)!: retire an outdated option");
+  const breakingHead = git("rev-parse", "HEAD");
+  for (const [title, prHead, expected] of [
+    ["Speed up server ranking and search on the Your servers dashboard", release, 1],
+    ["samwise: bound snapshot capture checkout by its write deadline", release, 1],
+    ["fix:   ", release, 1],
+    ["fix(nested(scope)): preserve history", release, 1],
+    ["fix(case\nhistory): preserve history", release, 1],
+    ["fix(case history & db): preserve history", release, 0],
+    ["perf(bot,api): reduce memory usage", release, 0],
+    ["test: synchronize writer recovery tests", release, 0],
+    ["build(deps): bump rcgen", release, 0],
+    ["chore(main): release 0.2.6", release, 0],
+    ["fix: preserve case history after erasure", head, 1],
+    ["fix(api): preserve case history after erasure", fixHead, 0],
+    ["perf: preserve case history after erasure", fixHead, 1],
+    ["feat(api)!: remove an outdated option", breakingHead, 0],
+    ["feat(api): remove an outdated option", breakingHead, 1],
+  ]) {
+    const titleContext = {
+      github: { event_name: "pull_request", event: { pull_request: {
+        title, base: { ref: "main", sha: base }, head: { sha: prHead },
+      } } },
+    };
+    assert.equal(expression(titleGuard, titleContext), true);
+    const result = spawnSync("bash", ["-e", "-c", checkTitle], {
+      cwd: repo, encoding: "utf8", env: { ...process.env,
+        PR_TITLE: binding(jobs.get("plan"), "PR_TITLE", titleContext),
+        PR_BASE: binding(jobs.get("plan"), "PR_BASE", titleContext),
+        PR_HEAD: binding(jobs.get("plan"), "PR_HEAD", titleContext),
+      },
+    });
+    assert.equal(result.status, expected, title);
+  }
   const context = {
     github: { sha: head, event_name: "push", ref: "refs/heads/main", ref_type: "branch",
       repository: "jatmn/jModGuard", run_attempt: 1,
@@ -669,7 +741,8 @@ try {
   const selectAt = planSteps.findIndex(step => step.startsWith("id: select"));
   assert.ok(selectAt >= 0 && selectAt < recordAt && recordAt < uploadAt, "evidence must follow selection, then upload");
   for (const step of [planSteps[recordAt], planSteps[uploadAt]]) {
-    assert.match(step, /^        if: github\.event_name == 'pull_request'$/m, "evidence is recorded only for PR runs");
+    assert.match(step, /^        if: github\.event_name == 'pull_request' && steps\.reuse\.outputs\.reused != 'true'$/m,
+      "only runs that perform the selected validation record evidence");
     assert.match(step, /^        continue-on-error: true$/m, "missing evidence must not fail PR CI");
   }
   const upload = planSteps[uploadAt];
@@ -708,6 +781,20 @@ try {
   });
   assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_BASE", prCtx), base);
   assert.equal(binding(planSteps[selectAt], "JMODGUARD_DIFF_HEAD", prCtx), head);
+  const editOutput = path.join(scratch, "edit-matrix");
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.copyFileSync(path.join(root, "scripts/select-checks.sh"), path.join(repo, "scripts/select-checks.sh"));
+  for (const reused of ["true", "false"]) {
+    fs.writeFileSync(editOutput, "");
+    runWorkflowStep(stepScript(planJob, "Select affected jobs"), { cwd: repo, env: {
+      ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_OUTPUT: editOutput,
+      GITHUB_STEP_SUMMARY: editOutput + "-summary", JMODGUARD_REQUIRE_DESCENDANT: "0",
+      JMODGUARD_DIFF_BASE: base, JMODGUARD_DIFF_HEAD: release, REUSED_PR_VALIDATION: reused,
+    } });
+    const lanes = JSON.parse(fs.readFileSync(editOutput, "utf8").trim().slice("matrix=".length)).include;
+    if (reused === "true") assert.deepEqual(lanes.map(({ lane, groups }) => [lane, groups]), [["quick", "contracts"]]);
+    else assert.ok(lanes.some(({ lane }) => lane === "rust-api"), "without proof, run the affected matrix");
+  }
 
   context.needs["release-ci"].result = "failure";
   context.needs["publish-build"] = { result: "success", outputs: {} };

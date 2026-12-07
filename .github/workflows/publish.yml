@@ -63,6 +63,9 @@ jobs:
   ci:
     name: Validate
     needs: reuse-pr-ci
+    permissions:
+      contents: read
+      actions: read
     if: >-
       !cancelled() &&
       (needs.reuse-pr-ci.result != 'success' || needs.reuse-pr-ci.outputs.reused != 'true') &&
@@ -155,6 +158,9 @@ jobs:
   release-ci:
     name: Validate release source
     needs: [reuse-pr-ci, ci, prepare-publication]
+    permissions:
+      contents: read
+      actions: read
     if: >-
       always() && needs.prepare-publication.result == 'success' &&
       (needs.ci.result == 'success' ||
