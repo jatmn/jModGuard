@@ -306,11 +306,13 @@ fn page_sql(
     after: Option<(Value, i64)>,
 ) -> (String, Vec<Value>) {
     let (key, sort_index) = request.sort.order();
-    // Sort one user's ban history instead of scanning the guild in display order.
-    let index = if matches!(request.filters.subject, Some(BanListSubject::Id(_))) {
-        "idx_bans_guild"
-    } else {
-        sort_index
+    let date_range = request.filters.from_ms.is_some() || request.filters.until_ms.is_some();
+    let index = match request.filters.subject {
+        Some(BanListSubject::Id(_)) if date_range || request.sort == BanListSort::Date => {
+            "idx_bans_subject_date"
+        }
+        Some(BanListSubject::Id(_)) => "idx_bans_guild",
+        _ => sort_index,
     };
     let (dir, seek) = if request.descending {
         ("DESC", "<")
@@ -444,32 +446,59 @@ mod tests {
     }
 
     #[test]
-    fn exact_ban_subject_date_pages_seek_by_guild_and_user() -> Result<()> {
+    fn exact_ban_subject_pages_seek_the_requested_date_range() -> Result<()> {
         let mut conn = crate::db::Connection::open(":memory:")?;
         crate::db::migrate_conn(&mut conn)?;
-        let request = BanListRequest {
-            filters: BanListFilters {
-                subject: Some(BanListSubject::Id(55)),
-                ..Default::default()
-            },
-            sort: BanListSort::Date,
-            descending: true,
-            after: None,
-            limit: 25,
-            skip_metadata: true,
-        };
-        let (predicate, values) = filters_sql(10, &request.filters);
-        for after in [None, Some((Value::Integer(1000), 5))] {
-            let (sql, args) = page_sql(&request, &predicate, values.clone(), after);
-            let plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-                .query_map(params_from_iter(args), |row| Ok(row.get::<String>(3)?))?
-                .collect::<Result<Vec<_>>>()?;
-            assert!(
-                plan.iter()
-                    .any(|step| step.contains("(guild_id=? AND user_id=?)")),
-                "{plan:?}"
-            );
+        for sort in [BanListSort::Date, BanListSort::Reason] {
+            for (from_ms, until_ms) in [
+                (None, None),
+                (Some(100), None),
+                (None, Some(900)),
+                (Some(100), Some(900)),
+            ] {
+                for descending in [false, true] {
+                    let request = BanListRequest {
+                        filters: BanListFilters {
+                            subject: Some(BanListSubject::Id(55)),
+                            from_ms,
+                            until_ms,
+                            ..Default::default()
+                        },
+                        sort,
+                        descending,
+                        after: None,
+                        limit: 25,
+                        skip_metadata: true,
+                    };
+                    let (predicate, values) = filters_sql(10, &request.filters);
+                    let key = if sort == BanListSort::Date {
+                        Value::Integer(500)
+                    } else {
+                        Value::Text("reason".into())
+                    };
+                    for after in [None, Some((key, 5))] {
+                        let (sql, args) = page_sql(&request, &predicate, values.clone(), after);
+                        let plan = conn
+                            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                            .query_map(params_from_iter(args), |row| Ok(row.get::<String>(3)?))?
+                            .collect::<Result<Vec<_>>>()?;
+                        assert!(
+                            plan.iter().any(|step| {
+                                step.contains("guild_id=? AND user_id=?")
+                                    && (from_ms.is_none() || step.contains("list_date>?"))
+                                    && (until_ms.is_none() || step.contains("list_date<?"))
+                            }),
+                            "{plan:?}"
+                        );
+                        if sort == BanListSort::Date {
+                            assert!(
+                                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                                "{plan:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

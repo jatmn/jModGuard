@@ -321,3 +321,11 @@ directly in the index. The bot applies the migration during the
 [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery) to schema 37.
 The guild schema stays at 25. Rollback requires matching older binaries and a
 pre-upgrade backup.
+
+## Ban history date ranges
+
+Migration 0038 indexes each subject's bans by date and row ID, so the dashboard
+can seek directly into a date range and paginate ties in row-ID order. The bot
+applies this index during the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
+to schema 38. The guild schema stays at 25. Rollback requires matching older
+binaries and a pre-upgrade backup.
