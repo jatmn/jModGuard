@@ -78,8 +78,12 @@ fn snowflake(id: &str) -> bool {
     !id.is_empty() && id.len() <= 20 && id.parse::<u64>().is_ok_and(|value| value > 0)
 }
 
-fn short(name: &str) -> String {
-    name.chars().take(NAME_CHARS).collect()
+fn shorten(name: &mut String) {
+    if name.len() > NAME_CHARS
+        && let Some((end, _)) = name.char_indices().nth(NAME_CHARS)
+    {
+        name.truncate(end);
+    }
 }
 
 impl ServerNames {
@@ -94,11 +98,11 @@ impl ServerNames {
             TenantDataError::Setting
         );
         for role in &mut self.roles {
-            role.name = short(&role.name);
+            shorten(&mut role.name);
             role.color &= 0x00ff_ffff;
         }
         for channel in &mut self.channels {
-            channel.name = short(&channel.name);
+            shorten(&mut channel.name);
             if !matches!(
                 channel.kind.as_str(),
                 "text" | "voice" | "category" | "announcement" | "stage" | "forum" | "media"
@@ -158,6 +162,8 @@ impl GuildDataStore {
             .map(|setup| serde_json::to_string(&setup))
             .transpose()?;
         let encoded = serde_json::to_string(&names)?;
+        // Owned names may retain capacity after truncation. The write only needs JSON.
+        drop(names);
         anyhow::ensure!(encoded.len() <= NAMES_MAX_BYTES, TenantDataError::Setting);
         self.refuse_fenced_guild_write(scope.guild_id()).await?;
         let expected = self.expected.clone();
