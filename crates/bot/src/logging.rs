@@ -1034,9 +1034,16 @@ impl EditReportWindow {
     }
 }
 
+// Front to back is the order of window admissions under the cache lock.
+type EditWindows = hashlink::LinkedHashMap<
+    EditKey,
+    (TokioInstant, Arc<EditReportWindow>),
+    std::collections::hash_map::RandomState,
+>;
+
 #[derive(Default)]
 pub struct EditReportDedup {
-    inner: Mutex<HashMap<EditKey, (tokio::time::Instant, Arc<EditReportWindow>)>>,
+    inner: Mutex<EditWindows>,
 }
 
 impl EditReportDedup {
@@ -1056,20 +1063,19 @@ impl EditReportDedup {
     pub(crate) fn window(&self, key: EditKey) -> Option<Arc<EditReportWindow>> {
         let mut entries = self.inner.lock();
         let now = tokio::time::Instant::now();
-        // Pending admissions hold a window from receipt through the timestamp
-        // claim. Evicting it early would let a replay claim in a second window.
-        entries.retain(|_, (at, window)| {
-            now.duration_since(*at) < EDIT_REPORT_KEEP || Arc::strong_count(window) > 1
-        });
-        if let Some((at, window)) = entries.get_mut(&key) {
+        if let Some((at, window)) = entries.to_back(&key) {
+            // Queued partials must finish against the same window even after
+            // expiry. An idle expired window starts a fresh timestamp history.
+            if now.duration_since(*at) >= EDIT_REPORT_KEEP && Arc::strong_count(window) == 1 {
+                *window = Arc::default();
+            }
             *at = now;
             return Some(Arc::clone(window));
         }
         if entries.len() >= EDIT_REPORT_LIMIT {
             let oldest_idle = entries
                 .iter()
-                .filter(|(_, (_, window))| Arc::strong_count(window) == 1)
-                .min_by_key(|(_, (at, _))| *at)
+                .find(|(_, (_, window))| Arc::strong_count(window) == 1)
                 .map(|(key, _)| *key)?;
             entries.remove(&oldest_idle);
         }
