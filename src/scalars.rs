@@ -33,21 +33,18 @@ pub fn clip(text: &str, limit: usize) -> (&str, ScalarFit) {
     if text.len() == limit && text.is_ascii() {
         return (text, ScalarFit::Exact);
     }
-    let mut count = 0;
-    for (index, _) in text.char_indices() {
-        if count == limit {
-            return (&text[..index], ScalarFit::Over);
-        }
-        count += 1;
+    // `Chars::nth` is the #1229 excerpt path: it skips ASCII in bulk, and
+    // `char_indices` decodes every scalar up to the limit.
+    let mut chars = text.chars();
+    if chars.nth(limit - 1).is_none() {
+        return (text, ScalarFit::Under);
     }
-    (
-        text,
-        if count == limit {
-            ScalarFit::Exact
-        } else {
-            ScalarFit::Under
-        },
-    )
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        (text, ScalarFit::Exact)
+    } else {
+        (&text[..text.len() - rest.len()], ScalarFit::Over)
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +97,16 @@ mod tests {
         assert_eq!(prefix, "n".repeat(8));
         let exact = "n".repeat(8);
         assert_eq!(clip(&exact, 8), (exact.as_str(), ScalarFit::Exact));
+    }
+
+    #[test]
+    fn long_ascii_excerpt_keeps_the_limit_prefix() {
+        // #1229 clips a 4_000-scalar automod excerpt at 2_000.
+        let text = "a".repeat(4_000);
+        let (prefix, fit) = clip(&text, 2_000);
+        assert_eq!(fit, ScalarFit::Over);
+        assert_eq!(prefix.len(), 2_000);
+        assert!(prefix.bytes().all(|byte| byte == b'a'));
     }
 
     #[test]

@@ -12,19 +12,51 @@ fail() {
 
 # Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
 # grew a private prefix instead, and other call sites kept the old iterator.
+# Comments between `.chars()` and `.take(` are still the call. Doc text is not.
 scalar_clip_hits() {
   awk '
-    FNR == 1 { pending = 0 }
+    function strip_code(line,    i, n, c, out, two) {
+      n = length(line)
+      out = ""
+      i = 1
+      while (i <= n) {
+        if (in_block) {
+          if (substr(line, i, 2) == "*/") {
+            in_block = 0
+            i += 2
+          } else i++
+          continue
+        }
+        if (in_string) {
+          c = substr(line, i, 1)
+          if (c == "\\") { i += 2; continue }
+          if (c == "\"") { in_string = 0; i++; continue }
+          i++
+          continue
+        }
+        two = substr(line, i, 2)
+        if (two == "//") break
+        if (two == "/*") { in_block = 1; i += 2; continue }
+        c = substr(line, i, 1)
+        if (c == "\"") { in_string = 1; i++; continue }
+        out = out c
+        i++
+      }
+      return out
+    }
+    FNR == 1 { pending = 0; in_block = 0; in_string = 0 }
     {
-      if (pending && $0 ~ /\.take\(/) {
+      code = strip_code($0)
+      if (code ~ /^[[:space:]]*$/) next
+      if (pending && code ~ /^[[:space:]]*\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
       }
       pending = 0
-      if ($0 ~ /\.chars\(\)[[:space:]]*\.take\(/) {
+      if (code ~ /\.chars\(\)[[:space:]]*\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
-      } else if ($0 ~ /\.chars\(\)[[:space:]]*$/) {
+      } else if (code ~ /\.chars\(\)[[:space:]]*$/) {
         pending = 1
       }
     }
@@ -45,17 +77,35 @@ fn truncate(s: &str, max: usize) -> String {
         t
     }
 }
+fn commented(label: &str) -> String {
+    label
+        .chars() // prefix
+        .take(3)
+        .collect()
+}
+fn blocked(label: &str) -> String {
+    label.chars() /* mid */ .take(3).collect()
+}
+/// Do not use `label.chars().take(limit)`.
+fn documented() {}
+#[doc = "label.chars().take(limit)"]
+fn documented_attr() {}
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
-if [ "$(printf '%s\n' "$scalar_past" | grep -c 'jmodguard::scalars::clip' || true)" -ne 2 ]; then
+# 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
+# The doc lines after them must not be reported.
+scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
+if [ "$scalar_lines" != "2,5,15,19" ]; then
   printf '%s\n' "$scalar_past" >&2
-  fail 'scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^)'
+  fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
 fi
 scalar_tree=()
 while IFS= read -r path; do
+  # tools/dylint edits do not select the boundaries group. Scanning them
+  # would fail a later full run after those PR checks had passed.
   case "$path" in
-    vendor/*) continue ;;
+    vendor/*|tools/*) continue ;;
   esac
   scalar_tree+=("$path")
 done < <(git ls-files '*.rs')
