@@ -96,13 +96,29 @@ pub fn normalize(text: &str) -> String {
 }
 
 pub fn long_enough(text: &str, minimum: usize) -> bool {
-    !text.is_empty() && text.chars().count() >= minimum
+    if text.is_empty() || text.len() < minimum {
+        return false;
+    }
+    // A UTF-8 scalar occupies at most four bytes.
+    text.len().div_ceil(4) >= minimum || text.chars().count() >= minimum
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn minimum_length_matches_scalar_count_for_every_threshold() {
+        for text in ["", "abc", "é日🙂a", "🙂🙂🙂", "a\u{301}"] {
+            for minimum in (0..=text.len() + 1).chain([usize::MAX]) {
+                assert_eq!(
+                    long_enough(text, minimum),
+                    !text.is_empty() && text.chars().count() >= minimum
+                );
+            }
+        }
+    }
 
     #[test]
     fn trim_only_equality_and_minimum_length() {
