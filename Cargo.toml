@@ -23,6 +23,7 @@ rust-version = "1.100"
 test-support = []
 
 [dependencies]
+itoa = "1"
 http = "1"
 url = "2"
 jmodguard-runtime = { path = "crates/runtime" }

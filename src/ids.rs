@@ -70,7 +70,7 @@ pub fn ser_u64_str<S>(v: &u64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
-    serializer.serialize_str(&v.to_string())
+    serializer.serialize_str(itoa::Buffer::new().format(*v))
 }
 
 /// Serialize an `i64` snowflake as a decimal string.
@@ -78,7 +78,7 @@ pub fn ser_i64_str<S>(v: &i64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
-    serializer.serialize_str(&v.to_string())
+    serializer.serialize_str(itoa::Buffer::new().format(*v))
 }
 
 /// Serialize `Option<i64>` snowflakes as string or JSON null.
@@ -87,7 +87,7 @@ where
     S: Serializer,
 {
     match v {
-        Some(id) => serializer.serialize_some(&id.to_string()),
+        Some(id) => serializer.serialize_some(itoa::Buffer::new().format(*id)),
         None => serializer.serialize_none(),
     }
 }
@@ -213,7 +213,7 @@ where
 {
     let mut seq = serializer.serialize_seq(Some(v.len()))?;
     for id in v {
-        seq.serialize_element(&id.to_string())?;
+        seq.serialize_element(&Snowflake(*id))?;
     }
     seq.end()
 }
@@ -318,6 +318,41 @@ mod tests {
         }
         let w: W = serde_json::from_str(r#"{"roles":["9007199254740993", 99]}"#).unwrap();
         assert_eq!(w.roles, vec![9007199254740993, 99]);
+    }
+
+    #[test]
+    fn snowflake_serializers_preserve_decimal_strings_at_integer_boundaries() {
+        #[derive(Serialize)]
+        struct Ids<'a> {
+            #[serde(serialize_with = "ser_u64_vec_str")]
+            many: &'a [u64],
+            #[serde(serialize_with = "ser_i64_str")]
+            signed: i64,
+            #[serde(serialize_with = "ser_opt_i64_str")]
+            optional: Option<i64>,
+        }
+        for bit in 0..64 {
+            let boundary = 1u64 << bit;
+            let many = [boundary - 1, boundary, boundary + 1, u64::MAX];
+            for signed in [i64::MIN, -(boundary as i128 / 2) as i64, i64::MAX] {
+                for optional in [None, Some(signed)] {
+                    let wire = serde_json::to_value(Ids {
+                        many: &many,
+                        signed,
+                        optional,
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        wire,
+                        json!({
+                            "many": many.map(|id| id.to_string()),
+                            "signed": signed.to_string(),
+                            "optional": optional.map(|id| id.to_string())
+                        })
+                    );
+                }
+            }
+        }
     }
 
     #[test]

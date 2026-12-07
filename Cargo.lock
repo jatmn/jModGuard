@@ -1233,6 +1233,7 @@ dependencies = [
  "fallible-iterator",
  "http 1.5.0",
  "hyper 0.14.32",
+ "itoa",
  "jmodguard-runtime",
  "libsql",
  "libsql-sqlite3-parser",
