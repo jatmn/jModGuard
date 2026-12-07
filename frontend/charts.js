@@ -735,21 +735,30 @@ function utcClock(seconds, withDay) {
 export function ResourceChart({ points, series, max, format, label, from, to }) {
   const layout = useChartLayout(480);
   const { width, lineHeight, fontHeight = lineHeight, gap, measureLabel, ref } = layout;
-  const lines = series.map((line) => ({ ...line, values: points.map((point) => {
-    const value = line.value(point);
-    return value == null || !Number.isFinite(value) ? null : value;
-  }) }));
-  const known = lines.flatMap((line) => line.values.filter((value) => value != null));
+  let chartPeak = -Infinity;
+  const lines = series.map((line) => {
+    let latest = null;
+    let peak = -Infinity;
+    const values = points.map((point) => {
+      const value = line.value(point);
+      if (!Number.isFinite(value)) return null;
+      latest = value;
+      peak = Math.max(peak, value);
+      return value;
+    });
+    chartPeak = Math.max(chartPeak, peak);
+    return { ...line, values, latest, peak };
+  });
   const withDay = to - from >= 86400;
   const range = `${utcClock(from, withDay)} to ${utcClock(to, withDay)} UTC`;
-  if (!known.length) {
+  if (chartPeak === -Infinity) {
     return h(
       "figure",
       { className: "br-chart br-chart-empty" },
       h("p", { className: "muted", role: "img", "aria-label": `${label}: no samples ${range}.` }, "No samples in this range"),
     );
   }
-  const top = max ?? (Math.max(...known) * 1.1 || 1);
+  const top = max ?? (chartPeak * 1.1 || 1);
   const ticks = [top, 0];
   const maxDateRows = 2;
   const labelRows = ticks.length + maxDateRows;
@@ -806,12 +815,8 @@ export function ResourceChart({ points, series, max, format, label, from, to }) 
     if (run.length) out.push(run);
     return out;
   };
-  const latest = (values) => [...values].reverse().find((value) => value != null);
   const summary = lines
-    .map((line) => {
-      const values = line.values.filter((value) => value != null);
-      return values.length ? `${line.label} latest ${format(latest(line.values))}, peak ${format(Math.max(...values))}` : `${line.label} no samples`;
-    })
+    .map((line) => line.latest == null ? `${line.label} no samples` : `${line.label} latest ${format(line.latest)}, peak ${format(line.peak)}`)
     .join("; ");
   return h(
     "figure",
