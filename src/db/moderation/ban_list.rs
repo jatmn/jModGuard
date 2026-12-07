@@ -198,33 +198,62 @@ fn list_page(
         .map(|anchor| anchor.seek_value(conn, guild, request.sort))
         .transpose()?;
     let (predicate, values) = filters_sql(guild, &request.filters);
-    let (sql, params) = page_sql(&request, &predicate, values.clone(), after);
     let limit = request.limit.clamp(1, i64::from(DASHBOARD_LIST_PAGE_LIMIT)) as usize;
-    let mut seen = 0;
-    let mut boundary = None;
-    let mut rows = conn
-        .prepare_read_template(&sql)?
-        .query_map(params_from_iter(params), |r| {
-            let mut ban = decode_ban_row(r)?;
-            ban.edited_reason = r.get(10)?;
-            ban.reason_edited_by = r.get(11)?;
-            ban.reason_edited_at = r.get(12)?;
-            seen += 1;
-            if seen == limit {
-                let value = if request.sort.is_text() {
-                    let key: String = r.get(13)?;
-                    BanListValue::TextDigest(text_key_digest(&key))
-                } else {
-                    BanListValue::Number(r.get(13)?)
-                };
-                boundary = Some(BanListAnchor { value, id: ban.id });
-            }
-            Ok(ban)
-        })?
-        .collect::<Result<Vec<_>>>()?;
+    let fetch = |sample_dates, cursor| -> Result<_> {
+        let (sql, params) = page_sql(
+            conn,
+            &request,
+            &predicate,
+            values.clone(),
+            cursor,
+            sample_dates,
+        )?;
+        let mut seen = 0;
+        let mut boundary = None;
+        let mut rows = conn
+            .prepare_read_template(&sql)?
+            .query_map(params_from_iter(params), |r| {
+                let mut ban = decode_ban_row(r)?;
+                ban.edited_reason = r.get(10)?;
+                ban.reason_edited_by = r.get(11)?;
+                ban.reason_edited_at = r.get(12)?;
+                seen += 1;
+                if seen == limit {
+                    let value = if request.sort.is_text() {
+                        let key: String = r.get(13)?;
+                        BanListValue::TextDigest(text_key_digest(&key))
+                    } else {
+                        BanListValue::Number(r.get(13)?)
+                    };
+                    boundary = Some(BanListAnchor { value, id: ban.id });
+                }
+                Ok(ban)
+            })?
+            .collect::<Result<Vec<_>>>()?;
 
-    let next = if rows.len() > limit { boundary } else { None };
-    rows.truncate(limit);
+        let next = if rows.len() > limit { boundary } else { None };
+        rows.truncate(limit);
+        Ok((rows, next))
+    };
+    // Exhausting the date range before the lookahead means these are all
+    // remaining matches. Small windows can then be sorted in memory.
+    let sample_dates = matches!(request.filters.subject, Some(BanListSubject::Id(_)))
+        && request.sort == BanListSort::Id
+        && (request.filters.from_ms.is_some() || request.filters.until_ms.is_some());
+    let (rows, next) = if sample_dates {
+        let (mut rows, next) = fetch(true, after.clone())?;
+        if next.is_some() {
+            fetch(false, after)?
+        } else {
+            rows.sort_unstable_by_key(|r| r.id);
+            if request.descending {
+                rows.reverse();
+            }
+            (rows, None)
+        }
+    } else {
+        fetch(false, after)?
+    };
     let total = if request.skip_metadata {
         None
     } else if request.after.is_none() && next.is_none() {
@@ -299,46 +328,101 @@ fn filters_sql(guild: i64, filters: &BanListFilters) -> (String, Vec<Value>) {
     (predicate, values)
 }
 
+// Use ID order if the next page and its lookahead are already inside the
+// filtered result. One excluded row ends the check. It never scans beyond
+// that page, including when the date window is empty or far from the cursor.
+fn dated_id_index(
+    conn: &impl SqlExecutor,
+    request: &BanListRequest,
+    predicate: &str,
+    values: &[Value],
+    cursor: &str,
+    dir: &str,
+) -> Result<&'static str> {
+    let limit = request.limit.clamp(1, i64::from(DASHBOARD_LIST_PAGE_LIMIT)) + 1;
+    let sql = format!(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM (
+                 SELECT ({predicate}) AS eligible FROM bans INDEXED BY idx_bans_guild
+                 WHERE guild_id=?1 AND user_id=?2{cursor} ORDER BY id {dir} LIMIT {limit}
+             ) WHERE eligible IS NOT TRUE
+         )"
+    );
+    let ordered = conn.query_row(&sql, params_from_iter(values.iter().cloned()), |r| {
+        Ok(r.get::<i64>(0)?)
+    })?;
+    Ok(if ordered != 0 {
+        "idx_bans_guild"
+    } else {
+        "idx_bans_subject_date"
+    })
+}
+
 fn page_sql(
+    conn: &impl SqlExecutor,
     request: &BanListRequest,
     predicate: &str,
     mut values: Vec<Value>,
     after: Option<(Value, i64)>,
-) -> (String, Vec<Value>) {
+    sample_dates: bool,
+) -> Result<(String, Vec<Value>)> {
     let (key, sort_index) = request.sort.order();
+    let (dir, seek) = if request.descending {
+        ("DESC", "<")
+    } else {
+        ("ASC", ">")
+    };
+    let mut cursor = String::new();
+    if let Some((value, id)) = after {
+        let key_arg = values.len() + 1;
+        if let (BanListSort::Id, Some(BanListSubject::Id(subject)), Value::Integer(anchor)) =
+            (request.sort, &request.filters.subject, &value)
+            && subject == anchor
+        {
+            // user_id is constant. Seek directly to the row ID on continuation.
+            cursor = format!(" AND id {seek} ?{key_arg}");
+        } else {
+            cursor = format!(" AND ({key}, id) {seek} (?{key_arg}, ?{})", key_arg + 1);
+            values.push(value);
+        }
+        values.push(Value::Integer(id));
+    }
     let date_range = request.filters.from_ms.is_some() || request.filters.until_ms.is_some();
     let index = match request.filters.subject {
+        Some(BanListSubject::Id(_))
+            if date_range && request.sort == BanListSort::Id && !sample_dates =>
+        {
+            dated_id_index(conn, request, predicate, &values, &cursor, dir)?
+        }
         Some(BanListSubject::Id(_)) if date_range || request.sort == BanListSort::Date => {
             "idx_bans_subject_date"
         }
         Some(BanListSubject::Id(_)) => "idx_bans_guild",
         _ => sort_index,
     };
-    let (dir, seek) = if request.descending {
-        ("DESC", "<")
-    } else {
-        ("ASC", ">")
-    };
-    let mut sql = format!(
-        "SELECT id, guild_id, user_id, moderator_id, reason, created_at, active, user_name,
-                user_display_name, moderator_name, list_edited_reason, list_reason_edited_by,
-                list_reason_edited_at, {key}
-         FROM bans INDEXED BY {index} WHERE {predicate}"
-    );
-    if let Some((value, id)) = after {
-        let key_arg = values.len() + 1;
-        let id_arg = key_arg + 1;
-        sql.push_str(&format!(" AND ({key}, id) {seek} (?{key_arg}, ?{id_arg})"));
-        values.extend([value, Value::Integer(id)]);
-    }
     values.push(Value::Integer(
         request.limit.clamp(1, i64::from(DASHBOARD_LIST_PAGE_LIMIT)) + 1,
     ));
-    sql.push_str(&format!(
-        " ORDER BY {key} {dir}, id {dir} LIMIT ?{}",
-        values.len()
-    ));
-    (sql, values)
+    let n = values.len();
+    let source = format!("bans INDEXED BY {index} WHERE {predicate}{cursor}");
+    let (source, order) = if sample_dates {
+        (source, String::new())
+    } else if request.sort == BanListSort::Id && index == "idx_bans_subject_date" {
+        // Sort only row IDs from the range. Load wide ban records after LIMIT.
+        (
+            format!("bans WHERE id IN (SELECT id FROM {source} ORDER BY id {dir} LIMIT ?{n})"),
+            format!(" ORDER BY id {dir}"),
+        )
+    } else {
+        (source, format!(" ORDER BY {key} {dir}, id {dir}"))
+    };
+    let sql = format!(
+        "SELECT id, guild_id, user_id, moderator_id, reason, created_at, active, user_name,
+                user_display_name, moderator_name, list_edited_reason, list_reason_edited_by,
+                list_reason_edited_at, {key}
+         FROM {source}{order} LIMIT ?{n}"
+    );
+    Ok((sql, values))
 }
 
 #[cfg(test)]
@@ -477,7 +561,8 @@ mod tests {
                         Value::Text("reason".into())
                     };
                     for after in [None, Some((key, 5))] {
-                        let (sql, args) = page_sql(&request, &predicate, values.clone(), after);
+                        let (sql, args) =
+                            page_sql(&conn, &request, &predicate, values.clone(), after, false)?;
                         let plan = conn
                             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
                             .query_map(params_from_iter(args), |row| Ok(row.get::<String>(3)?))?
@@ -499,6 +584,73 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dated_id_pages_use_id_order_when_the_next_subject_rows_pass_all_filters() -> Result<()> {
+        let mut conn = crate::db::Connection::open(":memory:")?;
+        crate::db::migrate_conn(&mut conn)?;
+        // Eight early rows share a date. Only the first of those has actor 7.
+        conn.execute_batch_bounded(
+            "WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id<12)
+             INSERT INTO bans(id,guild_id,user_id,moderator_id,active,created_at)
+             SELECT id,10,55,CASE WHEN id=1 THEN 7 ELSE 8 END,0,
+                    CASE WHEN id<=8 THEN '2026-01-01' WHEN id=12 THEN '2026-01-03'
+                         WHEN id=9 THEN '2026-01-04'
+                         ELSE '2026-01-02' END FROM seq",
+            2 * 1024 * 1024,
+        )?;
+        let jan2 = 1_767_312_000_000;
+        let jan3 = jan2 + 86_400_000;
+        for (desc, after, from, until, actor, ordered, expected) in [
+            (false, None, None, Some(jan2), None, true, vec![1, 2, 3]),
+            (true, None, None, Some(jan2), None, false, vec![8, 7, 6]),
+            (true, Some(9), None, Some(jan2), None, true, vec![8, 7, 6]),
+            (true, Some(3), None, Some(jan2), None, true, vec![2, 1]),
+            (false, Some(6), None, Some(jan2), None, false, vec![7, 8]),
+            (false, None, Some(jan3), None, None, false, vec![9, 12]),
+            (true, None, Some(jan3), None, None, false, vec![12, 9]),
+            (false, None, None, Some(jan2), Some(7), false, vec![1]),
+        ] {
+            let request = BanListRequest {
+                filters: BanListFilters {
+                    subject: Some(BanListSubject::Id(55)),
+                    from_ms: from,
+                    until_ms: until,
+                    actor,
+                    ..Default::default()
+                },
+                sort: BanListSort::Id,
+                descending: desc,
+                after: after.map(|id| BanListAnchor {
+                    value: BanListValue::Number(55),
+                    id,
+                }),
+                limit: 2,
+                skip_metadata: true,
+            };
+            let (predicate, args) = filters_sql(10, &request.filters);
+            let cursor = after.map(|id| (Value::Integer(55), id));
+            let (sql, _) = page_sql(&conn, &request, &predicate, args, cursor, false)?;
+            let index = if ordered {
+                "idx_bans_guild"
+            } else {
+                "idx_bans_subject_date"
+            };
+            assert!(sql.contains(&format!("INDEXED BY {index}")), "{sql}");
+            let tx = conn.transaction_primary_snapshot()?;
+            let page = list_page(&tx, 10, request)?;
+            tx.finish_read()?;
+            assert_eq!(
+                page.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+                expected[..expected.len().min(2)]
+            );
+            assert_eq!(
+                page.next.map(|anchor| anchor.id),
+                (expected.len() > 2).then(|| expected[1])
+            );
         }
         Ok(())
     }
@@ -532,14 +684,16 @@ mod tests {
                         limit: 50,
                         skip_metadata: false,
                     };
-                    let (sql, args) = page_sql(&request, &predicate, values.clone(), None);
+                    let (sql, args) =
+                        page_sql(conn, &request, &predicate, values.clone(), None, false)?;
                     crate::db::tests::assert_index_plan(conn, &sql, params_from_iter(args), true);
                     let key = if sort.is_text() {
                         Value::Text("same".into())
                     } else {
                         Value::Integer(5)
                     };
-                    let (sql, args) = page_sql(&request, &predicate, values, Some((key, 1)));
+                    let (sql, args) =
+                        page_sql(conn, &request, &predicate, values, Some((key, 1)), false)?;
                     crate::db::tests::assert_index_plan(conn, &sql, params_from_iter(args), true);
                 }
             }
