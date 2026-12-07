@@ -11761,7 +11761,11 @@ function CaseEvidence({ guildId, caseId, texts, files, names, channels }) {
   const channelName = (id) => channels.find((channel) => channel.id === id)?.name;
   const where = (id) => (channelName(id) ? `#${channelName(id)}` : id ? `channel ${id}` : "");
   const byMessage = new Map();
-  for (const file of files) byMessage.set(file.message_id, [...(byMessage.get(file.message_id) || []), file]);
+  for (const file of files) {
+    const group = byMessage.get(file.message_id);
+    if (group) group.push(file);
+    else byMessage.set(file.message_id, [file]);
+  }
   const fileList = (list) =>
     list.length ? h("div", { className: "case-files" }, list.map((item) => h(CaseEvidenceFile, { key: item.id, guildId, caseId, item }))) : null;
   const cards = texts.map((item, index) => {
