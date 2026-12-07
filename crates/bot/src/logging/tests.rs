@@ -3647,7 +3647,7 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     {
         let mut state = claims.inner.lock();
         // Fill the table with receipts as live as the ones just claimed.
-        let live = *state.claimed.values().next().unwrap();
+        let live = *state.claimed.back().unwrap().1;
         for id in 0..MEMBER_AUDIT_LIMIT as u64 - 2 {
             state.claimed.insert((3, id), live);
         }
@@ -3657,12 +3657,11 @@ fn audit_claims_are_scoped_atomic_and_bounded_without_live_eviction() {
     assert!(!claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_none());
     assert!(claims.claim(&first, &logs).is_none());
-    for at in claims.inner.lock().claimed.values_mut() {
-        *at -= MEMBER_AUDIT_KEEP;
-    }
+    // Only the oldest receipt has expired. All other claims must survive.
+    *claims.inner.lock().claimed.values_mut().next().unwrap() -= MEMBER_AUDIT_KEEP;
     assert!(claims.can_claim(&full));
     assert!(claims.claim(&full, &logs).is_some());
-    assert_eq!(claims.inner.lock().claimed.len(), 1);
+    assert_eq!(claims.inner.lock().claimed.len(), MEMBER_AUDIT_LIMIT);
 }
 
 struct UnavailableAuditSink {
