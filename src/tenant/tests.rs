@@ -3423,14 +3423,22 @@ mod user_erasure {
             guilds[size - 1] = 61;
             retries.push(f.tenant.prune_user_erasure_requests(Some(&guilds)).await);
         }
+        let (store, scope) = &scopes[1];
+        let before_full_sweep = store
+            .deletion_requests(scope.clone(), DeletionOrigin::Guild, 0)
+            .await;
         let failed = f.tenant.prune_user_erasure_requests(None).await;
         super::super::user_erasure::PRUNE_OUTAGE_GUILD
             .store(0, std::sync::atomic::Ordering::Relaxed);
         for (result, expected) in retries.into_iter().zip([&[][..], &[61], &[], &[61]]) {
             assert_eq!(result.unwrap(), expected);
         }
+        assert_eq!(
+            before_full_sweep.unwrap().len(),
+            1,
+            "the retry lists excluded guild 62"
+        );
         assert_eq!(failed.unwrap(), [61]);
-        let (store, scope) = &scopes[1];
         let left = store
             .deletion_requests(scope.clone(), DeletionOrigin::Guild, 0)
             .await
