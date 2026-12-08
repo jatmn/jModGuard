@@ -69,6 +69,10 @@ impl AuthorState {
         if count == 0 {
             return false;
         }
+        let now = self
+            .mention_events
+            .back()
+            .map_or(now, |back| back.at.max(now));
         while self
             .mention_events
             .front()
@@ -531,9 +535,20 @@ impl AutomodEngine {
         let has_url = LazyCell::new(|| URL_RE.is_match(ctx.content));
         let has_invite = LazyCell::new(|| INVITE_RE.is_match(ctx.content));
 
-        let mut best: Option<PendingAction> = None;
-        let mut best_builtin_reserve: Option<(&'static str, bool, ActionDef)> = None;
-        let mut velocity_fallback = None;
+        enum CandidateReservation {
+            None,
+            BuiltinThreshold {
+                rule_id: &'static str,
+                dry_run: bool,
+                step: ActionDef,
+            },
+            VelocityFallback {
+                dry_run: bool,
+                step: ActionDef,
+            },
+        }
+
+        let mut candidates: Vec<(PendingAction, CandidateReservation)> = Vec::new();
         for rule_id in RULE_IDS {
             let Some(rule) = cfg.rules.get(rule_id) else {
                 continue;
@@ -601,22 +616,23 @@ impl AutomodEngine {
                 }
                 // A dry-run match is only logged, so it must not stop a live
                 // rule from acting on the same message.
-                if is_more_severe(&pending, best.as_ref()) {
-                    best_builtin_reserve = None;
-                    best = Some(pending);
-                }
+                candidates.push((pending, CandidateReservation::None));
                 continue;
             }
 
             let mut bucket = self.state.entry((ctx.guild_id, ctx.author_id)).or_default();
-            if rule_id == "mention_spam"
-                && !bucket.record_mentions(
+            if rule_id == "mention_spam" {
+                // Capture the mention timestamp inside the per-author bucket
+                // guard so concurrent evaluations record events in strictly
+                // non-decreasing order.
+                let mention_now = AutomodInstant::now();
+                if !bucket.record_mentions(
                     rule,
                     ctx.everyone_mentions + ctx.here_mentions + ctx.role_mentions,
-                    now,
-                )
-            {
-                continue;
+                    mention_now,
+                ) {
+                    continue;
+                }
             }
             if rule_id == "velocity" && !bucket.record_velocity(rule, arrived) {
                 continue;
@@ -666,15 +682,19 @@ impl AutomodEngine {
                 matched_rule: Some(rule.clone()),
                 dry_run: rule.dry_run,
             };
-            if is_more_severe(&pending, best.as_ref()) {
-                if let Some(step) = fallback_step {
-                    // Keep the best alternative in case another message takes the cooldown.
-                    velocity_fallback = Some((pending, step));
-                } else {
-                    best_builtin_reserve = Some((rule_id, rule.dry_run, step.clone()));
-                    best = Some(pending);
+            let reservation = if let Some(step) = fallback_step {
+                CandidateReservation::VelocityFallback {
+                    dry_run: pending.dry_run,
+                    step: step.clone(),
                 }
-            }
+            } else {
+                CandidateReservation::BuiltinThreshold {
+                    rule_id,
+                    dry_run: rule.dry_run,
+                    step: step.clone(),
+                }
+            };
+            candidates.push((pending, reservation));
         }
 
         let mut best_custom: Option<PendingAction> = None;
@@ -746,28 +766,43 @@ impl AutomodEngine {
                 best_custom = Some(pending);
             }
         }
-        if let Some(custom) = best_custom.as_ref()
-            && is_more_severe(custom, best.as_ref())
-        {
-            best_builtin_reserve = None;
-            best = best_custom.take();
+        if let Some(custom) = best_custom {
+            candidates.push((custom, CandidateReservation::None));
         }
-        // A fallback stored above already beat the earlier rules. It wins ties
-        // with later rules, just as it would in the normal traversal.
-        if let Some((pending, step)) = velocity_fallback
-            && best
-                .as_ref()
-                .is_none_or(|best| !is_more_severe(best, Some(&pending)))
-            && self.reserve_velocity_fallback((ctx.guild_id, ctx.author_id), pending.dry_run, step)
-        {
-            return Some(pending);
+
+        // Stable descending sort preserves RULE_IDS tie-breaking (including
+        // velocity fallback winning ties with later rules) and built-in
+        // precedence over equal-severity custom rules, while falling back to
+        // the next highest-ranked eligible candidate if a concurrent evaluation
+        // already reserved the top candidate's threshold or cooldown.
+        candidates.sort_by(|(a, _), (b, _)| {
+            (
+                !b.dry_run,
+                jmodguard::custom_rules::action_rank(&b.action.action),
+            )
+                .cmp(&(
+                    !a.dry_run,
+                    jmodguard::custom_rules::action_rank(&a.action.action),
+                ))
+        });
+
+        for (pending, reservation) in candidates {
+            let reserved = match reservation {
+                CandidateReservation::None => true,
+                CandidateReservation::BuiltinThreshold {
+                    rule_id,
+                    dry_run,
+                    step,
+                } => self.reserve_fired((ctx.guild_id, ctx.author_id), rule_id, dry_run, &step),
+                CandidateReservation::VelocityFallback { dry_run, step } => {
+                    self.reserve_velocity_fallback((ctx.guild_id, ctx.author_id), dry_run, &step)
+                }
+            };
+            if reserved {
+                return Some(pending);
+            }
         }
-        if let Some((win_rule, win_dry, win_step)) = best_builtin_reserve
-            && !self.reserve_fired((ctx.guild_id, ctx.author_id), win_rule, win_dry, &win_step)
-        {
-            return best_custom;
-        }
-        best
+        None
     }
 
     fn reserve_fired(
@@ -9100,10 +9135,27 @@ mod tests {
             .expect("6 mentions in 2s must trigger mention_spam");
         assert_eq!(fired.rule_id, "mention_spam");
 
-        // A follow-up message with zero mentions must never trigger mention_spam.
+        // A follow-up message with zero mentions must neither trigger
+        // mention_spam nor increment its strike count.
+        let strikes_before = engine
+            .state
+            .get(&(m2.guild_id, m2.author_id))
+            .unwrap()
+            .rules[&("mention_spam", false)]
+            .strikes;
         let mut m3 = msg(1, "no mentions here", 0, false, false);
         m3.message_id = 3;
         assert!(engine.evaluate(&cfg, &m3).is_none());
+        let strikes_after = engine
+            .state
+            .get(&(m3.guild_id, m3.author_id))
+            .unwrap()
+            .rules[&("mention_spam", false)]
+            .strikes;
+        assert_eq!(
+            strikes_after, strikes_before,
+            "zero-mention follow-up must not increment mention_spam strikes"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -9134,10 +9186,27 @@ mod tests {
             .evaluate(&cfg, &m301)
             .expect("301st single-mention message must exceed limit 300");
         assert_eq!(fired.rule_id, "mention_spam");
-        let bucket = engine.state.get(&(m301.guild_id, m301.author_id)).unwrap();
-        assert!(
-            bucket.mention_events.len() <= super::MAX_MENTION_EVENTS,
-            "mention history must remain strictly bounded"
+
+        // Exercise > MAX_MENTION_EVENTS distinct timestamps within STRIKE_RETENTION
+        // and verify retained history caps at MAX_MENTION_EVENTS.
+        let mut cap_cfg = default_automod_config();
+        cap_cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let cap_mention = cap_cfg.rules.get_mut("mention_spam").unwrap();
+        cap_mention.params["window_secs"] = serde_json::json!(600);
+        cap_mention.params["max_mentions_in_window"] = serde_json::json!(5000);
+        for i in 1..=(super::MAX_MENTION_EVENTS as u64 + 16) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut m = msg(1, "cap", 0, false, false);
+            m.author_id = 43;
+            m.message_id = 10_000 + i;
+            m.role_mentions = 1;
+            let _ = engine.evaluate(&cap_cfg, &m);
+        }
+        let cap_bucket = engine.state.get(&(1, 43)).unwrap();
+        assert_eq!(
+            cap_bucket.mention_events.len(),
+            super::MAX_MENTION_EVENTS,
+            "mention history must remain strictly bounded at MAX_MENTION_EVENTS"
         );
     }
 
@@ -9163,26 +9232,37 @@ mod tests {
         // Release any strike reserved during warmup.
         engine.release_fired(1, 42, "mention_spam", false, 1);
 
-        // Tail at t=0 (1 mention), 4 mentions at t+500ms, 2 mentions at t+10.25s:
-        // at t+10.25s the t=0 entry expired, leaving 4 + 2 = 6 > 5 in window.
+        // 2 mentions at t=0, 3 mentions at t+500ms (total 5 <= 5).
         let mut t0 = msg(1, "t0", 0, false, false);
         t0.message_id = 500;
-        t0.role_mentions = 1;
+        t0.role_mentions = 2;
         assert!(engine.evaluate(&cfg, &t0).is_none());
 
         tokio::time::advance(Duration::from_millis(500)).await;
         let mut t500 = msg(1, "t500", 0, false, false);
         t500.message_id = 501;
-        t500.role_mentions = 4;
+        t500.role_mentions = 3;
         assert!(engine.evaluate(&cfg, &t500).is_none());
 
+        // At t+10.25s, t=0 has expired (>= 10s) while t+500ms (9.75s) is still
+        // in-window. Adding 2 mentions must total 3 + 2 = 5 <= 5 (would be 7 > 5
+        // if t=0 were wrongly retained), and adding 1 more must reach 6 > 5
+        // (would be 3 <= 5 if t+500ms were wrongly evicted with t=0).
         tokio::time::advance(Duration::from_millis(9_750)).await;
-        let mut t10250 = msg(1, "t10250", 0, false, false);
-        t10250.message_id = 502;
-        t10250.role_mentions = 2;
+        let mut t10250a = msg(1, "t10250a", 0, false, false);
+        t10250a.message_id = 502;
+        t10250a.role_mentions = 2;
+        assert!(
+            engine.evaluate(&cfg, &t10250a).is_none(),
+            "expired t=0 observation must not push 3 + 2 = 5 over limit 5"
+        );
+
+        let mut t10250b = msg(1, "t10250b", 0, false, false);
+        t10250b.message_id = 503;
+        t10250b.role_mentions = 1;
         let fired = engine
-            .evaluate(&cfg, &t10250)
-            .expect("4 mentions at +500ms + 2 at +10.25s must exceed limit 5");
+            .evaluate(&cfg, &t10250b)
+            .expect("3 mentions at +500ms + 2 + 1 at +10.25s must exceed limit 5");
         assert_eq!(fired.rule_id, "mention_spam");
     }
 
@@ -9229,5 +9309,13 @@ mod tests {
             .expect("displaced mention_spam threshold must remain available");
         assert_eq!(follow_up.rule_id, "mention_spam");
         assert_eq!(follow_up.action.action, "warn");
+
+        // Conversely, the winning badword strike-1 reservation must remain held.
+        let mut badword_again = msg(1, "scam", 0, false, false);
+        badword_again.message_id = 3;
+        assert!(
+            engine.evaluate(&cfg, &badword_again).is_none(),
+            "winning badword strike-1 reservation must remain held"
+        );
     }
 }
