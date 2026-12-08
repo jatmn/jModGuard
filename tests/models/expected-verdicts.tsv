@@ -1,0 +1,6 @@
+# Expected Z3 `(check-sat)` verdict sequence per formal model under tests/models/.
+# Every .smt2 file under tests/models/ must appear here with its exact ordered
+# sat/unsat sequence; modifying, weakening, or dropping a proof fails CI unless
+# this manifest is intentionally updated alongside the model.
+tests/models/case-pagination.smt2	unsat unsat sat unsat unsat unsat
+tests/models/read-templates-and-deadlines.smt2	unsat unsat unsat sat
