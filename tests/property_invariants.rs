@@ -339,23 +339,36 @@ fn prop_custom_rule_scope_and_everyone_attempt_invariants() {
     }
 }
 
-struct TempDbFiles(Vec<PathBuf>);
+struct TempTestDir(PathBuf);
 
-impl Drop for TempDbFiles {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        let dir = std::env::temp_dir().join(format!(
+            "jmodguard_prop_{label}_{}_{:032x}",
+            std::process::id(),
+            rand::random::<u128>()
+        ));
+        builder
+            .create(&dir)
+            .expect("create private temp test directory");
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
     }
 }
 
-fn temp_db_path(label: &str, nonce: u64) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "jmodguard_prop_{label}_{}_{nonce:016x}.db",
-        std::process::id()
-    ))
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn store_options(path: &Path) -> GuildStoreOptions {
@@ -501,9 +514,9 @@ fn oracle_cmp(
 #[tokio::test]
 async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_deletes() {
     let mut rng = Rng::new(0x7007);
-    let catalog_path = temp_db_path("cases_cat", rng.next_u64());
-    let store_path = temp_db_path("cases_store", rng.next_u64());
-    let _cleanup = TempDbFiles(vec![catalog_path.clone(), store_path.clone()]);
+    let temp_dir = TempTestDir::new("cases");
+    let catalog_path = temp_dir.path("catalog.db");
+    let store_path = temp_dir.path("store.db");
 
     let catalog = Db::open(&catalog_path, 2).expect("open catalog");
     let reg = register_store(&catalog, StoreId::new(), StorePolicy::Shared)
@@ -683,7 +696,9 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
         CaseSort::Actor,
         CaseSort::Outcome,
     ];
-    let page_sizes = [1_u32, 3, 7, 35];
+    // Use small page sizes (< row count) so every (sort, direction) pair exercises
+    // multi-page keyset cursor resume and tie-breaking across page boundaries.
+    let page_sizes = [1_u32, 3, 7];
 
     // 1. Exhaustive sort x direction sweep against the in-memory oracle.
     for sort in sorts {
@@ -807,7 +822,7 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
 
         let mut collected = Vec::new();
         let mut after = None;
-        let mut first = true;
+        let mut pages = 0;
         loop {
             let page = store
                 .list_cases(
@@ -820,20 +835,19 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
                         sort,
                         descending,
                         after,
-                        include_total: first,
+                        include_total: pages == 0,
                     },
                     page_size,
                     limits,
                 )
                 .await
                 .expect("filtered list_cases");
-            if first {
+            if pages == 0 {
                 assert_eq!(
                     page.total,
                     Some(expected.len() as i64),
                     "trial {trial}: total mismatch"
                 );
-                first = false;
             }
             collected.extend(
                 page.entries
@@ -841,6 +855,11 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
                     .map(|(id, _)| id.as_str().to_owned()),
             );
             after = page.next;
+            pages += 1;
+            assert!(
+                pages <= expected.len() + 2,
+                "trial {trial} (sort={sort:?} desc={descending}): filtered pagination did not terminate"
+            );
             if after.is_none() {
                 break;
             }
@@ -851,7 +870,11 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
         );
     }
 
-    // 3. Cross-sort cursor rejection: a Date cursor must fail on Case/Action/Outcome sorts.
+    // 3. Cross-domain DB cursor rejection: a numeric Date cursor must fail on
+    //    text sorts (Case/Action/Outcome), and a text Action cursor must fail on
+    //    numeric sorts (Date/Subject/Actor) as well as Case/Outcome.
+    //    (Exact sort-enum binding across same-type sorts like Date vs Subject is
+    //    enforced by the API cursor envelope in `web::list_controls::decode_cursor`.)
     let date_page = store
         .list_cases(
             scope_a.clone(),
@@ -898,6 +921,58 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
             "expected CaseError::Invalid for {incompatible:?}, got {err:#}"
         );
     }
+    let action_page = store
+        .list_cases(
+            scope_a.clone(),
+            CaseListQuery {
+                filter: CaseFilter::default(),
+                search: None,
+                from_ms: None,
+                until_ms: None,
+                sort: CaseSort::Action,
+                descending: false,
+                after: None,
+                include_total: false,
+            },
+            3,
+            limits,
+        )
+        .await
+        .expect("action page");
+    let action_cursor = action_page.next.expect("expected next action cursor");
+    for incompatible in [
+        CaseSort::Date,
+        CaseSort::Subject,
+        CaseSort::Actor,
+        CaseSort::Case,
+        CaseSort::Outcome,
+    ] {
+        let cursor_json = serde_json::to_string(&action_cursor).expect("serialize action cursor");
+        let cloned_cursor = serde_json::from_str(&cursor_json).expect("deserialize action cursor");
+        let err = store
+            .list_cases(
+                scope_a.clone(),
+                CaseListQuery {
+                    filter: CaseFilter::default(),
+                    search: None,
+                    from_ms: None,
+                    until_ms: None,
+                    sort: incompatible,
+                    descending: false,
+                    after: Some(cloned_cursor),
+                    include_total: false,
+                },
+                3,
+                limits,
+            )
+            .await
+            .err()
+            .expect("incompatible action cursor must fail");
+        assert!(
+            matches!(err.downcast_ref::<CaseError>(), Some(CaseError::Invalid)),
+            "expected CaseError::Invalid for action cursor on {incompatible:?}, got {err:#}"
+        );
+    }
 
     // 4. Boundary-row deletion resilience: deleting the anchor row before reading
     //    the next page must resume at the exact next surviving row with zero skips/dups.
@@ -937,6 +1012,7 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
 
     let mut remainder = Vec::new();
     let mut after = Some(resume_cursor);
+    let mut resume_pages = 0;
     while let Some(cursor) = after {
         let page = store
             .list_cases(
@@ -962,6 +1038,11 @@ async fn prop_case_list_keyset_pagination_matches_oracle_and_survives_boundary_d
                 .map(|(id, _)| id.as_str().to_owned()),
         );
         after = page.next;
+        resume_pages += 1;
+        assert!(
+            resume_pages <= expected_remainder.len() + 2,
+            "boundary-delete resume loop did not terminate after anchor {anchor_id:?}"
+        );
     }
     assert_eq!(
         remainder, expected_remainder,
@@ -982,6 +1063,33 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
         AccessLevel::Settings,
     ];
     let mut rng = Rng::new(0x8008);
+
+    // Positive ground-truth check so a broken implementation returning None always fails.
+    for (idx, level) in levels.iter().enumerate() {
+        let role_id = (idx as i64) + 1;
+        assert_eq!(
+            access_level_for_roles(
+                &[AccessRole {
+                    role_id,
+                    level: *level
+                }],
+                &[role_id]
+            ),
+            Some(*level),
+            "known mapped role must grant {level:?}"
+        );
+    }
+
+    let oracle_access = |mappings: &[AccessRole], roles: &[i64]| -> Option<AccessLevel> {
+        let role_set: BTreeSet<i64> = roles.iter().copied().collect();
+        let mut best: Option<AccessLevel> = None;
+        for m in mappings {
+            if role_set.contains(&m.role_id) {
+                best = best.max(Some(m.level));
+            }
+        }
+        best
+    };
 
     for case in 0..256 {
         let map_len = rng.usize(10);
@@ -1005,6 +1113,16 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
 
         let level_a = access_level_for_roles(&mappings, &roles_a);
         let level_b = access_level_for_roles(&mappings, &roles_b);
+        assert_eq!(
+            level_a,
+            oracle_access(&mappings, &roles_a),
+            "case {case}: level_a diverged from oracle"
+        );
+        assert_eq!(
+            level_b,
+            oracle_access(&mappings, &roles_b),
+            "case {case}: level_b diverged from oracle"
+        );
         let mut union = roles_a.clone();
         union.extend_from_slice(&roles_b);
         let level_union = access_level_for_roles(&mappings, &union);
@@ -1058,9 +1176,26 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
     // mutate identity/category/behavior kind, or override system-admin commands.
     let shipped = default_commands();
     let perms = ["everyone", "mod", "admin", "owner", "invalid_perm"];
-    let other_names: Vec<String> = shipped.iter().map(|c| c.name.clone()).collect();
+    let all_names: Vec<String> = shipped.iter().map(|c| c.name.clone()).collect();
+    let all_shipped_aliases: Vec<String> = shipped
+        .iter()
+        .flat_map(|c| c.aliases.iter().cloned())
+        .collect();
     for cmd in &shipped {
         let shipped_rank = command_permission_rank(&cmd.permission).unwrap_or(0);
+        let other_labels: BTreeSet<String> = shipped
+            .iter()
+            .filter(|other| other.name != cmd.name)
+            .flat_map(|other| {
+                std::iter::once(other.name.to_ascii_lowercase())
+                    .chain(other.aliases.iter().map(|alias| alias.to_ascii_lowercase()))
+            })
+            .collect();
+        let other_alias_only: Vec<String> = shipped
+            .iter()
+            .filter(|other| other.name != cmd.name)
+            .flat_map(|other| other.aliases.iter().cloned())
+            .collect();
         for trial in 0..16 {
             let mut override_def = cmd.clone();
             override_def.builtin_override = rng.bool();
@@ -1075,10 +1210,16 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
                     default_reason: "spoofed".into(),
                 },
             };
-            override_def.aliases = vec![
-                rng.pick(&other_names).clone(),
+            let mut candidate_aliases = vec![
+                rng.pick(&all_names).clone(),
                 format!("custom_alias_{trial}"),
             ];
+            if !other_alias_only.is_empty() {
+                candidate_aliases.push(rng.pick(&other_alias_only).clone());
+            } else if !all_shipped_aliases.is_empty() {
+                candidate_aliases.push(rng.pick(&all_shipped_aliases).clone());
+            }
+            override_def.aliases = candidate_aliases;
 
             let effective = effective_builtin_command(&cmd.name, Some(&override_def))
                 .expect("shipped built-in must resolve");
@@ -1111,7 +1252,7 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
             } else {
                 for alias in &effective.aliases {
                     assert!(
-                        !other_names.iter().any(|n| n == alias && n != &cmd.name),
+                        !other_labels.contains(&alias.to_ascii_lowercase()),
                         "built-in {} kept conflicting alias {alias:?}",
                         cmd.name
                     );
@@ -1204,6 +1345,7 @@ fn prop_image_spam_hash_notes_and_policy_fail_closed() {
         &["delete", "ban", "warn"],
         &["delete", "timeout"],
     ];
+    let mut accepted_policies = 0_usize;
     for case in 0..256 {
         let mode = *rng.pick(&modes);
         let window_secs = *rng.pick(&[0_u64, 1, 60, 600, 601]);
@@ -1253,39 +1395,44 @@ fn prop_image_spam_hash_notes_and_policy_fail_closed() {
 
         let obj_res = image_spam::Policy::parse(&obj_rule);
         let arr_res = image_spam::Policy::parse(&arr_rule);
-        assert_eq!(
-            obj_res.is_ok(),
-            arr_res.is_ok(),
-            "case {case}: object vs array parse diverged"
-        );
         let bounds_ok = (1..=600).contains(&window_secs)
             && (2..=10).contains(&min_channels)
             && (1..=10).contains(&min_attachments);
+        let mode_and_actions_ok = match mode {
+            TEST_MODE => dry_run && chosen_actions.iter().all(|a| *a == "log"),
+            ENFORCE_MODE if dry_run => chosen_actions.iter().all(|a| *a == "log"),
+            ENFORCE_MODE => {
+                chosen_actions.contains(&"delete")
+                    && chosen_actions.contains(&"ban")
+                    && chosen_actions
+                        .iter()
+                        .all(|a| matches!(*a, "delete" | "ban" | "log"))
+            }
+            _ => false,
+        };
+        let expected_ok = bounds_ok && mode_and_actions_ok;
+        assert_eq!(
+            obj_res.is_ok(),
+            expected_ok,
+            "case {case}: object Policy::parse acceptance drifted (mode={mode:?}, dry_run={dry_run}, actions={chosen_actions:?})"
+        );
+        assert_eq!(
+            arr_res.is_ok(),
+            expected_ok,
+            "case {case}: array Policy::parse acceptance drifted (mode={mode:?}, dry_run={dry_run}, actions={chosen_actions:?})"
+        );
         if let (Ok(obj_pol), Ok(arr_pol)) = (obj_res, arr_res) {
-            assert!(bounds_ok, "case {case}: out-of-bounds policy accepted");
+            accepted_policies += 1;
+            assert!(
+                mode == TEST_MODE || mode == ENFORCE_MODE,
+                "case {case}: invalid mode {mode:?} accepted"
+            );
             assert_eq!(obj_pol.mode, arr_pol.mode);
             assert_eq!(obj_pol.window_secs, arr_pol.window_secs);
             assert_eq!(obj_pol.min_channels, arr_pol.min_channels);
             assert_eq!(obj_pol.min_attachments, arr_pol.min_attachments);
             assert_eq!(obj_pol.enforce, arr_pol.enforce);
-            if mode == TEST_MODE || dry_run {
-                assert!(
-                    !obj_pol.enforce,
-                    "case {case}: test/dry_run enabled enforce"
-                );
-                assert!(
-                    chosen_actions.iter().all(|a| *a == "log"),
-                    "case {case}: test/dry_run allowed punitive actions {chosen_actions:?}"
-                );
-            } else {
-                assert!(obj_pol.enforce);
-                assert!(chosen_actions.contains(&"delete") && chosen_actions.contains(&"ban"));
-                assert!(
-                    chosen_actions
-                        .iter()
-                        .all(|a| matches!(*a, "delete" | "ban" | "log"))
-                );
-            }
+            assert_eq!(obj_pol.enforce, mode == ENFORCE_MODE && !dry_run);
         }
         // Extra unknown field must always fail closed.
         let extra_rule = make_rule(serde_json::json!({
@@ -1297,6 +1444,55 @@ fn prop_image_spam_hash_notes_and_policy_fail_closed() {
         }));
         assert!(image_spam::Policy::parse(&extra_rule).is_err());
     }
+    assert!(
+        accepted_policies > 0,
+        "expected randomized sweep to accept at least one valid policy"
+    );
+
+    // Explicit invalid_mode rejection even with valid bounds and valid enforcing actions.
+    let invalid_mode_rule = |params| RuleDef {
+        name: "image_spam".into(),
+        description: String::new(),
+        enabled: true,
+        dry_run: false,
+        params,
+        actions: ["delete", "ban"]
+            .into_iter()
+            .map(|a| ActionDef {
+                at: 1,
+                action: a.to_owned(),
+                duration_minutes: 0,
+                delete_days: 0,
+                purge_last_hour: false,
+                reason: String::new(),
+            })
+            .collect(),
+        skip_moderators: true,
+        whitelist_channels: vec![],
+        whitelist_roles: vec![],
+        whitelist_users: vec![],
+        include_channels: vec![],
+        log_automod: true,
+        open_case: true,
+    };
+    assert!(
+        image_spam::Policy::parse(&invalid_mode_rule(serde_json::json!({
+            "mode": "invalid_mode",
+            "window_secs": 60,
+            "min_channels": 3,
+            "min_attachments": 2,
+        })))
+        .is_err()
+    );
+    assert!(
+        image_spam::Policy::parse(&invalid_mode_rule(serde_json::json!([
+            "invalid_mode",
+            60,
+            3,
+            2,
+        ])))
+        .is_err()
+    );
 }
 
 /// Historical bug cluster: Discord duration formatting bijective roundtrip,

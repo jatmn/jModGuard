@@ -389,6 +389,19 @@ mod tests {
                 assert!(res.is_err(), "case {case}: reversed date window must fail");
             } else {
                 let controls = res.unwrap_or_else(|_| panic!("case {case}: valid query failed"));
+                let expected_from_ms = NaiveDate::from_ymd_opt(2026, 5, day_a)
+                    .unwrap()
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis();
+                let expected_until_ms = NaiveDate::from_ymd_opt(2026, 5, day_b)
+                    .unwrap()
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis()
+                    + 86_400_000;
+                assert_eq!(controls.from_ms, Some(expected_from_ms));
+                assert_eq!(controls.until_ms, Some(expected_until_ms));
                 let diff_days = i64::from(day_b - day_a + 1);
                 assert_eq!(
                     controls.until_ms.unwrap() - controls.from_ms.unwrap(),
@@ -398,14 +411,26 @@ mod tests {
             }
         }
 
-        // Oversized cursor must be rejected on both encode and decode.
+        // Oversized cursor must be rejected on both encode and decode, even when
+        // the decode input is a syntactically valid Base64-encoded Cursor envelope.
         let huge = "a".repeat(MAX_CURSOR_BYTES);
         assert!(
             encode_cursor("cases", TestSort::Date, SortDirection::Desc, huge.as_str()).is_err()
         );
+        let oversized_valid_cursor = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&Cursor {
+                version: CURSOR_VERSION,
+                list: "cases".to_owned(),
+                sort: TestSort::Date,
+                dir: SortDirection::Desc,
+                anchor: huge,
+            })
+            .unwrap(),
+        );
+        assert!(oversized_valid_cursor.len() > MAX_CURSOR_BYTES);
         assert!(
             decode_cursor::<_, String>(
-                &"A".repeat(MAX_CURSOR_BYTES + 1),
+                &oversized_valid_cursor,
                 "cases",
                 TestSort::Date,
                 SortDirection::Desc
