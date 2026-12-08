@@ -1,7 +1,7 @@
 ; A cache entry is the complete SQL byte string. `kind` models the
 ; deterministic verdict of `sql_kind` (0=Read, 1=Mutation, 2=Schema, 3=Other)
 ; and `valid` models whether parsing succeeds without error. This proves cache
-; soundness for read, mutation, and reclaim caches independent of SQL grammar.
+; soundness for `SqlKindCache` (cap 512) independent of SQLite grammar details.
 (set-logic ALL)
 (declare-fun valid (String) Bool)
 (declare-fun kind (String) Int)

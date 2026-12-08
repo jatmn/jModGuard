@@ -1586,8 +1586,9 @@ static RECLAIM_SQL_CACHE: std::sync::LazyLock<parking_lot::RwLock<ReclaimSqlCach
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(ReclaimSqlCache::new()));
 
 /// Cached wrapper around [`sql_kind`]. Cache keys compare the complete SQL byte
-/// string and only store successful parser verdicts; oversized, invalid, or
-/// multi-statement inputs fail closed without entering the cache.
+/// string and only store successful parser verdicts; oversized SQL (`> 4096`
+/// bytes) bypasses caching and is still validated directly via [`sql_kind`],
+/// while invalid or multi-statement inputs fail closed without entering the cache.
 fn cached_sql_kind(sql: &str) -> Result<SqlKind> {
     if sql.len() > SQL_CACHE_MAX_BYTES {
         return sql_kind(sql);
@@ -3788,27 +3789,51 @@ mod tests {
         for i in 0..=SQL_KIND_CACHE_CAPACITY + 8 {
             let read_sql = format!("SELECT {i}");
             assert!(require_read_sql(&read_sql).is_ok());
+            assert_eq!(SQL_KIND_CACHE.read().get(&read_sql), Some(SqlKind::Read));
             assert!(require_read_sql(&read_sql).is_ok());
             assert!(require_mutation_sql(&read_sql).is_err());
 
             let mut_sql = format!("UPDATE counter SET value = {i}");
             assert!(require_mutation_sql(&mut_sql).is_ok());
+            assert_eq!(SQL_KIND_CACHE.read().get(&mut_sql), Some(SqlKind::Mutation));
             assert!(require_mutation_sql(&mut_sql).is_ok());
             assert!(require_read_sql(&mut_sql).is_err());
         }
+        // FIFO eviction must have evicted the earliest keys while keeping the cap full.
+        assert_eq!(SQL_KIND_CACHE.read().entries.len(), SQL_KIND_CACHE_CAPACITY);
+        assert!(SQL_KIND_CACHE.read().get("SELECT 0").is_none());
+        assert!(require_read_sql("SELECT 0").is_ok());
+        assert_eq!(SQL_KIND_CACHE.read().get("SELECT 0"), Some(SqlKind::Read));
+
         for i in 0..=RECLAIM_SQL_CACHE_CAPACITY + 8 {
             let reclaim_sql = format!("DELETE FROM events WHERE id = {i}");
             assert!(require_reclaim_sql(&reclaim_sql).is_ok());
+            assert!(RECLAIM_SQL_CACHE.read().contains(&reclaim_sql));
             assert!(require_reclaim_sql(&reclaim_sql).is_ok());
         }
+        assert_eq!(
+            RECLAIM_SQL_CACHE.read().entries.len(),
+            RECLAIM_SQL_CACHE_CAPACITY
+        );
+        assert!(
+            !RECLAIM_SQL_CACHE
+                .read()
+                .contains("DELETE FROM events WHERE id = 0")
+        );
+        assert!(require_reclaim_sql("DELETE FROM events WHERE id = 0").is_ok());
+        assert!(
+            RECLAIM_SQL_CACHE
+                .read()
+                .contains("DELETE FROM events WHERE id = 0")
+        );
+
         assert!(require_reclaim_sql("DELETE FROM unapproved_table WHERE id = 1").is_err());
         assert!(require_read_sql("SELECT 1; DELETE FROM events").is_err());
         assert!(require_mutation_sql("UPDATE counter SET value=1; DROP TABLE counter").is_err());
         let oversized_read = format!("SELECT 1{}", " ".repeat(SQL_CACHE_MAX_BYTES + 16));
         assert!(require_read_sql(&oversized_read).is_ok());
+        assert!(SQL_KIND_CACHE.read().get(&oversized_read).is_none());
         assert!(require_mutation_sql(&oversized_read).is_err());
-        assert!(SQL_KIND_CACHE.read().entries.len() <= SQL_KIND_CACHE_CAPACITY);
-        assert!(RECLAIM_SQL_CACHE.read().entries.len() <= RECLAIM_SQL_CACHE_CAPACITY);
     }
 
     #[test]
