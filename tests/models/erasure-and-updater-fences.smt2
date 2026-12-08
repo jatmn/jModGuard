@@ -45,7 +45,16 @@
 (declare-const job_placement_rev Int)
 (declare-const current_placement_rev Int)
 
-(define-fun placement_matches () Bool
+; clear_erased_placement_conn enforces placement identity twice inside one
+; primary write transaction:
+;   1. Rust precheck: `ensure!(&current == expected, GuildWriteFenced)`
+;   2. SQL predicate: `DELETE ... WHERE guild_id=?1 AND store_id=?2 AND revision=?3`
+(define-fun rust_placement_precheck () Bool
+  (and placement_exists
+       (= job_store_id current_store_id)
+       (= job_placement_rev current_placement_rev)))
+
+(define-fun sql_delete_matches_identity () Bool
   (and placement_exists
        (= job_store_id current_store_id)
        (= job_placement_rev current_placement_rev)))
@@ -58,13 +67,14 @@
 (define-fun placement_deleted () Bool
   (and (not guild_write_fenced)
        job_row_matches_5tuple
-       placement_matches))
+       rust_placement_precheck
+       sql_delete_matches_identity))
 
 (define-fun placement_fenced_err () Bool
   (and (not guild_write_fenced)
        job_row_matches_5tuple
        placement_exists
-       (not placement_matches)))
+       (not rust_placement_precheck)))
 
 ; 1. SignatureExpiry::Enforce never accepts a signature at or past not_after
 ;    (unsat).
@@ -123,16 +133,32 @@
 (check-sat)
 (pop)
 
-; 6. Counterexample to clearing placement by guild_id alone without store_id
-;    and placement_revision fencing (sat): a stale erasure job can delete a
-;    rejoined guild's replacement placement.
+; 6. Defense-in-depth proof: a guild-ID-only DELETE sitting behind the Rust
+;    `&current == expected` precheck in the same write transaction still cannot
+;    delete a superseded replacement placement (unsat).
 (push)
-(define-fun buggy_placement_deleted () Bool
+(define-fun guild_only_delete_with_rust_precheck () Bool
+  (and (not guild_write_fenced)
+       job_row_matches_5tuple
+       rust_placement_precheck
+       placement_exists))
+(assert (or (not (= job_store_id current_store_id))
+            (not (= job_placement_rev current_placement_rev))))
+(assert guild_only_delete_with_rust_precheck)
+(check-sat)
+(pop)
+
+; 7. Counterexample to removing BOTH the Rust `&current == expected` precheck
+;    AND the SQL `store_id`/`revision` identity predicates (sat): a stale
+;    erasure job deleting by `guild_id` alone can wipe a rejoined guild's live
+;    replacement placement.
+(push)
+(define-fun unguarded_guild_only_delete () Bool
   (and (not guild_write_fenced)
        job_row_matches_5tuple
        placement_exists))
 (assert (not (= job_placement_rev current_placement_rev)))
-(assert buggy_placement_deleted)
+(assert unguarded_guild_only_delete)
 (assert (not placement_deleted))
 (check-sat)
 (get-value (job_store_id current_store_id job_placement_rev current_placement_rev))

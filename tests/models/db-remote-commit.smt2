@@ -55,20 +55,37 @@
 
 ; 2. Counterexample to treating a clean ROLLBACK response after commit_started
 ;    as proof of rollback without primary receipt reconciliation (sat):
-;    The server can apply COMMIT and drop the response; a follow-up ROLLBACK
-;    may still finish cleanly on a fresh/reset server state while the mutation
-;    is already durable on the primary.
+;    Models the server transaction transition when COMMIT is sent:
+;    - `server_committed` holds iff the transaction was open and COMMIT reached
+;      the primary.
+;    - `client_sees_commit_err` holds if COMMIT failed to reach the server OR
+;      its response was dropped in flight.
+;    - Once COMMIT closed the server transaction (`not server_tx_open_after`),
+;      a subsequent cleanup ROLLBACK on a reset/no-op connection can still
+;      return Ok (`rollback_response_ok`).
+;    Thus `client_sees_commit_err` and `rollback_response_ok` do NOT imply
+;    `(not server_committed)`.
 (push)
-(declare-const commit_applied_on_primary Bool)
-(declare-const rollback_response_ok Bool)
-(define-fun naive_reports_rolled_back () Bool rollback_response_ok)
+(declare-const server_tx_open_before Bool)
+(declare-const commit_reached_primary Bool)
+(declare-const commit_response_lost Bool)
+(declare-const rollback_ok_when_no_tx_open Bool)
+(define-fun server_committed () Bool
+  (and server_tx_open_before commit_reached_primary))
+(define-fun server_tx_open_after () Bool
+  (and server_tx_open_before (not commit_reached_primary)))
+(define-fun client_sees_commit_err () Bool
+  (or (not commit_reached_primary) commit_response_lost))
+(define-fun rollback_response_ok () Bool
+  (or server_tx_open_after rollback_ok_when_no_tx_open))
 (assert is_remote)
 (assert commit_started)
-(assert commit_applied_on_primary)
+(assert server_tx_open_before)
+(assert client_sees_commit_err)
 (assert rollback_response_ok)
-(assert naive_reports_rolled_back)
+(assert server_committed)
 (check-sat)
-(get-value (commit_applied_on_primary rollback_response_ok))
+(get-value (commit_reached_primary commit_response_lost server_tx_open_after rollback_ok_when_no_tx_open server_committed rollback_response_ok))
 (pop)
 
 ; 3. Exact partition of remote post-commit_started outcomes: outcome_ok,

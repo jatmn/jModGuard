@@ -8,6 +8,7 @@
 (declare-const ever_banned Bool)
 (declare-const has_pending_ban Bool)
 (declare-const has_target_check Bool)
+(declare-const has_cleanup_after Bool)
 (declare-const cleanup_after_ms Int)
 (declare-const now_ms Int)
 
@@ -34,11 +35,14 @@
 (define-fun sql_pending_needs_check () Bool
   (< sql_checked (max_i sql_gap sql_departed)))
 
+(define-fun sql_cleanup_due () Bool
+  (and has_cleanup_after (<= cleanup_after_ms now_ms)))
+
 (define-fun sql_selected () Bool
   (and (not is_current)
        (not is_banned)
        (not ever_banned)
-       (<= cleanup_after_ms now_ms)
+       sql_cleanup_due
        (or history_ready sql_pending_needs_check)
        (not has_pending_ban)
        (not has_target_check)))
@@ -58,7 +62,8 @@
   (and (not rust_needs_check_member) history_ready))
 
 ; 1. Protected-member exclusion: SQL never selects a current, banned,
-;    ever-banned, pending-ban, target-check, or not-yet-due member (unsat).
+;    ever-banned, pending-ban, target-check, missing-deadline, or not-yet-due
+;    member (unsat).
 (push)
 (assert sql_selected)
 (assert (or is_current
@@ -66,6 +71,7 @@
             ever_banned
             has_pending_ban
             has_target_check
+            (not has_cleanup_after)
             (> cleanup_after_ms now_ms)))
 (check-sat)
 (pop)
@@ -112,20 +118,25 @@
 (get-value (has_gap has_departed has_checked))
 (pop)
 
-; 6. Counterexample to omitting the `ever_banned = 0` SQL guard (sat):
-;    A previously banned, currently unbanned non-member would be selected and
-;    advance to CheckBan for cleanup deletion.
+; 6. Candidate-selection defense-in-depth witness for omitting `ever_banned = 0`
+;    in MEMBER_CLEANUP_CANDIDATE_SQL (sat):
+;    Normal ban-history writes clear `cleanup_after_ms`, and settlement
+;    independently checks `MemberRetention::Ordinary` before deleting. For an
+;    inconsistent stored row where `ever_banned = 1` still carries a due
+;    `cleanup_after_ms`, omitting `ever_banned = 0` in SQL would still select
+;    the row and dispatch it to `CheckBan`.
 (push)
 (define-fun buggy_sql_selected () Bool
   (and (not is_current)
        (not is_banned)
-       (<= cleanup_after_ms now_ms)
+       sql_cleanup_due
        (or history_ready sql_pending_needs_check)
        (not has_pending_ban)
        (not has_target_check)))
 (assert ever_banned)
+(assert has_cleanup_after)
 (assert buggy_sql_selected)
 (assert step_check_ban)
 (check-sat)
-(get-value (ever_banned history_ready has_gap cleanup_after_ms now_ms))
+(get-value (ever_banned has_cleanup_after history_ready has_gap cleanup_after_ms now_ms))
 (pop)
