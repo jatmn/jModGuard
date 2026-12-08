@@ -606,6 +606,48 @@ impl Drop for CallerCancel {
 
 /// Run synchronous database setup with the same caller-abandon signal as pooled
 /// work. Cold guild-store opens must yield so request deadlines can be polled.
+/// Offloads blocking libSQL work onto a thread whose Tokio context is
+/// `MultiThread`. On a `MultiThread` caller runtime (production bot/API), uses
+/// the caller's own `tokio::task::spawn_blocking` directly with zero extra
+/// resources. On a `CurrentThread` runtime, dispatches to a lazy multi-thread
+/// offload pool so `DbRuntime::block_on` can take `block_in_place` instead of
+/// spawning a fresh OS thread via `std::thread::scope` on every SQL statement.
+fn spawn_db_blocking<T, F>(work: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread => {
+            static CURRENT_THREAD_OFFLOAD: std::sync::LazyLock<tokio::runtime::Runtime> =
+                std::sync::LazyLock::new(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .max_blocking_threads(512)
+                        .thread_keep_alive(std::time::Duration::from_secs(5))
+                        .thread_name("jmodguard-db-blocking")
+                        .build()
+                        .expect("failed to build db blocking offload runtime")
+                });
+            // Keep a blocking task active on the caller's CurrentThread runtime
+            // so Tokio's paused-clock scheduler never auto-advances virtual time
+            // while the DB call runs on the MultiThread offload worker.
+            tokio::task::spawn_blocking(move || {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                drop(CURRENT_THREAD_OFFLOAD.spawn_blocking(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    let _ = tx.send(result);
+                }));
+                match rx.recv().expect("db blocking offload worker exited") {
+                    Ok(value) => value,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            })
+        }
+        _ => tokio::task::spawn_blocking(work),
+    }
+}
+
 pub(crate) async fn run_cancellable_db_work<T, F>(work: F) -> Result<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
@@ -614,7 +656,7 @@ where
     let probe = current_startup_probe();
     let watch = crate::db_compat::AbandonWatch::new();
     let _caller = CallerCancel::arm(Arc::clone(&watch));
-    tokio::task::spawn_blocking(move || {
+    spawn_db_blocking(move || {
         let _probe = enter_startup_probe(probe);
         let _caller = crate::db_compat::enter_caller_abandon(watch);
         work()
@@ -705,7 +747,7 @@ impl Db {
             "cannot run post-restore bootstrap on a read-only database"
         );
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        spawn_db_blocking(move || {
             let opts_defaults = GuildSettings {
                 prefix: default_prefix.clone(),
                 bot_name: GuildSettings::default().bot_name,
@@ -1837,7 +1879,7 @@ impl Db {
         let remote = self.remote;
         let watch = crate::db_compat::AbandonWatch::new();
         let _caller = CallerCancel::arm(Arc::clone(&watch));
-        tokio::task::spawn_blocking(move || {
+        spawn_db_blocking(move || {
             let _caller = crate::db_compat::enter_caller_abandon(watch);
             let mut slot = slot
                 .lock()
