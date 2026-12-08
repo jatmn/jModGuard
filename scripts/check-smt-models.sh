@@ -32,10 +32,37 @@ if ! command -v z3 >/dev/null 2>&1; then
 fi
 
 python3 - "$manifest" "${models[@]}" <<'PY'
-import re, subprocess, sys
+import os, re, subprocess, sys
 
 manifest_path = sys.argv[1]
 discovered = sys.argv[2:]
+timeout_sec = int(os.environ.get("JMODGUARD_Z3_TIMEOUT_SEC", "30"))
+
+def strip_smt_comments_and_strings(text):
+    out = []
+    in_string = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_string = False
+            i += 1
+        elif ch == ';':
+            while i < n and text[i] != '\n':
+                i += 1
+        elif ch == '"':
+            in_string = True
+            out.append('""')
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 expected = {}
 with open(manifest_path, "r", encoding="utf-8") as f:
@@ -70,7 +97,20 @@ if missing_from_disk:
 
 for model in discovered:
     exp = expected[model]
-    proc = subprocess.run(["z3", model], capture_output=True, text=True)
+    with open(model, "r", encoding="utf-8") as f:
+        code = strip_smt_comments_and_strings(f.read())
+    if re.search(r"\(\s*echo\b", code):
+        print(f"check-smt-models: {model} contains forbidden (echo ...) command", file=sys.stderr)
+        sys.exit(1)
+    check_sat_count = len(re.findall(r"\(\s*check-sat(?:-assuming)?\b", code))
+    if check_sat_count != len(exp):
+        print(f"check-smt-models: {model}: expected {len(exp)} (check-sat) commands per manifest, found {check_sat_count}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        proc = subprocess.run(["z3", model], capture_output=True, text=True, timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        print(f"check-smt-models: z3 timed out after {timeout_sec}s on {model}", file=sys.stderr)
+        sys.exit(1)
     if proc.returncode != 0:
         print(f"check-smt-models: z3 failed on {model} (exit {proc.returncode}):\n{proc.stdout}{proc.stderr}", file=sys.stderr)
         sys.exit(1)
