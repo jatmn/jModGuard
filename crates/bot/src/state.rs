@@ -2743,22 +2743,80 @@ impl BotState {
 /// pattern still exceeds the set budget).
 const BADWORD_SET_SIZE_LIMIT: usize = 2_000_000;
 const BADWORD_SET_NEST_LIMIT: u32 = 50;
+const BADWORD_MATCHER_CACHE_MAX: usize = 128;
+
+struct BadwordMatcherInner {
+    sets: Vec<regex::RegexSet>,
+    fallback: Vec<Regex>,
+    /// Retained `Arc`-backed individual regexes for non-ASCII inputs: in `regex`,
+    /// `\b` Unicode word boundaries can cause a `RegexSet`'s lazy DFA to quit on
+    /// non-ASCII bytes and fall back to PikeVM, whereas individual `Regex`es keep
+    /// their literal prefilters.
+    individual: Vec<Regex>,
+}
+
+struct BadwordMatcherCache {
+    entries: HashMap<Vec<Box<str>>, Arc<BadwordMatcherInner>>,
+    order: std::collections::VecDeque<Vec<Box<str>>>,
+}
+
+impl BadwordMatcherCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &[Box<str>]) -> Option<Arc<BadwordMatcherInner>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: Vec<Box<str>>, matcher: Arc<BadwordMatcherInner>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= BADWORD_MATCHER_CACHE_MAX {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, matcher);
+    }
+}
+
+static BADWORD_MATCHER_CACHE: std::sync::LazyLock<parking_lot::Mutex<BadwordMatcherCache>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(BadwordMatcherCache::new()));
 
 /// Single-pass multi-pattern matcher for a guild's compiled badword rules.
 #[derive(Default, Clone)]
 pub struct BadwordMatcher {
-    sets: Vec<regex::RegexSet>,
-    fallback: Vec<Regex>,
+    inner: Option<Arc<BadwordMatcherInner>>,
 }
 
 impl BadwordMatcher {
     pub fn from_regexes(regexes: Vec<Regex>) -> Self {
-        let mut matcher = Self::default();
         if regexes.is_empty() {
-            return matcher;
+            return Self::default();
         }
-        Self::compile_partition(&regexes, &mut matcher.sets, &mut matcher.fallback);
-        matcher
+        let key: Vec<Box<str>> = regexes.iter().map(|re| re.as_str().into()).collect();
+        if let Some(cached) = BADWORD_MATCHER_CACHE.lock().get(&key) {
+            return Self {
+                inner: Some(cached),
+            };
+        }
+        let mut sets = Vec::new();
+        let mut fallback = Vec::new();
+        Self::compile_partition(&regexes, &mut sets, &mut fallback);
+        let inner = Arc::new(BadwordMatcherInner {
+            sets,
+            fallback,
+            individual: regexes,
+        });
+        BADWORD_MATCHER_CACHE.lock().insert(key, Arc::clone(&inner));
+        Self { inner: Some(inner) }
     }
 
     fn compile_partition(
@@ -2789,13 +2847,20 @@ impl BadwordMatcher {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty() && self.fallback.is_empty()
+        self.inner.is_none()
     }
 
     #[inline]
     pub fn is_match(&self, text: &str) -> bool {
-        self.sets.iter().any(|set| set.is_match(text))
-            || self.fallback.iter().any(|re| re.is_match(text))
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
+        if text.is_ascii() {
+            inner.sets.iter().any(|set| set.is_match(text))
+                || inner.fallback.iter().any(|re| re.is_match(text))
+        } else {
+            inner.individual.iter().any(|re| re.is_match(text))
+        }
     }
 }
 

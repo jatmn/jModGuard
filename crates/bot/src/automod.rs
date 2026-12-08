@@ -9343,12 +9343,21 @@ mod tests {
     #[test]
     fn badword_matcher_matches_sequential_regexes_and_borrows_clean_ascii() {
         use super::MessageText;
-        let patterns: Vec<regex::Regex> = (0..200)
+        let alpha_tag = |i: usize| -> String {
+            let a = (b'a' + (i / 26) as u8) as char;
+            let b = (b'a' + (i % 26) as u8) as char;
+            format!("forbidden{a}{b}")
+        };
+        let mut patterns: Vec<regex::Regex> = (0..200)
             .map(|i| {
-                jmodguard::normalize::compile_user_regex(&format!(r"\bforbiddenword{i}\b")).unwrap()
+                jmodguard::normalize::compile_user_regex(&format!(r"\b{}\b", alpha_tag(i))).unwrap()
             })
             .collect();
+        patterns.push(jmodguard::normalize::compile_user_regex("^RAWONLY$").unwrap());
         let matcher = crate::state::BadwordMatcher::from_regexes(patterns.clone());
+        // Identical validated pattern lists reuse the cached compiled matcher.
+        let matcher_reused = crate::state::BadwordMatcher::from_regexes(patterns.clone());
+        assert!(!matcher_reused.is_empty());
 
         // Clean lowercase ASCII borrows directly without allocating normalized or compact.
         let clean = MessageText::new("just_a_normal_single_word");
@@ -9356,18 +9365,33 @@ mod tests {
         assert!(std::ptr::eq(clean.compact(), clean.raw));
         assert!(!clean.matches_badword(&matcher));
 
-        for sample in [
-            "ordinary discord chat message with nothing bad inside",
-            "hello world 12345 testing leetspeak",
-            "f0rb1dd3nw0rd199",
-            "f o r b i d d e n w o r d 4 2",
-            "FORBIDDENWORD0",
-            "café naïve résumé",
-        ] {
+        let cases = [
+            // Misses (ASCII + Unicode with accents/emoji)
+            (
+                "ordinary discord chat message with nothing bad inside",
+                false,
+            ),
+            ("hello world 12345 testing leetspeak", false),
+            ("naïve résumé and café ☕ what a lovely place!", false),
+            // Raw-only match (would miss if lowercased/normalized)
+            ("RAWONLY", true),
+            // Normalized-pass matches (uppercase, leetspeak, combining accents)
+            ("FORBIDDENAA", true),
+            ("check f0rb1dd3nhr please", true),
+            ("café fôrbíddénab ☕", true),
+            // Compact-pass match (spaced out bypass)
+            ("f o r b i d d e n a c", true),
+        ];
+        for (sample, expected) in cases {
             let text = MessageText::new(sample);
+            let ref_norm = normalize::normalize_lenient(sample);
+            let ref_compact = normalize::compact_normalized(&ref_norm);
+            assert_eq!(text.normalized(), ref_norm, "normalized drift on {sample}");
+            assert_eq!(text.compact(), ref_compact, "compact drift on {sample}");
             let seq = patterns.iter().any(|r| r.is_match(sample))
-                || patterns.iter().any(|r| r.is_match(text.normalized()))
-                || patterns.iter().any(|r| r.is_match(text.compact()));
+                || patterns.iter().any(|r| r.is_match(&ref_norm))
+                || patterns.iter().any(|r| r.is_match(&ref_compact));
+            assert_eq!(seq, expected, "unexpected baseline expectation on {sample}");
             assert_eq!(text.matches_badword(&matcher), seq, "mismatch on {sample}");
         }
     }
