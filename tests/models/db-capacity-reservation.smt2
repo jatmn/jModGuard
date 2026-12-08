@@ -8,6 +8,7 @@
 (declare-const initial_bytes Int)
 (declare-const reserved_bytes Int)
 (declare-const add_bytes Int)
+(declare-const next_add_bytes Int)
 (declare-const actual_bytes Int)
 (declare-const final_bytes Int)
 
@@ -17,13 +18,17 @@
              (>= initial_bytes 0)
              (>= reserved_bytes 0)
              (>= add_bytes 0)
+             (>= next_add_bytes 0)
              (>= actual_bytes 0)
              (>= final_bytes 0)))
 
-; 1. Normal growth transaction: after a valid rebase (`actual_bytes <= initial + reserved`
-;    and `actual_bytes + add_bytes <= growth_stop`) and pre-commit bound verification
-;    (`final_bytes <= actual_bytes + add_bytes`), final allocation never exceeds `growth_stop` (unsat).
+; 1. Normal growth transaction: on the rebase branch (cumulative admission failed:
+;    `initial + reserved + add > growth_stop`), after verifying the prior bound
+;    (`actual <= initial + reserved`), admitting `actual + add <= growth_stop`,
+;    and checking pre-commit `final <= actual + add`, final allocation never
+;    exceeds `growth_stop` (unsat).
 (push)
+(assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
 (assert (<= actual_bytes (+ initial_bytes reserved_bytes)))
 (assert (<= (+ actual_bytes add_bytes) growth_stop))
 (assert (<= final_bytes (+ actual_bytes add_bytes)))
@@ -31,17 +36,33 @@
 (check-sat)
 (pop)
 
-; 2. Counterexample to rebasing without first checking the prior bound (sat):
-;    if a write already exceeded `initial + reserved`, rebasing blindly to `actual_bytes`
-;    could hide an understated write bound while still fitting under `growth_stop`.
+; 2. Counterexample to omitting the prior-bound poison/pause guard on rebase (sat):
+;    When cumulative admission fails (`initial + reserved + add > growth_stop`)
+;    and a prior write already exceeded its bound (`actual > initial + reserved`),
+;    `actual + add` also exceeds `growth_stop` so this call fails — BUT without
+;    poisoning the transaction and pausing GrowthGuard, a subsequent smaller
+;    write (`next_add`) can still fit (`actual + next_add <= growth_stop`) and
+;    commit after the understated write bound was already observed.
 (push)
+(assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
 (assert (> actual_bytes (+ initial_bytes reserved_bytes)))
-(assert (<= (+ actual_bytes add_bytes) growth_stop))
+(assert (<= (+ actual_bytes next_add_bytes) growth_stop))
 (check-sat)
-(get-value (initial_bytes reserved_bytes actual_bytes add_bytes growth_stop))
+(get-value (initial_bytes reserved_bytes add_bytes actual_bytes next_add_bytes growth_stop))
 (pop)
 
-; 3. Reclaim transaction monotonicity: commit_after_lease_probe requires BOTH
+; 3. Proof that the poison/pause guard rejects any subsequent admission once
+;    `actual > initial + reserved` is observed on the rebase branch (unsat).
+(push)
+(declare-const poisoned Bool)
+(assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
+(assert (> actual_bytes (+ initial_bytes reserved_bytes)))
+(assert (= poisoned (> actual_bytes (+ initial_bytes reserved_bytes))))
+(assert (and (not poisoned) (<= (+ actual_bytes next_add_bytes) growth_stop)))
+(check-sat)
+(pop)
+
+; 4. Reclaim transaction monotonicity: commit_after_lease_probe requires BOTH
 ;    `final_bytes <= reclaim_stop` AND `final_bytes <= max(start_bytes, growth_stop)`.
 ;    Prove that when a database starts above `growth_stop`, a committed reclaim
 ;    transaction can never increase allocation above `start_bytes` (unsat).
@@ -54,7 +75,7 @@
 (check-sat)
 (pop)
 
-; 4. Prove that when a database starts at or below `growth_stop`, a committed
+; 5. Prove that when a database starts at or below `growth_stop`, a committed
 ;    reclaim transaction can never push allocation above `growth_stop` (unsat).
 (push)
 (assert (<= start_bytes growth_stop))

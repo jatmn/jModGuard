@@ -149,17 +149,23 @@ fn prop_known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes() {
         ];
         let compiled = CompiledList::new(&rows);
 
-        let sample = match case % 4 {
-            0 => gen_string(&mut rng, 40),
-            1 => format!("check https://{host}/{path}extra now"),
-            2 => format!("visit {phrase} today"),
-            _ => format!("{} https://{host}/{path}x", gen_string(&mut rng, 12)),
+        let (sample, must_match) = match case % 4 {
+            0 => (gen_string(&mut rng, 40), false),
+            1 => (format!("check https://{host}/{path}extra now"), true),
+            2 => (phrase.clone(), true),
+            _ => (
+                format!("{} https://{host}/{path}x", gen_string(&mut rng, 12)),
+                true,
+            ),
         };
         let norm = normalize_lenient(&sample);
         let compact = compact_normalized(&norm);
         let eager = compiled.matches(&sample);
         let forms = compiled.matches_forms(&sample, &norm, &compact);
         let lazy = compiled.matches_lazy_forms(&sample, || &norm, || &compact);
+        if must_match {
+            assert!(eager, "case {case}: expected positive match on {sample:?}");
+        }
         assert_eq!(eager, forms, "case {case}: eager != forms on {sample:?}");
         assert_eq!(eager, lazy, "case {case}: eager != lazy on {sample:?}");
 
@@ -196,9 +202,9 @@ fn prop_template_render_is_non_recursive_and_respects_scalar_bound() {
         let limit = rng.usize(64);
         let bounded = render_bounded(&template, &vars, limit);
         assert!(
-            bounded.chars().count() <= limit,
-            "case {case}: render_bounded exceeded limit {limit}: len={} ({bounded:?})",
-            bounded.chars().count()
+            bounded.encode_utf16().count() <= limit,
+            "case {case}: render_bounded exceeded UTF-16 code-unit limit {limit}: len={} ({bounded:?})",
+            bounded.encode_utf16().count()
         );
     }
 }
