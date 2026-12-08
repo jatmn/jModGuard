@@ -1509,9 +1509,100 @@ fn sql_kind(sql: &str) -> Result<SqlKind> {
     })
 }
 
+const SQL_CACHE_MAX_BYTES: usize = 4096;
+const SQL_KIND_CACHE_CAPACITY: usize = 512;
+const RECLAIM_SQL_CACHE_CAPACITY: usize = 128;
+
+struct SqlKindCache {
+    entries: std::collections::HashMap<Box<str>, SqlKind>,
+    order: std::collections::VecDeque<Box<str>>,
+}
+
+impl SqlKindCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::with_capacity(SQL_KIND_CACHE_CAPACITY),
+            order: std::collections::VecDeque::with_capacity(SQL_KIND_CACHE_CAPACITY),
+        }
+    }
+
+    fn get(&self, sql: &str) -> Option<SqlKind> {
+        self.entries.get(sql).copied()
+    }
+
+    fn insert(&mut self, sql: &str, kind: SqlKind) {
+        if self.entries.contains_key(sql) {
+            return;
+        }
+        while self.entries.len() >= SQL_KIND_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(oldest.as_ref());
+        }
+        let key: Box<str> = sql.into();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, kind);
+    }
+}
+
+struct ReclaimSqlCache {
+    entries: std::collections::HashSet<Box<str>>,
+    order: std::collections::VecDeque<Box<str>>,
+}
+
+impl ReclaimSqlCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashSet::with_capacity(RECLAIM_SQL_CACHE_CAPACITY),
+            order: std::collections::VecDeque::with_capacity(RECLAIM_SQL_CACHE_CAPACITY),
+        }
+    }
+
+    fn contains(&self, sql: &str) -> bool {
+        self.entries.contains(sql)
+    }
+
+    fn insert(&mut self, sql: &str) {
+        if self.entries.contains(sql) {
+            return;
+        }
+        while self.entries.len() >= RECLAIM_SQL_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(oldest.as_ref());
+        }
+        let key: Box<str> = sql.into();
+        self.order.push_back(key.clone());
+        self.entries.insert(key);
+    }
+}
+
+static SQL_KIND_CACHE: std::sync::LazyLock<parking_lot::RwLock<SqlKindCache>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(SqlKindCache::new()));
+
+static RECLAIM_SQL_CACHE: std::sync::LazyLock<parking_lot::RwLock<ReclaimSqlCache>> =
+    std::sync::LazyLock::new(|| parking_lot::RwLock::new(ReclaimSqlCache::new()));
+
+/// Cached wrapper around [`sql_kind`]. Cache keys compare the complete SQL byte
+/// string and only store successful parser verdicts; oversized, invalid, or
+/// multi-statement inputs fail closed without entering the cache.
+fn cached_sql_kind(sql: &str) -> Result<SqlKind> {
+    if sql.len() > SQL_CACHE_MAX_BYTES {
+        return sql_kind(sql);
+    }
+    if let Some(kind) = SQL_KIND_CACHE.read().get(sql) {
+        return Ok(kind);
+    }
+    let kind = sql_kind(sql)?;
+    SQL_KIND_CACHE.write().insert(sql, kind);
+    Ok(kind)
+}
+
 fn require_read_sql(sql: &str) -> Result<()> {
     anyhow::ensure!(
-        sql_kind(sql)? == SqlKind::Read,
+        cached_sql_kind(sql)? == SqlKind::Read,
         "unbounded SQL mutation refused"
     );
     Ok(())
@@ -1519,13 +1610,24 @@ fn require_read_sql(sql: &str) -> Result<()> {
 
 fn require_mutation_sql(sql: &str) -> Result<()> {
     anyhow::ensure!(
-        sql_kind(sql)? == SqlKind::Mutation,
+        cached_sql_kind(sql)? == SqlKind::Mutation,
         "bounded SQL must be one data mutation"
     );
     Ok(())
 }
 
 fn require_reclaim_sql(sql: &str) -> Result<()> {
+    if sql.len() <= SQL_CACHE_MAX_BYTES && RECLAIM_SQL_CACHE.read().contains(sql) {
+        return Ok(());
+    }
+    parse_reclaim_sql(sql)?;
+    if sql.len() <= SQL_CACHE_MAX_BYTES {
+        RECLAIM_SQL_CACHE.write().insert(sql);
+    }
+    Ok(())
+}
+
+fn parse_reclaim_sql(sql: &str) -> Result<()> {
     let mut parser = Parser::new(sql.as_bytes());
     let command = parser
         .next()
@@ -2281,8 +2383,8 @@ impl SqlExecutor for Connection {
         F: FnOnce(&Row) -> Result<T> + Send,
     {
         require_read_sql(sql)?;
-        if sql.contains("sqlite_master")
-            && let Some(probe) = &self.runtime.startup_probe
+        if let Some(probe) = &self.runtime.startup_probe
+            && sql.contains("sqlite_master")
         {
             probe.record_catalog();
         }
@@ -2796,8 +2898,8 @@ impl Transaction {
         P: IntoParams + Send,
         F: FnOnce(&Row) -> Result<T> + Send,
     {
-        if sql.contains("sqlite_master")
-            && let Some(probe) = &self.runtime.startup_probe
+        if let Some(probe) = &self.runtime.startup_probe
+            && sql.contains("sqlite_master")
         {
             probe.record_catalog();
         }
@@ -3254,26 +3356,9 @@ impl Transaction {
     }
 
     /// Reuse the parser verdict for parameterized, application-generated
-    /// templates. Bindings and database results never enter this cache.
+    /// templates. Bindings and database results never enter the SQL verdict cache.
     pub(crate) fn prepare_read_template(&self, sql: &str) -> Result<Statement> {
-        use std::collections::VecDeque;
-        const CAPACITY: usize = 16;
-        static TEMPLATES: parking_lot::RwLock<VecDeque<Box<str>>> =
-            parking_lot::RwLock::new(VecDeque::new());
-        if sql.len() > 4096 {
-            return self.prepare(sql);
-        }
-        if !TEMPLATES.read().iter().any(|entry| entry.as_ref() == sql) {
-            require_read_sql(sql)?;
-            let mut templates = TEMPLATES.write();
-            if !templates.iter().any(|entry| entry.as_ref() == sql) {
-                if templates.len() == CAPACITY {
-                    templates.pop_front();
-                }
-                templates.push_back(sql.into());
-            }
-        }
-        self.prepare_validated_read(sql)
+        self.prepare(sql)
     }
 
     fn prepare_validated_read(&self, sql: &str) -> Result<Statement> {
@@ -3693,6 +3778,37 @@ mod tests {
             tx.finish_read()?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn sql_verdict_caches_preserve_fail_closed_classification_across_eviction() {
+        // Fill past SQL_KIND_CACHE_CAPACITY and RECLAIM_SQL_CACHE_CAPACITY to
+        // exercise FIFO eviction, then verify reads, mutations, reclaims,
+        // oversized queries, and invalid/multi-statement SQL keep exact verdicts.
+        for i in 0..=SQL_KIND_CACHE_CAPACITY + 8 {
+            let read_sql = format!("SELECT {i}");
+            assert!(require_read_sql(&read_sql).is_ok());
+            assert!(require_read_sql(&read_sql).is_ok());
+            assert!(require_mutation_sql(&read_sql).is_err());
+
+            let mut_sql = format!("UPDATE counter SET value = {i}");
+            assert!(require_mutation_sql(&mut_sql).is_ok());
+            assert!(require_mutation_sql(&mut_sql).is_ok());
+            assert!(require_read_sql(&mut_sql).is_err());
+        }
+        for i in 0..=RECLAIM_SQL_CACHE_CAPACITY + 8 {
+            let reclaim_sql = format!("DELETE FROM events WHERE id = {i}");
+            assert!(require_reclaim_sql(&reclaim_sql).is_ok());
+            assert!(require_reclaim_sql(&reclaim_sql).is_ok());
+        }
+        assert!(require_reclaim_sql("DELETE FROM unapproved_table WHERE id = 1").is_err());
+        assert!(require_read_sql("SELECT 1; DELETE FROM events").is_err());
+        assert!(require_mutation_sql("UPDATE counter SET value=1; DROP TABLE counter").is_err());
+        let oversized_read = format!("SELECT 1{}", " ".repeat(SQL_CACHE_MAX_BYTES + 16));
+        assert!(require_read_sql(&oversized_read).is_ok());
+        assert!(require_mutation_sql(&oversized_read).is_err());
+        assert!(SQL_KIND_CACHE.read().entries.len() <= SQL_KIND_CACHE_CAPACITY);
+        assert!(RECLAIM_SQL_CACHE.read().entries.len() <= RECLAIM_SQL_CACHE_CAPACITY);
     }
 
     #[test]

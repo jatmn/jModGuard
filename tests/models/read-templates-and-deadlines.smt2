@@ -1,27 +1,40 @@
-; A cache entry is the complete SQL byte string. read models the (deterministic)
-; acceptance predicate of require_read_sql. This is a proof of reuse, independent
-; of whether the SQL parser implements the intended SQLite grammar.
+; A cache entry is the complete SQL byte string. `kind` models the
+; deterministic verdict of `sql_kind` (0=Read, 1=Mutation, 2=Schema, 3=Other)
+; and `valid` models whether parsing succeeds without error. This proves cache
+; soundness for read, mutation, and reclaim caches independent of SQL grammar.
 (set-logic ALL)
-(declare-fun read (String) Bool)
-(declare-const old (Array Int String))
+(declare-fun valid (String) Bool)
+(declare-fun kind (String) Int)
+(declare-const old_keys (Array Int String))
+(declare-const old_vals (Array Int Int))
 (declare-const n Int)
 (declare-const incoming String)
 (declare-const i Int)
-(define-fun cap () Int 16)
+(define-fun cap () Int 512)
 (assert (and (<= 0 n) (<= n cap)))
-(assert (forall ((j Int)) (=> (and (<= 0 j) (< j n)) (read (select old j)))))
-; A hit has a concrete index in the queue and compares its entire string.
+(assert (forall ((j Int))
+  (=> (and (<= 0 j) (< j n))
+      (and (valid (select old_keys j))
+           (= (select old_vals j) (kind (select old_keys j)))))))
+; A hit compares the complete SQL byte string and must return the exact parser verdict (unsat):
 (push)
-(assert (and (<= 0 i) (< i n) (= incoming (select old i)) (not (read incoming))))
+(assert (and (<= 0 i) (< i n) (= incoming (select old_keys i))
+             (or (not (valid incoming))
+                 (distinct (select old_vals i) (kind incoming)))))
 (check-sat)
 (pop)
-; A miss only inserts after successful validation, removing the oldest at capacity.
+; A miss only inserts after successful parsing, preserving the invariant across FIFO eviction (unsat):
 (push)
-(assert (read incoming))
+(assert (valid incoming))
 (define-fun count2 () Int (ite (= n cap) cap (+ n 1)))
-(define-fun slot ((k Int)) String
-  (ite (= k (- count2 1)) incoming (select old (ite (= n cap) (+ 1 k) k))))
-(assert (or (> count2 cap) (and (<= 0 i) (< i count2) (not (read (slot i))))))
+(define-fun slot_key ((k Int)) String
+  (ite (= k (- count2 1)) incoming (select old_keys (ite (= n cap) (+ 1 k) k))))
+(define-fun slot_val ((k Int)) Int
+  (ite (= k (- count2 1)) (kind incoming) (select old_vals (ite (= n cap) (+ 1 k) k))))
+(assert (or (> count2 cap)
+            (and (<= 0 i) (< i count2)
+                 (or (not (valid (slot_key i)))
+                     (distinct (slot_val i) (kind (slot_key i)))))))
 (check-sat)
 (pop)
 ; Splitting a fixed database time budget across read, promotion and checkout
