@@ -39,26 +39,34 @@
 ; 2. Counterexample to omitting the prior-bound poison/pause guard on rebase (sat):
 ;    When cumulative admission fails (`initial + reserved + add > growth_stop`)
 ;    and a prior write already exceeded its bound (`actual > initial + reserved`),
-;    `actual + add` also exceeds `growth_stop` so this call fails — BUT without
-;    poisoning the transaction and pausing GrowthGuard, a subsequent smaller
-;    write (`next_add`) can still fit (`actual + next_add <= growth_stop`) and
-;    commit after the understated write bound was already observed.
+;    the rejected call leaves the old baseline `(initial, reserved)` in place.
+;    Without poisoning the transaction and pausing GrowthGuard, a subsequent
+;    smaller write (`next_add`) can take the cumulative path
+;    (`initial + reserved + next_add <= growth_stop`) and satisfy Rust's
+;    pre-commit bound (`actual <= final <= initial + reserved + next_add`),
+;    committing even though an understated write bound was already observed.
 (push)
 (assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
 (assert (> actual_bytes (+ initial_bytes reserved_bytes)))
-(assert (<= (+ actual_bytes next_add_bytes) growth_stop))
+(assert (<= (+ initial_bytes reserved_bytes next_add_bytes) growth_stop))
+(assert (>= final_bytes actual_bytes))
+(assert (<= final_bytes (+ initial_bytes reserved_bytes next_add_bytes)))
+(assert (<= final_bytes growth_stop))
 (check-sat)
-(get-value (initial_bytes reserved_bytes add_bytes actual_bytes next_add_bytes growth_stop))
+(get-value (initial_bytes reserved_bytes add_bytes actual_bytes next_add_bytes final_bytes growth_stop))
 (pop)
 
-; 3. Proof that the poison/pause guard rejects any subsequent admission once
+; 3. Proof that the poison/pause guard rejects that follow-up commit once
 ;    `actual > initial + reserved` is observed on the rebase branch (unsat).
 (push)
 (declare-const poisoned Bool)
 (assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
 (assert (> actual_bytes (+ initial_bytes reserved_bytes)))
 (assert (= poisoned (> actual_bytes (+ initial_bytes reserved_bytes))))
-(assert (and (not poisoned) (<= (+ actual_bytes next_add_bytes) growth_stop)))
+(assert (and (not poisoned)
+             (<= (+ initial_bytes reserved_bytes next_add_bytes) growth_stop)
+             (>= final_bytes actual_bytes)
+             (<= final_bytes (+ initial_bytes reserved_bytes next_add_bytes))))
 (check-sat)
 (pop)
 
