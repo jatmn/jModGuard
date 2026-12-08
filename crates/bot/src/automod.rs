@@ -9348,22 +9348,30 @@ mod tests {
             let b = (b'a' + (i % 26) as u8) as char;
             format!("forbidden{a}{b}")
         };
-        let mut patterns: Vec<regex::Regex> = (0..200)
-            .map(|i| {
-                jmodguard::normalize::compile_user_regex(&format!(r"\b{}\b", alpha_tag(i))).unwrap()
-            })
+        let mut pattern_strs: Vec<String> =
+            (0..200).map(|i| format!(r"\b{}\b", alpha_tag(i))).collect();
+        pattern_strs.push("^RAWONLY$".to_owned());
+        let patterns: Vec<regex::Regex> = pattern_strs
+            .iter()
+            .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
             .collect();
-        patterns.push(jmodguard::normalize::compile_user_regex("^RAWONLY$").unwrap());
-        let matcher = crate::state::BadwordMatcher::from_regexes(patterns.clone());
+        let matcher = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
         // Identical validated pattern lists reuse the cached compiled matcher.
-        let matcher_reused = crate::state::BadwordMatcher::from_regexes(patterns.clone());
+        let matcher_reused = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
         assert!(!matcher_reused.is_empty());
+        assert!(
+            matcher.shares_compiled_state(&matcher_reused),
+            "identical pattern lists must reuse the cached Arc<BadwordMatcherInner>"
+        );
 
-        // Clean lowercase ASCII borrows directly without allocating normalized or compact.
+        // Clean lowercase ASCII returns slices borrowing `clean.raw` without
+        // populating the lazy `normalized` or `compact` OnceCell buffers.
         let clean = MessageText::new("just_a_normal_single_word");
         assert!(std::ptr::eq(clean.normalized(), clean.raw));
         assert!(std::ptr::eq(clean.compact(), clean.raw));
         assert!(!clean.matches_badword(&matcher));
+        assert!(clean.normalized.get().is_none());
+        assert!(clean.compact.get().is_none());
 
         let cases = [
             // Misses (ASCII + Unicode with accents/emoji)
