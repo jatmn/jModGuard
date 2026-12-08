@@ -41,9 +41,12 @@ expect_each() {
 api_groups="api-clippy api-test api-no-default"
 api_embed_groups="api-embed-clippy api-test api-build"
 bot_groups="bot-clippy bot-test"
+runtime_groups="runtime-clippy runtime"
+updater_groups="updater-clippy updater"
+core_groups="core-clippy core"
 integration_groups="integration-clippy integration"
-rust="contracts fmt dylint $api_groups $bot_groups runtime updater core $integration_groups boundaries supply-chain remote-database publish-tests bootstrap"
-all="contracts frontend fmt dylint $api_groups $bot_groups runtime updater core $integration_groups boundaries publish-tests bootstrap pullfrog runner-tests supply-chain remote-database"
+rust="contracts fmt dylint $api_groups $bot_groups $runtime_groups $updater_groups $core_groups $integration_groups boundaries supply-chain remote-database publish-tests bootstrap"
+all="contracts frontend fmt dylint $api_groups $bot_groups $runtime_groups $updater_groups $core_groups $integration_groups boundaries publish-tests bootstrap pullfrog runner-tests supply-chain remote-database"
 
 expect "contracts" docs/INSTALL.md
 expect "contracts" README.md
@@ -70,12 +73,12 @@ expect "contracts fmt dylint $integration_groups remote-database supply-chain" c
 expect_each "contracts fmt dylint remote-database supply-chain" \
   crates/integration-tests/tests/remote_database_smoke.rs crates/integration-tests/tests/guild_store_smoke.rs
 expect "contracts frontend publish-tests supply-chain" Dockerfile.webui
-expect_each "contracts fmt dylint $bot_groups $api_groups updater boundaries $integration_groups supply-chain remote-database" \
+expect_each "contracts fmt dylint $bot_groups $api_groups $updater_groups boundaries $integration_groups supply-chain remote-database" \
   crates/bot/src/main.rs crates/bot/src/action_worker.rs crates/bot/Cargo.toml
 expect "contracts fmt $bot_groups bot-build updater core bootstrap publish-tests supply-chain" Dockerfile.bot
 expect "contracts fmt $api_groups updater core boundaries $integration_groups bootstrap publish-tests supply-chain" Dockerfile.api
-expect_each "contracts fmt dylint runtime boundaries core $integration_groups supply-chain" crates/runtime/src/lib.rs crates/runtime/Cargo.toml
-expect_each "contracts fmt dylint updater $api_groups api-build $bot_groups bot-build boundaries supply-chain" crates/updater/src/lib.rs crates/updater/Cargo.toml
+expect_each "contracts fmt dylint $runtime_groups boundaries $core_groups $integration_groups supply-chain" crates/runtime/src/lib.rs crates/runtime/Cargo.toml
+expect_each "contracts fmt dylint $updater_groups $api_groups api-build $bot_groups bot-build boundaries supply-chain" crates/updater/src/lib.rs crates/updater/Cargo.toml
 expect_each "contracts dylint supply-chain" \
   dylint.toml tools/dylint/test-flake/src/lib.rs scripts/dylint.sh scripts/dylint-test.sh scripts/ci-dylint-libs.sh
 expect_each "contracts frontend dylint supply-chain" scripts/check-test-flakes.mjs scripts/check-test-flakes.test.mjs tools/test-flake-allowlist.tsv
@@ -85,7 +88,7 @@ expect "contracts boundaries supply-chain" scripts/check-service-boundaries.sh
 expect_each "contracts pullfrog" \
   scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs .github/workflows/pullfrog.yml .github/dependabot.yml
 expect_each "contracts" scripts/public-install-acceptance-test.sh scripts/dependabot-config-test.sh scripts/check-pinned-facts.sh scripts/check-smt-models.sh tests/models/case-pagination.smt2 tests/models/expected-verdicts.tsv .githooks/pre-push scripts/install-git-hooks.sh
-expect "contracts fmt dylint core supply-chain" tests/libsql_sqlite3_parser_utf8.rs
+expect "contracts fmt dylint $core_groups supply-chain" tests/libsql_sqlite3_parser_utf8.rs
 # The runner regression suites follow their own inputs, not application code.
 expect "contracts runner-tests supply-chain" scripts/ci-ensure-cargo-tool.sh
 expect "contracts frontend runner-tests" scripts/ci-frontend-node-timeout.sh
@@ -97,10 +100,10 @@ expect_each "contracts runner-tests" \
   scripts/ci-timed-cargo-test.sh
 expect "$rust runner-tests" rust-toolchain.toml
 # Core consumers need coverage, but independent packages and shell fixtures do not.
-core="contracts fmt dylint $api_groups $bot_groups updater core $integration_groups boundaries supply-chain remote-database"
+core="contracts fmt dylint $api_groups $bot_groups $updater_groups $core_groups $integration_groups boundaries supply-chain remote-database"
 # all_rust groups shared src/migrations skip on purpose. A new rust group must
 # join $core or this list; leaving it out of both is a silent shared-source skip.
-core_omits="runtime publish-tests bootstrap"
+core_omits="$runtime_groups publish-tests bootstrap"
 expect "$core" src/config.rs src/db.rs
 expect "$core" config.example.toml src/config.rs
 expect "$core" migrations/guild/0016_baseline.sql
@@ -345,12 +348,13 @@ assert.equal(docs[0].groups, "contracts");
 assert.equal(docs[0].rust, false);
 const core = read("core").include;
 assert.deepEqual(rustLanes(core), [
-  ["rust-clippy", "api-clippy bot-clippy integration-clippy boundaries"],
+  ["rust-clippy", "api-clippy bot-clippy updater-clippy core-clippy integration-clippy boundaries"],
   ["rust-api", "api-test"],
   ["rust-api-no-default", "api-no-default"],
   ["rust-bot", "bot-test"],
   ["rust-integration", "integration"],
-  ["rust-core", "updater core"],
+  ["rust-updater", "updater"],
+  ["rust-core", "core"],
 ]);
 assert.equal(new Set(core.flatMap(j => j.groups.split(" "))).size, core.flatMap(j => j.groups.split(" ")).length);
 assert.deepEqual(rustLanes(read("frontend").include), [
@@ -359,18 +363,19 @@ assert.deepEqual(rustLanes(read("frontend").include), [
   ["rust-integration", "api-build"],
 ]);
 assert.deepEqual(rustLanes(read("updater").include), [
-  ["rust-clippy", "api-clippy bot-clippy boundaries"],
+  ["rust-clippy", "api-clippy bot-clippy updater-clippy boundaries"],
   ["rust-api", "api-test"],
   ["rust-api-no-default", "api-no-default"],
   ["rust-bot", "bot-test"],
   ["rust-integration", "api-build bot-build"],
-  ["rust-core", "updater"],
+  ["rust-updater", "updater"],
 ]);
 assert.deepEqual(rustLanes(read("docker-bot").include), [
   ["rust-clippy", "bot-clippy"],
   ["rust-bot", "bot-test"],
   ["rust-integration", "bot-build"],
-  ["rust-core", "updater core"],
+  ["rust-updater", "updater"],
+  ["rust-core", "core"],
 ]);
 JS
 # Matrix scheduling must neither omit nor duplicate a selected gate, including
