@@ -9996,12 +9996,15 @@ function LogEmbedPreview({ embed }) {
 function TemplatePreview({ record: t }) {
   const template = useStore(ui, ({ drafts }) => drafts[`template:${t.event}:text`]?.value ?? t.effective);
   const keys = [];
-  for (let pos = 0; pos < template.length;) {
-    const close = template.indexOf("}", pos);
-    if (close === -1) break;
-    const start = close > pos ? template.lastIndexOf("{", close - 1) : -1;
-    if (start >= pos) keys.push(template.slice(start + 1, close));
-    pos = close + 1;
+  let open = -1;
+  for (let i = 0; i < template.length; i++) {
+    const ch = template[i];
+    if (ch === "{") {
+      open = i;
+    } else if (ch === "}" && open !== -1) {
+      keys.push(template.slice(open + 1, i));
+      open = -1;
+    }
   }
   const cleanupVariables = t.cleanup_variables ?? [];
   const groupedCleanup = keys.some(key => cleanupVariables.includes(key));
