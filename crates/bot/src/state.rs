@@ -2736,6 +2736,81 @@ impl BotState {
 // per-guild config cache
 // ---------------------------------------------------------------------------
 
+/// Combined NFA/DFA size cap per `RegexSet` partition when compiling guild
+/// badwords. Patterns are validated individually via `compile_user_regex` first;
+/// if a guild's combined set exceeds this cap, patterns are partitioned across
+/// multiple sets (with individual `Regex` fallback only if a single valid
+/// pattern still exceeds the set budget).
+const BADWORD_SET_SIZE_LIMIT: usize = 2_000_000;
+const BADWORD_SET_NEST_LIMIT: u32 = 50;
+
+/// Single-pass multi-pattern matcher for a guild's compiled badword rules.
+#[derive(Default, Clone)]
+pub struct BadwordMatcher {
+    sets: Vec<regex::RegexSet>,
+    fallback: Vec<Regex>,
+}
+
+impl BadwordMatcher {
+    pub fn from_regexes(regexes: Vec<Regex>) -> Self {
+        let mut matcher = Self::default();
+        if regexes.is_empty() {
+            return matcher;
+        }
+        Self::compile_partition(&regexes, &mut matcher.sets, &mut matcher.fallback);
+        matcher
+    }
+
+    fn compile_partition(
+        slice: &[Regex],
+        sets: &mut Vec<regex::RegexSet>,
+        fallback: &mut Vec<Regex>,
+    ) {
+        if slice.is_empty() {
+            return;
+        }
+        if let Ok(set) = regex::RegexSetBuilder::new(slice.iter().map(Regex::as_str))
+            .size_limit(BADWORD_SET_SIZE_LIMIT)
+            .dfa_size_limit(BADWORD_SET_SIZE_LIMIT)
+            .nest_limit(BADWORD_SET_NEST_LIMIT)
+            .build()
+        {
+            sets.push(set);
+            return;
+        }
+        if slice.len() == 1 {
+            fallback.push(slice[0].clone());
+            return;
+        }
+        let mid = slice.len() / 2;
+        Self::compile_partition(&slice[..mid], sets, fallback);
+        Self::compile_partition(&slice[mid..], sets, fallback);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.fallback.is_empty()
+    }
+
+    #[inline]
+    pub fn is_match(&self, text: &str) -> bool {
+        self.sets.iter().any(|set| set.is_match(text))
+            || self.fallback.iter().any(|re| re.is_match(text))
+    }
+}
+
+impl From<Vec<Regex>> for BadwordMatcher {
+    fn from(regexes: Vec<Regex>) -> Self {
+        Self::from_regexes(regexes)
+    }
+}
+
+impl FromIterator<Regex> for BadwordMatcher {
+    fn from_iter<T: IntoIterator<Item = Regex>>(iter: T) -> Self {
+        Self::from_regexes(iter.into_iter().collect())
+    }
+}
+
 pub struct CachedGuildConfig {
     pub version: u64,
     pub durable_version: u64,
@@ -2747,7 +2822,7 @@ pub struct CachedGuildConfig {
     pub log_channels: HashMap<String, ChannelId>,
     pub log_filters: HashMap<String, db::LogFilter>,
     pub known_bad_hashes: Option<Arc<BTreeSet<jmodguard::image_spam::Hash>>>,
-    pub regexes: Vec<Regex>,
+    pub regexes: BadwordMatcher,
     pub known_spam: jmodguard::known_spam::CompiledList,
     pub custom_patterns: HashMap<String, Regex>,
     pub(crate) custom_words: HashMap<String, WordDictionary>,
@@ -2812,7 +2887,7 @@ impl CachedGuildConfig {
                 })
                 .collect(),
             log_filters: parts.log_filters,
-            regexes,
+            regexes: BadwordMatcher::from_regexes(regexes),
             custom_patterns: parts.custom_patterns,
         }
     }
