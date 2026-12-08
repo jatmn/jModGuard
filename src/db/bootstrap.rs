@@ -120,6 +120,56 @@ fn read_core_baseline(conn: &impl SqlExecutor) -> Result<CoreBaseline> {
 }
 
 const EMPTY_TABLES_MIGRATION_GROWTH: u64 = 1024 * 1024;
+const FRESH_CORE_MIGRATION_GROWTH: u64 = 16 * 1024 * 1024;
+
+static FRESH_CORE_SCHEMA_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut combined = String::new();
+    for &(_, sql) in MIGRATIONS {
+        combined.push_str(sql);
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+    }
+    combined
+});
+
+fn commit_migration_tx(
+    conn: &mut Connection,
+    tx: crate::db_compat::Transaction,
+    target: i64,
+) -> Result<()> {
+    // Migrations predate `mutation_receipts`, so their primary-routed
+    // transactions cannot use the normal receipt protocol. A lost
+    // COMMIT response is nevertheless recoverable: `user_version`
+    // advances in the same transaction as the migration SQL. Check a
+    // fresh authoritative snapshot before treating that outcome as a
+    // failed bootstrap and taking the bot down.
+    match tx.commit() {
+        Ok(()) => Ok(()),
+        Err(error) if is_database_commit_indeterminate(&error) => {
+            let verify = conn.transaction_primary_write().and_then(|check| {
+                let applied =
+                    check.query_row("PRAGMA user_version", (), |r| Ok(r.get::<i64>(0)?))? >= target;
+                check.finish_read()?;
+                Ok(applied)
+            });
+            match verify {
+                Ok(true) => {
+                    tracing::warn!(
+                        migration = target,
+                        "migration commit response was lost; authoritative schema version confirms it applied"
+                    );
+                    Ok(())
+                }
+                Ok(false) => Err(error),
+                Err(verify_error) => Err(error.context(format!(
+                    "migration {target} commit was indeterminate and authoritative verification failed: {verify_error:#}"
+                ))),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
 
 fn ban_list_migration_growth(tx: &impl SqlExecutor) -> Result<u64> {
     // Match 0027's latest valid edit per guild and ban. Every ban adds six
@@ -180,12 +230,30 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
     let applied = {
         let tx = conn.transaction_primary_write()?;
         let baseline = read_core_baseline(&tx)?;
-        let current = matches!(baseline, CoreBaseline::Current);
-        tx.finish_read()?;
-        if current {
-            return Ok(());
+        match baseline {
+            CoreBaseline::Current => {
+                tx.finish_read()?;
+                return Ok(());
+            }
+            CoreBaseline::Fresh => {
+                // Fresh empty database: apply every schema migration atomically
+                // in this single primary write transaction instead of opening
+                // one write transaction + commit round-trip per version.
+                tx.execute_batch_bounded(&FRESH_CORE_SCHEMA_SQL, FRESH_CORE_MIGRATION_GROWTH)
+                    .context("fresh core schema bootstrap")?;
+                tx.pragma_update(None, "user_version", CORE_SCHEMA_VERSION)?;
+                commit_migration_tx(conn, tx, CORE_SCHEMA_VERSION)?;
+                tracing::info!(
+                    version = CORE_SCHEMA_VERSION,
+                    "applied fresh core schema in single transaction"
+                );
+                return Ok(());
+            }
+            CoreBaseline::Behind(version) => {
+                tx.finish_read()?;
+                version
+            }
         }
-        baseline.version()
     };
     // Migration selection must be authoritative. A lagging remote replica can
     // otherwise report vN-1 after vN committed and make us replay a
@@ -279,37 +347,7 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
             tx.execute_batch_bounded(sql, growth)
                 .with_context(|| format!("migration {target}"))?;
             tx.pragma_update(None, "user_version", target)?;
-            // Migrations predate `mutation_receipts`, so their primary-routed
-            // transactions cannot use the normal receipt protocol. A lost
-            // COMMIT response is nevertheless recoverable: `user_version`
-            // advances in the same transaction as the migration SQL. Check a
-            // fresh authoritative snapshot before treating that outcome as a
-            // failed bootstrap and taking the bot down.
-            match tx.commit() {
-                Ok(()) => {}
-                Err(error) if is_database_commit_indeterminate(&error) => {
-                    let verify = conn.transaction_primary_write().and_then(|check| {
-                        let applied = check
-                            .query_row("PRAGMA user_version", (), |r| Ok(r.get::<i64>(0)?))?
-                            >= target;
-                        check.finish_read()?;
-                        Ok(applied)
-                    });
-                    match verify {
-                        Ok(true) => tracing::warn!(
-                            migration = target,
-                            "migration commit response was lost; authoritative schema version confirms it applied"
-                        ),
-                        Ok(false) => return Err(error),
-                        Err(verify_error) => {
-                            return Err(error.context(format!(
-                                "migration {target} commit was indeterminate and authoritative verification failed: {verify_error:#}"
-                            )));
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+            commit_migration_tx(conn, tx, target)?;
             tracing::info!("applied migration {target}");
         } else {
             tx.finish_read()?;
