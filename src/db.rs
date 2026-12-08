@@ -629,7 +629,20 @@ where
                         .build()
                         .expect("failed to build db blocking offload runtime")
                 });
-            CURRENT_THREAD_OFFLOAD.spawn_blocking(work)
+            // Keep a blocking task active on the caller's CurrentThread runtime
+            // so Tokio's paused-clock scheduler never auto-advances virtual time
+            // while the DB call runs on the MultiThread offload worker.
+            tokio::task::spawn_blocking(move || {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                drop(CURRENT_THREAD_OFFLOAD.spawn_blocking(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    let _ = tx.send(result);
+                }));
+                match rx.recv().expect("db blocking offload worker exited") {
+                    Ok(value) => value,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            })
         }
         _ => tokio::task::spawn_blocking(work),
     }
@@ -734,7 +747,7 @@ impl Db {
             "cannot run post-restore bootstrap on a read-only database"
         );
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        spawn_db_blocking(move || {
             let opts_defaults = GuildSettings {
                 prefix: default_prefix.clone(),
                 bot_name: GuildSettings::default().bot_name,
