@@ -56,17 +56,25 @@
 (get-value (initial_bytes reserved_bytes add_bytes actual_bytes next_add_bytes final_bytes growth_stop))
 (pop)
 
-; 3. Proof that the poison/pause guard rejects that follow-up commit once
+; 3. Proof that the poison/pause guard blocks any follow-up commit once
 ;    `actual > initial + reserved` is observed on the rebase branch (unsat).
+;    Explicitly models the runtime state transition `poisoned_after` and the
+;    commit admission predicate `followup_commits` (which checks both the
+;    poison/pause guard and the cumulative + pre-commit bounds).
 (push)
-(declare-const poisoned Bool)
-(assert (> (+ initial_bytes reserved_bytes add_bytes) growth_stop))
-(assert (> actual_bytes (+ initial_bytes reserved_bytes)))
-(assert (= poisoned (> actual_bytes (+ initial_bytes reserved_bytes))))
-(assert (and (not poisoned)
-             (<= (+ initial_bytes reserved_bytes next_add_bytes) growth_stop)
-             (>= final_bytes actual_bytes)
-             (<= final_bytes (+ initial_bytes reserved_bytes next_add_bytes))))
+(declare-const poisoned_before Bool)
+(define-fun rebase_understated () Bool
+  (and (> (+ initial_bytes reserved_bytes add_bytes) growth_stop)
+       (> actual_bytes (+ initial_bytes reserved_bytes))))
+(define-fun poisoned_after () Bool (or poisoned_before rebase_understated))
+(define-fun followup_commits () Bool
+  (and (not poisoned_after)
+       (<= (+ initial_bytes reserved_bytes next_add_bytes) growth_stop)
+       (>= final_bytes actual_bytes)
+       (<= final_bytes (+ initial_bytes reserved_bytes next_add_bytes))
+       (<= final_bytes growth_stop)))
+(assert rebase_understated)
+(assert followup_commits)
 (check-sat)
 (pop)
 

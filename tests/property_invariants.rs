@@ -188,15 +188,17 @@ fn prop_template_render_is_non_recursive_and_respects_scalar_bound() {
         vars.insert("user".to_owned(), injected.clone());
         vars.insert("secret".to_owned(), "LEAKED_VALUE".to_owned());
 
-        let template = format!("Notice for {{user}} {}", gen_string(&mut rng, 24));
+        let tail = gen_string(&mut rng, 24);
+        let template = format!("Notice for {{user}} {tail}");
+        let expected = format!("Notice for {injected} {tail}");
         let rendered = render(&template, &vars);
         assert!(
             !rendered.contains("LEAKED_VALUE"),
             "case {case}: template value recursively expanded {{secret}}: {rendered:?}"
         );
-        assert!(
-            rendered.contains(&injected),
-            "case {case}: literal user value altered: {rendered:?}"
+        assert_eq!(
+            rendered, expected,
+            "case {case}: rendered output drifted from exact non-recursive expansion"
         );
 
         let limit = rng.usize(64);
@@ -206,6 +208,33 @@ fn prop_template_render_is_non_recursive_and_respects_scalar_bound() {
             "case {case}: render_bounded exceeded UTF-16 code-unit limit {limit}: len={} ({bounded:?})",
             bounded.encode_utf16().count()
         );
+        if rendered.encode_utf16().count() <= limit {
+            assert_eq!(
+                bounded, rendered,
+                "case {case}: render_bounded altered input that fit within {limit} UTF-16 units"
+            );
+        } else if limit == 0 {
+            assert!(
+                bounded.is_empty(),
+                "case {case}: render_bounded must be empty when limit == 0"
+            );
+        } else {
+            let prefix = bounded
+                .strip_suffix('…')
+                .expect("truncated render_bounded output with limit > 0 must end with '…'");
+            assert!(
+                rendered.starts_with(prefix),
+                "case {case}: render_bounded prefix {prefix:?} does not match {rendered:?}"
+            );
+            let next_ch = rendered[prefix.len()..]
+                .chars()
+                .next()
+                .expect("truncated string must have a following char");
+            assert!(
+                bounded.encode_utf16().count() + next_ch.len_utf16() > limit,
+                "case {case}: render_bounded stopped early before UTF-16 limit {limit}"
+            );
+        }
     }
 }
 
