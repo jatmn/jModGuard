@@ -49,12 +49,11 @@ struct AuthorState {
     mention_events: VecDeque<MentionEvent>,
 }
 
-/// Exact per-message mention timestamps retained before coalescing burst
-/// observations into 1-second buckets. Inside `STRIKE_RETENTION` (600s), at
-/// most 600 entries can be >= 1s apart, bounding total entries to <= 856 while
-/// preserving every in-window mention count for arbitrarily high limits.
-const MAX_EXACT_MENTION_EVENTS: usize = 256;
-const MENTION_COALESCE_INTERVAL: Duration = Duration::from_secs(1);
+/// Bounded per-author mention history cap. Retaining exact timestamps for up to
+/// 4096 distinct observations inside `STRIKE_RETENTION` (600s) preserves exact
+/// sliding-window cutoffs across every realistic threshold while capping memory
+/// per author (~96 KiB worst case; 0 bytes for normal users).
+const MAX_MENTION_EVENTS: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct MentionEvent {
@@ -77,14 +76,14 @@ impl AuthorState {
         {
             self.mention_events.pop_front();
         }
-        if self.mention_events.len() >= MAX_EXACT_MENTION_EVENTS
-            && let Some(back) = self.mention_events.back_mut()
-            && now
-                .checked_duration_since(back.at)
-                .is_some_and(|gap| gap < MENTION_COALESCE_INTERVAL)
+        if let Some(back) = self.mention_events.back_mut()
+            && back.at == now
         {
             back.count = back.count.saturating_add(count);
         } else {
+            if self.mention_events.len() == MAX_MENTION_EVENTS {
+                self.mention_events.pop_front();
+            }
             self.mention_events
                 .push_back(MentionEvent { at: now, count });
         }
@@ -678,6 +677,7 @@ impl AutomodEngine {
             }
         }
 
+        let mut best_custom: Option<PendingAction> = None;
         for (rule_id, rule) in &cfg.rules {
             if !jmodguard::custom_rules::is_custom_id(rule_id) || !rule.enabled {
                 continue;
@@ -742,10 +742,15 @@ impl AutomodEngine {
             if matches!(kind, "pattern" | "word") {
                 pending.match_content = Some(ctx.content.to_owned());
             }
-            if is_more_severe(&pending, best.as_ref()) {
-                best_builtin_reserve = None;
-                best = Some(pending);
+            if is_more_severe(&pending, best_custom.as_ref()) {
+                best_custom = Some(pending);
             }
+        }
+        if let Some(custom) = best_custom.as_ref()
+            && is_more_severe(custom, best.as_ref())
+        {
+            best_builtin_reserve = None;
+            best = best_custom.take();
         }
         // A fallback stored above already beat the earlier rules. It wins ties
         // with later rules, just as it would in the normal traversal.
@@ -760,7 +765,7 @@ impl AutomodEngine {
         if let Some((win_rule, win_dry, win_step)) = best_builtin_reserve
             && !self.reserve_fired((ctx.guild_id, ctx.author_id), win_rule, win_dry, &win_step)
         {
-            return None;
+            return best_custom;
         }
         best
     }
@@ -9131,9 +9136,54 @@ mod tests {
         assert_eq!(fired.rule_id, "mention_spam");
         let bucket = engine.state.get(&(m301.guild_id, m301.author_id)).unwrap();
         assert!(
-            bucket.mention_events.len() <= super::MAX_EXACT_MENTION_EVENTS + 600,
+            bucket.mention_events.len() <= super::MAX_MENTION_EVENTS,
             "mention history must remain strictly bounded"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_preserves_exact_cutoff_after_heavy_burst() {
+        use std::time::Duration;
+        let mut cfg = default_automod_config();
+        cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["window_secs"] = serde_json::json!(10);
+        mention.params["max_mentions_in_window"] = serde_json::json!(5);
+        let engine = AutomodEngine::new();
+
+        // Populate >256 earlier expired observations before the active 10s window.
+        for i in 1..=260u64 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let mut m = msg(1, "old", 0, false, false);
+            m.message_id = i;
+            m.role_mentions = 1;
+            let _ = engine.evaluate(&cfg, &m);
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        // Release any strike reserved during warmup.
+        engine.release_fired(1, 42, "mention_spam", false, 1);
+
+        // Tail at t=0 (1 mention), 4 mentions at t+500ms, 2 mentions at t+10.25s:
+        // at t+10.25s the t=0 entry expired, leaving 4 + 2 = 6 > 5 in window.
+        let mut t0 = msg(1, "t0", 0, false, false);
+        t0.message_id = 500;
+        t0.role_mentions = 1;
+        assert!(engine.evaluate(&cfg, &t0).is_none());
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let mut t500 = msg(1, "t500", 0, false, false);
+        t500.message_id = 501;
+        t500.role_mentions = 4;
+        assert!(engine.evaluate(&cfg, &t500).is_none());
+
+        tokio::time::advance(Duration::from_millis(9_750)).await;
+        let mut t10250 = msg(1, "t10250", 0, false, false);
+        t10250.message_id = 502;
+        t10250.role_mentions = 2;
+        let fired = engine
+            .evaluate(&cfg, &t10250)
+            .expect("4 mentions at +500ms + 2 at +10.25s must exceed limit 5");
+        assert_eq!(fired.rule_id, "mention_spam");
     }
 
     #[test]

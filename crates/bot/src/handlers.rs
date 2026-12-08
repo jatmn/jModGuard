@@ -5860,7 +5860,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         let cfg = crate::state::CachedGuildConfig {
             version: 1,
             durable_version: 1,
-            loaded_at: std::time::Instant::now(),
+            loaded_at: tokio::time::Instant::now().into_std(),
             settings: crate::types::GuildSettings::default(),
             rules: crate::types::RULE_IDS
                 .into_iter()
