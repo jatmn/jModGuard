@@ -38,6 +38,48 @@ const noAutofillSource = fs.readFileSync(new URL('../frontend/no-autofill.js', i
   .replace('export function', 'function');
 const source = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf8')
   .replace(/^import[\s\S]*?;$/gm, '').replace(/\ncapturePreviewToken\(\);\nroot.render\(h\(App\)\);\ninit\(\);\n/, '\n');
+const mantineEntries = Object.entries(mantine);
+const mantineParamNames = mantineEntries.map(([name]) => name);
+const mantineParamValues = mantineEntries.map(([, value]) => value);
+const createFrontendApp = new Function(
+  'document', 'window', 'location', 'history',
+  'React', 'useSyncExternalStore', 'useState', 'useEffect', 'useLayoutEffect', 'useRef',
+  'createContext', 'useContext', 'useId', 'createRoot', 'flushSync',
+  ...mantineParamNames,
+  'fetch', 'console', 'AbortController', 'URLSearchParams', 'URL', 'Blob', 'Event', 'Date', 'JSON',
+  'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+  'confirm', 'alert', 'prompt', 'crypto', 'navigator',
+  `${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\nreturn {
+    app: {confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
+    WebuiTheme,
+    setMainView: () => ui.set({ view: "main-view" }),
+    renderRoot: () => root.render(h(App)),
+    instrumentDraftRenders: (count) => {
+      const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
+      FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
+      FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
+      ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
+    },
+    instrumentMemberRowRenders: (count) => {
+      const original = PagedTable;
+      PagedTable = ({ renderRow, ...props }) => h(original, {
+        ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
+      });
+    },
+    instrumentManagedServerSorts: (observe) => {
+      const sort = sortManagedServerEntries;
+      sortManagedServerEntries = (...args) => { observe(); return sort(...args); };
+    },
+    instrumentResourceChartRenders: (count) => {
+      const original = ResourceChart;
+      ResourceChart = (props) => { count(); return original(props); };
+    },
+  };`,
+);
+const createChartHelpers = new Function(
+  'React', 'useState', 'h',
+  `${chartsSource}\nreturn { formatCount, formatExact, formatDelta, niceTicks, dayTickIndices, heatLevel, layoutTicks, horizontalTicks, KpiTile, RangeSelector };`,
+);
 const pages = [];
 after(() => bootDom.window.close());
 function activate(window) {
@@ -156,18 +198,20 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     Object.assign(location, {pathname: next.pathname, search: next.search, hash: next.hash});
   };
   const history = { state: null, pushState: writeHistory, replaceState: writeHistory };
-  const context = vm.createContext({ document, window: appWindow, location, history,
-    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId, createRoot, flushSync,
-    ...mantine,
-    fetch: fetchImpl, console, AbortController, URLSearchParams, URL: win.URL, Blob: win.Blob, Event: win.Event, Date: TestDate,
-    setTimeout: timerApi.setTimeout, clearTimeout: timerApi.clearTimeout,
-    setInterval: timerApi.setInterval, clearInterval: timerApi.clearInterval,
-    confirm: () => { throw new Error('native confirm() must not be called'); },
-    alert: () => { throw new Error('native alert() must not be called'); },
-    prompt: () => { throw new Error('native prompt() must not be called'); },
-    crypto: win.crypto, navigator: win.navigator,
-  });
-  const app = vm.runInContext(`${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\n({confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor})`, context);
+  const json = { parse: JSON.parse, stringify: JSON.stringify };
+  const instance = createFrontendApp(
+    document, appWindow, location, history,
+    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef,
+    createContext, useContext, useId, createRoot, flushSync,
+    ...mantineParamValues,
+    fetchImpl, console, AbortController, URLSearchParams, win.URL, win.Blob, win.Event, TestDate, json,
+    timerApi.setTimeout, timerApi.clearTimeout, timerApi.setInterval, timerApi.clearInterval,
+    () => { throw new Error('native confirm() must not be called'); },
+    () => { throw new Error('native alert() must not be called'); },
+    () => { throw new Error('native prompt() must not be called'); },
+    win.crypto, win.navigator,
+  );
+  const { app, WebuiTheme: Theme, setMainView, renderRoot } = instance;
   let handlingConfirm = false;
   app.confirmUi.subscribe(() => {
     if (handlingConfirm || typeof confirm !== 'function') return;
@@ -194,7 +238,6 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   const fixtureContent = document.querySelector('#content');
   function mount(Component, props) {
     const container = document.createElement('div'); container.className = 'test-panel'; fixtureContent.append(container);
-    const Theme = vm.runInContext('WebuiTheme', context);
     createRoot(container).render(React.createElement(Theme, {scheme: document.documentElement.dataset.theme || 'light', notifications: false},
       React.createElement(Component, props)));
     return container;
@@ -208,14 +251,14 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   for (const name of ['renderTab', 'navigate']) {
     const fn = app[name]; app[name] = (...args) => {
       fixtureContent.remove();
-      flushSync(() => { vm.runInContext('ui.set({ view: "main-view" });', context); fn(...args); });
+      flushSync(() => { setMainView(); fn(...args); });
       return document.querySelector('.mantine-Modal-content');
     };
   }
   for (const name of ['editRule', 'editCommand']) {
     const fn = app[name]; app[name] = async (...args) => {
       fixtureContent.remove();
-      flushSync(() => { vm.runInContext('ui.set({ view: "main-view" });', context); fn(...args); }); await settle();
+      flushSync(() => { setMainView(); fn(...args); }); await settle();
       return document.querySelector('.mantine-Modal-content');
     };
   }
@@ -225,45 +268,25 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   const elements = { find: predicate => collect().find(predicate), filter: predicate => collect().filter(predicate), some: predicate => collect().some(predicate), [Symbol.iterator]: function* () { yield* collect(); } };
   function measureDraftRenders() {
     const counts = new Map();
-    const instrument = vm.runInContext(`(count) => {
-      const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
-      FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
-      FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
-      ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
-    }`, context);
-    instrument(key => counts.set(key, (counts.get(key) || 0) + 1));
+    instance.instrumentDraftRenders(key => counts.set(key, (counts.get(key) || 0) + 1));
     return counts;
   }
   function measureMemberRowRenders() {
     let renders = 0;
-    const instrument = vm.runInContext(`(count) => {
-      const original = PagedTable;
-      PagedTable = ({ renderRow, ...props }) => h(original, {
-        ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
-      });
-    }`, context);
-    instrument(() => { ++renders; });
+    instance.instrumentMemberRowRenders(() => { ++renders; });
     return () => renders;
   }
   function measureManagedServerSorts() {
     let count = 0;
-    vm.runInContext(`observe => {
-      const sort = sortManagedServerEntries;
-      sortManagedServerEntries = (...args) => { observe(); return sort(...args); };
-    }`, context)(() => { count++; });
+    instance.instrumentManagedServerSorts(() => { count++; });
     return () => count;
   }
   function measureResourceChartRenders() {
     let renders = 0;
-    const instrument = vm.runInContext(`(count) => {
-      const original = ResourceChart;
-      ResourceChart = (props) => { count(); return original(props); };
-    }`, context);
-    instrument(() => { ++renders; });
+    instance.instrumentResourceChartRenders(() => { ++renders; });
     return () => renders;
   }
   function measureJsonPrettyPrints() {
-    const json = vm.runInContext('JSON', context);
     const stringify = json.stringify;
     let count = 0;
     json.stringify = (value, replacer, space) => {
@@ -273,14 +296,13 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     return () => count;
   }
   function failJsonStringify(predicate) {
-    const json = vm.runInContext('JSON', context);
     const stringify = json.stringify;
     json.stringify = (value, replacer, space) => {
       if (predicate(value)) throw new RangeError('Invalid string length');
       return stringify(value, replacer, space);
     };
   }
-  vm.runInContext('root.render(h(App));', context);
+  renderRoot();
   pages.push({dom, roots});
   return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureManagedServerSorts, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
 }
@@ -1370,8 +1392,7 @@ function analyticsSummary(days = 30, overrides = {}) {
 const kpi = (panel, label) => [...panel.querySelectorAll('.an-kpi')].find((tile) => tile.querySelector('.an-kpi-label').textContent === label);
 const kpiValue = (panel, label) => kpi(panel, label).querySelector('.an-kpi-value').textContent;
 function chartHelpers() {
-  const context = vm.createContext({ React, useState, h: React.createElement });
-  return vm.runInContext(`${chartsSource}\n({ formatCount, formatExact, formatDelta, niceTicks, dayTickIndices, heatLevel, layoutTicks, horizontalTicks, KpiTile, RangeSelector })`, context);
+  return createChartHelpers(React, useState, React.createElement);
 }
 
 test('analytics opens with a one-line header, range selector and info tip, then fills every panel progressively', async () => {
@@ -5062,7 +5083,20 @@ async function serveBuiltApp(previewMode, guilds = [{ id: '200000000000000002', 
   return server;
 }
 
-async function launchFirefox(defaultFontSize, firstLaunchError) {
+// Reuse one headless Firefox process for default-font layout tests (the common
+// case) and give every test its own isolated WebDriver BiDi userContext + tab
+// so localStorage, sessionStorage, cookies, and history never leak. Custom
+// font-size profiles launch and tear down their own dedicated Firefox process
+// so concurrent default + enlarged-font sessions never interfere and at most
+// one idle browser process stays resident.
+let defaultFirefoxSession = null;
+after(async () => {
+  const active = defaultFirefoxSession;
+  defaultFirefoxSession = null;
+  if (active) await active.shutdown().catch(() => {});
+});
+
+async function startFirefoxSession(defaultFontSize, firstLaunchError) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'jmodguard-firefox-'));
   if (defaultFontSize) fs.writeFileSync(path.join(profile, 'user.js'), `user_pref("font.size.variable.x-western", ${defaultFontSize});\n`);
   // Own process group: Firefox's content processes are stopped with it.
@@ -5099,7 +5133,7 @@ async function launchFirefox(defaultFontSize, firstLaunchError) {
       throw new Error(`Firefox failed to start WebDriver BiDi twice:\nFirst launch: ${firstLaunchError.message}\nSecond launch: ${error.message}`);
     }
     // Give Firefox one fresh profile and process after a failed startup.
-    return launchFirefox(defaultFontSize, error);
+    return startFirefoxSession(defaultFontSize, error);
   }
 
   try {
@@ -5115,25 +5149,95 @@ async function launchFirefox(defaultFontSize, firstLaunchError) {
       if (message.type === 'error') waiter.reject(new Error(`${waiter.method}: ${message.error}: ${message.message}`));
       else waiter.resolve(message.result);
     };
+    socket.onclose = () => {
+      for (const waiter of pending.values()) waiter.reject(new Error(`${waiter.method}: Firefox BiDi socket closed`));
+      pending.clear();
+    };
     const send = (method, params) => new Promise((resolve, reject) => {
       const id = ++nextId;
       pending.set(id, { method, resolve, reject });
       socket.send(JSON.stringify({ id, method, params }));
     });
     await send('session.new', { capabilities: {} });
-    // Firefox opens on privileged about:home, which current releases do not let WebDriver
-    // drive without system access; an own tab starts as an ordinary about:blank page.
-    const { context } = await send('browsingContext.create', { type: 'tab' });
-    return {
-      send, context,
-      async close() {
-        await new Promise(resolve => { socket.onclose = resolve; socket.close(); });
-        await stop();
-      },
+    let closed = false;
+    const shutdown = async () => {
+      if (closed) return;
+      closed = true;
+      if (socket.readyState === NodeWebSocket.OPEN || socket.readyState === NodeWebSocket.CONNECTING) {
+        await new Promise(resolve => { socket.addEventListener('close', resolve, { once: true }); socket.close(); });
+      }
+      await stop();
     };
+    return { send, socket, shutdown };
   } catch (error) {
     await stop();
     throw error;
+  }
+}
+
+async function launchFirefox(defaultFontSize) {
+  if (defaultFontSize != null) {
+    const session = await startFirefoxSession(defaultFontSize);
+    try {
+      const { context } = await session.send('browsingContext.create', { type: 'tab' });
+      return {
+        send: session.send,
+        context,
+        async close() {
+          await session.shutdown();
+        },
+      };
+    } catch (error) {
+      await session.shutdown();
+      throw error;
+    }
+  }
+  if (defaultFirefoxSession && defaultFirefoxSession.socket.readyState !== NodeWebSocket.OPEN) {
+    const stale = defaultFirefoxSession;
+    defaultFirefoxSession = null;
+    await stale.shutdown().catch(() => {});
+  }
+  if (!defaultFirefoxSession) {
+    defaultFirefoxSession = await startFirefoxSession(undefined);
+  }
+  const openIsolatedTab = async (activeSession) => {
+    const { userContext } = await activeSession.send('browser.createUserContext', {});
+    try {
+      // Firefox opens on privileged about:home, which current releases do not let WebDriver
+      // drive without system access; an own tab starts as an ordinary about:blank page.
+      const { context } = await activeSession.send('browsingContext.create', { type: 'tab', userContext });
+      const preloadScripts = new Set();
+      const send = async (method, params) => {
+        const result = await activeSession.send(method, params);
+        if (method === 'script.addPreloadScript' && result?.script) preloadScripts.add(result.script);
+        if (method === 'script.removePreloadScript' && params?.script) preloadScripts.delete(params.script);
+        return result;
+      };
+      return {
+        send, context,
+        async close() {
+          for (const script of preloadScripts) {
+            await activeSession.send('script.removePreloadScript', { script }).catch(() => {});
+          }
+          preloadScripts.clear();
+          await activeSession.send('browsingContext.close', { context }).catch(() => {});
+          await activeSession.send('browser.removeUserContext', { userContext }).catch(() => {});
+        },
+      };
+    } catch (error) {
+      await activeSession.send('browser.removeUserContext', { userContext }).catch(() => {});
+      throw error;
+    }
+  };
+  const session = defaultFirefoxSession;
+  try {
+    return await openIsolatedTab(session);
+  } catch {
+    if (defaultFirefoxSession === session) defaultFirefoxSession = null;
+    await session.shutdown().catch(() => {});
+    const fresh = await startFirefoxSession(undefined);
+    defaultFirefoxSession = fresh;
+    return openIsolatedTab(fresh);
   }
 }
 
@@ -7132,7 +7236,9 @@ for (const [name, input, literal = true] of [
     assert.equal(result.length, 1);
     assert.ok(parser.work() > 0);
     if (literal) {
+      assert.equal(result[0].props.children.length, 1);
       assert.equal(result[0].props.children.join(''), input);
+      assert.equal(plain[0].props.children.length, 1);
       assert.equal(plain[0].props.children.join(''), input);
     } else {
       const markup = renderToStaticMarkup(React.createElement(React.Fragment, null, plain));
