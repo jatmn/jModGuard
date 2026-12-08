@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Verify every formal SMT-LIB2 model under tests/models/ with Z3.
-# Convention: a `(check-sat)` immediately followed by `(get-value ...)` models
-# a concrete counterexample (expects `sat`); every other `(check-sat)` proves a
-# safety invariant by refutation (expects `unsat`).
+# Verify every formal SMT-LIB2 model under tests/models/ recursively with Z3
+# against the explicit verdict manifest in tests/models/expected-verdicts.tsv.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
+manifest="tests/models/expected-verdicts.tsv"
+if [ ! -f "$manifest" ]; then
+  echo "check-smt-models: missing manifest $manifest" >&2
+  exit 1
+fi
+
 models=()
 while IFS= read -r -d '' model; do
   models+=("$model")
-done < <(find tests/models -maxdepth 1 -type f -name '*.smt2' -print0 | sort -z)
+done < <(find tests/models -type f -name '*.smt2' -print0 | sort -z)
 
 if [ "${#models[@]}" -eq 0 ]; then
-  echo 'check-smt-models: no tests/models/*.smt2 files found' >&2
+  echo 'check-smt-models: no tests/models/**/*.smt2 files found' >&2
   exit 1
 fi
 
@@ -27,28 +31,45 @@ if ! command -v z3 >/dev/null 2>&1; then
   exit 0
 fi
 
-python3 - "${models[@]}" <<'PY'
+python3 - "$manifest" "${models[@]}" <<'PY'
 import re, subprocess, sys
 
-def expected_verdicts(path):
-    with open(path, "r", encoding="utf-8") as f:
-        lines = []
-        for raw in f:
-            stripped = raw.split(";", 1)[0].strip()
-            if stripped:
-                lines.append(stripped)
-    expected = []
-    for idx, line in enumerate(lines):
-        if "(check-sat)" in line:
-            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-            expected.append("sat" if "(get-value" in nxt else "unsat")
-    return expected
+manifest_path = sys.argv[1]
+discovered = sys.argv[2:]
 
-for model in sys.argv[1:]:
-    exp = expected_verdicts(model)
-    if not exp:
-        print(f"check-smt-models: {model} contains no (check-sat) commands", file=sys.stderr)
-        sys.exit(1)
+expected = {}
+with open(manifest_path, "r", encoding="utf-8") as f:
+    for lineno, raw in enumerate(f, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2:
+            print(f"check-smt-models: {manifest_path}:{lineno}: expected '<path>\\t<verdicts>'", file=sys.stderr)
+            sys.exit(1)
+        path, verdicts_raw = parts
+        verdicts = verdicts_raw.split()
+        if not verdicts or any(v not in ("sat", "unsat") for v in verdicts):
+            print(f"check-smt-models: {manifest_path}:{lineno}: invalid verdicts {verdicts_raw!r}", file=sys.stderr)
+            sys.exit(1)
+        if path in expected:
+            print(f"check-smt-models: {manifest_path}:{lineno}: duplicate entry for {path}", file=sys.stderr)
+            sys.exit(1)
+        expected[path] = verdicts
+
+discovered_set = set(discovered)
+manifest_set = set(expected.keys())
+missing_from_manifest = sorted(discovered_set - manifest_set)
+missing_from_disk = sorted(manifest_set - discovered_set)
+if missing_from_manifest:
+    print(f"check-smt-models: models missing from {manifest_path}: {', '.join(missing_from_manifest)}", file=sys.stderr)
+    sys.exit(1)
+if missing_from_disk:
+    print(f"check-smt-models: manifest entries missing on disk: {', '.join(missing_from_disk)}", file=sys.stderr)
+    sys.exit(1)
+
+for model in discovered:
+    exp = expected[model]
     proc = subprocess.run(["z3", model], capture_output=True, text=True)
     if proc.returncode != 0:
         print(f"check-smt-models: z3 failed on {model} (exit {proc.returncode}):\n{proc.stdout}{proc.stderr}", file=sys.stderr)
