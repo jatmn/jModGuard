@@ -5,4 +5,7 @@
 tests/models/automod-evaluation.smt2	sat unsat sat unsat unsat unsat unsat
 tests/models/case-pagination.smt2	unsat unsat sat unsat unsat unsat
 tests/models/db-capacity-reservation.smt2	unsat sat unsat unsat unsat
+tests/models/db-remote-commit.smt2	unsat sat unsat unsat unsat unsat
+tests/models/erasure-and-updater-fences.smt2	unsat sat unsat unsat unsat unsat sat
+tests/models/member-directory-cleanup.smt2	unsat unsat unsat unsat sat sat
 tests/models/read-templates-and-deadlines.smt2	unsat unsat unsat sat
