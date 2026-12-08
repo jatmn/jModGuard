@@ -1460,6 +1460,7 @@ impl EventHandler for Handler {
             )
         };
 
+        let (everyone_mentions, here_mentions, role_mentions) = message_mention_counts(&msg);
         let msg_ctx = MsgCtx {
             guild_id: guild_id.get(),
             message_id: msg.id.get(),
@@ -1468,9 +1469,9 @@ impl EventHandler for Handler {
             content: &msg.content,
             attachment_count: msg.attachments.len(),
             sticker_count: msg.sticker_items.len(),
-            everyone_mentions: usize::from(msg.mention_everyone),
-            here_mentions: usize::from(msg.mention_everyone),
-            role_mentions: msg.mention_roles.len(),
+            everyone_mentions,
+            here_mentions,
+            role_mentions,
             joined_secs_ago,
             account_age_days: Some(account_age_days),
             member_roles: &member_roles,
@@ -2136,6 +2137,17 @@ impl EventHandler for Handler {
         let app = Arc::clone(self.app());
         commands::handle_interaction(&app, &ctx, interaction).await;
     }
+}
+
+/// Extracts `(everyone_mentions, here_mentions, role_mentions)` from a Discord
+/// message. Discord exposes a single `mention_everyone` boolean covering both
+/// `@everyone` and `@here`, so count it once rather than doubling it.
+fn message_mention_counts(msg: &Message) -> (usize, usize, usize) {
+    (
+        usize::from(msg.mention_everyone),
+        0,
+        msg.mention_roles.len(),
+    )
 }
 
 #[cfg(test)]
@@ -5820,5 +5832,109 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         assert!(!text.contains("/webhooks/42/bans"));
         assert!(!text.contains("/webhooks/42/audit-logs"));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broadcast_mention_counts_once_in_mention_spam_window() {
+        let mut msg: serenity::model::channel::Message =
+            serde_json::from_value(serde_json::json!({
+                "id": "10",
+                "channel_id": "20",
+                "author": { "id": "30", "username": "alice", "discriminator": "0000" },
+                "content": "@everyone hello",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "tts": false,
+                "mention_everyone": true,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            }))
+            .unwrap();
+        let (everyone_mentions, here_mentions, role_mentions) = super::message_mention_counts(&msg);
+        assert_eq!((everyone_mentions, here_mentions, role_mentions), (1, 0, 0));
+
+        let engine = crate::automod::AutomodEngine::new();
+        let cfg = crate::state::CachedGuildConfig {
+            version: 1,
+            durable_version: 1,
+            loaded_at: std::time::Instant::now(),
+            settings: crate::types::GuildSettings::default(),
+            rules: crate::types::RULE_IDS
+                .into_iter()
+                .zip(crate::defaults::default_rules())
+                .map(|(id, mut r)| {
+                    r.enabled = id == "mention_spam";
+                    (id.to_owned(), r)
+                })
+                .collect(),
+            commands: std::collections::HashMap::new(),
+            templates: std::collections::HashMap::new(),
+            log_channels: std::collections::HashMap::new(),
+            log_filters: std::collections::HashMap::new(),
+            known_bad_hashes: None,
+            regexes: Vec::new(),
+            known_spam: jmodguard::known_spam::CompiledList::default(),
+            custom_patterns: std::collections::HashMap::new(),
+            custom_words: std::collections::HashMap::new(),
+        };
+        let roles = [];
+        // Five `@everyone` messages must NOT exceed the default limit of 5.
+        for id in 1..=5u64 {
+            msg.id = serenity::model::id::MessageId::new(id);
+            let (e, h, r) = super::message_mention_counts(&msg);
+            let ctx = crate::automod::MsgCtx {
+                guild_id: 1,
+                message_id: msg.id.get(),
+                channel_id: msg.channel_id.get(),
+                author_id: msg.author.id.get(),
+                content: &msg.content,
+                attachment_count: 0,
+                sticker_count: 0,
+                everyone_mentions: e,
+                here_mentions: h,
+                role_mentions: r,
+                joined_secs_ago: None,
+                account_age_days: Some(30),
+                member_roles: &roles,
+                is_moderator: false,
+                can_mention_everyone: true,
+                mention_permission_unknown: false,
+                received: None,
+            };
+            assert!(
+                engine.evaluate(&cfg, &ctx).is_none(),
+                "message {id} with 1 broadcast mention must not exceed default limit 5"
+            );
+        }
+        // The 6th message crosses the limit and records evidence mentions = 1.
+        msg.id = serenity::model::id::MessageId::new(6);
+        let (e, h, r) = super::message_mention_counts(&msg);
+        let ctx = crate::automod::MsgCtx {
+            guild_id: 1,
+            message_id: msg.id.get(),
+            channel_id: msg.channel_id.get(),
+            author_id: msg.author.id.get(),
+            content: &msg.content,
+            attachment_count: 0,
+            sticker_count: 0,
+            everyone_mentions: e,
+            here_mentions: h,
+            role_mentions: r,
+            joined_secs_ago: None,
+            account_age_days: Some(30),
+            member_roles: &roles,
+            is_moderator: false,
+            can_mention_everyone: true,
+            mention_permission_unknown: false,
+            received: None,
+        };
+        let fired = engine
+            .evaluate(&cfg, &ctx)
+            .expect("6th broadcast mention must trigger mention_spam");
+        assert_eq!(fired.rule_id, "mention_spam");
+        assert_eq!(fired.evidence["mentions"], serde_json::json!(1));
     }
 }

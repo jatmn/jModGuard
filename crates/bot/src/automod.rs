@@ -49,8 +49,12 @@ struct AuthorState {
     mention_events: VecDeque<MentionEvent>,
 }
 
-/// Bounded per-author mention history cap to prevent memory growth under spam.
-const MAX_MENTION_EVENTS: usize = 256;
+/// Exact per-message mention timestamps retained before coalescing burst
+/// observations into 1-second buckets. Inside `STRIKE_RETENTION` (600s), at
+/// most 600 entries can be >= 1s apart, bounding total entries to <= 856 while
+/// preserving every in-window mention count for arbitrarily high limits.
+const MAX_EXACT_MENTION_EVENTS: usize = 256;
+const MENTION_COALESCE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 struct MentionEvent {
@@ -73,11 +77,17 @@ impl AuthorState {
         {
             self.mention_events.pop_front();
         }
-        if self.mention_events.len() == MAX_MENTION_EVENTS {
-            self.mention_events.pop_front();
+        if self.mention_events.len() >= MAX_EXACT_MENTION_EVENTS
+            && let Some(back) = self.mention_events.back_mut()
+            && now
+                .checked_duration_since(back.at)
+                .is_some_and(|gap| gap < MENTION_COALESCE_INTERVAL)
+        {
+            back.count = back.count.saturating_add(count);
+        } else {
+            self.mention_events
+                .push_back(MentionEvent { at: now, count });
         }
-        self.mention_events
-            .push_back(MentionEvent { at: now, count });
         self.mentions_over_limit(rule, 0, now)
     }
 
@@ -523,7 +533,7 @@ impl AutomodEngine {
         let has_invite = LazyCell::new(|| INVITE_RE.is_match(ctx.content));
 
         let mut best: Option<PendingAction> = None;
-        let mut best_reservation: Option<(&'static str, bool, u32)> = None;
+        let mut best_builtin_reserve: Option<(&'static str, bool, ActionDef)> = None;
         let mut velocity_fallback = None;
         for rule_id in RULE_IDS {
             let Some(rule) = cfg.rules.get(rule_id) else {
@@ -588,17 +598,12 @@ impl AutomodEngine {
                 // This list promises the same fixed one-hour action even when
                 // another detector would also ban with a different window.
                 if !rule.dry_run {
-                    if let Some((rid, dry, at)) = best_reservation.take() {
-                        self.release_fired(ctx.guild_id, ctx.author_id, rid, dry, at);
-                    }
                     return Some(pending);
                 }
                 // A dry-run match is only logged, so it must not stop a live
                 // rule from acting on the same message.
                 if is_more_severe(&pending, best.as_ref()) {
-                    if let Some((rid, dry, at)) = best_reservation.take() {
-                        self.release_fired(ctx.guild_id, ctx.author_id, rid, dry, at);
-                    }
+                    best_builtin_reserve = None;
                     best = Some(pending);
                 }
                 continue;
@@ -667,13 +672,7 @@ impl AutomodEngine {
                     // Keep the best alternative in case another message takes the cooldown.
                     velocity_fallback = Some((pending, step));
                 } else {
-                    state.fired.reserve(step);
-                    if let Some((prev_rid, prev_dry, prev_at)) =
-                        best_reservation.replace((rule_id, rule.dry_run, step.at))
-                        && let Some(prev_state) = bucket.rules.get_mut(&(prev_rid, prev_dry))
-                    {
-                        prev_state.fired.release(prev_at);
-                    }
+                    best_builtin_reserve = Some((rule_id, rule.dry_run, step.clone()));
                     best = Some(pending);
                 }
             }
@@ -744,9 +743,7 @@ impl AutomodEngine {
                 pending.match_content = Some(ctx.content.to_owned());
             }
             if is_more_severe(&pending, best.as_ref()) {
-                if let Some((rid, dry, at)) = best_reservation.take() {
-                    self.release_fired(ctx.guild_id, ctx.author_id, rid, dry, at);
-                }
+                best_builtin_reserve = None;
                 best = Some(pending);
             }
         }
@@ -758,12 +755,34 @@ impl AutomodEngine {
                 .is_none_or(|best| !is_more_severe(best, Some(&pending)))
             && self.reserve_velocity_fallback((ctx.guild_id, ctx.author_id), pending.dry_run, step)
         {
-            if let Some((rid, dry, at)) = best_reservation.take() {
-                self.release_fired(ctx.guild_id, ctx.author_id, rid, dry, at);
-            }
             return Some(pending);
         }
+        if let Some((win_rule, win_dry, win_step)) = best_builtin_reserve
+            && !self.reserve_fired((ctx.guild_id, ctx.author_id), win_rule, win_dry, &win_step)
+        {
+            return None;
+        }
         best
+    }
+
+    fn reserve_fired(
+        &self,
+        key: (u64, u64),
+        rule_id: &'static str,
+        dry_run: bool,
+        step: &ActionDef,
+    ) -> bool {
+        let Some(mut bucket) = self.state.get_mut(&key) else {
+            return false;
+        };
+        let Some(state) = bucket.rules.get_mut(&(rule_id, dry_run)) else {
+            return false;
+        };
+        if state.fired.state(step.at) != ThresholdState::Available {
+            return false;
+        }
+        state.fired.reserve(step);
+        true
     }
 
     fn reserve_velocity_fallback(&self, key: (u64, u64), dry_run: bool, step: &ActionDef) -> bool {
@@ -9080,6 +9099,41 @@ mod tests {
         let mut m3 = msg(1, "no mentions here", 0, false, false);
         m3.message_id = 3;
         assert!(engine.evaluate(&cfg, &m3).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_preserves_counts_above_exact_history_cap() {
+        use std::time::Duration;
+        let mut cfg = default_automod_config();
+        cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["window_secs"] = serde_json::json!(60);
+        mention.params["max_mentions_in_window"] = serde_json::json!(300);
+        let engine = AutomodEngine::new();
+
+        for i in 1..=300u64 {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let mut m = msg(1, "ping", 0, false, false);
+            m.message_id = i;
+            m.role_mentions = 1;
+            assert!(
+                engine.evaluate(&cfg, &m).is_none(),
+                "must not fire at {i} <= 300"
+            );
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let mut m301 = msg(1, "ping", 0, false, false);
+        m301.message_id = 301;
+        m301.role_mentions = 1;
+        let fired = engine
+            .evaluate(&cfg, &m301)
+            .expect("301st single-mention message must exceed limit 300");
+        assert_eq!(fired.rule_id, "mention_spam");
+        let bucket = engine.state.get(&(m301.guild_id, m301.author_id)).unwrap();
+        assert!(
+            bucket.mention_events.len() <= super::MAX_EXACT_MENTION_EVENTS + 600,
+            "mention history must remain strictly bounded"
+        );
     }
 
     #[test]
