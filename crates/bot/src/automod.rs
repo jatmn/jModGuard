@@ -22,7 +22,7 @@ use tokio::time::Instant as AutomodInstant;
 
 use crate::db::guild_data::CaseOutcome;
 use crate::normalize;
-use crate::state::{BotState, CachedGuildConfig};
+use crate::state::{BadwordMatcher, BotState, CachedGuildConfig};
 use crate::types::{ActionDef, RULE_IDS, RuleDef};
 use crate::{db, logging};
 
@@ -291,36 +291,56 @@ impl<'a> MessageText<'a> {
     }
 
     fn normalized(&self) -> &str {
+        // Pure ASCII without uppercase or leetspeak bytes is already normalized.
+        if self.raw.bytes().all(|b| {
+            b.is_ascii()
+                && !matches!(
+                    b,
+                    b'A'..=b'Z' | b'0'..=b'9' | b'!' | b'@' | b'$' | b'+' | b'|'
+                )
+        }) {
+            return self.raw;
+        }
         self.normalized
             .get_or_init(|| normalize::normalize_lenient(self.raw))
     }
 
     fn compact(&self) -> &str {
+        let normalized = self.normalized();
+        if !normalized.chars().any(char::is_whitespace) {
+            return normalized;
+        }
         self.compact
-            .get_or_init(|| normalize::compact_normalized(self.normalized()))
+            .get_or_init(|| normalize::compact_normalized(normalized))
     }
 
     fn matches_pattern(&self, pattern: &Regex) -> bool {
-        pattern.is_match(self.raw)
-            || pattern.is_match(self.normalized())
-            || pattern.is_match(self.compact())
-    }
-
-    fn matches_badword(&self, patterns: &[Regex]) -> bool {
-        if patterns.is_empty() {
-            return false;
-        }
-        // Check raw text across all patterns first so raw matches skip
-        // Unicode normalization and space compaction completely.
-        if patterns.iter().any(|pattern| pattern.is_match(self.raw)) {
+        if pattern.is_match(self.raw) {
             return true;
         }
         let normalized = self.normalized();
-        if patterns.iter().any(|pattern| pattern.is_match(normalized)) {
+        if normalized != self.raw && pattern.is_match(normalized) {
             return true;
         }
         let compact = self.compact();
-        patterns.iter().any(|pattern| pattern.is_match(compact))
+        compact != normalized && pattern.is_match(compact)
+    }
+
+    fn matches_badword(&self, patterns: &BadwordMatcher) -> bool {
+        if patterns.is_empty() {
+            return false;
+        }
+        // Check raw text across all patterns in one pass first so raw matches
+        // skip Unicode normalization and space compaction completely.
+        if patterns.is_match(self.raw) {
+            return true;
+        }
+        let normalized = self.normalized();
+        if normalized != self.raw && patterns.is_match(normalized) {
+            return true;
+        }
+        let compact = self.compact();
+        compact != normalized && patterns.is_match(compact)
     }
 
     fn matches_known_spam(&self, cfg: &CachedGuildConfig) -> bool {
@@ -3107,7 +3127,7 @@ mod tests {
     async fn dry_run_velocity_does_not_displace_a_live_action() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("velocity").unwrap().dry_run = true;
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "ordinary message", 0, false, false);
         for id in 1..=9 {
@@ -3157,7 +3177,7 @@ mod tests {
     fn dry_run_known_spam_does_not_displace_a_live_action() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("known_spam").unwrap().dry_run = true;
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         cfg.known_spam =
             jmodguard::known_spam::CompiledList::new(&[jmodguard::known_spam::Entry::new(
                 "url",
@@ -3205,7 +3225,7 @@ mod tests {
     #[test]
     fn only_mention_spam_keeps_strike_timestamps() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "scam", 0, false, false);
         for id in 1..=3 {
@@ -3529,7 +3549,7 @@ mod tests {
     #[test]
     fn default_badword_ladder_escalates_on_distinct_matches() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "scam", 0, false, false);
         for (strike, expected) in [
@@ -3555,7 +3575,7 @@ mod tests {
     #[test]
     fn stronger_live_action_wins_in_either_rule_order() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let message = msg(1, "scam https://discord.gg/test", 0, false, false);
 
         // Badword is visited first. Keep both rules live and move the ban
@@ -3688,7 +3708,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -3737,7 +3757,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: CachedGuildConfig::compile_custom_words(rules),
             custom_patterns: patterns.clone(),
         }
@@ -4044,13 +4064,14 @@ mod tests {
         let rule = custom_rule(serde_json::json!({}), "delete");
         let rules = HashMap::from([("badword".to_owned(), rule)]);
         let mut cfg = test_cfg(&rules, &HashMap::new());
-        cfg.regexes = jmodguard::normalize::badword_patterns("scam, pump and dump, c++")
-            .unwrap()
-            .iter()
-            .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
-            .collect();
-        cfg.regexes
-            .push(jmodguard::normalize::compile_user_regex("^LEGACY$").unwrap());
+        let mut regexes: Vec<_> =
+            jmodguard::normalize::badword_patterns("scam, pump and dump, c++")
+                .unwrap()
+                .iter()
+                .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
+                .collect();
+        regexes.push(jmodguard::normalize::compile_user_regex("^LEGACY$").unwrap());
+        cfg.regexes = regexes.into();
         for (content, expected) in [
             ("5c@m", true),
             ("a s c a m here", true),
@@ -4713,7 +4734,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -4978,7 +4999,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -5769,7 +5790,7 @@ mod tests {
             .zip(crate::defaults::default_rules())
             .map(|(id, r)| (id.into(), r))
             .collect();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let mut message = msg(2, "scam", 0, false, false);
         message.account_age_days = Some(30);
         let action = AutomodEngine::new().evaluate(&cfg, &message).unwrap();
@@ -9271,7 +9292,7 @@ mod tests {
         let mut cfg = default_automod_config();
         // mention_spam runs before badword in RULE_IDS; make mention_spam warn
         // at strike 1 and badword ban at strike 1 so badword displaces mention_spam.
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let mention = cfg.rules.get_mut("mention_spam").unwrap();
         mention.params["max_mentions_in_window"] = serde_json::json!(2);
         mention.actions = vec![crate::types::ActionDef {
@@ -9317,5 +9338,69 @@ mod tests {
             engine.evaluate(&cfg, &badword_again).is_none(),
             "winning badword strike-1 reservation must remain held"
         );
+    }
+
+    #[test]
+    fn badword_matcher_matches_sequential_regexes_and_borrows_clean_ascii() {
+        use super::MessageText;
+        let alpha_tag = |i: usize| -> String {
+            let a = (b'a' + (i / 26) as u8) as char;
+            let b = (b'a' + (i % 26) as u8) as char;
+            format!("forbidden{a}{b}")
+        };
+        let mut pattern_strs: Vec<String> =
+            (0..200).map(|i| format!(r"\b{}\b", alpha_tag(i))).collect();
+        pattern_strs.push("^RAWONLY$".to_owned());
+        let patterns: Vec<regex::Regex> = pattern_strs
+            .iter()
+            .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
+            .collect();
+        let matcher = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
+        // Identical validated pattern lists reuse the cached compiled matcher.
+        let matcher_reused = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
+        assert!(!matcher_reused.is_empty());
+        assert!(
+            matcher.shares_compiled_state(&matcher_reused),
+            "identical pattern lists must reuse the cached Arc<BadwordMatcherInner>"
+        );
+
+        // Clean lowercase ASCII returns slices borrowing `clean.raw` without
+        // populating the lazy `normalized` or `compact` OnceCell buffers.
+        let clean = MessageText::new("just_a_normal_single_word");
+        assert!(std::ptr::eq(clean.normalized(), clean.raw));
+        assert!(std::ptr::eq(clean.compact(), clean.raw));
+        assert!(!clean.matches_badword(&matcher));
+        assert!(clean.normalized.get().is_none());
+        assert!(clean.compact.get().is_none());
+
+        let cases = [
+            // Misses (ASCII + Unicode with accents/emoji)
+            (
+                "ordinary discord chat message with nothing bad inside",
+                false,
+            ),
+            ("hello world 12345 testing leetspeak", false),
+            ("naïve résumé and café ☕ what a lovely place!", false),
+            // Raw-only match (would miss if lowercased/normalized)
+            ("RAWONLY", true),
+            // Normalized-pass matches (uppercase, leetspeak, combining accents)
+            ("FORBIDDENAA", true),
+            ("check f0rb1dd3nhr please", true),
+            ("café fôrbíddénab ☕", true),
+            // Compact-pass match (spaced out bypass)
+            ("f o r b i d d e n a c", true),
+        ];
+        for (sample, expected) in cases {
+            let text = MessageText::new(sample);
+            let ref_norm = normalize::normalize_lenient(sample);
+            let ref_compact = normalize::compact_normalized(&ref_norm);
+            assert_eq!(text.normalized(), ref_norm, "normalized drift on {sample}");
+            assert_eq!(text.compact(), ref_compact, "compact drift on {sample}");
+            let seq = patterns.iter().any(|r| r.is_match(sample))
+                || patterns.iter().any(|r| r.is_match(&ref_norm))
+                || patterns.iter().any(|r| r.is_match(&ref_compact));
+            assert_eq!(seq, expected, "unexpected baseline expectation on {sample}");
+            assert_eq!(text.matches_badword(&matcher), seq, "mismatch on {sample}");
+        }
     }
 }
