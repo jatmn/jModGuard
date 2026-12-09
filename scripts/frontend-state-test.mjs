@@ -29,6 +29,10 @@ const extractedModules = {
   ...(await import('../frontend/snowflake.js')),
   ...(await import('../frontend/resource-format.js')),
   ...(await import('../frontend/deletions-model.js')),
+  ...(await import('../frontend/usage-model.js')),
+  ...(await import('../frontend/platform-model.js')),
+  ...(await import('../frontend/template-preview.js')),
+  ...(await import('../frontend/case-format.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);
@@ -88,7 +92,7 @@ const createFrontendApp = new Function(
   };`,
 );
 const createChartHelpers = new Function(
-  'React', 'useState', 'h', 'formatExact',
+  'React', 'useState', 'h', 'formatExact', 'formatCount', 'formatDelta',
   `${chartsSource}\nreturn { formatCount, formatExact, formatDelta, niceTicks, dayTickIndices, heatLevel, layoutTicks, horizontalTicks, KpiTile, RangeSelector };`,
 );
 const pages = [];
@@ -1404,7 +1408,14 @@ function analyticsSummary(days = 30, overrides = {}) {
 const kpi = (panel, label) => [...panel.querySelectorAll('.an-kpi')].find((tile) => tile.querySelector('.an-kpi-label').textContent === label);
 const kpiValue = (panel, label) => kpi(panel, label).querySelector('.an-kpi-value').textContent;
 function chartHelpers() {
-  return createChartHelpers(React, useState, React.createElement, extractedModules.formatExact);
+  return createChartHelpers(
+    React,
+    useState,
+    React.createElement,
+    extractedModules.formatExact,
+    extractedModules.formatCount,
+    extractedModules.formatDelta,
+  );
 }
 
 test('analytics opens with a one-line header, range selector and info tip, then fills every panel progressively', async () => {
@@ -11558,8 +11569,7 @@ test('template preview shows embed color, title and fields, then live custom des
 });
 
 test('embed preview applies dynamic action/removal accents and aggregate field limits', () => {
-  const previewSource = source.slice(source.indexOf('function continuesEmojiSequence('), source.indexOf('function logPreviewText('));
-  const preview = vm.runInNewContext(`${previewSource}\ntemplateEmbedPreview`);
+  const preview = extractedModules.templateEmbedPreview;
   assert.equal(preview({embed_style: {title: 'Log event', color: 0xffb347}}, 'Unknown {constructor} {__proto__} {missing}', {}).description, 'Unknown {constructor} {__proto__} {missing}');
   const record = {
     shipped: 'Role changed\n\n**Action:** {action}',
@@ -11581,8 +11591,7 @@ test('embed preview applies dynamic action/removal accents and aggregate field l
 });
 
 test('Discord preview matches the bot renderer for every template type, including emoji', () => {
-  const previewSource = source.slice(source.indexOf('function continuesEmojiSequence('), source.indexOf('function logPreviewText('));
-  const preview = vm.runInNewContext(`${previewSource}\ntemplateEmbedPreview`);
+  const preview = extractedModules.templateEmbedPreview;
   // Golden cases written by the API test template_preview_cases_match_the_bot_renderer.
   const golden = JSON.parse(fs.readFileSync(new URL('../crates/api/src/web/template_preview_cases.json', import.meta.url), 'utf8'));
   const cases = golden.cases.map(c => ({...c, vars: {...golden.vars, action: c.action}}));
@@ -11610,8 +11619,7 @@ test('Discord preview matches the bot renderer for every template type, includin
 });
 
 test('Discord preview clipping never splits an emoji sequence', () => {
-  const clipSource = source.slice(source.indexOf('function continuesEmojiSequence('), source.indexOf('function renderEmbedText('));
-  const clip = vm.runInNewContext(`${clipSource}\nclipEmbedText`);
+  const clip = extractedModules.clipEmbedText;
   for (const text of ['\u{1F9D1}\u200d\u2696\ufe0f Moderator', '\u2139\ufe0f Details', '\u23f1\ufe0f Timeout added', '\u{1F5D1}\ufe0f x']) {
     const lead = text.split(' ')[0];
     for (let limit = 0; limit <= text.length + 1; limit++) {

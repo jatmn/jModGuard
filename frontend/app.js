@@ -45,6 +45,47 @@ import {
 } from "./resource-format.js";
 import { parseLogFilterId, parseSnowflake, splitIds } from "./snowflake.js";
 import {
+  USAGE_FILL_TONES,
+  USAGE_HEALTH,
+  USAGE_HELP,
+  thresholdMB,
+  usageAge,
+  usageAgeMs,
+  usageFacts,
+  usageLimits,
+  usageMB,
+  usageTitle,
+} from "./usage-model.js";
+import {
+  PLATFORM_HELP,
+  PLATFORM_METRICS,
+  PLATFORM_SERVER_FILTERS,
+  PLATFORM_SORTS,
+  platformMemberStatus,
+  platformRankings,
+  platformRows,
+  platformServerLabel,
+  sharePercentText,
+} from "./platform-model.js";
+import { templateEmbedPreview } from "./template-preview.js";
+import {
+  CASE_ACTIONS,
+  CASE_OUTCOMES,
+  CASE_SOURCES,
+  EVIDENCE_PREVIEW_BYTES,
+  banPerson,
+  banPersonText,
+  banReasonParts,
+  caseAutomatic,
+  caseCleanupState,
+  caseEntry,
+  casePerson,
+  casePersonText,
+  caseSourceKind,
+  evidenceSize,
+  sniffImageType,
+} from "./case-format.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -1739,146 +1780,8 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
 // ---------------------------------------------------------------------------
 // Database Usage (#613): one at-a-glance card per physical database. The API
 // stays authoritative; an unknown measurement is never drawn as free capacity.
+// Pure threshold/fact math lives in ./usage-model.js.
 // ---------------------------------------------------------------------------
-
-const MB = 1000000;
-// The API reports each database's policy limits; these match jmodguard::capacity
-// for a response that omits them.
-const USAGE_DEFAULT_LIMITS = { limit: 1000 * MB, pressure: 700 * MB, capture: 800 * MB, growth: 900 * MB, snapshots: 400 * MB };
-
-const USAGE_HELP = [
-  "Each database has its own 1,000 MB limit.",
-  "Cleanup speeds up at 700 MB, snapshot capture pauses at 800 MB and growth stops at 900 MB.",
-  "Allocated size includes free pages the database can reuse.",
-  "Unknown sizes never count as free space.",
-  "Estimated categories are labeled as estimates.",
-  "Details lists every diagnostic value.",
-];
-
-// One badge per operating state the API reports; `state` is the full explanation.
-const USAGE_HEALTH = {
-  normal: { label: "OK", tone: "success", state: "Measured allocation below pressure threshold; cross-process guard unknown" },
-  pressure: { label: "Pressure", tone: "warning", state: "Pressure: cleanup accelerates at 700 MB" },
-  capture_paused: { label: "Capture paused", tone: "warning", state: "Capture pause threshold reached at 800 MB" },
-  growth_stopped: { label: "Growth stopped", tone: "error", state: "Application growth stop threshold reached at 900 MB" },
-  application_paused: { label: "Writes paused", tone: "error", state: "API process growth guard paused writes" },
-  stale: { label: "Stale", tone: "neutral", state: "Stale measurement" },
-  unavailable: { label: "Unknown", tone: "neutral", state: "Measurement unavailable" },
-};
-const USAGE_FILL_TONES = { success: "ok", warning: "warn", error: "bad", neutral: "muted" };
-
-const USAGE_CATEGORIES = [
-  ["Snapshot table", "snapshot_data_bytes"],
-  ["Moderation and evidence tables", "moderation_evidence_data_bytes"],
-  ["Configuration tables", "configuration_data_bytes"],
-  ["Operational tables", "operational_data_bytes"],
-  ["Indexes", "index_bytes"],
-  ["Reusable pages", "reusable_bytes"],
-  ["System / unattributed", "system_unattributed_bytes"],
-];
-
-function usageMB(bytes) {
-  return bytes == null ? null : `${(bytes / MB).toFixed(2)} MB`;
-}
-
-function thresholdMB(bytes) {
-  return `${formatExact(Math.round(bytes / MB))} MB`;
-}
-
-function usageAge(seconds) {
-  if (!seconds) return null;
-  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
-  if (elapsed < 60) return "just now";
-  if (elapsed < 3600) return `${Math.floor(elapsed / 60)} min ago`;
-  if (elapsed < 86400) return `${Math.floor(elapsed / 3600)} h ago`;
-  return `${Math.floor(elapsed / 86400)} d ago`;
-}
-
-function usageAgeMs(ms) {
-  return ms == null ? null : usageAge(Math.floor(ms / 1000));
-}
-
-function usageLimits(database) {
-  const policy = database.policy_limits || {};
-  const limit = database.limit_bytes ?? policy.provider_hard_limit_bytes ?? USAGE_DEFAULT_LIMITS.limit;
-  const marks = [
-    { key: "pressure", name: "pressure", bytes: policy.pressure_bytes ?? USAGE_DEFAULT_LIMITS.pressure },
-    { key: "capture", name: "capture pause", bytes: policy.capture_pause_bytes ?? USAGE_DEFAULT_LIMITS.capture },
-    { key: "growth", name: "growth stop", bytes: policy.growth_stop_bytes ?? USAGE_DEFAULT_LIMITS.growth },
-    { key: "limit", name: "hard limit", bytes: limit },
-  ].map((mark) => ({ ...mark, short: formatExact(Math.round(mark.bytes / MB)) }));
-  return { limit, marks, snapshots: database.snapshot_budget_bytes ?? policy.snapshot_budget_bytes ?? USAGE_DEFAULT_LIMITS.snapshots };
-}
-
-function usageTitle(database) {
-  if (database.kind === "core") return "Core database";
-  return database.policy?.kind === "dedicated" ? `Guild database · ${database.policy.guild_id}` : "Shared guild database";
-}
-
-// Every diagnostic value, for Details. Unknown values are listed by name only,
-// on one line, so they never read as measured zeros or free capacity.
-function usageFacts(database, health, limits) {
-  const known = [];
-  const unknown = [];
-  const fact = (label, value) => {
-    if (value == null || value === "" || value === "unknown" || value === "unavailable") unknown.push(label);
-    else known.push([label, String(value)]);
-  };
-  const usage = database.usage;
-  const measurement = database.measurement || {};
-  const admission = database.application_admission || {};
-  const physicalPart = (value, total) =>
-    value == null || !total
-      ? null
-      : `${usageMB(value)} (${((value * 100) / total).toFixed(2)}% of allocated; ${((value * 100) / limits.limit).toFixed(2)}% of ${thresholdMB(limits.limit)} limit)`;
-  fact("Database ID", database.id);
-  fact("Role", database.role);
-  fact("Availability", database.availability);
-  fact("Operating state", health.state);
-  fact("Application thresholds", limits.marks.map((mark) => `${mark.name} ${thresholdMB(mark.bytes)}`).join(" · "));
-  fact("Headroom to hard limit", usageMB(database.headroom_bytes));
-  fact("Pages", usage?.page_count != null && usage?.page_size != null ? `${formatExact(usage.page_count)} × ${formatExact(usage.page_size)} bytes` : null);
-  fact("Reusable free pages", usage?.freelist_count == null ? null : formatExact(usage.freelist_count));
-  fact("Measurement source", measurement.source);
-  fact("Measurement capability", measurement.capability);
-  if (measurement.error_code) fact("Probe status", measurement.error_code);
-  fact("Provider reported bytes", usageMB(database.provider_usage?.bytes));
-  fact("API growth guard", admission.api_process_growth_paused == null ? null : admission.api_process_growth_paused ? "paused" : "no local pause observed");
-  fact("API startup", admission.api_startup_deferred == null ? null : admission.api_startup_deferred ? "deferred maintenance" : "normal");
-  fact("Bot growth guard", admission.bot_cross_process_guard);
-  fact("Capture", database.capture_status);
-  if (database.kind === "guild") {
-    const capture = database.capture || {};
-    const counts = [capture.retained_count, capture.lost_count, capture.expired_count, capture.evicted_count];
-    fact("Capture reason", capture.reason);
-    fact("Bot heartbeat age", capture.heartbeat_age_ms == null ? null : `${Math.floor(capture.heartbeat_age_ms / 1000)} seconds`);
-    fact("Retention maximum", capture.configured_retention_hours == null ? null : `${capture.configured_retention_hours} hours`);
-    fact("Oldest retained observation", usageAgeMs(capture.oldest_available_snapshot_at_ms));
-    fact("Capture epoch / counters reset", capture.epoch == null && capture.counters_reset_at_ms == null
-      ? null : `${capture.epoch ?? "unknown"} / ${usageAgeMs(capture.counters_reset_at_ms) ?? "unknown"}`);
-    fact("Retained / lost / expired / evicted", counts.every((count) => count == null) ? null : counts.map((count) => count ?? "unknown").join(" / "));
-    fact("Verified effective snapshot allowance", usageMB(database.policy_limits?.effective_snapshot_allowance_bytes));
-  }
-  fact("Cleanup", database.cleanup_status);
-  if (usage?.breakdown_error_code) fact("Breakdown status", usage.breakdown_error_code);
-  if (usage?.breakdown_quality === "measured") {
-    fact("Category basis", "Measured allocated pages; categories are disjoint");
-    for (const [label, key] of USAGE_CATEGORIES) fact(label, physicalPart(usage.categories?.[key], usage.allocated_bytes));
-    fact("Category sample", usageAge(usage.category_sampled_at));
-  } else if (usage?.breakdown_quality === "estimated") {
-    fact("Category basis", "Physical category allocation unavailable; snapshot value is encoded payload estimate");
-    fact("Snapshot payload estimate", usageMB(usage.snapshot_logical_bytes));
-    fact("Reusable pages", usageMB(usage.reusable_bytes));
-    fact("Indexes and other allocation", null);
-  } else if (usage) {
-    fact("Category basis", "Physical category allocation unavailable");
-    fact("Reusable pages", usageMB(usage.reusable_bytes));
-  }
-  if (usage?.snapshot_count != null) fact("Retained snapshots", formatExact(usage.snapshot_count));
-  fact("External evidence file bytes", usageMB(database.external_evidence_storage?.bytes));
-  if (!usage || (usage.breakdown_quality === "unavailable" && usage.snapshot_count == null)) fact("Breakdown", null);
-  return { known, unknown };
-}
 
 function usageMetric(label, body, caption) {
   return h(
@@ -1924,9 +1827,10 @@ function UsageCard({ database: initial, stale, revision }) {
   const gaugeSummary = allocated == null
     ? `${title}: allocation unknown, not counted as free capacity. Thresholds: ${thresholds}.`
     : `${title}: ${usageMB(allocated)} allocated, ${percent.toFixed(2)}% of the ${thresholdMB(limits.limit)} limit. Thresholds: ${thresholds}.`;
+  const now = Date.now();
   const measurement = database.measurement || {};
-  const measured = usageAge(measurement.sampled_at);
-  const lastSuccess = usageAge(measurement.last_success_at);
+  const measured = usageAge(measurement.sampled_at, now);
+  const lastSuccess = usageAge(measurement.last_success_at, now);
   const stamp = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleString(undefined, { timeZoneName: "short" }) : "unavailable");
   const freshness = measured
     ? `Measured ${measured}${lastSuccess && measurement.last_success_at !== measurement.sampled_at ? ` · last success ${lastSuccess}` : ""}`
@@ -1964,7 +1868,7 @@ function UsageCard({ database: initial, stale, revision }) {
         ? `Footprint unknown · ${thresholdMB(limits.snapshots)} budget`
         : `${usageMB(estimate)} of ${thresholdMB(limits.snapshots)} budget (${((estimate * 100) / limits.snapshots).toFixed(2)}%; conservative logical estimate)`,
     );
-  const facts = usageFacts(database, health, limits);
+  const facts = usageFacts(database, health, limits, now);
   const showBreakdown = async () => {
     const asked = revision;
     const source = initial;
@@ -2075,7 +1979,7 @@ function DatabaseUsage() {
     { className: "contents chart-page" },
     pageHeader(
       "Database Usage",
-      snapshot ? `Response ${usageAge(snapshot.generated_at) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
+      snapshot ? `Response ${usageAge(snapshot.generated_at, Date.now()) ?? "time unknown"} · catalog ${snapshot.catalog_status || "unknown"}` : "Every physical database",
       h(ActionButton, { id: "refresh-usage", size: "sm", onClick: () => { refresh(); } }, "Refresh"),
       helpTooltip("About database usage", USAGE_HELP),
     ),
@@ -2099,18 +2003,7 @@ function DatabaseUsage() {
 
 // Platform analytics (#618): historical activity is range-dependent, while
 // current directory coverage stays with the mounted owner page.
-const PLATFORM_METRICS = [
-  ["warns", "Warnings", "an-warns"],
-  ["bans", "Bans", "an-bans"],
-  ["automod", "Spam hits", "an-spam"],
-  ["mod_actions", "Mod actions", "an-mod"],
-  ["timeouts", "Timeouts", "an-timeouts"],
-  ["joins", "Joins", "an-joins"],
-  ["leaves", "Leaves", "an-leaves"],
-];
-
-const PLATFORM_HELP =
-  "Counts come from records the bot stored, bucketed by UTC day; days before recording started show zero. Changes compare with the previous period of the same length; joins and leaves have no 90-day comparison. Actions count automod enforcement and moderator commands once each. Share is a server's part of the fleet total.";
+// Pure row projection, share math, and rankings live in ./platform-model.js.
 
 const MEMBER_DIRECTORY_COVERAGE = {
   not_started: { label: "not imported", tone: "warn", title: "Open Members to check initial import availability." },
@@ -2147,115 +2040,6 @@ function memberDirectoryBadge(directory, guildId, importingLabel = "importing") 
 function memberImportLink(badge) {
   return badge?.importLink && h("a", { className: "link", href: badge.importLink, title: badge.title }, "Import");
 }
-
-const PLATFORM_SERVER_FILTERS = [
-  ["all", "All servers"],
-  ["active", "Active"],
-  ["departed", "Departed"],
-  ["activity", "With activity"],
-  ["directory", "Member directory incomplete"],
-];
-
-function platformMemberStatus(members) {
-  if (!members || members.status === "unavailable") return "Member totals are unavailable.";
-  const unavailable = members.guilds_unavailable
-    ? ` Member totals cover ${members.guilds_counted ?? 0} of ${members.servers ?? 0} servers; the rest were unavailable.`
-    : "";
-  const incomplete = members.guilds_incomplete
-    ? ` ${members.guilds_incomplete} counted ${members.guilds_incomplete === 1 ? "server has" : "servers have"} incomplete member-directory coverage.`
-    : "";
-  return `Member totals are ${members.status || "complete"}.${unavailable}${incomplete}`;
-}
-
-// Enforcement actions counted once each: automod enforcement (including
-// dedicated spam bans) plus moderator commands, as in the activity heat map.
-function platformActions(totals) {
-  return (totals?.automod ?? 0) + (totals?.mod_actions ?? 0);
-}
-
-function platformServerLabel(row) {
-  return row.name || `Server ${row.guild_id}`;
-}
-
-// One server row with its display facts, enforcement actions and directory state.
-function platformRows(snapshot, members, membersLoading, snapshotGuildIds) {
-  const byGuild = members?.by_guild ?? {};
-  return (snapshot?.guilds ?? []).map((guild) => {
-    const outsideSnapshot = snapshotGuildIds && !snapshotGuildIds.has(guild.guild_id);
-    const directory = guild.active ? byGuild[guild.guild_id] : null;
-    let coverage = null;
-    if (guild.active && !membersLoading) {
-      if (outsideSnapshot) coverage = "outside_snapshot";
-      else if (!directory) coverage = "unavailable";
-      else if (directory.coverage !== "complete") coverage = directory.coverage;
-    }
-    return {
-      ...guild,
-      actions: platformActions(guild),
-      previousActions: platformActions(guild.previous),
-      members: directory ? directory.current : null,
-      directory,
-      coverage,
-    };
-  });
-}
-
-function sharePercentText(value, total) {
-  if (!total) return "0%";
-  const percent = (value * 100) / total;
-  return percent >= 10 || percent === 0 ? `${Math.round(percent)}%` : `${percent.toFixed(1).replace(/\.0$/, "")}%`;
-}
-
-function platformRankRows(rows, value, text) {
-  return rows.map((row) => ({
-    key: row.guild_id,
-    label: platformServerLabel(row),
-    title: `${platformServerLabel(row)} (${row.guild_id})`,
-    count: value(row),
-    text: text?.(row),
-  }));
-}
-
-// Most and least active current servers, the largest changes against the
-// previous window, and which servers drive a metric's fleet total.
-function platformRankings(rows, totals) {
-  const byName = (a, b) => platformServerLabel(a).localeCompare(platformServerLabel(b)) || a.guild_id.localeCompare(b.guild_id);
-  // Keep the first five in comparator order. Later ties stay behind earlier rows.
-  const leaders = (include, compare) => {
-    const best = [];
-    for (const row of rows) {
-      if (!include(row) || (best.length === 5 && compare(row, best[4]) >= 0)) continue;
-      let index = best.length;
-      while (index > 0 && compare(row, best[index - 1]) < 0) index--;
-      best.splice(index, 0, row);
-      if (best.length > 5) best.pop();
-    }
-    return best;
-  };
-  const most = leaders((row) => row.active && row.actions > 0, (a, b) => b.actions - a.actions || byName(a, b));
-  const least = leaders((row) => row.active, (a, b) => a.actions - b.actions || byName(a, b));
-  const change = (row) => row.actions - row.previousActions;
-  const movers = leaders((row) => change(row) !== 0, (a, b) => Math.abs(change(b)) - Math.abs(change(a)) || byName(a, b));
-  const share = (field) =>
-    platformRankRows(
-      leaders((row) => row[field] > 0, (a, b) => b[field] - a[field] || byName(a, b)),
-      (row) => row[field],
-      (row) => sharePercentText(row[field], totals[field]),
-    );
-  return {
-    most: platformRankRows(most, (row) => row.actions),
-    least: platformRankRows(least, (row) => row.actions),
-    movers: platformRankRows(movers, (row) => Math.abs(change(row)), (row) => formatDelta(row.actions, row.previousActions).text),
-    share,
-  };
-}
-
-const PLATFORM_SORTS = {
-  name: (row) => platformServerLabel(row).toLowerCase(),
-  members: (row) => row.members ?? -1,
-  actions: (row) => row.actions,
-  ...Object.fromEntries(PLATFORM_METRICS.map(([field]) => [field, (row) => row[field] ?? 0])),
-};
 
 function PlatformServerTable({ rows, totals, rangeLabel }) {
   const [query, setQuery] = useState("");
@@ -9686,84 +9470,6 @@ function TemplateVariableChips({ event, textRef, draftKey, group, defaultValue }
   );
 }
 
-// Joiners, presentation selectors and modifiers that continue an emoji sequence.
-function continuesEmojiSequence(ch) {
-  const cp = ch.codePointAt(0);
-  return cp === 0x200d || cp === 0xfe0e || cp === 0xfe0f || cp === 0x20e3
-    || (cp >= 0x1f3fb && cp <= 0x1f3ff) || (cp >= 0xe0020 && cp <= 0xe007f);
-}
-
-// Same UTF-16 budget and substitution order as the shared log renderer. Like
-// the bot, a cut never splits an emoji sequence.
-function clipEmbedText(text, limit) {
-  if (text.length <= limit) return text;
-  if (!limit) return "";
-  const chars = Array.from(text);
-  let end = 0;
-  let units = 0;
-  while (units + chars[end].length < limit) units += chars[end++].length;
-  while (end > 0 && (continuesEmojiSequence(chars[end]) || chars[end - 1] === "\u200d")) end--;
-  return chars.slice(0, end).join("") + "…";
-}
-
-function renderEmbedText(template, vars, limit) {
-  let out = "";
-  for (let pos = 0; pos < template.length;) {
-    const close = template.indexOf("}", pos);
-    const end = close === -1 ? template.length : close + 1;
-    const chunk = template.slice(pos, end);
-    pos = end;
-    const start = close !== -1 ? chunk.lastIndexOf("{") : -1;
-    const key = start >= 0 ? chunk.slice(start + 1, -1) : "";
-    const value = Object.hasOwn(vars, key) ? vars[key] : undefined;
-    for (const text of value === undefined ? [chunk] : [chunk.slice(0, start), value]) {
-      for (const ch of text) {
-        if (out.length + ch.length > limit) {
-          if (!limit) return "";
-          // Rust pops the last scalar only when the budget is exhausted.
-          if (out.length === limit) out = Array.from(out).slice(0, -1).join("");
-          return out + "…";
-        }
-        out += ch;
-      }
-    }
-  }
-  return out;
-}
-
-// Discord preview: the bot's map emoji arrive from the API in record.preview_emoji.
-function templateEmbedPreview(record, template, vars) {
-  const style = record.embed_style || { title: "Log event", color: 0xffb347 };
-  const emoji = record.preview_emoji || {};
-  const action = (vars.action || "").trim().toLowerCase();
-  const color = style.removal_color && vars.removed && vars.removed !== "none"
-    ? style.removal_color : style.action_colors?.[action] ?? style.color;
-  const titleEmoji = (Object.hasOwn(emoji.actions || {}, action) ? emoji.actions[action] : null) || emoji.title;
-  const shipped = template === record.shipped;
-  const title = clipEmbedText(shipped && titleEmoji ? `${titleEmoji} ${style.title}` : style.title, 256);
-  let left = 6000 - title.length;
-  const fields = [];
-  let description = "";
-  if (shipped) {
-    for (const line of template.split("\n").slice(1)) {
-      const match = line.match(/^\*\*(.*?):\*\* (.*)$/);
-      if (!match || fields.length === 25 || left < 2) continue;
-      const labelEmoji = Object.hasOwn(emoji.labels || {}, match[1]) ? emoji.labels[match[1]] : null;
-      const name = clipEmbedText(labelEmoji ? `${labelEmoji} ${match[1]}` : match[1], Math.min(256, left - 1));
-      left -= name.length;
-      const value = clipEmbedText(renderEmbedText(match[2], vars, 1024) || "—", Math.min(1024, left));
-      left -= value.length;
-      fields.push({ name, value });
-    }
-  } else {
-    // Custom wording opts in with {emoji}; values supplied by the caller win.
-    const opted = template.includes("{emoji}") && titleEmoji && !Object.hasOwn(vars, "emoji")
-      ? { ...vars, emoji: titleEmoji } : vars;
-    description = renderEmbedText(template, opted, Math.min(4096, left));
-  }
-  return { title, color, description, fields };
-}
-
 function logPreviewText(text) {
   return previewMarkdown(text);
 }
@@ -11281,36 +10987,6 @@ function tabMembers() {
   );
 }
 
-function caseCleanupState(cleanupPending) {
-  return cleanupPending ? "pending" : "complete";
-}
-
-// Case file (#624): one label, badge color and icon per stored action and outcome.
-const CASE_ACTIONS = {
-  ban: { label: "Ban", badge: "badge-error", icon: "hammer" },
-  kick: { label: "Kick", badge: "badge-error", icon: "log-out" },
-  timeout: { label: "Timeout", badge: "badge-warning", icon: "clock" },
-  warning: { label: "Warning", badge: "badge-warning", icon: "alert-triangle" },
-  delete: { label: "Message delete", badge: "badge-info", icon: "message-x" },
-  unban: { label: "Unban", badge: "badge-success", icon: "user-check" },
-  timeout_removal: { label: "Timeout removed", badge: "badge-success", icon: "clock" },
-};
-const CASE_OUTCOMES = {
-  succeeded: { label: "Succeeded", badge: "badge-success", icon: "check-circle", intent: "success", result: "Discord action succeeded" },
-  failed: { label: "Failed", badge: "badge-error", icon: "x-circle", intent: "danger", result: "Discord action failed" },
-  uncertain: { label: "Uncertain", badge: "badge-warning", icon: "alert-circle", intent: "warning", result: "Discord result uncertain" },
-  attempted: { label: "Attempted", badge: "badge-info", icon: "clock", intent: "info", result: "Waiting for Discord's result" },
-};
-const CASE_SOURCES = {
-  application: "Recorded by jModGuard when it acted",
-  discord_audit: "From the Discord audit log",
-  gateway_observation: "Seen in Discord; who did it was not reported",
-};
-
-function caseEntry(table, value) {
-  return Object.hasOwn(table, value || "") ? table[value] : null;
-}
-
 function CaseBadge({ kind, value }) {
   const known = caseEntry(kind === "action" ? CASE_ACTIONS : CASE_OUTCOMES, value);
   return h(
@@ -11325,19 +11001,7 @@ function CaseBadge({ kind, value }) {
 function CaseTime({ ms }) {
   const date = memberInstant(ms);
   if (!date) return h("span", { className: "muted" }, "Time unknown");
-  return h("time", { dateTime: date.toISOString(), title: memberTime(ms) }, usageAgeMs(Number(ms)));
-}
-
-// Names come from the Members directory through the case API; an unknown user keeps their ID.
-function casePerson(id, names) {
-  const known = id && names && Object.hasOwn(names, id) ? names[id] : null;
-  return { id: id || null, name: known?.display_name || null, handle: known?.username || null };
-}
-
-// No actor is not jModGuard: only the case source can say automod acted.
-function casePersonText(id, names) {
-  if (!id) return null;
-  return casePerson(id, names).name || `user ${id}`;
+  return h("time", { dateTime: date.toISOString(), title: memberTime(ms) }, usageAgeMs(Number(ms), Date.now()));
 }
 
 function LetterAvatar({ name, large = false }) {
@@ -11359,16 +11023,6 @@ function CasePersonCell({ id, names, empty }) {
     h("span", { className: "case-person-name" }, person.name),
     person.handle ? h("small", { className: "muted" }, `@${person.handle}`) : null,
   );
-}
-
-function caseSourceKind(source) {
-  return source && typeof source === "object" ? Object.keys(source)[0] || null : null;
-}
-
-// A case jModGuard recorded itself with no moderator is automod; any other missing
-// moderator is unknown. Lists pass the summary's source_kind, the case file its source.
-function caseAutomatic(actorId, sourceKind) {
-  return !actorId && sourceKind === "application";
 }
 
 let pendingMember = null;
@@ -11527,25 +11181,6 @@ function CaseTimeline({ items }) {
       ),
     ),
   );
-}
-
-const IMAGE_SIGNATURES = [
-  ["image/png", [0x89, 0x50, 0x4e, 0x47]],
-  ["image/jpeg", [0xff, 0xd8, 0xff]],
-  ["image/gif", [0x47, 0x49, 0x46, 0x38]],
-];
-// Evidence is served as opaque bytes; only known image signatures get a preview.
-function sniffImageType(bytes) {
-  for (const [type, signature] of IMAGE_SIGNATURES) if (signature.every((byte, i) => bytes[i] === byte)) return type;
-  const text = (from, to) => String.fromCharCode(...bytes.slice(from, to));
-  return text(0, 4) === "RIFF" && text(8, 12) === "WEBP" ? "image/webp" : null;
-}
-const EVIDENCE_PREVIEW_BYTES = 8 * 1024 * 1024;
-
-function evidenceSize(bytes) {
-  const value = Number(bytes);
-  if (!Number.isFinite(value) || value <= 0) return "";
-  return value < 1024 * 1024 ? `${Math.max(1, Math.round(value / 1024))} KB` : `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function CaseEvidenceFile({ guildId, caseId, item }) {
@@ -13982,33 +13617,7 @@ function tabKnownBadImages() {
   );
 }
 
-// Bans page (#625). Rows come from the ban records; display names come from the
-// row or the member directory, and IDs only appear as copyable chips.
-const AUTOMOD_BAN_REASON = /^\[automod:([^\]]+)\]\s*/;
-// Texts the bot stores in place of a reason: Discord's audit entry had none, or
-// no audit entry named the ban yet. Both show as a muted placeholder.
-const BAN_REASON_PLACEHOLDERS = { "No reason provided": "No reason given", "Reason unavailable": "Reason unavailable" };
-
-function banReasonParts(reason) {
-  const raw = String(reason || "");
-  const automod = AUTOMOD_BAN_REASON.exec(raw);
-  const rest = (automod ? raw.slice(automod[0].length) : raw).trim();
-  const placeholder = Object.hasOwn(BAN_REASON_PLACEHOLDERS, rest) ? BAN_REASON_PLACEHOLDERS[rest] : rest ? null : "No reason given";
-  return { rule: automod ? automod[1] : null, text: placeholder ? "" : rest, placeholder };
-}
-
-function banPerson(id, storedName, storedDisplay, names) {
-  const known = id && names && Object.hasOwn(names, id) ? names[id] : null;
-  const handle = storedName || known?.username || null;
-  return { id, name: storedDisplay || known?.display_name || handle, handle };
-}
-
-// The one place a ban names its user: "Name (@handle)", else "user <id>".
-function banPersonText(person) {
-  if (!person.name) return `user ${person.id}`;
-  return person.handle && person.handle !== person.name ? `${person.name} (@${person.handle})` : person.name;
-}
-
+// Bans page (#625). Pure reason and person helpers live in ./case-format.js.
 // A small ID chip with the shared copy icon action (#588), never inline ID text.
 function IdChip({ id, label }) {
   return h(

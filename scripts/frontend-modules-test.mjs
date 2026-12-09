@@ -25,6 +25,42 @@ import {
   deletionResultText,
   newDeletionRequestId,
 } from "../frontend/deletions-model.js";
+import { formatCount, formatDelta, formatExact } from "../frontend/format-numbers.js";
+import {
+  USAGE_HEALTH,
+  thresholdMB,
+  usageAge,
+  usageAgeMs,
+  usageFacts,
+  usageLimits,
+  usageMB,
+  usageTitle,
+} from "../frontend/usage-model.js";
+import {
+  platformActions,
+  platformMemberStatus,
+  platformRankings,
+  platformRows,
+  sharePercentText,
+} from "../frontend/platform-model.js";
+import {
+  clipEmbedText,
+  renderEmbedText,
+  templateEmbedPreview,
+} from "../frontend/template-preview.js";
+import {
+  CASE_ACTIONS,
+  banPerson,
+  banPersonText,
+  banReasonParts,
+  caseAutomatic,
+  caseCleanupState,
+  caseEntry,
+  casePersonText,
+  caseSourceKind,
+  evidenceSize,
+  sniffImageType,
+} from "../frontend/case-format.js";
 import {
   cpuPercent,
   cpuScale,
@@ -191,4 +227,144 @@ test("deletions-model generates requester summaries without leaking private iden
   );
   assert.match(banOnly, /Apart from the active ban described below/);
   assert.match(banOnly, /an unknown date/);
+});
+
+test("format-numbers formats exact, compact counts, and period deltas", () => {
+  assert.equal(formatExact(-1234567), "\u22121,234,567");
+  assert.equal(formatCount(9999), "9,999");
+  assert.equal(formatCount(10417), "10.4k");
+  assert.equal(formatCount(2e12), "2T");
+  assert.equal(formatDelta(5, null), null);
+  assert.deepEqual(formatDelta(2e6, 1e6), {
+    diff: 1e6,
+    text: "+1M",
+    exact: "up 1,000,000",
+    direction: "up",
+  });
+  assert.deepEqual(formatDelta(5, 5), {
+    diff: 0,
+    text: "±0",
+    exact: "no change",
+    direction: "flat",
+  });
+});
+
+test("usage-model formats limits, ages, titles, and keeps unknown facts separate", () => {
+  const nowMs = 1_740_000_000_000;
+  assert.equal(usageMB(null), null);
+  assert.equal(usageMB(12_500_000), "12.50 MB");
+  assert.equal(thresholdMB(700_000_000), "700 MB");
+  assert.equal(usageAge(Math.floor(nowMs / 1000) - 30, nowMs), "just now");
+  assert.equal(usageAge(Math.floor(nowMs / 1000) - 180, nowMs), "3 min ago");
+  assert.equal(usageAgeMs(nowMs - 7_200_000, nowMs), "2 h ago");
+
+  assert.equal(usageTitle({ kind: "core" }), "Core database");
+  assert.equal(usageTitle({ kind: "guild", policy: { kind: "dedicated", guild_id: "123" } }), "Guild database · 123");
+  assert.equal(usageTitle({ kind: "guild" }), "Shared guild database");
+
+  const db = {
+    id: "core",
+    kind: "core",
+    role: "primary",
+    availability: "available",
+    headroom_bytes: null,
+    measurement: { source: "sqlite_pragma", error_code: "timeout" },
+    usage: { allocated_bytes: 50_000_000, breakdown_quality: "estimated", snapshot_logical_bytes: 5_000_000 },
+  };
+  const limits = usageLimits(db);
+  assert.equal(limits.limit, 1_000_000_000);
+  const facts = usageFacts(db, USAGE_HEALTH.normal, limits, nowMs);
+  const knownMap = Object.fromEntries(facts.known);
+  assert.equal(knownMap["Database ID"], "core");
+  assert.equal(knownMap["Probe status"], "timeout");
+  assert.equal(knownMap["Snapshot payload estimate"], "5.00 MB");
+  assert.ok(facts.unknown.includes("Headroom to hard limit"));
+  assert.ok(facts.unknown.includes("Indexes and other allocation"));
+});
+
+test("platform-model computes member status, row coverage, shares, and rankings", () => {
+  assert.equal(platformMemberStatus(null), "Member totals are unavailable.");
+  assert.match(
+    platformMemberStatus({ status: "partial", guilds_unavailable: 1, guilds_counted: 2, servers: 3, guilds_incomplete: 1 }),
+    /2 of 3 servers.*1 counted server has incomplete/,
+  );
+  assert.equal(platformActions({ automod: 3, mod_actions: 4 }), 7);
+  assert.equal(sharePercentText(1, 0), "0%");
+  assert.equal(sharePercentText(1, 3), "33%");
+  assert.equal(sharePercentText(1, 20), "5%");
+
+  const rows = platformRows(
+    {
+      guilds: [
+        { guild_id: "1", name: "Alpha", active: true, automod: 4, mod_actions: 1, warns: 2, previous: { automod: 1, mod_actions: 0 } },
+        { guild_id: "2", name: "Beta", active: true, automod: 0, mod_actions: 0, warns: 0, previous: { automod: 2, mod_actions: 0 } },
+      ],
+    },
+    { by_guild: { "1": { current: 100, coverage: "complete" } } },
+    false,
+    new Set(["1", "2"]),
+  );
+  assert.equal(rows[0]?.coverage, null);
+  assert.equal(rows[1]?.coverage, "unavailable");
+  const rankings = platformRankings(rows, { warns: 2 });
+  assert.equal(rankings.most[0]?.key, "1");
+  assert.equal(rankings.least[0]?.key, "2");
+  assert.equal(rankings.movers[0]?.text, "+4");
+  assert.equal(rankings.share("warns")[0]?.text, "100%");
+});
+
+test("template-preview clips emoji safely and renders custom and shipped embeds", () => {
+  assert.equal(clipEmbedText("\u{1F9D1}\u200d\u2696\ufe0f Moderator", 4), "…");
+  assert.equal(clipEmbedText("abc", 3), "abc");
+  assert.equal(renderEmbedText("Hello {user} {missing}", { user: "Alice" }, 64), "Hello Alice {missing}");
+
+  const preview = templateEmbedPreview(
+    {
+      shipped: "Member banned\n\n**Reason:** {reason}",
+      embed_style: { title: "Member banned", color: 0xffb347, action_colors: { ban: 0xff6666 } },
+      preview_emoji: { title: "🔨", labels: { Reason: "📝" } },
+    },
+    "Member banned\n\n**Reason:** {reason}",
+    { action: "ban", reason: "spam" },
+  );
+  assert.equal(preview.color, 0xff6666);
+  assert.equal(preview.title, "🔨 Member banned");
+  assert.deepEqual(preview.fields, [{ name: "📝 Reason", value: "spam" }]);
+});
+
+test("case-format classifies cases, sniffs evidence signatures, and formats bans", () => {
+  assert.equal(caseCleanupState(true), "pending");
+  assert.equal(caseCleanupState(false), "complete");
+  assert.equal(caseEntry(CASE_ACTIONS, "ban")?.label, "Ban");
+  assert.equal(caseEntry(CASE_ACTIONS, "constructor"), null);
+  assert.equal(casePersonText("42", { "42": { display_name: "Alice" } }), "Alice");
+  assert.equal(casePersonText("42", {}), "user 42");
+  assert.equal(caseSourceKind({ application: {} }), "application");
+  assert.equal(caseAutomatic(null, "application"), true);
+  assert.equal(caseAutomatic("99", "application"), false);
+
+  assert.equal(sniffImageType(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d])), "image/png");
+  assert.equal(sniffImageType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
+  assert.equal(sniffImageType(new Uint8Array([0x47, 0x49, 0x46, 0x38])), "image/gif");
+  assert.equal(
+    sniffImageType(new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])),
+    "image/webp",
+  );
+  assert.equal(sniffImageType(new Uint8Array([0x00, 0x01, 0x02, 0x03])), null);
+  assert.equal(evidenceSize(512), "1 KB");
+  assert.equal(evidenceSize(2 * 1024 * 1024), "2.0 MB");
+  assert.equal(evidenceSize(0), "");
+
+  assert.deepEqual(banReasonParts("[automod:spam] flooding"), {
+    rule: "spam",
+    text: "flooding",
+    placeholder: null,
+  });
+  assert.deepEqual(banReasonParts("No reason provided"), {
+    rule: null,
+    text: "",
+    placeholder: "No reason given",
+  });
+  assert.equal(banPersonText(banPerson("123", "alice", "Alice", {})), "Alice (@alice)");
+  assert.equal(banPersonText(banPerson("123", null, null, {})), "user 123");
 });

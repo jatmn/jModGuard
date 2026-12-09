@@ -38,6 +38,10 @@
     "../../frontend/snowflake.js",
     "../../frontend/resource-format.js",
     "../../frontend/deletions-model.js",
+    "../../frontend/usage-model.js",
+    "../../frontend/platform-model.js",
+    "../../frontend/template-preview.js",
+    "../../frontend/case-format.js",
     "../webui/mantine.js"
   ]
 }
