@@ -454,7 +454,7 @@ pub fn text_excerpt(channel_id: u64, message_id: u64, author_id: u64, text: &str
         message_id: message_id as i64,
         author_id: author_id as i64,
         occurred_at_ms: chrono::Utc::now().timestamp_millis().max(1),
-        text: text.chars().take(4000).collect(),
+        text: jmodguard::scalars::clip(text, 4000).0.to_owned(),
     }])
 }
 

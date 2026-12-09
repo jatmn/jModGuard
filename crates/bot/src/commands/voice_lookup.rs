@@ -115,18 +115,12 @@ fn actor_can_view_channel(
 }
 
 fn clip_channel_name(name: &str) -> String {
-    // UTF-8 uses one to four bytes per scalar. Count only ambiguous lengths.
-    if name.len() <= CHANNEL_NAME_CLIP
-        || (name.len() <= 4 * CHANNEL_NAME_CLIP && name.chars().count() <= CHANNEL_NAME_CLIP)
-    {
+    let (prefix, fit) = jmodguard::scalars::clip(name, CHANNEL_NAME_CLIP);
+    if fit != jmodguard::scalars::ScalarFit::Over {
         return name.to_owned();
     }
-    let (end, _) = name
-        .char_indices()
-        .nth(CHANNEL_NAME_CLIP)
-        .expect("name exceeds the scalar limit");
-    let mut clipped = String::with_capacity(end + '…'.len_utf8());
-    clipped.push_str(&name[..end]);
+    let mut clipped = String::with_capacity(prefix.len() + '…'.len_utf8());
+    clipped.push_str(prefix);
     clipped.push('…');
     clipped
 }

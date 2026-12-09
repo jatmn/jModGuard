@@ -36,6 +36,7 @@ pub mod log_embeds;
 pub mod normalize;
 pub mod onboarding_trap;
 mod remote_https;
+pub mod scalars;
 pub mod templates;
 pub mod text_spam;
 pub mod types;

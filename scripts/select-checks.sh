@@ -336,6 +336,9 @@ classify() {
       add fmt
       add dylint
       add remote-database
+      # The scalar-prefix scan reads these files. Skipping boundaries here lets
+      # a private chars().take land, then fail the next full boundaries run.
+      add boundaries
       return
       ;;
   esac
@@ -366,7 +369,7 @@ classify() {
         bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
         runtime) add fmt; add dylint; add_runtime; add boundaries; runtime_consumers ;;
         updater) add fmt; add dylint; add_updater; updater_consumers ;;
-        integration-tests) add fmt; add dylint; add_integration ;;
+        integration-tests) add fmt; add dylint; add_integration; add boundaries ;;
         *) all_groups "unclassified path: $path" ;;
       esac
       ;;

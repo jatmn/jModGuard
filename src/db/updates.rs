@@ -564,7 +564,7 @@ pub async fn record_launcher_failure(
     let (component, digest, error) = (
         component.to_owned(),
         digest.to_owned(),
-        error.chars().take(300).collect::<String>(),
+        crate::scalars::clip(error, 300).0.to_owned(),
     );
     db.with_conn(move |conn| {
         let tx=conn.transaction_immediate()?;
@@ -698,7 +698,7 @@ pub async fn record_component_failure(
     anyhow::ensure!(failed.component == component, "failed component mismatch");
     let component = component.to_owned();
     let failed = failed.clone();
-    let error = error.chars().take(300).collect::<String>();
+    let error = crate::scalars::clip(error, 300).0.to_owned();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
         let stored: Option<String> = tx.query_row(
@@ -748,7 +748,7 @@ pub async fn record_component_rollback(
         .map(|release| serde_json::to_string(&release))
         .transpose()?;
     let observation = serde_json::to_string(&observation)?;
-    let error = error.chars().take(300).collect::<String>();
+    let error = crate::scalars::clip(error, 300).0.to_owned();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
         tx.execute_rows("UPDATE component_updates SET installed=?2,installed_at=CASE WHEN ?2 IS NULL THEN NULL WHEN installed IS ?2 THEN installed_at ELSE ?3 END,desired=CASE WHEN desired=?6 THEN NULL ELSE desired END,observed=?4,observed_at=?3,state=CASE WHEN desired IS NOT NULL AND desired<>?6 THEN 'queued' ELSE 'failed' END,last_error=CASE WHEN desired IS NOT NULL AND desired<>?6 THEN last_error ELSE ?5 END WHERE component=?1",params![component.clone(),previous,now,observation,error,failed], 1)?;
@@ -761,7 +761,7 @@ pub async fn record_component_rollback(
 /// Invalidate the WebUI observation after a definite Storage mismatch. A
 /// queued or failed request keeps its state and error for reconciliation.
 pub async fn record_webui_drift(db: &Db, error: &str) -> Result<()> {
-    let error = error.chars().take(300).collect::<String>();
+    let error = crate::scalars::clip(error, 300).0.to_owned();
     db.with_conn(move |conn| {
         conn.execute_rows("UPDATE component_updates SET observed=NULL,observed_at=NULL,state=CASE WHEN state IN ('queued','failed') THEN state ELSE 'drift' END,last_error=CASE WHEN state IN ('queued','failed') THEN last_error ELSE ?1 END WHERE component='webui'", params![error], 1)?;
         Ok(())
@@ -816,7 +816,7 @@ pub const WEBUI_PURGE_PENDING_META: &str = "webui_purge_pending_v1";
 
 /// Bot-owned write; the API forwards it over the control link. `None` clears it.
 pub async fn set_webui_purge_pending(db: &Db, error: Option<String>) -> Result<()> {
-    let error = error.map(|error| error.chars().take(300).collect::<String>());
+    let error = error.map(|error| crate::scalars::clip(&error, 300).0.to_owned());
     db.with_conn(move |conn| {
         match error {
             Some(error) => write_meta_string_conn(conn, WEBUI_PURGE_PENDING_META, &error)?,

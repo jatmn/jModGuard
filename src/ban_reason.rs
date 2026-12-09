@@ -66,8 +66,9 @@ pub fn without_tag(mut reason: &str) -> &str {
 pub fn discord_reason(reason: &str, tag: Option<&BanAttemptTag>) -> String {
     let reason = without_tag(reason);
     let mut tagged = tag.map_or_else(String::new, |tag| format!("[jmg:{}] ", tag.as_str()));
-    // The generated prefix is ASCII, so its byte length is also its character count.
-    tagged.extend(reason.chars().take(512 - tagged.len()));
+    debug_assert!(tagged.is_ascii());
+    let room = 512 - tagged.len();
+    tagged.push_str(crate::scalars::clip(reason, room).0);
     tagged
 }
 
