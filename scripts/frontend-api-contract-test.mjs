@@ -3,6 +3,15 @@ import test from "node:test";
 import contractFixtures from "../crates/api/src/web/api_contract_fixtures.json" with { type: "json" };
 import { botActionPhase, saveFailureState } from "../frontend/api-client.js";
 import {
+  CASE_ACTIONS,
+  CASE_OUTCOMES,
+  CASE_SOURCES,
+  banReasonParts,
+  caseAutomatic,
+  caseEntry,
+  caseSourceKind,
+} from "../frontend/case-format.js";
+import {
   DELETION_ATTENTION,
   DELETION_COUNTS,
   DELETION_METHODS,
@@ -10,10 +19,24 @@ import {
   deletionResultText,
 } from "../frontend/deletions-model.js";
 import {
+  PLATFORM_METRICS,
+  platformActions,
+  platformRankings,
+  platformRows,
+} from "../frontend/platform-model.js";
+import {
   cpuScale,
   memoryLimitBytes,
   resourceFreshness,
 } from "../frontend/resource-format.js";
+import {
+  USAGE_CATEGORIES,
+  USAGE_DEFAULT_LIMITS,
+  USAGE_HEALTH,
+  usageFacts,
+  usageLimits,
+  usageTitle,
+} from "../frontend/usage-model.js";
 
 /**
  * Compile-time structural contract check (direction 1: every key declared in
@@ -150,6 +173,98 @@ const MEMORY_SOURCE_UNION = { CgroupStat: true, CgroupUsage: true };
 
 /** @type {Record<import("../frontend/api-types.d.ts").SortDirection, true>} */
 const SORT_DIRECTION_UNION = { asc: true, desc: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").CaseAction, true>} */
+const CASE_ACTION_UNION = {
+  ban: true,
+  delete: true,
+  kick: true,
+  warning: true,
+  timeout: true,
+  unban: true,
+  timeout_removal: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").CaseOutcome, true>} */
+const CASE_OUTCOME_UNION = {
+  attempted: true,
+  succeeded: true,
+  failed: true,
+  uncertain: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").CaseSourceKind, true>} */
+const CASE_SOURCE_KIND_UNION = {
+  application: true,
+  gateway_observation: true,
+  discord_audit: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").CaseSort, true>} */
+const CASE_SORT_UNION = {
+  date: true,
+  case: true,
+  action: true,
+  subject: true,
+  actor: true,
+  outcome: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").DatabaseUsageStatus, true>} */
+const DATABASE_USAGE_STATUS_UNION = {
+  normal: true,
+  pressure: true,
+  capture_paused: true,
+  growth_stopped: true,
+  application_paused: true,
+  stale: true,
+  unavailable: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BreakdownQuality, true>} */
+const BREAKDOWN_QUALITY_UNION = {
+  measured: true,
+  estimated: true,
+  unavailable: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").DatabaseStorePolicy["kind"], true>} */
+const DATABASE_STORE_POLICY_KIND_UNION = {
+  shared: true,
+  dedicated: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").UsageCategoryKey, true>} */
+const USAGE_CATEGORY_KEY_UNION = {
+  snapshot_data_bytes: true,
+  moderation_evidence_data_bytes: true,
+  configuration_data_bytes: true,
+  operational_data_bytes: true,
+  index_bytes: true,
+  reusable_bytes: true,
+  system_unattributed_bytes: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").DirectoryCoverage, true>} */
+const DIRECTORY_COVERAGE_UNION = {
+  complete: true,
+  not_started: true,
+  importing: true,
+  stalled: true,
+  reconciling: true,
+  uncertain: true,
+};
+
+/** @type {Record<import("../frontend/platform-model.js").PlatformMetricKey, true>} */
+const PLATFORM_METRIC_UNION = {
+  warns: true,
+  bans: true,
+  automod: true,
+  mod_actions: true,
+  timeouts: true,
+  joins: true,
+  leaves: true,
+};
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
 const fixtures = /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */ (
@@ -316,4 +431,207 @@ test("list controls sort directions wire contract matches frontend ListSortDir a
     SORT_DIRECTION_UNION,
     "SortDirection union must match Rust SortDirection",
   );
+});
+
+test("cases wire contract matches frontend case-format helpers and api-types.d.ts", () => {
+  const {
+    actions,
+    outcomes,
+    source_kinds,
+    sorts,
+    sample_sources,
+    sample_summary,
+    sample_redacted_summary,
+    sample_case,
+    sample_redacted_case,
+  } = fixtures.cases;
+
+  assertMatchesUnion(actions, CASE_ACTION_UNION, "CaseAction union must match Rust CaseAction");
+  assertMatchesUnion(outcomes, CASE_OUTCOME_UNION, "CaseOutcome union must match Rust CaseOutcome");
+  assertMatchesUnion(
+    source_kinds,
+    CASE_SOURCE_KIND_UNION,
+    "CaseSourceKind union must match Rust CaseSourceKind",
+  );
+  assertMatchesUnion(sorts, CASE_SORT_UNION, "CaseSort union must match Rust CaseSort");
+
+  assertMatchesUnion(
+    Object.keys(CASE_ACTIONS),
+    CASE_ACTION_UNION,
+    "CASE_ACTIONS must cover every Rust CaseAction variant",
+  );
+  assertMatchesUnion(
+    Object.keys(CASE_OUTCOMES),
+    CASE_OUTCOME_UNION,
+    "CASE_OUTCOMES must cover every Rust CaseOutcome variant",
+  );
+  assertMatchesUnion(
+    Object.keys(CASE_SOURCES),
+    CASE_SOURCE_KIND_UNION,
+    "CASE_SOURCES must cover every Rust CaseSourceKind variant",
+  );
+
+  const extractedKinds = sample_sources.map((source) => caseSourceKind(source));
+  assert.ok(extractedKinds.every((kind) => kind !== null));
+  assertMatchesUnion(
+    /** @type {string[]} */ (extractedKinds),
+    CASE_SOURCE_KIND_UNION,
+    "caseSourceKind must extract every Rust CaseSource variant key",
+  );
+
+  for (const source of sample_sources) {
+    const kind = caseSourceKind(source);
+    assert.equal(
+      caseAutomatic(null, kind),
+      kind === "application",
+      `caseAutomatic(null, ${kind}) must be true only for application cases`,
+    );
+  }
+
+  assert.equal("ban_attempt_tag" in sample_case, false);
+  assert.ok(caseEntry(CASE_ACTIONS, sample_summary.action) !== null);
+  assert.ok(caseEntry(CASE_OUTCOMES, sample_summary.outcome) !== null);
+  assert.equal(sample_summary.subject_id, "234567890123456789");
+  assert.equal(sample_summary.actor_id, "9007199254740993");
+  assert.equal(sample_redacted_summary.subject_id, "0");
+  assert.equal(sample_redacted_summary.subject_redacted, true);
+  assert.equal(sample_redacted_summary.actor_redacted, true);
+  assert.equal(caseAutomatic(sample_case.actor_id, caseSourceKind(sample_case.source)), true);
+  assert.deepEqual(banReasonParts(sample_case.reason), {
+    rule: "spam",
+    text: "repeated invite flood",
+    placeholder: null,
+  });
+  assert.equal(sample_redacted_case.evidence, "unavailable");
+  assert.equal(sample_redacted_case.redacted?.mentions, true);
+});
+
+test("database usage wire contract matches frontend usage-model helpers and api-types.d.ts", () => {
+  const {
+    now_ms,
+    health_statuses,
+    breakdown_qualities,
+    policies,
+    sample_measured_guild,
+    sample_unavailable_core,
+  } = fixtures.database_usage;
+
+  assertMatchesUnion(
+    health_statuses,
+    DATABASE_USAGE_STATUS_UNION,
+    "DatabaseUsageStatus union must match Rust UsageHealthStatus",
+  );
+  assertMatchesUnion(
+    Object.keys(USAGE_HEALTH),
+    DATABASE_USAGE_STATUS_UNION,
+    "USAGE_HEALTH must cover every Rust UsageHealthStatus variant",
+  );
+  assertMatchesUnion(
+    breakdown_qualities,
+    BREAKDOWN_QUALITY_UNION,
+    "BreakdownQuality union must match Rust BreakdownQuality",
+  );
+  assertMatchesUnion(
+    policies.map((policy) => policy.kind),
+    DATABASE_STORE_POLICY_KIND_UNION,
+    "DatabaseStorePolicy['kind'] union must match Rust StorePolicy",
+  );
+
+  assert.deepEqual(
+    {
+      limit: sample_measured_guild.policy_limits.provider_hard_limit_bytes,
+      pressure: sample_measured_guild.policy_limits.pressure_bytes,
+      capture: sample_measured_guild.policy_limits.capture_pause_bytes,
+      growth: sample_measured_guild.policy_limits.growth_stop_bytes,
+      snapshots: sample_measured_guild.policy_limits.snapshot_budget_bytes,
+    },
+    USAGE_DEFAULT_LIMITS,
+    "USAGE_DEFAULT_LIMITS must match Rust capacity policy_limits constants",
+  );
+
+  assert.ok(sample_measured_guild.usage !== null);
+  assertMatchesUnion(
+    Object.keys(sample_measured_guild.usage.categories),
+    USAGE_CATEGORY_KEY_UNION,
+    "Rust UsageCategories fields must match UsageCategoryKey",
+  );
+  assertMatchesUnion(
+    USAGE_CATEGORIES.map(([, key]) => key),
+    USAGE_CATEGORY_KEY_UNION,
+    "USAGE_CATEGORIES must cover every Rust UsageCategories field",
+  );
+
+  const guildLimits = usageLimits(sample_measured_guild);
+  assert.equal(usageTitle(sample_measured_guild), "Guild database · 9007199254740993");
+  const guildFacts = usageFacts(
+    sample_measured_guild,
+    USAGE_HEALTH[sample_measured_guild.status],
+    guildLimits,
+    now_ms,
+  );
+  assert.ok(guildFacts.known.some(([k, v]) => k === "Snapshot table" && v.startsWith("40.00 MB")));
+  assert.ok(guildFacts.unknown.includes("Bot growth guard"));
+
+  const coreLimits = usageLimits(sample_unavailable_core);
+  assert.equal(usageTitle(sample_unavailable_core), "Core database");
+  const coreFacts = usageFacts(
+    sample_unavailable_core,
+    USAGE_HEALTH[sample_unavailable_core.status],
+    coreLimits,
+    now_ms,
+  );
+  assert.ok(coreFacts.known.some(([k, v]) => k === "Probe status" && v === "timeout"));
+  assert.ok(coreFacts.unknown.includes("Breakdown"));
+});
+
+test("platform analytics wire contract matches frontend platform-model helpers and api-types.d.ts", () => {
+  const { ranges, directory_coverages, sample_analytics } = fixtures.platform_analytics;
+
+  assert.deepEqual([...ranges], [7, 30, 90]);
+  assertMatchesUnion(
+    directory_coverages,
+    DIRECTORY_COVERAGE_UNION,
+    "DirectoryCoverage union must match Rust DirectoryCoverage",
+  );
+  assertMatchesUnion(
+    PLATFORM_METRICS.map(([key]) => key),
+    PLATFORM_METRIC_UNION,
+    "PLATFORM_METRICS must match Rust AnalyticsPoint metric fields",
+  );
+
+  const point = sample_analytics.series[0];
+  assert.ok(point !== undefined);
+  assertMatchesUnion(
+    Object.keys(point).filter((key) => key !== "day"),
+    PLATFORM_METRIC_UNION,
+    "AnalyticsPoint fields (minus day) must match PLATFORM_METRICS",
+  );
+  assertMatchesUnion(
+    Object.keys(sample_analytics.previous),
+    PLATFORM_METRIC_UNION,
+    "PreviousTotals fields must match PLATFORM_METRICS",
+  );
+
+  const rows = platformRows(
+    sample_analytics,
+    {
+      status: "complete",
+      servers: 1,
+      guilds_counted: 1,
+      by_guild: { "9007199254740993": { current: 50, coverage: "complete" } },
+    },
+    false,
+    new Set(["9007199254740993"]),
+  );
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]?.actions, platformActions(sample_analytics.guilds[0]));
+  assert.equal(rows[0]?.actions, 8);
+  assert.equal(rows[0]?.members, 50);
+  assert.equal(rows[0]?.coverage, null);
+  assert.equal(rows[1]?.name, null);
+  assert.equal(rows[1]?.previous?.joins, null);
+
+  const rankings = platformRankings(rows, { warns: 4, bans: 2, automod: 5, mod_actions: 3, timeouts: 1, joins: 12, leaves: 3 });
+  assert.equal(rankings.most[0]?.key, "9007199254740993");
+  assert.equal(rankings.movers[0]?.text, "+3");
 });

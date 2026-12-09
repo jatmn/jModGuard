@@ -61,6 +61,315 @@
       "expired"
     ]
   },
+  "cases": {
+    "actions": [
+      "ban",
+      "delete",
+      "kick",
+      "warning",
+      "timeout",
+      "unban",
+      "timeout_removal"
+    ],
+    "outcomes": [
+      "attempted",
+      "succeeded",
+      "failed",
+      "uncertain"
+    ],
+    "sample_case": {
+      "action": "ban",
+      "actor_id": null,
+      "evidence": {
+        "text": [
+          {
+            "author_id": "234567890123456789",
+            "channel_id": "345678901234567890",
+            "message_id": "456789012345678901",
+            "occurred_at_ms": 1739999995000,
+            "text": "join discord.gg/example"
+          }
+        ]
+      },
+      "occurred_at_ms": 1740000000000,
+      "outcome": "succeeded",
+      "reason": "[automod:spam] repeated invite flood",
+      "source": {
+        "application": {
+          "operation_id": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      "subject_id": "234567890123456789"
+    },
+    "sample_redacted_case": {
+      "action": "delete",
+      "actor_id": null,
+      "evidence": "unavailable",
+      "occurred_at_ms": 1740000120000,
+      "outcome": "failed",
+      "reason": null,
+      "redacted": {
+        "actor": true,
+        "evidence": true,
+        "mentions": true,
+        "reason": true,
+        "subject": true
+      },
+      "source": {
+        "discord_audit": {
+          "entry_id": "9007199254740993"
+        }
+      },
+      "subject_id": "0"
+    },
+    "sample_redacted_summary": {
+      "action": "warning",
+      "actor_id": null,
+      "actor_redacted": true,
+      "occurred_at_ms": 1740000060000,
+      "outcome": "uncertain",
+      "source_kind": "gateway_observation",
+      "subject_id": "0",
+      "subject_redacted": true
+    },
+    "sample_sources": [
+      {
+        "application": {
+          "operation_id": "0123456789abcdef0123456789abcdef"
+        }
+      },
+      {
+        "gateway_observation": {
+          "observation_id": "fedcba9876543210fedcba9876543210"
+        }
+      },
+      {
+        "discord_audit": {
+          "entry_id": "9007199254740993"
+        }
+      }
+    ],
+    "sample_summary": {
+      "action": "ban",
+      "actor_id": "9007199254740993",
+      "occurred_at_ms": 1740000000000,
+      "outcome": "succeeded",
+      "source_kind": "application",
+      "subject_id": "234567890123456789"
+    },
+    "sorts": [
+      "date",
+      "case",
+      "action",
+      "subject",
+      "actor",
+      "outcome"
+    ],
+    "source_kinds": [
+      "application",
+      "gateway_observation",
+      "discord_audit"
+    ]
+  },
+  "database_usage": {
+    "breakdown_qualities": [
+      "measured",
+      "estimated",
+      "unavailable"
+    ],
+    "health_statuses": [
+      "normal",
+      "pressure",
+      "capture_paused",
+      "growth_stopped",
+      "application_paused",
+      "stale",
+      "unavailable"
+    ],
+    "now_ms": 1740000010000,
+    "policies": [
+      {
+        "kind": "shared"
+      },
+      {
+        "guild_id": "9007199254740993",
+        "kind": "dedicated"
+      }
+    ],
+    "sample_measured_guild": {
+      "application_admission": {
+        "api_process_growth_paused": false,
+        "api_reason": null,
+        "api_startup_deferred": false,
+        "bot_cross_process_guard": "unknown",
+        "last_primary_sample_at": 1740000005,
+        "last_successful_check_at": null,
+        "source": "api_process_runtime_state"
+      },
+      "availability": "available",
+      "capture": {
+        "cleanup_status": "recent",
+        "configured_retention_hours": 24,
+        "counters_reset_at_ms": 1739996410000,
+        "epoch": 3,
+        "evicted_count": 3,
+        "expired_count": 2,
+        "heartbeat_age_ms": 15000,
+        "lost_count": 1,
+        "oldest_available_snapshot_at_ms": 1739992810000,
+        "reason": null,
+        "retained_count": 42,
+        "status": "capturing"
+      },
+      "capture_status": "capturing",
+      "cleanup_status": "recent",
+      "external_evidence_storage": {
+        "bytes": null,
+        "sampled_at": null,
+        "source": "unavailable"
+      },
+      "headroom_bytes": 880000000,
+      "id": "guild_01",
+      "kind": "guild",
+      "label": "Dedicated guild database",
+      "limit_bytes": 1000000000,
+      "measurement": {
+        "capability": "available",
+        "error_code": null,
+        "last_success_at": 1740000005,
+        "sampled_at": 1740000005,
+        "source": "sqlite_primary_pragma",
+        "stale": false
+      },
+      "percent_of_limit": 12.0,
+      "policy": {
+        "guild_id": "9007199254740993",
+        "kind": "dedicated"
+      },
+      "policy_limits": {
+        "capture_pause_bytes": 800000000,
+        "effective_snapshot_allowance_bytes": null,
+        "growth_stop_bytes": 900000000,
+        "pressure_bytes": 700000000,
+        "provider_hard_limit_bytes": 1000000000,
+        "snapshot_budget_bytes": 400000000
+      },
+      "provider_usage": {
+        "bytes": null,
+        "sampled_at": null,
+        "source": "unavailable"
+      },
+      "role": "guild",
+      "snapshot_budget_bytes": 400000000,
+      "snapshot_usage_estimate_bytes": 2500000,
+      "stale": false,
+      "status": "normal",
+      "usage": {
+        "allocated_bytes": 120000000,
+        "breakdown_error_code": null,
+        "breakdown_quality": "measured",
+        "categories": {
+          "configuration_data_bytes": 10000000,
+          "index_bytes": 20000000,
+          "moderation_evidence_data_bytes": 30000000,
+          "operational_data_bytes": 15000000,
+          "reusable_bytes": 2000000,
+          "snapshot_data_bytes": 40000000,
+          "system_unattributed_bytes": 3000000
+        },
+        "category_sampled_at": 1740000000,
+        "freelist_count": 500,
+        "oldest_snapshot_at_ms": 1739992810000,
+        "page_count": 30000,
+        "page_size": 4000,
+        "reusable_bytes": 2000000,
+        "sampled_at": 1740000005,
+        "snapshot_count": 42,
+        "snapshot_health": {
+          "capacity_paused": false,
+          "counters_reset_at_ms": 1739996410000,
+          "epoch": 3,
+          "estimated_snapshot_bytes": 2500000,
+          "evicted_count": 3,
+          "expired_count": 2,
+          "last_cleanup_at_ms": 1739999950000,
+          "last_observed_at_ms": 1740000000000,
+          "lost_count": 1,
+          "reason": null,
+          "state": "capturing",
+          "updated_at_ms": 1739999995000
+        },
+        "snapshot_logical_bytes": 1500000
+      }
+    },
+    "sample_unavailable_core": {
+      "application_admission": {
+        "api_process_growth_paused": false,
+        "api_reason": null,
+        "api_startup_deferred": false,
+        "bot_cross_process_guard": "unknown",
+        "last_primary_sample_at": null,
+        "last_successful_check_at": null,
+        "source": "api_process_runtime_state"
+      },
+      "availability": "unavailable",
+      "capture": {
+        "cleanup_status": "unavailable",
+        "configured_retention_hours": 24,
+        "counters_reset_at_ms": null,
+        "epoch": null,
+        "evicted_count": null,
+        "expired_count": null,
+        "heartbeat_age_ms": null,
+        "lost_count": null,
+        "oldest_available_snapshot_at_ms": null,
+        "reason": null,
+        "retained_count": null,
+        "status": "unavailable"
+      },
+      "capture_status": "unavailable",
+      "cleanup_status": "unavailable",
+      "external_evidence_storage": {
+        "bytes": null,
+        "sampled_at": null,
+        "source": "unavailable"
+      },
+      "headroom_bytes": null,
+      "id": "core",
+      "kind": "core",
+      "label": "Core database",
+      "limit_bytes": 1000000000,
+      "measurement": {
+        "capability": "unavailable",
+        "error_code": "timeout",
+        "last_success_at": null,
+        "sampled_at": null,
+        "source": "sqlite_primary_pragma",
+        "stale": false
+      },
+      "percent_of_limit": null,
+      "policy": null,
+      "policy_limits": {
+        "capture_pause_bytes": 800000000,
+        "effective_snapshot_allowance_bytes": null,
+        "growth_stop_bytes": 900000000,
+        "pressure_bytes": 700000000,
+        "provider_hard_limit_bytes": 1000000000,
+        "snapshot_budget_bytes": 400000000
+      },
+      "provider_usage": {
+        "bytes": null,
+        "sampled_at": null,
+        "source": "unavailable"
+      },
+      "role": "core",
+      "snapshot_budget_bytes": 400000000,
+      "snapshot_usage_estimate_bytes": null,
+      "stale": false,
+      "status": "unavailable",
+      "usage": null
+    }
+  },
   "deletions": {
     "origins": [
       "guild",
@@ -151,6 +460,92 @@
       "asc",
       "desc"
     ]
+  },
+  "platform_analytics": {
+    "directory_coverages": [
+      "complete",
+      "not_started",
+      "importing",
+      "stalled",
+      "reconciling",
+      "uncertain"
+    ],
+    "ranges": [
+      7,
+      30,
+      90
+    ],
+    "sample_analytics": {
+      "guilds": [
+        {
+          "active": true,
+          "automod": 5,
+          "bans": 2,
+          "guild_id": "9007199254740993",
+          "icon_hash": "a_1234567890abcdef",
+          "joins": 12,
+          "leaves": 3,
+          "mod_actions": 3,
+          "name": "Alpha",
+          "previous": {
+            "automod": 3,
+            "bans": 1,
+            "joins": 8,
+            "leaves": 2,
+            "mod_actions": 2,
+            "timeouts": 0,
+            "warns": 2
+          },
+          "timeouts": 1,
+          "warns": 4
+        },
+        {
+          "active": false,
+          "automod": 0,
+          "bans": 0,
+          "guild_id": "123456789012345678",
+          "icon_hash": null,
+          "joins": 0,
+          "leaves": 0,
+          "mod_actions": 0,
+          "name": null,
+          "previous": {
+            "automod": 0,
+            "bans": 0,
+            "joins": null,
+            "leaves": null,
+            "mod_actions": 0,
+            "timeouts": 0,
+            "warns": 0
+          },
+          "timeouts": 0,
+          "warns": 0
+        }
+      ],
+      "previous": {
+        "automod": 3,
+        "bans": 1,
+        "joins": 8,
+        "leaves": 2,
+        "mod_actions": 2,
+        "timeouts": 0,
+        "warns": 2
+      },
+      "series": [
+        {
+          "automod": 5,
+          "bans": 2,
+          "day": "2026-02-20",
+          "joins": 12,
+          "leaves": 3,
+          "mod_actions": 3,
+          "timeouts": 1,
+          "warns": 4
+        }
+      ],
+      "servers": 1,
+      "window_days": 30
+    }
   },
   "resources": {
     "cpu_limits": [

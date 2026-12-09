@@ -26,11 +26,13 @@ export const USAGE_HELP = [
   "Details lists every diagnostic value.",
 ];
 
+/** @typedef {import("./api-types.d.ts").DatabaseUsageStatus} DatabaseUsageStatus */
+/** @typedef {import("./api-types.d.ts").UsageCategoryKey} UsageCategoryKey */
 /** @typedef {"success" | "warning" | "error" | "neutral"} UsageHealthTone */
 /** @typedef {{ label: string, tone: UsageHealthTone, state: string }} UsageHealthEntry */
 
 // One badge per operating state the API reports; `state` is the full explanation.
-/** @type {Record<string, UsageHealthEntry>} */
+/** @type {Record<DatabaseUsageStatus, UsageHealthEntry>} */
 export const USAGE_HEALTH = {
   normal: { label: "OK", tone: "success", state: "Measured allocation below pressure threshold; cross-process guard unknown" },
   pressure: { label: "Pressure", tone: "warning", state: "Pressure: cleanup accelerates at 700 MB" },
@@ -44,7 +46,7 @@ export const USAGE_HEALTH = {
 /** @type {Record<UsageHealthTone, string>} */
 export const USAGE_FILL_TONES = { success: "ok", warning: "warn", error: "bad", neutral: "muted" };
 
-/** @type {readonly (readonly [string, string])[]} */
+/** @type {readonly (readonly [string, UsageCategoryKey])[]} */
 export const USAGE_CATEGORIES = [
   ["Snapshot table", "snapshot_data_bytes"],
   ["Moderation and evidence tables", "moderation_evidence_data_bytes"],
@@ -104,7 +106,7 @@ export const USAGE_CATEGORIES = [
  *     freelist_count?: number | null,
  *     breakdown_error_code?: string | null,
  *     breakdown_quality?: string | null,
- *     categories?: Record<string, number | null | undefined> | null,
+ *     categories?: Partial<Record<UsageCategoryKey, number | null>> | null,
  *     category_sampled_at?: number | null,
  *     snapshot_logical_bytes?: number | null,
  *     reusable_bytes?: number | null,

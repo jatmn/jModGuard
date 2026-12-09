@@ -4,7 +4,7 @@
  */
 import { formatDelta } from "./format-numbers.js";
 
-/** @typedef {"warns" | "bans" | "automod" | "mod_actions" | "timeouts" | "joins" | "leaves"} PlatformMetricKey */
+/** @typedef {Exclude<keyof import("./api-types.d.ts").AnalyticsPoint, "day">} PlatformMetricKey */
 
 /** @type {readonly (readonly [PlatformMetricKey, string, string])[]} */
 export const PLATFORM_METRICS = [
