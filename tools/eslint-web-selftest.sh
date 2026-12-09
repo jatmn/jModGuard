@@ -477,12 +477,21 @@ if ! printf '%s\n' \
     '  if (structured) { needle = 401; values = err.message; return err.status === needle || values === ""; }' \
     '  return err.message.includes(needle) || values.includes(401);' \
     '}' \
-    'void bothArms; void shadowed; void blockLocal; void earlyReturn;' \
+    'function enclosingDefault(data) {' \
+    '  let result = { statuses: [404] };' \
+    '  ({ payload: { statuses: result } = result } = data);' \
+    '  return result.includes(401);' \
+    '}' \
+    'function lookupInSource(err, statuses) {' \
+    '  ({ statuses = err.message } = { statuses: statuses.includes(401) ? [401] : [] });' \
+    '  return statuses;' \
+    '}' \
+    'void bothArms; void shadowed; void blockLocal; void earlyReturn; void enclosingDefault; void lookupInSource;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-overwrite.js
 then
-    echo "FAIL: ESLint rejected a search whose 401 value is overwritten on both arms, shadowed by 404, or set only on a branch that returns first" >&2
+    echo "FAIL: ESLint rejected (or crashed on) a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source" >&2
     exit 1
 fi
-echo "PASS: ESLint accepts a search whose 401 value is overwritten on both arms, shadowed, or set only on a branch that returns first"
+echo "PASS: ESLint accepts a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source"
 
 echo "ESLint web self-test: PASS"

@@ -256,7 +256,9 @@ function describeWrite(id) {
             patternKind ??= NO;
             element ??= parent.type === "RestElement" ? parent : child;
         } else if (parent.type === "AssignmentPattern" && parent.left === child) {
-            fallback ??= parent.right;
+            // Only the binding's own default; an enclosing pattern's default is
+            // an object or array the rule does not pick properties out of.
+            if (child === id) fallback = parent.right;
         } else if (parent.type !== "ObjectPattern") {
             break;
         }
@@ -264,8 +266,9 @@ function describeWrite(id) {
     const root = child;
     const container = root.parent;
     // A destructured binding takes a property of the right-hand side, so only
-    // its default (if any) is a value the rule can see.
-    // Its node is the pattern element, so an earlier element is visible to a later default.
+    // its default (if any) is a value the rule can see. Its node is the
+    // pattern element, so an earlier element is visible to a later default;
+    // `source` is the right-hand side, which runs before any element is written.
     const plain = root === id;
     const write = { node: element ?? root, patternKind, value: fallback };
     if (container?.type === "VariableDeclarator" && container.id === root) {
@@ -273,10 +276,14 @@ function describeWrite(id) {
         const loop = container.parent.parent;
         const loopHead = (loop?.type === "ForInStatement" || loop?.type === "ForOfStatement") && loop.left === container.parent;
         if (plain && !loopHead) write.value = container.init;
+        if (!plain) write.source = loopHead ? loop.right : container.init;
     } else if (container?.type === "AssignmentExpression" && container.left === root) {
         if (plain) write.node = container;
+        if (!plain) write.source = container.right;
         if (container.operator !== "=") write.compound = container;
         else if (plain) write.value = container.right;
+    } else if ((container?.type === "ForInStatement" || container?.type === "ForOfStatement") && container.left === root) {
+        write.source = container.right;
     } else if (container?.type === "UpdateExpression") {
         write.node = container;
         write.compound = container;
@@ -331,6 +338,7 @@ export default {
             const writes = writesOf(variable);
             return writes.filter((write) => {
                 if (write.node.range[1] > id.range[0]) return false;
+                if (write.source && contains(write.source, id)) return false;
                 for (const anc of sourceCode.getAncestors(write.node)) {
                     if (isFunction(anc) && !contains(anc, id) && isDeferredCallback(anc)) return false;
                 }
@@ -382,6 +390,7 @@ export default {
 
         function writeKind(write) {
             if (writeKinds.has(write)) return writeKinds.get(write);
+            writeKinds.set(write, NO);
             let kind;
             if (write.compound) {
                 const op = write.compound.operator;
@@ -406,7 +415,10 @@ export default {
             if (node?.type !== "Identifier") return [];
             return reachingWrites(node).flatMap((write) => {
                 if (write.compound || !write.value) return [];
-                if (!writeNeedles.has(write)) writeNeedles.set(write, needlesOf(write.value));
+                if (!writeNeedles.has(write)) {
+                    writeNeedles.set(write, []);
+                    writeNeedles.set(write, needlesOf(write.value));
+                }
                 return writeNeedles.get(write);
             });
         }
