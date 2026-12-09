@@ -21,6 +21,11 @@ use jmodguard::cgroup::{CgroupScopes, CpuLimit, MemoryLimit, MemorySource, Memor
 use jmodguard::db::guild_stores::StorePolicy;
 use jmodguard::db::usage::{BreakdownQuality, DatabaseUsage, SnapshotHealth, UsageCategories};
 use jmodguard::resources::{DiskUse, ProcessInfo, ProcessStatus};
+use jmodguard::types::{
+    ACTIVITY_LOG_EVENTS, AUTOMOD_VELOCITY_MAX_MESSAGES, AUTOMOD_WINDOW_MAX_SECS, ActionDef,
+    Behavior, CommandDef, EVENT_TYPES, GuildSettings, GuildSettingsOverride, PlanStep, RULE_IDS,
+    RuleDef,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -249,6 +254,93 @@ fn all_directory_coverages() -> Vec<DirectoryCoverage> {
         DirectoryCoverage::Reconciling => Some(DirectoryCoverage::Uncertain),
         DirectoryCoverage::Uncertain => None,
     })
+}
+
+fn all_sample_plan_steps() -> Vec<PlanStep> {
+    collect_chain(
+        PlanStep::Reply {
+            template: "Done {target}".to_owned(),
+        },
+        |step| match step {
+            PlanStep::Reply { .. } => Some(PlanStep::Dm {
+                template: "Heads up {target}".to_owned(),
+            }),
+            PlanStep::Dm { .. } => Some(PlanStep::Log {
+                event: "plan_executed".to_owned(),
+                template: "Logged {target}".to_owned(),
+            }),
+            PlanStep::Log { .. } => Some(PlanStep::AddRole {
+                role_id: 9007199254740993,
+            }),
+            PlanStep::AddRole { .. } => Some(PlanStep::RemoveRole {
+                role_id: 9007199254740993,
+            }),
+            PlanStep::RemoveRole { .. } => Some(PlanStep::Timeout { minutes: 15 }),
+            PlanStep::Timeout { .. } => Some(PlanStep::Kick),
+            PlanStep::Kick => Some(PlanStep::Ban { delete_days: 1 }),
+            PlanStep::Ban { .. } => Some(PlanStep::DeleteCommandMessage),
+            PlanStep::DeleteCommandMessage => Some(PlanStep::React {
+                emoji: "ok".to_owned(),
+            }),
+            PlanStep::React { .. } => Some(PlanStep::Wait { secs: 5 }),
+            PlanStep::Wait { .. } => None,
+        },
+    )
+}
+
+fn all_sample_behaviors() -> Vec<Behavior> {
+    collect_chain(
+        Behavior::Ban {
+            default_reason: "Rule violation".to_owned(),
+            delete_days: 1,
+        },
+        |behavior| match behavior {
+            Behavior::Ban { .. } => Some(Behavior::Softban {
+                default_reason: "Cleanup".to_owned(),
+            }),
+            Behavior::Softban { .. } => Some(Behavior::Unban {
+                default_reason: "Appeal accepted".to_owned(),
+            }),
+            Behavior::Unban { .. } => Some(Behavior::Kick {
+                default_reason: "Removed".to_owned(),
+            }),
+            Behavior::Kick { .. } => Some(Behavior::Timeout {
+                default_minutes: 10,
+            }),
+            Behavior::Timeout { .. } => Some(Behavior::Warn {
+                default_reason: "Please follow rules".to_owned(),
+            }),
+            Behavior::Warn { .. } => Some(Behavior::Warns),
+            Behavior::Warns => Some(Behavior::WarnClear),
+            Behavior::WarnClear => Some(Behavior::UserInfo),
+            Behavior::UserInfo => Some(Behavior::Banlist),
+            Behavior::Banlist => Some(Behavior::Voice),
+            Behavior::Voice => Some(Behavior::Purge { default_count: 10 }),
+            Behavior::Purge { .. } => Some(Behavior::Say),
+            Behavior::Say => Some(Behavior::Slowmode { default_seconds: 5 }),
+            Behavior::Slowmode { .. } => Some(Behavior::Setname),
+            Behavior::Setname => Some(Behavior::SetPrefix),
+            Behavior::SetPrefix => Some(Behavior::Help),
+            Behavior::Help => Some(Behavior::About),
+            Behavior::About => Some(Behavior::Stats),
+            Behavior::Stats => Some(Behavior::Testregex),
+            Behavior::Testregex => Some(Behavior::Rule {
+                action: "list".to_owned(),
+            }),
+            Behavior::Rule { .. } => Some(Behavior::Template {
+                action: "list".to_owned(),
+            }),
+            Behavior::Template { .. } => Some(Behavior::Logchannel {
+                action: "list".to_owned(),
+            }),
+            Behavior::Logchannel { .. } => Some(Behavior::Plan {
+                steps: vec![PlanStep::Reply {
+                    template: "Done".to_owned(),
+                }],
+            }),
+            Behavior::Plan { .. } => None,
+        },
+    )
 }
 
 async fn save_error_wire(error: save::SaveError) -> Value {
@@ -605,6 +697,88 @@ async fn build_live_contract_fixtures() -> Value {
         ],
     };
 
+    let sample_plan_steps = all_sample_plan_steps();
+    let sample_behaviors = all_sample_behaviors();
+    let sample_rule = RuleDef {
+        name: "Mention spam".to_owned(),
+        description: "Limits mass mentions".to_owned(),
+        enabled: true,
+        dry_run: false,
+        params: json!({
+            "max_mentions_in_window": 5,
+            "window_secs": 10,
+        }),
+        actions: vec![
+            ActionDef {
+                at: 1,
+                action: "warn".to_owned(),
+                duration_minutes: 0,
+                delete_days: 0,
+                purge_last_hour: false,
+                reason: "Too many mentions".to_owned(),
+            },
+            ActionDef {
+                at: 3,
+                action: "timeout".to_owned(),
+                duration_minutes: 10,
+                delete_days: 0,
+                purge_last_hour: false,
+                reason: "Repeated mention spam".to_owned(),
+            },
+        ],
+        whitelist_roles: vec![9007199254740993],
+        whitelist_channels: vec![123456789012345678],
+        whitelist_users: vec![234567890123456789],
+        skip_moderators: true,
+        include_channels: vec![345678901234567890],
+        log_automod: true,
+        open_case: true,
+    };
+    let sample_builtin_command = CommandDef {
+        name: "ban".to_owned(),
+        aliases: vec!["b".to_owned()],
+        category: "moderation".to_owned(),
+        description: "Ban a user".to_owned(),
+        usage: "!ban <user> [reason]".to_owned(),
+        enabled: true,
+        permission: "mod".to_owned(),
+        roles: vec![123456789012345678],
+        grant_roles: vec![9007199254740993],
+        channels: vec![345678901234567890],
+        cooldown_secs: 5,
+        behavior: Behavior::Ban {
+            default_reason: "Rule violation".to_owned(),
+            delete_days: 1,
+        },
+        response: "Banned {target}".to_owned(),
+        log_event: "member_ban".to_owned(),
+        builtin_override: true,
+    };
+    let sample_plan_command = CommandDef {
+        name: "welcome".to_owned(),
+        aliases: Vec::new(),
+        category: "custom".to_owned(),
+        description: "Runs an action plan".to_owned(),
+        usage: "!welcome <user>".to_owned(),
+        enabled: true,
+        permission: "everyone".to_owned(),
+        roles: Vec::new(),
+        grant_roles: Vec::new(),
+        channels: Vec::new(),
+        cooldown_secs: 0,
+        behavior: Behavior::Plan {
+            steps: sample_plan_steps.clone(),
+        },
+        response: String::new(),
+        log_event: "plan_executed".to_owned(),
+        builtin_override: false,
+    };
+    let sample_settings_override = GuildSettingsOverride {
+        prefix: Some("?".to_owned()),
+        bot_name: Some("Sentinel".to_owned()),
+        retention_days: Some(14),
+    };
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -657,6 +831,20 @@ async fn build_live_contract_fixtures() -> Value {
             "ranges": ANALYTICS_RANGES,
             "directory_coverages": all_directory_coverages(),
             "sample_analytics": sample_platform_analytics,
+        },
+        "config": {
+            "rule_ids": RULE_IDS,
+            "automod_window_max_secs": AUTOMOD_WINDOW_MAX_SECS,
+            "automod_velocity_max_messages": AUTOMOD_VELOCITY_MAX_MESSAGES,
+            "event_types": EVENT_TYPES,
+            "activity_log_events": ACTIVITY_LOG_EVENTS,
+            "default_settings": GuildSettings::default(),
+            "sample_settings_override": sample_settings_override,
+            "sample_rule": sample_rule,
+            "sample_behaviors": sample_behaviors,
+            "sample_plan_steps": sample_plan_steps,
+            "sample_builtin_command": sample_builtin_command,
+            "sample_plan_command": sample_plan_command,
         },
     })
 }
@@ -859,4 +1047,56 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         actual["database_usage"]["health_statuses"],
         "usage::measured_at must emit every UsageHealthStatus variant"
     );
+
+    // Roundtrip config wire types through serde_json deserializers.
+    for behavior in expected["config"]["sample_behaviors"]
+        .as_array()
+        .expect("sample_behaviors array")
+    {
+        let parsed: Behavior =
+            serde_json::from_value(behavior.clone()).expect("Behavior deserializes");
+        assert_eq!(
+            serde_json::to_value(parsed).expect("re-serialize Behavior"),
+            *behavior
+        );
+    }
+    for step in expected["config"]["sample_plan_steps"]
+        .as_array()
+        .expect("sample_plan_steps array")
+    {
+        let parsed: PlanStep = serde_json::from_value(step.clone()).expect("PlanStep deserializes");
+        assert_eq!(
+            serde_json::to_value(parsed).expect("re-serialize PlanStep"),
+            *step
+        );
+    }
+    let parsed_rule: RuleDef = serde_json::from_value(expected["config"]["sample_rule"].clone())
+        .expect("RuleDef deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_rule).expect("re-serialize RuleDef"),
+        expected["config"]["sample_rule"]
+    );
+    for key in ["sample_builtin_command", "sample_plan_command"] {
+        let parsed_cmd: CommandDef = serde_json::from_value(expected["config"][key].clone())
+            .expect("CommandDef deserializes");
+        assert_eq!(
+            serde_json::to_value(parsed_cmd).expect("re-serialize CommandDef"),
+            expected["config"][key]
+        );
+    }
+    // Empty grant_roles and false builtin_override stay omitted by skip_serializing_if.
+    assert!(
+        actual["config"]["sample_plan_command"]
+            .get("grant_roles")
+            .is_none()
+    );
+    assert!(
+        actual["config"]["sample_plan_command"]
+            .get("builtin_override")
+            .is_none()
+    );
+    let parsed_settings: GuildSettings =
+        serde_json::from_value(expected["config"]["default_settings"].clone())
+            .expect("GuildSettings deserializes");
+    assert_eq!(parsed_settings, GuildSettings::default());
 }

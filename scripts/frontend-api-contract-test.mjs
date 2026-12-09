@@ -12,6 +12,15 @@ import {
   caseSourceKind,
 } from "../frontend/case-format.js";
 import {
+  COMMAND_BEHAVIORS,
+  PLAN_STEP_LABELS,
+  commandFormError,
+  commandSummaryText,
+  planStepFor,
+  planStepPhrase,
+  summarizeCommandBehavior,
+} from "../frontend/command-model.js";
+import {
   DELETION_ATTENTION,
   DELETION_COUNTS,
   DELETION_METHODS,
@@ -29,6 +38,16 @@ import {
   memoryLimitBytes,
   resourceFreshness,
 } from "../frontend/resource-format.js";
+import {
+  ONBOARDING_TRAP_RULE,
+  RULE_TRIGGERS,
+  canonicalRuleExemptions,
+  describeRuleActions,
+  formatRuleSummaryFor,
+  spamThresholds,
+  summarizeRuleActions,
+  summarizeRuleExemptions,
+} from "../frontend/rule-model.js";
 import {
   USAGE_CATEGORIES,
   USAGE_DEFAULT_LIMITS,
@@ -115,6 +134,7 @@ void noExtraKeysCheck;
  *   readonly resources: typeof contractFixtures.resources,
  *   readonly list_controls: typeof contractFixtures.list_controls,
  *   readonly cases: typeof contractFixtures.cases,
+ *   readonly config: typeof contractFixtures.config,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -342,6 +362,97 @@ const PLATFORM_METRIC_UNION = {
   timeouts: true,
   joins: true,
   leaves: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BuiltinRuleId, true>} */
+const BUILTIN_RULE_ID_UNION = {
+  mention_spam: true,
+  attachment_flood: true,
+  repeat_text: true,
+  new_member_url: true,
+  badword: true,
+  invite: true,
+  velocity: true,
+  account_age: true,
+  onboarding_bot_trap: true,
+  known_spam: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").CoreLogEventType, true>} */
+const CORE_LOG_EVENT_UNION = {
+  member_join: true,
+  member_leave: true,
+  member_ban: true,
+  member_unban: true,
+  member_kick: true,
+  message_edit: true,
+  message_delete: true,
+  message_bulk_delete: true,
+  automod: true,
+  mod_action: true,
+  timeout_add: true,
+  timeout_remove: true,
+  plan_executed: true,
+  system: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").ActivityLogEventType, true>} */
+const ACTIVITY_LOG_EVENT_UNION = {
+  member_role_update: true,
+  role_change: true,
+  voice_join: true,
+  voice_leave: true,
+  voice_move: true,
+  nickname_change: true,
+  username_change: true,
+  thread_create: true,
+  thread_update: true,
+  thread_delete: true,
+  automod_delete: true,
+  member_rejoin: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").CommandBehaviorKind, true>} */
+const COMMAND_BEHAVIOR_KIND_UNION = {
+  ban: true,
+  softban: true,
+  unban: true,
+  kick: true,
+  timeout: true,
+  warn: true,
+  warns: true,
+  warn_clear: true,
+  user_info: true,
+  banlist: true,
+  voice: true,
+  purge: true,
+  say: true,
+  slowmode: true,
+  setname: true,
+  set_prefix: true,
+  help: true,
+  about: true,
+  stats: true,
+  testregex: true,
+  rule: true,
+  template: true,
+  logchannel: true,
+  plan: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").PlanStepType, true>} */
+const PLAN_STEP_TYPE_UNION = {
+  reply: true,
+  dm: true,
+  log: true,
+  add_role: true,
+  remove_role: true,
+  timeout: true,
+  kick: true,
+  ban: true,
+  delete_command_message: true,
+  react: true,
+  wait: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -749,4 +860,137 @@ test("platform analytics wire contract matches frontend platform-model helpers a
   const rankings = platformRankings(rows, { warns: 4, bans: 2, automod: 5, mod_actions: 3, timeouts: 1, joins: 12, leaves: 3 });
   assert.equal(rankings.most[0]?.key, "9007199254740993");
   assert.equal(rankings.movers[0]?.text, "+3");
+});
+
+test("config rules, commands, behaviors, plan steps, and settings match frontend models and api-types.d.ts", () => {
+  const {
+    rule_ids,
+    automod_window_max_secs,
+    automod_velocity_max_messages,
+    event_types,
+    activity_log_events,
+    default_settings,
+    sample_settings_override,
+    sample_rule,
+    sample_behaviors,
+    sample_plan_steps,
+    sample_builtin_command,
+    sample_plan_command,
+  } = fixtures.config;
+
+  assertMatchesUnion(rule_ids, BUILTIN_RULE_ID_UNION, "BuiltinRuleId union must match Rust RULE_IDS");
+  assertMatchesUnion(
+    [...Object.keys(RULE_TRIGGERS), ONBOARDING_TRAP_RULE],
+    BUILTIN_RULE_ID_UNION,
+    "RULE_TRIGGERS + ONBOARDING_TRAP_RULE must match Rust RULE_IDS",
+  );
+  assertMatchesUnion(
+    event_types,
+    CORE_LOG_EVENT_UNION,
+    "CoreLogEventType union must match Rust EVENT_TYPES",
+  );
+  assertMatchesUnion(
+    activity_log_events,
+    ACTIVITY_LOG_EVENT_UNION,
+    "ActivityLogEventType union must match Rust ACTIVITY_LOG_EVENTS",
+  );
+  assertMatchesUnion(
+    sample_behaviors.map((behavior) => behavior.kind),
+    COMMAND_BEHAVIOR_KIND_UNION,
+    "CommandBehaviorKind union must match Rust Behavior variants",
+  );
+  assertMatchesUnion(
+    [...Object.keys(COMMAND_BEHAVIORS), "plan"],
+    COMMAND_BEHAVIOR_KIND_UNION,
+    "COMMAND_BEHAVIORS + plan must cover every Rust Behavior variant",
+  );
+  assertMatchesUnion(
+    sample_plan_steps.map((step) => step.type),
+    PLAN_STEP_TYPE_UNION,
+    "PlanStepType union must match Rust PlanStep variants",
+  );
+  assertMatchesUnion(
+    Object.keys(PLAN_STEP_LABELS),
+    PLAN_STEP_TYPE_UNION,
+    "PLAN_STEP_LABELS must cover every Rust PlanStep variant",
+  );
+
+  // Automod bounds in rule-model.js must match Rust constants.
+  const velocityField = RULE_TRIGGERS.velocity.fields?.[0];
+  assert.equal(velocityField?.max, automod_velocity_max_messages);
+  assert.equal(
+    spamThresholds(
+      { mode: "exact_text", window_secs: automod_window_max_secs, min_channels: 2, min_length: 1 },
+      "repeat_text",
+    ),
+    true,
+  );
+  assert.equal(
+    spamThresholds(
+      { mode: "exact_text", window_secs: automod_window_max_secs + 1, min_channels: 2, min_length: 1 },
+      "repeat_text",
+    ),
+    false,
+  );
+
+  // Live Rust RuleDef wire payload works directly with rule-model helpers.
+  assert.equal(
+    describeRuleActions(sample_rule),
+    "Strike 1: Warn · Strike 3: Timeout 10 min",
+  );
+  assert.deepEqual(canonicalRuleExemptions(sample_rule), {
+    whitelist_roles: ["9007199254740993"],
+    whitelist_channels: ["123456789012345678"],
+    whitelist_users: ["234567890123456789"],
+    include_channels: ["345678901234567890"],
+    skip_moderators: true,
+  });
+  assert.match(
+    formatRuleSummaryFor({ rule_id: "mention_spam", effective: sample_rule }),
+    /More than 5.*10 seconds.*Strike 1: Warn/i,
+  );
+  assert.match(summarizeRuleActions(sample_rule), /Strike 3: timeout \(10m, Repeated mention spam\)/);
+  assert.match(summarizeRuleExemptions(sample_rule), /skip moderators/);
+
+  // Every Rust PlanStep variant renders its exact phrase and preserves all fields via planStepFor.
+  const names = { roles: [{ id: "9007199254740993", name: "Moderators" }] };
+  /** @type {Record<import("../frontend/api-types.d.ts").PlanStepType, string>} */
+  const expectedPlanStepPhrases = {
+    reply: "replies “Done {target}”",
+    dm: "DMs “Heads up {target}”",
+    log: "logs Plan executed",
+    add_role: "gives @Moderators",
+    remove_role: "removes @Moderators",
+    timeout: "times out the target for 15 min",
+    kick: "kicks the target",
+    ban: "bans the target (deleting 1 day of messages)",
+    delete_command_message: "deletes the command message",
+    react: "reacts ok",
+    wait: "waits 5s",
+  };
+  for (const step of sample_plan_steps) {
+    assert.equal(planStepPhrase(step, names), expectedPlanStepPhrases[step.type]);
+    assert.deepEqual(planStepFor(step.type, step), step);
+  }
+
+  // Live Rust CommandDef wire payloads (including omitted grant_roles / builtin_override) work directly.
+  assert.equal(default_settings.prefix, "!");
+  assert.equal(sample_settings_override.prefix, "?");
+  assert.equal(commandFormError(sample_builtin_command), null);
+  assert.equal(commandFormError(sample_plan_command), null);
+  assert.equal(
+    summarizeCommandBehavior(sample_builtin_command),
+    "ban (default_reason=Rule violation, delete_days=1)",
+  );
+  assert.match(summarizeCommandBehavior(sample_plan_command), /^plan \(11\): reply/);
+  assert.match(
+    commandSummaryText(sample_builtin_command, names, default_settings.prefix),
+    /^!ban <user> \[reason\]: bans the target, deletes 1 day of messages and replies “Banned \{target\}”\. Mods and up or 1 allowed role, with 1 chosen role, in 1 channel, 5s cooldown\. Logs Member ban\.$/,
+  );
+  assert.equal("grant_roles" in sample_plan_command, false);
+  assert.equal("builtin_override" in sample_plan_command, false);
+  assert.match(
+    commandSummaryText(sample_plan_command, names, default_settings.prefix),
+    /^!welcome <user>: .*gives @Moderators.*Logs Plan executed\.$/,
+  );
 });

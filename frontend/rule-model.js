@@ -16,13 +16,11 @@ export const CHANNEL_REPLY_DEFAULT = {
 export const CUSTOM_RULE_ACTIONS = ["delete", "log", "channel_reply", "warn", "timeout", "kick", "ban"];
 
 /**
- * @typedef {{
- *   at?: number,
- *   action: string,
- *   duration_minutes?: number,
- *   delete_days?: number,
- *   purge_last_hour?: boolean,
- *   reason?: string,
+ * @typedef {import("./api-types.d.ts").BuiltinRuleId} BuiltinRuleId
+ * @typedef {import("./api-types.d.ts").RuleActionDefWire} RuleActionDefWire
+ * @typedef {import("./api-types.d.ts").RuleDefWire} RuleDefWire
+ * @typedef {Pick<RuleActionDefWire, "action"> & {
+ *   [K in Exclude<keyof RuleActionDefWire, "action">]?: RuleActionDefWire[K]
  * }} RuleActionStep
  * @typedef {{
  *   kind?: string,
@@ -42,19 +40,14 @@ export const CUSTOM_RULE_ACTIONS = ["delete", "log", "channel_reply", "warn", "t
  *   [key: string]: unknown,
  * }} RuleParams
  * @typedef {{
- *   name?: string,
- *   description?: string,
- *   enabled?: boolean,
- *   dry_run?: boolean,
+ *   [K in Exclude<keyof RuleDefWire, "params" | "actions" | "whitelist_roles" | "whitelist_channels" | "whitelist_users" | "include_channels">]?: RuleDefWire[K]
+ * } & {
  *   params?: RuleParams,
- *   actions?: RuleActionStep[],
+ *   actions?: readonly RuleActionStep[],
  *   whitelist_roles?: readonly unknown[],
  *   whitelist_channels?: readonly unknown[],
  *   whitelist_users?: readonly unknown[],
- *   skip_moderators?: boolean,
  *   include_channels?: readonly unknown[],
- *   log_automod?: boolean,
- *   open_case?: boolean,
  * }} RuleConfig
  * @typedef {{
  *   rule_id: string,
@@ -272,7 +265,7 @@ export function buildCustomRuleSaveBody(rule, creating) {
 // visible words around it read as one short sentence. Phrases follow the bot's
 // checks in crates/bot/src/automod.rs (mention and message counts must exceed
 // the maximum; new-member links count up to the grace period).
-/** @type {Record<string, RuleTriggerSpec>} */
+/** @type {Record<Exclude<BuiltinRuleId, "onboarding_bot_trap">, RuleTriggerSpec>} */
 export const RULE_TRIGGERS = {
   mention_spam: {
     fields: [
@@ -495,7 +488,9 @@ export function ruleSummaryText(trigger, outcome, enabled, dryRun) {
 /** @param {RuleRecord} record */
 export function formatRuleSummaryFor(record) {
   const rule = record.effective || {};
-  const trigger = Object.hasOwn(RULE_TRIGGERS, record.rule_id) ? RULE_TRIGGERS[record.rule_id] : undefined;
+  const trigger = Object.hasOwn(RULE_TRIGGERS, record.rule_id)
+    ? RULE_TRIGGERS[/** @type {keyof typeof RULE_TRIGGERS} */ (record.rule_id)]
+    : undefined;
   if (trigger) {
     /** @type {Record<string, string>} */
     const shown = {};

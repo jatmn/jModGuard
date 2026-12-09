@@ -5,6 +5,11 @@
 import { canonicalValue } from "./rule-model.js";
 
 /**
+ * @typedef {import("./api-types.d.ts").BuiltinCommandBehaviorKind} BuiltinCommandBehaviorKind
+ * @typedef {import("./api-types.d.ts").CommandBehaviorWire} CommandBehaviorWire
+ * @typedef {import("./api-types.d.ts").CommandDefWire} CommandDefWire
+ * @typedef {import("./api-types.d.ts").PlanStepType} PlanStepType
+ * @typedef {import("./api-types.d.ts").PlanStepWire} PlanStepWire
  * @typedef {{ key: string, type: "text", label: string, hint?: string }} CommandTextFieldSpec
  * @typedef {{ key: string, type: "days", label: string, hint?: string }} CommandDaysFieldSpec
  * @typedef {{ key: string, type: "number", label: string, unit: string, min: number, max: number, hint?: string }} CommandNumberFieldSpec
@@ -12,7 +17,7 @@ import { canonicalValue } from "./rule-model.js";
  * @typedef {CommandTextFieldSpec | CommandDaysFieldSpec | CommandNumberFieldSpec | CommandChoiceFieldSpec} CommandBehaviorFieldSpec
  * @typedef {{ does: string, fields?: readonly CommandBehaviorFieldSpec[] }} CommandBehaviorSpec
  * @typedef {{
- *   type?: string,
+ *   type?: PlanStepType | (string & {}),
  *   template?: string,
  *   event?: string,
  *   role_id?: string,
@@ -22,20 +27,16 @@ import { canonicalValue } from "./rule-model.js";
  *   secs?: number,
  *   [key: string]: unknown,
  * }} PlanStep
- * @typedef {{
+ * @typedef {CommandBehaviorWire | {
  *   kind?: string,
  *   params?: { steps?: readonly PlanStep[], delete_days?: number, [key: string]: unknown } | null,
  * }} CommandBehavior
  * @typedef {{
- *   name?: string,
- *   usage?: string,
- *   response?: string,
- *   permission?: string,
- *   enabled?: boolean,
+ *   [K in Exclude<keyof CommandDefWire, "cooldown_secs" | "roles" | "grant_roles" | "channels" | "behavior">]?: CommandDefWire[K]
+ * } & {
  *   cooldown_secs?: unknown,
- *   log_event?: string,
  *   roles: readonly unknown[],
- *   grant_roles: readonly unknown[],
+ *   grant_roles?: readonly unknown[],
  *   channels: readonly unknown[],
  *   behavior?: CommandBehavior | null,
  * }} CommandFormData
@@ -68,7 +69,7 @@ export const COMMAND_SUBCOMMAND = {
   unlisted: "fails without arguments",
 };
 
-/** @type {Record<string, CommandBehaviorSpec>} */
+/** @type {Record<BuiltinCommandBehaviorKind, CommandBehaviorSpec>} */
 export const COMMAND_BEHAVIORS = {
   ban: { does: "bans the target", fields: [COMMAND_REASON, { key: "delete_days", type: "days", label: "Delete messages" }] },
   softban: { does: "bans the target, deletes their last day of messages, then unbans", fields: [COMMAND_REASON] },
@@ -107,7 +108,7 @@ export const COMMAND_PERMISSIONS = {
 };
 
 // Action plan steps (PlanStep): the label in the step picker and the summary phrase.
-/** @type {Record<string, string>} */
+/** @type {Record<PlanStepType, string>} */
 export const PLAN_STEP_LABELS = {
   reply: "Reply",
   dm: "Send DM",
@@ -201,12 +202,33 @@ export function summarizePlanStep(step) {
   return details.length ? `${type}(${details.join(", ")})` : type;
 }
 
+/**
+ * @param {CommandBehavior | null | undefined} behavior
+ * @returns {{ steps?: readonly PlanStep[], delete_days?: number, [key: string]: unknown }}
+ */
+function behaviorParams(behavior) {
+  const raw = behavior && "params" in behavior ? behavior.params : undefined;
+  return raw && typeof raw === "object"
+    ? /** @type {{ steps?: readonly PlanStep[], delete_days?: number, [key: string]: unknown }} */ (raw)
+    : {};
+}
+
+/**
+ * @param {string | undefined} kind
+ * @returns {CommandBehaviorSpec | undefined}
+ */
+function commandBehaviorSpec(kind) {
+  return kind && Object.hasOwn(COMMAND_BEHAVIORS, kind)
+    ? COMMAND_BEHAVIORS[/** @type {BuiltinCommandBehaviorKind} */ (kind)]
+    : undefined;
+}
+
 /** @param {{ behavior?: CommandBehavior | null } | null | undefined} def */
 export function summarizeCommandBehavior(def) {
   const behavior = def?.behavior;
   if (!behavior || typeof behavior !== "object") return "Default";
   const kind = String(behavior.kind || "custom");
-  const params = behavior.params && typeof behavior.params === "object" ? behavior.params : {};
+  const params = behaviorParams(behavior);
   if (kind === "plan") {
     const steps = Array.isArray(params.steps) ? params.steps : [];
     if (!steps.length) return "plan (0 steps)";
@@ -245,10 +267,9 @@ export function planStepPhrase(step, names) {
  */
 export function commandDoesParts(data, names) {
   const behavior = data.behavior || {};
-  const params = behavior.params || {};
+  const params = behaviorParams(behavior);
   if (behavior.kind === "plan") return (params.steps || []).map((step) => planStepPhrase(step, names));
-  const kind = behavior.kind || "";
-  const spec = Object.hasOwn(COMMAND_BEHAVIORS, kind) ? COMMAND_BEHAVIORS[kind] : undefined;
+  const spec = commandBehaviorSpec(behavior.kind);
   if (!spec) return [`runs the ${behavior.kind || "unknown"} behavior`];
   if (behavior.kind === "ban" && params.delete_days) return [spec.does, `deletes ${daysText(params.delete_days)} of messages`];
   const number = (spec.fields || []).find((f) => f.type === "number");
@@ -276,7 +297,8 @@ export function commandSummaryText(data, names, prefix = "!") {
   const permKey = data.permission || "";
   const permLabel = (Object.hasOwn(COMMAND_PERMISSIONS, permKey) ? COMMAND_PERMISSIONS[permKey] : undefined) || data.permission || "Everyone";
   const who = [permLabel];
-  const grants = data.grant_roles.length;
+  const grantRoles = data.grant_roles || [];
+  const grants = grantRoles.length;
   if (grants && (data.permission === "mod" || data.permission === "admin")) {
     who[0] += ` or ${grants === 1 ? "1 allowed role" : `one of ${grants} allowed roles`}`;
   }
@@ -298,15 +320,15 @@ export function commandSummaryText(data, names, prefix = "!") {
 export function commandFormError(data) {
   if (!wholeIn(data.cooldown_secs, 0, Number.MAX_SAFE_INTEGER)) return "Cooldown must be a whole number of seconds.";
   const behavior = data.behavior || {};
-  const kind = behavior.kind || "";
-  const spec = Object.hasOwn(COMMAND_BEHAVIORS, kind) ? COMMAND_BEHAVIORS[kind] : undefined;
+  const params = behaviorParams(behavior);
+  const spec = commandBehaviorSpec(behavior.kind);
   for (const f of spec?.fields || []) {
-    if (f.type === "number" && !wholeIn(behavior.params?.[f.key], f.min, f.max)) {
+    if (f.type === "number" && !wholeIn(params[f.key], f.min, f.max)) {
       return `${f.label} must be a whole number from ${f.min} to ${f.max}.`;
     }
   }
   if (behavior.kind !== "plan") return null;
-  for (const [i, step] of (behavior.params?.steps || []).entries()) {
+  for (const [i, step] of (params.steps || []).entries()) {
     const n = `Step ${i + 1}`;
     if ((step.type === "add_role" || step.type === "remove_role") && !step.role_id) return `${n}: choose a role.`;
     if (step.type === "timeout" && !wholeIn(step.minutes, 1, STEP_TIMEOUT_MAX)) return `${n}: timeout must be 1 to ${STEP_TIMEOUT_MAX} minutes.`;
