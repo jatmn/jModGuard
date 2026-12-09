@@ -7215,7 +7215,7 @@ function previewParser(maxWork = Infinity) {
   };
   const unwrap = value => {
     if (value && typeof value === 'object') {
-      if (RAW_TEXT in value) return value[RAW_TEXT];
+      if (value[RAW_TEXT] !== undefined) return value[RAW_TEXT];
       if (Array.isArray(value)) return value.map(unwrap);
     }
     return value;
@@ -7231,8 +7231,14 @@ function previewParser(maxWork = Infinity) {
     }
     return changed ? out : props;
   };
-  const trackedH = (type, props, ...children) =>
-    React.createElement(type, unwrapProps(props), ...children.map(unwrap));
+  const trackedH = (type, props, ...children) => {
+    const cleanProps = unwrapProps(props);
+    const cleanChildren = children.map(unwrap);
+    for (const child of cleanChildren) {
+      assert.ok(child?.[RAW_TEXT] === undefined, 'tracked string must unwrap before React');
+    }
+    return React.createElement(type, cleanProps, ...cleanChildren);
+  };
   const trackText = raw => {
     const text = unwrap(raw);
     if (typeof text !== 'string') return text;
@@ -7300,9 +7306,9 @@ for (const [name, input, literal = true] of [
   ['unmatched tildes', '~'.repeat(64000)],
   ['unmatched pipes', '|'.repeat(64000)],
   // Each run is one tick longer than every later run, so it has no closer.
-  ['shrinking backtick runs', Array.from({length: 357}, (_, i) => '`'.repeat(357 - i)).join('a'), false],
+  ['shrinking backtick runs', Array.from({length: 357}, (_, i) => '`'.repeat(357 - i)).join('a'), /<code\b/],
   // Nested inline parse inside a matched link label must also charge its scans.
-  ['nested emphasis inside link label', `[${'*a* '.repeat(2000)}](https://example.test)`, false],
+  ['nested emphasis inside link label', `[${'*a* '.repeat(2000)}](https://example.test)`, /<em\b/],
 ]) {
   test(`Markdown preview bounds scan work for ${name}`, t => {
     const parser = previewParser(input.length * 64);
@@ -7313,7 +7319,7 @@ for (const [name, input, literal = true] of [
     t.diagnostic(`${input.length} characters: ${parser.work()} string operations; uninstrumented parser ${elapsed.toFixed(3)} ms`);
     assert.equal(result.length, 1);
     assert.ok(parser.work() > 0);
-    if (literal) {
+    if (literal === true) {
       assert.equal(result[0].props.children.length, 1);
       assert.equal(result[0].props.children.join(''), input);
       assert.equal(plain[0].props.children.length, 1);
@@ -7321,7 +7327,7 @@ for (const [name, input, literal = true] of [
     } else {
       const markup = renderToStaticMarkup(React.createElement(React.Fragment, null, plain));
       assert.equal(renderToStaticMarkup(React.createElement(React.Fragment, null, result)), markup);
-      assert.match(markup, /<code>|<em>/);
+      assert.match(markup, literal);
     }
   });
 }

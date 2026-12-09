@@ -104,6 +104,78 @@ const structuralCheck = contractFixtures;
 const noExtraKeysCheck = true;
 void noExtraKeysCheck;
 
+// Compile-time negative canaries: if `AssertNoExtraKeys`, `WidenStrings`,
+// `Record<Union, true>`, or `UsageDatabaseRecord` ever become vacuous, `tsc --noEmit`
+// fails with TS2578 ("Unused '@ts-expect-error' directive").
+/**
+ * @typedef {{
+ *   readonly deletions: typeof contractFixtures.deletions,
+ *   readonly bot_actions: typeof contractFixtures.bot_actions,
+ *   readonly save_errors: typeof contractFixtures.save_errors,
+ *   readonly resources: typeof contractFixtures.resources,
+ *   readonly list_controls: typeof contractFixtures.list_controls,
+ *   readonly cases: typeof contractFixtures.cases,
+ *   readonly database_usage: typeof contractFixtures.database_usage,
+ *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
+ *   readonly unexpected_top_level_key: number,
+ * }} ExtraTopLevelFixture
+ * @typedef {{
+ *   readonly snapshot_data_bytes: number,
+ *   readonly moderation_evidence_data_bytes: number,
+ *   readonly configuration_data_bytes: number,
+ *   readonly operational_data_bytes: number,
+ *   readonly index_bytes: number,
+ *   readonly reusable_bytes: number,
+ *   readonly system_unattributed_bytes: number,
+ *   readonly unexpected_category_bytes: number,
+ * }} ExtraNestedCategories
+ * @typedef {Omit<import("../frontend/api-types.d.ts").DatabaseUsageDetails, "categories"> & {
+ *   readonly categories: ExtraNestedCategories,
+ * }} NestedExtraUsageDetails
+ * @typedef {readonly [
+ *   { readonly kind: "ban", readonly user_id: string, readonly reason: string, readonly delete_message_days: number, readonly unexpected_field: boolean }
+ * ]} ExtraUnionArrayPayload
+ */
+/** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").ApiContractFixtures, ExtraTopLevelFixture>>} */
+// @ts-expect-error AssertNoExtraKeys must reject an undeclared top-level key
+const canaryExtraTopLevel = true;
+/** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").DatabaseUsageDetails, NestedExtraUsageDetails>>} */
+// @ts-expect-error AssertNoExtraKeys must recursively reject an undeclared deeply nested key
+const canaryExtraNested = true;
+/** @type {RequireAllTrue<AssertNoExtraKeys<readonly import("../frontend/api-types.d.ts").BotActionPayload[], ExtraUnionArrayPayload>>} */
+// @ts-expect-error AssertNoExtraKeys must reject an undeclared key inside a union-array element
+const canaryExtraUnionElement = true;
+/** @type {WidenStrings<import("../frontend/api-types.d.ts").CaseSummary>} */
+// @ts-expect-error WidenStrings must reject missing required fields
+const canaryMissingField = { action: "ban" };
+/** @type {Record<import("../frontend/api-types.d.ts").CaseAction, true>} */
+// @ts-expect-error Exhaustive union record must reject an omitted CaseAction variant
+const canaryMissingUnionMember = { ban: true, delete: true, kick: true, warning: true, timeout: true, unban: true };
+/** @type {Record<import("../frontend/api-types.d.ts").DatabaseUsageStatus, true>} */
+const canaryExtraUnionMember = {
+  normal: true,
+  pressure: true,
+  capture_paused: true,
+  growth_stopped: true,
+  application_paused: true,
+  stale: true,
+  unavailable: true,
+  // @ts-expect-error Exhaustive union record must reject an unknown DatabaseUsageStatus variant
+  fabricated_status: true,
+};
+/** @type {import("../frontend/usage-model.js").UsageDatabaseRecord} */
+// @ts-expect-error UsageDatabaseRecord must reject unsupported DatabaseUsageKind values
+const canaryInvalidDbKind = { kind: "unsupported_db_kind" };
+void [
+  canaryExtraTopLevel,
+  canaryExtraNested,
+  canaryExtraUnionElement,
+  canaryMissingField,
+  canaryMissingUnionMember,
+  canaryExtraUnionMember,
+  canaryInvalidDbKind,
+];
+
 /**
  * Exhaustive TypeScript union member tables. Because each table is an object
  * literal typed `Record<UnionType, true>`, `tsc --noEmit` proves that
