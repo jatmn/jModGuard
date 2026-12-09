@@ -228,9 +228,19 @@ impl LocalEvidenceStore {
             job.storage_id == self.storage_id,
             "evidence resource alias mismatch"
         );
-        let key = Path::new(&job.object_key);
+        self.resolve_key_paths(&job.object_key, false, create)
+    }
+
+    fn resolve_key_paths(
+        &self,
+        object_key: &str,
+        require_prefix: bool,
+        create: bool,
+    ) -> Result<[PathBuf; 3]> {
+        let key = Path::new(object_key);
         ensure!(
-            key.components().all(|c| matches!(c, Component::Normal(_))),
+            (!require_prefix || object_key.starts_with("evidence/"))
+                && key.components().all(|c| matches!(c, Component::Normal(_))),
             "invalid derived object key"
         );
         let mut parent = self.root.clone();
@@ -392,38 +402,7 @@ impl LocalEvidenceStore {
     }
 
     fn key_paths(&self, object_key: &str, create: bool) -> Result<[PathBuf; 3]> {
-        let key = Path::new(object_key);
-        ensure!(
-            object_key.starts_with("evidence/")
-                && key.components().all(|c| matches!(c, Component::Normal(_))),
-            "invalid derived object key"
-        );
-        let mut parent = self.root.clone();
-        let mut parent_state = ParentPath::Present;
-        for part in key.parent().context("missing object parent")?.components() {
-            parent.push(part.as_os_str());
-            if create {
-                directory(&parent, true)?;
-            } else if parent_state == ParentPath::Present {
-                match fs::symlink_metadata(&parent) {
-                    Ok(_) => directory(&parent, false)?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        parent_state = ParentPath::Missing
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        let base = self.root.join(key);
-        let paths = [
-            base.with_extension("data"),
-            base.with_extension("complete"),
-            base.with_extension("complete-tmp"),
-        ];
-        for path in &paths {
-            regular(path)?;
-        }
-        Ok(paths)
+        self.resolve_key_paths(object_key, true, create)
     }
 
     /// Read a journal-listed evidence object under the resource OS lock,

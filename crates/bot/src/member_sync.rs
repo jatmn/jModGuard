@@ -973,6 +973,22 @@ async fn reserve_request(app: &BotState, bot_id: i64, worker_id: &str) -> Reques
     }
 }
 
+async fn claim_cleanup_request(
+    app: &BotState,
+    bot_id: i64,
+    worker_id: &str,
+    rate_limit_until_ms: &AtomicI64,
+) -> Option<db::MemberSyncRequestClaim> {
+    let RequestReservation::Granted(claim) = reserve_request(app, bot_id, worker_id).await else {
+        return None;
+    };
+    if rate_limit_until_ms.load(Ordering::Relaxed) > chrono::Utc::now().timestamp_millis() {
+        finish_request(app, claim, rate_limit_until_ms).await;
+        return None;
+    }
+    Some(claim)
+}
+
 async fn finish_request(
     app: &BotState,
     claim: db::MemberSyncRequestClaim,
@@ -1365,19 +1381,12 @@ async fn run_loop(
                     }
                 };
                 if let Some(check) = targeted {
-                    let RequestReservation::Granted(request_claim) =
-                        reserve_request(&app, bot_id, &worker_id).await
+                    let Some(request_claim) =
+                        claim_cleanup_request(&app, bot_id, &worker_id, rate_limit_until_ms).await
                     else {
                         cleanup = CleanupPass::Yield;
                         break;
                     };
-                    if rate_limit_until_ms.load(Ordering::Relaxed)
-                        > chrono::Utc::now().timestamp_millis()
-                    {
-                        finish_request(&app, request_claim, rate_limit_until_ms).await;
-                        cleanup = CleanupPass::Yield;
-                        break;
-                    }
                     cleanup = CleanupPass::Yield;
                     cleanup_offset.advance(step + 1);
                     next_request = tokio::time::Instant::now() + pace;
@@ -1459,19 +1468,12 @@ async fn run_loop(
                     }
                 };
                 if let Some(candidate) = pending {
-                    let RequestReservation::Granted(request_claim) =
-                        reserve_request(&app, bot_id, &worker_id).await
+                    let Some(request_claim) =
+                        claim_cleanup_request(&app, bot_id, &worker_id, rate_limit_until_ms).await
                     else {
                         cleanup = CleanupPass::Yield;
                         break;
                     };
-                    if rate_limit_until_ms.load(Ordering::Relaxed)
-                        > chrono::Utc::now().timestamp_millis()
-                    {
-                        finish_request(&app, request_claim, rate_limit_until_ms).await;
-                        cleanup = CleanupPass::Yield;
-                        break;
-                    }
                     cleanup = CleanupPass::Yield;
                     cleanup_offset.advance(step + 1);
                     next_request = tokio::time::Instant::now() + pace;
@@ -1543,19 +1545,12 @@ async fn run_loop(
                         continue;
                     }
                 };
-                let RequestReservation::Granted(request_claim) =
-                    reserve_request(&app, bot_id, &worker_id).await
+                let Some(request_claim) =
+                    claim_cleanup_request(&app, bot_id, &worker_id, rate_limit_until_ms).await
                 else {
                     cleanup = CleanupPass::Yield;
                     break;
                 };
-                if rate_limit_until_ms.load(Ordering::Relaxed)
-                    > chrono::Utc::now().timestamp_millis()
-                {
-                    finish_request(&app, request_claim, rate_limit_until_ms).await;
-                    cleanup = CleanupPass::Yield;
-                    break;
-                }
                 cleanup = CleanupPass::Yield;
                 cleanup_offset.advance(step + 1);
                 next_request = tokio::time::Instant::now() + pace;
