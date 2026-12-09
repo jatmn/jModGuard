@@ -217,4 +217,100 @@ then
     exit 1
 fi
 echo "PASS: ESLint accepts err.status === 401"
+
+regex_method_status=0
+regex_method_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return /401/.test(err.message) || (() => { const re = /401/; return re.exec(err.message) !== null; })();' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-regex-methods.js 2>&1)" || regex_method_status=$?
+if [ "$regex_method_status" -ne 1 ] || ! printf '%s\n' "$regex_method_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject regex test/exec on message text (exit ${regex_method_status})" >&2
+    printf '%s\n' "$regex_method_out" >&2
+    exit 1
+fi
+regex_method_hits="$(printf '%s\n' "$regex_method_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$regex_method_hits" -lt 2 ]; then
+    echo "FAIL: ESLint reported ${regex_method_hits} regex method hits, expected at least 2" >&2
+    printf '%s\n' "$regex_method_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects regex test and exec on message text"
+
+to_string_status=0
+to_string_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return err.toString().includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-to-string.js 2>&1)" || to_string_status=$?
+if [ "$to_string_status" -ne 1 ] || ! printf '%s\n' "$to_string_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject toString().includes(401) (exit ${to_string_status})" >&2
+    printf '%s\n' "$to_string_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a 401 search on err.toString()"
+
+if ! printf '%s\n' \
+    'const OUTER_NEEDLE = 401;' \
+    'function search(needle) {' \
+    '  return String(needle).includes(needle);' \
+    '}' \
+    'void OUTER_NEEDLE; void search;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-needle-param.js
+then
+    echo "FAIL: ESLint rejected a parameter needle unrelated to 401" >&2
+    exit 1
+fi
+echo "PASS: ESLint does not inherit an outer 401 needle into an inner parameter"
+
+compound_needle_status=0
+compound_needle_out="$(printf '%s\n' \
+    'function sawStatus() {' \
+    '  let needle = 401;' \
+    '  needle += 3;' \
+    '  return String(needle).includes(needle);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-needle-plus.js 2>&1)" || compound_needle_status=$?
+if [ "$compound_needle_status" -ne 0 ] || printf '%s\n' "$compound_needle_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint should not treat compound-updated needle as 401 (exit ${compound_needle_status})" >&2
+    printf '%s\n' "$compound_needle_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint drops a 401 needle after compound assignment"
+
+if ! printf '%s\n' \
+    'function sawStatus(err) {' \
+    '  let values = String(err.message);' \
+    '  if (!values) return false;' \
+    '  values = [200, 401];' \
+    '  return values.includes(401);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-array-reassign.js
+then
+    echo "FAIL: ESLint rejected a numeric lookup after an array reassignment" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps status lookup after a definite array reassignment"
+
+if ! printf '%s\n' \
+    'function sawStatus(statuses) {' \
+    '  window.setTimeout(() => { statuses = String(statuses); }, 0);' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'function sawPromise(statuses) {' \
+    '  Promise.resolve().catch(() => { statuses = String(statuses); });' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus; void sawPromise;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-window.js
+then
+    echo "FAIL: ESLint rejected sync status lookups after window.setTimeout or promise.catch" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps sync status lookups with deferred window or catch callbacks"
+
 echo "ESLint web self-test: PASS"

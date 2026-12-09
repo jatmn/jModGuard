@@ -77,14 +77,6 @@ function methodName(node) {
     return node.property.name;
 }
 
-function calleeIdentifier(node) {
-    node = unwrap(node);
-    if (!node) return undefined;
-    if (node.type === "Identifier") return node.name;
-    if (node.type === "MemberExpression") return calleeIdentifier(node.object);
-    return undefined;
-}
-
 function mergeKind(prev, next) {
     if (prev === YES || next === YES) return YES;
     if (prev === NO && next === NO) return NO;
@@ -104,9 +96,13 @@ function assignmentIsDeferred(context, node) {
     if (!callback) return false;
     for (const anc of ancestors) {
         if (anc.type !== "CallExpression" || !anc.arguments.includes(callback)) continue;
-        const root = calleeIdentifier(anc.callee);
-        const isThen = anc.callee.type === "MemberExpression" && anc.callee.property.name === "then";
-        if (isThen || (root && deferredCallees.has(root))) return true;
+        const callee = unwrap(anc.callee);
+        if (callee?.type === "Identifier" && deferredCallees.has(callee.name)) return true;
+        if (callee?.type === "MemberExpression") {
+            const prop = callee.computed ? undefined : callee.property.name;
+            if (prop === "then" || prop === "catch" || prop === "finally") return true;
+            if (prop && deferredCallees.has(prop)) return true;
+        }
     }
     return false;
 }
@@ -117,9 +113,11 @@ function inferStringKind(node, lookupKind) {
     if (node.type === "Literal") return typeof node.value === "string" ? YES : NO;
     if (node.type === "TemplateLiteral") return YES;
     if (node.type === "Identifier") return lookupKind(node.name) ?? NO;
+    if (node.type === "ArrayExpression") return NO;
     if (node.type === "CallExpression") {
         if (node.callee.type === "Identifier" && node.callee.name === "String") return YES;
         const m = methodName(node.callee);
+        if (m === "toString") return YES;
         if (m && stringReceiverMethods.has(m)) {
             return inferStringKind(
                 node.callee.type === "MemberExpression" ? node.callee.object : undefined,
@@ -140,10 +138,16 @@ function inferStringKind(node, lookupKind) {
         return NO;
     }
     if (node.type === "LogicalExpression") {
-        return mergeKind(inferStringKind(node.left, lookupKind), inferStringKind(node.right, lookupKind));
+        const left = inferStringKind(node.left, lookupKind);
+        const right = inferStringKind(node.right, lookupKind);
+        if (left === right) return left;
+        return NO;
     }
     if (node.type === "ConditionalExpression") {
-        return mergeKind(inferStringKind(node.consequent, lookupKind), inferStringKind(node.alternate, lookupKind));
+        const cons = inferStringKind(node.consequent, lookupKind);
+        const alt = inferStringKind(node.alternate, lookupKind);
+        if (cons === alt) return cons;
+        return NO;
     }
     if (node.type === "BinaryExpression" && node.operator === "+") {
         return mergeKind(inferStringKind(node.left, lookupKind), inferStringKind(node.right, lookupKind));
@@ -187,11 +191,16 @@ export default {
             }
             return undefined;
         }
-        function lookupNeedle(name) {
+        function bindingScopeIndex(name) {
             for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].needles.has(name)) return scopes[i].needles.get(name);
+                if (scopes[i].names.has(name)) return i;
             }
-            return undefined;
+            return -1;
+        }
+        function lookupNeedle(name) {
+            const idx = bindingScopeIndex(name);
+            if (idx === -1) return undefined;
+            return scopes[idx].needles.get(name);
         }
         function functionScope() {
             for (let i = scopes.length - 1; i >= 0; i--) {
@@ -203,27 +212,24 @@ export default {
             const scope = hoisted ? functionScope() : scopes[scopes.length - 1];
             scope.names.set(name, kind);
             if (needle) scope.needles.set(name, needle);
+            else scope.needles.delete(name);
         }
-        function write(name, kind, context, node) {
+        function write(name, kind, needle, context, node, replace) {
             const fn = currentFunctionIndex();
             const deferred = assignmentIsDeferred(context, node);
-            let bindScope = -1;
-            for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].names.has(name)) {
-                    bindScope = i;
-                    break;
-                }
-            }
+            const bindScope = bindingScopeIndex(name);
             if (bindScope === -1) {
-                scopes[scopes.length - 1].names.set(name, kind);
+                const scope = scopes[scopes.length - 1];
+                scope.names.set(name, kind);
+                if (needle) scope.needles.set(name, needle);
+                else scope.needles.delete(name);
                 return;
             }
-            const merged = mergeKind(scopes[bindScope].names.get(name), kind);
-            if (bindScope < fn && deferred) {
-                scopes[fn].names.set(name, merged);
-                return;
-            }
-            scopes[bindScope].names.set(name, merged);
+            if (bindScope < fn && deferred) return;
+            const nextKind = replace ? kind : mergeKind(scopes[bindScope].names.get(name), kind);
+            scopes[bindScope].names.set(name, nextKind);
+            if (needle) scopes[bindScope].needles.set(name, needle);
+            else scopes[bindScope].needles.delete(name);
         }
         function bindPattern(pattern, kind, hoisted) {
             if (!pattern) return;
@@ -309,28 +315,35 @@ export default {
             AssignmentExpression(node) {
                 if (node.left.type !== "Identifier") return;
                 const name = node.left.name;
-                const prev = lookupKind(name) ?? NO;
-                let kind;
                 if (node.operator === "=") {
-                    kind = inferStringKind(node.right, lookupKind);
+                    write(
+                        name,
+                        inferStringKind(node.right, lookupKind),
+                        resolveNeedle(node.right, lookupNeedle),
+                        context,
+                        node,
+                        true,
+                    );
                 } else if (node.operator.endsWith("=")) {
-                    kind = prev === YES ? YES : inferStringKind(node.right, lookupKind);
-                } else {
-                    return;
+                    const prev = lookupKind(name) ?? NO;
+                    const kind = prev === YES ? YES : inferStringKind(node.right, lookupKind);
+                    write(name, kind, undefined, context, node, true);
                 }
-                write(name, mergeKind(prev, kind), context, node);
             },
             CallExpression(node) {
                 const method = methodName(node.callee);
                 const callee = unwrap(node.callee);
                 const receiver = callee?.type === "MemberExpression" ? callee.object : undefined;
                 if (method === "test" || method === "exec") {
-                    const direct = receiver?.type === "Literal" && receiver.regex
-                        ? { text: receiver.regex.pattern, kind: "regex" }
-                        : receiver?.type === "Identifier"
-                            ? lookupNeedle(receiver.name)
-                            : undefined;
-                    if (direct && mentions401(direct.text)) reportIf401(node, node.arguments[0], node.arguments[0]);
+                    const pattern =
+                        receiver?.type === "Literal" && receiver.regex
+                            ? { text: receiver.regex.pattern, kind: "regex" }
+                            : receiver?.type === "Identifier"
+                              ? lookupNeedle(receiver.name)
+                              : undefined;
+                    if (pattern && mentions401(pattern.text) && isMessage(node.arguments[0])) {
+                        context.report({ node, messageId: "substring" });
+                    }
                     return;
                 }
                 if (!searchMethods.has(method)) return;
