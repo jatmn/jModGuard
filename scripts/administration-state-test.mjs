@@ -11,6 +11,7 @@ import { createRoot as reactRoot } from "../tools/webui/node_modules/react-dom/c
 import { flushSync } from "../tools/webui/node_modules/react-dom/index.js";
 import { afterEach } from "node:test";
 import * as mantine from "../tools/webui/mantine.js";
+import * as administrationModel from "../frontend/administration-model.js";
 import { formatExact } from "../frontend/format-numbers.js";
 
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
@@ -25,7 +26,7 @@ const iconsSource = fs.readFileSync(new URL("../frontend/icons.js", import.meta.
 const noAutofillSource = fs.readFileSync(new URL("../frontend/no-autofill.js", import.meta.url), "utf8")
   .replace("export function", "function");
 const source = fs.readFileSync(path.resolve(import.meta.dirname, "../frontend/administration.js"), "utf8")
-  .replace(/^import .*;$/gm, "");
+  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];$/gm, "");
 const NOW_SECONDS = 1800000000;
 const pages = [];
 afterEach(() => {
@@ -55,7 +56,7 @@ function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = 
   const timers = new Map();
   let nextTimer = 0;
   const context = vm.createContext({
-    document, window, React, useSyncExternalStore, useEffect, useState, formatExact, ...mantine,
+    document, window, React, useSyncExternalStore, useEffect, useState, formatExact, ...administrationModel, ...mantine,
     createRoot(container) {
       globalThis.window = window; globalThis.document = document;
       const root = reactRoot(container); roots.push(root);

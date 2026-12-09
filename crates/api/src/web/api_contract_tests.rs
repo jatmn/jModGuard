@@ -1,6 +1,11 @@
+use super::backups::{
+    ApplyRestoreRequest, BackupArtifactRecord, BackupJobSnapshot, CancelRestoreRequest,
+    ExportRequest, UnlockRequest,
+};
 use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
+use super::updates::{AlertChannelRequest, CheckRequest, InstallRequest, PolicyRequest};
 use super::{ApiError, resources, save, usage};
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db::guild_data::{
@@ -9,12 +14,20 @@ use crate::db::guild_data::{
     DirectoryCoverage, ErasureCounts, ErasurePreview, TextEvidence, VerificationMethod,
 };
 use crate::db::{
-    ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BotAction, CapacityRuntimeStatus,
-    GuildActivityTotals, PlatformAnalytics, PreviousTotals,
+    ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry,
+    BackupAuditOutcome, BootMismatchExpected, BootMismatchRecord, BotAction, CapacityRuntimeStatus,
+    ComponentObservation, ComponentRelease, ComponentUpdate, GuildActivityTotals,
+    LauncherCompatibility, PlatformAnalytics, PreviousTotals, ServiceUpgrade, UPDATE_CADENCES,
+    UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility,
+    UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
 use axum::response::IntoResponse;
+use jmodguard::backup::confirmation_phrase_for_checksum;
+use jmodguard::backup::format::{
+    BackupPreview, PreviewDbSummary, PreviewEvidenceSummary, PreviewStoreSummary, StorePolicyWire,
+};
 use jmodguard::ban_reason::BanAttemptTag;
 use jmodguard::capacity::{GROWTH_STOP_BYTES, PRESSURE_BYTES, SNAPSHOT_PAUSE_BYTES};
 use jmodguard::cgroup::{CgroupScopes, CpuLimit, MemoryLimit, MemorySource, MemoryUse};
@@ -253,6 +266,38 @@ fn all_directory_coverages() -> Vec<DirectoryCoverage> {
         DirectoryCoverage::Stalled => Some(DirectoryCoverage::Reconciling),
         DirectoryCoverage::Reconciling => Some(DirectoryCoverage::Uncertain),
         DirectoryCoverage::Uncertain => None,
+    })
+}
+
+fn all_upgrade_phases() -> Vec<UpgradePhase> {
+    collect_chain(UpgradePhase::Preparing, |phase| match phase {
+        UpgradePhase::Preparing => Some(UpgradePhase::StoppingApi),
+        UpgradePhase::StoppingApi => Some(UpgradePhase::StoppingBot),
+        UpgradePhase::StoppingBot => Some(UpgradePhase::StartingBot),
+        UpgradePhase::StartingBot => Some(UpgradePhase::StartingApi),
+        UpgradePhase::StartingApi => Some(UpgradePhase::Complete),
+        UpgradePhase::Complete => Some(UpgradePhase::Aborted),
+        UpgradePhase::Aborted => None,
+    })
+}
+
+fn all_backup_audit_actions() -> Vec<BackupAuditAction> {
+    collect_chain(BackupAuditAction::ExportCreated, |action| match action {
+        BackupAuditAction::ExportCreated => Some(BackupAuditAction::ExportDownloaded),
+        BackupAuditAction::ExportDownloaded => Some(BackupAuditAction::RestorePreviewed),
+        BackupAuditAction::RestorePreviewed => Some(BackupAuditAction::RestoreStarted),
+        BackupAuditAction::RestoreStarted => Some(BackupAuditAction::RestoreSucceeded),
+        BackupAuditAction::RestoreSucceeded => Some(BackupAuditAction::RestoreFailed),
+        BackupAuditAction::RestoreFailed => Some(BackupAuditAction::RestoreCancelled),
+        BackupAuditAction::RestoreCancelled => None,
+    })
+}
+
+fn all_backup_audit_outcomes() -> Vec<BackupAuditOutcome> {
+    collect_chain(BackupAuditOutcome::Success, |outcome| match outcome {
+        BackupAuditOutcome::Success => Some(BackupAuditOutcome::Failed),
+        BackupAuditOutcome::Failed => Some(BackupAuditOutcome::Cancelled),
+        BackupAuditOutcome::Cancelled => None,
     })
 }
 
@@ -779,6 +824,220 @@ async fn build_live_contract_fixtures() -> Value {
         retention_days: Some(14),
     };
 
+    let sample_now_secs = 1_740_000_010_i64;
+    let sample_release = ComponentRelease {
+        component: "api".to_owned(),
+        channel: "stable".to_owned(),
+        release_id: "v1.4.2".to_owned(),
+        source_sha: "1111111111111111111111111111111111111111".to_owned(),
+        published_at: "2026-02-20T00:00:00Z".to_owned(),
+        image: "ghcr.io/jatmn/jmodguard-api".to_owned(),
+        digest: format!("sha256:{}", "a".repeat(64)),
+        min_schema: 15,
+        max_schema: 20,
+        result_schema: 20,
+        min_api: 1,
+        max_api: 2,
+        launcher_protocol: 1,
+        launcher: Some(LauncherCompatibility {
+            revision: 51,
+            min_revision: 45,
+        }),
+        base_abi: "debian-bookworm-amd64".to_owned(),
+        upgrade: Some(UpgradeCompatibility {
+            control_protocol: UPDATE_CONTROL_PROTOCOL,
+            min_core: 15,
+            min_guild: 1,
+            guild_schema: 10,
+        }),
+    };
+    sample_release
+        .validate()
+        .expect("sample ComponentRelease must satisfy Rust validator");
+
+    let sample_observation = ComponentObservation {
+        source_sha: "2222222222222222222222222222222222222222".to_owned(),
+        executable_sha256: "b".repeat(64),
+        admin_sha256: Some("c".repeat(64)),
+        base_image_sha: "3333333333333333333333333333333333333333".to_owned(),
+        started_at: sample_now_secs - 3_600,
+        min_schema: 15,
+        max_schema: 20,
+        api_capability: 2,
+        self_update_enabled: true,
+        base_abi: "debian-bookworm-amd64".to_owned(),
+        guild_schema: Some(10),
+        update_protocol: UPDATE_CONTROL_PROTOCOL,
+        launcher_revision: 48,
+        baked_launcher_revision: 48,
+    };
+    let sample_component_update = ComponentUpdate {
+        component: "api".to_owned(),
+        channel: "stable".to_owned(),
+        cadence: "weekly".to_owned(),
+        candidate: Some(sample_release.clone()),
+        checked_at: Some(sample_now_secs - 120),
+        check_error: None,
+        desired: Some(sample_release.clone()),
+        desired_launcher: None,
+        installed: None,
+        installed_launcher: None,
+        launcher_sha256: Some("d".repeat(64)),
+        launcher_installed_at: Some(sample_now_secs - 7_200),
+        previous: None,
+        observed: Some(sample_observation.clone()),
+        observed_at: Some(sample_now_secs - 30),
+        installed_at: None,
+        state: "queued".to_owned(),
+        last_error: None,
+    };
+    let launcher_row_with_rev = |rev: u32, with_candidate: bool| ComponentUpdate {
+        candidate: with_candidate.then(|| sample_release.clone()),
+        observed: Some(ComponentObservation {
+            launcher_revision: rev,
+            ..sample_observation.clone()
+        }),
+        ..sample_component_update.clone()
+    };
+    let sample_launcher_statuses = vec![
+        jmodguard_updater::launcher_status(&launcher_row_with_rev(51, false), sample_now_secs),
+        jmodguard_updater::launcher_status(&launcher_row_with_rev(18, true), sample_now_secs),
+        jmodguard_updater::launcher_status(&launcher_row_with_rev(40, true), sample_now_secs),
+        jmodguard_updater::launcher_status(&launcher_row_with_rev(48, true), sample_now_secs),
+        jmodguard_updater::launcher_status(&launcher_row_with_rev(51, true), sample_now_secs),
+    ];
+    let sample_boot_mismatch = BootMismatchRecord {
+        component: "api".to_owned(),
+        running: "4444444444444444444444444444444444444444".to_owned(),
+        expected: BootMismatchExpected {
+            release_id: "v1.4.2".to_owned(),
+            source_sha: "1111111111111111111111111111111111111111".to_owned(),
+        },
+        reason: "boot repair could not verify release signature".to_owned(),
+    };
+    let sample_service_upgrade = ServiceUpgrade {
+        id: "upg_01".to_owned(),
+        phase: UpgradePhase::StartingBot,
+        bot: UpgradeService {
+            release: ComponentRelease {
+                component: "bot".to_owned(),
+                image: "ghcr.io/jatmn/jmodguard-bot".to_owned(),
+                ..sample_release.clone()
+            },
+            instance: "bot-1".to_owned(),
+            prepared: UpgradeProof::Confirmed,
+            stopped: UpgradeProof::Confirmed,
+            ready: UpgradeProof::Missing,
+        },
+        api: UpgradeService {
+            release: sample_release.clone(),
+            instance: "api-1".to_owned(),
+            prepared: UpgradeProof::Confirmed,
+            stopped: UpgradeProof::Confirmed,
+            ready: UpgradeProof::Missing,
+        },
+        from_core: 19,
+        from_guild: 9,
+        irreversible: true,
+        error: None,
+    };
+    let upgrade_phases = all_upgrade_phases();
+    let active_upgrade_phases: Vec<UpgradePhase> = upgrade_phases
+        .iter()
+        .copied()
+        .filter(|phase| phase.active())
+        .collect();
+
+    let sample_backup_artifact = BackupArtifactRecord {
+        id: "art_01".to_owned(),
+        kind: "export".to_owned(),
+        filename: "jmodguard-backup-2026-02-20.jmgbak".to_owned(),
+        created_at: "2026-02-20T00:00:00Z".to_owned(),
+        created_at_unix: sample_now_secs - 300,
+        archive_bytes: 524_288,
+        archive_sha256: "e".repeat(64),
+        encrypted: true,
+        core_schema_version: 20,
+        guild_schema_versions: BTreeMap::from([("guild_01".to_owned(), 10)]),
+        evidence_included: true,
+        evidence_objects: 12,
+    };
+    let sample_backup_job = BackupJobSnapshot {
+        id: "job_01".to_owned(),
+        kind: "export".to_owned(),
+        state: "succeeded".to_owned(),
+        phase: "complete".to_owned(),
+        message: "Backup export completed.".to_owned(),
+        started_at: sample_now_secs - 320,
+        finished_at: Some(sample_now_secs - 300),
+        error: None,
+        artifact: Some(sample_backup_artifact.clone()),
+        pre_restore_artifact: None,
+    };
+    let sample_backup_audit = BackupAuditEntry {
+        id: 7,
+        created_at: sample_now_secs - 300,
+        actor_user_id: 9_007_199_254_740_993,
+        action: BackupAuditAction::ExportCreated,
+        core_schema_version: Some(20),
+        guild_schema_versions: BTreeMap::from([("guild_01".to_owned(), 10)]),
+        archive_checksum: Some("e".repeat(64)),
+        outcome: BackupAuditOutcome::Success,
+        detail: Some("encrypted export".to_owned()),
+    };
+    let sample_backup_preview = BackupPreview {
+        archive_sha256: "e".repeat(64),
+        content_sha256: "f".repeat(64),
+        archive_bytes: 524_288,
+        encrypted: true,
+        product: "jModGuard".to_owned(),
+        release_version: "1.4.2".to_owned(),
+        created_at: "2026-02-20T00:00:00Z".to_owned(),
+        created_at_unix: sample_now_secs - 300,
+        compatible: true,
+        refusal_reason: None,
+        confirmation_phrase: confirmation_phrase_for_checksum(&"e".repeat(64)),
+        core: PreviewDbSummary {
+            archive_family: "core".to_owned(),
+            archive_version: 19,
+            live_version: 20,
+            will_migrate: true,
+            tables: 18,
+            indexes: 24,
+            triggers: 0,
+            views: 0,
+            archive_rows: 1_200,
+            live_rows: 1_250,
+            part_sha256: "1".repeat(64),
+        },
+        guild_stores: vec![PreviewStoreSummary {
+            store_id: "guild_01".to_owned(),
+            policy: StorePolicyWire::Dedicated {
+                guild_id: 9_007_199_254_740_993,
+            },
+            archive_family: "guild".to_owned(),
+            archive_version: 10,
+            live_version: Some(10),
+            will_migrate: false,
+            matched_live_store: true,
+            tables: 12,
+            indexes: 16,
+            triggers: 0,
+            views: 0,
+            archive_rows: 4_500,
+            live_rows: Some(4_600),
+            part_sha256: "2".repeat(64),
+        }],
+        evidence: PreviewEvidenceSummary {
+            included: true,
+            object_count: 12,
+            total_bytes: 65_536,
+            live_backend: "bunny".to_owned(),
+            part_sha256: "3".repeat(64),
+        },
+        warnings: vec!["Core database will migrate from v19 to v20.".to_owned()],
+    };
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -845,6 +1104,25 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_plan_steps": sample_plan_steps,
             "sample_builtin_command": sample_builtin_command,
             "sample_plan_command": sample_plan_command,
+        },
+        "administration": {
+            "now_secs": sample_now_secs,
+            "update_components": UPDATE_COMPONENTS,
+            "update_channels": UPDATE_CHANNELS,
+            "update_cadences": UPDATE_CADENCES,
+            "upgrade_phases": upgrade_phases,
+            "active_upgrade_phases": active_upgrade_phases,
+            "launcher_states": ["unknown", "blocked", "required_first", "optional", "satisfied"],
+            "sample_launcher_statuses": sample_launcher_statuses,
+            "sample_component_update": sample_component_update,
+            "sample_boot_mismatch": sample_boot_mismatch,
+            "sample_service_upgrade": sample_service_upgrade,
+            "backup_audit_actions": all_backup_audit_actions(),
+            "backup_audit_outcomes": all_backup_audit_outcomes(),
+            "sample_backup_artifact": sample_backup_artifact,
+            "sample_backup_job": sample_backup_job,
+            "sample_backup_audit": sample_backup_audit,
+            "sample_backup_preview": sample_backup_preview,
         },
     })
 }
@@ -1099,4 +1377,121 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         serde_json::from_value(expected["config"]["default_settings"].clone())
             .expect("GuildSettings deserializes");
     assert_eq!(parsed_settings, GuildSettings::default());
+
+    // Roundtrip administration wire types and verify request deserializers.
+    let parsed_component: ComponentUpdate =
+        serde_json::from_value(expected["administration"]["sample_component_update"].clone())
+            .expect("ComponentUpdate deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_component).expect("re-serialize ComponentUpdate"),
+        expected["administration"]["sample_component_update"]
+    );
+    let parsed_mismatch: BootMismatchRecord =
+        serde_json::from_value(expected["administration"]["sample_boot_mismatch"].clone())
+            .expect("BootMismatchRecord deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_mismatch).expect("re-serialize BootMismatchRecord"),
+        expected["administration"]["sample_boot_mismatch"]
+    );
+    let parsed_upgrade: ServiceUpgrade =
+        serde_json::from_value(expected["administration"]["sample_service_upgrade"].clone())
+            .expect("ServiceUpgrade deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_upgrade).expect("re-serialize ServiceUpgrade"),
+        expected["administration"]["sample_service_upgrade"]
+    );
+    let observed_launcher_states: Vec<Value> = actual["administration"]["sample_launcher_statuses"]
+        .as_array()
+        .expect("sample_launcher_statuses array")
+        .iter()
+        .map(|entry| entry["state"].clone())
+        .collect();
+    assert_eq!(
+        Value::Array(observed_launcher_states),
+        actual["administration"]["launcher_states"],
+        "launcher_status must emit every LauncherStatusState variant"
+    );
+    for action in expected["administration"]["backup_audit_actions"]
+        .as_array()
+        .expect("backup_audit_actions array")
+    {
+        let raw = action.as_str().expect("backup audit action string");
+        let parsed: BackupAuditAction =
+            serde_json::from_value(action.clone()).expect("BackupAuditAction deserializes");
+        assert_eq!(parsed.as_str(), raw);
+        assert_eq!(
+            BackupAuditAction::parse(raw).expect("BackupAuditAction::parse"),
+            parsed
+        );
+    }
+    for outcome in expected["administration"]["backup_audit_outcomes"]
+        .as_array()
+        .expect("backup_audit_outcomes array")
+    {
+        let raw = outcome.as_str().expect("backup audit outcome string");
+        let parsed: BackupAuditOutcome =
+            serde_json::from_value(outcome.clone()).expect("BackupAuditOutcome deserializes");
+        assert_eq!(parsed.as_str(), raw);
+        assert_eq!(
+            BackupAuditOutcome::parse(raw).expect("BackupAuditOutcome::parse"),
+            parsed
+        );
+    }
+    let parsed_audit: BackupAuditEntry =
+        serde_json::from_value(expected["administration"]["sample_backup_audit"].clone())
+            .expect("BackupAuditEntry deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_audit).expect("re-serialize BackupAuditEntry"),
+        expected["administration"]["sample_backup_audit"]
+    );
+    assert_eq!(
+        actual["administration"]["sample_backup_audit"]["actor_user_id"],
+        Value::String("9007199254740993".to_owned()),
+        "BackupAuditEntry.actor_user_id must serialize as a string snowflake"
+    );
+    let parsed_preview: BackupPreview =
+        serde_json::from_value(expected["administration"]["sample_backup_preview"].clone())
+            .expect("BackupPreview deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_preview).expect("re-serialize BackupPreview"),
+        expected["administration"]["sample_backup_preview"]
+    );
+
+    // Verify Administration POST request bodies match frontend/administration.js payloads.
+    let _: CheckRequest =
+        serde_json::from_value(json!({ "component": "api" })).expect("CheckRequest");
+    let _: PolicyRequest = serde_json::from_value(json!({
+        "component": "api",
+        "channel": "stable",
+        "cadence": "weekly",
+    }))
+    .expect("PolicyRequest");
+    let _: AlertChannelRequest =
+        serde_json::from_value(json!({ "channel_id": "123456789012345678" }))
+            .expect("AlertChannelRequest");
+    let _: InstallRequest = serde_json::from_value(json!({
+        "component": "api",
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "launcher": true,
+    }))
+    .expect("InstallRequest");
+    let _: ExportRequest = serde_json::from_value(json!({
+        "include_evidence": true,
+        "password": "secret",
+    }))
+    .expect("ExportRequest");
+    let _: UnlockRequest = serde_json::from_value(json!({
+        "preview_id": "prev_01",
+        "password": "secret",
+    }))
+    .expect("UnlockRequest");
+    let _: CancelRestoreRequest = serde_json::from_value(json!({
+        "preview_id": "prev_01",
+    }))
+    .expect("CancelRestoreRequest");
+    let _: ApplyRestoreRequest = serde_json::from_value(json!({
+        "preview_id": "prev_01",
+        "confirmation": confirmation_phrase_for_checksum(&"e".repeat(64)),
+    }))
+    .expect("ApplyRestoreRequest");
 }
