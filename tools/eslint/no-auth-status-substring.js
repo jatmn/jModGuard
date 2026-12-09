@@ -132,7 +132,7 @@ function inferStringKind(node, lookupKind) {
                 ? node.property.value
                 : undefined
             : node.property.name;
-        if (prop === "message") return YES;
+        if (prop === "message" || prop === "responseText") return YES;
         const m = methodName(node);
         if (m && stringReceiverMethods.has(m)) return inferStringKind(node.object, lookupKind);
         return NO;
@@ -140,6 +140,9 @@ function inferStringKind(node, lookupKind) {
     if (node.type === "LogicalExpression") {
         const left = inferStringKind(node.left, lookupKind);
         const right = inferStringKind(node.right, lookupKind);
+        if (node.operator === "??" || node.operator === "||") {
+            if (left === YES || right === YES) return YES;
+        }
         if (left === right) return left;
         return NO;
     }
@@ -225,7 +228,13 @@ export default {
                 else scope.needles.delete(name);
                 return;
             }
-            if (bindScope < fn && deferred) return;
+            if (bindScope < fn && deferred) {
+                const scope = scopes[scopes.length - 1];
+                scope.names.set(name, kind);
+                if (needle) scope.needles.set(name, needle);
+                else scope.needles.delete(name);
+                return;
+            }
             const nextKind = replace ? kind : mergeKind(scopes[bindScope].names.get(name), kind);
             scopes[bindScope].names.set(name, nextKind);
             if (needle) scopes[bindScope].needles.set(name, needle);
@@ -264,6 +273,9 @@ export default {
         }
         function isMessage(node) {
             return inferStringKind(node, lookupKind) === YES;
+        }
+        function assignmentInIfBranch(context, node) {
+            return context.sourceCode.getAncestors(node).some((anc) => anc.type === "IfStatement");
         }
         function reportIf401(node, receiver, argNode) {
             const found = resolveNeedle(argNode, lookupNeedle);
@@ -316,14 +328,17 @@ export default {
                 if (node.left.type !== "Identifier") return;
                 const name = node.left.name;
                 if (node.operator === "=") {
-                    write(
-                        name,
-                        inferStringKind(node.right, lookupKind),
-                        resolveNeedle(node.right, lookupNeedle),
-                        context,
-                        node,
-                        true,
-                    );
+                    let needle = resolveNeedle(node.right, lookupNeedle);
+                    const prevNeedle = lookupNeedle(name);
+                    if (
+                        assignmentInIfBranch(context, node) &&
+                        prevNeedle &&
+                        mentions401(prevNeedle.text) &&
+                        (!needle || !mentions401(needle.text))
+                    ) {
+                        needle = prevNeedle;
+                    }
+                    write(name, inferStringKind(node.right, lookupKind), needle, context, node, true);
                 } else if (node.operator.endsWith("=")) {
                     const prev = lookupKind(name) ?? NO;
                     const kind = prev === YES ? YES : inferStringKind(node.right, lookupKind);

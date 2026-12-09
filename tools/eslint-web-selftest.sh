@@ -253,11 +253,12 @@ fi
 echo "PASS: ESLint rejects a 401 search on err.toString()"
 
 if ! printf '%s\n' \
-    'const OUTER_NEEDLE = 401;' \
-    'function search(needle) {' \
-    '  return String(needle).includes(needle);' \
+    'const needle = 401;' \
+    'function search(err, needle) {' \
+    '  void needle;' \
+    '  return err.message.includes(needle);' \
     '}' \
-    'void OUTER_NEEDLE; void search;' \
+    'void needle; void search;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-needle-param.js
 then
     echo "FAIL: ESLint rejected a parameter needle unrelated to 401" >&2
@@ -312,5 +313,50 @@ then
     exit 1
 fi
 echo "PASS: ESLint keeps sync status lookups with deferred window or catch callbacks"
+
+deferred_then_status=0
+deferred_then_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  let message = "";' \
+    '  return Promise.resolve().then(() => { message = String(err.message); return message.includes(401); });' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-then-message.js 2>&1)" || deferred_then_status=$?
+if [ "$deferred_then_status" -ne 1 ] || ! printf '%s\n' "$deferred_then_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search inside a deferred then callback (exit ${deferred_then_status})" >&2
+    printf '%s\n' "$deferred_then_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search inside a deferred then callback"
+
+conditional_needle_status=0
+conditional_needle_out="$(printf '%s\n' \
+    'function isUnauthenticated(err, useOtherCode) {' \
+    '  let needle = 401;' \
+    '  if (useOtherCode) needle = 404;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-conditional-needle.js 2>&1)" || conditional_needle_status=$?
+if [ "$conditional_needle_status" -ne 1 ] || ! printf '%s\n' "$conditional_needle_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject includes(needle) when one branch still holds 401 (exit ${conditional_needle_status})" >&2
+    printf '%s\n' "$conditional_needle_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects message search with a conditionally updated 401 needle"
+
+nullish_message_status=0
+nullish_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return (err?.message ?? err?.responseText)?.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-nullish-message.js 2>&1)" || nullish_message_status=$?
+if [ "$nullish_message_status" -ne 1 ] || ! printf '%s\n' "$nullish_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject nullish-coalesced message search (exit ${nullish_message_status})" >&2
+    printf '%s\n' "$nullish_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects nullish-coalesced message text searches"
 
 echo "ESLint web self-test: PASS"
