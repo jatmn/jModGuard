@@ -321,6 +321,7 @@ classify() {
       add fmt
       add dylint
       add_core
+      add boundaries
       return
       ;;
     scripts/pullfrog-command-check.mjs|scripts/pullfrog-command-check.test.mjs|.github/workflows/*|.github/dependabot.yml)
@@ -368,7 +369,7 @@ classify() {
         api) add fmt; add dylint; add_api; add boundaries; add_integration ;;
         bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
         runtime) add fmt; add dylint; add_runtime; add boundaries; runtime_consumers ;;
-        updater) add fmt; add dylint; add_updater; updater_consumers ;;
+        updater) add fmt; add dylint; add_updater; add boundaries; updater_consumers ;;
         integration-tests) add fmt; add dylint; add_integration; add boundaries ;;
         *) all_groups "unclassified path: $path" ;;
       esac

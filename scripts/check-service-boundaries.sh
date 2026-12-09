@@ -20,25 +20,29 @@ argument_budget_hits() {
       bad = 1
     }
     function finish_allow() {
-      if (body ~ /clippy::too_many_arguments([^[:alnum:]_]|$)/) report()
+      normalized = body
+      gsub(/[[:space:]]+/, "", normalized)
+      if (normalized ~ /clippy::too_many_arguments([^[:alnum:]_]|$)/) report()
       capturing = 0
       body = ""
     }
     function end_word() {
-      if (word == "allow") after_allow = 1
+      if (word == "allow") want_allow_paren = 1
       word = ""
     }
     function feed(c) {
-      if (after_allow) {
+      if (want_allow_paren && !capturing) {
         if (c ~ /[[:space:]]/) return
-        after_allow = 0
         if (c == "(") {
+          want_allow_paren = 0
           capturing = 1
           depth = 1
           body = ""
           start_line = FNR
           return
         }
+        if (c ~ /[[:alnum:]_]/) want_allow_paren = 0
+        return
       }
       if (capturing) {
         if (c == "(") { depth++; return }
@@ -52,8 +56,8 @@ argument_budget_hits() {
       }
       if (c ~ /[[:alnum:]_]/) { word = word c; return }
       end_word()
-      if (after_allow && c == "(") {
-        after_allow = 0
+      if (want_allow_paren && c == "(") {
+        want_allow_paren = 0
         capturing = 1
         depth = 1
         body = ""
@@ -99,7 +103,7 @@ argument_budget_hits() {
     }
     FNR == 1 {
       block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0
-      capturing = 0; after_allow = 0; depth = 0; body = ""; word = ""
+      capturing = 0; want_allow_paren = 0; depth = 0; body = ""; word = ""
     }
     {
       line = $0
@@ -180,11 +184,15 @@ fn after_raw() {}
 /* outer /* #[allow(clippy::too_many_arguments)] */ still a comment */
 #[allow(clippy::too_many_arguments)]
 fn after_nested_comment() {}
+#[allow /* mid */ (clippy::too_many_arguments)]
+fn comment_before_paren() {}
+#[allow(clippy :: too_many_arguments)]
+fn spaced_colons() {}
 EOF
 argument_past="$(argument_budget_hits "$argument_fixture" || true)"
 rm -f "$argument_fixture"
 argument_lines="$(printf '%s\n' "$argument_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33" ]; then
+if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33,35,37" ]; then
   printf '%s\n' "$argument_past" >&2
   fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, a split attribute, and an allow after a character quote (lines: ${argument_lines:-none})"
 fi
@@ -200,10 +208,16 @@ done < <(git ls-files '*.rs')
 if [ "${#argument_tree[@]}" -eq 0 ]; then
   fail 'argument budget found no Rust sources'
 fi
-argument_now="$(argument_budget_hits "${argument_tree[@]}" || true)"
+set +e
+argument_now="$(argument_budget_hits "${argument_tree[@]}" 2>&1)"
+argument_scan_status=$?
+set -e
 if [ -n "$argument_now" ]; then
   printf '%s\n' "$argument_now" >&2
   fail 'argument budget failed'
+fi
+if [ "$argument_scan_status" -ne 0 ]; then
+  fail 'argument budget scanner failed'
 fi
 echo 'Argument-count suppressions use #[expect(clippy::too_many_arguments)]'
 
