@@ -488,9 +488,9 @@ export function ruleSummaryText(trigger, outcome, enabled, dryRun) {
 /** @param {RuleRecord} record */
 export function formatRuleSummaryFor(record) {
   const rule = record.effective || {};
-  /** @type {Record<string, RuleTriggerSpec>} */
-  const triggers = RULE_TRIGGERS;
-  const trigger = Object.hasOwn(triggers, record.rule_id) ? triggers[record.rule_id] : undefined;
+  const trigger = Object.hasOwn(RULE_TRIGGERS, record.rule_id)
+    ? RULE_TRIGGERS[/** @type {keyof typeof RULE_TRIGGERS} */ (record.rule_id)]
+    : undefined;
   if (trigger) {
     /** @type {Record<string, string>} */
     const shown = {};

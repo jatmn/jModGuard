@@ -952,16 +952,25 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
   assert.match(summarizeRuleActions(sample_rule), /Strike 3: timeout \(10m, Repeated mention spam\)/);
   assert.match(summarizeRuleExemptions(sample_rule), /skip moderators/);
 
-  // Every Rust PlanStep variant renders a known phrase and projects cleanly via planStepFor.
+  // Every Rust PlanStep variant renders its exact phrase and preserves all fields via planStepFor.
   const names = { roles: [{ id: "9007199254740993", name: "Moderators" }] };
+  /** @type {Record<import("../frontend/api-types.d.ts").PlanStepType, string>} */
+  const expectedPlanStepPhrases = {
+    reply: "replies “Done {target}”",
+    dm: "DMs “Heads up {target}”",
+    log: "logs Plan executed",
+    add_role: "gives @Moderators",
+    remove_role: "removes @Moderators",
+    timeout: "times out the target for 15 min",
+    kick: "kicks the target",
+    ban: "bans the target (deleting 1 day of messages)",
+    delete_command_message: "deletes the command message",
+    react: "reacts ok",
+    wait: "waits 5s",
+  };
   for (const step of sample_plan_steps) {
-    const phrase = planStepPhrase(step, names);
-    assert.ok(
-      !phrase.startsWith("runs "),
-      `planStepPhrase must handle Rust PlanStep "${step.type}" explicitly (got "${phrase}")`,
-    );
-    const projected = planStepFor(step.type, step);
-    assert.equal(projected.type, step.type);
+    assert.equal(planStepPhrase(step, names), expectedPlanStepPhrases[step.type]);
+    assert.deepEqual(planStepFor(step.type, step), step);
   }
 
   // Live Rust CommandDef wire payloads (including omitted grant_roles / builtin_override) work directly.
