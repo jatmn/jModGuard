@@ -1,0 +1,46 @@
+# Crate-local Clippy configuration for `jmodguard-api`.
+# Note: crate-local `clippy.toml` overrides root `clippy.toml`, so test unwrap/expect
+# settings must be declared here too.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Type-resolved API service boundaries:
+# - Bot enrollment lifecycle and action-worker operations belong to `jmodguard-bot`.
+# - Moderation and configuration reads in `jmodguard-api` must retain the captured
+#   guild membership rather than calling unscoped `guild_id` queries.
+disallowed-methods = [
+    # Bot enrollment lifecycle
+    { path = "jmodguard::db::enrollments::enroll_guild", reason = "guild enrollment lifecycle is owned by jmodguard-bot" },
+    { path = "jmodguard::db::enrollments::retire_guild_enrollment", reason = "guild enrollment lifecycle is owned by jmodguard-bot" },
+
+    # Bot action queue and worker operations (API must use enrolled/captured admission paths)
+    { path = "jmodguard::db::bot_actions::enqueue_bot_action", reason = "API must use enrolled bot-action admission rather than unscoped queue writes" },
+    { path = "jmodguard::db::bot_actions::bot_action", reason = "API must use enrolled bot-action reads" },
+    { path = "jmodguard::db::bot_actions::recent_bot_actions", reason = "API must use enrolled bot-action reads" },
+    { path = "jmodguard::db::bot_actions::cancel_bot_action", reason = "API must use enrolled bot-action cancellation" },
+    { path = "jmodguard::db::bot_actions::bot_work_due", reason = "bot action worker polling is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::claim_bot_action", reason = "bot action claiming is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::claim_advised_bot_action", reason = "bot action claiming is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::begin_bot_action", reason = "bot action execution is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::finish_bot_action", reason = "bot action execution is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::finish_dispatched_bot_action", reason = "bot action execution is owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::bot_action_can_dispatch", reason = "bot action dispatch checks are owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::bot_action_dispatch", reason = "bot action dispatch checks are owned by jmodguard-bot" },
+    { path = "jmodguard::db::bot_actions::prune_bot_action_history", reason = "bot action history pruning is owned by jmodguard-bot" },
+
+    # Unscoped moderation reads
+    { path = "jmodguard::db::moderation::query_events", reason = "API moderation reads must retain captured membership" },
+    { path = "jmodguard::db::moderation::list_bans", reason = "API moderation reads must retain captured membership" },
+    { path = "jmodguard::db::moderation::guild_stats", reason = "API moderation reads must retain captured membership" },
+
+    # Unscoped configuration reads
+    { path = "jmodguard::db::configuration::get_rule", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::list_rules", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::list_badwords", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::list_commands", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::get_command_row", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::list_templates", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::get_template_row", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::list_log_channels", reason = "API configuration reads must retain captured membership" },
+    { path = "jmodguard::db::configuration::load_web_config_snapshot", reason = "API configuration reads must retain captured membership" },
+]

@@ -1,0 +1,26 @@
+# Crate-local Clippy configuration for `jmodguard-bot`.
+# Note: crate-local `clippy.toml` overrides root `clippy.toml`, so test unwrap/expect
+# settings must be declared here too.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Type-resolved bot service boundaries:
+# Captured configuration scopes and enrolled configuration mutations belong to
+# the DB/API boundary (`jmodguard-api`), not `jmodguard-bot`.
+disallowed-types = [
+    { path = "jmodguard::db::enrollments::ConfigurationScope", reason = "captured configuration scopes are confined to the DB/API boundary" },
+    { path = "jmodguard::db::enrollments::ConfigurationWriteScope", reason = "captured configuration write scopes are confined to the DB/API boundary" },
+]
+
+disallowed-methods = [
+    { path = "jmodguard::db::settings::patch_enrolled_settings", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::copy_enrolled_guild_config", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::upsert_enrolled_rule", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::delete_enrolled_rule", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::upsert_enrolled_command", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::delete_enrolled_command", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::upsert_enrolled_template", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::delete_enrolled_template", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::add_enrolled_badword", reason = "captured configuration mutations are confined to the DB/API boundary" },
+    { path = "jmodguard::db::configuration::delete_enrolled_badword", reason = "captured configuration mutations are confined to the DB/API boundary" },
+]

@@ -1,30 +1,30 @@
 //! WebUI: Discord OAuth2 login, session handling, and the REST API.
 
-pub mod access_roles;
-pub mod api;
-pub mod backups;
+pub(crate) mod access_roles;
+pub(crate) mod api;
+pub(crate) mod backups;
 pub mod bunny_costs;
-pub mod cases;
-pub mod deletions;
+pub(crate) mod cases;
+pub(crate) mod deletions;
 mod directory;
 mod discord_retry;
 mod display_cache;
 mod legal;
-pub mod list_controls;
-pub mod members;
-pub mod oauth;
-pub mod platform;
-pub mod preview;
+pub(crate) mod list_controls;
+pub(crate) mod members;
+pub(crate) mod oauth;
+pub(crate) mod platform;
+pub(crate) mod preview;
 pub mod recovery;
 pub mod resources;
 mod save;
 mod server_admins;
-pub mod server_names;
+pub(crate) mod server_names;
 pub mod state;
 mod system_admins;
 mod system_log_channels;
 pub mod updates;
-pub mod usage;
+pub(crate) mod usage;
 
 use axum::extract::Query;
 use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE, VARY};
@@ -4804,4 +4804,8 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "enrollment_tests simulates bot-side enrollment, queue worker, and direct DB verification"
+)]
 mod enrollment_tests;
