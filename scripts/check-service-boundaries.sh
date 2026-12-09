@@ -411,37 +411,41 @@ echo 'Bot/API runtime state boundaries pass'
 # `jmodguard-api` and `jmodguard-bot` (including aliased imports and re-exports).
 # Verify the configs exist, preserve test unwrap/expect settings (since crate-local
 # clippy.toml overrides the workspace clippy.toml), and declare every required path.
-parse_clippy_toml() {
-  awk '
-    function strip_toml_comment(line,    i, n, c, in_dq, in_sq, out) {
-      n = length(line)
-      in_dq = 0
-      in_sq = 0
-      out = ""
-      for (i = 1; i <= n; i++) {
-        c = substr(line, i, 1)
-        if (in_dq) {
-          out = out c
-          if (c == "\\" && i < n) {
-            i++
-            out = out substr(line, i, 1)
-          } else if (c == "\"") {
-            in_dq = 0
-          }
-          continue
-        }
-        if (in_sq) {
-          out = out c
-          if (c == sprintf("%c", 39)) in_sq = 0
-          continue
-        }
-        if (c == "#") break
-        if (c == "\"") in_dq = 1
-        else if (c == sprintf("%c", 39)) in_sq = 1
+TOML_STRIP_COMMENT_AWK="$(cat <<'AWK'
+  function strip_toml_comment(line,    i, n, c, in_dq, in_sq, out) {
+    n = length(line)
+    in_dq = 0
+    in_sq = 0
+    out = ""
+    for (i = 1; i <= n; i++) {
+      c = substr(line, i, 1)
+      if (in_dq) {
         out = out c
+        if (c == "\\" && i < n) {
+          i++
+          out = out substr(line, i, 1)
+        } else if (c == "\"") {
+          in_dq = 0
+        }
+        continue
       }
-      return out
+      if (in_sq) {
+        out = out c
+        if (c == sprintf("%c", 39)) in_sq = 0
+        continue
+      }
+      if (c == "#") break
+      if (c == "\"") in_dq = 1
+      else if (c == sprintf("%c", 39)) in_sq = 1
+      out = out c
     }
+    return out
+  }
+AWK
+)"
+
+parse_clippy_toml() {
+  awk "$TOML_STRIP_COMMENT_AWK"'
     function update_brackets(s,    i, n, c, in_dq, in_sq) {
       n = length(s)
       in_dq = 0
@@ -594,8 +598,9 @@ require_clippy_entries crates/bot/clippy.toml \
   'disallowed-methods:jmodguard::db::configuration::delete_enrolled_badword'
 
 # Ensure service crates do not bypass `crates/{api,bot}/clippy.toml` with
-# `#[expect(clippy::disallowed_methods|disallowed_types|style|all)]` (other than
-# the single `#[cfg(test)] mod enrollment_tests;` module in `crates/api/src/web/mod.rs`).
+# `#[expect(clippy::disallowed_methods|disallowed_types|all|default|style|restriction)]`
+# (other than the single `#[cfg(test)] mod enrollment_tests;` module in
+# `crates/api/src/web/mod.rs`).
 disallowed_suppression_hits() {
   awk "$RUST_STRIP_CODE_AWK"'
     FNR == 1 { block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
@@ -607,7 +612,7 @@ disallowed_suppression_hits() {
       if (code ~ /(^|[^[:alnum:]_])(r#)?disallowed_types([^[:alnum:]_]|$)/) {
         printf "%s:%d:disallowed_types\n", FILENAME, FNR
       }
-      if (code ~ /(^|[^[:alnum:]_])(r#)?clippy[[:space:]]*::[[:space:]]*(r#)?(all|style)([^[:alnum:]_]|$)/) {
+      if (code ~ /(^|[^[:alnum:]_])(r#)?clippy[[:space:]]*::[[:space:]]*(r#)?(all|default|style|restriction)([^[:alnum:]_]|$)/) {
         printf "%s:%d:clippy_group\n", FILENAME, FNR
       }
     }
@@ -624,14 +629,18 @@ fn bypass_methods() {}
 fn bypass_types() {}
 #[expect(clippy::all)]
 fn bypass_all() {}
+#[expect(clippy::default)]
+fn bypass_default() {}
 #[expect(clippy::style)]
 fn bypass_style() {}
+#[expect(clippy::restriction)]
+fn bypass_restriction() {}
 #[expect(clippy::disallowed_methods, clippy::all)]
 fn bypass_both() {}
 EOF
 suppression_past="$(disallowed_suppression_hits "$suppression_fixture" | awk -F: '{ print $2 ":" $3 }' | paste -sd, -)"
 rm -f "$suppression_fixture"
-if [[ "$suppression_past" != "3:disallowed_methods,5:disallowed_types,7:clippy_group,9:clippy_group,11:disallowed_methods,11:clippy_group" ]]; then
+if [[ "$suppression_past" != "3:disallowed_methods,5:disallowed_types,7:clippy_group,9:clippy_group,11:clippy_group,13:clippy_group,15:disallowed_methods,15:clippy_group" ]]; then
   fail "disallowed-lint suppression scanner self-test failed (hits: ${suppression_past:-none})"
 fi
 
@@ -691,6 +700,139 @@ done <<<"$suppression_hits"
 if [[ "$allowed_enrollment_hits" -gt 1 ]]; then
   fail "Expected at most one enrollment_tests disallowed_methods suppression in crates/api/src/web/mod.rs (found $allowed_enrollment_hits)"
 fi
+
+# Verify Cargo manifests cannot weaken the boundary lints or `allow_attributes`:
+# - `Cargo.toml` must keep `[workspace.lints.clippy]` enforcing `allow_attributes`
+#   and must not set boundary lints or covering lint groups to `"allow"`.
+# - `crates/api/Cargo.toml` and `crates/bot/Cargo.toml` must inherit `[lints] workspace = true`
+#   without crate-local `[lints.clippy]` overrides.
+check_workspace_lint_manifest() {
+  awk "$TOML_STRIP_COMMENT_AWK"'
+    BEGIN {
+      guarded = "^(disallowed_methods|disallowed-methods|disallowed_types|disallowed-types|all|default|style|restriction)$"
+      allow_attr = "^(allow_attributes|allow-attributes)$"
+    }
+    {
+      line = strip_toml_comment($0)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line ~ /^\[/) {
+        section = line
+        sub_lint = ""
+        if (section ~ /^\[workspace\.lints\.clippy\.[^]]+\]$/) {
+          sub_lint = section
+          sub(/^\[workspace\.lints\.clippy\./, "", sub_lint)
+          sub(/\]$/, "", sub_lint)
+        }
+        next
+      }
+      if (sub_lint != "" && line ~ /^level[[:space:]]*=/) {
+        if (sub_lint ~ allow_attr) {
+          if (line ~ /=[[:space:]]*"(warn|deny|forbid)"/) has_allow_attr = 1
+          else bad = "allow_attributes must be warn/deny/forbid"
+        } else if (sub_lint ~ guarded && line ~ /=[[:space:]]*"allow"/) {
+          bad = "forbidden allow level in " section
+        }
+        next
+      }
+      if (section == "[workspace.lints]" || section == "[workspace.lints.clippy]") {
+        key = line
+        sub(/[[:space:]]*=.*$/, "", key)
+        if (section == "[workspace.lints]") {
+          if (key !~ /^clippy\./) next
+          sub(/^clippy\./, "", key)
+        }
+        lint_name = key
+        sub(/\.level$/, "", lint_name)
+        if (lint_name ~ allow_attr) {
+          if (line ~ /=[[:space:]]*"(warn|deny|forbid)"/ || line ~ /level[[:space:]]*=[[:space:]]*"(warn|deny|forbid)"/) {
+            has_allow_attr = 1
+          } else {
+            bad = "allow_attributes must be warn/deny/forbid"
+          }
+        }
+        if (lint_name ~ guarded) {
+          if (line ~ /=[[:space:]]*"allow"/ || line ~ /level[[:space:]]*=[[:space:]]*"allow"/) {
+            bad = "forbidden allow level in " section ": " line
+          }
+        }
+      }
+    }
+    END {
+      if (bad != "") { print bad; exit 1 }
+      if (!has_allow_attr) { print "missing allow_attributes in [workspace.lints.clippy]"; exit 1 }
+    }
+  ' "$1"
+}
+
+check_crate_lint_inheritance() {
+  awk "$TOML_STRIP_COMMENT_AWK"'
+    {
+      line = strip_toml_comment($0)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line ~ /^\[/) {
+        section = line
+        if (section ~ /^\[lints\./) {
+          bad = "crate-local lint override section not allowed: " section
+        }
+        next
+      }
+      if (section == "[lints]") {
+        if (line ~ /^workspace[[:space:]]*=[[:space:]]*true$/) has_workspace = 1
+        else bad = "unexpected [lints] entry: " line
+      } else if (section == "" && line ~ /^lints\./) {
+        if (line ~ /^lints\.workspace[[:space:]]*=[[:space:]]*true$/) has_workspace = 1
+        else bad = "unexpected top-level lints entry: " line
+      }
+    }
+    END {
+      if (bad != "") { print bad; exit 1 }
+      if (!has_workspace) { print "missing [lints] workspace = true"; exit 1 }
+    }
+  ' "$1"
+}
+
+manifest_fixture="$(mktemp)"
+cat >"$manifest_fixture" <<'EOF'
+[workspace.lints.clippy]
+allow_attributes = "warn"
+disallowed_methods = { level = "allow", priority = 1 }
+EOF
+if check_workspace_lint_manifest "$manifest_fixture" >/dev/null 2>&1; then
+  rm -f "$manifest_fixture"
+  fail 'workspace lint manifest guard self-test failed to reject disallowed_methods = allow'
+fi
+cat >"$manifest_fixture" <<'EOF'
+[workspace.lints.clippy]
+allow_attributes = "warn"
+[workspace.lints.clippy.disallowed_types]
+level = "allow"
+EOF
+if check_workspace_lint_manifest "$manifest_fixture" >/dev/null 2>&1; then
+  rm -f "$manifest_fixture"
+  fail 'workspace lint manifest guard self-test failed to reject subtable disallowed_types = allow'
+fi
+cat >"$manifest_fixture" <<'EOF'
+[lints]
+workspace = true
+[lints.clippy]
+disallowed_methods = "allow"
+EOF
+if check_crate_lint_inheritance "$manifest_fixture" >/dev/null 2>&1; then
+  rm -f "$manifest_fixture"
+  fail 'crate lint inheritance guard self-test failed to reject [lints.clippy]'
+fi
+rm -f "$manifest_fixture"
+
+if ! manifest_err="$(check_workspace_lint_manifest "$root/Cargo.toml")"; then
+  fail "Cargo.toml: $manifest_err"
+fi
+for crate_manifest in crates/api/Cargo.toml crates/bot/Cargo.toml; do
+  if ! manifest_err="$(check_crate_lint_inheritance "$root/$crate_manifest")"; then
+    fail "$crate_manifest: $manifest_err"
+  fi
+done
 echo 'API and bot Clippy DB service-boundary configs pass'
 
 scoped_config='\<(ConfigurationScope|ConfigurationWriteScope|patch_enrolled_settings|copy_enrolled_guild_config|(upsert|delete)_enrolled_(rule|command|template)|(add|delete)_enrolled_badword)\>'
