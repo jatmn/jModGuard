@@ -54,7 +54,7 @@ async fn snapshot_accounting_tracks_edits_consumption_expiry_and_eviction() {
         )
         .await
         .unwrap();
-    let (count, logical, sum): (i64, i64, i64) = store.db.with_conn_sync(|conn| {
+    let (count, logical, sum): (i64, i64, i64) = store.test_db().with_conn_sync(|conn| {
         let tx = conn.transaction_primary_write()?;
         let health = tx.query_row("SELECT snapshot_count,snapshot_logical_bytes FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get::<i64>(0)?, r.get::<i64>(1)?)))?;
         let sum = tx.query_row("SELECT COALESCE(SUM(encoded_bytes),0) FROM guild_message_snapshots", (), |r| Ok(r.get::<i64>(0)?))?;
@@ -79,7 +79,7 @@ async fn snapshot_accounting_tracks_edits_consumption_expiry_and_eviction() {
     );
     // Make the fixture's index order disagree with oldest-first eviction.
     store
-        .db
+        .test_db()
         .with_conn_sync(|conn| {
             conn.execute_batch_bounded(
                 "DROP INDEX guild_snapshot_expiry;
@@ -110,7 +110,7 @@ async fn snapshot_accounting_tracks_edits_consumption_expiry_and_eviction() {
         store.expire_snapshots(100, at(86_400_001)).await.unwrap(),
         1
     );
-    let counters: (i64, i64, i64, i64, i64) = store.db.with_conn_sync(|conn| {
+    let counters: (i64, i64, i64, i64, i64) = store.test_db().with_conn_sync(|conn| {
         let tx = conn.transaction_primary_write()?;
         let row = tx.query_row("SELECT snapshot_count,snapshot_logical_bytes,estimated_snapshot_bytes,expired_count,evicted_count FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         tx.finish_read()?;
@@ -128,7 +128,7 @@ async fn snapshot_accounting_tracks_edits_consumption_expiry_and_eviction() {
         })
         .await
         .unwrap();
-    let reset: (i64, i64, Option<i64>) = store.db.with_conn_sync(|conn| conn.query_row("SELECT expired_count,evicted_count,counters_reset_at_ms FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))).unwrap();
+    let reset: (i64, i64, Option<i64>) = store.test_db().with_conn_sync(|conn| conn.query_row("SELECT expired_count,evicted_count,counters_reset_at_ms FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))).unwrap();
     assert_eq!(reset, (0, 0, Some(at(500))));
 }
 
@@ -387,7 +387,7 @@ async fn retained_lookup_and_stale_delete_clock_cannot_report_expired_snapshot()
     let expires = created + 86_400_000;
     let guild = scope.guild_id();
     let enrollment = scope.enrollment.id.clone();
-    store.db.with_conn(move |conn| {
+    store.test_db().with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
         tx.ensure_mutation_receipt()?;
         tx.execute_bounded(
@@ -475,7 +475,7 @@ async fn same_size_edit_near_budget_does_not_recharge_row_reserve() {
         SnapshotOutcome::Stored
     );
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -510,7 +510,7 @@ async fn consumed_snapshot_invalidates_physical_sample() {
         SnapshotOutcome::Stored
     );
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -531,7 +531,7 @@ async fn consumed_snapshot_invalidates_physical_sample() {
             .is_some()
     );
     let sampled_at: Option<i64> = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT physical_sample_at_ms FROM guild_snapshot_health WHERE singleton=1",
@@ -554,7 +554,7 @@ async fn conservative_debt_cannot_exceed_fresh_whole_file_bound() {
             .unwrap(),
         SnapshotOutcome::Stored
     );
-    store.db.with_conn(|conn| {
+    store.test_db().with_conn(|conn| {
         let mut tx = conn.transaction_primary_write()?;
         tx.ensure_mutation_receipt()?;
         tx.execute_bounded(
@@ -821,7 +821,7 @@ async fn closed_scope_erasure_deletes_snapshots_in_batches() {
     store.close_membership(scope.clone()).await.unwrap();
     assert!(!store.erase_closed_scope(scope.clone()).await.unwrap());
     let left: i64 = store
-        .db
+        .test_db()
         .with_conn_sync(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_message_snapshots WHERE guild_id=10",
@@ -901,7 +901,7 @@ async fn unchanged_snapshot_maintenance_skips_writer_until_heartbeat() {
         })
         .await
         .unwrap();
-    let (lost, observed): (i64, Option<i64>) = store.db.with_conn_sync(|conn| conn.query_row(
+    let (lost, observed): (i64, Option<i64>) = store.test_db().with_conn_sync(|conn| conn.query_row(
         "SELECT lost_count,last_observed_at_ms FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get(0)?,r.get(1)?))
     )).unwrap();
     assert_eq!(lost, 2);
@@ -995,7 +995,7 @@ async fn capture_batch_preserves_duplicates_partial_inputs_and_scope() {
 async fn capture_batch_pressure_split_makes_no_partial_writes() {
     let (_fixture, _registration, store, scope) = ready().await;
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -1071,17 +1071,17 @@ async fn remote_capture_fixture(
         Default::default(),
     )
     .await;
-    let remote = GuildDataStore {
-        db: fixture.db_with_operation_timeout(Duration::from_secs(5)),
-        expected: local.expected.clone(),
-        core: None,
-    };
+    let remote = GuildDataStore::from_parts_for_test(
+        fixture.db_with_operation_timeout(Duration::from_secs(5)),
+        local.expected.clone(),
+        None,
+    );
     (fixture, remote)
 }
 
 async fn capture_receipt_count(local: &GuildDataStore) -> i64 {
     local
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |row| {
                 Ok(row.get(0)?)
@@ -1099,7 +1099,7 @@ async fn remote_capture_promotes_before_growth_and_reclaim_receipts() {
 
     let slow_write = || {
         fixture.delay_client_requests(
-            &remote.db,
+            remote.test_db(),
             vec![
                 (SNAPSHOT_MEMBERSHIP_READ, Duration::from_millis(3700)),
                 (RECEIPT_INSERT, Duration::from_millis(600)),
@@ -1116,7 +1116,7 @@ async fn remote_capture_promotes_before_growth_and_reclaim_receipts() {
     );
     fixture.assert_client_delays_used();
     assert_eq!(capture_receipt_count(&local).await, 1);
-    let sample = local.db.with_conn(|conn| {
+    let sample = local.test_db().with_conn(|conn| {
         conn.query_row(
             "SELECT physical_sample_at_ms, snapshot_count FROM guild_snapshot_health WHERE singleton=1",
             (),
@@ -1126,7 +1126,7 @@ async fn remote_capture_promotes_before_growth_and_reclaim_receipts() {
     assert_eq!(sample, (Some(input.observed_at_ms), 1));
 
     fixture.delay_client_requests(
-        &remote.db,
+        remote.test_db(),
         vec![(SNAPSHOT_MEMBERSHIP_READ, Duration::from_millis(3700))],
     );
     fixture.take_data_statements();
@@ -1243,7 +1243,7 @@ async fn remote_capture_reconciles_lost_commit_without_replay() {
         fixture.drop_next_commit_response();
         if fail_reconciliation {
             fixture.delay_client_requests(
-                &remote.db,
+                remote.test_db(),
                 vec![("SELECT 1 FROM MUTATION_RECEIPTS", Duration::from_secs(6))],
             );
         }
@@ -1282,7 +1282,7 @@ async fn remote_capture_expired_before_commit_rolls_back_without_reconciliation(
     let (f, _, local, scope) = ready().await;
     let (fixture, remote) = remote_capture_fixture(&f, &local).await;
     let clock = fixture.delay_client_requests(
-        &remote.db,
+        remote.test_db(),
         vec![("SELECT 1 FROM MUTATION_RECEIPTS", Duration::from_secs(6))],
     );
     // Expire at timer setup, after the final capacity check has returned.
@@ -1345,11 +1345,11 @@ async fn remote_capture_keeps_the_pooled_write_deadline_through_commit_and_retry
             .unwrap()
             .unwrap();
         assert_eq!(
-            remote.db.runtime.operation_limit(),
+            remote.test_db().runtime.operation_limit(),
             Some(Duration::from_secs(75))
         );
         assert_eq!(
-            remote.db.connections.runtime.operation_limit(),
+            remote.test_db().connections.runtime.operation_limit(),
             Some(Duration::from_secs(5))
         );
         let startup_reads = fixture.read_begins();
@@ -1370,7 +1370,7 @@ async fn remote_capture_keeps_the_pooled_write_deadline_through_commit_and_retry
             "UPDATE MUTATION_RECEIPTS"
         };
         fixture.delay_client_requests(
-            &remote.db,
+            remote.test_db(),
             vec![
                 (SNAPSHOT_MEMBERSHIP_READ, Duration::from_millis(3700)),
                 (delayed_request, Duration::from_secs(2)),
@@ -1416,15 +1416,15 @@ async fn remote_capture_permit_wait_uses_the_captured_write_deadline() {
     .await;
     for millis in [2, 100, 251] {
         let write_limit = Duration::from_millis(millis);
-        let remote = GuildDataStore {
-            db: fixture.db_with_operation_timeout(write_limit),
-            expected: local.expected.clone(),
-            core: None,
-        };
+        let remote = GuildDataStore::from_parts_for_test(
+            fixture.db_with_operation_timeout(write_limit),
+            local.expected.clone(),
+            None,
+        );
         let capture =
             remote.observe_snapshot(scope.clone(), observation(41, Some("queued"), None, 1));
         fixture
-            .assert_checkout_deadline(&remote.db, write_limit, capture)
+            .assert_checkout_deadline(remote.test_db(), write_limit, capture)
             .await;
     }
 }

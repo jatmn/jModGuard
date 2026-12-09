@@ -24,7 +24,7 @@ fn channel(id: &str, name: &str, kind: &str, position: i64) -> ServerChannelName
 
 async fn receipts(store: &GuildDataStore) -> i64 {
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |r| {
                 Ok(r.get(0)?)
@@ -190,7 +190,7 @@ async fn onboarding_observations_keep_legacy_names_and_reject_older_updates() {
         channels: Vec<ServerChannelName>,
     }
     let encoded: String = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT names FROM guild_server_names WHERE guild_id=10",
@@ -205,7 +205,7 @@ async fn onboarding_observations_keep_legacy_names_and_reject_older_updates() {
     assert!(old.channels.is_empty());
 
     let current: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |row| Ok(row.get(0)?)))
         .await
         .unwrap();
@@ -214,7 +214,7 @@ async fn onboarding_observations_keep_legacy_names_and_reject_older_updates() {
         "the refreshed snapshot uses the migrated schema"
     );
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "UPDATE guild_server_names SET names=?1,observed_at_ms=3000 WHERE guild_id=10",
@@ -291,7 +291,7 @@ async fn server_names_refuse_closed_scopes_and_erasure_removes_them() {
     );
     assert!(store.erase_closed_scope(scope.clone()).await.unwrap());
     let left: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_server_names WHERE guild_id=10",

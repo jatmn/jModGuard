@@ -898,8 +898,7 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let read_scope = scope.clone();
         let mut preview = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let scope = read_scope;
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
@@ -1241,8 +1240,7 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let read_scope = scope.clone();
         let evidence = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let scope = read_scope;
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
@@ -1352,10 +1350,10 @@ impl GuildDataStore {
     /// Remove expired requests. Returns how many were removed.
     pub async fn prune_deletion_requests(&self, scope: GuildDataScope, now_ms: i64) -> Result<u64> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let expired = "SELECT EXISTS(SELECT 1 FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND expires_at_ms<=?3)";
                 // Most sweeps find nothing; check on a snapshot before taking the writer lock.
                 let snapshot = conn.transaction_primary_snapshot()?;

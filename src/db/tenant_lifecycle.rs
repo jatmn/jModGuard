@@ -1,6 +1,7 @@
 //! Directory-side tenant lifecycle: erasure jobs and core wipe.
 use super::guild_stores::{
-    GuildPlacement, GuildWriteFenced, StoreId, clear_erased_placement_conn, refuse_fenced_write,
+    GuildPlacement, GuildWriteFenced, StoreId, UnfencedGuildTx, authorize_guild_write_mut,
+    clear_erased_placement_conn,
 };
 use super::*;
 
@@ -137,17 +138,21 @@ pub async fn finish_guild_erasure(db: &Db, job: &GuildErasureJob) -> Result<()> 
     let job = job.clone();
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        refuse_fenced_write(&tx, job.guild_id)?;
-        finish_guild_erasure_conn(&mut tx, &job)?;
+        {
+            let mut unfenced = authorize_guild_write_mut(&mut tx, job.guild_id)?;
+            finish_guild_erasure_conn(&mut unfenced, &job)?;
+        }
         tx.commit()
     })
     .await
 }
 
 fn finish_guild_erasure_conn(
-    tx: &mut crate::db_compat::Transaction,
+    unfenced: &mut UnfencedGuildTx<'_>,
     job: &GuildErasureJob,
 ) -> Result<()> {
+    anyhow::ensure!(unfenced.guild_id() == job.guild_id, GuildWriteFenced);
+    let tx = unfenced.tx_mut();
     tx.prepare_reclaim()?;
     let removed = tx.execute_reclaim(
         "DELETE FROM guild_erasure_jobs WHERE guild_id=?1 AND enrollment_id=?2
@@ -172,33 +177,37 @@ pub(crate) async fn advance_erasure_core_step(
     let job = job.clone();
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        refuse_fenced_write(&tx, job.guild_id)?;
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM guild_erasure_jobs WHERE guild_id=?1 AND enrollment_id=?2
-             AND joined_at_ns=?3 AND store_id=?4 AND placement_revision=?5)",
-            params![
-                job.guild_id,
-                job.enrollment.id.as_str(),
-                job.enrollment.joined_at_ns,
-                job.placement.store_id().as_str(),
-                job.placement.revision()
-            ],
-            |row| Ok(row.get(0)?),
-        )?;
-        anyhow::ensure!(current, GuildWriteFenced);
-        let advanced = match step {
-            ErasureCoreStep::Directory => {
-                wipe_departed_directory_guild_data_conn(&mut tx, job.guild_id)?
+        let progress = {
+            let mut unfenced = authorize_guild_write_mut(&mut tx, job.guild_id)?;
+            let current: bool = unfenced.tx().query_row(
+                "SELECT EXISTS(SELECT 1 FROM guild_erasure_jobs WHERE guild_id=?1 AND enrollment_id=?2
+                 AND joined_at_ns=?3 AND store_id=?4 AND placement_revision=?5)",
+                params![
+                    job.guild_id,
+                    job.enrollment.id.as_str(),
+                    job.enrollment.joined_at_ns,
+                    job.placement.store_id().as_str(),
+                    job.placement.revision()
+                ],
+                |row| Ok(row.get(0)?),
+            )?;
+            anyhow::ensure!(current, GuildWriteFenced);
+            let advanced = match step {
+                ErasureCoreStep::Directory => {
+                    wipe_departed_directory_guild_data_conn(&mut unfenced)?
+                }
+                ErasureCoreStep::Placement => {
+                    clear_erased_placement_conn(&mut unfenced, &job.placement)?
+                }
+            };
+            if advanced {
+                ErasureCoreProgress::Advanced
+            } else {
+                // A newer enrollment owns the directory, or the placement is already
+                // absent. Settle only this job while that proof still holds.
+                finish_guild_erasure_conn(&mut unfenced, &job)?;
+                ErasureCoreProgress::Superseded
             }
-            ErasureCoreStep::Placement => clear_erased_placement_conn(&mut tx, &job.placement)?,
-        };
-        let progress = if advanced {
-            ErasureCoreProgress::Advanced
-        } else {
-            // A newer enrollment owns the directory, or the placement is already
-            // absent. Settle only this job while that proof still holds.
-            finish_guild_erasure_conn(&mut tx, &job)?;
-            ErasureCoreProgress::Superseded
         };
         tx.commit()?;
         Ok(progress)
@@ -215,8 +224,10 @@ pub async fn wipe_departed_directory_guild_data(db: &Db, guild: i64) -> Result<b
     anyhow::ensure!(guild > 0, "invalid guild id");
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        refuse_fenced_write(&tx, guild)?;
-        let wiped = wipe_departed_directory_guild_data_conn(&mut tx, guild)?;
+        let wiped = {
+            let mut unfenced = authorize_guild_write_mut(&mut tx, guild)?;
+            wipe_departed_directory_guild_data_conn(&mut unfenced)?
+        };
         if wiped {
             tx.commit()?;
         } else {
@@ -227,10 +238,9 @@ pub async fn wipe_departed_directory_guild_data(db: &Db, guild: i64) -> Result<b
     .await
 }
 
-fn wipe_departed_directory_guild_data_conn(
-    tx: &mut crate::db_compat::Transaction,
-    guild: i64,
-) -> Result<bool> {
+fn wipe_departed_directory_guild_data_conn(unfenced: &mut UnfencedGuildTx<'_>) -> Result<bool> {
+    let guild = unfenced.guild_id();
+    let tx = unfenced.tx_mut();
     if super::enrollments::active_enrollment_conn(tx, guild)?.is_some() {
         return Ok(false);
     }

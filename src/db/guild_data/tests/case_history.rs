@@ -176,7 +176,7 @@ async fn concurrent_retry_and_conflict_preserve_sequence_without_noop_writes() {
             .await
             .is_err()
     );
-    store.db.with_conn(|c|c.execute_batch_bounded("CREATE TRIGGER reject_history_write BEFORE INSERT ON guild_case_history BEGIN SELECT RAISE(ABORT,'unexpected append'); END; CREATE TRIGGER reject_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
+    store.test_db().with_conn(|c|c.execute_batch_bounded("CREATE TRIGGER reject_history_write BEFORE INSERT ON guild_case_history BEGIN SELECT RAISE(ABORT,'unexpected append'); END; CREATE TRIGGER reject_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
     assert_eq!(
         store
             .append_case_history(a.clone(), case.clone(), id.clone(), note("same"), limits())
@@ -312,7 +312,7 @@ async fn budgets_cover_count_aggregate_bytes_and_read_size_without_eviction() {
     );
     let blank_note = serde_json::to_string(&note(" ")).unwrap();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "INSERT INTO guild_case_history (guild_id, enrollment_id, case_id, entry_id, sequence, payload)
@@ -396,7 +396,7 @@ async fn deletion_racing_append_erases_history_and_prevents_replay() {
     );
     let sql_id = case.as_str().to_owned();
     store
-        .db
+        .test_db()
         .with_conn(move |c| {
             assert_eq!(
                 c.query_row(
@@ -434,7 +434,7 @@ async fn failed_child_removal_rolls_back_parent_and_closed_cleanup_cascades() {
             .await
             .unwrap();
     }
-    store.db.with_conn(|c|c.execute_batch_bounded("CREATE TRIGGER reject_history_delete BEFORE DELETE ON guild_case_history BEGIN SELECT RAISE(ABORT,'test failed removal'); END", 64 * 1024 * 1024)).await.unwrap();
+    store.test_db().with_conn(|c|c.execute_batch_bounded("CREATE TRIGGER reject_history_delete BEFORE DELETE ON guild_case_history BEGIN SELECT RAISE(ABORT,'test failed removal'); END", 64 * 1024 * 1024)).await.unwrap();
     assert!(store.remove_case(a.clone(), case.clone()).await.is_err());
     assert!(
         store
@@ -472,7 +472,7 @@ async fn failed_child_removal_rolls_back_parent_and_closed_cleanup_cascades() {
             .is_err()
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             c.execute_batch_bounded("DROP TRIGGER reject_history_delete", 64 * 1024 * 1024)
         })
@@ -500,7 +500,7 @@ async fn failed_child_removal_rolls_back_parent_and_closed_cleanup_cascades() {
         Some(note("retained"))
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row(
@@ -571,7 +571,7 @@ async fn sql_guards_validation_and_missing_scopes_refuse_history_changes() {
         serde_json::to_value(&policy).unwrap()["actor_id"],
         i64::MAX.to_string()
     );
-    store.db.with_conn(|c|{
+    store.test_db().with_conn(|c|{
         c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF")?;
         for sql in ["UPDATE guild_case_history SET payload='{}'","DELETE FROM guild_case_history","INSERT OR REPLACE INTO guild_case_history SELECT * FROM guild_case_history","INSERT INTO guild_case_history SELECT 20,enrollment_id,case_id,entry_id,sequence,payload FROM guild_case_history"] {assert!(c.execute_batch_bounded(sql, 64 * 1024 * 1024).is_err(),"accepted {sql}");}
         Ok(())

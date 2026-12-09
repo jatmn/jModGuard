@@ -216,24 +216,23 @@ impl GuildDataStore {
     pub async fn server_names(&self, scope: GuildDataScope) -> Result<ServerNames> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let row = read_names_row(&tx, &scope)?;
-                tx.finish_read()?;
-                Ok(match row {
-                    Some((names, setup, observed_at_ms)) => {
-                        let mut names: ServerNames = serde_json::from_str(&names)?;
-                        names.observed_at_ms = Some(observed_at_ms);
-                        if let Some(setup) = setup {
-                            names.onboarding_trap = Some(serde_json::from_str(&setup)?);
-                        }
-                        names
+        self.with_read_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            verify_scope(&tx, &expected, &scope, true)?;
+            let row = read_names_row(&tx, &scope)?;
+            tx.finish_read()?;
+            Ok(match row {
+                Some((names, setup, observed_at_ms)) => {
+                    let mut names: ServerNames = serde_json::from_str(&names)?;
+                    names.observed_at_ms = Some(observed_at_ms);
+                    if let Some(setup) = setup {
+                        names.onboarding_trap = Some(serde_json::from_str(&setup)?);
                     }
-                    None => ServerNames::default(),
-                })
+                    names
+                }
+                None => ServerNames::default(),
             })
-            .await
+        })
+        .await
     }
 }

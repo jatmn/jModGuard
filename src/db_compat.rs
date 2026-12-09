@@ -441,8 +441,41 @@ impl GrowthGuard {
     }
 }
 
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_runtime_id() -> u64 {
+    NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Write-operation deadline captured from a specific [`DbRuntime`] before checkout.
+///
+/// Remote runtimes always carry a concrete deadline (`Some(Instant)`); local
+/// SQLite runtimes carry an unbounded local deadline (`None`). Private fields
+/// prevent callers from forging an uncaptured `None` or arbitrary `Instant`
+/// when calling [`crate::db::Db::with_conn_before`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CaptureWriteDeadline {
+    runtime_id: u64,
+    deadline: Option<Instant>,
+}
+
+impl CaptureWriteDeadline {
+    pub(crate) fn for_runtime(self, runtime: &DbRuntime) -> Result<Option<Instant>> {
+        anyhow::ensure!(
+            self.runtime_id == runtime.runtime_id,
+            "capture write deadline belongs to a different database"
+        );
+        anyhow::ensure!(
+            self.deadline.is_some() || !runtime.is_remote(),
+            "remote capture requires a checkout write deadline"
+        );
+        Ok(self.deadline)
+    }
+}
+
 #[derive(Clone)]
 pub struct DbRuntime {
+    runtime_id: u64,
     handle: tokio::runtime::Handle,
     _thread: Arc<RuntimeThread>,
     operation_timeout: Option<Duration>,
@@ -472,6 +505,7 @@ impl DbRuntime {
 
     pub fn for_operation_timeout(&self, operation_timeout: Option<Duration>) -> Self {
         Self {
+            runtime_id: next_runtime_id(),
             operation_timeout,
             ..self.clone()
         }
@@ -532,6 +566,7 @@ impl DbRuntime {
             probe.runtime_starts.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Self {
+            runtime_id: next_runtime_id(),
             handle,
             _thread: Arc::new(RuntimeThread {
                 shutdown: Mutex::new(Some(shutdown_tx)),
@@ -857,9 +892,13 @@ impl DbRuntime {
         self.operation_timeout
     }
 
-    pub(crate) fn capture_write_deadline(&self) -> Option<Instant> {
-        self.operation_limit()
-            .map(|limit| self.snapshot_now() + limit)
+    pub(crate) fn capture_write_deadline(&self) -> CaptureWriteDeadline {
+        CaptureWriteDeadline {
+            runtime_id: self.runtime_id,
+            deadline: self
+                .operation_limit()
+                .map(|limit| self.snapshot_now() + limit),
+        }
     }
 
     /// Time a local wait against an existing deadline without blaming the primary.
@@ -2283,11 +2322,24 @@ impl crate::db::BoundedConnection<'_> {
     #[track_caller]
     pub(crate) fn transaction_capture(&self, immediate: bool) -> Result<Transaction> {
         let (connection, write_deadline) = self.connection_and_deadline();
-        anyhow::ensure!(
-            write_deadline.is_some() || !connection.runtime.is_remote(),
-            "remote capture requires a checkout write deadline"
-        );
-        connection.transaction_capture_with_deadline(write_deadline, immediate)
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_capture_with_deadline(deadline, immediate)
+    }
+
+    /// Starts a primary snapshot with its read budget capped by the captured write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_primary_snapshot(&self) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_primary_snapshot_before(deadline)
+    }
+
+    /// Starts and prepares an immediate write under the captured write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_immediate(&self) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_immediate_before(deadline)
     }
 }
 
@@ -4340,8 +4392,13 @@ mod tests {
             )
             .unwrap();
         let writer = Connection::open(&path).unwrap();
+        let deadline = reader
+            .runtime
+            .capture_write_deadline()
+            .for_runtime(&reader.runtime)
+            .unwrap();
         let mut capture = reader
-            .transaction_capture_with_deadline(reader.runtime.capture_write_deadline(), false)
+            .transaction_capture_with_deadline(deadline, false)
             .unwrap();
         let before: i64 = capture
             .query_row("SELECT value FROM counter", (), |r| Ok(r.get(0)?))

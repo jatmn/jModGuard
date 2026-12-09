@@ -116,7 +116,7 @@ async fn separate_store_initialization_reopen_and_no_core_tables() {
         .verify_placement(placement)
         .await
         .unwrap();
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         let count: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'", (), |r| Ok(r.get(0)?))?;
         assert_eq!(
             count,
@@ -147,7 +147,7 @@ async fn writable_store_queues_for_the_writer_lock_like_the_bot_core() {
     let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
     let core = busy_timeout_ms(&f.catalog).await;
     assert_eq!(
-        busy_timeout_ms(&store.db).await,
+        busy_timeout_ms(store.test_db()).await,
         core,
         "concurrent bot writes to one guild store must wait for each other like core writes"
     );
@@ -160,7 +160,7 @@ async fn writable_store_queues_for_the_writer_lock_like_the_bot_core() {
     )
     .unwrap();
     assert!(
-        busy_timeout_ms(&reader.db).await < core,
+        busy_timeout_ms(reader.test_db()).await < core,
         "a read-only store keeps the short API wait"
     );
 }
@@ -233,8 +233,11 @@ fn assert_registration_open_counts(
     let before = probe.connection_opens();
     let runtimes = probe.runtime_starts();
     let store = GuildDataStore::open(options, reg).unwrap();
-    assert_eq!(store.db.permits.available_permits(), CAPACITY);
-    assert_eq!(store.db.connections.idle.lock().unwrap().len(), CAPACITY);
+    assert_eq!(store.test_db().permits.available_permits(), CAPACITY);
+    assert_eq!(
+        store.test_db().connections.idle.lock().unwrap().len(),
+        CAPACITY
+    );
     assert_eq!(
         probe.connection_opens() - before,
         CAPACITY as u64 + 1,
@@ -245,8 +248,8 @@ fn assert_registration_open_counts(
         1,
         "only the pool runtime"
     );
-    assert!(store.db.lease_runtime.is_none());
-    assert!(store.db.lease_connection.lock().unwrap().is_none());
+    assert!(store.test_db().lease_runtime.is_none());
+    assert!(store.test_db().lease_connection.lock().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -384,7 +387,7 @@ async fn store_refuses_foreign_core_newer_or_unmarked_schema_without_adoption() 
     let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
     for version in [0, VERSION + 1] {
         store
-            .db
+            .test_db()
             .with_conn(move |c| c.pragma_update(None, "user_version", version))
             .await
             .unwrap();
@@ -413,12 +416,12 @@ async fn store_refuses_foreign_core_newer_or_unmarked_schema_without_adoption() 
         }
     }
     store
-        .db
+        .test_db()
         .with_conn(|c| c.pragma_update(None, "user_version", VERSION))
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             c.execute_batch_bounded("DROP TRIGGER guild_binding_owner", 64 * 1024 * 1024)
         })
@@ -446,7 +449,7 @@ async fn expected_identity_and_policy_are_checked_again_after_open() {
         .await;
     assert!(GuildDataStore::open(f.options(), different_policy).is_err());
     // Simulate a restored different identity, bypassing the immutable trigger explicitly.
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch_bounded("DROP TRIGGER store_identity_no_update; UPDATE store_identity SET store_id='00000000000000000000000000000000'; CREATE TRIGGER store_identity_no_update BEFORE UPDATE ON store_identity BEGIN SELECT RAISE(ABORT,'immutable'); END", 64 * 1024 * 1024)
     }).await.unwrap();
     assert!(matches!(
@@ -510,7 +513,7 @@ async fn matching_bindings_and_initialization_do_not_write() {
     let store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
     let p = f.placement(&reg, 10).await;
     store.bind_initial_placement(p.clone()).await.unwrap();
-    store.db.with_conn(|c| c.execute_batch_bounded("CREATE TRIGGER reject_binding_insert BEFORE INSERT ON guild_bindings BEGIN SELECT RAISE(ABORT,'unexpected binding'); END; CREATE TRIGGER reject_receipt_insert BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
+    store.test_db().with_conn(|c| c.execute_batch_bounded("CREATE TRIGGER reject_binding_insert BEFORE INSERT ON guild_bindings BEGIN SELECT RAISE(ABORT,'unexpected binding'); END; CREATE TRIGGER reject_receipt_insert BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
     store.bind_initial_placement(p.clone()).await.unwrap();
     store.verify_placement(p.clone()).await.unwrap();
     GuildDataStore::initialize(f.options(), reg.clone())
@@ -575,7 +578,7 @@ async fn store_sql_protects_identity_bindings_and_dedicated_ownership_without_fo
         )
         .await
         .unwrap();
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF")?;
         for sql in [
             "UPDATE store_identity SET dedicated_guild_id=NULL",
@@ -733,7 +736,7 @@ async fn identity_check_runs_once_and_again_after_reconnect_or_schema_change() {
     let pool_probe = probe.clone();
     let pool_reg = reg.clone();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             verify_identity(conn, &pool_reg)?;
             conn.reset_remote_stream()?;
@@ -905,17 +908,17 @@ async fn identity_memo_survives_pooled_checkout_reset() {
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
     let mut store = GuildDataStore::initialize(f.options(), reg.clone()).unwrap();
-    crate::db::test_mark_connection_pool_remote(&mut store.db);
+    crate::db::test_mark_connection_pool_remote(store.test_db_mut());
 
     store
-        .db
+        .test_db()
         .with_conn_sync(|conn| verify_identity(conn, &reg))
         .unwrap();
     let catalog = probe.catalog();
     let imm = probe.immediate();
 
     store
-        .db
+        .test_db()
         .with_conn_sync(|conn| verify_identity(conn, &reg))
         .unwrap();
     assert_eq!(probe.catalog() - catalog, 0);
@@ -1132,7 +1135,14 @@ async fn guild_epoch_handover_waits_for_in_flight_commit() {
 
     // Force an actual lock attempt to return instead of relying on scheduling
     // or a sleep to infer that the replacement reached BEGIN IMMEDIATE.
-    for conn in replacement.db.connections.idle.lock().unwrap().iter() {
+    for conn in replacement
+        .test_db()
+        .connections
+        .idle
+        .lock()
+        .unwrap()
+        .iter()
+    {
         conn.execute_batch("PRAGMA busy_timeout=0").unwrap();
     }
     let blocked = replacement.raise_writer_epoch(2).await;
@@ -1400,12 +1410,8 @@ async fn assert_replacement_epoch_fences_writes(http: bool) {
         .await;
         (
             Some(fixture),
-            GuildDataStore {
-                db,
-                expected: reg.clone(),
-                core: None,
-            }
-            .with_core_write_fence(old_core.clone()),
+            GuildDataStore::from_parts_for_test(db, reg.clone(), None)
+                .with_core_write_fence(old_core.clone()),
         )
     } else {
         (None, old_store)
@@ -1582,7 +1588,7 @@ fn lease_rejected(error: &anyhow::Error) -> bool {
 
 async fn epoch_generation(store: &GuildDataStore) -> i64 {
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let value: Option<i64> = tx

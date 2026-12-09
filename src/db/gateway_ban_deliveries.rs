@@ -101,26 +101,34 @@ pub async fn save_gateway_ban_delivery(
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
         super::enrollments::verify_enrollment_conn(&tx, &delivery.enrollment)?;
-        super::guild_stores::refuse_fenced_write(&tx, delivery.enrollment.guild_id)?;
-        if let Some(saved) = tx.query_row(
-            "SELECT payload FROM gateway_ban_deliveries WHERE id=?1",
-            params![delivery.id.clone()], |row| Ok(row.get::<String>(0)?),
-        ).optional()? {
-            let saved: GatewayBanDelivery = serde_json::from_str(&saved)?;
-            anyhow::ensure!(saved.enrollment == delivery.enrollment && saved.user_id == delivery.user_id && saved.kind() == delivery.kind(), "gateway delivery identity conflict");
-            if !matches!(delivery.payload, GatewayBanPayload::Audit { .. }) {
-                anyhow::ensure!(serde_json::to_string(&saved)? == payload, "gateway delivery payload changed");
+        let saved = {
+            let mut unfenced =
+                super::guild_stores::authorize_guild_write_mut(&mut tx, delivery.enrollment.guild_id)?;
+            if let Some(saved) = unfenced.tx().query_row(
+                "SELECT payload FROM gateway_ban_deliveries WHERE id=?1",
+                params![delivery.id.clone()], |row| Ok(row.get::<String>(0)?),
+            ).optional()? {
+                let saved: GatewayBanDelivery = serde_json::from_str(&saved)?;
+                anyhow::ensure!(saved.enrollment == delivery.enrollment && saved.user_id == delivery.user_id && saved.kind() == delivery.kind(), "gateway delivery identity conflict");
+                if !matches!(delivery.payload, GatewayBanPayload::Audit { .. }) {
+                    anyhow::ensure!(serde_json::to_string(&saved)? == payload, "gateway delivery payload changed");
+                }
+                Some(saved)
+            } else {
+                unfenced.tx_mut().ensure_mutation_receipt()?;
+                unfenced.tx().execute_rows(
+                    "INSERT INTO gateway_ban_deliveries (id,guild_id,enrollment_id,user_id,kind,observed_at_ms,payload,case_saved)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![delivery.id.clone(),delivery.enrollment.guild_id,delivery.enrollment.id.clone(),delivery.user_id,delivery.kind(),observed,payload,delivery.case.is_none()], 1,
+                )?;
+                super::bot_actions::reconcile_queued_ban_echo_conn(&unfenced.as_ref(), &delivery)?;
+                None
             }
+        };
+        if let Some(saved) = saved {
             tx.finish_read()?;
             return Ok(saved);
         }
-        tx.ensure_mutation_receipt()?;
-        tx.execute_rows(
-            "INSERT INTO gateway_ban_deliveries (id,guild_id,enrollment_id,user_id,kind,observed_at_ms,payload,case_saved)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![delivery.id.clone(),delivery.enrollment.guild_id,delivery.enrollment.id.clone(),delivery.user_id,delivery.kind(),observed,payload,delivery.case.is_none()], 1,
-        )?;
-        super::bot_actions::reconcile_queued_ban_echo_conn(&tx, &delivery)?;
         tx.commit()?;
         Ok(delivery)
     }).await
@@ -179,11 +187,16 @@ pub async fn acknowledge_gateway_ban_case(db: &Db, delivery: GatewayBanDelivery)
 /// Persist a known unban boundary even if there is no old ban row to update.
 /// Called by direct successful unbans as well as received gateway unbans.
 pub(super) fn record_unban_boundary_conn(
-    tx: &crate::db_compat::Transaction,
+    unfenced: &super::guild_stores::UnfencedGuild<'_, crate::db_compat::Transaction>,
     enrollment: &GuildEnrollment,
     user: i64,
     at: &str,
 ) -> Result<()> {
+    anyhow::ensure!(
+        unfenced.guild_id() == enrollment.guild_id,
+        super::guild_stores::GuildWriteFenced
+    );
+    let tx = unfenced.conn();
     let observed = DateTime::parse_from_rfc3339(at)?.timestamp_millis();
     let id = format!("unban-boundary:{}:{}:{}", enrollment.id, user, observed);
     let delivery = GatewayBanDelivery {

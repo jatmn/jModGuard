@@ -22,10 +22,10 @@ impl GuildDataStore {
         scope: GuildDataScope,
     ) -> Result<ErasureProgress> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_identity(&tx, &expected)?;
                 let bound: bool = tx.query_row(
@@ -73,10 +73,10 @@ impl GuildDataStore {
         scope: GuildDataScope,
     ) -> Result<ErasureProgress> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 let stored = verify_membership(&tx, &expected, &scope, ScopeRequirement::IncludingClosed)?;
                 anyhow::ensure!(stored.state == MembershipState::Closed, CaseError::Active);

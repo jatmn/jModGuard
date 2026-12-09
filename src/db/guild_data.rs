@@ -35,7 +35,7 @@ macro_rules! read_active_scope {
         let scope = $scope;
         $store.check_target(&scope.placement)?;
         let expected = $store.expected.clone();
-        $store.db.with_conn(move |conn| {
+        $store.with_read_conn(move |conn| {
             let _runtime = conn.enter_local_read_worker();
             let tx = conn.transaction_primary_snapshot()?;
             GuildDataStore::read_active_scope(tx, &expected, &scope, $read)
@@ -50,11 +50,10 @@ macro_rules! write_fenced_scope {
         let store = $store;
         let scope = $scope;
         async move {
-            store.refuse_fenced_guild_write(scope.guild_id()).await?;
+            let write = store.authorize_guild_write(scope).await?;
             let expected = store.expected.clone();
-            store
-                .db
-                .with_conn(move |conn| {
+            write
+                .with_write_conn(move |conn, scope| {
                     let tx = conn.transaction_primary_write()?;
                     GuildDataStore::write_verified_scope(tx, &expected, scope, $write)
                 })
@@ -68,12 +67,11 @@ macro_rules! write_confirmed_scope {
         let store = $store;
         let scope = $scope;
         async move {
-            store.refuse_fenced_guild_write(scope.guild_id()).await?;
+            let write = store.authorize_guild_write(scope).await?;
             let expected = store.expected.clone();
             let core = store.core.clone();
-            store
-                .db
-                .with_conn(move |conn| {
+            write
+                .with_write_conn(move |conn, scope| {
                     let tx = conn.transaction_primary_write()?;
                     GuildDataStore::write_confirmed_scope(tx, &core, &expected, scope, $write)
                 })
@@ -124,14 +122,230 @@ pub struct GuildStoreOptions {
     pub read_only: bool,
 }
 
-/// Keeps the raw pool private so core schema operations cannot accidentally target it.
-#[derive(Clone)]
-pub struct GuildDataStore {
-    db: Db,
-    expected: StoreRegistration,
-    /// When set, tenant mutations consult core `guild_write_fences` before writing.
-    core: Option<Db>,
+mod store_access {
+    use super::*;
+
+    /// Keeps the raw pool private so core schema operations and guild-data
+    /// submodules cannot open write transactions without first obtaining an
+    /// [`UnfencedGuildWrite`] token.
+    #[derive(Clone)]
+    pub struct GuildDataStore {
+        db: Db,
+        pub(super) expected: StoreRegistration,
+        /// When set, tenant mutations consult core `guild_write_fences` before writing.
+        pub(super) core: Option<Db>,
+    }
+
+    /// Read-only view of a guild-store connection.
+    ///
+    /// Deliberately omits write-transaction openers so read paths cannot
+    /// accidentally escalate to a guild mutation without checking
+    /// `guild_write_fences`.
+    pub(super) struct GuildReadConn<'conn> {
+        conn: &'conn Connection,
+    }
+
+    impl GuildReadConn<'_> {
+        #[track_caller]
+        pub(super) fn transaction_primary_snapshot(&self) -> Result<crate::db_compat::Transaction> {
+            self.conn.transaction_primary_snapshot()
+        }
+
+        pub(super) fn enter_local_read_worker(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+            self.conn.enter_local_read_worker()
+        }
+    }
+
+    /// A guild-scoped target whose `guild_id` is checked against core
+    /// `guild_write_fences` before being moved into an [`UnfencedGuildWrite`].
+    pub(super) trait GuildWriteTarget: Send + 'static {
+        fn target_guild_id(&self) -> i64;
+    }
+
+    impl GuildWriteTarget for GuildDataScope {
+        fn target_guild_id(&self) -> i64 {
+            self.guild_id()
+        }
+    }
+
+    impl GuildWriteTarget for GuildPlacement {
+        fn target_guild_id(&self) -> i64 {
+            self.guild_id()
+        }
+    }
+
+    /// Capability proving that `target.target_guild_id()` had no active core
+    /// `guild_write_fences` row before opening a guild-store write transaction.
+    ///
+    /// Owns `target` and hands that exact verified target into the write
+    /// closure, preventing a caller from authorizing one guild and writing
+    /// another. Constructible only via [`GuildDataStore::authorize_guild_write`].
+    pub(super) struct UnfencedGuildWrite<'store, T: GuildWriteTarget> {
+        store: &'store GuildDataStore,
+        target: T,
+    }
+
+    impl<T: GuildWriteTarget> UnfencedGuildWrite<'_, T> {
+        pub(super) async fn with_write_conn<R, F>(self, f: F) -> Result<R>
+        where
+            F: FnOnce(&mut Connection, T) -> Result<R> + Send + 'static,
+            R: Send + 'static,
+        {
+            let target = self.target;
+            self.store.db.with_conn(move |conn| f(conn, target)).await
+        }
+
+        pub(super) async fn with_capture<R, F>(self, operation: F) -> Result<R>
+        where
+            T: Sync,
+            R: Send + 'static,
+            F: Fn(crate::db_compat::Transaction, &T) -> Result<R> + Send + Sync + 'static,
+        {
+            let deadline = self.store.db.capture_write_deadline();
+            let target = std::sync::Arc::new(self.target);
+            let operation = std::sync::Arc::new(operation);
+            let first = operation.clone();
+            let first_target = target.clone();
+            match self
+                .store
+                .db
+                .with_conn_before(deadline, move |conn| {
+                    first(conn.transaction_capture(false)?, &first_target)
+                })
+                .await
+            {
+                Err(error) if crate::db_compat::is_database_busy(&error) => {
+                    // The failed transaction was rolled back before checkout
+                    // returned. Re-read everything under the existing writer path
+                    // once, instead of repeatedly trying to promote stale reads.
+                    self.store
+                        .db
+                        .with_conn_before(deadline, move |conn| {
+                            operation(conn.transaction_capture(true)?, &target)
+                        })
+                        .await
+                }
+                result => result,
+            }
+        }
+    }
+
+    impl GuildDataStore {
+        pub(super) fn from_parts(db: Db, expected: StoreRegistration) -> Self {
+            Self {
+                db,
+                expected,
+                core: None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_parts_for_test(
+            db: Db,
+            expected: StoreRegistration,
+            core: Option<Db>,
+        ) -> Self {
+            Self { db, expected, core }
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_db(&self) -> &Db {
+            &self.db
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_db_mut(&mut self) -> &mut Db {
+            &mut self.db
+        }
+
+        pub(super) fn db_path(&self) -> &std::path::Path {
+            self.db.path()
+        }
+
+        pub fn capacity_runtime_status(&self) -> crate::db::CapacityRuntimeStatus {
+            self.db.capacity_runtime_status()
+        }
+
+        /// Whole-store usage, measured on the store primary with identity verification.
+        pub async fn measure_usage(
+            &self,
+            details: bool,
+        ) -> Result<crate::db::usage::DatabaseUsage> {
+            crate::db::usage::measure_database_usage(&self.db, details, Some(self.expected.clone()))
+                .await
+        }
+
+        /// Bot/API tenant runtimes attach the core database so persisted write fences fail closed on
+        /// guild-store mutations, not only at `TenantRuntime::live` handle acquisition.
+        ///
+        /// When the core pool has an armed writer, every guild mutation commit re-reads the core
+        /// `active_bot_lease` row in fresh primary snapshots, releasing core before
+        /// the guild commit. The guild transaction also requires `guild_writer_epoch` to equal the
+        /// generation captured at connection checkout. The epoch is the per-store handover
+        /// boundary: a transaction may finish after its final core probe, before a replacement
+        /// can acquire the guild writer lock and advance the epoch. Core lease loss is not
+        /// instantaneous revocation across databases. An empty owner slot skips the core probe;
+        /// any captured generation still has to match the guild epoch.
+        pub fn with_core_write_fence(self, core: Db) -> Self {
+            self.db.follow_writer_generation(&core);
+            let probe_core = core.clone();
+            self.db
+                .install_commit_lease_probe(std::sync::Arc::new(move |commit| {
+                    Self::confirm_core_writer_lease(&probe_core, commit)
+                }));
+            Self {
+                core: Some(core),
+                ..self
+            }
+        }
+
+        pub(super) async fn with_read_conn<T, F>(&self, f: F) -> Result<T>
+        where
+            F: FnOnce(&GuildReadConn<'_>) -> Result<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.db
+                .with_conn(move |conn| f(&GuildReadConn { conn }))
+                .await
+        }
+
+        /// Verify `target.target_guild_id()` is not write-fenced in core and
+        /// move `target` into the write capability required to open guild-scoped
+        /// write transactions.
+        pub(super) async fn authorize_guild_write<T: GuildWriteTarget>(
+            &self,
+            target: T,
+        ) -> Result<UnfencedGuildWrite<'_, T>> {
+            self.refuse_fenced_guild_write(target.target_guild_id())
+                .await?;
+            Ok(UnfencedGuildWrite {
+                store: self,
+                target,
+            })
+        }
+
+        /// Explicitly store-wide (non-tenant-fenced) maintenance connection for
+        /// writer-epoch handover, local fence recording, snapshot health/TTL
+        /// maintenance, and enrollment confirmation probes.
+        pub(super) async fn with_store_maintenance_conn<T, F>(&self, f: F) -> Result<T>
+        where
+            F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.db.with_conn(f).await
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        pub(super) async fn with_test_write_conn<T, F>(&self, f: F) -> Result<T>
+        where
+            F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.db.with_conn(f).await
+        }
+    }
 }
+pub use store_access::GuildDataStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreCheckError {
@@ -736,16 +950,6 @@ impl GuildDataStore {
         Ok(result)
     }
 
-    pub fn capacity_runtime_status(&self) -> crate::db::CapacityRuntimeStatus {
-        self.db.capacity_runtime_status()
-    }
-
-    /// Whole-store usage, measured on the store primary with identity verification.
-    pub async fn measure_usage(&self, details: bool) -> Result<crate::db::usage::DatabaseUsage> {
-        crate::db::usage::measure_database_usage(&self.db, details, Some(self.expected.clone()))
-            .await
-    }
-
     /// At startup, initialize an empty store or migrate an older store with
     /// the expected identity. Current stores are verified without a write.
     /// Synchronous like Db::open_with; callers must use a startup/blocking worker.
@@ -822,11 +1026,7 @@ impl GuildDataStore {
             },
             |_| Ok(()),
         )?;
-        Ok(Self {
-            db,
-            expected: resolved_expected.into_inner(),
-            core: None,
-        })
+        Ok(Self::from_parts(db, resolved_expected.into_inner()))
     }
 
     /// Build a store with the real guild migrations through `version` and stop there.
@@ -920,35 +1120,7 @@ impl GuildDataStore {
             |conn| initialize_store(conn, &expected, create),
             |_| Ok(()),
         )?;
-        Ok(Self {
-            db,
-            expected,
-            core: None,
-        })
-    }
-
-    /// Bot/API tenant runtimes attach the core database so persisted write fences fail closed on
-    /// guild-store mutations, not only at `TenantRuntime::live` handle acquisition.
-    ///
-    /// When the core pool has an armed writer, every guild mutation commit re-reads the core
-    /// `active_bot_lease` row in fresh primary snapshots, releasing core before
-    /// the guild commit. The guild transaction also requires `guild_writer_epoch` to equal the
-    /// generation captured at connection checkout. The epoch is the per-store handover
-    /// boundary: a transaction may finish after its final core probe, before a replacement
-    /// can acquire the guild writer lock and advance the epoch. Core lease loss is not
-    /// instantaneous revocation across databases. An empty owner slot skips the core probe;
-    /// any captured generation still has to match the guild epoch.
-    pub fn with_core_write_fence(self, core: Db) -> Self {
-        self.db.follow_writer_generation(&core);
-        let probe_core = core.clone();
-        self.db
-            .install_commit_lease_probe(std::sync::Arc::new(move |commit| {
-                Self::confirm_core_writer_lease(&probe_core, commit)
-            }));
-        Self {
-            core: Some(core),
-            ..self
-        }
+        Ok(Self::from_parts(db, expected))
     }
 
     /// Raise this store's epoch to `generation` when the stored value is absent or lower.
@@ -957,47 +1129,46 @@ impl GuildDataStore {
     /// raise commits, old-generation writes fail their transactional epoch check.
     pub async fn raise_writer_epoch(&self, generation: i64) -> Result<()> {
         anyhow::ensure!(generation > 0, "active bot generation is corrupt");
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                let stored: Option<i64> = tx
-                    .query_row(
-                        "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
-                        (),
-                        |row| Ok(row.get(0)?),
-                    )
-                    .optional()?;
-                if stored == Some(generation) {
-                    tx.finish_read()?;
-                    return Ok(());
-                }
-                if stored.is_some_and(|value| value > generation) {
-                    tx.finish_read()?;
-                    return Err(crate::db_compat::ActiveBotLeaseRejected.into());
-                }
-                tx.ensure_mutation_receipt()?;
-                tx.execute_rows(
-                    "INSERT INTO guild_writer_epoch(singleton, generation) VALUES(1, ?1)
+        self.with_store_maintenance_conn(move |conn| {
+            let mut tx = conn.transaction_primary_write()?;
+            let stored: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
+                    (),
+                    |row| Ok(row.get(0)?),
+                )
+                .optional()?;
+            if stored == Some(generation) {
+                tx.finish_read()?;
+                return Ok(());
+            }
+            if stored.is_some_and(|value| value > generation) {
+                tx.finish_read()?;
+                return Err(crate::db_compat::ActiveBotLeaseRejected.into());
+            }
+            tx.ensure_mutation_receipt()?;
+            tx.execute_rows(
+                "INSERT INTO guild_writer_epoch(singleton, generation) VALUES(1, ?1)
                      ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation
                      WHERE guild_writer_epoch.generation < excluded.generation",
-                    params![generation],
-                    1,
-                )?;
-                let raised: Option<i64> = tx
-                    .query_row(
-                        "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
-                        (),
-                        |row| Ok(row.get(0)?),
-                    )
-                    .optional()?;
-                if raised != Some(generation) {
-                    tx.finish_read()?;
-                    return Err(crate::db_compat::ActiveBotLeaseRejected.into());
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await
+                params![generation],
+                1,
+            )?;
+            let raised: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
+                    (),
+                    |row| Ok(row.get(0)?),
+                )
+                .optional()?;
+            if raised != Some(generation) {
+                tx.finish_read()?;
+                return Err(crate::db_compat::ActiveBotLeaseRejected.into());
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Re-read the core lease without a writer lock, then release core before guild `COMMIT`.
@@ -1068,17 +1239,16 @@ impl GuildDataStore {
 
     pub async fn confirm_active_enrollment(&self, scope: GuildDataScope) -> Result<()> {
         let core = self.core.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_write()?;
-                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                    tx.finish_read()?;
-                    return Err(error);
-                }
+        self.with_store_maintenance_conn(move |conn| {
+            let tx = conn.transaction_primary_write()?;
+            if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
                 tx.finish_read()?;
-                Ok(())
-            })
-            .await
+                return Err(error);
+            }
+            tx.finish_read()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Record the guild-local fence first, then the core fence row.
@@ -1167,10 +1337,10 @@ impl GuildDataStore {
     /// cannot be overwritten; this is not a move or stale-writer fencing protocol.
     pub async fn bind_initial_placement(&self, placement: GuildPlacement) -> Result<()> {
         self.check_target(&placement)?;
-        self.refuse_fenced_guild_write(placement.guild_id()).await?;
+        let write = self.authorize_guild_write(placement).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, placement| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_identity(&tx, &expected)?;
                 let current = binding_revision(&tx, placement.guild_id())?;
@@ -1195,13 +1365,12 @@ impl GuildDataStore {
     pub async fn verify_placement(&self, placement: GuildPlacement) -> Result<()> {
         self.check_target(&placement)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_bound_placement(&tx, &expected, &placement)?;
-                tx.finish_read()
-            })
-            .await
+        self.with_read_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            verify_bound_placement(&tx, &expected, &placement)?;
+            tx.finish_read()
+        })
+        .await
     }
 }
 

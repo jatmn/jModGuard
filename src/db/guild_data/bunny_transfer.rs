@@ -51,7 +51,7 @@ impl GuildDataStore {
     ) -> Result<BunnyTransfer> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
             let tx = conn.transaction_primary_snapshot()?;
             verify_scope(&tx, &expected, &scope, false)?;
             anyhow::ensure!(record(&tx, &scope, &id)?.ok_or(CaseError::Conflict)?.job.case_id == case, CaseError::Conflict);
@@ -67,9 +67,9 @@ impl GuildDataStore {
         id: CaseId,
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx=conn.transaction_primary_write()?;
             verify_scope(&tx,&expected,&scope,false)?;
             anyhow::ensure!(record(&tx,&scope,&id)?.ok_or(CaseError::Conflict)?.job.case_id==case,CaseError::Conflict);

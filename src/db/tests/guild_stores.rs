@@ -513,3 +513,59 @@ async fn cached_guild_fences_use_one_read_without_reserving_the_writer() {
         .unwrap();
     assert!(write_fenced_guilds(&f.db, vec![10]).await.is_err());
 }
+
+#[tokio::test]
+async fn unfenced_guild_capabilities_refuse_fenced_and_cross_guild_writes() {
+    let f = Fixture::new();
+    let store = StoreId::parse(&format!("{:032x}", 12u128)).unwrap();
+    register_store(&f.db, store.clone(), StorePolicy::Shared)
+        .await
+        .unwrap();
+    let placement_20 = assign_initial_placement(&f.db, 20, store).await.unwrap();
+    let destination = StoreId::parse(&format!("{:032x}", 13u128)).unwrap();
+    register_store(&f.db, destination, StorePolicy::Shared)
+        .await
+        .unwrap();
+    f.db.with_conn(|conn| {
+        conn.execute_bounded(
+            "INSERT INTO guild_write_fences(guild_id,generation,phase,destination_store_id,destination_revision,created_at)
+             VALUES(10,?1,'freeze',?2,?1,unixepoch())",
+            params![format!("{:032x}", 14u128), format!("{:032x}", 13u128)],
+            65_536,
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    f.db.with_conn(move |conn| {
+        let mut tx = conn.transaction_primary_write()?;
+        let fenced_err = super::super::guild_stores::authorize_guild_write(&tx, 10)
+            .err()
+            .expect("fenced guild must be rejected");
+        assert!(fenced_err.downcast_ref::<GuildWriteFenced>().is_some());
+        assert!(
+            super::super::guild_stores::try_authorize_guild_write(&tx, 10)?.is_none(),
+            "try_authorize_guild_write must return None when fenced"
+        );
+        let clear = super::super::guild_stores::try_authorize_guild_write(&tx, 20)?
+            .expect("unfenced guild must succeed");
+        assert_eq!(clear.guild_id(), 20);
+
+        let mut unfenced_for_30 =
+            super::super::guild_stores::authorize_guild_write_mut(&mut tx, 30)?;
+        let mismatch = super::super::guild_stores::clear_erased_placement_conn(
+            &mut unfenced_for_30,
+            &placement_20,
+        )
+        .unwrap_err();
+        assert!(
+            mismatch.downcast_ref::<GuildWriteFenced>().is_some(),
+            "cross-guild placement clear must fail closed, got {mismatch:#}"
+        );
+        tx.finish_read()?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

@@ -87,7 +87,7 @@ async fn onboarding_case_uses_the_legacy_payload_and_survives_legacy_backfill() 
         evidence: CaseEvidence,
     }
     let id_for_read = id.clone();
-    let payload: String = store.db.with_conn(move |conn| {
+    let payload: String = store.test_db().with_conn(move |conn| {
         // Previous bots explicitly insert this projection during backfill.
         conn.execute_bounded(
             "INSERT OR IGNORE INTO guild_member_case_index
@@ -307,7 +307,7 @@ async fn source_retries_conflicts_and_removed_replays_preserve_canonical_identit
             .is_empty()
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert!(
                 c.query_row("SELECT payload IS NULL FROM guild_cases", (), |r| Ok(
@@ -340,7 +340,7 @@ async fn concurrent_recording_has_one_row_and_noop_paths_are_write_free() {
         }
         other => panic!("unexpected results {other:?}"),
     };
-    store.db.with_conn(|c| c.execute_batch_bounded("CREATE TRIGGER reject_case_insert BEFORE INSERT ON guild_cases BEGIN SELECT RAISE(ABORT,'unexpected insert'); END; CREATE TRIGGER reject_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
+    store.test_db().with_conn(|c| c.execute_batch_bounded("CREATE TRIGGER reject_case_insert BEFORE INSERT ON guild_cases BEGIN SELECT RAISE(ABORT,'unexpected insert'); END; CREATE TRIGGER reject_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)).await.unwrap();
     assert_eq!(
         store
             .record_case(a.clone(), id.clone(), data(1), limits)
@@ -499,7 +499,7 @@ async fn sql_guards_prevent_overwrite_replacement_and_live_replay_key_deletion()
         .record_case(a.clone(), id.clone(), data(1), limits)
         .await
         .unwrap();
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF")?;
         for sql in ["INSERT OR REPLACE INTO guild_cases(guild_id,enrollment_id,case_id,source_key,payload,deleted) SELECT guild_id,enrollment_id,case_id,source_key,payload,deleted FROM guild_cases", "UPDATE guild_cases SET payload='{}'", "DELETE FROM guild_cases", "UPDATE guild_cases SET guild_id=20", "INSERT INTO guild_cases(guild_id,enrollment_id,case_id,source_key,payload,deleted) SELECT 20,enrollment_id,case_id,source_key,payload,deleted FROM guild_cases"] {
             assert!(c.execute_batch_bounded(sql, 64 * 1024 * 1024).is_err(),"accepted {sql}");
@@ -513,13 +513,13 @@ async fn sql_guards_prevent_overwrite_replacement_and_live_replay_key_deletion()
         Some(data(1))
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| c.execute_batch_bounded("DROP TRIGGER reject_removal", 64 * 1024 * 1024))
         .await
         .unwrap();
     store.remove_case(a.clone(), id).await.unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert!(
                 c.execute_batch_bounded(
@@ -575,7 +575,7 @@ async fn wrong_captured_membership_and_changed_identity_deny_empty_case_paths() 
                 .is_err()
         );
     }
-    store.db.with_conn(|c|c.execute_batch_bounded("DROP TRIGGER store_identity_no_update; UPDATE store_identity SET store_id='00000000000000000000000000000000'; CREATE TRIGGER store_identity_no_update BEFORE UPDATE ON store_identity BEGIN SELECT RAISE(ABORT,'immutable'); END", 64 * 1024 * 1024)).await.unwrap();
+    store.test_db().with_conn(|c|c.execute_batch_bounded("DROP TRIGGER store_identity_no_update; UPDATE store_identity SET store_id='00000000000000000000000000000000'; CREATE TRIGGER store_identity_no_update BEFORE UPDATE ON store_identity BEGIN SELECT RAISE(ABORT,'immutable'); END", 64 * 1024 * 1024)).await.unwrap();
     assert!(
         store
             .case_ids(a.clone(), None, 1, CaseLimits::default())
@@ -671,7 +671,7 @@ async fn tagged_attempt_survives_reopen_and_cannot_be_retagged_or_exposed() {
         RecordCase::Existing(id.clone())
     );
     let id_for_update = id.as_str().to_owned();
-    let error = store.db.with_conn(move |conn| {
+    let error = store.test_db().with_conn(move |conn| {
         conn.execute_rows("UPDATE guild_cases SET payload=json_set(payload, '$.ban_attempt_tag', ?2) WHERE case_id=?1", params![id_for_update, "0".repeat(20)], 1)?;
         Ok(())
     }).await.unwrap_err();
@@ -1006,7 +1006,7 @@ async fn check_case_listing_migration_with_snapshot_allocation(delete_snapshots:
     let store =
         GuildDataStore::initialize(f.options(), reg).expect("schema-20 store should upgrade");
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let version: i64 = conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?))?;
             assert_eq!(version, SCHEMA_VERSION);
@@ -1141,7 +1141,7 @@ async fn case_listing_migration_indexes_existing_guild_rows_for_every_seek() {
             for (has_cursor, query) in [(false, query(None)), (true, query(first.next))] {
                 let (sql, params) = query.statement(&scope, 50, limits).unwrap();
                 let plan = store
-                    .db
+                    .test_db()
                     .with_conn(move |conn| {
                         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                         stmt.query_map(crate::db_compat::params_from_iter(params), |row| {
