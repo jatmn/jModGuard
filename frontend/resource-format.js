@@ -74,11 +74,15 @@ export function formatInstant(ms) {
   return ms ? new Date(ms).toLocaleString(undefined, { timeZoneName: "short" }) : null;
 }
 
+/** @typedef {import("./api-types.d.ts").CpuLimit} CpuLimit */
+/** @typedef {import("./api-types.d.ts").MemoryLimit} MemoryLimit */
+/** @typedef {import("./api-types.d.ts").ResourceCurrentProcess} ResourceCurrentProcess */
+
 /**
  * CPU as a percentage of the container quota when one exists, otherwise of
  * one CPU. Tenths of a percent of one CPU come from the API.
  *
- * @param {"Unlimited" | { Millicores?: number | null } | string | null | undefined} limit
+ * @param {CpuLimit | string | null | undefined} limit
  * @returns {{ divisor: number, of: string, max: number | null }}
  */
 export function cpuScale(limit) {
@@ -107,7 +111,7 @@ export function formatResourcePercent(value) {
 }
 
 /**
- * @param {{ limit?: { Bytes?: number | null } | string | null } | null | undefined} memory
+ * @param {{ limit?: MemoryLimit | string | null } | null | undefined} memory
  * @returns {number | null}
  */
 export function memoryLimitBytes(memory) {
@@ -118,7 +122,7 @@ export function memoryLimitBytes(memory) {
 /**
  * The snapshot is fresh only while the response itself is recent.
  *
- * @param {{ availability?: string | null, stale?: boolean, age_ms?: number | null, stale_after_ms?: number | null } | null | undefined} current
+ * @param {Partial<ResourceCurrentProcess> & { age_ms?: number | null, stale_after_ms?: number | null } | null | undefined} current
  * @param {number | null | undefined} generatedAtMs
  * @param {number} [nowMs]
  * @returns {"unavailable" | "stale" | "fresh"}

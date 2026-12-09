@@ -3,7 +3,9 @@
  * helpers shared by the workspace controller and tests.
  */
 
-/** @typedef {Error & { status?: number, retryAfterMs?: number, code?: string, saveLookup?: boolean }} ApiError */
+/** @typedef {import("./api-types.d.ts").BotActionState} BotActionState */
+/** @typedef {import("./api-types.d.ts").SaveErrorCode} SaveErrorCode */
+/** @typedef {Error & { status?: number, retryAfterMs?: number, code?: SaveErrorCode | string, saveLookup?: boolean }} ApiError */
 /** @typedef {"expired" | "unknown" | "pending" | "unresolved"} SaveFailureState */
 /** @typedef {"active" | "succeeded" | "terminal" | "invalid"} BotActionPhase */
 

@@ -62,13 +62,14 @@ expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/w
 expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/build.mjs
 expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" frontend/app.js crates/api/src/lib.rs
 expect_each "contracts frontend" \
-  scripts/frontend-modules-test.mjs scripts/frontend-state-test.mjs scripts/frontend-test-assert.mjs scripts/frontend-contrast-test.mjs \
+  scripts/frontend-api-contract-test.mjs scripts/frontend-modules-test.mjs scripts/frontend-state-test.mjs scripts/frontend-test-assert.mjs scripts/frontend-contrast-test.mjs \
   scripts/frontend-warmup-test.mjs scripts/frontend-sr-only-test.mjs scripts/package-webui.mjs \
   scripts/package-webui-test.mjs scripts/administration-state-test.mjs scripts/require-host-eslint-node.sh \
   tools/eslint/package.json tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json tools/eslint-web-selftest.sh
 expect_each "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/lib.rs crates/api/clippy.toml
 expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/Cargo.toml
-expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/web/template_preview_cases.json
+expect_each "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" \
+  crates/api/src/web/api_contract_fixtures.json crates/api/src/web/template_preview_cases.json
 expect_each "contracts fmt dylint $integration_groups boundaries supply-chain" \
   crates/integration-tests/src/lib.rs crates/integration-tests/tests/dual_process_smoke.rs
 expect "contracts fmt dylint $integration_groups remote-database supply-chain" crates/integration-tests/Cargo.toml
@@ -147,7 +148,7 @@ expect_scan() {
   shift
   [[ "$(bash "$selector" socket --files "$@")" == "$expected" ]] || fail "dependency scan selection for $*"
 }
-for path in docs/INSTALL.md README.md frontend/app.js frontend/types.d.ts tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json crates/api/src/lib.rs crates/api/clippy.toml crates/bot/src/main.rs crates/bot/clippy.toml src/db.rs tools/webui/build.mjs tools/webui/mantine.d.ts .release-please-manifest.json release-please-config.json; do
+for path in docs/INSTALL.md README.md frontend/app.js frontend/types.d.ts frontend/api-types.d.ts tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json crates/api/src/lib.rs crates/api/clippy.toml crates/api/src/web/api_contract_fixtures.json crates/bot/src/main.rs crates/bot/clippy.toml src/db.rs tools/webui/build.mjs tools/webui/mantine.d.ts .release-please-manifest.json release-please-config.json; do
   expect_scan false "$path"
 done
 for path in Cargo.lock crates/api/Cargo.toml tools/webui/package-lock.json tools/eslint/package.json docs/example/package.json .github/workflows/socket.yml .gitignore docs/example/.gitignore mystery.bin; do

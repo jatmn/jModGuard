@@ -33,7 +33,7 @@ impl<'a> ActionState<'a> {
         }
     }
 
-    fn as_str(self) -> &'a str {
+    const fn as_str(self) -> &'a str {
         match self {
             Self::Pending => "pending",
             Self::Claimed => "claimed",
@@ -49,6 +49,36 @@ impl<'a> ActionState<'a> {
 
     fn is_completion(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Uncertain)
+    }
+}
+
+/// Known durable bot-action wire states exposed over the dashboard API.
+pub const BOT_ACTION_STATES: [&str; 8] = [
+    ActionState::Pending.as_str(),
+    ActionState::Claimed.as_str(),
+    ActionState::Running.as_str(),
+    ActionState::Succeeded.as_str(),
+    ActionState::Failed.as_str(),
+    ActionState::Uncertain.as_str(),
+    ActionState::Cancelled.as_str(),
+    ActionState::Expired.as_str(),
+];
+
+#[expect(
+    dead_code,
+    reason = "compile-time exhaustiveness guard keeping BOT_ACTION_STATES in sync with ActionState"
+)]
+const fn assert_action_state_listed(state: ActionState<'_>) {
+    match state {
+        ActionState::Pending
+        | ActionState::Claimed
+        | ActionState::Running
+        | ActionState::Succeeded
+        | ActionState::Failed
+        | ActionState::Uncertain
+        | ActionState::Cancelled
+        | ActionState::Expired
+        | ActionState::Other(_) => {}
     }
 }
 

@@ -387,7 +387,7 @@ fn build_response(
 
 /// The current view with its freshness. A missing status is unavailable;
 /// a status older than two refresh intervals is stale.
-fn current(status: Option<&ProcessStatus>, now_ms: i64) -> Value {
+pub(super) fn current(status: Option<&ProcessStatus>, now_ms: i64) -> Value {
     let Some(status) = status else {
         return json!({"availability": "unavailable", "stale": false});
     };
