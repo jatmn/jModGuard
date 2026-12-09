@@ -728,16 +728,7 @@ impl GuildDataStore {
     /// identities until closed-membership cleanup. No Discord side effect is performed.
     pub async fn remove_case(&self, scope: GuildDataScope, id: CaseId) -> Result<bool> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        let core = self.core.clone();
-        self.db.with_conn(move |conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                tx.finish_read()?;
-                return Err(error);
-            }
-            verify_scope(&tx, &expected, &scope, true)?;
+        write_confirmed_scope!(self, scope, move |mut tx, scope| {
             let state = tx.query_row("SELECT deleted=0 FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3", params![scope.guild_id(),scope.enrollment.id.as_str(),id.as_str()], |r| Ok(CasePayloadState::from_deleted(!r.get::<bool>(0)?))).optional()?;
             match state {
                 Some(CasePayloadState::Live) => {},

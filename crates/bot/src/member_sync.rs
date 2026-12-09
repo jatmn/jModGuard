@@ -989,6 +989,27 @@ async fn claim_cleanup_request(
     Some(claim)
 }
 
+fn cleanup_ban_retry<T>(
+    app: &BotState,
+    result: &Result<Result<T, serenity::Error>, tokio::time::error::Elapsed>,
+    rate_limit_until_ms: &AtomicI64,
+) -> (&'static str, i64) {
+    let (reason, denied) = match result {
+        Ok(Err(error)) => retry_reason_http(error),
+        _ => ("discord_unavailable", false),
+    };
+    let delay = if denied {
+        Duration::from_secs(3600)
+    } else {
+        retry_delay(app, 1)
+    };
+    let retry_at = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(delay.as_millis() as i64)
+        .max(rate_limit_until_ms.load(Ordering::Relaxed));
+    (reason, retry_at)
+}
+
 async fn finish_request(
     app: &BotState,
     claim: db::MemberSyncRequestClaim,
@@ -1500,19 +1521,8 @@ async fn run_loop(
                             }
                         }
                         result => {
-                            let (_reason, denied) = match &result {
-                                Ok(Err(error)) => retry_reason_http(error),
-                                _ => ("discord_unavailable", false),
-                            };
-                            let delay = if denied {
-                                Duration::from_secs(3600)
-                            } else {
-                                retry_delay(&app, 1)
-                            };
-                            let retry_at = chrono::Utc::now()
-                                .timestamp_millis()
-                                .saturating_add(delay.as_millis() as i64)
-                                .max(rate_limit_until_ms.load(Ordering::Relaxed));
+                            let (_reason, retry_at) =
+                                cleanup_ban_retry(&app, &result, rate_limit_until_ms);
                             if let Err(error) = store
                                 .defer_member_pending_ban_verification(
                                     scope.clone(),
@@ -1577,25 +1587,14 @@ async fn run_loop(
                         }
                     }
                     result => {
-                        let (reason, denied) = match &result {
-                            Ok(Err(error)) => retry_reason_http(error),
-                            _ => ("discord_unavailable", false),
-                        };
-                        let delay = if denied {
-                            Duration::from_secs(3600)
-                        } else {
-                            retry_delay(&app, 1)
-                        };
+                        let (reason, retry_at) =
+                            cleanup_ban_retry(&app, &result, rate_limit_until_ms);
                         tracing::warn!(
                             guild_id = guild_id.get(),
                             user_id = candidate.user_id,
                             reason,
                             "member cleanup verification deferred"
                         );
-                        let retry_at = chrono::Utc::now()
-                            .timestamp_millis()
-                            .saturating_add(delay.as_millis() as i64)
-                            .max(rate_limit_until_ms.load(Ordering::Relaxed));
                         if let Err(error) = store
                             .defer_member_cleanup(scope.clone(), candidate, retry_at)
                             .await
