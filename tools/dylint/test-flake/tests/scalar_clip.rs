@@ -30,18 +30,26 @@ fn fn_item_iterator_take(text: &str) -> String {
     take_fn(text.chars(), 3).collect()
 }
 
-fn char_indices_take(text: &str) -> String {
-    text.char_indices().take(3).map(|(_, ch)| ch).collect()
-}
-
 fn boxed_chars_take(text: &str) -> String {
     Box::new(text.chars()).take(3).collect()
+}
+
+fn peekable_chars_take(text: &str) -> String {
+    text.chars().peekable().take(3).collect()
+}
+
+fn chained_adapter_chars_take(text: &str) -> Vec<(usize, char)> {
+    text.chars().fuse().enumerate().take(3).collect()
 }
 
 /// Do not use `label.chars().take(limit)`.
 #[doc = "label.chars().take(limit)"]
 fn documented() -> &'static str {
     "text.chars().take(3)"
+}
+
+fn char_indices_offset_inspection(text: &str) -> Vec<usize> {
+    text.char_indices().take(3).map(|(idx, _)| idx).collect()
 }
 
 fn slice_iter_take(text: &str, limit: usize) -> String {

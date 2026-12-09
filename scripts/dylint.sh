@@ -291,8 +291,8 @@ fi
 
 # DYLINT_RUSTFLAGS reaches rustc only for workspace packages through
 # RUSTC_WORKSPACE_WRAPPER. Set the warning level after any caller flags.
-# Forbid `scalar_clip` so `Chars::take` / `CharIndices::take` cannot be
-# bypassed with `#[allow]` or `#[expect]`. Keep `test_flake` visible even
+# Forbid `scalar_clip` so `Chars::take` (including prefix-preserving adapters)
+# cannot be bypassed with `#[allow]` or `#[expect]`. Keep `test_flake` visible even
 # with an inline allow so the policy gate below enforces allowlist shrinkage.
 dylint_rustflags="${RUSTFLAGS:+$RUSTFLAGS }-D warnings -F scalar_clip --force-warn=test_flake"
 

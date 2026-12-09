@@ -302,30 +302,31 @@ async function rustFindings(input = process.stdin, root = process.cwd()) {
     return findings;
 }
 
-async function runTestFlakeDylint(root, library, args) {
-    if (!library) throw new Error("The Rust baseline check needs the current test_flake library");
+function runLocalDylint(root, library, rustflags, args) {
+    if (!library) throw new Error("The Rust Dylint check needs the current local lint library");
     const env = { ...process.env };
-    env.DYLINT_RUSTFLAGS = [env.RUSTFLAGS, "-A scalar_clip", "--force-warn=test_flake"].filter(Boolean).join(" ");
+    env.DYLINT_RUSTFLAGS = [env.RUSTFLAGS, ...rustflags].filter(Boolean).join(" ");
     delete env.RUSTFLAGS;
     delete env.CARGO_ENCODED_RUSTFLAGS;
     if (env.CARGO_TARGET_DIR) env.CARGO_TARGET_DIR = resolve(env.CARGO_TARGET_DIR);
-    const output = execFileSync("cargo", [
+    return execFileSync("cargo", [
         "dylint", "--no-metadata", "--fail-on-no-libraries", "--lib-path", resolve(library),
         "--", "--locked", "--message-format=json", ...args,
     ], { cwd: root, env, encoding: "utf8", maxBuffer, stdio: ["ignore", "pipe", "inherit"] });
+}
+
+async function runTestFlakeDylint(root, library, args) {
+    const output = runLocalDylint(root, library, ["-A scalar_clip", "--force-warn=test_flake"], args);
     return rustFindings(Readable.from([output]), root);
 }
 
 async function runScalarClipFixture(root, library) {
-    const env = { ...process.env };
-    env.DYLINT_RUSTFLAGS = [env.RUSTFLAGS, "--force-warn=scalar_clip", "-A test_flake"].filter(Boolean).join(" ");
-    delete env.RUSTFLAGS;
-    delete env.CARGO_ENCODED_RUSTFLAGS;
-    if (env.CARGO_TARGET_DIR) env.CARGO_TARGET_DIR = resolve(env.CARGO_TARGET_DIR);
-    const output = execFileSync("cargo", [
-        "dylint", "--no-metadata", "--fail-on-no-libraries", "--lib-path", resolve(library),
-        "--", "--locked", "--message-format=json", "--test", "scalar_clip",
-    ], { cwd: root, env, encoding: "utf8", maxBuffer, stdio: ["ignore", "pipe", "inherit"] });
+    const output = runLocalDylint(
+        root,
+        library,
+        ["--force-warn=scalar_clip", "-A test_flake"],
+        ["--test", "scalar_clip"],
+    );
     const hits = [];
     for await (const line of createInterface({ input: Readable.from([output]), crlfDelay: Infinity })) {
         if (!line.startsWith("{")) continue;
@@ -459,8 +460,9 @@ async function main() {
             "tests/scalar_clip.rs:21:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
             "tests/scalar_clip.rs:25:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
             "tests/scalar_clip.rs:29:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
-            "tests/scalar_clip.rs:34:clip text with jmodguard::scalars::clip; do not build a prefix with CharIndices::take",
+            "tests/scalar_clip.rs:34:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
             "tests/scalar_clip.rs:38:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:42:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
         ].sort();
         if (scalarClipActual.join("\n") !== scalarClipExpected.join("\n")) {
             throw new Error(`Unexpected scalar_clip fixture diagnostics:\n${scalarClipActual.join("\n")}`);

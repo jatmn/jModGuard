@@ -38,7 +38,7 @@ dylint_linting::declare_lint! {
 dylint_linting::declare_lint! {
     pub SCALAR_CLIP,
     Warn,
-    "clipping text with Chars::take or CharIndices::take instead of jmodguard::scalars::clip"
+    "clipping text with Chars::take instead of jmodguard::scalars::clip"
 }
 
 dylint_linting::impl_lint_pass!(TestFlake => [TEST_FLAKE]);
@@ -84,36 +84,50 @@ impl<'tcx> LateLintPass<'tcx> for ScalarClip {
         {
             return;
         }
-        let Some(iter_name) = scalar_iter_name(cx, receiver_ty) else {
+        if !is_chars_iter(cx, receiver_ty) {
             return;
-        };
+        }
         cx.emit_span_lint(
             SCALAR_CLIP,
             expr.span.source_callsite(),
-            FlakeDiagnostic(format!(
-                "clip text with jmodguard::scalars::clip; do not build a prefix with {iter_name}::take"
-            )),
+            FlakeDiagnostic(
+                "clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take"
+                    .to_owned(),
+            ),
         );
     }
 }
 
-fn scalar_iter_name<'tcx>(cx: &LateContext<'tcx>, mut ty: ty::Ty<'tcx>) -> Option<&'static str> {
+fn is_chars_iter<'tcx>(cx: &LateContext<'tcx>, mut ty: ty::Ty<'tcx>) -> bool {
     loop {
         ty = ty.peel_refs();
         if let Some(boxed) = ty.boxed_ty() {
             ty = boxed;
             continue;
         }
-        break;
-    }
-    let ty::Adt(adt_def, _) = ty.kind() else {
-        return None;
-    };
-    let path = ty::print::with_no_trimmed_paths!(cx.tcx.def_path_str(adt_def.did()));
-    match path.as_str() {
-        "core::str::iter::Chars" | "std::str::Chars" => Some("Chars"),
-        "core::str::iter::CharIndices" | "std::str::CharIndices" => Some("CharIndices"),
-        _ => None,
+        let ty::Adt(adt_def, args) = ty.kind() else {
+            return false;
+        };
+        let path = ty::print::with_no_trimmed_paths!(cx.tcx.def_path_str(adt_def.did()));
+        match path.as_str() {
+            "core::str::iter::Chars" | "std::str::Chars" => return true,
+            // Prefix-preserving standard iterator adapters still yield the same
+            // leading Unicode scalar sequence as `Chars`.
+            "core::iter::adapters::peekable::Peekable"
+            | "core::iter::adapters::fuse::Fuse"
+            | "core::iter::adapters::enumerate::Enumerate"
+            | "core::iter::adapters::inspect::Inspect"
+            | "std::iter::Peekable"
+            | "std::iter::Fuse"
+            | "std::iter::Enumerate"
+            | "std::iter::Inspect" => {
+                let Some(inner) = args.types().next() else {
+                    return false;
+                };
+                ty = inner;
+            }
+            _ => return false,
+        }
     }
 }
 

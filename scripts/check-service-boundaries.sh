@@ -113,10 +113,10 @@ RUST_STRIP_CODE_AWK="$(cat <<'AWK'
 AWK
 )"
 
-# Display clipping (`Chars::take` / `CharIndices::take`) is enforced with full
-# type resolution by the repo-owned Dylint `scalar_clip` lint (`-F scalar_clip`
-# in `scripts/dylint.sh`). Here we scan Rust sources for inner `#![allow(...)]`
-# attributes skipped by Clippy's `allow_attributes` lint.
+# Display clipping (`Chars::take`, including prefix-preserving adapters) is
+# enforced with full type resolution by the repo-owned Dylint `scalar_clip` lint
+# (`-F scalar_clip` in `scripts/dylint.sh`). Here we scan Rust sources for inner
+# `#![allow(...)]` attributes skipped by Clippy's `allow_attributes` lint.
 inner_allow_hits() {
   awk "$RUST_STRIP_CODE_AWK"'
     function find_allow_in_attr(start, end,    i, depth, close_idx, seg_start, seg_end, seen_pred, hit, t) {
@@ -881,10 +881,17 @@ check_tree() {
     fi
   done
   local output names found
-  output="$(
+  # Prefer --offline when ~/.cargo/registry is already populated, but fall back
+  # to locked online resolution when boundaries runs alone on a cold CI cache.
+  if ! output="$(
     cargo tree --locked --offline -p "$package" "${flags[@]}" \
-      --edges normal,build --prefix none --format '{p}'
-  )"
+      --edges normal,build --prefix none --format '{p}' 2>/dev/null
+  )"; then
+    output="$(
+      cargo tree --locked -p "$package" "${flags[@]}" \
+        --edges normal,build --prefix none --format '{p}'
+    )"
+  fi
   names="$(printf '%s\n' "$output" | awk 'NF { print $1 }' | sort -u)"
   found="$(
     comm -12 <(printf '%s\n' "${forbidden[@]}" | sort -u) <(printf '%s\n' "$names")
