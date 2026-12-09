@@ -23,6 +23,15 @@ const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.
 const { config: transitionConfig } = (await import('../tools/webui/node_modules/react-transition-group/cjs/index.js')).default;
 transitionConfig.disabled = true;
 const mantine = await import('../tools/webui/mantine.js');
+const extractedModules = {
+  ...(await import('../frontend/api-client.js')),
+  ...(await import('../frontend/snowflake.js')),
+  ...(await import('../frontend/resource-format.js')),
+  ...(await import('../frontend/deletions-model.js')),
+};
+const extractedEntries = Object.entries(extractedModules);
+const extractedParamNames = extractedEntries.map(([name]) => name);
+const extractedParamValues = extractedEntries.map(([, value]) => value);
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
@@ -46,6 +55,7 @@ const createFrontendApp = new Function(
   'React', 'useSyncExternalStore', 'useState', 'useEffect', 'useLayoutEffect', 'useRef',
   'createContext', 'useContext', 'useId', 'createRoot', 'flushSync',
   ...mantineParamNames,
+  ...extractedParamNames,
   'fetch', 'console', 'AbortController', 'URLSearchParams', 'URL', 'Blob', 'Event', 'Date', 'JSON',
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
   'confirm', 'alert', 'prompt', 'crypto', 'navigator',
@@ -204,6 +214,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef,
     createContext, useContext, useId, createRoot, flushSync,
     ...mantineParamValues,
+    ...extractedParamValues,
     fetchImpl, console, AbortController, URLSearchParams, win.URL, win.Blob, win.Event, TestDate, json,
     timerApi.setTimeout, timerApi.clearTimeout, timerApi.setInterval, timerApi.clearInterval,
     () => { throw new Error('native confirm() must not be called'); },

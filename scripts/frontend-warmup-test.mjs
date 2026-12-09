@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import * as apiClient from "../frontend/api-client.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
@@ -19,6 +20,7 @@ function loadFrontend(fetchImpl, clock, timers) {
   const now = clock || { ms: 0 };
   let view = "startup-view";
   const context = vm.createContext({
+    ...apiClient,
     fetch: fetchImpl, showView(next) { view = next; },
     ui: { getSnapshot: () => ({ view }) },
     setStartupStatus() {}, showPreviewUnavailable() {},

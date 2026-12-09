@@ -1,6 +1,50 @@
 import { createState, useStore } from "./state.js";
 import { Appearance, useAppearance, WebuiTheme } from "./appearance.js";
 import {
+  API_WARMUP_BUDGET_MS,
+  ORIGIN_REACHABILITY_BUDGET_MS,
+  apiBase,
+  apiError,
+  apiUrl,
+  authUrl,
+  botActionPhase,
+  canonicalSaveBody,
+  isApiWarmup,
+  isOriginStarting,
+  isUnauthenticated,
+  originGaveUpMessage,
+  pageEnrollmentFor,
+  parseRetryAfterMs,
+  saveFailureState,
+} from "./api-client.js";
+import {
+  DELETION_ATTENTION,
+  DELETION_METHODS,
+  DELETION_STATES,
+  deletionReference,
+  deletionResultText,
+  newDeletionRequestId,
+} from "./deletions-model.js";
+import {
+  ESTIMATE_HOURS_30_DAYS,
+  RESOURCES_HELP,
+  RESOURCE_PROCESSES,
+  UNAVAILABLE,
+  cpuPercent,
+  cpuScale,
+  formatBytes,
+  formatDuration,
+  formatInstant,
+  formatMemoryMiB,
+  formatRate,
+  formatResourcePercent,
+  hostingCost,
+  memoryBlocks,
+  memoryLimitBytes,
+  resourceFreshness,
+} from "./resource-format.js";
+import { parseLogFilterId, parseSnowflake, splitIds } from "./snowflake.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -2479,73 +2523,6 @@ function PlatformAnalytics() {
 // stale. Nothing is drawn as 0 unless it was measured as 0.
 // ---------------------------------------------------------------------------
 
-const RESOURCES_HELP = [
-  "CPU and memory readings and limits come from the cgroups sampled by the bot and API.",
-  "The API is sampled every 5 seconds; the bot saves its status and both processes' history once a minute.",
-  "1h and 24h use minute rollups kept 48 hours; 7d and 30d use hourly rollups kept 31 days.",
-  "Activity counts cover this application. The database client does not report rows read.",
-];
-
-const RESOURCE_PROCESSES = [
-  ["bot", "Bot"],
-  ["api", "API"],
-];
-
-const UNAVAILABLE = "Unavailable";
-
-function formatBytes(bytes) {
-  if (bytes == null || !Number.isFinite(bytes)) return null;
-  const units = [[1e9, "GB"], [1e6, "MB"], [1e3, "KB"]];
-  for (const [size, unit] of units) if (Math.abs(bytes) >= size) return `${(bytes / size).toFixed(1)} ${unit}`;
-  return `${Math.round(bytes)} B`;
-}
-
-function formatRate(value) {
-  if (value == null || !Number.isFinite(value)) return null;
-  if (value === 0) return "0";
-  return value >= 100 ? formatExact(Math.round(value)) : value >= 10 ? value.toFixed(1) : value.toFixed(2);
-}
-
-function formatDuration(ms) {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return null;
-  const minutes = Math.floor(ms / 60000);
-  if (minutes < 1) return `${Math.floor(ms / 1000)} s`;
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours} h ${minutes % 60} min`;
-  return `${Math.floor(hours / 24)} d ${hours % 24} h`;
-}
-
-function formatInstant(ms) {
-  return ms ? new Date(ms).toLocaleString(undefined, { timeZoneName: "short" }) : null;
-}
-
-// CPU as a percentage of the container quota when one exists, otherwise of
-// one CPU. Tenths of a percent of one CPU come from the API.
-function cpuScale(limit) {
-  const millicores = limit?.Millicores;
-  return millicores > 0 ? { divisor: millicores / 1000, of: `of ${formatRate(millicores / 1000)} CPU limit`, max: 100 } : { divisor: 1, of: limit === "Unlimited" ? "of one CPU (no CPU limit)" : "of one CPU (limit unavailable)", max: null };
-}
-
-function cpuPercent(tenths, divisor) {
-  return tenths == null ? null : tenths / 10 / divisor;
-}
-
-function formatResourcePercent(value) {
-  return value == null ? "—" : `${formatRate(value)}%`;
-}
-
-function memoryLimitBytes(memory) {
-  return memory?.limit?.Bytes ?? null;
-}
-
-// The snapshot is fresh only while the response itself is recent.
-function resourceFreshness(current, generatedAtMs, nowMs = Date.now()) {
-  if (!current || current.availability !== "available") return "unavailable";
-  const drift = generatedAtMs ? Math.max(0, nowMs - generatedAtMs) : 0;
-  return current.stale || (current.age_ms ?? Infinity) + drift > (current.stale_after_ms ?? 0) ? "stale" : "fresh";
-}
-
 function resourceValue(text) {
   return text == null ? h("span", { className: "br-unavailable" }, UNAVAILABLE) : text;
 }
@@ -2568,38 +2545,6 @@ function resourceFacts(rows) {
     h("dl", { key: "facts", className: "du-facts" }, ...known.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, value)))),
     unknown.length ? h("p", { key: "unknown", className: "du-unknown" }, `Unavailable: ${unknown.join(", ")}.`) : null,
   ];
-}
-
-const BYTES_PER_MIB = 2 ** 20;
-const ESTIMATE_HOURS_30_DAYS = 30 * 24;
-const memoryMibFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-const hourlyCostFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
-
-function formatMemoryMiB(bytes) {
-  if (!Number.isFinite(bytes)) return null;
-  const mib = bytes / BYTES_PER_MIB;
-  if (mib > 0 && mib < 0.01) return "<0.01 MiB";
-  return `${memoryMibFormat.format(mib)} MiB`;
-}
-
-function memoryBlocks(bytes, blockMib) {
-  const blockBytes = blockMib * BYTES_PER_MIB;
-  const count = Math.max(1, Math.ceil(bytes / blockBytes));
-  const remaining = count * blockBytes - bytes;
-  const headroom = Math.floor(remaining / BYTES_PER_MIB * 100) / 100;
-  return {
-    count,
-    capacity: count * blockMib,
-    headroom: remaining > 0 && headroom === 0 ? "<0.01 MiB" : `${memoryMibFormat.format(headroom)} MiB`,
-  };
-}
-
-function hostingCost(hourly, hours) {
-  const cost = hourly * hours;
-  if (hourly == null || !Number.isFinite(cost)) return null;
-  const minimum = hours === 1 ? 0.00000001 : 0.01;
-  const formatted = hours === 1 ? hourlyCostFormat.format(cost) : cost.toFixed(2);
-  return cost > 0 && cost < minimum ? `<$${minimum.toFixed(hours === 1 ? 8 : 2)}` : `$${formatted}`;
 }
 
 function MemoryBillingPanel({ snapshot, nowMs }) {
@@ -4581,49 +4526,6 @@ function isPreview() {
   return !!(state.me && state.me.preview);
 }
 
-function apiBase() {
-  return ((typeof window !== "undefined" && window.JMODGUARD_API_BASE) || "").replace(/\/$/, "");
-}
-
-function apiUrl(path) {
-  return apiBase() + path;
-}
-
-function authUrl(path) {
-  const base = apiBase();
-  if (!base) return path;
-  return `${base}${path}?return_to=${encodeURIComponent(window.location.origin)}`;
-}
-
-function apiError(message, status, retryAfterMs) {
-  const err = new Error(message);
-  err.status = status;
-  err.retryAfterMs = retryAfterMs;
-  return err;
-}
-
-function parseRetryAfterMs(header, capSeconds = 30) {
-  if (!header) return 0;
-  const seconds = Number(header);
-  if (!Number.isFinite(seconds) || seconds < 0) return 0;
-  return Math.min(seconds, capSeconds) * 1000;
-}
-
-function isDiscordRateLimited(err) {
-  return !!err && (err.status === 429 || err.code === "discord_rate_limited");
-}
-
-function isUnauthenticated(err) {
-  const msg = String(err && err.message);
-  return (
-    err.status === 401 ||
-    err.code === "auth_lost" ||
-    msg.includes("discord authorization failed") ||
-    msg.includes("not authenticated") ||
-    msg === "session expired"
-  );
-}
-
 function stopPrivateWatchers() {
   readSessionEnding = true;
   analyticsCache.clear();
@@ -4656,29 +4558,6 @@ function reportApiError(error) {
   if (!handleAuthLoss(error)) toast(error.message || String(error), error.code === "save_pending" ? "info" : "error");
 }
 
-function isApiWarmup(err) {
-  return err.status === 503 && String(err && err.message) === "not ready";
-}
-
-function isOriginStarting(err) {
-  if (isDiscordRateLimited(err)) return false;
-  if (isApiWarmup(err)) return true;
-  if (!err || !err.status) return true;
-  if (err.status === 502 || err.status === 504) return true;
-  return err.status === 503 && String(err && err.message) === "HTTP 503";
-}
-
-const API_WARMUP_BUDGET_MS = 8 * 60 * 1000;
-
-const ORIGIN_REACHABILITY_BUDGET_MS = 90 * 1000;
-
-function originGaveUpMessage(err) {
-  if (isApiWarmup(err)) {
-    return "API did not become ready in time. Start the bot first and wait for database ready (migrate=true).";
-  }
-  return "Cannot reach the API. Check that the API container is running and that the Pull Zone OriginUrl rules send /api to it.";
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -4688,41 +4567,7 @@ function returnFromPreview() {
 }
 
 function pageEnrollment(path, method = "GET") {
-  // Bind edits and scoped reads to the membership this page loaded. Never
-  // fetch a new token or retry against a replacement installation.
-  const edit = path.match(
-    /^\/api\/guilds\/(\d+)\/(settings|rules|badwords|testbadwords|known-spam|known-bad-images|commands|templates|copy|logchannels|logfilters|ban|unban|actions|events|members|member-sync|bans|stats|analytics|cases|case-delete-roles|access-roles|server-names)(?:\/|\?|$)/,
-  );
-  if (
-    edit &&
-    (method !== "GET" ||
-      [
-        "rules",
-        "badwords",
-        "known-spam",
-        "known-bad-images",
-        "commands",
-        "templates",
-        "logchannels",
-        "actions",
-        "events",
-        "members",
-        "member-sync",
-        "bans",
-        "stats",
-        "analytics",
-        "cases",
-        "case-delete-roles",
-        "access-roles",
-        "server-names",
-      ].includes(edit[2])) &&
-    edit[1] !== "0" &&
-    edit[1] === state.guildId &&
-    state.config?.enrollment_id
-  ) {
-    return state.config.enrollment_id;
-  }
-  return null;
+  return pageEnrollmentFor(path, method, state.guildId, state.config?.enrollment_id);
 }
 
 function credentialedOpts(path, method) {
@@ -4750,23 +4595,6 @@ async function api(path, method = "GET", body = null, signal, reconcileRecovered
     (method !== "POST" || body !== null);
   if (save) return submitSave(path, method, body, signal, reconcileRecovered);
   return apiRequest(path, method, body, signal);
-}
-
-function canonicalSaveBody(value) {
-  if (Array.isArray(value)) return value.map(canonicalSaveBody);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalSaveBody(value[key])]));
-  }
-  return value;
-}
-
-// Failed/pending requests retain identity; only the existing explicit
-// expiry or reviewed-unknown paths may discard it.
-function saveFailureState(error) {
-  if (error.code === "save_expired") return "expired";
-  if (error.code === "save_unknown") return "unknown";
-  if (error.code === "save_pending") return "pending";
-  return "unresolved";
 }
 
 async function submitSave(path, method, body, signal, reconcileRecovered) {
@@ -4907,14 +4735,6 @@ async function downloadPrivate(path, filename) {
   link.click();
   link.remove();
   URL.revokeObjectURL(url);
-}
-
-// Receipt progress is distinct from reconciliation of the saved mapping.
-function botActionPhase(job) {
-  if (["pending", "claimed", "running"].includes(job.state)) return "active";
-  if (job.state === "succeeded") return "succeeded";
-  if (["failed", "uncertain", "cancelled", "expired"].includes(job.state)) return "terminal";
-  return "invalid";
 }
 
 async function submitBotAction(path, method, body) {
@@ -5804,7 +5624,7 @@ function OwnerInfraStrip({ guildId: _guildId }) {
   const dbStale = Boolean(targetDb && targetDb.usage != null && (targetDb.stale === true || targetDb.status === "stale"));
   const botProcess = infra?.resources?.processes?.bot;
   const botCurrent = botProcess?.current;
-  const botFreshness = botCurrent ? resourceFreshness(botCurrent, infra?.resources?.generated_at_ms) : "unavailable";
+  const botFreshness = botCurrent ? resourceFreshness(botCurrent, infra?.resources?.generated_at_ms, Date.now()) : "unavailable";
   const botMemBytes = botCurrent?.memory?.program_bytes ?? null;
   const botLimit = memoryLimitBytes(botCurrent?.memory);
   const botPct = botMemBytes != null && botLimit ? Math.min(100, Math.max(0, Math.round((botMemBytes / botLimit) * 100))) : null;
@@ -8187,39 +8007,6 @@ function RuleEditor({ record: r }) {
       h(RuleAdvanced, { rule, names, onChange: refresh, pending }),
     ),
   );
-}
-
-function parseSnowflake(raw) {
-  const text = String(raw ?? "").trim();
-  if (!text) return "";
-  const mention = text.match(/^<(?:#|@!?|@&)(\d+)>$/);
-  if (mention) return mention[1];
-  const url = text.match(/discord(?:app)?\.com\/channels\/\d+\/(\d+)/i);
-  if (url) return url[1];
-  return /^\d+$/.test(text) ? text : "";
-}
-
-function parseLogFilterId(raw, kind) {
-  const value = String(raw ?? "").trim();
-  const match = kind === "user" ? value.match(/^<@!?(\d+)>$/) : value.match(/^<#(\d+)>$/);
-  const url =
-    kind === "channel"
-      ? value.match(/^https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/channels\/\d+\/(\d+)\/?$/i)
-      : null;
-  const id = match?.[1] || url?.[1] || (/^\d+$/.test(value) ? value : "");
-  return id && /[1-9]/.test(id) ? id : "";
-}
-
-function splitIds(s) {
-  const ids = [];
-  for (const raw of String(s ?? "").split(",")) {
-    const token = raw.trim();
-    if (!token) continue;
-    const id = parseSnowflake(token);
-    if (!id) throw new Error("Enter Discord IDs as digits, mentions, or channel URLs");
-    ids.push(id);
-  }
-  return ids;
 }
 
 // A rule's escalation steps in plain words (#620), e.g. "Strike 1: Warn · Strike 3: Timeout 10 min".
@@ -14723,74 +14510,6 @@ function tabBans() {
       ),
     ),
   );
-}
-const DELETION_METHODS = [
-  ["discord_dm", "A direct message from that account"],
-  ["server_message", "A message from that account in this server"],
-  ["signed_in_ticket", "A support ticket the account opened while signed in"],
-  ["other_channel", "Another reply from that account"],
-];
-
-const DELETION_STATES = {
-  verifying: { label: "Waiting for verification", badge: "badge-warning" },
-  verified: { label: "Verified, waiting for confirmation", badge: "badge-info" },
-  queued: { label: "In progress", badge: "badge-info" },
-  attention: { label: "Needs attention", badge: "badge-error" },
-  complete: { label: "Complete", badge: "badge-success" },
-};
-
-const DELETION_ATTENTION = {
-  moderation_in_progress: "A ban for this account is still being recorded. Retry in a few minutes.",
-  evidence_cleanup_pending: "Private evidence files could not be deleted yet. Check evidence storage, then retry.",
-  cases_remaining: "A moderation case still names this account. Retry, or remove the case.",
-  erasure_failed: "The erasure stopped before finishing. Retry. If it keeps stopping, contact the bot operator.",
-  servers_missing: "Some servers have no finished request yet. The result is shown once every server is complete.",
-};
-
-const DELETION_COUNTS = [
-  ["directory_entries", "member-directory entries"],
-  ["message_snapshots", "saved message snapshots"],
-  ["cases_redacted", "moderation cases edited"],
-  ["history_entries", "case history entries edited"],
-  ["evidence_items", "evidence items removed"],
-  ["audit_records", "unresolved audit records"],
-  ["core_records", "warnings, ban list and audit log records"],
-];
-
-function newDeletionRequestId() {
-  return crypto.randomUUID().replaceAll("-", "");
-}
-
-function deletionReference(id) {
-  return String(id || "").slice(0, 8).toUpperCase();
-}
-
-function deletionDate(ms) {
-  return Number.isFinite(ms) ? new Date(ms).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }) : "an unknown date";
-}
-
-// Private result for the handler to send the requester. It never contains the
-// requester's ID, names or message text.
-function deletionResultText(request, where) {
-  const result = request.result || {};
-  const removed = DELETION_COUNTS
-    .filter(([key]) => Number(result[key]) > 0)
-    .map(([key, label]) => `${result[key]} ${label}`);
-  const lines = [
-    `Your data deletion request (reference ${deletionReference(request.request_id)}) for ${where} was completed on ${deletionDate(request.completed_at_ms)}.`,
-    removed.length
-      ? `We removed or redacted: ${removed.join(", ")}.`
-      : Number(result.retained_active_bans) > 0
-        ? "Apart from the active ban described below, we found no stored data about your account to remove."
-        : "We found no stored data about your account.",
-    "Your Discord ID, message excerpts and other identifying details were removed from moderation cases and their history. Other members' information in those cases was kept.",
-    "Moderation actions already taken in Discord, such as bans, were not changed, and messages already posted to Discord are handled by Discord and the server.",
-  ];
-  if (Number(result.retained_active_bans) > 0) {
-    lines.push("An active ban keeps only your Discord ID, so the ban can still be lifted later. Ask us again after it ends if you want that removed too.");
-  }
-  lines.push("If you stay in or rejoin the server, new activity can create new records. Backups taken earlier expire under our hosting provider's retention period.");
-  return lines.join("\n\n");
 }
 
 function DeletionStatus({ request }) {

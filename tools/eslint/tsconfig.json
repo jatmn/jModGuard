@@ -33,6 +33,10 @@
     "../../frontend/list-controls.js",
     "../../frontend/charts.js",
     "../../frontend/administration.js",
+    "../../frontend/api-client.js",
+    "../../frontend/snowflake.js",
+    "../../frontend/resource-format.js",
+    "../../frontend/deletions-model.js",
     "../webui/mantine.js"
   ]
 }
