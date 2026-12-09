@@ -492,6 +492,53 @@ fn format_artifact_record(
     }
 }
 
+fn register_pre_restore_from_poll(
+    app: &ApiState,
+    poll: &serde_json::Value,
+) -> Option<BackupArtifactRecord> {
+    poll["pre_restore_artifact_id"]
+        .as_str()
+        .and_then(|bot_art_id| {
+            let summary: ExportArtifactSummary =
+                serde_json::from_value(poll["pre_restore_summary"].clone()).ok()?;
+            let local_id = format!("pre-{:016x}", rand::random::<u64>());
+            let rec = format_artifact_record(local_id, "pre_restore", &summary);
+            app.backups.register_artifact(
+                rec.clone(),
+                ArtifactStorage::BotRemote {
+                    artifact_id: bot_art_id.to_owned(),
+                },
+            );
+            Some(rec)
+        })
+}
+
+async fn fail_restore_preview(
+    app: &Arc<ApiState>,
+    actor: u64,
+    staged_path: &std::path::Path,
+    archive_sha256: String,
+    error: anyhow::Error,
+) -> BackupErrorResponse {
+    let _ = std::fs::remove_file(staged_path);
+    write_audit(
+        app,
+        actor,
+        BackupAuditInsert {
+            created_at: chrono::Utc::now().timestamp(),
+            actor_user_id: i64::try_from(actor).unwrap_or(0),
+            action: BackupAuditAction::RestorePreviewed,
+            core_schema_version: None,
+            guild_schema_versions: BTreeMap::new(),
+            archive_checksum: Some(archive_sha256),
+            outcome: BackupAuditOutcome::Failed,
+            detail: Some(format!("{error:#}")),
+        },
+    )
+    .await;
+    json_error(StatusCode::BAD_REQUEST, format!("{error:#}"))
+}
+
 /// Reconcile a previously `unknown` bot restore job once the writer link recovers.
 /// Serialized by `reconcile_lock` and matched strictly against the exact job ID so
 /// a delayed status response can never clear maintenance for a newer restore.
@@ -570,21 +617,7 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
         return;
     }
     if matches!(state, "succeeded" | "failed" | "recovery_required") {
-        let pre_record = poll["pre_restore_artifact_id"]
-            .as_str()
-            .and_then(|bot_art_id| {
-                let summary: ExportArtifactSummary =
-                    serde_json::from_value(poll["pre_restore_summary"].clone()).ok()?;
-                let local_id = format!("pre-{:016x}", rand::random::<u64>());
-                let rec = format_artifact_record(local_id, "pre_restore", &summary);
-                app.backups.register_artifact(
-                    rec.clone(),
-                    ArtifactStorage::BotRemote {
-                        artifact_id: bot_art_id.to_owned(),
-                    },
-                );
-                Some(rec)
-            });
+        let pre_record = register_pre_restore_from_poll(app, &poll);
         let finished_at = chrono::Utc::now().timestamp();
         app.backups
             .inner
@@ -1345,23 +1378,9 @@ pub async fn restore_preview(
     let encrypted = match peek_archive_encryption(&staged_path) {
         Ok(enc) => enc,
         Err(error) => {
-            let _ = std::fs::remove_file(&staged_path);
-            write_audit(
-                &app,
-                actor,
-                BackupAuditInsert {
-                    created_at: chrono::Utc::now().timestamp(),
-                    actor_user_id: i64::try_from(actor).unwrap_or(0),
-                    action: BackupAuditAction::RestorePreviewed,
-                    core_schema_version: None,
-                    guild_schema_versions: BTreeMap::new(),
-                    archive_checksum: Some(archive_sha256),
-                    outcome: BackupAuditOutcome::Failed,
-                    detail: Some(format!("{error:#}")),
-                },
-            )
-            .await;
-            return Err(json_error(StatusCode::BAD_REQUEST, format!("{error:#}")));
+            return Err(
+                fail_restore_preview(&app, actor, &staged_path, archive_sha256, error).await,
+            );
         }
     };
 
@@ -1371,23 +1390,9 @@ pub async fn restore_preview(
         match preview_restore_archive(&app.db, &app.tenant, &staged_path, None).await {
             Ok(p) => Some(p),
             Err(error) => {
-                let _ = std::fs::remove_file(&staged_path);
-                write_audit(
-                    &app,
-                    actor,
-                    BackupAuditInsert {
-                        created_at: chrono::Utc::now().timestamp(),
-                        actor_user_id: i64::try_from(actor).unwrap_or(0),
-                        action: BackupAuditAction::RestorePreviewed,
-                        core_schema_version: None,
-                        guild_schema_versions: BTreeMap::new(),
-                        archive_checksum: Some(archive_sha256),
-                        outcome: BackupAuditOutcome::Failed,
-                        detail: Some(format!("{error:#}")),
-                    },
-                )
-                .await;
-                return Err(json_error(StatusCode::BAD_REQUEST, format!("{error:#}")));
+                return Err(
+                    fail_restore_preview(&app, actor, &staged_path, archive_sha256, error).await,
+                );
             }
         }
     };
@@ -2215,21 +2220,7 @@ async fn run_restore_via_bot_writer(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pending_bot_restore = None;
-            let pre_record = poll["pre_restore_artifact_id"]
-                .as_str()
-                .and_then(|bot_art_id| {
-                    let summary: ExportArtifactSummary =
-                        serde_json::from_value(poll["pre_restore_summary"].clone()).ok()?;
-                    let local_id = format!("pre-{:016x}", rand::random::<u64>());
-                    let rec = format_artifact_record(local_id, "pre_restore", &summary);
-                    app.backups.register_artifact(
-                        rec.clone(),
-                        ArtifactStorage::BotRemote {
-                            artifact_id: bot_art_id.to_owned(),
-                        },
-                    );
-                    Some(rec)
-                });
+            let pre_record = register_pre_restore_from_poll(app, &poll);
             let err_msg = poll["error"]
                 .as_str()
                 .unwrap_or("bot restore failed")

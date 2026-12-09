@@ -378,33 +378,88 @@ pub(crate) async fn enforce(
         return ReportDisposition::Consumed;
     }
     if !policy.still_proving(app, &found) {
-        let vars = BTreeMap::from([
-            ("rule".into(), name.into()),
-            ("mention".into(), format!("<@{}>", found.author)),
-            ("user_id".into(), found.author.to_string()),
-            ("source_channel_id".into(), found.channel.to_string()),
-            ("channel".into(), format!("<#{}>", found.channel)),
-            (
-                "action".into(),
-                "enforce skipped; matched observations were invalidated".into(),
-            ),
-            ("reason".into(), found.reason.clone()),
-            (
-                "content".into(),
-                "one or more proving messages were edited, deleted, or expired".into(),
-            ),
-        ]);
-        crate::logging::emit_to(
+        emit_automod_skip(
             app,
             http.as_ref(),
-            GuildId::new(found.guild),
-            "automod",
-            vars,
+            &found,
+            name,
+            "enforce skipped; matched observations were invalidated",
+            "one or more proving messages were edited, deleted, or expired",
         )
         .await;
         return ReportDisposition::Consumed;
     }
     punish_proven_match(app, http, cache, found, rule, name, rule_def, enrollment).await
+}
+
+async fn emit_automod_skip(
+    app: &Arc<BotState>,
+    http: &serenity::http::Http,
+    found: &Match,
+    name: &str,
+    action: &str,
+    content: &str,
+) {
+    let vars = BTreeMap::from([
+        ("rule".into(), name.into()),
+        ("mention".into(), format!("<@{}>", found.author)),
+        ("user_id".into(), found.author.to_string()),
+        ("source_channel_id".into(), found.channel.to_string()),
+        ("channel".into(), format!("<#{}>", found.channel)),
+        ("action".into(), action.into()),
+        ("reason".into(), found.reason.clone()),
+        ("content".into(), content.into()),
+    ]);
+    crate::logging::emit_to(app, http, GuildId::new(found.guild), "automod", vars).await;
+}
+
+fn spawn_reconciled_settlement(
+    app: &Arc<BotState>,
+    http: &Arc<serenity::http::Http>,
+    guild: u64,
+    channel: u64,
+    message: u64,
+    settlement: crate::automod_delete_marks::AutomodSettlement,
+) {
+    crate::logging::spawn_reconciled_automod_delete(
+        Arc::clone(app),
+        Arc::clone(http),
+        guild,
+        channel,
+        message,
+        settlement.rule_id,
+        settlement.rule_name,
+        settlement.reason,
+        settlement.retained,
+        settlement.fallback_to_bulk,
+    );
+}
+
+async fn settle_unconfirmed_delete_mark(
+    app: &Arc<BotState>,
+    http: &Arc<serenity::http::Http>,
+    guild: u64,
+    channel: u64,
+    message: u64,
+    delete_attempt: crate::automod_delete_marks::AutomodDeleteAttempt,
+) {
+    let removal =
+        app.automod_delete_marks
+            .remove_unconfirmed(guild, channel, message, delete_attempt);
+    if let Some(settlement) = removal.released_settlement.clone() {
+        spawn_reconciled_settlement(app, http, guild, channel, message, settlement);
+    }
+    if removal.action == crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete {
+        crate::logging::replay_unconfirmed_plain_delete(
+            app,
+            http.as_ref(),
+            GuildId::new(guild),
+            ChannelId::new(channel),
+            MessageId::new(message),
+            &removal,
+        )
+        .await;
+    }
 }
 
 // Member lookup, earlier deletes, and ban preparation can all outlive the
@@ -445,52 +500,25 @@ async fn punish_proven_match(
     .ok()
     .and_then(Result::ok);
     if member.is_none() {
-        let vars = BTreeMap::from([
-            ("rule".into(), name.into()),
-            ("mention".into(), format!("<@{}>", found.author)),
-            ("user_id".into(), found.author.to_string()),
-            ("source_channel_id".into(), found.channel.to_string()),
-            ("channel".into(), format!("<#{}>", found.channel)),
-            (
-                "action".into(),
-                "enforce skipped; membership could not be confirmed".into(),
-            ),
-            ("reason".into(), found.reason),
-            ("content".into(), "member lookup failed or timed out".into()),
-        ]);
-        crate::logging::emit_to(
+        emit_automod_skip(
             app,
             http.as_ref(),
-            GuildId::new(found.guild),
-            "automod",
-            vars,
+            &found,
+            name,
+            "enforce skipped; membership could not be confirmed",
+            "member lookup failed or timed out",
         )
         .await;
         return ReportDisposition::Consumed;
     }
     if !found.policy.clone().still_proving(app, &found) {
-        let vars = BTreeMap::from([
-            ("rule".into(), name.into()),
-            ("mention".into(), format!("<@{}>", found.author)),
-            ("user_id".into(), found.author.to_string()),
-            ("source_channel_id".into(), found.channel.to_string()),
-            ("channel".into(), format!("<#{}>", found.channel)),
-            (
-                "action".into(),
-                "enforce skipped; matched observations were invalidated".into(),
-            ),
-            ("reason".into(), found.reason.clone()),
-            (
-                "content".into(),
-                "one or more proving messages were edited, deleted, or expired".into(),
-            ),
-        ]);
-        crate::logging::emit_to(
+        emit_automod_skip(
             app,
             http.as_ref(),
-            GuildId::new(found.guild),
-            "automod",
-            vars,
+            &found,
+            name,
+            "enforce skipped; matched observations were invalidated",
+            "one or more proving messages were edited, deleted, or expired",
         )
         .await;
         return ReportDisposition::Consumed;
@@ -704,39 +732,15 @@ async fn punish_proven_match(
                         );
                     }
                 }
-                let removal = app.automod_delete_marks.remove_unconfirmed(
+                settle_unconfirmed_delete_mark(
+                    app,
+                    &http,
                     found.guild,
                     *channel,
                     *message,
                     delete_attempt,
-                );
-                if let Some(settlement) = removal.released_settlement.clone() {
-                    crate::logging::spawn_reconciled_automod_delete(
-                        std::sync::Arc::clone(app),
-                        Arc::clone(&http),
-                        found.guild,
-                        *channel,
-                        *message,
-                        settlement.rule_id,
-                        settlement.rule_name,
-                        settlement.reason,
-                        settlement.retained,
-                        settlement.fallback_to_bulk,
-                    );
-                }
-                if removal.action
-                    == crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-                {
-                    crate::logging::replay_unconfirmed_plain_delete(
-                        app,
-                        http.as_ref(),
-                        GuildId::new(found.guild),
-                        ChannelId::new(*channel),
-                        MessageId::new(*message),
-                        &removal,
-                    )
-                    .await;
-                }
+                )
+                .await;
                 delete_outcome(&error)
             }
             Ok(crate::discord::DiscordCall::Cancelled) | Err(_) => {
@@ -759,52 +763,24 @@ async fn punish_proven_match(
                         delete_attempt,
                     )
                 {
-                    crate::logging::spawn_reconciled_automod_delete(
-                        std::sync::Arc::clone(app),
-                        Arc::clone(&http),
+                    spawn_reconciled_settlement(
+                        app,
+                        &http,
                         found.guild,
                         *channel,
                         *message,
-                        settlement.rule_id,
-                        settlement.rule_name,
-                        settlement.reason,
-                        settlement.retained,
-                        settlement.fallback_to_bulk,
+                        settlement,
                     );
                 } else {
-                    let removal = app.automod_delete_marks.remove_unconfirmed(
+                    settle_unconfirmed_delete_mark(
+                        app,
+                        &http,
                         found.guild,
                         *channel,
                         *message,
                         delete_attempt,
-                    );
-                    if let Some(settlement) = removal.released_settlement.clone() {
-                        crate::logging::spawn_reconciled_automod_delete(
-                            std::sync::Arc::clone(app),
-                            Arc::clone(&http),
-                            found.guild,
-                            *channel,
-                            *message,
-                            settlement.rule_id,
-                            settlement.rule_name,
-                            settlement.reason,
-                            settlement.retained,
-                            settlement.fallback_to_bulk,
-                        );
-                    }
-                    if removal.action
-                        == crate::automod_delete_marks::UnconfirmedMarkRemoval::ReplayPlainDelete
-                    {
-                        crate::logging::replay_unconfirmed_plain_delete(
-                            app,
-                            http.as_ref(),
-                            GuildId::new(found.guild),
-                            ChannelId::new(*channel),
-                            MessageId::new(*message),
-                            &removal,
-                        )
-                        .await;
-                    }
+                    )
+                    .await;
                 }
                 CaseOutcome::Uncertain
             }

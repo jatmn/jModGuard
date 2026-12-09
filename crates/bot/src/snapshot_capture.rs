@@ -2033,36 +2033,13 @@ async fn run(app: Arc<BotState>, mut receiver: mpsc::Receiver<Work>) {
                             Ok(Some(SnapshotOutcome::Duplicate | SnapshotOutcome::Stale)) => {}
                             Ok(Some(SnapshotOutcome::CapacityRefused)) => {
                                 app.snapshots.gap_scope(&work.scope);
-                                update_health(
+                                handle_snapshot_capacity_refused(
                                     &app,
                                     &store,
                                     &work.scope,
                                     &mut health,
-                                    SnapshotHealthState::Paused,
-                                    Some("capacity"),
                                 )
                                 .await;
-                                if let Err(error) = store
-                                    .evict_snapshots(100, chrono::Utc::now().timestamp_millis())
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        "snapshot pressure eviction unavailable: {error:#}"
-                                    );
-                                    app.snapshots.cleanup_paused.lock().insert(
-                                        work.scope.placement().store_id().as_str().to_owned(),
-                                    );
-                                    update_health(
-                                        &app,
-                                        &store,
-                                        &work.scope,
-                                        &mut health,
-                                        SnapshotHealthState::Paused,
-                                        Some("cleanup_failed"),
-                                    )
-                                    .await;
-                                }
-                                tokio::task::yield_now().await;
                             }
                             Ok(None) => {}
                             Ok(Some(_)) => app.snapshots.gap(),
@@ -2178,36 +2155,13 @@ async fn run(app: Arc<BotState>, mut receiver: mpsc::Receiver<Work>) {
                                 .await
                             }
                             SnapshotOutcome::CapacityRefused => {
-                                update_health(
+                                handle_snapshot_capacity_refused(
                                     &app,
                                     &store,
                                     &work.scope,
                                     &mut health,
-                                    SnapshotHealthState::Paused,
-                                    Some("capacity"),
                                 )
                                 .await;
-                                if let Err(error) = store
-                                    .evict_snapshots(100, chrono::Utc::now().timestamp_millis())
-                                    .await
-                                {
-                                    tracing::warn!(
-                                        "snapshot pressure eviction unavailable: {error:#}"
-                                    );
-                                    app.snapshots.cleanup_paused.lock().insert(
-                                        work.scope.placement().store_id().as_str().to_owned(),
-                                    );
-                                    update_health(
-                                        &app,
-                                        &store,
-                                        &work.scope,
-                                        &mut health,
-                                        SnapshotHealthState::Paused,
-                                        Some("cleanup_failed"),
-                                    )
-                                    .await;
-                                }
-                                tokio::task::yield_now().await;
                             }
                             _ => {}
                         }
@@ -2457,6 +2411,43 @@ fn apply_cached_edit_prior(
             "from memory cache; current edit not retained (capacity); observation gap".into(),
         );
     }
+}
+
+async fn handle_snapshot_capacity_refused(
+    app: &BotState,
+    store: &GuildDataStore,
+    scope: &GuildDataScope,
+    health: &mut HashMap<String, (Instant, SnapshotHealthState, Option<&'static str>)>,
+) {
+    update_health(
+        app,
+        store,
+        scope,
+        health,
+        SnapshotHealthState::Paused,
+        Some("capacity"),
+    )
+    .await;
+    if let Err(error) = store
+        .evict_snapshots(100, chrono::Utc::now().timestamp_millis())
+        .await
+    {
+        tracing::warn!("snapshot pressure eviction unavailable: {error:#}");
+        app.snapshots
+            .cleanup_paused
+            .lock()
+            .insert(scope.placement().store_id().as_str().to_owned());
+        update_health(
+            app,
+            store,
+            scope,
+            health,
+            SnapshotHealthState::Paused,
+            Some("cleanup_failed"),
+        )
+        .await;
+    }
+    tokio::task::yield_now().await;
 }
 
 async fn update_health(

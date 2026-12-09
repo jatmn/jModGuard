@@ -85,6 +85,28 @@ pub fn adaptive_backoff(attempt: u32, class: AdaptiveRetryClass) -> Duration {
     Duration::from_millis(base_ms.saturating_mul(1u64 << shift).min(5_000))
 }
 
+async fn adaptive_retry_or_bail(
+    attempt: u32,
+    batch_size: &mut usize,
+    error: anyhow::Error,
+) -> Result<()> {
+    let Some(class) = classify_adaptive_error(&error) else {
+        return Err(error);
+    };
+    if attempt >= MAX_ADAPTIVE_ATTEMPTS {
+        return Err(error);
+    }
+    if matches!(
+        class,
+        AdaptiveRetryClass::Oversize | AdaptiveRetryClass::Transient
+    ) && *batch_size > 1
+    {
+        *batch_size = (*batch_size / 2).max(1);
+    }
+    tokio::time::sleep(adaptive_backoff(attempt, class)).await;
+    Ok(())
+}
+
 async fn timed_sql<T, F>(op_name: &'static str, future: F) -> Result<T>
 where
     F: std::future::Future<Output = std::result::Result<T, libsql::Error>>,
@@ -541,22 +563,7 @@ async fn fetch_rowid_page_adaptive(
         .await;
         match result {
             Ok(page) => return Ok(page),
-            Err(error) => {
-                let Some(class) = classify_adaptive_error(&error) else {
-                    return Err(error);
-                };
-                if attempt == MAX_ADAPTIVE_ATTEMPTS {
-                    return Err(error);
-                }
-                if matches!(
-                    class,
-                    AdaptiveRetryClass::Oversize | AdaptiveRetryClass::Transient
-                ) && *page_size > 1
-                {
-                    *page_size = (*page_size / 2).max(1);
-                }
-                tokio::time::sleep(adaptive_backoff(attempt, class)).await;
-            }
+            Err(error) => adaptive_retry_or_bail(attempt, page_size, error).await?,
         }
     }
     unreachable!()
@@ -626,22 +633,7 @@ async fn fetch_pk_page_adaptive(
         .await;
         match result {
             Ok(page) => return Ok(page),
-            Err(error) => {
-                let Some(class) = classify_adaptive_error(&error) else {
-                    return Err(error);
-                };
-                if attempt == MAX_ADAPTIVE_ATTEMPTS {
-                    return Err(error);
-                }
-                if matches!(
-                    class,
-                    AdaptiveRetryClass::Oversize | AdaptiveRetryClass::Transient
-                ) && *page_size > 1
-                {
-                    *page_size = (*page_size / 2).max(1);
-                }
-                tokio::time::sleep(adaptive_backoff(attempt, class)).await;
-            }
+            Err(error) => adaptive_retry_or_bail(attempt, page_size, error).await?,
         }
     }
     unreachable!()
@@ -897,20 +889,7 @@ pub async fn restore_row_batch(
                     break;
                 }
                 Err(error) => {
-                    let Some(class) = classify_adaptive_error(&error) else {
-                        return Err(error);
-                    };
-                    if attempt >= MAX_ADAPTIVE_ATTEMPTS {
-                        return Err(error);
-                    }
-                    if matches!(
-                        class,
-                        AdaptiveRetryClass::Oversize | AdaptiveRetryClass::Transient
-                    ) && chunk_size > 1
-                    {
-                        chunk_size = (chunk_size / 2).max(1);
-                    }
-                    tokio::time::sleep(adaptive_backoff(attempt, class)).await;
+                    adaptive_retry_or_bail(attempt, &mut chunk_size, error).await?;
                     attempt += 1;
                 }
             }
@@ -1151,20 +1130,7 @@ async fn execute_raw_ddl_chunk_adaptive(
                     break;
                 }
                 Err(error) => {
-                    let Some(class) = classify_adaptive_error(&error) else {
-                        return Err(error);
-                    };
-                    if attempt >= MAX_ADAPTIVE_ATTEMPTS {
-                        return Err(error);
-                    }
-                    if matches!(
-                        class,
-                        AdaptiveRetryClass::Oversize | AdaptiveRetryClass::Transient
-                    ) && chunk_size > 1
-                    {
-                        chunk_size = (chunk_size / 2).max(1);
-                    }
-                    tokio::time::sleep(adaptive_backoff(attempt, class)).await;
+                    adaptive_retry_or_bail(attempt, &mut chunk_size, error).await?;
                     attempt += 1;
                 }
             }
