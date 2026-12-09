@@ -81,11 +81,16 @@ export const ICON_PATHS = {
 };
 
 // Fixed color intents. Each has a --icon-<intent> light and dark shade in style.css.
+/** @typedef {keyof typeof ICON_PATHS} IconName */
+/** @typedef {"danger" | "success" | "info" | "warning" | "analytics" | "members" | "neutral"} IconIntent */
+/** @typedef {{ icon: IconName, intent: IconIntent }} IconSpec */
+/** @type {readonly IconIntent[]} */
 export const ICON_INTENTS = ["danger", "success", "info", "warning", "analytics", "members", "neutral"];
 
 // One meaning per action, shared by every page: destructive red, restorative
 // green, edits and views blue, warnings amber, copy/cancel gray. Actions join the
 // set when a page uses them (warn: the Dashboard's Warns count).
+/** @satisfies {Record<string, IconSpec>} */
 export const ACTION_ICONS = {
   ban: { icon: "hammer", intent: "danger" },
   unban: { icon: "user-check", intent: "success" },
@@ -106,6 +111,7 @@ export const ACTION_ICONS = {
 
 // Sidebar and page navigation. Meanings match the Discord templates' emoji where
 // they overlap (#592: hammer for Bans, bar chart for Analytics); the Web UI draws SVGs.
+/** @satisfies {Record<string, IconSpec>} */
 export const NAV_ICONS = {
   dashboard: { icon: "layout-grid", intent: "info" },
   analytics: { icon: "bar-chart", intent: "analytics" },
@@ -143,6 +149,7 @@ export const NAV_ICONS = {
 // Dashboard Overview tiles (#608). Each count shows the icon and color of the page or
 // action it counts, so a tile and the sidebar item it summarizes look the same. The
 // Getting started links show the sidebar icon of the page they open (NAV_ICONS).
+/** @satisfies {Record<string, IconSpec>} */
 export const DASHBOARD_ICONS = {
   "rules-enabled": NAV_ICONS.rules,
   "rules-dry-run": ACTION_ICONS.view,
@@ -159,6 +166,7 @@ export const DASHBOARD_ICONS = {
 
 // Decorative: the accessible name always comes from the surrounding control or text.
 // Without an intent the icon follows its control's text color (used inside filled buttons).
+/** @param {{ name: IconName, intent?: IconIntent, className?: string }} props */
 export function Icon({ name, intent, className = "" }) {
   return React.createElement(
     "svg",

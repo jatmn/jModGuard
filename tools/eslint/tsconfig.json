@@ -1,0 +1,38 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "typeRoots": ["./node_modules/@types"],
+    "types": [],
+    "paths": {
+      "react": ["./node_modules/@types/react/index.d.ts"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "react-dom": ["./node_modules/@types/react-dom/index.d.ts"],
+      "react-dom/*": ["./node_modules/@types/react-dom/*"],
+      "@mantine/core": ["../webui/node_modules/@mantine/core/lib/index.d.mts"],
+      "@mantine/hooks": ["../webui/node_modules/@mantine/hooks/lib/index.d.mts"],
+      "@mantine/notifications": ["../webui/node_modules/@mantine/notifications/lib/index.d.mts"]
+    }
+  },
+  "include": [
+    "../../frontend/**/*.d.ts",
+    "../../frontend/**/*.ts",
+    "../../frontend/state.js",
+    "../../frontend/no-autofill.js",
+    "../../frontend/icons.js",
+    "../../frontend/appearance.js",
+    "../../frontend/list-controls.js",
+    "../../frontend/charts.js",
+    "../../frontend/administration.js",
+    "../webui/mantine.js"
+  ]
+}

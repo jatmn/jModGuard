@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024"],
+    "types": ["node"],
+    "paths": {
+      "esbuild": ["../webui/node_modules/esbuild/lib/main.d.ts"]
+    }
+  },
+  "include": [
+    "../webui/build.mjs"
+  ]
+}

@@ -9,7 +9,7 @@ help:
 	  '  make check-bot         clippy + tests + doctests for jmodguard-bot' \
 	  '  make check-api         webui build + clippy (both feature modes) + api tests + doctests' \
 	  '  make check-updater     clippy + tests + doctests for jmodguard-updater' \
-	  '  make check-frontend    ESLint + frontend test suites' \
+	  '  make check-frontend    ESLint + TypeScript check + frontend test suites' \
 	  '  make check-contracts   contracts lane (workflow, flakes, select-checks, facts, smt, shellcheck)' \
 	  '  make check-boundaries  service/dependency boundary checks' \
 	  '  make check-smt         Z3 SMT-LIB2 formal model verification' \

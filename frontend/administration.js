@@ -13,7 +13,204 @@ const h = React.createElement;
 // Access, snapshot freshness and mutation activity are independent dimensions.
 /** @typedef {"checking" | "allowed" | "denied"} OwnerAccess */
 /** @typedef {"fresh" | "stale"} SnapshotFreshness */
-const ui = createState({
+/** @typedef {"good" | "warn" | "bad" | "neutral"} NoticeTone */
+/** @typedef {"api" | "bot" | "webui"} ComponentName */
+/** @typedef {keyof typeof ACTION_ICONS} ActionMeaning */
+/** @typedef {Error & { status?: number, code?: string }} ApiError */
+/**
+ * @typedef {{
+ *   release_id: string,
+ *   source_sha: string,
+ *   published_at?: string,
+ *   digest?: string,
+ *   channel?: string,
+ *   result_schema?: number,
+ *   upgrade?: { guild_schema?: number },
+ * }} ReleaseInfo
+ */
+/**
+ * @typedef {{
+ *   base_image_sha?: string,
+ *   source_sha?: string,
+ *   executable_sha256?: string,
+ *   started_at?: number,
+ *   max_schema?: number,
+ *   guild_schema?: number | null,
+ *   self_update_enabled?: boolean,
+ * }} ObservedComponent
+ */
+/**
+ * @typedef {{
+ *   component: ComponentName,
+ *   channel: string,
+ *   cadence: string,
+ *   state: string,
+ *   observed_at?: number | null,
+ *   observed?: ObservedComponent | null,
+ *   installed_at?: number | null,
+ *   installed?: ReleaseInfo | null,
+ *   previous?: ReleaseInfo | null,
+ *   desired?: ReleaseInfo | null,
+ *   candidate?: ReleaseInfo | null,
+ *   checked_at?: number | null,
+ *   check_error?: string | null,
+ *   last_error?: string | null,
+ *   desired_launcher?: ReleaseInfo | null,
+ *   installed_launcher?: ReleaseInfo | null,
+ *   launcher_sha256?: string | null,
+ *   launcher_installed_at?: number | null,
+ * }} ComponentRecord
+ */
+/**
+ * @typedef {{
+ *   reason: string,
+ *   expected: { release_id: string, source_sha: string },
+ *   running?: string | null,
+ * }} BootMismatch
+ */
+/**
+ * @typedef {{
+ *   installable?: boolean,
+ *   reason?: string | null,
+ *   running?: number | null,
+ *   minimum?: number | null,
+ *   available?: number | null,
+ * }} ComponentCheckInfo
+ */
+/**
+ * @typedef {{
+ *   components: ComponentRecord[],
+ *   base_image_sha?: string,
+ *   boot_mismatches?: Partial<Record<ComponentName, BootMismatch>>,
+ *   compatibility?: Partial<Record<ComponentName, ComponentCheckInfo>>,
+ *   launchers?: Partial<Record<ComponentName, ComponentCheckInfo>>,
+ *   coordinated_upgrade_path?: string,
+ *   service_upgrade?: { phase: string, error?: string | null } | null,
+ *   webui_purge_pending?: string | null,
+ *   apply_enabled?: boolean,
+ *   webui_storage_configured?: boolean,
+ *   unattended_enabled?: boolean,
+ *   alert_channel?: string | null,
+ *   queued?: boolean,
+ * }} UpdatesSnapshot
+ */
+/**
+ * @typedef {{
+ *   id: string,
+ *   state: string,
+ *   phase?: string,
+ *   message?: string,
+ *   finished_at?: number | null,
+ *   error?: string | null,
+ * }} BackupJob
+ */
+/**
+ * @typedef {{
+ *   id: string,
+ *   kind: string,
+ *   filename: string,
+ *   encrypted?: boolean,
+ *   created_at_unix: number,
+ *   archive_bytes: number,
+ *   archive_sha256: string,
+ * }} BackupArtifact
+ */
+/**
+ * @typedef {{
+ *   id: string | number,
+ *   created_at: number,
+ *   actor_user_id: string | number,
+ *   action: string,
+ *   outcome: string,
+ *   archive_checksum?: string | null,
+ *   detail?: string | null,
+ * }} BackupAuditEntry
+ */
+/**
+ * @typedef {{
+ *   remote_database: boolean,
+ *   core_schema_family: string,
+ *   core_schema_version: number,
+ *   configured_stores: unknown[],
+ *   guild_schema_family: string,
+ *   guild_schema_version: number,
+ *   evidence_backend: string,
+ *   size_cap_bytes: number,
+ *   maintenance_active?: boolean,
+ * }} BackupDeploymentInfo
+ */
+/**
+ * @typedef {{
+ *   deployment?: BackupDeploymentInfo,
+ *   active_job?: BackupJob | null,
+ *   artifacts?: BackupArtifact[],
+ *   audit?: BackupAuditEntry[],
+ * }} BackupsPayload
+ */
+/**
+ * @typedef {{
+ *   store_id: string,
+ *   archive_family: string,
+ *   archive_version: number,
+ *   will_migrate?: boolean,
+ *   live_version?: number | null,
+ *   archive_rows: number,
+ *   live_rows?: number | null,
+ * }} BackupStorePreview
+ */
+/**
+ * @typedef {{
+ *   preview_id: string,
+ *   compatible: boolean,
+ *   refusal_reason?: string | null,
+ *   confirmation_phrase: string,
+ *   archive_sha256: string,
+ *   release_version: string,
+ *   archive_bytes: number,
+ *   core: {
+ *     archive_family: string,
+ *     archive_version: number,
+ *     will_migrate?: boolean,
+ *     live_version: number,
+ *     archive_rows: number,
+ *     live_rows: number,
+ *   },
+ *   guild_stores?: BackupStorePreview[],
+ *   evidence: {
+ *     included: boolean,
+ *     live_backend: string,
+ *     object_count: number,
+ *     total_bytes: number,
+ *   },
+ *   warnings?: string[],
+ * }} BackupPreview
+ */
+/**
+ * @typedef {{
+ *   section: "updates" | "backups",
+ *   snapshot: UpdatesSnapshot | null,
+ *   status: { message: string, tone: NoticeTone },
+ *   activity: "idle" | "busy",
+ *   freshness: SnapshotFreshness,
+ *   access: OwnerAccess,
+ *   signIn: "optional" | "required",
+ *   actionMessage: string,
+ *   policyRevision: number,
+ *   backups: BackupsPayload | null,
+ *   backupStatus: { message: string, tone: NoticeTone },
+ *   backupBusy: boolean,
+ *   backupPreview: BackupPreview | null,
+ *   backupUnlockId: string | null,
+ * }} AdminUiState
+ */
+/** @type {Record<NoticeTone, string>} */
+const ALERT_TONE_CLASS = { good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" };
+/** @type {Record<NoticeTone, string>} */
+const BADGE_TONE_CLASS = { good: "badge-success", warn: "badge-warning", bad: "badge-error", neutral: "" };
+/** @type {Record<ComponentName, string>} */
+const COMPONENT_DESCRIPTIONS = { api: "Dashboard service", bot: "Discord moderation", webui: "Browser workspace" };
+
+const ui = createState(/** @type {AdminUiState} */ ({
   section: "updates",
   snapshot: null,
   status: { message: "Checking your access and release state…", tone: "neutral" },
@@ -28,18 +225,48 @@ const ui = createState({
   backupBusy: false,
   backupPreview: null,
   backupUnlockId: null,
-});
-const root = createRoot(document.getElementById("content"));
+}));
+const rootElement = document.getElementById("content");
+if (!rootElement) throw new Error("Missing #content root element");
+const root = createRoot(rootElement);
 
+/** @type {{ kind: "idle" } | { kind: "running", promise: Promise<void> }} */
 let refreshFlight = { kind: "idle" };
 
 let rateLimitUntil = 0;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
 let refreshTimer;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
 let backupPollTimer;
 
+/** @param {unknown} error */
+function errorMessage(error) {
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
+    return error.message;
+  }
+  return String(error);
+}
+
+/**
+ * @param {unknown} error
+ * @returns {error is ApiError}
+ */
+function isApiError(error) {
+  return Boolean(error && typeof error === "object" && ("status" in error || "code" in error));
+}
+
+/**
+ * @param {string} message
+ * @param {NoticeTone} [tone]
+ */
 function notice(message, tone = "neutral") { ui.set({ status: { message, tone } }); }
+/**
+ * @param {string} message
+ * @param {NoticeTone} [tone]
+ */
 function backupNotice(message, tone = "neutral") { ui.set({ backupStatus: { message, tone } }); }
 
+/** @param {number | null | undefined} bytes */
 function formatBytes(bytes) {
   if (bytes == null || !Number.isFinite(bytes)) return "unknown";
   if (bytes < 1024) return `${bytes} B`;
@@ -48,6 +275,7 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+/** @param {string | null | undefined} hash */
 function shortChecksum(hash) {
   if (!hash) return "—";
   return hash.length > 16 ? `${hash.slice(0, 12)}…` : hash;
@@ -55,7 +283,7 @@ function shortChecksum(hash) {
 
 async function refreshBackups() {
   try {
-    const data = await request("/api/owner/backups", {});
+    const data = /** @type {BackupsPayload} */ (await request("/api/owner/backups", {}));
     ui.set({ backups: data });
     if (data.active_job && data.active_job.state === "running") {
       backupNotice(data.active_job.message || "Backup operation in progress…", "warn");
@@ -63,16 +291,17 @@ async function refreshBackups() {
     }
     return data;
   } catch (error) {
-    backupNotice(`Backups could not be loaded: ${error.message}`, "bad");
+    backupNotice(`Backups could not be loaded: ${errorMessage(error)}`, "bad");
     return null;
   }
 }
 
+/** @param {string} jobId */
 function scheduleBackupPoll(jobId) {
   clearTimeout(backupPollTimer);
   backupPollTimer = setTimeout(async () => {
     try {
-      const res = await request(`/api/owner/backups/jobs/${encodeURIComponent(jobId)}`, {});
+      const res = /** @type {{ job?: BackupJob }} */ (await request(`/api/owner/backups/jobs/${encodeURIComponent(jobId)}`, {}));
       const job = res.job;
       if (!job) return;
       if (job.state === "running") {
@@ -89,11 +318,12 @@ function scheduleBackupPoll(jobId) {
       }
     } catch (error) {
       ui.set({ backupBusy: false });
-      backupNotice(`Backup job status check failed: ${error.message}`, "bad");
+      backupNotice(`Backup job status check failed: ${errorMessage(error)}`, "bad");
     }
   }, 500);
 }
 
+/** @param {BackupArtifact} artifact */
 function downloadBackupArtifact(artifact) {
   // Submit a native POST form so the browser sends Cookie + Origin headers and
   // streams multi-GB Content-Disposition: attachment responses directly to disk
@@ -108,7 +338,12 @@ function downloadBackupArtifact(artifact) {
   backupNotice(`Download started for ${artifact.filename}.`, "good");
 }
 
+/**
+ * @param {File} file
+ * @returns {Promise<{ needs_password?: boolean, preview_id: string, preview?: Omit<BackupPreview, "preview_id"> }>}
+ */
 async function uploadBackupForPreview(file) {
+  /** @type {Record<string, string>} */
   const headers = { "Content-Type": "application/octet-stream" };
   if (previewToken) headers["x-jmodguard-preview"] = previewToken;
   const response = await fetch(apiBase() + "/api/owner/backups/restore/preview", {
@@ -123,10 +358,11 @@ async function uploadBackupForPreview(file) {
   return value;
 }
 
+/** @param {{ display: AdminUiState }} props */
 function BackupsSection({ display }) {
   const [includeEvidence, setIncludeEvidence] = useState(true);
   const [exportPassword, setExportPassword] = useState("");
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(/** @type {File | null} */ (null));
   const [unlockPassword, setUnlockPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
 
@@ -142,9 +378,10 @@ function BackupsSection({ display }) {
     setExportPassword("");
     backupNotice("Starting backup export…");
     try {
+      /** @type {{ include_evidence: boolean, password?: string }} */
       const payload = { include_evidence: includeEvidence };
       if (password) payload.password = password;
-      const res = await request("/api/owner/backups/export", payload);
+      const res = /** @type {{ job?: BackupJob }} */ (await request("/api/owner/backups/export", payload));
       if (res.job?.id) {
         backupNotice(res.job.message || "Backup export running…", "warn");
         scheduleBackupPoll(res.job.id);
@@ -154,7 +391,7 @@ function BackupsSection({ display }) {
       }
     } catch (error) {
       ui.set({ backupBusy: false });
-      backupNotice(`Backup export failed: ${error.message}`, "bad");
+      backupNotice(`Backup export failed: ${errorMessage(error)}`, "bad");
     }
   }
 
@@ -169,7 +406,7 @@ function BackupsSection({ display }) {
         ui.set({ backupUnlockId: res.preview_id, backupBusy: false });
         backupNotice("This backup archive is encrypted. Enter the archive password to validate and preview it.", "warn");
       } else {
-        ui.set({ backupPreview: { preview_id: res.preview_id, ...res.preview }, backupBusy: false });
+        ui.set({ backupPreview: res.preview ? { preview_id: res.preview_id, ...res.preview } : null, backupBusy: false });
         backupNotice(res.preview?.compatible
           ? "Backup validated. Review the dry-run preview and warnings before confirming restore."
           : `Backup refused: ${res.preview?.refusal_reason || "incompatible archive"}`,
@@ -178,7 +415,7 @@ function BackupsSection({ display }) {
       }
     } catch (error) {
       ui.set({ backupBusy: false });
-      backupNotice(`Preview failed: ${error.message}`, "bad");
+      backupNotice(`Preview failed: ${errorMessage(error)}`, "bad");
     }
   }
 
@@ -189,8 +426,10 @@ function BackupsSection({ display }) {
     ui.set({ backupBusy: true });
     backupNotice("Decrypting and validating backup archive…");
     try {
-      const res = await request("/api/owner/backups/restore/unlock", { preview_id: unlockId, password });
-      ui.set({ backupUnlockId: null, backupPreview: { preview_id: res.preview_id, ...res.preview }, backupBusy: false });
+      const res = /** @type {{ preview_id: string, preview?: Omit<BackupPreview, "preview_id"> }} */ (
+        await request("/api/owner/backups/restore/unlock", { preview_id: unlockId, password })
+      );
+      ui.set({ backupUnlockId: null, backupPreview: res.preview ? { preview_id: res.preview_id, ...res.preview } : null, backupBusy: false });
       backupNotice(res.preview?.compatible
         ? "Encrypted backup unlocked and validated. Review the dry-run preview before confirming restore."
         : `Backup refused: ${res.preview?.refusal_reason || "incompatible archive"}`,
@@ -198,7 +437,7 @@ function BackupsSection({ display }) {
       await refreshBackups();
     } catch (error) {
       ui.set({ backupBusy: false });
-      backupNotice(`Unlock failed: ${error.message}`, "bad");
+      backupNotice(`Unlock failed: ${errorMessage(error)}`, "bad");
     }
   }
 
@@ -213,7 +452,7 @@ function BackupsSection({ display }) {
       backupNotice("Restore preview cancelled.", "neutral");
       await refreshBackups();
     } catch (error) {
-      backupNotice(`Cancel failed: ${error.message}`, "bad");
+      backupNotice(`Cancel failed: ${errorMessage(error)}`, "bad");
     }
   }
 
@@ -225,7 +464,7 @@ function BackupsSection({ display }) {
     setConfirmation("");
     backupNotice("Entering maintenance window and starting restore…", "warn");
     try {
-      const res = await request("/api/owner/backups/restore/apply", { preview_id: id, confirmation: phrase });
+      const res = /** @type {{ job?: BackupJob }} */ (await request("/api/owner/backups/restore/apply", { preview_id: id, confirmation: phrase }));
       ui.set({ backupPreview: null });
       if (res.job?.id) {
         backupNotice(res.job.message || "Restore running in maintenance mode…", "warn");
@@ -236,7 +475,7 @@ function BackupsSection({ display }) {
       }
     } catch (error) {
       ui.set({ backupBusy: false });
-      backupNotice(`Restore could not start: ${error.message}`, "bad");
+      backupNotice(`Restore could not start: ${errorMessage(error)}`, "bad");
     }
   }
 
@@ -249,7 +488,7 @@ function BackupsSection({ display }) {
     display.backupStatus.message && h(Box, {
       component: "p",
       id: "backup-status",
-      className: `alert administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.backupStatus.tone]}`,
+      className: `alert administration-notice ${ALERT_TONE_CLASS[display.backupStatus.tone]}`,
       role: "status",
       "aria-live": "polite",
     }, display.backupStatus.message),
@@ -282,6 +521,7 @@ function BackupsSection({ display }) {
             placeholder: "Leave blank for an unencrypted archive",
             value: exportPassword,
             disabled: busy,
+            /** @param {import("react").ChangeEvent<HTMLInputElement>} event */
             onChange: event => setExportPassword(event.target.value),
           }))),
         h("div", { className: "sf-card-actions administration-actions" },
@@ -313,7 +553,7 @@ function BackupsSection({ display }) {
                     size: "sm", variant: "default",
                     "data-download-id": art.id,
                     onClick: () => {
-                      try { downloadBackupArtifact(art); } catch (err) { backupNotice(`Download failed: ${err.message}`, "bad"); }
+                      try { downloadBackupArtifact(art); } catch (err) { backupNotice(`Download failed: ${errorMessage(err)}`, "bad"); }
                     },
                   }, "Download"))))))))),
 
@@ -333,6 +573,7 @@ function BackupsSection({ display }) {
             type: "file",
             accept: ".jmgbak,application/octet-stream",
             disabled: busy,
+            /** @param {import("react").ChangeEvent<HTMLInputElement>} event */
             onChange: event => setSelectedFile(event.target.files?.[0] || null),
           })),
         h("div", { className: "sf-card-actions administration-actions" },
@@ -355,6 +596,7 @@ function BackupsSection({ display }) {
               size: "sm",
               value: unlockPassword,
               disabled: busy,
+              /** @param {import("react").ChangeEvent<HTMLInputElement>} event */
               onChange: event => setUnlockPassword(event.target.value),
             }))),
           h("div", { className: "sf-card-actions administration-actions" },
@@ -405,6 +647,7 @@ function BackupsSection({ display }) {
               placeholder: preview.confirmation_phrase,
               value: confirmation,
               disabled: busy,
+              /** @param {import("react").ChangeEvent<HTMLInputElement>} event */
               onChange: event => setConfirmation(event.target.value),
             }))),
           h("div", { className: "sf-card-actions administration-actions" },
@@ -446,6 +689,7 @@ function BackupsSection({ display }) {
                 h("td", null, entry.detail || "—"))))))));
 }
 function restorePolicySelections() { ui.set({ policyRevision: ui.getSnapshot().policyRevision + 1 }); }
+/** @param {ComponentRecord} record */
 function applicationPending(record) {
   // A launcher failure changes the shared state but leaves a service request active.
   // Failed WebUI publications intentionally retain desired for recovery, not retry.
@@ -453,11 +697,13 @@ function applicationPending(record) {
     record.desired && record.desired.digest !== record.installed?.digest);
 }
 
+/** @param {ComponentRecord} record */
 function pending(record) {
   return applicationPending(record) || Boolean(record.desired_launcher &&
     record.desired_launcher.digest !== record.installed_launcher?.digest);
 }
 
+/** @param {number} normal */
 function nextRefreshDelay(normal) {
   return Math.max(normal, Math.max(0, rateLimitUntil - Date.now()));
 }
@@ -468,6 +714,7 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(() => refresh(), nextRefreshDelay(ui.getSnapshot().snapshot?.components.some(pending) ? 2000 : 30000));
 }
 
+/** @param {Response} response */
 function retryWaitMs(response) {
   const header = response.headers && typeof response.headers.get === "function"
     ? response.headers.get("retry-after") : null;
@@ -493,7 +740,13 @@ function readPreviewToken() {
 const previewToken = readPreviewToken();
 const workspaceHref = previewToken ? `/#preview=${encodeURIComponent(previewToken)}` : "/";
 
+/**
+ * @param {string} path
+ * @param {unknown} [body]
+ * @returns {Promise<Record<string, unknown>>}
+ */
 async function request(path, body) {
+  /** @type {Record<string, string>} */
   const headers = body === undefined ? {} : { "Content-Type": "application/json" };
   if (previewToken) headers["x-jmodguard-preview"] = previewToken;
   const response = await fetch(apiBase() + path, {
@@ -520,6 +773,7 @@ async function request(path, body) {
     clearTimeout(refreshTimer);
   }
   if (!response.ok) {
+    /** @type {ApiError} */
     const err = new Error(value.error || `Request failed (${response.status})`);
     err.status = response.status;
     err.code = value.code;
@@ -529,6 +783,7 @@ async function request(path, body) {
   return value;
 }
 
+/** @param {number | null | undefined} timestamp */
 function age(timestamp) {
   if (!timestamp) return "unknown";
   const seconds = Math.max(0, Math.floor(Date.now() / 1000) - timestamp);
@@ -538,6 +793,7 @@ function age(timestamp) {
   return `${Math.floor(seconds / 86400)} days ago`;
 }
 
+/** @param {number | null | undefined} timestamp */
 function uptime(timestamp) {
   if (!timestamp) return "unknown";
   const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - timestamp);
@@ -549,11 +805,21 @@ function uptime(timestamp) {
     days || hours || minutes ? `${minutes}m` : "", `${seconds}s`].filter(Boolean).join(" ");
 }
 
+/**
+ * @param {import("react").ReactNode[]} items
+ * @param {string} label
+ * @param {unknown} value
+ */
 function line(items, label, value) {
   items.push(h("p", { key: label, className: "administration-detail" },
     h("strong", null, label + ": "), h("span", null, String(value))));
 }
 
+/**
+ * @param {{ component: string }} record
+ * @param {string} label
+ * @param {() => Promise<Record<string, unknown>>} callback
+ */
 async function mutate(record, label, callback) {
   if ((ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") || ui.getSnapshot().access !== "allowed") return;
   ui.set({ activity: "busy" });
@@ -565,9 +831,9 @@ async function mutate(record, label, callback) {
   notice(ui.getSnapshot().actionMessage);
 
   try {
-    const result = await callback();
+    const result = /** @type {Partial<UpdatesSnapshot>} */ (await callback());
     if (result.components) {
-      ui.set({ snapshot: result, freshness: "fresh" });
+      ui.set({ snapshot: /** @type {UpdatesSnapshot} */ (result), freshness: "fresh" });
     } else {
       await refresh();
     }
@@ -582,7 +848,7 @@ async function mutate(record, label, callback) {
       : `${name}: ${label} completed.` });
     if (ui.getSnapshot().freshness !== "stale") notice(ui.getSnapshot().actionMessage, "good");
   } catch (error) {
-    const message = `${record.component.toUpperCase()}: ${error.message}`;
+    const message = `${record.component.toUpperCase()}: ${errorMessage(error)}`;
     // A failed check may have persisted an error; show that state too.
     if ((ui.getSnapshot().access === "allowed")) await refresh();
     ui.set({ actionMessage: message });
@@ -595,30 +861,57 @@ async function mutate(record, label, callback) {
   }
 }
 
+/**
+ * @param {string} label
+ * @param {ComponentName} component
+ * @param {(item: ComponentRecord) => Promise<Record<string, unknown>>} callback
+ * @param {{ hidden?: boolean, disabled?: boolean }} [props]
+ */
 function action(label, component, callback, props = {}) {
   return h(Button, { type: "button", size: "sm", variant: "default", ...props,
-    onClick: () => mutate(ui.getSnapshot().snapshot.components.find(item => item.component === component), label,
-      () => callback(ui.getSnapshot().snapshot.components.find(item => item.component === component))) }, label);
+    onClick: () => {
+      const record = ui.getSnapshot().snapshot?.components.find(item => item.component === component);
+      if (!record) return;
+      return mutate(record, label, () => {
+        const current = ui.getSnapshot().snapshot?.components.find(item => item.component === component);
+        if (!current) return Promise.reject(new Error(`Component ${component} is unavailable.`));
+        return callback(current);
+      });
+    } }, label);
 }
 
 // Status badges and page controls draw the shared SVG icon set (frontend/icons.js), never glyphs.
+/**
+ * @param {string} text
+ * @param {NoticeTone} tone
+ * @param {ActionMeaning} meaning
+ */
 function badge(text, tone, meaning) {
   const { icon, intent } = ACTION_ICONS[meaning];
-  const toneClass = { good: "badge-success", warn: "badge-warning", bad: "badge-error", neutral: "" }[tone];
+  const toneClass = BADGE_TONE_CLASS[tone];
   return h(Badge, { component: "span", className: `badge administration-badge${toneClass ? ` ${toneClass}` : ""}` },
     h(Icon, { name: icon, intent }), h("span", null, text));
 }
 
+/** @param {ReleaseInfo | null | undefined} release */
 function releaseText(release) {
   return release ? `${release.release_id} · ${release.source_sha} · ${release.published_at}` : "No checked candidate";
 }
 
+/** @param {{ record: ComponentRecord, revision: number }} props */
 function ComponentCard({ record, revision }) {
   const [channel, setChannel] = useState(record.channel);
   const [cadence, setCadence] = useState(record.cadence);
   useEffect(() => { setChannel(record.channel); setCadence(record.cadence); }, [record.channel, record.cadence, revision]);
-  const content = [], details = [], heading = [];
-  const mismatch = ui.getSnapshot().snapshot.boot_mismatches?.[record.component];
+  const snapshot = ui.getSnapshot().snapshot;
+  if (!snapshot) return null;
+  /** @type {import("react").ReactNode[]} */
+  const content = [];
+  /** @type {import("react").ReactNode[]} */
+  const details = [];
+  /** @type {import("react").ReactNode[]} */
+  const heading = [];
+  const mismatch = snapshot.boot_mismatches?.[record.component];
   if (mismatch) {
     heading.push(badge("Boot mismatch", "warn", "attention"));
     line(content, "Startup problem", mismatch.reason);
@@ -627,30 +920,30 @@ function ComponentCard({ record, revision }) {
   }
   const fresh = record.observed_at && Date.now() / 1000 - record.observed_at < 7200 && record.state !== "drift";
   const observed = fresh ? record.observed : null;
-  line(details, "Base image build SHA", observed?.base_image_sha || (record.component === "api" ? ui.getSnapshot().snapshot.base_image_sha : "unknown"));
+  line(details, "Base image build SHA", observed?.base_image_sha || (record.component === "api" ? snapshot.base_image_sha : "unknown"));
   line(details, record.component === "webui" ? "Storage-observed SHA" : "Running executable SHA", observed?.source_sha || "unknown");
   line(details, "Verified running file SHA-256", observed?.executable_sha256 || "unknown");
   line(content, "Uptime", uptime(observed?.started_at));
   line(details, "Managed release installed", age(record.installed_at));
   const checked = record.checked_at && Date.now() / 1000 - record.checked_at < 7200 && !record.check_error;
   const candidateCurrent = checked && record.candidate?.channel === record.channel;
-  const webuiRepacked = record.component === "webui" && [record.installed, record.previous, record.desired].some((release) => release?.source_sha === record.candidate?.source_sha && release.digest !== record.candidate?.digest);
+  const webuiRepacked = record.component === "webui" && [record.installed, record.previous, record.desired].some((release) => release?.source_sha === record.candidate?.source_sha && release?.digest !== record.candidate?.digest);
   const releaseLabel = record.candidate?.release_id || "No checked candidate";
   line(content, "Available release", candidateCurrent ? (/^[a-f0-9]{40}$/.test(releaseLabel) ? releaseLabel.slice(0, 12) : releaseLabel) : "Check now to confirm this channel");
   line(details, "Available release", candidateCurrent ? releaseText(record.candidate) : "No current candidate");
   if (webuiRepacked) line(content, "Release warning", "This WebUI source SHA has a different image digest; file bytes may differ, so publish a new source commit");
-  const compatibility = ui.getSnapshot().snapshot.compatibility?.[record.component];
-  const launcher = ui.getSnapshot().snapshot.launchers?.[record.component];
+  const compatibility = snapshot.compatibility?.[record.component];
+  const launcher = snapshot.launchers?.[record.component];
   if (record.component !== "webui") {
     line(content, "Launcher requirement", candidateCurrent ? launcher?.reason || "Check with a launcher-aware API to determine this release's requirement." : "Check now to determine the release requirement.");
     if (launcher?.running != null) line(details, "Launcher capability", `${launcher.running} running; ${launcher.minimum} required; ${launcher.available} included in release`);
   }
-  if (record.component !== "webui" && ui.getSnapshot().snapshot.coordinated_upgrade_path === "/api/service-upgrade/recovery") {
+  if (record.component !== "webui" && snapshot.coordinated_upgrade_path === "/api/service-upgrade/recovery") {
     const target = record.candidate;
     const changesSchema = target && observed && (target.result_schema !== observed.max_schema ||
     target.upgrade?.guild_schema !== observed.guild_schema);
     if (changesSchema) line(content, "Required action", "This release changes the database. Update bot and API together; both services will briefly stop.");
-    if (ui.getSnapshot().snapshot.service_upgrade) line(content, "Paired upgrade", ui.getSnapshot().snapshot.service_upgrade.error || ui.getSnapshot().snapshot.service_upgrade.phase);
+    if (snapshot.service_upgrade) line(content, "Paired upgrade", snapshot.service_upgrade.error || snapshot.service_upgrade.phase);
     content.push(h("a", { key: "paired-upgrade", href: `${apiBase()}/api/service-upgrade/recovery` }, "Update bot and API together / recovery"));
   }
 
@@ -671,7 +964,7 @@ function ComponentCard({ record, revision }) {
     }
   }
   const inProgress = pending(record);
-  const purgePending = record.component === "webui" && ui.getSnapshot().snapshot.webui_purge_pending;
+  const purgePending = record.component === "webui" && snapshot.webui_purge_pending;
   const problem = record.check_error || record.last_error || purgePending || record.state === "failed" || record.state === "drift";
   heading.push(badge((ui.getSnapshot().freshness === "stale") ? "Status unavailable" : inProgress ? "Update pending" : problem ? "Needs attention" : availability === "up to date" ? "Up to date" : availability === "update available" ? "Update available" : "Check status",
     (ui.getSnapshot().freshness === "stale") || problem ? "bad" : inProgress || availability === "update available" ? "warn" : availability === "up to date" ? "good" : "neutral",
@@ -684,36 +977,42 @@ function ComponentCard({ record, revision }) {
   if (purgePending) line(content, "CDN purge", `Pending: ${purgePending}. Check now retries the purge.`);
   line(details, "Launcher release", record.installed_launcher ? releaseText(record.installed_launcher) : "baked into base image");
   line(details, "Launcher SHA-256", record.launcher_sha256 || "unknown");
-  const pairActive = ui.getSnapshot().snapshot.service_upgrade && !["complete", "aborted"].includes(ui.getSnapshot().snapshot.service_upgrade.phase);
-  const canApply = !pairActive && ui.getSnapshot().snapshot.apply_enabled && candidateCurrent && !webuiRepacked && compatibility?.installable && (record.component === "webui" ? ui.getSnapshot().snapshot.webui_storage_configured : Boolean(observed?.self_update_enabled));
+  const pairActive = Boolean(snapshot.service_upgrade && !["complete", "aborted"].includes(snapshot.service_upgrade.phase));
+  const canApply = !pairActive && snapshot.apply_enabled && candidateCurrent && !webuiRepacked && compatibility?.installable && (record.component === "webui" ? snapshot.webui_storage_configured : Boolean(observed?.self_update_enabled));
   const candidatePending = applicationPending(record) && record.desired?.digest === record.candidate?.digest;
   // WebUI keeps a same-digest publication available to repair Storage unless its card shows Up to date.
   // A service with a problem or a pending request for another digest stays updatable so the owner can retry or supersede it.
   const supersedable = applicationPending(record) && record.desired?.digest !== record.candidate?.digest;
   const applicationCurrent = record.component === "webui" ? availability === "up to date" && !problem
     : record.installed?.digest === record.candidate?.digest || (availability === "up to date" && !problem && !supersedable);
-  const help = !ui.getSnapshot().snapshot.apply_enabled ? "On-demand installation is disabled for this deployment."
-    : record.component === "webui" ? !ui.getSnapshot().snapshot.webui_storage_configured ? "Configure WebUI Storage to enable installation." : ""
+  const help = !snapshot.apply_enabled ? "On-demand installation is disabled for this deployment."
+    : record.component === "webui" ? !snapshot.webui_storage_configured ? "Configure WebUI Storage to enable installation." : ""
     : !observed?.self_update_enabled ? "Self-update is not enabled or the running component could not be verified." : "";
   return h(Paper, { component: "section", withBorder: true, className: "sf-card administration-card" },
     h("div", { className: "sf-card-body" },
       h("div", { className: "administration-card-heading" },
         h("div", null, h("h2", { className: "sf-card-title" }, record.component.toUpperCase()),
-          h("p", { className: "muted" }, { api: "Dashboard service", bot: "Discord moderation", webui: "Browser workspace" }[record.component])), ...heading),
+          h("p", { className: "muted" }, COMPONENT_DESCRIPTIONS[record.component])), ...heading),
       h("div", { className: "administration-info" }, content),
       h("details", { className: "administration-technical" }, h("summary", null, "Version & technical details"), h("div", null, details)),
       h("p", { className: "muted administration-help", hidden: !help }, help),
       h("div", { className: "sf-card-actions administration-actions" },
         action("Check now", record.component, item => request("/api/updates/check", { component: item.component }), { disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") }),
         action(record.component === "webui" ? "Update WebUI" : "Update", record.component,
-          item => request("/api/updates/install", { component: item.component, digest: item.candidate.digest }),
+          item => {
+            if (!item.candidate?.digest) return Promise.reject(new Error("No candidate release available."));
+            return request("/api/updates/install", { component: item.component, digest: item.candidate.digest });
+          },
           { hidden: !record.candidate, disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") || !canApply || applicationCurrent || candidatePending }),
         record.component !== "webui" && h("details", { className: "administration-technical" },
           h("summary", null, "Advanced launcher controls"),
           h("p", null, "Update already includes any required launcher update. Use this only for an optional one. It restarts the service."),
           action("Update launcher", record.component,
-            item => request("/api/updates/install", { component: item.component, digest: item.candidate.digest, launcher: true }),
-            { hidden: !record.candidate, disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") || pairActive || !ui.getSnapshot().snapshot.apply_enabled || !candidateCurrent || !launcher?.installable || record.desired_launcher?.digest === record.candidate?.digest || record.installed_launcher?.digest === record.candidate?.digest }))),
+            item => {
+              if (!item.candidate?.digest) return Promise.reject(new Error("No candidate release available."));
+              return request("/api/updates/install", { component: item.component, digest: item.candidate.digest, launcher: true });
+            },
+            { hidden: !record.candidate, disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") || pairActive || !snapshot.apply_enabled || !candidateCurrent || !launcher?.installable || record.desired_launcher?.digest === record.candidate?.digest || record.installed_launcher?.digest === record.candidate?.digest }))),
       h("fieldset", { className: "fieldset administration-policy", disabled: (ui.getSnapshot().activity === "busy") || (ui.getSnapshot().freshness === "stale") },
         h("legend", { className: "fieldset-legend" }, "Release policy"),
         h("label", { className: "fieldset field" }, h("span", { className: "fieldset-legend" }, "Release channel"),
@@ -721,7 +1020,8 @@ function ComponentCard({ record, revision }) {
             onChange: event => {
               const value = event.target.value; setChannel(value);
               return mutate(record, "Save release channel", () => {
-                const item = ui.getSnapshot().snapshot.components.find(item => item.component === record.component);
+                const item = ui.getSnapshot().snapshot?.components.find(entry => entry.component === record.component);
+                if (!item) return Promise.reject(new Error(`Component ${record.component} is unavailable.`));
                 return request("/api/updates/policy", { component: item.component, channel: value, cadence: value === "latest" ? "off" : item.cadence });
               });
             } }, ...["latest", "stable", "nightly"].map(value => h("option", { key: value, value }, value === "latest" ? "Latest published build" : value === "stable" ? "Stable releases" : "Nightly releases")))),
@@ -730,13 +1030,15 @@ function ComponentCard({ record, revision }) {
             onChange: event => {
               const value = event.target.value; setCadence(value);
               return mutate(record, "Save automatic installation", () => {
-                const item = ui.getSnapshot().snapshot.components.find(item => item.component === record.component);
+                const item = ui.getSnapshot().snapshot?.components.find(entry => entry.component === record.component);
+                if (!item) return Promise.reject(new Error(`Component ${record.component} is unavailable.`));
                 return request("/api/updates/policy", { component: item.component, channel: item.channel, cadence: value });
               });
             } }, ...["off", "daily", "weekly", "monthly"].map(value => h("option", { key: value, value,
-              disabled: value !== "off" && (!ui.getSnapshot().snapshot.unattended_enabled || record.channel === "latest") }, value === "off" ? "Automatic install off" : value)))))));
+              disabled: value !== "off" && (!snapshot.unattended_enabled || record.channel === "latest") }, value === "off" ? "Automatic install off" : value)))))));
 }
 
+/** @param {{ revision: number }} props */
 function AlertChannelCard({ revision }) {
   const saved = ui.getSnapshot().snapshot?.alert_channel || "";
   const [value, setValue] = useState(saved);
@@ -749,6 +1051,7 @@ function AlertChannelCard({ revision }) {
       !saved && h("p", { id: "alert-channel-unset", className: "muted" }, "No alert channel is set. Mismatches are logged and shown on the component cards."),
       h("label", { className: "fieldset field" }, h("span", { className: "fieldset-legend" }, "Alert channel ID"),
         h(TextInput, noAutofill({ id: "alert-channel-id", size: "sm", inputMode: "numeric", value, disabled: blocked,
+          /** @param {import("react").ChangeEvent<HTMLInputElement>} event */
           onChange: event => setValue(event.target.value) }))),
       h("div", { className: "sf-card-actions" },
         h(Button, { id: "save-alert-channel", type: "button", size: "sm", variant: "default", disabled: blocked || value.trim() === saved,
@@ -763,18 +1066,18 @@ function refresh() {
 
   refreshFlight = { kind: "running", promise: (async () => {
     try {
-      ui.set({ snapshot: await request("/api/updates", {}) });
+      ui.set({ snapshot: /** @type {UpdatesSnapshot} */ (await request("/api/updates", {})) });
       if (document.visibilityState === "hidden") return;
       ui.set({ access: "allowed" });
       if (ui.getSnapshot().activity !== "busy") ui.set({ actionMessage: "" });
       ui.set({ freshness: "fresh", signIn: "optional" });
       notice(ui.getSnapshot().actionMessage || "Status refreshed. Release availability reflects the last successful release check.");
     } catch (error) {
-      if (error.status === 503 && error.code === "restore_maintenance") {
+      if (isApiError(error) && error.status === 503 && error.code === "restore_maintenance") {
         // Reloading Administration during restore maintenance: let the
         // maintenance-safe owner backup endpoint establish access directly.
         try {
-          const data = await request("/api/owner/backups", {});
+          const data = /** @type {BackupsPayload} */ (await request("/api/owner/backups", {}));
           if (document.visibilityState === "hidden") return;
           ui.set({
             access: "allowed",
@@ -793,12 +1096,12 @@ function refresh() {
           return;
         } catch (backupError) {
           ui.set({ freshness: "stale" });
-          notice(`Status could not be refreshed: ${backupError.message}`, "bad");
+          notice(`Status could not be refreshed: ${errorMessage(backupError)}`, "bad");
           return;
         }
       }
       ui.set({ freshness: "stale" });
-      notice(`Status could not be refreshed: ${error.message}`, "bad");
+      notice(`Status could not be refreshed: ${errorMessage(error)}`, "bad");
     } finally {
       refreshFlight = { kind: "idle" };
 
@@ -813,6 +1116,7 @@ function Administration() {
   return h(WebuiTheme, { scheme: appearance.scheme }, h(AdministrationView, { appearance }));
 }
 
+/** @param {{ appearance: ReturnType<typeof useAppearance> }} props */
 function AdministrationView({ appearance }) {
   const display = useStore(ui);
   useEffect(() => {
@@ -832,6 +1136,7 @@ function AdministrationView({ appearance }) {
   const loaded = window.JMODGUARD_WEBUI_SHA || "unknown (local or legacy asset)";
   const installedWeb = display.snapshot?.components.find(item => item.component === "webui")?.observed?.source_sha || "unknown or changed outside this updater";
   const differentWeb = /^[a-f0-9]{40}$/.test(loaded) && /^[a-f0-9]{40}$/.test(installedWeb) && loaded !== installedWeb;
+  /** @type {import("react").ReactNode[]} */
   const details = [];
   line(details, "Loaded WebUI SHA", loaded); line(details, "Storage-observed SHA", installedWeb);
   const base = apiBase();
@@ -866,7 +1171,7 @@ function AdministrationView({ appearance }) {
           } }, "Refresh status"),
         h(Appearance, appearance),
         h(Button, { component: "a", size: "sm", variant: "default", leftSection: h(Icon, { name: ACTION_ICONS.back.icon, intent: ACTION_ICONS.back.intent }), href: workspaceHref }, "Back to workspace"))),
-    h(Box, { component: "p", id: "update-status", className: `alert administration-notice ${{ good: "alert-success", warn: "alert-warning", bad: "alert-error", neutral: "" }[display.status.tone]}`.trim(), role: "status", "aria-live": "polite" }, display.status.message),
+    h(Box, { component: "p", id: "update-status", className: `alert administration-notice ${ALERT_TONE_CLASS[display.status.tone]}`.trim(), role: "status", "aria-live": "polite" }, display.status.message),
     h("div", { id: "sign-in", className: (display.signIn === "required") ? "" : "hidden" }, h(Button, { component: "a", id: "sign-in-link", variant: "filled", href: login }, "Sign in with Discord")),
     h("div", { id: "updates", className: display.access === "allowed" && !onBackups ? "sf-stack" : "hidden" },
       h("header", { className: "page-header administration-overview" }, h("h2", null, "Component updates"), h("span", { className: "page-header-detail muted" }, "Check releases and manage the API, bot, and WebUI independently. Release discovery runs hourly.")),
