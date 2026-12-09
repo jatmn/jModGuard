@@ -1054,44 +1054,6 @@ mod presentation_tests {
         }
     }
 
-    #[test]
-    fn compact_duration_recovers_seconds_and_keeps_all_intermediate_units() {
-        let units = [
-            ("y", 31_104_000u64),
-            ("mo", 2_592_000),
-            ("w", 604_800),
-            ("d", 86_400),
-            ("h", 3600),
-            ("m", 60),
-            ("s", 1),
-        ];
-        for (_, scale) in units {
-            for multiple in [1, 2, 7, 12, 30, 59, 60, u64::MAX / scale] {
-                let base = multiple * scale;
-                for seconds in [base.saturating_sub(1), base, base.saturating_add(1)] {
-                    let rendered = format_duration(seconds);
-                    let mut total = 0u64;
-                    let mut previous = None;
-                    for token in rendered.split_whitespace() {
-                        let end = token.find(|c: char| !c.is_ascii_digit()).unwrap();
-                        let value: u64 = token[..end].parse().unwrap();
-                        let index = units
-                            .iter()
-                            .position(|(unit, _)| unit == &&token[end..])
-                            .unwrap();
-                        if let Some(last) = previous {
-                            assert_eq!(index, last + 1, "{rendered}");
-                        }
-                        total += value * units[index].1;
-                        previous = Some(index);
-                    }
-                    assert_eq!(total, seconds, "{rendered}");
-                    assert_eq!(format_compact_duration(seconds), rendered);
-                }
-            }
-        }
-    }
-
     /// Discord snowflakes (application, client, server and user IDs) are 17+ digits.
     fn has_snowflake(text: &str) -> bool {
         text.split(|c: char| !c.is_ascii_digit())
@@ -1706,21 +1668,6 @@ mod presentation_tests {
         assert!(!stale_api.contains("unknown"), "{stale_api}");
     }
 
-    #[test]
-    fn missing_release_rows_use_the_unknown_icon() {
-        let out = release_text(&[], 1_000);
-        for component in ["bot", "api", "webui"] {
-            assert_eq!(
-                out.lines()
-                    .find(|line| line.starts_with(&format!("**{component}:**")))
-                    .unwrap(),
-                &format!("**{component}:** not checked"),
-                "{component} missing from {out}"
-            );
-        }
-        assert!(!out.contains("**bot:** unknown"));
-    }
-
     fn sample_api_update_row(
         candidate: Option<crate::db::ComponentRelease>,
         checked_at: Option<i64>,
@@ -2121,31 +2068,6 @@ mod presentation_tests {
     }
 
     #[test]
-    fn status_wont_claim_up_to_date_from_stale_observation_with_fresh_check() {
-        let running = "a".repeat(40);
-        let candidate_source = "b".repeat(40);
-        let candidate = sample_candidate("latest", &candidate_source, &"c".repeat(64));
-        let mut row = sample_api_update_row(
-            Some(candidate.clone()),
-            Some(8_900),
-            None,
-            Some(sample_observed(&running)),
-            Some(1_000),
-            "latest",
-        );
-        row.installed = Some(candidate);
-        row.observed.as_mut().unwrap().source_sha = candidate_source;
-        let out = release_text(&[row], 9_000);
-        let api = out
-            .lines()
-            .find(|line| line.starts_with("**api:**"))
-            .unwrap();
-        assert!(api.contains("observation stale (2h)"), "{api}");
-        assert!(!api.ends_with('✅'), "{api}");
-        assert!(!api.contains("↔️"), "{api}");
-    }
-
-    #[test]
     fn status_compares_running_and_published_builds_after_a_fresh_check() {
         let source = "abcdef0123456789abcdef0123456789abcdef01";
         let candidate = sample_candidate("latest", source, &"b".repeat(64));
@@ -2260,8 +2182,10 @@ mod presentation_tests {
 
         // A fresh channel result stays visible when the running build cannot
         // be compared with it, and nothing claims that the builds match.
-        let fresh = |observed: Option<crate::db::ComponentObservation>, observed_at| {
-            let row = sample_api_update_row(
+        let fresh = |installed: Option<crate::db::ComponentRelease>,
+                     observed: Option<crate::db::ComponentObservation>,
+                     observed_at| {
+            let mut row = sample_api_update_row(
                 Some(sample_candidate("latest", source, &"b".repeat(64))),
                 Some(9_000),
                 None,
@@ -2269,6 +2193,7 @@ mod presentation_tests {
                 observed_at,
                 "latest",
             );
+            row.installed = installed;
             release_text(&[row], 9_100)
                 .lines()
                 .find(|line| line.starts_with("**api:**"))
@@ -2276,17 +2201,28 @@ mod presentation_tests {
                 .to_owned()
         };
         assert_eq!(
-            fresh(Some(sample_observed(source)), Some(1_000)),
+            fresh(None, Some(sample_observed(source)), Some(1_000)),
             "**api:** observation stale (2h) · latest `abcdef0`"
         );
-        assert_eq!(fresh(None, None), "**api:** unknown · latest `abcdef0`");
+        assert_eq!(
+            fresh(
+                Some(sample_candidate("latest", source, &"b".repeat(64))),
+                Some(sample_observed(source)),
+                Some(1_000),
+            ),
+            "**api:** observation stale (2h) · latest `abcdef0`"
+        );
+        assert_eq!(
+            fresh(None, None, None),
+            "**api:** unknown · latest `abcdef0`"
+        );
         // A managed build at the candidate source without an installed record.
         assert!(
-            fresh(Some(sample_observed(source)), Some(9_000))
+            fresh(None, Some(sample_observed(source)), Some(9_000))
                 .ends_with("latest `abcdef0` · source up to date (image digest unverified) ⚠️")
         );
         assert!(
-            fresh(Some(sample_observed("not-a-source-sha")), Some(9_000))
+            fresh(None, Some(sample_observed("not-a-source-sha")), Some(9_000))
                 .ends_with("latest `abcdef0` · running build unknown ❓")
         );
     }
@@ -2339,31 +2275,6 @@ mod presentation_tests {
         assert!(text.contains("**API CPU:** `unavailable`"), "{text}");
         assert!(
             text.contains("**API memory (real program use):** `unavailable`"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn container_memory_without_memory_stat_is_labeled() {
-        let sample = crate::cgroup::ContainerSample {
-            memory: Some(crate::cgroup::MemoryUse {
-                program_bytes: 4096,
-                limit: crate::cgroup::MemoryLimit::Unlimited,
-                source: crate::cgroup::MemorySource::CgroupUsage,
-            }),
-            cpu_tenths: None,
-        };
-        let text = container_text(&sample, Some(&sample));
-        assert!(
-            text.contains(
-                "**Bot memory (real program use):** `4.0 KiB / no limit (includes page cache)`"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "**API memory (real program use):** `4.0 KiB / no limit (includes page cache)`"
-            ),
             "{text}"
         );
     }

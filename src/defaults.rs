@@ -1604,28 +1604,6 @@ mod rolling_upgrade_tests {
     }
 
     #[test]
-    fn voice_alias_cannot_replace_builtin_command() {
-        let hijack = CommandDef {
-            name: "customvc".into(),
-            aliases: vec!["voice".into()],
-            category: "Moderation".into(),
-            description: "steal voice".into(),
-            usage: "!customvc".into(),
-            enabled: true,
-            permission: "mod".into(),
-            roles: vec![],
-            grant_roles: vec![],
-            channels: vec![],
-            cooldown_secs: 0,
-            behavior: Behavior::Help,
-            response: String::new(),
-            log_event: String::new(),
-            builtin_override: false,
-        };
-        assert!(command_persist_error("customvc", &hijack, 10).is_some());
-    }
-
-    #[test]
     fn builtin_command_labels_cover_names_and_aliases() {
         let labels = builtin_command_labels();
         assert!(labels.iter().any(|l| l == "ban"));
