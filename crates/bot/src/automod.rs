@@ -2727,6 +2727,49 @@ mod tests {
 
     use super::{AutomodEngine, MsgCtx, PendingAction, execute_pending_with};
 
+    #[derive(Clone)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured_log_dispatch() -> (CapturedLog, tracing::Dispatch) {
+        let log = CapturedLog(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = log.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        (log, subscriber)
+    }
+
+    async fn open_active_bot_state(prefix: &str) -> (std::path::PathBuf, std::sync::Arc<BotState>) {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{:032x}.db", rand::random::<u128>()));
+        let app =
+            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
+        assert!(
+            crate::db::claim_active_bot(
+                &app.db,
+                app.activation.instance(),
+                jmodguard::control::now_ms(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .await
+            .unwrap()
+        );
+        app.activation.mark_lock_held(true);
+        (path, app)
+    }
+
     #[test]
     fn report_excerpt_marks_the_exact_scalar_limit() {
         for input in ["", "abc", "🦀éx", "👩‍🔧"] {
@@ -2861,25 +2904,8 @@ mod tests {
     #[tokio::test]
     async fn velocity_fallback_after_rejoin_dispatches_only_when_live() {
         use serenity::all::{GuildId, Member, User, UserId};
-        use std::sync::{Arc, atomic::AtomicBool};
 
-        let path = std::env::temp_dir().join(format!(
-            "velocity_rejoin_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false))
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("velocity_rejoin").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -3242,24 +3268,9 @@ mod tests {
     async fn a_mode_switch_before_execution_never_makes_an_action_live() {
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
-        use std::sync::{Arc, atomic::AtomicBool};
 
         for selected_dry in [true, false] {
-            let path = std::env::temp_dir()
-                .join(format!("mode_switch_{:032x}.db", rand::random::<u128>()));
-            let app =
-                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-            assert!(
-                crate::db::claim_active_bot(
-                    &app.db,
-                    app.activation.instance(),
-                    jmodguard::control::now_ms(),
-                    Arc::new(AtomicBool::new(false))
-                )
-                .await
-                .unwrap()
-            );
-            app.activation.mark_lock_held(true);
+            let (path, app) = open_active_bot_state("mode_switch").await;
             let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
                 .await
                 .unwrap()
@@ -4565,17 +4576,6 @@ mod tests {
         use crate::state::{BotState, CachedGuildConfig};
         use crate::types::{ActionDef, GuildSettings, RuleDef};
 
-        #[derive(Clone)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -4793,15 +4793,7 @@ mod tests {
         let mut user = User::default();
         user.id = UserId::new(AUTHOR);
         user.name = "member".into();
-        let log = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (log, subscriber) = captured_log_dispatch();
         execute_pending_with(
             &app,
             &http,
@@ -4900,17 +4892,6 @@ mod tests {
 
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
-
-        #[derive(Clone)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
             stream
@@ -5025,23 +5006,7 @@ mod tests {
         assert!(pending.mention_permission_unknown);
         assert_eq!(pending.action.action, "ban");
 
-        let path = std::env::temp_dir().join(format!(
-            "mention_missing_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("mention_missing").await;
         crate::db::upsert_rule(&app.db, 10, "custom:0123456789abcdef", &everyone_ban_rule())
             .await
             .unwrap();
@@ -5057,15 +5022,7 @@ mod tests {
         let mut user = User::default();
         user.id = UserId::new(99);
         user.name = "member".into();
-        let log = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (log, subscriber) = captured_log_dispatch();
         execute_pending_with(
             &app,
             &http,
@@ -6034,26 +5991,9 @@ mod tests {
     #[tokio::test]
     async fn custom_actions_recheck_matchers_and_scope_before_dispatch() {
         use serenity::all::{GuildId, Member, UserId};
-        use std::sync::{Arc, atomic::AtomicBool};
 
         const RULE: &str = "custom:0123456789abcdef";
-        let path = std::env::temp_dir().join(format!(
-            "custom_action_matcher_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("custom_action_matcher").await;
         crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -6371,7 +6311,7 @@ mod tests {
     #[tokio::test]
     async fn channel_reply_uses_the_rule_admitted_for_delete() {
         use serenity::all::{GuildId, User, UserId};
-        use std::sync::{Arc, atomic::AtomicBool};
+        use std::sync::Arc;
         use std::time::Duration;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6398,21 +6338,7 @@ mod tests {
             TemplateDuringDelete,
             DisableDuringDelete,
         ] {
-            let path = std::env::temp_dir()
-                .join(format!("reply_dispatch_{:032x}.db", rand::random::<u128>()));
-            let app =
-                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-            assert!(
-                crate::db::claim_active_bot(
-                    &app.db,
-                    app.activation.instance(),
-                    jmodguard::control::now_ms(),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await
-                .unwrap()
-            );
-            app.activation.mark_lock_held(true);
+            let (path, app) = open_active_bot_state("reply_dispatch").await;
             let mut rule = dry_run_word_ban();
             rule.dry_run = false;
             rule.log_automod = false;
@@ -6639,24 +6565,8 @@ mod tests {
     async fn media_preset_member_action_after_admission(action: &str, disable: bool) {
         use super::{ConfigDispatch, execute_live};
         use serenity::all::{GuildId, Member, User, UserId};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
 
-        let path =
-            std::env::temp_dir().join(format!("preset_member_{:032x}.db", rand::random::<u128>()));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("preset_member").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -6770,26 +6680,9 @@ mod tests {
     async fn edit_preset_during_discord_wait(edit: PresetEdit, wait: DiscordWait) {
         use serenity::all::{Guild, GuildCreateEvent, GuildId, Member, Role, RoleId, User, UserId};
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use std::time::Duration;
 
-        let path = std::env::temp_dir().join(format!(
-            "preset_dispatch_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("preset_dispatch").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -7029,24 +6922,9 @@ mod tests {
     async fn media_rule_dispatches_delete_log_reply_in_order_and_expires_only_the_reply() {
         use serenity::all::{Guild, GuildCreateEvent, GuildId, Member, Role, RoleId, User, UserId};
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use std::time::Duration;
 
-        let path =
-            std::env::temp_dir().join(format!("media_rule_{:032x}.db", rand::random::<u128>()));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("media_rule").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -7440,24 +7318,8 @@ mod tests {
             ChannelId, Guild, GuildCreateEvent, GuildId, Member, Permissions, Role, RoleId, User,
             UserId,
         };
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
 
-        let path =
-            std::env::temp_dir().join(format!("cached_author_{:032x}.db", rand::random::<u128>()));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false))
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("cached_author").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -7633,21 +7495,9 @@ mod tests {
         config_lookup: ConfigLookup,
     ) {
         use serenity::all::{Guild, GuildCreateEvent, GuildId, Member, Role, RoleId, User, UserId};
-        use std::io::Write;
         use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use tracing::instrument::WithSubscriber;
 
-        #[derive(Clone)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let exemption_unconfirmed =
             expect_withheld && !matches!(config_lookup, ConfigLookup::UnreadableBuiltin);
         let explicit_log = exemption_unconfirmed && action == "ban";
@@ -7656,23 +7506,7 @@ mod tests {
         } else {
             "custom:0123456789abcdef"
         };
-        let path = std::env::temp_dir().join(format!(
-            "lookup_fallback_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false))
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("lookup_fallback").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -7767,15 +7601,7 @@ mod tests {
         let mut event: GuildCreateEvent =
             serde_json::from_value(serde_json::to_value(guild).unwrap()).unwrap();
         stub.cache.update(&mut event);
-        let log = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (log, subscriber) = captured_log_dispatch();
         execute_pending_with(
             &app,
             &stub.http,
@@ -8097,41 +7923,13 @@ mod tests {
 
     #[tokio::test]
     async fn deleted_dry_run_custom_rule_does_not_ban() {
-        use std::io::Write;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use tracing::instrument::WithSubscriber;
 
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
 
-        #[derive(Clone)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         const ID: &str = "custom:0123456789abcdef";
-        let path =
-            std::env::temp_dir().join(format!("custom_deleted_{:032x}.db", rand::random::<u128>()));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("custom_deleted").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10, 100)
             .await
             .unwrap()
@@ -8151,15 +7949,7 @@ mod tests {
         crate::db::delete_rule(&app.db, 10, ID).await.unwrap();
         app.configs.invalidate();
 
-        let log = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (log, subscriber) = captured_log_dispatch();
         let mut user = User::default();
         user.id = UserId::new(99);
         user.name = "member".into();
@@ -8201,42 +7991,12 @@ mod tests {
 
     #[tokio::test]
     async fn custom_rule_does_not_act_when_config_read_fails() {
-        use std::io::Write;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use tracing::instrument::WithSubscriber;
 
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
 
-        #[derive(Clone)]
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let path = std::env::temp_dir().join(format!(
-            "custom_read_fail_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("custom_read_fail").await;
         let rules = HashMap::from([("custom:0123456789abcdef".to_owned(), dry_run_word_ban())]);
         let cfg = test_cfg(&rules, &HashMap::new());
         let roles = [];
@@ -8248,15 +8008,7 @@ mod tests {
             .await
             .unwrap();
         app.configs.invalidate();
-        let log = CapturedLog(Arc::new(std::sync::Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (log, subscriber) = captured_log_dispatch();
         let mut user = User::default();
         user.id = UserId::new(99);
         user.name = "member".into();
@@ -8298,30 +8050,11 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_delete_requires_current_settings_for_live_and_dry_run_matches() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
 
         for dry_run in [false, true] {
-            let path = std::env::temp_dir().join(format!(
-                "builtin_read_fail_{:032x}.db",
-                rand::random::<u128>()
-            ));
-            let app =
-                BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-            assert!(
-                crate::db::claim_active_bot(
-                    &app.db,
-                    app.activation.instance(),
-                    jmodguard::control::now_ms(),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await
-                .unwrap()
-            );
-            app.activation.mark_lock_held(true);
+            let (path, app) = open_active_bot_state("builtin_read_fail").await;
             app.db
                 .with_conn(|conn| conn.execute_batch_bounded("DROP TABLE rules", 65_536))
                 .await
@@ -8388,30 +8121,11 @@ mod tests {
 
     #[tokio::test]
     async fn custom_rule_ban_echo_leaves_one_active_row() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
 
         const ID: &str = "custom:0123456789abcdef";
-        let path = std::env::temp_dir().join(format!(
-            "custom_ban_echo_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("custom_ban_echo").await;
         let enrollment = crate::db::enroll_guild(&app.db, 10_i64, 100)
             .await
             .unwrap()
@@ -8571,26 +8285,8 @@ mod tests {
     async fn dry_run_delete_does_not_insert_automod_delete_mark() {
         use serenity::model::id::{GuildId, UserId};
         use serenity::model::user::User;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
 
-        let path = std::env::temp_dir().join(format!(
-            "dry_run_delete_mark_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("dry_run_delete_mark").await;
         let mut rule = dry_run_word_ban();
         rule.actions[0].action = "delete".into();
         crate::db::upsert_rule(&app.db, 10, "custom:0123456789abcdef", &rule)
@@ -8633,23 +8329,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let path = std::env::temp_dir().join(format!(
-            "delete_mark_order_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("delete_mark_order").await;
         let mut rule = dry_run_word_ban();
         rule.dry_run = false;
         rule.actions[0].action = "delete".into();
@@ -8767,23 +8447,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let path = std::env::temp_dir().join(format!(
-            "delete_mark_403_{:032x}.db",
-            rand::random::<u128>()
-        ));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("delete_mark_403").await;
         let mut rule = dry_run_word_ban();
         rule.dry_run = false;
         rule.actions[0].action = "delete".into();
@@ -8962,21 +8626,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let path =
-            std::env::temp_dir().join(format!("cancel_replay_{:032x}.db", rand::random::<u128>()));
-        let app =
-            BotState::new(Default::default(), crate::db::Db::open(&path, 2).unwrap()).unwrap();
-        assert!(
-            crate::db::claim_active_bot(
-                &app.db,
-                app.activation.instance(),
-                jmodguard::control::now_ms(),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .await
-            .unwrap()
-        );
-        app.activation.mark_lock_held(true);
+        let (path, app) = open_active_bot_state("cancel_replay").await;
         crate::db::upsert_log_channel(&app.db, 10, "message_delete", 900)
             .await
             .unwrap();
