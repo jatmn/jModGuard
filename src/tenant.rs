@@ -11,7 +11,7 @@ use crate::db::guild_stores::{
     register_store, shared_store_registration,
 };
 use crate::db::{
-    self, Db, ErasureCoreProgress, ErasureCoreStep, GuildEnrollment, GuildErasureJob, SqlExecutor,
+    self, Db, ErasureCoreProgress, ErasureCoreStep, GuildEnrollment, GuildErasureJob,
     advance_erasure_core_step, finish_guild_erasure, next_guild_erasure_after, queue_guild_erasure,
 };
 use crate::db_compat::OptionalExtension;

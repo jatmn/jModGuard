@@ -681,15 +681,15 @@ async fn finish_bot_action_inner(
             } else {
                 (state, outcome)
             };
-        let unfenced_guild =
-            if policy == CompletionPolicy::Dispatched && state == ActionState::Succeeded {
-                super::guild_stores::try_authorize_guild_write(&tx, job.guild_id)?
-            } else {
-                None
-            };
-        let write_fenced = policy == CompletionPolicy::Dispatched
-            && state == ActionState::Succeeded
-            && unfenced_guild.is_none();
+        let check_fence = state == ActionState::Succeeded
+            && (policy == CompletionPolicy::Dispatched
+                || matches!(job.action, Action::SetLogChannel { .. }));
+        let unfenced_guild = if check_fence {
+            super::guild_stores::try_authorize_guild_write(&tx, job.guild_id)?
+        } else {
+            None
+        };
+        let write_fenced = check_fence && unfenced_guild.is_none();
         let (state, outcome) = if write_fenced && matches!(job.action, Action::SetLogChannel { .. })
         {
             (ActionState::Failed, "guild_move_fenced".to_owned())
@@ -759,11 +759,9 @@ async fn finish_bot_action_inner(
                 }
                 Action::Unban { .. } => {}
                 Action::SetLogChannel { event, channel_id } => {
-                    let unfenced = match unfenced_guild {
-                        Some(unfenced) => unfenced,
-                        None => super::guild_stores::authorize_guild_write(&tx, job.guild_id)?,
-                    };
-                    write_log_channel_conn(&unfenced, event, *channel_id)?;
+                    if let Some(unfenced) = unfenced_guild {
+                        write_log_channel_conn(&unfenced, event, *channel_id)?;
+                    }
                 }
                 Action::MemberSync { .. } => {}
                 Action::LeaveGuild {} => {}
@@ -957,7 +955,7 @@ pub(super) fn reconcile_queued_ban_echo_conn<E: SqlExecutor>(
 ) -> Result<()> {
     anyhow::ensure!(
         unfenced.guild_id() == delivery.enrollment.guild_id,
-        super::guild_stores::GuildWriteFenced
+        "unfenced guild capability does not match target guild"
     );
     let conn = unfenced.conn();
     let GatewayBanPayload::Ban {

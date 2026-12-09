@@ -9,7 +9,7 @@
 //! reclaim it after retention even if the bot restarts.
 
 use super::write_budget::BoundedWrites;
-use super::{Db, SqlExecutor, params};
+use super::{Db, params};
 use anyhow::Result;
 
 const EPOCH_KEY: &str = "access_epoch";

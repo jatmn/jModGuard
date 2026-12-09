@@ -149,7 +149,7 @@ enum HistoryReplayIdentity {
 }
 
 fn history_parent(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     case: &CaseId,
 ) -> Result<HistoryParent> {

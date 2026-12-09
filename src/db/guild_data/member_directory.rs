@@ -1380,6 +1380,7 @@ const COVERAGE_GAP_MARK_GROWTH: u64 = 32 * 1024 * 1024;
 const COVERAGE_GAP_RESTORE_ERROR: &str = "jmodguard_coverage_gap_restore";
 const COVERAGE_GAP_MEMBERSHIP_ERROR: &str = "jmodguard_coverage_gap_membership";
 const COVERAGE_GAP_LEASE_ERROR: &str = "jmodguard_coverage_gap_lease";
+const COVERAGE_GAP_LOCAL_FENCE_ERROR: &str = "jmodguard_coverage_gap_local_fence";
 
 fn coverage_gap_receipt_admission(conn: &impl SqlExecutor) -> Result<bool> {
     // A single autocommit query covers both table presence and the fence. A
@@ -1418,6 +1419,9 @@ fn coverage_gap_batch_error(error: anyhow::Error) -> anyhow::Error {
         }
         if message.contains(COVERAGE_GAP_LEASE_ERROR) {
             return crate::db_compat::ActiveBotLeaseRejected.into();
+        }
+        if message.contains(COVERAGE_GAP_LOCAL_FENCE_ERROR) {
+            return crate::db::guild_stores::GuildWriteFenced.into();
         }
     }
     error
@@ -1488,7 +1492,7 @@ fn ensure_seed_bot(
 }
 
 fn status(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     expected_bot_id: Option<i64>,
     now_ms: i64,
@@ -2181,6 +2185,9 @@ impl GuildDataStore {
             let joined_at_ns = scope.enrollment.joined_at_ns;
             let expected_revision = revision_before + 1;
             let fence_sql = coverage_gap_writer_fence_sql(writer_generation);
+            let local_fence_sql = format!(
+                "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id={guild_id}) THEN 1 ELSE json_set('{{}}', '{COVERAGE_GAP_LOCAL_FENCE_ERROR}', 1) END;"
+            );
             // Only a mark that queues audit recovery below (completed initial
             // import) can rely on that recovery to clear it.
             let auto_clear = i64::from(auto_clear);
@@ -2188,7 +2195,7 @@ impl GuildDataStore {
             // share one batch. The 32 MiB batch bound covers the seed row that
             // the removed COUNT used to budget on its own.
             let batch = format!(
-                "{meta_check}{fence_sql}{receipt_sql}{restore_check}{receipt_prune}UPDATE guild_member_seed SET reconciliation_needed=1,reconciliation_reason={reason_sql},gap_at_ms=MAX(coalesce(gap_at_ms,0),{now_ms}),gap_auto_clear=CASE WHEN reconciliation_needed=1 AND gap_auto_clear=0 THEN 0 WHEN initial_completed_at_ms IS NULL THEN 0 ELSE {auto_clear} END,gap_generation=gap_generation+1,directory_revision=directory_revision+1 WHERE guild_id={guild_id} AND enrollment_id={enrollment} AND directory_revision={revision_before} AND EXISTS (SELECT 1 FROM guild_memberships m WHERE m.guild_id={guild_id} AND m.enrollment_id={enrollment} AND m.active=1 AND m.joined_at_ns={joined_at_ns});
+                "{meta_check}{fence_sql}{local_fence_sql}{receipt_sql}{restore_check}{receipt_prune}UPDATE guild_member_seed SET reconciliation_needed=1,reconciliation_reason={reason_sql},gap_at_ms=MAX(coalesce(gap_at_ms,0),{now_ms}),gap_auto_clear=CASE WHEN reconciliation_needed=1 AND gap_auto_clear=0 THEN 0 WHEN initial_completed_at_ms IS NULL THEN 0 ELSE {auto_clear} END,gap_generation=gap_generation+1,directory_revision=directory_revision+1 WHERE guild_id={guild_id} AND enrollment_id={enrollment} AND directory_revision={revision_before} AND EXISTS (SELECT 1 FROM guild_memberships m WHERE m.guild_id={guild_id} AND m.enrollment_id={enrollment} AND m.active=1 AND m.joined_at_ns={joined_at_ns});
 {mark_check}
 INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,next_attempt_at_ms) SELECT {guild_id},{enrollment},s.bot_id,{run_id},{now_ms},'queued',{now_ms} FROM guild_member_seed s WHERE s.guild_id={guild_id} AND s.enrollment_id={enrollment} AND s.directory_revision={expected_revision} AND s.reconciliation_needed=1 AND s.reconciliation_reason={reason_sql} AND s.initial_completed_at_ms IS NOT NULL ON CONFLICT(guild_id) DO UPDATE SET run_id=excluded.run_id,started_at_ms=excluded.started_at_ms,cursor=NULL,status='queued',status_reason=NULL,processed=0,next_attempt_at_ms=excluded.next_attempt_at_ms,request_after_ms=NULL,generation=guild_member_audit_recovery.generation+1,lease_owner=NULL,lease_until_ms=NULL WHERE guild_member_audit_recovery.status='complete';
 UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(restart_requested_at_ms,0),{now_ms}) WHERE guild_id={guild_id} AND status!='complete' AND (cursor IS NOT NULL OR status='running') AND EXISTS(SELECT 1 FROM guild_member_seed s WHERE s.guild_id={guild_id} AND s.enrollment_id={enrollment} AND s.directory_revision={expected_revision} AND s.reconciliation_needed=1 AND s.reconciliation_reason={reason_sql});"
@@ -2295,23 +2302,6 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
             let out = status(&tx, &scope, Some(bot_id), now_ms, false)?;
             tx.finish_read()?;
             Ok(out)
-        })
-        .await
-    }
-
-    /// Record the guild-local fence before any core fence row.
-    pub async fn record_local_write_fence(&self, guild: i64, fenced_at_ms: i64) -> Result<()> {
-        anyhow::ensure!(guild > 0 && fenced_at_ms > 0, MemberSyncError::Invalid);
-        self.with_store_maintenance_conn(move |conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.execute_rows(
-                "INSERT INTO guild_local_write_fence(guild_id, fenced_at_ms) VALUES(?1, ?2)
-                     ON CONFLICT(guild_id) DO NOTHING",
-                params![guild, fenced_at_ms],
-                1,
-            )?;
-            tx.commit()
         })
         .await
     }
@@ -2766,7 +2756,7 @@ pub(super) fn bump_revision(conn: &impl SqlExecutor, scope: &GuildDataScope) -> 
     Ok(())
 }
 
-fn audit_gap_recovery_pending(conn: &impl SqlExecutor, scope: &GuildDataScope) -> Result<bool> {
+fn audit_gap_recovery_pending(conn: &impl SqlRead, scope: &GuildDataScope) -> Result<bool> {
     // A bounded audit cursor may still reveal an intervening ban and unban.
     // A current-state ban lookup alone cannot establish ordinary retention.
     conn.query_row("SELECT EXISTS(SELECT 1 FROM guild_member_audit_recovery WHERE guild_id=?1 AND enrollment_id=?2 AND status!='complete')",params![scope.guild_id(),scope.enrollment.id.as_str()],|r|Ok(r.get(0)?))
@@ -2783,7 +2773,7 @@ enum CleanupLookup {
 }
 
 fn cleanup_lookup(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     now_ms: i64,
 ) -> Result<CleanupLookup> {
@@ -2957,7 +2947,7 @@ pub(super) fn retain_confirmed_ban_history(
 }
 
 fn ingest_member_audits(
-    conn: &impl SqlExecutor,
+    conn: &crate::db_compat::Transaction,
     scope: &GuildDataScope,
     bot_id: i64,
     audits: &[MemberAuditSnapshot],
@@ -3060,7 +3050,7 @@ fn ingest_member_audits(
 }
 
 fn current_member_stay_id_tx(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     user_id: i64,
 ) -> Result<Option<String>> {
@@ -4377,7 +4367,7 @@ impl GuildDataStore {
     }
 
     fn collect_member_case_page(
-        tx: &impl crate::db::SqlExecutor,
+        tx: &impl SqlRead,
         scope: &GuildDataScope,
         user_id: i64,
         fetch: i64,

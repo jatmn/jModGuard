@@ -194,7 +194,7 @@ pub(super) fn record_unban_boundary_conn(
 ) -> Result<()> {
     anyhow::ensure!(
         unfenced.guild_id() == enrollment.guild_id,
-        super::guild_stores::GuildWriteFenced
+        "unfenced guild capability does not match target guild"
     );
     let tx = unfenced.conn();
     let observed = DateTime::parse_from_rfc3339(at)?.timestamp_millis();

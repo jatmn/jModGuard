@@ -62,7 +62,7 @@ pub struct ServerNames {
 }
 
 fn read_names_row(
-    tx: &impl SqlExecutor,
+    tx: &impl SqlRead,
     scope: &GuildDataScope,
 ) -> Result<Option<(String, Option<String>, i64)>> {
     tx.query_row(

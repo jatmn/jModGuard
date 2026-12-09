@@ -13,7 +13,7 @@ use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSource,
     EvidenceOrigin, GUILD_SCHEMA_FAMILY, GuildDataStore, GuildStoreOptions, RecordCase,
 };
-use crate::db::{CORE_SCHEMA_FAMILY, CORE_SCHEMA_VERSION, Db, DbOpenOptions, SqlExecutor};
+use crate::db::{CORE_SCHEMA_FAMILY, CORE_SCHEMA_VERSION, Db, DbOpenOptions};
 use crate::tenant::TenantRuntime;
 use std::collections::BTreeMap;
 use std::fs::File;

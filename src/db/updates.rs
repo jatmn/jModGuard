@@ -1313,8 +1313,8 @@ pub async fn take_boot_mismatch_alerts(db: &Db) -> Result<BootMismatchAlerts> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::params;
     use super::super::write_budget::BoundedWrites;
-    use super::super::{SqlExecutor, params};
     use super::*;
 
     async fn set_observed(db: &Db, observed: Option<&str>) {

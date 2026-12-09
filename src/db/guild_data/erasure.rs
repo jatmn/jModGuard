@@ -28,11 +28,16 @@ impl GuildDataStore {
             .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_identity(&tx, &expected)?;
-                let bound: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM guild_bindings WHERE guild_id=?1)",
+                let (bound, locally_fenced): (bool, bool) = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM guild_bindings WHERE guild_id=?1),
+                            EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id=?1)",
                     params![scope.guild_id()],
-                    |r| Ok(r.get(0)?),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
+                if locally_fenced {
+                    tx.finish_read()?;
+                    return Err(super::super::guild_stores::GuildWriteFenced.into());
+                }
                 if !bound {
                     tx.finish_read()?;
                     return Ok(ErasureProgress::Complete);

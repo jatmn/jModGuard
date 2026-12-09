@@ -170,7 +170,7 @@ fn decode_record(row: &Row, scope: &GuildDataScope) -> Result<Record> {
 }
 
 pub(super) fn record(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     id: &CaseId,
 ) -> Result<Option<Record>> {
@@ -182,7 +182,7 @@ pub(super) fn record(
     )
     .optional()
 }
-fn live(conn: &impl SqlExecutor, scope: &GuildDataScope, case: &CaseId) -> Result<bool> {
+fn live(conn: &impl SqlRead, scope: &GuildDataScope, case: &CaseId) -> Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND deleted=0)",params![scope.guild_id(),scope.enrollment.id.as_str(),case.as_str()],|r|Ok(r.get(0)?))
 }
 

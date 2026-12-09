@@ -571,7 +571,10 @@ pub(super) fn clear_erased_placement_conn(
     expected: &GuildPlacement,
 ) -> Result<bool> {
     let guild = expected.guild_id();
-    anyhow::ensure!(unfenced.guild_id() == guild, GuildWriteFenced);
+    anyhow::ensure!(
+        unfenced.guild_id() == guild,
+        "unfenced guild capability does not match target guild"
+    );
     let tx = unfenced.tx_mut();
     let Some(current) = placement_conn(tx, guild)? else {
         return Ok(false);

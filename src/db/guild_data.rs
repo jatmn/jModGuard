@@ -2,6 +2,7 @@
 use super::guild_stores::{GuildPlacement, StoreId, StorePolicy, StoreRegistration};
 use super::write_budget::BoundedWrites;
 use super::*;
+use crate::db_compat::SqlRead;
 
 pub const GUILD_SCHEMA_FAMILY: &str = "jmodguard-guild-1";
 const FAMILY: &str = GUILD_SCHEMA_FAMILY;
@@ -136,23 +137,204 @@ mod store_access {
         pub(super) core: Option<Db>,
     }
 
+    /// Read-only view of a primary snapshot transaction.
+    ///
+    /// Implements [`SqlRead`] but intentionally omits [`SqlExecutor`], all
+    /// mutation methods, and `commit`, so read closures cannot accidentally
+    /// execute or commit writes at compile time.
+    pub(super) struct GuildReadTx {
+        tx: crate::db_compat::Transaction,
+    }
+
+    impl GuildReadTx {
+        pub(super) fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+        where
+            T: Send,
+            P: libsql::params::IntoParams + Send,
+            F: FnOnce(&crate::db_compat::Row) -> Result<T> + Send,
+        {
+            self.tx.query_row(sql, params, map)
+        }
+
+        pub(super) fn prepare(&self, sql: &str) -> Result<crate::db_compat::Statement> {
+            self.tx.prepare(sql)
+        }
+
+        pub(super) fn prepare_read_template(
+            &self,
+            sql: &str,
+        ) -> Result<crate::db_compat::Statement> {
+            self.tx.prepare_read_template(sql)
+        }
+
+        pub(super) fn finish_read(self) -> Result<()> {
+            self.tx.finish_read()
+        }
+    }
+
+    impl SqlRead for GuildReadTx {
+        fn is_write_transaction(&self) -> bool {
+            false
+        }
+
+        fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+        where
+            T: Send,
+            P: libsql::params::IntoParams + Send,
+            F: FnOnce(&crate::db_compat::Row) -> Result<T> + Send,
+        {
+            self.tx.query_row(sql, params, map)
+        }
+
+        fn prepare(&self, sql: &str) -> Result<crate::db_compat::Statement> {
+            self.tx.prepare(sql)
+        }
+
+        fn schema_verification_slot(
+            &self,
+        ) -> std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>
+        {
+            self.tx.schema_verification_slot()
+        }
+    }
+
     /// Read-only view of a guild-store connection.
     ///
-    /// Deliberately omits write-transaction openers so read paths cannot
-    /// accidentally escalate to a guild mutation without checking
-    /// `guild_write_fences`.
+    /// Deliberately omits write-transaction openers and returns [`GuildReadTx`]
+    /// so read paths cannot accidentally escalate to a guild mutation without
+    /// checking `guild_write_fences`.
     pub(super) struct GuildReadConn<'conn> {
         conn: &'conn Connection,
     }
 
     impl GuildReadConn<'_> {
         #[track_caller]
-        pub(super) fn transaction_primary_snapshot(&self) -> Result<crate::db_compat::Transaction> {
-            self.conn.transaction_primary_snapshot()
+        pub(super) fn transaction_primary_snapshot(&self) -> Result<GuildReadTx> {
+            Ok(GuildReadTx {
+                tx: self.conn.transaction_primary_snapshot()?,
+            })
         }
 
         pub(super) fn enter_local_read_worker(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
             self.conn.enter_local_read_worker()
+        }
+    }
+
+    /// Restricted transaction for store-wide snapshot health and TTL/eviction
+    /// maintenance (`guild_snapshot_health` and `guild_message_snapshots` only).
+    ///
+    /// Prevents maintenance helpers from writing to any tenant table.
+    pub(super) struct SnapshotMaintenanceTx {
+        tx: crate::db_compat::Transaction,
+    }
+
+    impl SnapshotMaintenanceTx {
+        pub(super) fn capacity_page_size(&self) -> Result<u64> {
+            self.tx.capacity_page_size()
+        }
+
+        pub(super) fn ensure_mutation_receipt(&mut self) -> Result<()> {
+            self.tx.ensure_mutation_receipt()
+        }
+
+        pub(super) fn prepare_reclaim(&mut self) -> Result<()> {
+            self.tx.prepare_reclaim()
+        }
+
+        pub(super) fn execute_health_update_bounded(
+            &self,
+            sql: &str,
+            params: impl libsql::params::IntoParams + Send,
+            max_growth_bytes: u64,
+        ) -> Result<usize> {
+            anyhow::ensure!(
+                sql.starts_with("UPDATE guild_snapshot_health "),
+                "snapshot maintenance write refused outside guild_snapshot_health"
+            );
+            self.tx.execute_bounded(sql, params, max_growth_bytes)
+        }
+
+        pub(super) fn execute_reclaim_snapshots_bounded(
+            &self,
+            sql: &str,
+            params: impl libsql::params::IntoParams + Send,
+            max_growth_bytes: u64,
+        ) -> Result<usize> {
+            anyhow::ensure!(
+                sql.starts_with("DELETE FROM guild_message_snapshots "),
+                "snapshot maintenance reclaim refused outside guild_message_snapshots"
+            );
+            self.tx
+                .execute_reclaim_bounded(sql, params, max_growth_bytes)
+        }
+
+        pub(super) fn execute_reclaim_health_bounded(
+            &self,
+            sql: &str,
+            params: impl libsql::params::IntoParams + Send,
+            max_growth_bytes: u64,
+        ) -> Result<usize> {
+            anyhow::ensure!(
+                sql.starts_with("UPDATE guild_snapshot_health "),
+                "snapshot maintenance metadata update refused outside guild_snapshot_health"
+            );
+            self.tx
+                .execute_reclaim_metadata_bounded(sql, params, max_growth_bytes)
+        }
+
+        pub(super) fn finish_read(self) -> Result<()> {
+            self.tx.finish_read()
+        }
+
+        pub(super) fn commit(self) -> Result<()> {
+            self.tx.commit()
+        }
+    }
+
+    impl SqlRead for SnapshotMaintenanceTx {
+        fn is_write_transaction(&self) -> bool {
+            self.tx.is_write_transaction()
+        }
+
+        fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+        where
+            T: Send,
+            P: libsql::params::IntoParams + Send,
+            F: FnOnce(&crate::db_compat::Row) -> Result<T> + Send,
+        {
+            self.tx.query_row(sql, params, map)
+        }
+
+        fn prepare(&self, sql: &str) -> Result<crate::db_compat::Statement> {
+            self.tx.prepare(sql)
+        }
+
+        fn schema_verification_slot(
+            &self,
+        ) -> std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>
+        {
+            self.tx.schema_verification_slot()
+        }
+    }
+
+    /// Connection handle restricted to store-wide snapshot health and TTL sweeps.
+    pub(super) struct SnapshotMaintenanceConn<'conn> {
+        conn: &'conn Connection,
+    }
+
+    impl SnapshotMaintenanceConn<'_> {
+        #[track_caller]
+        pub(super) fn transaction_primary_snapshot(&self) -> Result<GuildReadTx> {
+            Ok(GuildReadTx {
+                tx: self.conn.transaction_primary_snapshot()?,
+            })
+        }
+
+        #[track_caller]
+        pub(super) fn transaction_primary_write(&self) -> Result<SnapshotMaintenanceTx> {
+            Ok(SnapshotMaintenanceTx {
+                tx: self.conn.transaction_primary_write()?,
+            })
         }
     }
 
@@ -174,12 +356,16 @@ mod store_access {
         }
     }
 
-    /// Capability proving that `target.target_guild_id()` had no active core
-    /// `guild_write_fences` row before opening a guild-store write transaction.
+    /// Capability proving that `target.target_guild_id()` passed the fast core
+    /// `guild_write_fences` check before opening a guild-store write transaction.
     ///
     /// Owns `target` and hands that exact verified target into the write
     /// closure, preventing a caller from authorizing one guild and writing
-    /// another. Constructible only via [`GuildDataStore::authorize_guild_write`].
+    /// another. Every guild write transaction additionally checks
+    /// `guild_local_write_fence` under the guild store's writer lock, closing
+    /// the race window against `publish_guild_write_fence` (which writes
+    /// `guild_local_write_fence` before the core fence row). Constructible only
+    /// via [`GuildDataStore::authorize_guild_write`].
     pub(super) struct UnfencedGuildWrite<'store, T: GuildWriteTarget> {
         store: &'store GuildDataStore,
         target: T,
@@ -299,6 +485,92 @@ mod store_access {
             }
         }
 
+        /// Raise this store's epoch to `generation` when the stored value is absent or lower.
+        /// A higher stored value is left unchanged and reported as a lost lease.
+        /// The writer lock orders this raise after any in-flight guild write. Once the
+        /// raise commits, old-generation writes fail their transactional epoch check.
+        pub async fn raise_writer_epoch(&self, generation: i64) -> Result<()> {
+            anyhow::ensure!(generation > 0, "active bot generation is corrupt");
+            self.db
+                .with_conn(move |conn| {
+                    let mut tx = conn.transaction_primary_write()?;
+                    let stored: Option<i64> = tx
+                        .query_row(
+                            "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
+                            (),
+                            |row| Ok(row.get(0)?),
+                        )
+                        .optional()?;
+                    if stored == Some(generation) {
+                        tx.finish_read()?;
+                        return Ok(());
+                    }
+                    if stored.is_some_and(|value| value > generation) {
+                        tx.finish_read()?;
+                        return Err(crate::db_compat::ActiveBotLeaseRejected.into());
+                    }
+                    tx.ensure_mutation_receipt()?;
+                    tx.execute_rows(
+                        "INSERT INTO guild_writer_epoch(singleton, generation) VALUES(1, ?1)
+                         ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation
+                         WHERE guild_writer_epoch.generation < excluded.generation",
+                        params![generation],
+                        1,
+                    )?;
+                    let raised: Option<i64> = tx
+                        .query_row(
+                            "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
+                            (),
+                            |row| Ok(row.get(0)?),
+                        )
+                        .optional()?;
+                    if raised != Some(generation) {
+                        tx.finish_read()?;
+                        return Err(crate::db_compat::ActiveBotLeaseRejected.into());
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await
+        }
+
+        pub async fn confirm_active_enrollment(&self, scope: GuildDataScope) -> Result<()> {
+            let core = self.core.clone();
+            self.db
+                .with_conn(move |conn| {
+                    let tx = conn.transaction_primary_write()?;
+                    if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
+                        tx.finish_read()?;
+                        return Err(error);
+                    }
+                    tx.finish_read()?;
+                    Ok(())
+                })
+                .await
+        }
+
+        /// Record the guild-local fence before any core fence row.
+        ///
+        /// Acquiring the guild writer lock here serializes fence publication
+        /// against every guild write transaction, which checks
+        /// `guild_local_write_fence` under that same writer lock.
+        pub async fn record_local_write_fence(&self, guild: i64, fenced_at_ms: i64) -> Result<()> {
+            anyhow::ensure!(guild > 0 && fenced_at_ms > 0, MemberSyncError::Invalid);
+            self.db
+                .with_conn(move |conn| {
+                    let mut tx = conn.transaction_primary_write()?;
+                    tx.ensure_mutation_receipt()?;
+                    tx.execute_rows(
+                        "INSERT INTO guild_local_write_fence(guild_id, fenced_at_ms) VALUES(?1, ?2)
+                         ON CONFLICT(guild_id) DO NOTHING",
+                        params![guild, fenced_at_ms],
+                        1,
+                    )?;
+                    tx.commit()
+                })
+                .await
+        }
+
         pub(super) async fn with_read_conn<T, F>(&self, f: F) -> Result<T>
         where
             F: FnOnce(&GuildReadConn<'_>) -> Result<T> + Send + 'static,
@@ -324,15 +596,18 @@ mod store_access {
             })
         }
 
-        /// Explicitly store-wide (non-tenant-fenced) maintenance connection for
-        /// writer-epoch handover, local fence recording, snapshot health/TTL
-        /// maintenance, and enrollment confirmation probes.
-        pub(super) async fn with_store_maintenance_conn<T, F>(&self, f: F) -> Result<T>
+        /// Store-wide snapshot health and TTL/eviction maintenance connection.
+        ///
+        /// Exposes only [`SnapshotMaintenanceConn`], whose write transaction
+        /// refuses SQL outside `guild_snapshot_health` and `guild_message_snapshots`.
+        pub(super) async fn with_snapshot_maintenance_conn<T, F>(&self, f: F) -> Result<T>
         where
-            F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+            F: FnOnce(&SnapshotMaintenanceConn<'_>) -> Result<T> + Send + 'static,
             T: Send + 'static,
         {
-            self.db.with_conn(f).await
+            self.db
+                .with_conn(move |conn| f(&SnapshotMaintenanceConn { conn }))
+                .await
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -346,6 +621,7 @@ mod store_access {
     }
 }
 pub use store_access::GuildDataStore;
+use store_access::GuildReadTx;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreCheckError {
@@ -456,7 +732,7 @@ fn read_existing_registration(conn: &impl SqlExecutor) -> Result<Option<StoreReg
     )))
 }
 
-fn verify_identity(conn: &impl SqlExecutor, expected: &StoreRegistration) -> Result<()> {
+fn verify_identity(conn: &impl SqlRead, expected: &StoreRegistration) -> Result<()> {
     verify_identity_version(conn, expected, VERSION)
 }
 
@@ -487,7 +763,7 @@ fn verify_identity_values(
 }
 
 fn verify_identity_row(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected_store_id: &str,
     expected_dedicated: Option<i64>,
 ) -> Result<()> {
@@ -524,7 +800,7 @@ fn is_missing_schema_object_error(error: &anyhow::Error) -> bool {
 }
 
 fn verify_identity_version(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     wanted: i64,
 ) -> Result<()> {
@@ -939,10 +1215,10 @@ fn initialize_store(
 impl GuildDataStore {
     /// Run a read against the same primary snapshot that verified the active membership.
     fn read_active_scope<T>(
-        tx: crate::db_compat::Transaction,
+        tx: GuildReadTx,
         expected: &StoreRegistration,
         scope: &GuildDataScope,
-        read: impl FnOnce(&crate::db_compat::Transaction, &GuildDataScope) -> Result<T>,
+        read: impl FnOnce(&GuildReadTx, &GuildDataScope) -> Result<T>,
     ) -> Result<T> {
         tenant_logs::verify_scope(&tx, expected, scope, true)?;
         let result = read(&tx, scope)?;
@@ -1123,54 +1399,6 @@ impl GuildDataStore {
         Ok(Self::from_parts(db, expected))
     }
 
-    /// Raise this store's epoch to `generation` when the stored value is absent or lower.
-    /// A higher stored value is left unchanged and reported as a lost lease.
-    /// The writer lock orders this raise after any in-flight guild write. Once the
-    /// raise commits, old-generation writes fail their transactional epoch check.
-    pub async fn raise_writer_epoch(&self, generation: i64) -> Result<()> {
-        anyhow::ensure!(generation > 0, "active bot generation is corrupt");
-        self.with_store_maintenance_conn(move |conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            let stored: Option<i64> = tx
-                .query_row(
-                    "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )
-                .optional()?;
-            if stored == Some(generation) {
-                tx.finish_read()?;
-                return Ok(());
-            }
-            if stored.is_some_and(|value| value > generation) {
-                tx.finish_read()?;
-                return Err(crate::db_compat::ActiveBotLeaseRejected.into());
-            }
-            tx.ensure_mutation_receipt()?;
-            tx.execute_rows(
-                "INSERT INTO guild_writer_epoch(singleton, generation) VALUES(1, ?1)
-                     ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation
-                     WHERE guild_writer_epoch.generation < excluded.generation",
-                params![generation],
-                1,
-            )?;
-            let raised: Option<i64> = tx
-                .query_row(
-                    "SELECT generation FROM guild_writer_epoch WHERE singleton=1",
-                    (),
-                    |row| Ok(row.get(0)?),
-                )
-                .optional()?;
-            if raised != Some(generation) {
-                tx.finish_read()?;
-                return Err(crate::db_compat::ActiveBotLeaseRejected.into());
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-    }
-
     /// Re-read the core lease without a writer lock, then release core before guild `COMMIT`.
     /// An empty owner slot does not query. The guild epoch check inside the guild
     /// transaction is what rejects a stale holder. Renewal of the same owner does not
@@ -1235,20 +1463,6 @@ impl GuildDataStore {
         core.with_conn_sync(|conn| {
             super::enrollments::verify_enrollment_conn(conn, scope.enrollment())
         })
-    }
-
-    pub async fn confirm_active_enrollment(&self, scope: GuildDataScope) -> Result<()> {
-        let core = self.core.clone();
-        self.with_store_maintenance_conn(move |conn| {
-            let tx = conn.transaction_primary_write()?;
-            if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                tx.finish_read()?;
-                return Err(error);
-            }
-            tx.finish_read()?;
-            Ok(())
-        })
-        .await
     }
 
     /// Record the guild-local fence first, then the core fence row.
@@ -1343,7 +1557,12 @@ impl GuildDataStore {
             .with_write_conn(move |conn, placement| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_identity(&tx, &expected)?;
-                let current = binding_revision(&tx, placement.guild_id())?;
+                let (current, locally_fenced) =
+                    binding_revision_and_local_fence(&tx, placement.guild_id())?;
+                if locally_fenced {
+                    tx.finish_read()?;
+                    return Err(super::guild_stores::GuildWriteFenced.into());
+                }
                 if let Some(current) = current {
                     anyhow::ensure!(current == placement.revision(), StoreCheckError::Placement);
                     tx.finish_read()?;
@@ -1375,23 +1594,30 @@ impl GuildDataStore {
 }
 
 fn verify_bound_placement(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     placement: &GuildPlacement,
 ) -> Result<()> {
     verify_identity(conn, expected)?;
-    let current = binding_revision(conn, placement.guild_id())?.ok_or(StoreCheckError::Unbound)?;
+    let (current, locally_fenced) = binding_revision_and_local_fence(conn, placement.guild_id())?;
+    if conn.is_write_transaction() && locally_fenced {
+        return Err(super::guild_stores::GuildWriteFenced.into());
+    }
+    let current = current.ok_or(StoreCheckError::Unbound)?;
     anyhow::ensure!(current == placement.revision(), StoreCheckError::Placement);
     Ok(())
 }
 
-fn binding_revision(conn: &impl SqlExecutor, guild: i64) -> Result<Option<String>> {
+fn binding_revision_and_local_fence(
+    conn: &impl SqlRead,
+    guild: i64,
+) -> Result<(Option<String>, bool)> {
     conn.query_row(
-        "SELECT revision FROM guild_bindings WHERE guild_id=?1",
+        "SELECT (SELECT revision FROM guild_bindings WHERE guild_id=?1),
+                EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id=?1)",
         params![guild],
-        |r| Ok(r.get(0)?),
+        |r| Ok((r.get(0)?, r.get::<i64>(1)? == 1)),
     )
-    .optional()
 }
 
 #[cfg(test)]

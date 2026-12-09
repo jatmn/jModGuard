@@ -1011,3 +1011,67 @@ async fn numeric_action_channel_input_survives_storage_restart_and_retry() {
         9_007_199_254_740_993
     );
 }
+
+#[tokio::test]
+async fn trusted_set_log_channel_records_fenced_terminal_outcome() {
+    let f = Fixture::new(&[10]).await;
+    let queued = enqueue_bot_action(
+        &f.db,
+        10,
+        42,
+        "1000_fenced_log",
+        channel(Some(777)),
+        1000,
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let job = claim_bot_action(&f.db, 1001).await.unwrap().unwrap();
+    assert_eq!(job.id, queued.id);
+    assert!(begin_bot_action(&f.db, &job, 1001).await.unwrap());
+
+    let destination = crate::db::guild_stores::StoreId::parse(&format!("{:032x}", 19u128)).unwrap();
+    crate::db::guild_stores::register_store(
+        &f.db,
+        destination.clone(),
+        crate::db::guild_stores::StorePolicy::Dedicated { guild_id: 10 },
+    )
+    .await
+    .unwrap();
+    f.db.with_conn(move |conn| {
+        conn.execute_bounded(
+            "INSERT INTO guild_write_fences(
+                guild_id,generation,phase,destination_store_id,destination_revision,created_at
+             ) VALUES(?1,?2,'freeze',?3,?2,unixepoch())",
+            params![10, format!("{:032x}", 20u128), destination.as_str()],
+            65_536,
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        finish_bot_action(&f.db, &job, "succeeded", "configured")
+            .await
+            .unwrap(),
+        "trusted SetLogChannel on a fenced guild must commit terminal failure"
+    );
+    let job_id = job.id.clone();
+    let (state, outcome): (String, Option<String>) =
+        f.db.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT state, outcome FROM bot_actions WHERE id=?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(outcome.as_deref(), Some("guild_move_fenced"));
+    assert!(
+        list_log_channels(&f.db, 10).await.unwrap().is_empty(),
+        "fenced SetLogChannel must not mutate log_channels"
+    );
+}

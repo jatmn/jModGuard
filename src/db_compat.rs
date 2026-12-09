@@ -1474,6 +1474,71 @@ pub trait SqlExecutor {
     fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>>;
 }
 
+/// Read-only query interface for database connections and snapshot transactions.
+///
+/// Implemented for [`Connection`], [`Transaction`], and read-only transaction
+/// views such as guild-store snapshot transactions so shared read helpers and
+/// read closures cannot execute or commit mutations at compile time.
+pub(crate) trait SqlRead {
+    fn is_write_transaction(&self) -> bool;
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send;
+
+    fn prepare(&self, sql: &str) -> Result<Statement>;
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>>;
+}
+
+impl SqlRead for Connection {
+    fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
+    }
+}
+
+impl SqlRead for Transaction {
+    fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqlKind {
     Read,
@@ -2310,6 +2375,19 @@ impl Connection {
 
     pub fn take_config_version(&self) -> u64 {
         self.config_version.swap(0, Ordering::AcqRel)
+    }
+
+    pub(crate) fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    pub(crate) fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
     }
 }
 
@@ -3406,6 +3484,27 @@ impl Transaction {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    pub(crate) fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    pub(crate) fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    pub(crate) fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
     }
 
     /// Reuse the parser verdict for parameterized, application-generated

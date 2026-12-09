@@ -9737,6 +9737,67 @@ async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fe
         })
         .await
         .unwrap();
+    // Even after the core pre-check passes (simulating a fence published
+    // between authorize_guild_write and BEGIN IMMEDIATE), guild_local_write_fence
+    // must still block both ordinary writes and mark_coverage_gap under the guild
+    // writer lock.
+    let local_err = store
+        .next_member_cleanup_candidate(scope.clone(), 301_101)
+        .await
+        .unwrap_err();
+    assert!(
+        local_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from local fence, got {local_err:#}"
+    );
+    let gap_err = store
+        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("fenced"), 301_101)
+        .await
+        .unwrap_err();
+    assert!(
+        gap_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from mark_coverage_gap local fence, got {gap_err:#}"
+    );
+    let snap_err = store
+        .observe_snapshot(
+            scope.clone(),
+            SnapshotObservation {
+                channel_id: 50,
+                message_id: 500,
+                fields: SnapshotFields {
+                    author_id: Some(85),
+                    author_name: Some("user".into()),
+                    content: Some("hello".into()),
+                    content_truncated: false,
+                    content_original_bytes: None,
+                    attachments: Some(Vec::new()),
+                    attachments_truncated: false,
+                    attachments_omitted: None,
+                },
+                created_at_ms: 1_000,
+                observed_at_ms: 1_000,
+                edit_at_ms: None,
+                coverage_epoch: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        snap_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from capture local fence, got {snap_err:#}"
+    );
+
+    store
+        .test_db()
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "DELETE FROM guild_local_write_fence WHERE guild_id=?1",
+                params![guild_id],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert!(
         store
             .next_member_cleanup_candidate(scope.clone(), 301_101)

@@ -560,8 +560,12 @@ async fn unfenced_guild_capabilities_refuse_fenced_and_cross_guild_writes() {
         )
         .unwrap_err();
         assert!(
-            mismatch.downcast_ref::<GuildWriteFenced>().is_some(),
-            "cross-guild placement clear must fail closed, got {mismatch:#}"
+            mismatch.downcast_ref::<GuildWriteFenced>().is_none(),
+            "cross-guild mismatch is an invariant error, not a GuildWriteFenced: {mismatch:#}"
+        );
+        assert!(
+            mismatch.to_string().contains("does not match target guild"),
+            "unexpected mismatch error: {mismatch:#}"
         );
         tx.finish_read()?;
         Ok(())

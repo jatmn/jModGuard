@@ -86,7 +86,7 @@ pub(super) enum ScopeRequirement {
     IncludingClosed,
 }
 
-fn membership(conn: &impl SqlExecutor, guild: i64) -> Result<Option<StoredMembership>> {
+fn membership(conn: &impl SqlRead, guild: i64) -> Result<Option<StoredMembership>> {
     conn.query_row("SELECT enrollment_id,joined_at_ns,active,config_revision FROM guild_memberships WHERE guild_id=?1", params![guild], |r| Ok(StoredMembership {
         id: r.get(0)?,
         joined_at_ns: r.get(1)?,
@@ -96,7 +96,7 @@ fn membership(conn: &impl SqlExecutor, guild: i64) -> Result<Option<StoredMember
 }
 
 pub(super) fn verify_membership(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     scope: &GuildDataScope,
     requirement: ScopeRequirement,
@@ -118,7 +118,7 @@ pub(super) fn verify_membership(
 
 // Compatibility adapter for data operations that require the existing tuple contract.
 pub(super) fn verify_scope(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     scope: &GuildDataScope,
     require_active: bool,

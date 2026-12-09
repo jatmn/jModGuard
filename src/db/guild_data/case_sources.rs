@@ -50,7 +50,7 @@ enum SourceSlot {
 }
 
 pub(super) fn source_match(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     key: &str,
 ) -> Result<Option<CaseSourceMatch>> {

@@ -151,7 +151,10 @@ fn finish_guild_erasure_conn(
     unfenced: &mut UnfencedGuildTx<'_>,
     job: &GuildErasureJob,
 ) -> Result<()> {
-    anyhow::ensure!(unfenced.guild_id() == job.guild_id, GuildWriteFenced);
+    anyhow::ensure!(
+        unfenced.guild_id() == job.guild_id,
+        "unfenced guild capability does not match target guild"
+    );
     let tx = unfenced.tx_mut();
     tx.prepare_reclaim()?;
     let removed = tx.execute_reclaim(
