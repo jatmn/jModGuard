@@ -1,8 +1,12 @@
 #![feature(rustc_private)]
 
+dylint_linting::dylint_library!();
+
 extern crate rustc_errors;
 extern crate rustc_hir;
+extern crate rustc_lint;
 extern crate rustc_middle;
+extern crate rustc_session;
 extern crate rustc_span;
 
 use std::collections::HashMap;
@@ -17,16 +21,100 @@ use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty;
 use rustc_span::Symbol;
 
-dylint_linting::impl_late_lint! {
+#[unsafe(no_mangle)]
+pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint::LintStore) {
+    dylint_linting::init_config(sess);
+    lint_store.register_lints(&[TEST_FLAKE, SCALAR_CLIP]);
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(TestFlake::default())));
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(ScalarClip)));
+}
+
+dylint_linting::declare_lint! {
     pub TEST_FLAKE,
     Warn,
-    "real clocks, fixed waits and assertion retries in tests",
-    TestFlake::default()
+    "real clocks, fixed waits and assertion retries in tests"
 }
+
+dylint_linting::declare_lint! {
+    pub SCALAR_CLIP,
+    Warn,
+    "clipping text with Chars::take or CharIndices::take instead of jmodguard::scalars::clip"
+}
+
+dylint_linting::impl_lint_pass!(TestFlake => [TEST_FLAKE]);
+dylint_linting::declare_lint_pass!(ScalarClip => [SCALAR_CLIP]);
 
 #[derive(Default)]
 pub struct TestFlake {
     tests: HashMap<LocalModId, HashMap<Symbol, bool>>,
+}
+
+impl<'tcx> LateLintPass<'tcx> for ScalarClip {
+    fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
+        if expr.span.in_external_macro(cx.tcx.sess.source_map()) {
+            return;
+        }
+        let (def_id, receiver_ty) = match expr.kind {
+            ExprKind::MethodCall(_, receiver, _, _) => {
+                let Some(def_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id) else {
+                    return;
+                };
+                (def_id, cx.typeck_results().expr_ty_adjusted(receiver))
+            }
+            ExprKind::Path(qpath) => {
+                if matches!(qpath, QPath::Resolved(_, path) if matches!(path.res, Res::Local(_))) {
+                    return;
+                }
+                let ty::FnDef(def_id, args) = *cx.typeck_results().expr_ty(expr).kind() else {
+                    return;
+                };
+                let Some(self_ty) = args.skip_binder().types().next() else {
+                    return;
+                };
+                (def_id, self_ty)
+            }
+            _ => return,
+        };
+        if def_id.is_local() || cx.tcx.item_name(def_id).as_str() != "take" {
+            return;
+        }
+        let path = ty::print::with_no_trimmed_paths!(cx.tcx.def_path_str(def_id));
+        if path != "core::iter::traits::iterator::Iterator::take"
+            && path != "std::iter::Iterator::take"
+        {
+            return;
+        }
+        let Some(iter_name) = scalar_iter_name(cx, receiver_ty) else {
+            return;
+        };
+        cx.emit_span_lint(
+            SCALAR_CLIP,
+            expr.span.source_callsite(),
+            FlakeDiagnostic(format!(
+                "clip text with jmodguard::scalars::clip; do not build a prefix with {iter_name}::take"
+            )),
+        );
+    }
+}
+
+fn scalar_iter_name<'tcx>(cx: &LateContext<'tcx>, mut ty: ty::Ty<'tcx>) -> Option<&'static str> {
+    loop {
+        ty = ty.peel_refs();
+        if let Some(boxed) = ty.boxed_ty() {
+            ty = boxed;
+            continue;
+        }
+        break;
+    }
+    let ty::Adt(adt_def, _) = ty.kind() else {
+        return None;
+    };
+    let path = ty::print::with_no_trimmed_paths!(cx.tcx.def_path_str(adt_def.did()));
+    match path.as_str() {
+        "core::str::iter::Chars" | "std::str::Chars" => Some("Chars"),
+        "core::str::iter::CharIndices" | "std::str::CharIndices" => Some("CharIndices"),
+        _ => None,
+    }
 }
 
 impl<'tcx> LateLintPass<'tcx> for TestFlake {

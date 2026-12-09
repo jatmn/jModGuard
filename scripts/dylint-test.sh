@@ -258,7 +258,7 @@ expect "$capture" TMPDIR /tmp
 expect "$capture" CARGO_HOME "$inside/cargo-home"
 expect "$capture" RUSTFLAGS unset
 expect "$capture" CARGO_ENCODED_RUSTFLAGS unset
-expect "$capture" DYLINT_RUSTFLAGS '-C debuginfo=0 -D warnings --force-warn=test_flake'
+expect "$capture" DYLINT_RUSTFLAGS '-C debuginfo=0 -D warnings -F scalar_clip --force-warn=test_flake'
 expect "$capture" CARGO_TARGET_DIR target-dylint
 
 run_dylint "$fixture/external" \
@@ -286,7 +286,7 @@ expect "$capture" CARGO_HOME "$fixture/hosted-cache"
 caller_flags='-D warnings -A warnings'
 run_dylint "$fixture/external" RUSTFLAGS="$caller_flags"
 expect "$capture" RUSTFLAGS unset
-expect "$capture" DYLINT_RUSTFLAGS "$caller_flags -D warnings --force-warn=test_flake"
+expect "$capture" DYLINT_RUSTFLAGS "$caller_flags -D warnings -F scalar_clip --force-warn=test_flake"
 expect "$capture" argv "$metadata_args --workspace"
 
 # A mismatched installed version must run `cargo install` without cargo's
@@ -299,7 +299,7 @@ expect "$install_capture" RUSTFLAGS unset
 expect "$install_capture" CARGO_ENCODED_RUSTFLAGS unset
 expect "$install_capture" argv 'install cargo-dylint dylint-link --locked --version 6.4.0 --force'
 expect "$capture" RUSTFLAGS unset
-expect "$capture" DYLINT_RUSTFLAGS '-Z unstable-options -D warnings --force-warn=test_flake'
+expect "$capture" DYLINT_RUSTFLAGS '-Z unstable-options -D warnings -F scalar_clip --force-warn=test_flake'
 # A scoped CI lint must check the selected targets, not the whole workspace.
 run_dylint "$fixture/external" JMODGUARD_DYLINT_PACKAGES='jmodguard-api jmodguard-integration-tests'
 expect "$capture" argv "$metadata_args -p jmodguard-api -p jmodguard-integration-tests"
