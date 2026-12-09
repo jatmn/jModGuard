@@ -4302,127 +4302,162 @@ mod tests {
         (create, delete)
     }
 
-    #[tokio::test]
-    async fn confirmed_departure_releases_compiled_config_and_fences_in_flight_loads() {
-        use serenity::client::EventHandler;
-        let (directory, app, _) = counter_fixture("config_departure").await;
-        let (ctx, _) = counter_context(&app, false).await;
-        let (create, delete) = gateway_config_events(&app, &ctx);
-        create(10, 100);
-        let handler = super::Handler {
-            app: std::sync::Arc::clone(&app),
-        };
-        let loaded = app.configs.get(&app.db, 10).await.unwrap();
-        let released = std::sync::Arc::downgrade(&loaded);
-        handler
-            .guild_delete(ctx.clone(), delete(10, true), None)
-            .await;
-        assert!(
-            app.configs
-                .last_known(10)
-                .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
-            "a temporary outage keeps the last-known configuration"
-        );
-        create(10, 100);
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(16)).await;
-
-        // A load of the departing incarnation is still waiting on SQL.
-        let mut stale = Box::pin(app.configs.get(&app.db, 10));
-        tokio::select! {
-            biased;
-            _ = &mut stale => panic!("config load finished before the departure"),
-            _ = std::future::ready(()) => {}
-        }
-
-        let departure = delete(10, false);
-        assert!(app.configs.last_known(10).is_none());
-        drop(loaded);
-
-        // Rejoin loads independently of the delayed result. The old departure
-        // callback may finish after the rejoin and its configuration load.
-        create(10, 200);
-        let rejoined = app.configs.get(&app.db, 10).await.unwrap();
-        handler.guild_delete(ctx.clone(), departure, None).await;
-        let late = stale.await.unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&late, &rejoined));
-        let late_weak = std::sync::Arc::downgrade(&late);
-        drop(late);
-        assert!(late_weak.upgrade().is_none());
-        assert!(
-            released.upgrade().is_none(),
-            "confirmed departure must release the compiled config after its last reader finishes"
-        );
-        assert!(
-            app.configs
-                .last_known(10)
-                .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &rejoined))
-        );
-        let rejoined_weak = std::sync::Arc::downgrade(&rejoined);
-        drop(rejoined);
-        delete(10, false);
-        assert!(rejoined_weak.upgrade().is_none());
-
-        drop(handler);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+    /// Run an async test on a current-thread Tokio runtime with a single
+    /// blocking worker so tests can deterministically hold an in-flight SQLite
+    /// `spawn_blocking` read before triggering a concurrent gateway event.
+    fn run_single_blocking_worker(future: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future);
     }
 
-    #[tokio::test]
-    async fn confirmed_departure_during_an_outage_fences_pending_and_queued_loads() {
-        use serenity::client::EventHandler;
-        let (directory, app, _) = counter_fixture("config_departure_outage").await;
-        let (ctx, _) = counter_context(&app, false).await;
-        let (create, delete) = gateway_config_events(&app, &ctx);
-        let delayed_create = create(10, 100);
-        let handler = super::Handler {
-            app: std::sync::Arc::clone(&app),
-        };
-
-        handler
-            .guild_delete(ctx.clone(), delete(10, true), None)
-            .await;
-        let mut pending = Box::pin(app.configs.get(&app.db, 10));
+    /// Hold the sole blocking worker of [`run_single_blocking_worker`] while
+    /// polling `load` once so its SQLite read deterministically parks in flight
+    /// while `while_blocked` runs, then release the worker.
+    async fn hold_in_flight_config_load<T>(
+        mut load: std::pin::Pin<&mut impl std::future::Future>,
+        while_blocked: impl FnOnce() -> T,
+    ) -> T {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocking_worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        running.await.unwrap();
         tokio::select! {
             biased;
-            _ = &mut pending => panic!("config load finished before the departure"),
+            _ = load.as_mut() => panic!("config load finished before the departure"),
             _ = std::future::ready(()) => {}
         }
+        let result = while_blocked();
+        release.send(()).unwrap();
+        blocking_worker.await.unwrap();
+        result
+    }
 
-        // Serenity keeps its unavailable marker through the confirmed delete.
-        handler
-            .guild_delete(ctx.clone(), delete(10, false), None)
+    #[test]
+    fn confirmed_departure_releases_compiled_config_and_fences_in_flight_loads() {
+        run_single_blocking_worker(async {
+            use serenity::client::EventHandler;
+            let (directory, app, _) = counter_fixture("config_departure").await;
+            let (ctx, _) = counter_context(&app, false).await;
+            let (create, delete) = gateway_config_events(&app, &ctx);
+            create(10, 100);
+            let handler = super::Handler {
+                app: std::sync::Arc::clone(&app),
+            };
+            let loaded = app.configs.get(&app.db, 10).await.unwrap();
+            let released = std::sync::Arc::downgrade(&loaded);
+            handler
+                .guild_delete(ctx.clone(), delete(10, true), None)
+                .await;
+            assert!(
+                app.configs
+                    .last_known(10)
+                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
+                "a temporary outage keeps the last-known configuration"
+            );
+            create(10, 100);
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(16)).await;
+
+            // A load of the departing incarnation is deterministically held on SQL
+            // while the confirmed departure runs.
+            let mut stale = Box::pin(app.configs.get(&app.db, 10));
+            let departure = hold_in_flight_config_load(stale.as_mut(), || {
+                let departure = delete(10, false);
+                assert!(app.configs.last_known(10).is_none());
+                departure
+            })
             .await;
-        handler
-            .guild_create(ctx.clone(), delayed_create, Some(false))
-            .await;
-        drop(app.configs.get(&app.db, 10).await.unwrap());
-        assert!(
-            app.configs.last_known(10).is_none(),
-            "a delayed create callback must not reopen the departed membership"
-        );
+            drop(loaded);
 
-        // Rejoin followed by another outage before any lookup is still an
-        // active membership, distinct from the load spanning the departure.
-        create(10, 200);
-        delete(10, true);
-        let during_outage = app.configs.get(&app.db, 10).await.unwrap();
-        let old = pending.await.unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&old, &during_outage));
-        let old_weak = std::sync::Arc::downgrade(&old);
-        drop(old);
-        assert!(old_weak.upgrade().is_none());
-        assert!(
-            app.configs
-                .last_known(10)
-                .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &during_outage)),
-            "only the rejoined membership may seed its outage fallback"
-        );
+            // Rejoin loads independently of the delayed result. The old departure
+            // callback may finish after the rejoin and its configuration load.
+            create(10, 200);
+            let rejoined = app.configs.get(&app.db, 10).await.unwrap();
+            handler.guild_delete(ctx.clone(), departure, None).await;
+            let late = stale.await.unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&late, &rejoined));
+            let late_weak = std::sync::Arc::downgrade(&late);
+            drop(late);
+            assert!(late_weak.upgrade().is_none());
+            assert!(
+                released.upgrade().is_none(),
+                "confirmed departure must release the compiled config after its last reader finishes"
+            );
+            assert!(
+                app.configs
+                    .last_known(10)
+                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &rejoined))
+            );
+            let rejoined_weak = std::sync::Arc::downgrade(&rejoined);
+            drop(rejoined);
+            delete(10, false);
+            assert!(rejoined_weak.upgrade().is_none());
 
-        drop(during_outage);
-        drop(handler);
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+            drop(handler);
+            drop(app);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn confirmed_departure_during_an_outage_fences_pending_and_queued_loads() {
+        run_single_blocking_worker(async {
+            use serenity::client::EventHandler;
+            let (directory, app, _) = counter_fixture("config_departure_outage").await;
+            let (ctx, _) = counter_context(&app, false).await;
+            let (create, delete) = gateway_config_events(&app, &ctx);
+            let delayed_create = create(10, 100);
+            let handler = super::Handler {
+                app: std::sync::Arc::clone(&app),
+            };
+
+            handler
+                .guild_delete(ctx.clone(), delete(10, true), None)
+                .await;
+            let mut pending = Box::pin(app.configs.get(&app.db, 10));
+            let departure =
+                hold_in_flight_config_load(pending.as_mut(), || delete(10, false)).await;
+
+            // Serenity keeps its unavailable marker through the confirmed delete.
+            handler.guild_delete(ctx.clone(), departure, None).await;
+            handler
+                .guild_create(ctx.clone(), delayed_create, Some(false))
+                .await;
+            drop(app.configs.get(&app.db, 10).await.unwrap());
+            assert!(
+                app.configs.last_known(10).is_none(),
+                "a delayed create callback must not reopen the departed membership"
+            );
+
+            // Rejoin followed by another outage before any lookup is still an
+            // active membership, distinct from the load spanning the departure.
+            create(10, 200);
+            delete(10, true);
+            let during_outage = app.configs.get(&app.db, 10).await.unwrap();
+            let old = pending.await.unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&old, &during_outage));
+            let old_weak = std::sync::Arc::downgrade(&old);
+            drop(old);
+            assert!(old_weak.upgrade().is_none());
+            assert!(
+                app.configs
+                    .last_known(10)
+                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &during_outage)),
+                "only the rejoined membership may seed its outage fallback"
+            );
+
+            drop(during_outage);
+            drop(handler);
+            drop(app);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -4552,33 +4587,33 @@ mod tests {
             });
     }
 
-    #[tokio::test]
-    async fn another_guilds_departure_keeps_an_active_guilds_cold_load() {
-        let (directory, app, _) = counter_fixture("config_departure_other").await;
-        let (ctx, _) = counter_context(&app, false).await;
-        let (create, delete) = gateway_config_events(&app, &ctx);
-        create(10, 100);
-        create(11, 100);
+    #[test]
+    fn another_guilds_departure_keeps_an_active_guilds_cold_load() {
+        run_single_blocking_worker(async {
+            let (directory, app, _) = counter_fixture("config_departure_other").await;
+            let (ctx, _) = counter_context(&app, false).await;
+            let (create, delete) = gateway_config_events(&app, &ctx);
+            create(10, 100);
+            create(11, 100);
 
-        // Active guild 11 has no cached configuration and its first load is
-        // waiting on SQL when guild 10 confirms its departure.
-        let mut cold = Box::pin(app.configs.get(&app.db, 11));
-        tokio::select! {
-            biased;
-            _ = &mut cold => panic!("config load finished before the departure"),
-            _ = std::future::ready(()) => {}
-        }
-        delete(10, false);
-        let loaded = cold.await.unwrap();
-        assert!(
-            app.configs
-                .last_known(11)
-                .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
-            "an unrelated departure must not drop an active guild's fallback"
-        );
+            // Active guild 11 has no cached configuration and its first load is
+            // deterministically held on SQL when guild 10 confirms its departure.
+            let mut cold = Box::pin(app.configs.get(&app.db, 11));
+            hold_in_flight_config_load(cold.as_mut(), || {
+                delete(10, false);
+            })
+            .await;
+            let loaded = cold.await.unwrap();
+            assert!(
+                app.configs
+                    .last_known(11)
+                    .is_some_and(|cfg| std::sync::Arc::ptr_eq(&cfg, &loaded)),
+                "an unrelated departure must not drop an active guild's fallback"
+            );
 
-        drop(app);
-        std::fs::remove_dir_all(directory).unwrap();
+            drop(app);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
     }
 }
 
