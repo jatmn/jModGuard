@@ -7,8 +7,11 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import * as apiClient from "../frontend/api-client.js";
 import * as caseFormat from "../frontend/case-format.js";
+import * as commandModel from "../frontend/command-model.js";
 import * as formatNumbers from "../frontend/format-numbers.js";
+import * as markdownPreview from "../frontend/markdown-preview.js";
 import * as platformModel from "../frontend/platform-model.js";
+import * as ruleModel from "../frontend/rule-model.js";
 import * as templatePreview from "../frontend/template-preview.js";
 import * as usageModel from "../frontend/usage-model.js";
 
@@ -27,8 +30,11 @@ function loadFrontend(fetchImpl, clock, timers) {
   const context = vm.createContext({
     ...apiClient,
     ...caseFormat,
+    ...commandModel,
     ...formatNumbers,
+    ...markdownPreview,
     ...platformModel,
+    ...ruleModel,
     ...templatePreview,
     ...usageModel,
     fetch: fetchImpl, showView(next) { view = next; },

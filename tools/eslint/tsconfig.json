@@ -42,6 +42,9 @@
     "../../frontend/platform-model.js",
     "../../frontend/template-preview.js",
     "../../frontend/case-format.js",
+    "../../frontend/rule-model.js",
+    "../../frontend/command-model.js",
+    "../../frontend/markdown-preview.js",
     "../webui/mantine.js"
   ]
 }

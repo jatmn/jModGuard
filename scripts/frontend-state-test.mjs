@@ -33,6 +33,9 @@ const extractedModules = {
   ...(await import('../frontend/platform-model.js')),
   ...(await import('../frontend/template-preview.js')),
   ...(await import('../frontend/case-format.js')),
+  ...(await import('../frontend/rule-model.js')),
+  ...(await import('../frontend/command-model.js')),
+  ...(await import('../frontend/markdown-preview.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);
@@ -7223,11 +7226,10 @@ function previewParser(maxWork = Infinity) {
       };
     },
   });
-  const parserSource = source.slice(source.indexOf('function previewInline('));
-  const instrumented = parserSource.replace('  const out = [];', '  text = trackText(text);\n  const out = [];');
-  assert.notEqual(instrumented, parserSource, 'the production parser must be instrumented');
-  const render = vm.runInNewContext(instrumented + '\npreviewMarkdown', {h: React.createElement, trackText});
-  const plain = vm.runInNewContext(parserSource + '\npreviewMarkdown', {h: React.createElement});
+  const render = input => [
+    React.createElement('div', { key: 0 }, extractedModules.previewInline(trackText(input), React.createElement)),
+  ];
+  const plain = input => extractedModules.previewMarkdown(input, React.createElement);
   return {render, plain, work: () => work};
 }
 
@@ -13911,13 +13913,17 @@ test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
   const read = file => fs.readFileSync(new URL(`../frontend/${file}`, import.meta.url), 'utf8');
   // Sample data shown as-is (a pasteable spam example and a bypass-test placeholder) is not UI chrome,
   // nor are the emoji a command's React step can save (#623).
-  const samples = [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/, /^const REACT_EMOJI = .*$/m];
-  let app = read('app.js');
-  for (const sample of samples) {
-    assert.match(app, sample, 'sample exclusion still matches its source');
-    app = app.replace(sample, '');
-  }
-  for (const [file, text] of [['app.js', app], ...['administration.js', 'icons.js', 'charts.js', 'appearance.js', 'state.js', 'index.html', 'administration/index.html'].map(file => [file, read(file)])]) {
+  const exclusions = {
+    'app.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
+    'command-model.js': [/^export const REACT_EMOJI = .*$/m],
+  };
+  const frontendJs = fs.readdirSync(new URL('../frontend/', import.meta.url)).filter(file => file.endsWith('.js')).sort();
+  for (const file of [...frontendJs, 'index.html', 'administration/index.html']) {
+    let text = read(file);
+    for (const sample of exclusions[file] ?? []) {
+      assert.match(text, sample, `sample exclusion still matches ${file}`);
+      text = text.replace(sample, '');
+    }
     const lines = text.split('\n').map((line, index) => [index + 1, line]).filter(([, line]) => glyph.test(line));
     assert.deepEqual(lines, [], `${file} uses emoji or glyph icons`);
   }
