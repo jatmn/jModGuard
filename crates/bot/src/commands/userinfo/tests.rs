@@ -3022,7 +3022,7 @@ impl StatsDispatch {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: Default::default(),
         });

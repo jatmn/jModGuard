@@ -4214,7 +4214,7 @@ mod tests {
             log_filters: HashMap::new(),
             known_bad_hashes: None,
             known_spam: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -4275,7 +4275,7 @@ mod tests {
             log_filters: HashMap::new(),
             known_bad_hashes: None,
             known_spam: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -4490,7 +4490,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -5123,7 +5123,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: Default::default(),
         });
@@ -5187,7 +5187,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: Default::default(),
         });
@@ -5298,7 +5298,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         });

@@ -9921,8 +9921,12 @@ function clipEmbedText(text, limit) {
 
 function renderEmbedText(template, vars, limit) {
   let out = "";
-  for (const chunk of template.match(/[^}]*}|[^}]+$/g) || []) {
-    const start = chunk.endsWith("}") ? chunk.lastIndexOf("{") : -1;
+  for (let pos = 0; pos < template.length;) {
+    const close = template.indexOf("}", pos);
+    const end = close === -1 ? template.length : close + 1;
+    const chunk = template.slice(pos, end);
+    pos = end;
+    const start = close !== -1 ? chunk.lastIndexOf("{") : -1;
     const key = start >= 0 ? chunk.slice(start + 1, -1) : "";
     const value = Object.hasOwn(vars, key) ? vars[key] : undefined;
     for (const text of value === undefined ? [chunk] : [chunk.slice(0, start), value]) {
@@ -9991,10 +9995,17 @@ function LogEmbedPreview({ embed }) {
 
 function TemplatePreview({ record: t }) {
   const template = useStore(ui, ({ drafts }) => drafts[`template:${t.event}:text`]?.value ?? t.effective);
-  const keys = [...template.matchAll(/[^}]*}/g)].flatMap(([chunk]) => {
-    const start = chunk.lastIndexOf("{");
-    return start === -1 ? [] : [chunk.slice(start + 1, -1)];
-  });
+  const keys = [];
+  let open = -1;
+  for (let i = 0; i < template.length; i++) {
+    const ch = template[i];
+    if (ch === "{") {
+      open = i;
+    } else if (ch === "}" && open !== -1) {
+      keys.push(template.slice(open + 1, i));
+      open = -1;
+    }
+  }
   const cleanupVariables = t.cleanup_variables ?? [];
   const groupedCleanup = keys.some(key => cleanupVariables.includes(key));
   // {emoji} stays with the preview's own emoji rule.
@@ -15353,6 +15364,10 @@ function tabActions() {
 function previewInline(text, depth = 0) {
   if (depth >= 20) return [text];
   const out = [];
+  let plain = "";
+  const flushPlain = () => {
+    if (plain) { out.push(plain); plain = ""; }
+  };
   // A code opener runs to the end of its backtick run, and its closer is the
   // next run with at least that many ticks. Index every run once, right to
   // left, so unmatched ticks do not rescan the rest of the text.
@@ -15406,48 +15421,56 @@ function previewInline(text, depth = 0) {
     }
     return linkEnds.get(start) ?? -1;
   };
+  const emphasisMarkers = [["***", "strong"], ["**", "strong"], ["__", "u"], ["~~", "s"], ["||", "details"], ["*", "em"], ["_", "em"]];
   for (let i = 0; i < text.length;) {
     const key = i;
-    if (text[i] === "\\" && /[\\`*_{}[\]()#+\-.!>~|]/.test(text[i + 1] || "")) {
-      out.push(text[i + 1]); i += 2; continue;
+    const ch = text[i];
+    if (ch === "\\" && /[\\`*_{}[\]()#+\-.!>~|]/.test(text[i + 1] || "")) {
+      plain += text[i + 1]; i += 2; continue;
     }
-    if (text[i] === "`") {
+    if (ch === "`") {
       const [ticks, end] = codeSpan(i);
       if (end >= 0) {
+        flushPlain();
         out.push(h("code", { key }, text.slice(i + ticks, end)));
         i = end + ticks; continue;
       }
     }
-    if (text[i] === "[") {
+    if (ch === "[") {
       if (labelEnd === undefined || (labelEnd >= 0 && labelEnd < i + 1)) labelEnd = closing("](", i + 1);
       if (labelEnd >= 0) {
         const end = linkEnd(labelEnd + 1);
         if (end >= 0) {
           const url = text.slice(labelEnd + 2, end).replace(/\\([()])/g, "$1");
           if (/^https?:\/\/[^\s<>\\]+$/i.test(url)) {
+            flushPlain();
             out.push(h("a", { key, href: url, target: "_blank", rel: "noreferrer noopener" },
               previewInline(text.slice(i + 1, labelEnd), depth + 1)));
             i = end + 1; continue;
           }
           // An unsafe target stays literal, including any Markdown within it.
-          out.push(text.slice(i, end + 1)); i = end + 1; continue;
+          plain += text.slice(i, end + 1); i = end + 1; continue;
         }
       }
     }
     let matched = false;
-    for (const [marker, tag] of [["***", "strong"], ["**", "strong"], ["__", "u"], ["~~", "s"], ["||", "details"], ["*", "em"], ["_", "em"]]) {
-      if (!text.startsWith(marker, i)) continue;
-      const end = closing(marker, i + marker.length, true);
-      if (end <= i + marker.length) continue;
-      let children = previewInline(text.slice(i + marker.length, end), depth + 1);
-      if (marker === "***") children = h("em", {}, children);
-      out.push(marker === "||"
-        ? h(tag, { key, className: "preview-spoiler" }, h("summary", {}, "Spoiler"), children)
-        : h(tag, { key }, children));
-      i = end + marker.length; matched = true; break;
+    if (ch === "*" || ch === "_" || ch === "~" || ch === "|") {
+      for (const [marker, tag] of emphasisMarkers) {
+        if (!text.startsWith(marker, i)) continue;
+        const end = closing(marker, i + marker.length, true);
+        if (end <= i + marker.length) continue;
+        let children = previewInline(text.slice(i + marker.length, end), depth + 1);
+        if (marker === "***") children = h("em", {}, children);
+        flushPlain();
+        out.push(marker === "||"
+          ? h(tag, { key, className: "preview-spoiler" }, h("summary", {}, "Spoiler"), children)
+          : h(tag, { key }, children));
+        i = end + marker.length; matched = true; break;
+      }
     }
-    if (!matched) out.push(text[i++]);
+    if (!matched) { plain += ch; i++; }
   }
+  flushPlain();
   return out;
 }
 

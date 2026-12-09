@@ -8187,7 +8187,7 @@ mod tests {
             log_filters: HashMap::new(),
             known_bad_hashes: None,
             known_spam: Default::default(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
