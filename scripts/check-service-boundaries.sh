@@ -152,6 +152,121 @@ argument_budget_hits() {
   ' "$@"
 }
 
+
+# Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
+# grew a private prefix instead, and other call sites kept the old iterator.
+# Comments between `.chars()` and `.take(` are still the call. Doc text is not.
+scalar_clip_hits() {
+  awk '
+    BEGIN { apos = sprintf("%c", 39) }
+    function char_len(s, i,    n, c, j, q) {
+      q = apos
+      n = length(s)
+      if (substr(s, i, 1) != q || i >= n) return 0
+      c = substr(s, i + 1, 1)
+      if (c == "" || c == q) return 0
+      if (c != "\\") return substr(s, i + 2, 1) == q ? 3 : 0
+      c = substr(s, i + 2, 1)
+      if (c == "u") {
+        if (substr(s, i + 3, 1) != "{") return 0
+        j = i + 4
+        if (substr(s, j, 1) !~ /[0-9a-fA-F]/) return 0
+        while (j <= n && substr(s, j, 1) ~ /[0-9a-fA-F]/) j++
+        if (substr(s, j, 1) != "}" || substr(s, j + 1, 1) != q) return 0
+        return j + 2 - i
+      }
+      if (c == "x") {
+        if (substr(s, i + 3, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/ && substr(s, i + 5, 1) == q) return 6
+        return 0
+      }
+      return substr(s, i + 3, 1) == q ? 4 : 0
+    }
+    function opening_raw_hashes(s, q,    k, hashes) {
+      k = q - 1
+      hashes = 0
+      while (k >= 1 && substr(s, k, 1) == "#") { hashes++; k-- }
+      if (k < 1 || substr(s, k, 1) != "r") return -1
+      k--
+      if (k >= 1 && (substr(s, k, 1) == "b" || substr(s, k, 1) == "c")) k--
+      if (k >= 1 && substr(s, k, 1) ~ /[[:alnum:]_]/) return -1
+      return hashes
+    }
+    function raw_close_len(s, i,    h) {
+      if (substr(s, i, 1) != "\"") return 0
+      for (h = 1; h <= raw_need; h++) if (substr(s, i + h, 1) != "#") return 0
+      return 1 + raw_need
+    }
+    function strip_code(line,    i, n, c, out, clen, hashes) {
+      n = length(line)
+      out = ""
+      i = 1
+      while (i <= n) {
+        if (in_raw) {
+          clen = raw_close_len(line, i)
+          if (clen) { in_raw = 0; i += clen; continue }
+          i++
+          continue
+        }
+        if (block_depth > 0) {
+          if (substr(line, i, 2) == "/*") { block_depth++; i += 2; continue }
+          if (substr(line, i, 2) == "*/") { block_depth--; i += 2; continue }
+          i++
+          continue
+        }
+        if (in_string) {
+          c = substr(line, i, 1)
+          if (c == "\\") { i += 2; continue }
+          if (c == "\"") { in_string = 0; i++; continue }
+          i++
+          continue
+        }
+        if (substr(line, i, 2) == "//") break
+        if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
+        if (substr(line, i, 1) == apos) {
+          clen = char_len(line, i)
+          if (clen) { i += clen; continue }
+        }
+        c = substr(line, i, 1)
+        if (c == "\"") {
+          hashes = opening_raw_hashes(line, i)
+          if (hashes >= 0) { in_raw = 1; raw_need = hashes; i++; continue }
+          in_string = 1
+          i++
+          continue
+        }
+        out = out c
+        i++
+      }
+      return out
+    }
+    FNR == 1 { pending_paren = 0; pending_bare = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
+    {
+      code = strip_code($0)
+      if (code ~ /^[[:space:]]*$/) next
+      if (pending_paren && code ~ /^[[:space:]]*\.take\(/) {
+        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
+        bad = 1
+      }
+      if (pending_bare && code ~ /^[[:space:]]*\([[:space:]]*\)[[:space:]]*\.take\(/) {
+        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
+        bad = 1
+      }
+      pending_paren = 0
+      pending_bare = 0
+      if (code ~ /\.chars\(\)[[:space:]]*\.take\(/ ||
+          code ~ /\.chars[[:space:]]*\([[:space:]]*\)[[:space:]]*\.take\(/) {
+        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
+        bad = 1
+      } else if (code ~ /\.chars[[:space:]]*\([[:space:]]*\)[[:space:]]*$/) {
+        pending_paren = 1
+      } else if (code ~ /\.chars[[:space:]]*$/) {
+        pending_bare = 1
+      }
+    }
+    END { exit bad ? 1 : 0 }
+  ' "$@"
+}
+
 argument_fixture="$(mktemp)"
 cat >"$argument_fixture" <<'EOF'
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +336,96 @@ argument_scan_status=$?
 set -e
 if [ -n "$argument_now" ]; then
   printf '%s\n' "$argument_now" >&2
+  fail 'argument budget failed'
+fi
+if [ "$argument_scan_status" -ne 0 ]; then
+  fail 'argument budget scanner failed'
+fi
+
+scalar_fixture="$(mktemp)"
+cat >"$scalar_fixture" <<'EOF'
+fn short(name: &str) -> String {
+    name.chars().take(NAME_CHARS).collect()
+}
+fn truncate(s: &str, max: usize) -> String {
+    let t: String = s.chars().take(max).collect();
+    if t.chars().count() >= max {
+        format!("{t}…")
+    } else {
+        t
+    }
+}
+fn commented(label: &str) -> String {
+    label
+        .chars() // prefix
+        .take(3)
+        .collect()
+}
+fn blocked(label: &str) -> String {
+    label.chars() /* mid */ .take(3).collect()
+}
+fn spaced_paren(label: &str) -> String {
+    label.chars /* mid */ ().take(3).collect()
+}
+fn iterator_field(input: &str) -> String {
+    input.chars /* cap the iterator */ .take(3).collect()
+}
+/// Do not use `label.chars().take(limit)`.
+fn documented() {}
+#[doc = "label.chars().take(limit)"]
+fn documented_attr() {}
+fn after_quote(text: &str) -> String {
+    let trimmed = text.trim_matches('"');
+    trimmed.chars().take(3).collect()
+}
+#[doc = r#"Avoid writing "text.chars().take(3)" here."#]
+fn raw_doc() {}
+/** outer /* inner */ text.chars().take(3) still doc */
+fn nested_doc() {}
+EOF
+scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
+rm -f "$scalar_fixture"
+# 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
+# 22 hides () behind a comment between chars and take. 33 is the call after a
+# character quote. iterator_field is std::iter::Chars::take, not chars().take().
+# Doc text, raw docs, and the call after an inner */ inside an outer block comment
+# must not be reported.
+scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
+if [ "$scalar_lines" != "2,5,15,19,22,33" ]; then
+  printf '%s\n' "$scalar_past" >&2
+  fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
+fi
+argument_tree=()
+scalar_tree=()
+while IFS= read -r path; do
+  # tools/dylint edits do not select the boundaries group. Scanning them
+  # would fail a later full run after those PR checks had passed.
+  case "$path" in
+    vendor/*|tools/*) continue ;;
+  esac
+  argument_tree+=("$path")
+  scalar_tree+=("$path")
+done < <(git ls-files '*.rs')
+if [ "${#scalar_tree[@]}" -eq 0 ]; then
+  fail 'scalar clip check found no Rust sources'
+fi
+scalar_now="$(scalar_clip_hits "${scalar_tree[@]}" || true)"
+if [ -n "$scalar_now" ]; then
+  printf '%s\n' "$scalar_now" >&2
+  fail 'scalar clip check failed'
+fi
+echo 'Scalar prefixes use jmodguard::scalars::clip'
+
+if [ "${#argument_tree[@]}" -eq 0 ]; then
+  fail 'argument budget found no Rust sources'
+fi
+set +e
+argument_now="$(argument_budget_hits "${argument_tree[@]}" 2>&1)"
+argument_scan_status=$?
+set -e
+if [ -n "$argument_now" ]; then
+  printf '%s
+' "$argument_now" >&2
   fail 'argument budget failed'
 fi
 if [ "$argument_scan_status" -ne 0 ]; then

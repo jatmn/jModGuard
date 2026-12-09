@@ -588,20 +588,24 @@ fn valid_request_id(request_id: &str) -> bool {
     request_id.len() == REQUEST_ID_HEX && request_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn random_nonce() -> Result<String> {
+pub(crate) fn random_nonce_with(err_msg: &'static str) -> Result<String> {
     let mut bytes = [0u8; 16];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("write failed"))?;
+        .map_err(|_| anyhow::anyhow!(err_msg))?;
     Ok(to_hex(&bytes))
 }
 
-fn mac_hex(key: &[u8], payload: &[u8]) -> String {
+fn random_nonce() -> Result<String> {
+    random_nonce_with("write failed")
+}
+
+pub(crate) fn mac_hex(key: &[u8], payload: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, key);
     to_hex(hmac::sign(&key, payload).as_ref())
 }
 
-fn verify_mac(key: &[u8], mac_hex: &str, payload: &[u8]) -> bool {
+pub(crate) fn verify_mac(key: &[u8], mac_hex: &str, payload: &[u8]) -> bool {
     let Ok(mac) = from_hex(mac_hex) else {
         return false;
     };
@@ -609,7 +613,7 @@ fn verify_mac(key: &[u8], mac_hex: &str, payload: &[u8]) -> bool {
     hmac::verify(&key, payload, &mac).is_ok()
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

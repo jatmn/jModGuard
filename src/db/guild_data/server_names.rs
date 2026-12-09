@@ -79,11 +79,11 @@ fn snowflake(id: &str) -> bool {
 }
 
 fn shorten(name: &mut String) {
-    if name.len() > NAME_CHARS
-        && let Some((end, _)) = name.char_indices().nth(NAME_CHARS)
-    {
-        name.truncate(end);
-    }
+    let end = match crate::scalars::clip(name, NAME_CHARS) {
+        (prefix, crate::scalars::ScalarFit::Over) => prefix.len(),
+        _ => return,
+    };
+    name.truncate(end);
 }
 
 impl ServerNames {

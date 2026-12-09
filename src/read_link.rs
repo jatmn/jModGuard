@@ -5,11 +5,10 @@
 
 use crate::cgroup::ContainerSample;
 use crate::control::{
-    CONTROL_REQUEST_LIFETIME_MS, NonceWindow, SKEW_MS, load_writer_key, now_ms, parse_private_bind,
+    CONTROL_REQUEST_LIFETIME_MS, NonceWindow, SKEW_MS, load_writer_key, mac_hex, now_ms,
+    parse_private_bind, random_nonce_with, verify_mac,
 };
 use anyhow::{Context as _, Result};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -560,57 +559,7 @@ fn open_resource_cursor(key: &[u8], body: &[u8], header: &str) -> Result<i64> {
 }
 
 fn random_nonce() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("read failed"))?;
-    Ok(to_hex(&bytes))
-}
-
-fn mac_hex(key: &[u8], payload: &[u8]) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    to_hex(hmac::sign(&key, payload).as_ref())
-}
-
-fn verify_mac(key: &[u8], mac_hex: &str, payload: &[u8]) -> bool {
-    let Ok(mac) = from_hex(mac_hex) else {
-        return false;
-    };
-    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    hmac::verify(&key, payload, &mac).is_ok()
-}
-
-fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn from_hex(text: &str) -> Result<Vec<u8>> {
-    anyhow::ensure!(text.len().is_multiple_of(2), "read failed");
-    let mut out = Vec::with_capacity(text.len() / 2);
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let hi = hex_nibble(bytes[index])?;
-        let lo = hex_nibble(bytes[index + 1])?;
-        out.push((hi << 4) | lo);
-        index += 2;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => anyhow::bail!("read failed"),
-    }
+    random_nonce_with("read failed")
 }
 
 #[cfg(test)]
