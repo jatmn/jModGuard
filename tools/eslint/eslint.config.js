@@ -5,6 +5,7 @@
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
 import globals from "globals";
+import noAuthStatusSubstring from "./no-auth-status-substring.js";
 import testFlake from "./test-flake.js";
 
 export const frontendTests = [
@@ -26,6 +27,9 @@ export default defineConfig([
                 ...globals.browser,
             },
         },
+        plugins: {
+            jmodguard: { rules: { "no-auth-status-substring": noAuthStatusSubstring } },
+        },
         rules: {
             // catch (_) {} and unused parameters are intentional on existing pages.
             "no-unused-vars": ["error", {
@@ -34,6 +38,7 @@ export default defineConfig([
             }],
             "no-empty": ["error", { allowEmptyCatch: true }],
             "preserve-caught-error": "off",
+            "jmodguard/no-auth-status-substring": "error",
         },
     },
     {

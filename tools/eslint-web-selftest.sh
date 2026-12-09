@@ -46,4 +46,468 @@ then
     exit 1
 fi
 echo "PASS: ESLint accepts an ordinary browser script"
+
+# #1190: a deletion reference containing 401 was treated as a lost session.
+auth_probe_status=0
+auth_probe_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return err.status === 401 || msg === "session expired" || msg.includes("401");' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-probe.js 2>&1)" || auth_probe_status=$?
+if [ "$auth_probe_status" -ne 1 ] || ! printf '%s\n' "$auth_probe_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search for 401 (exit ${auth_probe_status})" >&2
+    printf '%s\n' "$auth_probe_out" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$auth_probe_out" | grep -q 'err.status === 401'; then
+    echo "FAIL: 401 search error does not name err.status === 401" >&2
+    printf '%s\n' "$auth_probe_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search for 401"
+
+regex_probe_status=0
+regex_probe_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return msg.search(/401/) >= 0 || Boolean(msg.match(/AB401CDE/)) || msg.search(new RegExp("401")) >= 0 || msg.search(new RegExp(401)) >= 0;' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-regex.js 2>&1)" || regex_probe_status=$?
+if [ "$regex_probe_status" -ne 1 ] || ! printf '%s\n' "$regex_probe_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a regex search for 401 (exit ${regex_probe_status})" >&2
+    printf '%s\n' "$regex_probe_out" >&2
+    exit 1
+fi
+regex_hits="$(printf '%s\n' "$regex_probe_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$regex_hits" -ne 4 ]; then
+    echo "FAIL: ESLint reported ${regex_hits} regex 401 searches, expected 4" >&2
+    printf '%s\n' "$regex_probe_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a regex search for 401"
+
+if ! printf '%s\n' \
+    'function sawStatus(recentStatuses) {' \
+    '  return recentStatuses.includes(401) || recentStatuses.indexOf(401) >= 0;' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-status-list.js
+then
+    echo "FAIL: ESLint rejected a numeric status lookup" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts a numeric status lookup"
+
+string_number_status=0
+string_number_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return msg.includes(401) || msg.indexOf(401) >= 0 || err.message.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-string-number.js 2>&1)" || string_number_status=$?
+if [ "$string_number_status" -ne 1 ] || ! printf '%s\n' "$string_number_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a numeric search of message text (exit ${string_number_status})" >&2
+    printf '%s\n' "$string_number_out" >&2
+    exit 1
+fi
+string_number_hits="$(printf '%s\n' "$string_number_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$string_number_hits" -ne 3 ]; then
+    echo "FAIL: ESLint reported ${string_number_hits} numeric message searches, expected 3" >&2
+    printf '%s\n' "$string_number_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a numeric search of message text"
+
+if ! printf '%s\n' \
+    'function sawStatus(err) {' \
+    '  const values = [200, 401];' \
+    '  { const values = String(err.message); void values; }' \
+    '  return values.includes(401);' \
+    '}' \
+    'function sawCallback(lists) {' \
+    '  const values = String(lists);' \
+    '  void values;' \
+    '  return lists.some(values => values.includes(401));' \
+    '}' \
+    'function sawAlias(statuses) {' \
+    '  const cached = statuses;' \
+    '  statuses = cached;' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus; void sawCallback; void sawAlias;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-status-scopes.js
+then
+    echo "FAIL: ESLint rejected a scoped numeric status lookup" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps numeric status lookups across blocks, callbacks, and aliases"
+
+scope_string_status=0
+scope_string_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const values = [200, 401];' \
+    '  { const values = String(err.message); return values.includes(401); }' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-block-string.js 2>&1)" || scope_string_status=$?
+if [ "$scope_string_status" -ne 1 ] || ! printf '%s\n' "$scope_string_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a block-local message search (exit ${scope_string_status})" >&2
+    printf '%s\n' "$scope_string_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a block-local numeric message search"
+
+deferred_message_status=0
+deferred_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  let message = String(err && err.message);' \
+    '  queueMicrotask(() => { message = null; });' \
+    '  return message.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-message.js 2>&1)" || deferred_message_status=$?
+if [ "$deferred_message_status" -ne 1 ] || ! printf '%s\n' "$deferred_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a sync message search after a deferred callback (exit ${deferred_message_status})" >&2
+    printf '%s\n' "$deferred_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint still flags a sync message search after a deferred callback"
+
+if ! printf '%s\n' \
+    'function sawStatus(statuses) {' \
+    '  queueMicrotask(() => { statuses = String(statuses); });' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-status.js
+then
+    echo "FAIL: ESLint rejected a sync status lookup before a deferred callback formats it" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps a sync status lookup before a deferred callback"
+
+callback_write_status=0
+callback_write_out="$(printf '%s\n' \
+    'function sawInCallback() {' \
+    '  let message;' \
+    '  [new Error("Deletion request AB401CDE")].some(err => { message = String(err.message); return message.includes(401); });' \
+    '}' \
+    'void sawInCallback;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-callback-write.js 2>&1)" || callback_write_status=$?
+if [ "$callback_write_status" -ne 1 ] || ! printf '%s\n' "$callback_write_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search after assignment in the same callback (exit ${callback_write_status})" >&2
+    printf '%s\n' "$callback_write_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search after assignment in the same callback"
+
+if ! printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  const msg = String(err && err.message);' \
+    '  return err.status === 401 || err.code === "auth_lost" || msg === "session expired";' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-ok.js
+then
+    echo "FAIL: ESLint rejected an HTTP status comparison" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts err.status === 401"
+
+regex_method_status=0
+regex_method_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return /401/.test(err.message) || (() => { const re = /401/; return re.exec(err.message) !== null; })();' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-regex-methods.js 2>&1)" || regex_method_status=$?
+if [ "$regex_method_status" -ne 1 ] || ! printf '%s\n' "$regex_method_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject regex test/exec on message text (exit ${regex_method_status})" >&2
+    printf '%s\n' "$regex_method_out" >&2
+    exit 1
+fi
+regex_method_hits="$(printf '%s\n' "$regex_method_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$regex_method_hits" -lt 2 ]; then
+    echo "FAIL: ESLint reported ${regex_method_hits} regex method hits, expected at least 2" >&2
+    printf '%s\n' "$regex_method_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects regex test and exec on message text"
+
+to_string_status=0
+to_string_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return err.toString().includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-to-string.js 2>&1)" || to_string_status=$?
+if [ "$to_string_status" -ne 1 ] || ! printf '%s\n' "$to_string_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject toString().includes(401) (exit ${to_string_status})" >&2
+    printf '%s\n' "$to_string_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a 401 search on err.toString()"
+
+if ! printf '%s\n' \
+    'const needle = 401;' \
+    'function search(err, needle) {' \
+    '  void needle;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'void needle; void search;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-needle-param.js
+then
+    echo "FAIL: ESLint rejected a parameter needle unrelated to 401" >&2
+    exit 1
+fi
+echo "PASS: ESLint does not inherit an outer 401 needle into an inner parameter"
+
+compound_needle_status=0
+compound_needle_out="$(printf '%s\n' \
+    'function sawStatus() {' \
+    '  let needle = 401;' \
+    '  needle += 3;' \
+    '  return String(needle).includes(needle);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-needle-plus.js 2>&1)" || compound_needle_status=$?
+if [ "$compound_needle_status" -ne 0 ] || printf '%s\n' "$compound_needle_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint should not treat compound-updated needle as 401 (exit ${compound_needle_status})" >&2
+    printf '%s\n' "$compound_needle_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint drops a 401 needle after compound assignment"
+
+if ! printf '%s\n' \
+    'function sawStatus(err) {' \
+    '  let values = String(err.message);' \
+    '  if (!values) return false;' \
+    '  values = [200, 401];' \
+    '  return values.includes(401);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-array-reassign.js
+then
+    echo "FAIL: ESLint rejected a numeric lookup after an array reassignment" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps status lookup after a definite array reassignment"
+
+if ! printf '%s\n' \
+    'function sawStatus(statuses) {' \
+    '  window.setTimeout(() => { statuses = String(statuses); }, 0);' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'function sawPromise(statuses) {' \
+    '  Promise.resolve().catch(() => { statuses = String(statuses); });' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus; void sawPromise;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-window.js
+then
+    echo "FAIL: ESLint rejected sync status lookups after window.setTimeout or promise.catch" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps sync status lookups with deferred window or catch callbacks"
+
+deferred_then_status=0
+deferred_then_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  let message = "";' \
+    '  return Promise.resolve().then(() => { message = String(err.message); return message.includes(401); });' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-then-message.js 2>&1)" || deferred_then_status=$?
+if [ "$deferred_then_status" -ne 1 ] || ! printf '%s\n' "$deferred_then_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search inside a deferred then callback (exit ${deferred_then_status})" >&2
+    printf '%s\n' "$deferred_then_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search inside a deferred then callback"
+
+conditional_needle_status=0
+conditional_needle_out="$(printf '%s\n' \
+    'function isUnauthenticated(err, useOtherCode) {' \
+    '  let needle = 401;' \
+    '  if (useOtherCode) needle = 404;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-conditional-needle.js 2>&1)" || conditional_needle_status=$?
+if [ "$conditional_needle_status" -ne 1 ] || ! printf '%s\n' "$conditional_needle_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject includes(needle) when one branch still holds 401 (exit ${conditional_needle_status})" >&2
+    printf '%s\n' "$conditional_needle_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects message search with a conditionally updated 401 needle"
+
+if printf '%s\n' \
+    'function isUnauthenticated(err, use404) {' \
+    '  let needle = 401;' \
+    '  if (use404) {' \
+    '    needle = 404;' \
+    '    return err.message.includes(needle);' \
+    '  }' \
+    '  return false;' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-definite-404-branch.js 2>&1 \
+    | grep -q 'no-auth-status-substring'
+then
+    echo "FAIL: ESLint rejected a message search that can only see 404" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts a message search after a definite 404 assignment in the same branch"
+
+deferred_branch_message_status=0
+deferred_branch_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err, hasResponse) {' \
+    '  let message = "";' \
+    '  return Promise.resolve().then(() => {' \
+    '    if (hasResponse) message = err.responseText;' \
+    '    else message = err.message;' \
+    '    return message.includes(401);' \
+    '  });' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-branch-message.js 2>&1)" || deferred_branch_message_status=$?
+if [ "$deferred_branch_message_status" -ne 1 ] || ! printf '%s\n' "$deferred_branch_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject message search after nested branches in deferred callback (exit ${deferred_branch_message_status})" >&2
+    printf '%s\n' "$deferred_branch_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects message search after nested branches in a deferred callback"
+
+nullish_message_status=0
+nullish_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  return (err?.message ?? err?.responseText)?.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-nullish-message.js 2>&1)" || nullish_message_status=$?
+if [ "$nullish_message_status" -ne 1 ] || ! printf '%s\n' "$nullish_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject nullish-coalesced message search (exit ${nullish_message_status})" >&2
+    printf '%s\n' "$nullish_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects nullish-coalesced message text searches"
+
+branch_message_status=0
+branch_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  let message;' \
+    '  if (err) { message = err.message; return message.includes(401); }' \
+    '  return false;' \
+    '}' \
+    'function caughtMessage(run) {' \
+    '  try { run(); } catch ({ message }) { return message.includes(401); }' \
+    '  return false;' \
+    '}' \
+    'function objectDefault(err) {' \
+    '  const { detail = err.message } = err;' \
+    '  return detail.includes(401);' \
+    '}' \
+    'function arrayDefault(err, args) {' \
+    '  const [detail = err.message] = args;' \
+    '  return detail.includes(401);' \
+    '}' \
+    'function laterCallback(err) {' \
+    '  const { message, check } = { message: err.message, check: () => message.includes(401) };' \
+    '  void message;' \
+    '  return check();' \
+    '}' \
+    'void isUnauthenticated; void caughtMessage; void objectDefault; void arrayDefault; void laterCallback;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-message.js 2>&1)" || branch_message_status=$?
+branch_message_hits="$(printf '%s\n' "$branch_message_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$branch_message_status" -ne 1 ] || [ "$branch_message_hits" -ne 5 ]; then
+    echo "FAIL: ESLint reported ${branch_message_hits} message searches after an if-branch assignment, a destructured catch, a destructured default, or a callback defined in a destructuring source, expected 5 (exit ${branch_message_status})" >&2
+    printf '%s\n' "$branch_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search after an if-branch assignment, a destructured catch, a destructured default, or in a callback defined in the destructuring source"
+
+branch_needle_status=0
+branch_needle_out="$(printf '%s\n' \
+    'function eitherArm(err, use401) {' \
+    '  let needle;' \
+    '  if (use401) needle = 401; else needle = 404;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'function oneArm(err, use401) {' \
+    '  let needle = 404;' \
+    '  if (use401) needle = 401;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'const shadowed = 404;' \
+    'function blockLocal(err) {' \
+    '  { const shadowed = 401; return err.message.includes(shadowed); }' \
+    '}' \
+    'function readInCatch(err, parse) {' \
+    '  let needle = 404;' \
+    '  try { needle = 401; return parse(err); } catch { return err.message.includes(needle); }' \
+    '}' \
+    'function breakBeforeReturn(err, items) {' \
+    '  let needle = 404;' \
+    '  for (const item of items) { needle = 401; if (item) break; return false; }' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'void eitherArm; void oneArm; void shadowed; void blockLocal; void readInCatch; void breakBeforeReturn;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-needle.js 2>&1)" || branch_needle_status=$?
+branch_needle_hits="$(printf '%s\n' "$branch_needle_out" | grep -c 'no-auth-status-substring' || true)"
+if [ "$branch_needle_status" -ne 1 ] || [ "$branch_needle_hits" -ne 5 ]; then
+    echo "FAIL: ESLint reported ${branch_needle_hits} 401 needles after branches, in a shadowing block, in a catch, or after a break, expected 5 (exit ${branch_needle_status})" >&2
+    printf '%s\n' "$branch_needle_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a 401 needle that reaches a search from either branch, a shadowing block, a catch, or a break"
+
+if ! printf '%s\n' \
+    'function bothArms(err, useA) {' \
+    '  let needle = 401;' \
+    '  void needle;' \
+    '  if (useA) needle = 404; else needle = 405;' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'const shadowed = 401;' \
+    'function blockLocal(err) {' \
+    '  { const shadowed = 404; return err.message.includes(shadowed); }' \
+    '}' \
+    'function earlyReturn(err, structured) {' \
+    '  let needle = 404;' \
+    '  let values = [200, 401];' \
+    '  if (structured) { needle = 401; values = err.message; return err.status === needle || values === ""; }' \
+    '  return err.message.includes(needle) || values.includes(401);' \
+    '}' \
+    'function enclosingDefault(data) {' \
+    '  let result = { statuses: [404] };' \
+    '  ({ payload: { statuses: result } = result } = data);' \
+    '  return result.includes(401);' \
+    '}' \
+    'function lookupInSource(err, statuses) {' \
+    '  ({ statuses = err.message } = { statuses: statuses.includes(401) ? [401] : [] });' \
+    '  return statuses;' \
+    '}' \
+    'function lookupInSourceCall(err) {' \
+    '  let message = [401];' \
+    '  ({ message } = (() => message.includes(401) ? err : {})());' \
+    '  return message;' \
+    '}' \
+    'function lookupInSourceCallback(err, list) {' \
+    '  let message = [401];' \
+    '  ({ message } = { message: list.some(() => message.includes(401)) ? err.message : "" });' \
+    '  return message;' \
+    '}' \
+    'void bothArms; void shadowed; void blockLocal; void earlyReturn; void enclosingDefault; void lookupInSource;' \
+    'void lookupInSourceCall; void lookupInSourceCallback;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-overwrite.js
+then
+    echo "FAIL: ESLint rejected (or crashed on) a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source"
+
 echo "ESLint web self-test: PASS"
