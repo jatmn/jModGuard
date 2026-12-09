@@ -95,14 +95,32 @@ export default {
             const scope = hoisted ? functionScope() : scopes[scopes.length - 1];
             scope.names.set(name, isString);
         }
+        function currentFunctionIndex() {
+            for (let i = scopes.length - 1; i >= 0; i--) {
+                if (scopes[i].kind === "function") return i;
+            }
+            return 0;
+        }
         function write(name, isString) {
+            let bindScope = -1;
             for (let i = scopes.length - 1; i >= 0; i--) {
                 if (scopes[i].names.has(name)) {
-                    scopes[i].names.set(name, isString);
-                    return;
+                    bindScope = i;
+                    break;
                 }
             }
-            scopes[scopes.length - 1].names.set(name, isString);
+            if (bindScope === -1) {
+                scopes[scopes.length - 1].names.set(name, isString);
+                return;
+            }
+            const fn = currentFunctionIndex();
+            for (let i = bindScope; i >= 0; i--) {
+                if (scopes[i].kind === "function") {
+                    if (i < fn) return;
+                    break;
+                }
+            }
+            scopes[bindScope].names.set(name, isString);
         }
         function bindPattern(pattern, isString, hoisted) {
             if (!pattern) return;

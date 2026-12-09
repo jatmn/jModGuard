@@ -161,6 +161,35 @@ if [ "$scope_string_status" -ne 1 ] || ! printf '%s\n' "$scope_string_out" | gre
 fi
 echo "PASS: ESLint rejects a block-local numeric message search"
 
+deferred_message_status=0
+deferred_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err) {' \
+    '  let message = String(err && err.message);' \
+    '  queueMicrotask(() => { message = null; });' \
+    '  return message.includes(401);' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-message.js 2>&1)" || deferred_message_status=$?
+if [ "$deferred_message_status" -ne 1 ] || ! printf '%s\n' "$deferred_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a sync message search after a deferred callback (exit ${deferred_message_status})" >&2
+    printf '%s\n' "$deferred_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint still flags a sync message search after a deferred callback"
+
+if ! printf '%s\n' \
+    'function sawStatus(statuses) {' \
+    '  queueMicrotask(() => { statuses = String(statuses); });' \
+    '  return statuses.includes(401);' \
+    '}' \
+    'void sawStatus;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-status.js
+then
+    echo "FAIL: ESLint rejected a sync status lookup before a deferred callback formats it" >&2
+    exit 1
+fi
+echo "PASS: ESLint keeps a sync status lookup before a deferred callback"
+
 if ! printf '%s\n' \
     'function isUnauthenticated(err) {' \
     '  const msg = String(err && err.message);' \
