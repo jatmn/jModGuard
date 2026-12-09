@@ -424,6 +424,148 @@ export interface PlatformAnalytics {
   readonly guilds: readonly GuildActivityTotals[];
 }
 
+export type BuiltinRuleId =
+  | "mention_spam"
+  | "attachment_flood"
+  | "repeat_text"
+  | "new_member_url"
+  | "badword"
+  | "invite"
+  | "velocity"
+  | "account_age"
+  | "onboarding_bot_trap"
+  | "known_spam";
+
+export type CoreLogEventType =
+  | "member_join"
+  | "member_leave"
+  | "member_ban"
+  | "member_unban"
+  | "member_kick"
+  | "message_edit"
+  | "message_delete"
+  | "message_bulk_delete"
+  | "automod"
+  | "mod_action"
+  | "timeout_add"
+  | "timeout_remove"
+  | "plan_executed"
+  | "system";
+
+export type ActivityLogEventType =
+  | "member_role_update"
+  | "role_change"
+  | "voice_join"
+  | "voice_leave"
+  | "voice_move"
+  | "nickname_change"
+  | "username_change"
+  | "thread_create"
+  | "thread_update"
+  | "thread_delete"
+  | "automod_delete"
+  | "member_rejoin";
+
+export interface GuildSettingsWire {
+  readonly prefix: string;
+  readonly bot_name: string;
+  readonly retention_days: number;
+}
+
+export interface GuildSettingsOverrideWire {
+  readonly prefix?: string;
+  readonly bot_name?: string;
+  readonly retention_days?: number;
+}
+
+export interface RuleActionDefWire {
+  readonly at: number;
+  readonly action: string;
+  readonly duration_minutes: number;
+  readonly delete_days: number;
+  readonly purge_last_hour: boolean;
+  readonly reason: string;
+}
+
+export interface RuleDefWire {
+  readonly name: string;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly dry_run: boolean;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly actions: readonly RuleActionDefWire[];
+  readonly whitelist_roles: readonly string[];
+  readonly whitelist_channels: readonly string[];
+  readonly whitelist_users: readonly string[];
+  readonly skip_moderators: boolean;
+  readonly include_channels: readonly string[];
+  readonly log_automod: boolean;
+  readonly open_case: boolean;
+}
+
+export type PlanStepWire =
+  | { readonly type: "reply"; readonly template: string }
+  | { readonly type: "dm"; readonly template: string }
+  | { readonly type: "log"; readonly event: string; readonly template: string }
+  | { readonly type: "add_role"; readonly role_id: string }
+  | { readonly type: "remove_role"; readonly role_id: string }
+  | { readonly type: "timeout"; readonly minutes: number }
+  | { readonly type: "kick" }
+  | { readonly type: "ban"; readonly delete_days: number }
+  | { readonly type: "delete_command_message" }
+  | { readonly type: "react"; readonly emoji: string }
+  | { readonly type: "wait"; readonly secs: number };
+
+export type PlanStepType = PlanStepWire["type"];
+
+export type CommandBehaviorWire =
+  | { readonly kind: "ban"; readonly params: { readonly default_reason: string; readonly delete_days: number } }
+  | { readonly kind: "softban"; readonly params: { readonly default_reason: string } }
+  | { readonly kind: "unban"; readonly params: { readonly default_reason: string } }
+  | { readonly kind: "kick"; readonly params: { readonly default_reason: string } }
+  | { readonly kind: "timeout"; readonly params: { readonly default_minutes: number } }
+  | { readonly kind: "warn"; readonly params: { readonly default_reason: string } }
+  | { readonly kind: "warns" }
+  | { readonly kind: "warn_clear" }
+  | { readonly kind: "user_info" }
+  | { readonly kind: "banlist" }
+  | { readonly kind: "voice" }
+  | { readonly kind: "purge"; readonly params: { readonly default_count: number } }
+  | { readonly kind: "say" }
+  | { readonly kind: "slowmode"; readonly params: { readonly default_seconds: number } }
+  | { readonly kind: "setname" }
+  | { readonly kind: "set_prefix" }
+  | { readonly kind: "help" }
+  | { readonly kind: "about" }
+  | { readonly kind: "stats" }
+  | { readonly kind: "testregex" }
+  | { readonly kind: "rule"; readonly params: { readonly action: string } }
+  | { readonly kind: "template"; readonly params: { readonly action: string } }
+  | { readonly kind: "logchannel"; readonly params: { readonly action: string } }
+  | { readonly kind: "plan"; readonly params: { readonly steps: readonly PlanStepWire[] } };
+
+export type CommandBehaviorKind = CommandBehaviorWire["kind"];
+
+export type BuiltinCommandBehaviorKind = Exclude<CommandBehaviorKind, "plan">;
+
+export interface CommandDefWire {
+  readonly name: string;
+  readonly aliases: readonly string[];
+  readonly category: string;
+  readonly description: string;
+  readonly usage: string;
+  readonly enabled: boolean;
+  readonly permission: string;
+  readonly roles: readonly string[];
+  readonly grant_roles?: readonly string[];
+  readonly channels: readonly string[];
+  readonly cooldown_secs: number;
+  readonly behavior: CommandBehaviorWire;
+  readonly response: string;
+  readonly log_event: string;
+  readonly builtin_override?: boolean;
+}
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -480,5 +622,19 @@ export interface ApiContractFixtures {
     readonly ranges: readonly number[];
     readonly directory_coverages: readonly DirectoryCoverage[];
     readonly sample_analytics: PlatformAnalytics;
+  };
+  readonly config: {
+    readonly rule_ids: readonly BuiltinRuleId[];
+    readonly automod_window_max_secs: number;
+    readonly automod_velocity_max_messages: number;
+    readonly event_types: readonly CoreLogEventType[];
+    readonly activity_log_events: readonly ActivityLogEventType[];
+    readonly default_settings: GuildSettingsWire;
+    readonly sample_settings_override: GuildSettingsOverrideWire;
+    readonly sample_rule: RuleDefWire;
+    readonly sample_behaviors: readonly CommandBehaviorWire[];
+    readonly sample_plan_steps: readonly PlanStepWire[];
+    readonly sample_builtin_command: CommandDefWire;
+    readonly sample_plan_command: CommandDefWire;
   };
 }

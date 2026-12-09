@@ -171,6 +171,361 @@
       "discord_audit"
     ]
   },
+  "config": {
+    "activity_log_events": [
+      "member_role_update",
+      "role_change",
+      "voice_join",
+      "voice_leave",
+      "voice_move",
+      "nickname_change",
+      "username_change",
+      "thread_create",
+      "thread_update",
+      "thread_delete",
+      "automod_delete",
+      "member_rejoin"
+    ],
+    "automod_velocity_max_messages": 1023,
+    "automod_window_max_secs": 600,
+    "default_settings": {
+      "bot_name": "",
+      "prefix": "!",
+      "retention_days": 7
+    },
+    "event_types": [
+      "member_join",
+      "member_leave",
+      "member_ban",
+      "member_unban",
+      "member_kick",
+      "message_edit",
+      "message_delete",
+      "message_bulk_delete",
+      "automod",
+      "mod_action",
+      "timeout_add",
+      "timeout_remove",
+      "plan_executed",
+      "system"
+    ],
+    "rule_ids": [
+      "mention_spam",
+      "attachment_flood",
+      "repeat_text",
+      "new_member_url",
+      "badword",
+      "invite",
+      "velocity",
+      "account_age",
+      "onboarding_bot_trap",
+      "known_spam"
+    ],
+    "sample_behaviors": [
+      {
+        "kind": "ban",
+        "params": {
+          "default_reason": "Rule violation",
+          "delete_days": 1
+        }
+      },
+      {
+        "kind": "softban",
+        "params": {
+          "default_reason": "Cleanup"
+        }
+      },
+      {
+        "kind": "unban",
+        "params": {
+          "default_reason": "Appeal accepted"
+        }
+      },
+      {
+        "kind": "kick",
+        "params": {
+          "default_reason": "Removed"
+        }
+      },
+      {
+        "kind": "timeout",
+        "params": {
+          "default_minutes": 10
+        }
+      },
+      {
+        "kind": "warn",
+        "params": {
+          "default_reason": "Please follow rules"
+        }
+      },
+      {
+        "kind": "warns"
+      },
+      {
+        "kind": "warn_clear"
+      },
+      {
+        "kind": "user_info"
+      },
+      {
+        "kind": "banlist"
+      },
+      {
+        "kind": "voice"
+      },
+      {
+        "kind": "purge",
+        "params": {
+          "default_count": 10
+        }
+      },
+      {
+        "kind": "say"
+      },
+      {
+        "kind": "slowmode",
+        "params": {
+          "default_seconds": 5
+        }
+      },
+      {
+        "kind": "setname"
+      },
+      {
+        "kind": "set_prefix"
+      },
+      {
+        "kind": "help"
+      },
+      {
+        "kind": "about"
+      },
+      {
+        "kind": "stats"
+      },
+      {
+        "kind": "testregex"
+      },
+      {
+        "kind": "rule",
+        "params": {
+          "action": "list"
+        }
+      },
+      {
+        "kind": "template",
+        "params": {
+          "action": "list"
+        }
+      },
+      {
+        "kind": "logchannel",
+        "params": {
+          "action": "list"
+        }
+      },
+      {
+        "kind": "plan",
+        "params": {
+          "steps": [
+            {
+              "template": "Done",
+              "type": "reply"
+            }
+          ]
+        }
+      }
+    ],
+    "sample_builtin_command": {
+      "aliases": [
+        "b"
+      ],
+      "behavior": {
+        "kind": "ban",
+        "params": {
+          "default_reason": "Rule violation",
+          "delete_days": 1
+        }
+      },
+      "builtin_override": true,
+      "category": "moderation",
+      "channels": [
+        "345678901234567890"
+      ],
+      "cooldown_secs": 5,
+      "description": "Ban a user",
+      "enabled": true,
+      "grant_roles": [
+        "9007199254740993"
+      ],
+      "log_event": "member_ban",
+      "name": "ban",
+      "permission": "mod",
+      "response": "Banned {target}",
+      "roles": [
+        "123456789012345678"
+      ],
+      "usage": "!ban <user> [reason]"
+    },
+    "sample_plan_command": {
+      "aliases": [],
+      "behavior": {
+        "kind": "plan",
+        "params": {
+          "steps": [
+            {
+              "template": "Done {target}",
+              "type": "reply"
+            },
+            {
+              "template": "Heads up {target}",
+              "type": "dm"
+            },
+            {
+              "event": "plan_executed",
+              "template": "Logged {target}",
+              "type": "log"
+            },
+            {
+              "role_id": "9007199254740993",
+              "type": "add_role"
+            },
+            {
+              "role_id": "9007199254740993",
+              "type": "remove_role"
+            },
+            {
+              "minutes": 15,
+              "type": "timeout"
+            },
+            {
+              "type": "kick"
+            },
+            {
+              "delete_days": 1,
+              "type": "ban"
+            },
+            {
+              "type": "delete_command_message"
+            },
+            {
+              "emoji": "ok",
+              "type": "react"
+            },
+            {
+              "secs": 5,
+              "type": "wait"
+            }
+          ]
+        }
+      },
+      "category": "custom",
+      "channels": [],
+      "cooldown_secs": 0,
+      "description": "Runs an action plan",
+      "enabled": true,
+      "log_event": "plan_executed",
+      "name": "welcome",
+      "permission": "everyone",
+      "response": "",
+      "roles": [],
+      "usage": "!welcome <user>"
+    },
+    "sample_plan_steps": [
+      {
+        "template": "Done {target}",
+        "type": "reply"
+      },
+      {
+        "template": "Heads up {target}",
+        "type": "dm"
+      },
+      {
+        "event": "plan_executed",
+        "template": "Logged {target}",
+        "type": "log"
+      },
+      {
+        "role_id": "9007199254740993",
+        "type": "add_role"
+      },
+      {
+        "role_id": "9007199254740993",
+        "type": "remove_role"
+      },
+      {
+        "minutes": 15,
+        "type": "timeout"
+      },
+      {
+        "type": "kick"
+      },
+      {
+        "delete_days": 1,
+        "type": "ban"
+      },
+      {
+        "type": "delete_command_message"
+      },
+      {
+        "emoji": "ok",
+        "type": "react"
+      },
+      {
+        "secs": 5,
+        "type": "wait"
+      }
+    ],
+    "sample_rule": {
+      "actions": [
+        {
+          "action": "warn",
+          "at": 1,
+          "delete_days": 0,
+          "duration_minutes": 0,
+          "purge_last_hour": false,
+          "reason": "Too many mentions"
+        },
+        {
+          "action": "timeout",
+          "at": 3,
+          "delete_days": 0,
+          "duration_minutes": 10,
+          "purge_last_hour": false,
+          "reason": "Repeated mention spam"
+        }
+      ],
+      "description": "Limits mass mentions",
+      "dry_run": false,
+      "enabled": true,
+      "include_channels": [
+        "345678901234567890"
+      ],
+      "log_automod": true,
+      "name": "Mention spam",
+      "open_case": true,
+      "params": {
+        "max_mentions_in_window": 5,
+        "window_secs": 10
+      },
+      "skip_moderators": true,
+      "whitelist_channels": [
+        "123456789012345678"
+      ],
+      "whitelist_roles": [
+        "9007199254740993"
+      ],
+      "whitelist_users": [
+        "234567890123456789"
+      ]
+    },
+    "sample_settings_override": {
+      "bot_name": "Sentinel",
+      "prefix": "?",
+      "retention_days": 14
+    }
+  },
   "database_usage": {
     "breakdown_qualities": [
       "measured",
