@@ -27,10 +27,13 @@ argument_budget_hits() {
       body = ""
     }
     function end_word() {
-      if (word == "allow") want_allow_paren = 1
+      if (word == "allow" && bracket_before_word) want_allow_paren = 1
+      if (word != "") bracket_before_word = 0
       word = ""
     }
     function feed(c) {
+      if (c == ";" || c == "#") want_allow_paren = 0
+      if (c == "[") bracket_before_word = 1
       if (want_allow_paren && !capturing) {
         if (c ~ /[[:space:]]/) return
         if (c == "(") {
@@ -103,7 +106,8 @@ argument_budget_hits() {
     }
     FNR == 1 {
       block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0
-      capturing = 0; want_allow_paren = 0; depth = 0; body = ""; word = ""
+      capturing = 0; want_allow_paren = 0; bracket_before_word = 0
+      depth = 0; body = ""; word = ""
     }
     {
       line = $0
@@ -188,11 +192,14 @@ fn after_nested_comment() {}
 fn comment_before_paren() {}
 #[allow(clippy :: too_many_arguments)]
 fn spaced_colons() {}
+use self::permit as allow;
+#[allow(clippy::too_many_arguments)]
+fn after_use_allow_alias() {}
 EOF
 argument_past="$(argument_budget_hits "$argument_fixture" || true)"
 rm -f "$argument_fixture"
 argument_lines="$(printf '%s\n' "$argument_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33,35,37" ]; then
+if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33,35,37,40" ]; then
   printf '%s\n' "$argument_past" >&2
   fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, a split attribute, and an allow after a character quote (lines: ${argument_lines:-none})"
 fi
