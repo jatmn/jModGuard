@@ -166,6 +166,10 @@ async fn send_mod_reason_dm_moderation_failed_followup_inner(
         jmodguard::defaults::MOD_REASON_DM_MODERATION_FAILED_TEMPLATE,
         &vars,
     );
+    deliver_mod_reason_dm(env, target, &text).await
+}
+
+async fn deliver_mod_reason_dm(env: &CmdEnv<'_>, target: UserId, text: &str) -> ModReasonDmOutcome {
     let channel = match crate::discord::race_discord_call(
         &env.app.activation,
         env.ctx
@@ -180,7 +184,7 @@ async fn send_mod_reason_dm_moderation_failed_followup_inner(
         }
         crate::discord::DiscordCall::Finished(Ok(channel)) => channel,
     };
-    match crate::discord::race_discord_call(&env.app.activation, channel.say(&env.ctx.http, &text))
+    match crate::discord::race_discord_call(&env.app.activation, channel.say(&env.ctx.http, text))
         .await
     {
         crate::discord::DiscordCall::Cancelled => ModReasonDmOutcome::Cancelled,
@@ -257,30 +261,7 @@ async fn send_mod_reason_dm_inner(
         render_shipped_dm(template, &vars)
     };
 
-    let channel = match crate::discord::race_discord_call(
-        &env.app.activation,
-        env.ctx
-            .http
-            .create_private_channel(&serde_json::json!({"recipient_id": target.to_string()})),
-    )
-    .await
-    {
-        crate::discord::DiscordCall::Cancelled => return ModReasonDmOutcome::Cancelled,
-        crate::discord::DiscordCall::Finished(Err(error)) => {
-            return classify_mod_reason_dm_delivery_error(&error);
-        }
-        crate::discord::DiscordCall::Finished(Ok(channel)) => channel,
-    };
-
-    match crate::discord::race_discord_call(&env.app.activation, channel.say(&env.ctx.http, &text))
-        .await
-    {
-        crate::discord::DiscordCall::Cancelled => ModReasonDmOutcome::Cancelled,
-        crate::discord::DiscordCall::Finished(Ok(_)) => ModReasonDmOutcome::Sent,
-        crate::discord::DiscordCall::Finished(Err(error)) => {
-            classify_mod_reason_dm_delivery_error(&error)
-        }
-    }
+    deliver_mod_reason_dm(env, target, &text).await
 }
 
 #[cfg(test)]

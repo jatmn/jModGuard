@@ -2102,15 +2102,17 @@ pub async fn load_config_parts_with_version_primary(
     load_config_parts_with_version_routed(db, guild_id, true).await
 }
 
-/// Loads the effective command registry and its durable version from one
-/// read transaction. This prevents a remote replica from supplying version N
-/// on one pooled connection and stale N-1 command rows on another.
-pub async fn load_slash_commands_with_version(
+async fn load_slash_commands_with_version_inner(
     db: &Db,
     guild_id: i64,
+    primary: bool,
 ) -> Result<(u64, String, std::collections::HashMap<String, CommandDef>)> {
     db.with_conn(move |conn| {
-        let tx = conn.transaction_consistent_read()?;
+        let tx = if primary {
+            conn.transaction_primary_snapshot()?
+        } else {
+            conn.transaction_consistent_read()?
+        };
         let versions = get_version_state_conn(&tx)?;
         let guild: std::collections::HashMap<String, CommandDef> = if guild_id == GLOBAL_SCOPE {
             std::collections::HashMap::new()
@@ -2130,29 +2132,21 @@ pub async fn load_slash_commands_with_version(
     .await
 }
 
+/// Loads the effective command registry and its durable version from one
+/// read transaction. This prevents a remote replica from supplying version N
+/// on one pooled connection and stale N-1 command rows on another.
+pub async fn load_slash_commands_with_version(
+    db: &Db,
+    guild_id: i64,
+) -> Result<(u64, String, std::collections::HashMap<String, CommandDef>)> {
+    load_slash_commands_with_version_inner(db, guild_id, false).await
+}
+
 pub async fn load_slash_commands_with_version_primary(
     db: &Db,
     guild_id: i64,
 ) -> Result<(u64, String, std::collections::HashMap<String, CommandDef>)> {
-    db.with_conn(move |conn| {
-        let tx = conn.transaction_primary_snapshot()?;
-        let versions = get_version_state_conn(&tx)?;
-        let guild: std::collections::HashMap<String, CommandDef> = if guild_id == GLOBAL_SCOPE {
-            std::collections::HashMap::new()
-        } else {
-            load_command_rows_conn(&tx, guild_id, None)?
-                .into_iter()
-                .collect()
-        };
-        let global: std::collections::HashMap<String, CommandDef> =
-            load_command_rows_conn(&tx, GLOBAL_SCOPE, None)?
-                .into_iter()
-                .collect();
-        let commands = crate::defaults::effective_command_registry(&global, &guild);
-        tx.finish_read()?;
-        Ok((versions.slash, versions.slash_revision, commands))
-    })
-    .await
+    load_slash_commands_with_version_inner(db, guild_id, true).await
 }
 
 // Captured-scope entry points for future dashboard integration. Check inside each mutation.
