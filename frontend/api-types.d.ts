@@ -566,6 +566,303 @@ export interface CommandDefWire {
   readonly builtin_override?: boolean;
 }
 
+export type UpdateComponentName = "api" | "bot" | "webui";
+
+export type UpdateChannel = "latest" | "stable" | "nightly";
+
+export type UpdateCadence = "off" | "daily" | "weekly" | "monthly";
+
+export type UpgradePhase =
+  | "preparing"
+  | "stopping_api"
+  | "stopping_bot"
+  | "starting_bot"
+  | "starting_api"
+  | "complete"
+  | "aborted";
+
+export type LauncherStatusState =
+  | "unknown"
+  | "blocked"
+  | "required_first"
+  | "optional"
+  | "satisfied";
+
+export interface LauncherCompatibilityWire {
+  readonly revision: number;
+  readonly min_revision: number;
+}
+
+export interface UpgradeCompatibilityWire {
+  readonly control_protocol: number;
+  readonly min_core: number;
+  readonly min_guild: number;
+  readonly guild_schema: number;
+}
+
+export interface ComponentReleaseWire {
+  readonly component: UpdateComponentName;
+  readonly channel: UpdateChannel;
+  readonly release_id: string;
+  readonly source_sha: string;
+  readonly published_at: string;
+  readonly image: string;
+  readonly digest: string;
+  readonly min_schema: number;
+  readonly max_schema: number;
+  readonly result_schema: number;
+  readonly min_api: number;
+  readonly max_api: number;
+  readonly launcher_protocol: number;
+  readonly launcher?: LauncherCompatibilityWire;
+  readonly base_abi: string;
+  readonly upgrade: UpgradeCompatibilityWire | null;
+}
+
+export interface ComponentObservationWire {
+  readonly source_sha: string;
+  readonly executable_sha256: string;
+  readonly admin_sha256: string | null;
+  readonly base_image_sha: string;
+  readonly started_at: number;
+  readonly min_schema: number;
+  readonly max_schema: number;
+  readonly api_capability: number;
+  readonly self_update_enabled: boolean;
+  readonly base_abi: string;
+  readonly guild_schema: number | null;
+  readonly update_protocol: number;
+  readonly launcher_revision: number;
+  readonly baked_launcher_revision: number;
+}
+
+export interface ComponentUpdateWire {
+  readonly component: UpdateComponentName;
+  readonly channel: UpdateChannel;
+  readonly cadence: UpdateCadence;
+  readonly candidate: ComponentReleaseWire | null;
+  readonly checked_at: number | null;
+  readonly check_error: string | null;
+  readonly desired: ComponentReleaseWire | null;
+  readonly desired_launcher: ComponentReleaseWire | null;
+  readonly installed: ComponentReleaseWire | null;
+  readonly installed_launcher: ComponentReleaseWire | null;
+  readonly launcher_sha256: string | null;
+  readonly launcher_installed_at: number | null;
+  readonly previous: ComponentReleaseWire | null;
+  readonly observed: ComponentObservationWire | null;
+  readonly observed_at: number | null;
+  readonly installed_at: number | null;
+  readonly state: string;
+  readonly last_error: string | null;
+}
+
+export interface BootMismatchExpectedWire {
+  readonly release_id: string;
+  readonly source_sha: string;
+}
+
+export interface BootMismatchRecordWire {
+  readonly component: UpdateComponentName;
+  readonly running: string;
+  readonly expected: BootMismatchExpectedWire;
+  readonly reason: string;
+}
+
+export interface UpgradeServiceWire {
+  readonly release: ComponentReleaseWire;
+  readonly instance: string;
+  readonly prepared: boolean;
+  readonly stopped: boolean;
+  readonly ready: boolean;
+}
+
+export interface ServiceUpgradeWire {
+  readonly id: string;
+  readonly phase: UpgradePhase;
+  readonly bot: UpgradeServiceWire;
+  readonly api: UpgradeServiceWire;
+  readonly from_core: number;
+  readonly from_guild: number;
+  readonly irreversible: boolean;
+  readonly error: string | null;
+}
+
+export interface CompatibilityCheckWire {
+  readonly installable: boolean;
+  readonly reason?: string;
+}
+
+export type LauncherStatusWire =
+  | { readonly state: "unknown"; readonly reason: string }
+  | {
+      readonly state: "blocked";
+      readonly reason: string;
+      readonly running?: number;
+      readonly minimum?: number;
+      readonly available?: number;
+      readonly installable?: boolean;
+    }
+  | {
+      readonly state: "required_first" | "optional" | "satisfied";
+      readonly running: number;
+      readonly minimum: number;
+      readonly available: number;
+      readonly installable: boolean;
+      readonly reason: string;
+    };
+
+export interface UpdatesSnapshotWire {
+  readonly components: readonly ComponentUpdateWire[];
+  readonly boot_mismatches: Readonly<Partial<Record<UpdateComponentName, BootMismatchRecordWire>>>;
+  readonly webui_purge_pending: string | null;
+  readonly alert_channel: string | null;
+  readonly coordinated_upgrade_path: string;
+  readonly service_upgrade: ServiceUpgradeWire | null;
+  readonly compatibility: Readonly<Partial<Record<UpdateComponentName, CompatibilityCheckWire>>>;
+  readonly launchers: Readonly<Partial<Record<UpdateComponentName, LauncherStatusWire>>>;
+  readonly unattended_enabled: boolean;
+  readonly apply_enabled: boolean;
+  readonly webui_storage_configured: boolean;
+  readonly base_image_sha: string;
+  readonly queued?: boolean;
+}
+
+export type BackupAuditAction =
+  | "export_created"
+  | "export_downloaded"
+  | "restore_previewed"
+  | "restore_started"
+  | "restore_succeeded"
+  | "restore_failed"
+  | "restore_cancelled";
+
+export type BackupAuditOutcome = "success" | "failed" | "cancelled";
+
+export interface BackupAuditEntryWire {
+  readonly id: number;
+  readonly created_at: number;
+  readonly actor_user_id: string;
+  readonly action: BackupAuditAction;
+  readonly core_schema_version: number | null;
+  readonly guild_schema_versions: Readonly<Record<string, number>>;
+  readonly archive_checksum: string | null;
+  readonly outcome: BackupAuditOutcome;
+  readonly detail: string | null;
+}
+
+export interface BackupArtifactRecordWire {
+  readonly id: string;
+  readonly kind: string;
+  readonly filename: string;
+  readonly created_at: string;
+  readonly created_at_unix: number;
+  readonly archive_bytes: number;
+  readonly archive_sha256: string;
+  readonly encrypted: boolean;
+  readonly core_schema_version: number;
+  readonly guild_schema_versions: Readonly<Record<string, number>>;
+  readonly evidence_included: boolean;
+  readonly evidence_objects: number;
+}
+
+export interface BackupJobSnapshotWire {
+  readonly id: string;
+  readonly kind: string;
+  readonly state: string;
+  readonly phase: string;
+  readonly message: string;
+  readonly started_at: number;
+  readonly finished_at: number | null;
+  readonly error: string | null;
+  readonly artifact: BackupArtifactRecordWire | null;
+  readonly pre_restore_artifact: BackupArtifactRecordWire | null;
+}
+
+export interface BackupConfiguredStoreWire {
+  readonly store_id: string;
+  readonly policy: DatabaseStorePolicy;
+  readonly schema_version: number;
+}
+
+export interface BackupDeploymentInfoWire {
+  readonly core_schema_family: string;
+  readonly core_schema_version: number;
+  readonly guild_schema_family: string;
+  readonly guild_schema_version: number;
+  readonly remote_database: boolean;
+  readonly evidence_backend: string;
+  readonly evidence_enabled: boolean;
+  readonly configured_stores: readonly BackupConfiguredStoreWire[];
+  readonly size_cap_bytes: number;
+  readonly maintenance_active: boolean;
+}
+
+export interface BackupsOverviewWire {
+  readonly deployment: BackupDeploymentInfoWire;
+  readonly active_job: BackupJobSnapshotWire | null;
+  readonly jobs: readonly BackupJobSnapshotWire[];
+  readonly artifacts: readonly BackupArtifactRecordWire[];
+  readonly audit: readonly BackupAuditEntryWire[];
+}
+
+export interface BackupPreviewDbSummaryWire {
+  readonly archive_family: string;
+  readonly archive_version: number;
+  readonly live_version: number;
+  readonly will_migrate: boolean;
+  readonly tables: number;
+  readonly indexes: number;
+  readonly triggers: number;
+  readonly views: number;
+  readonly archive_rows: number;
+  readonly live_rows: number;
+  readonly part_sha256: string;
+}
+
+export interface BackupPreviewStoreSummaryWire {
+  readonly store_id: string;
+  readonly policy: DatabaseStorePolicy;
+  readonly archive_family: string;
+  readonly archive_version: number;
+  readonly live_version: number | null;
+  readonly will_migrate: boolean;
+  readonly matched_live_store: boolean;
+  readonly tables: number;
+  readonly indexes: number;
+  readonly triggers: number;
+  readonly views: number;
+  readonly archive_rows: number;
+  readonly live_rows: number | null;
+  readonly part_sha256: string;
+}
+
+export interface BackupPreviewEvidenceSummaryWire {
+  readonly included: boolean;
+  readonly object_count: number;
+  readonly total_bytes: number;
+  readonly live_backend: string;
+  readonly part_sha256: string;
+}
+
+export interface BackupPreviewWire {
+  readonly archive_sha256: string;
+  readonly content_sha256: string;
+  readonly archive_bytes: number;
+  readonly encrypted: boolean;
+  readonly product: string;
+  readonly release_version: string;
+  readonly created_at: string;
+  readonly created_at_unix: number;
+  readonly compatible: boolean;
+  readonly refusal_reason: string | null;
+  readonly confirmation_phrase: string;
+  readonly core: BackupPreviewDbSummaryWire;
+  readonly guild_stores: readonly BackupPreviewStoreSummaryWire[];
+  readonly evidence: BackupPreviewEvidenceSummaryWire;
+  readonly warnings: readonly string[];
+}
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -636,5 +933,26 @@ export interface ApiContractFixtures {
     readonly sample_plan_steps: readonly PlanStepWire[];
     readonly sample_builtin_command: CommandDefWire;
     readonly sample_plan_command: CommandDefWire;
+  };
+  readonly administration: {
+    readonly now_secs: number;
+    readonly update_components: readonly UpdateComponentName[];
+    readonly update_channels: readonly UpdateChannel[];
+    readonly update_cadences: readonly UpdateCadence[];
+    readonly upgrade_phases: readonly UpgradePhase[];
+    readonly active_upgrade_phases: readonly UpgradePhase[];
+    readonly launcher_states: readonly LauncherStatusState[];
+    readonly sample_launcher_statuses: readonly LauncherStatusWire[];
+    readonly sample_component_update: ComponentUpdateWire;
+    readonly sample_boot_mismatch: BootMismatchRecordWire;
+    readonly sample_service_upgrade: ServiceUpgradeWire;
+    readonly sample_updates_snapshot: UpdatesSnapshotWire;
+    readonly backup_audit_actions: readonly BackupAuditAction[];
+    readonly backup_audit_outcomes: readonly BackupAuditOutcome[];
+    readonly sample_backup_artifact: BackupArtifactRecordWire;
+    readonly sample_backup_job: BackupJobSnapshotWire;
+    readonly sample_backup_audit: BackupAuditEntryWire;
+    readonly sample_backup_preview: BackupPreviewWire;
+    readonly sample_backups_overview: BackupsOverviewWire;
   };
 }

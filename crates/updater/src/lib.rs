@@ -147,12 +147,22 @@ pub fn launcher_compatible(release: &ComponentRelease, base_abi: &str) -> Result
 
 /// Display advice only. Execution always checks its own compiled capability;
 /// neither a heartbeat nor installed_launcher is authority to spawn a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherStatusState {
+    Unknown,
+    Blocked,
+    RequiredFirst,
+    Optional,
+    Satisfied,
+}
+
 pub fn launcher_status(row: &db::ComponentUpdate, now: i64) -> serde_json::Value {
     let Some(release) = &row.candidate else {
-        return serde_json::json!({"state":"unknown","reason":"Check a release first."});
+        return serde_json::json!({"state":LauncherStatusState::Unknown,"reason":"Check a release first."});
     };
     let Some(seen) = &row.observed else {
-        return serde_json::json!({"state":"unknown","reason":"Running launcher has not been observed."});
+        return serde_json::json!({"state":LauncherStatusState::Unknown,"reason":"Running launcher has not been observed."});
     };
     if seen.update_protocol < db::UPDATE_CONTROL_PROTOCOL
         || seen.launcher_revision == 0
@@ -160,10 +170,10 @@ pub fn launcher_status(row: &db::ComponentUpdate, now: i64) -> serde_json::Value
             .observed_at
             .is_none_or(|at| at > now || now - at >= 7200)
     {
-        return serde_json::json!({"state":"unknown","reason":"Launcher capability is unknown or stale; verify the launcher-aware baseline."});
+        return serde_json::json!({"state":LauncherStatusState::Unknown,"reason":"Launcher capability is unknown or stale; verify the launcher-aware baseline."});
     }
     if let Err(error) = launcher_compatible(release, &seen.base_abi) {
-        return serde_json::json!({"state":"blocked","reason":error.to_string()});
+        return serde_json::json!({"state":LauncherStatusState::Blocked,"reason":error.to_string()});
     }
     let contract = release.launcher.as_ref().expect("validated contract");
     let required = seen.launcher_revision < contract.min_revision;
@@ -178,7 +188,7 @@ pub fn launcher_status(row: &db::ComponentUpdate, now: i64) -> serde_json::Value
         },
     ) {
         return serde_json::json!({
-            "state": "blocked",
+            "state": LauncherStatusState::Blocked,
             "running": seen.launcher_revision,
             "minimum": contract.min_revision,
             "available": contract.revision,
@@ -186,7 +196,14 @@ pub fn launcher_status(row: &db::ComponentUpdate, now: i64) -> serde_json::Value
             "reason": db::PRE_VERIFIER_LAUNCHER_HOP_REFUSED,
         });
     }
-    serde_json::json!({"state":if required { "required_first" } else if newer { "optional" } else { "satisfied" },
+    let state = if required {
+        LauncherStatusState::RequiredFirst
+    } else if newer {
+        LauncherStatusState::Optional
+    } else {
+        LauncherStatusState::Satisfied
+    };
+    serde_json::json!({"state":state,
         "running":seen.launcher_revision,"minimum":contract.min_revision,"available":contract.revision,
         "installable":seen.self_update_enabled && newer && !required,
         "reason":if required { "Update will install the required launcher first, then the application." }

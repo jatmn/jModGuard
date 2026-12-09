@@ -1,4 +1,668 @@
 {
+  "administration": {
+    "active_upgrade_phases": [
+      "preparing",
+      "stopping_api",
+      "stopping_bot",
+      "starting_bot",
+      "starting_api"
+    ],
+    "backup_audit_actions": [
+      "export_created",
+      "export_downloaded",
+      "restore_previewed",
+      "restore_started",
+      "restore_succeeded",
+      "restore_failed",
+      "restore_cancelled"
+    ],
+    "backup_audit_outcomes": [
+      "success",
+      "failed",
+      "cancelled"
+    ],
+    "launcher_states": [
+      "unknown",
+      "blocked",
+      "required_first",
+      "optional",
+      "satisfied"
+    ],
+    "now_secs": 1740000010,
+    "sample_backup_artifact": {
+      "archive_bytes": 524288,
+      "archive_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "core_schema_version": 20,
+      "created_at": "2026-02-20T00:00:00Z",
+      "created_at_unix": 1739999710,
+      "encrypted": true,
+      "evidence_included": true,
+      "evidence_objects": 12,
+      "filename": "jmodguard-backup-2026-02-20.jmgbak",
+      "guild_schema_versions": {
+        "guild_01": 10
+      },
+      "id": "art_01",
+      "kind": "export"
+    },
+    "sample_backup_audit": {
+      "action": "export_created",
+      "actor_user_id": "9007199254740993",
+      "archive_checksum": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "core_schema_version": 20,
+      "created_at": 1739999710,
+      "detail": "encrypted export",
+      "guild_schema_versions": {
+        "guild_01": 10
+      },
+      "id": 7,
+      "outcome": "success"
+    },
+    "sample_backup_job": {
+      "artifact": {
+        "archive_bytes": 524288,
+        "archive_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "core_schema_version": 20,
+        "created_at": "2026-02-20T00:00:00Z",
+        "created_at_unix": 1739999710,
+        "encrypted": true,
+        "evidence_included": true,
+        "evidence_objects": 12,
+        "filename": "jmodguard-backup-2026-02-20.jmgbak",
+        "guild_schema_versions": {
+          "guild_01": 10
+        },
+        "id": "art_01",
+        "kind": "export"
+      },
+      "error": null,
+      "finished_at": 1739999710,
+      "id": "job_01",
+      "kind": "export",
+      "message": "Backup export completed.",
+      "phase": "complete",
+      "pre_restore_artifact": null,
+      "started_at": 1739999690,
+      "state": "succeeded"
+    },
+    "sample_backup_preview": {
+      "archive_bytes": 524288,
+      "archive_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "compatible": true,
+      "confirmation_phrase": "RESTORE EEEEEEEE",
+      "content_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "core": {
+        "archive_family": "core",
+        "archive_rows": 1200,
+        "archive_version": 19,
+        "indexes": 24,
+        "live_rows": 1250,
+        "live_version": 20,
+        "part_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "tables": 18,
+        "triggers": 0,
+        "views": 0,
+        "will_migrate": true
+      },
+      "created_at": "2026-02-20T00:00:00Z",
+      "created_at_unix": 1739999710,
+      "encrypted": true,
+      "evidence": {
+        "included": true,
+        "live_backend": "bunny",
+        "object_count": 12,
+        "part_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "total_bytes": 65536
+      },
+      "guild_stores": [
+        {
+          "archive_family": "guild",
+          "archive_rows": 4500,
+          "archive_version": 10,
+          "indexes": 16,
+          "live_rows": 4600,
+          "live_version": 10,
+          "matched_live_store": true,
+          "part_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "policy": {
+            "guild_id": "9007199254740993",
+            "kind": "dedicated"
+          },
+          "store_id": "guild_01",
+          "tables": 12,
+          "triggers": 0,
+          "views": 0,
+          "will_migrate": false
+        }
+      ],
+      "product": "jModGuard",
+      "refusal_reason": null,
+      "release_version": "1.4.2",
+      "warnings": [
+        "Core database will migrate from v19 to v20."
+      ]
+    },
+    "sample_backups_overview": {
+      "active_job": null,
+      "artifacts": [
+        {
+          "archive_bytes": 524288,
+          "archive_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "core_schema_version": 20,
+          "created_at": "2026-02-20T00:00:00Z",
+          "created_at_unix": 1739999710,
+          "encrypted": true,
+          "evidence_included": true,
+          "evidence_objects": 12,
+          "filename": "jmodguard-backup-2026-02-20.jmgbak",
+          "guild_schema_versions": {
+            "guild_01": 10
+          },
+          "id": "art_01",
+          "kind": "export"
+        }
+      ],
+      "audit": [
+        {
+          "action": "export_created",
+          "actor_user_id": "9007199254740993",
+          "archive_checksum": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "core_schema_version": 20,
+          "created_at": 1739999710,
+          "detail": "encrypted export",
+          "guild_schema_versions": {
+            "guild_01": 10
+          },
+          "id": 7,
+          "outcome": "success"
+        }
+      ],
+      "deployment": {
+        "configured_stores": [
+          {
+            "policy": {
+              "kind": "shared"
+            },
+            "schema_version": 10,
+            "store_id": "shared"
+          },
+          {
+            "policy": {
+              "guild_id": "9007199254740993",
+              "kind": "dedicated"
+            },
+            "schema_version": 10,
+            "store_id": "guild_01"
+          }
+        ],
+        "core_schema_family": "core",
+        "core_schema_version": 20,
+        "evidence_backend": "bunny",
+        "evidence_enabled": true,
+        "guild_schema_family": "guild",
+        "guild_schema_version": 10,
+        "maintenance_active": false,
+        "remote_database": false,
+        "size_cap_bytes": 4294967296
+      },
+      "jobs": [
+        {
+          "artifact": {
+            "archive_bytes": 524288,
+            "archive_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "core_schema_version": 20,
+            "created_at": "2026-02-20T00:00:00Z",
+            "created_at_unix": 1739999710,
+            "encrypted": true,
+            "evidence_included": true,
+            "evidence_objects": 12,
+            "filename": "jmodguard-backup-2026-02-20.jmgbak",
+            "guild_schema_versions": {
+              "guild_01": 10
+            },
+            "id": "art_01",
+            "kind": "export"
+          },
+          "error": null,
+          "finished_at": 1739999710,
+          "id": "job_01",
+          "kind": "export",
+          "message": "Backup export completed.",
+          "phase": "complete",
+          "pre_restore_artifact": null,
+          "started_at": 1739999690,
+          "state": "succeeded"
+        }
+      ]
+    },
+    "sample_boot_mismatch": {
+      "component": "api",
+      "expected": {
+        "release_id": "v1.4.2",
+        "source_sha": "1111111111111111111111111111111111111111"
+      },
+      "reason": "boot repair could not verify release signature",
+      "running": "4444444444444444444444444444444444444444"
+    },
+    "sample_component_update": {
+      "cadence": "weekly",
+      "candidate": {
+        "base_abi": "debian-bookworm-amd64",
+        "channel": "stable",
+        "component": "api",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "image": "ghcr.io/jatmn/jmodguard-api",
+        "launcher": {
+          "min_revision": 45,
+          "revision": 51
+        },
+        "launcher_protocol": 1,
+        "max_api": 2,
+        "max_schema": 20,
+        "min_api": 1,
+        "min_schema": 15,
+        "published_at": "2026-02-20T00:00:00Z",
+        "release_id": "v1.4.2",
+        "result_schema": 20,
+        "source_sha": "1111111111111111111111111111111111111111",
+        "upgrade": {
+          "control_protocol": 3,
+          "guild_schema": 10,
+          "min_core": 15,
+          "min_guild": 1
+        }
+      },
+      "channel": "stable",
+      "check_error": null,
+      "checked_at": 1739999890,
+      "component": "api",
+      "desired": {
+        "base_abi": "debian-bookworm-amd64",
+        "channel": "stable",
+        "component": "api",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "image": "ghcr.io/jatmn/jmodguard-api",
+        "launcher": {
+          "min_revision": 45,
+          "revision": 51
+        },
+        "launcher_protocol": 1,
+        "max_api": 2,
+        "max_schema": 20,
+        "min_api": 1,
+        "min_schema": 15,
+        "published_at": "2026-02-20T00:00:00Z",
+        "release_id": "v1.4.2",
+        "result_schema": 20,
+        "source_sha": "1111111111111111111111111111111111111111",
+        "upgrade": {
+          "control_protocol": 3,
+          "guild_schema": 10,
+          "min_core": 15,
+          "min_guild": 1
+        }
+      },
+      "desired_launcher": null,
+      "installed": null,
+      "installed_at": null,
+      "installed_launcher": null,
+      "last_error": null,
+      "launcher_installed_at": 1739992810,
+      "launcher_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "observed": {
+        "admin_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "api_capability": 2,
+        "baked_launcher_revision": 48,
+        "base_abi": "debian-bookworm-amd64",
+        "base_image_sha": "3333333333333333333333333333333333333333",
+        "executable_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "guild_schema": 10,
+        "launcher_revision": 48,
+        "max_schema": 20,
+        "min_schema": 15,
+        "self_update_enabled": true,
+        "source_sha": "2222222222222222222222222222222222222222",
+        "started_at": 1739996410,
+        "update_protocol": 3
+      },
+      "observed_at": 1739999980,
+      "previous": null,
+      "state": "queued"
+    },
+    "sample_launcher_statuses": [
+      {
+        "reason": "Check a release first.",
+        "state": "unknown"
+      },
+      {
+        "available": 51,
+        "installable": false,
+        "minimum": 45,
+        "reason": "signature verification applies only once a revision-19 launcher is already running",
+        "running": 18,
+        "state": "blocked"
+      },
+      {
+        "available": 51,
+        "installable": false,
+        "minimum": 45,
+        "reason": "Update will install the required launcher first, then the application.",
+        "running": 40,
+        "state": "required_first"
+      },
+      {
+        "available": 51,
+        "installable": true,
+        "minimum": 45,
+        "reason": "Current launcher supports this application. A newer launcher is optional.",
+        "running": 48,
+        "state": "optional"
+      },
+      {
+        "available": 51,
+        "installable": false,
+        "minimum": 45,
+        "reason": "Current launcher supports this application; no launcher update is required.",
+        "running": 51,
+        "state": "satisfied"
+      }
+    ],
+    "sample_service_upgrade": {
+      "api": {
+        "instance": "api-1",
+        "prepared": true,
+        "ready": false,
+        "release": {
+          "base_abi": "debian-bookworm-amd64",
+          "channel": "stable",
+          "component": "api",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "image": "ghcr.io/jatmn/jmodguard-api",
+          "launcher": {
+            "min_revision": 45,
+            "revision": 51
+          },
+          "launcher_protocol": 1,
+          "max_api": 2,
+          "max_schema": 20,
+          "min_api": 1,
+          "min_schema": 15,
+          "published_at": "2026-02-20T00:00:00Z",
+          "release_id": "v1.4.2",
+          "result_schema": 20,
+          "source_sha": "1111111111111111111111111111111111111111",
+          "upgrade": {
+            "control_protocol": 3,
+            "guild_schema": 10,
+            "min_core": 15,
+            "min_guild": 1
+          }
+        },
+        "stopped": true
+      },
+      "bot": {
+        "instance": "bot-1",
+        "prepared": true,
+        "ready": false,
+        "release": {
+          "base_abi": "debian-bookworm-amd64",
+          "channel": "stable",
+          "component": "bot",
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "image": "ghcr.io/jatmn/jmodguard-bot",
+          "launcher": {
+            "min_revision": 45,
+            "revision": 51
+          },
+          "launcher_protocol": 1,
+          "max_api": 2,
+          "max_schema": 20,
+          "min_api": 1,
+          "min_schema": 15,
+          "published_at": "2026-02-20T00:00:00Z",
+          "release_id": "v1.4.2",
+          "result_schema": 20,
+          "source_sha": "1111111111111111111111111111111111111111",
+          "upgrade": {
+            "control_protocol": 3,
+            "guild_schema": 10,
+            "min_core": 15,
+            "min_guild": 1
+          }
+        },
+        "stopped": true
+      },
+      "error": null,
+      "from_core": 19,
+      "from_guild": 9,
+      "id": "upg_01",
+      "irreversible": true,
+      "phase": "starting_bot"
+    },
+    "sample_updates_snapshot": {
+      "alert_channel": "123456789012345678",
+      "apply_enabled": true,
+      "base_image_sha": "3333333333333333333333333333333333333333",
+      "boot_mismatches": {
+        "api": {
+          "component": "api",
+          "expected": {
+            "release_id": "v1.4.2",
+            "source_sha": "1111111111111111111111111111111111111111"
+          },
+          "reason": "boot repair could not verify release signature",
+          "running": "4444444444444444444444444444444444444444"
+        }
+      },
+      "compatibility": {
+        "api": {
+          "installable": true
+        },
+        "bot": {
+          "installable": false,
+          "reason": "schema migration required"
+        }
+      },
+      "components": [
+        {
+          "cadence": "weekly",
+          "candidate": {
+            "base_abi": "debian-bookworm-amd64",
+            "channel": "stable",
+            "component": "api",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "image": "ghcr.io/jatmn/jmodguard-api",
+            "launcher": {
+              "min_revision": 45,
+              "revision": 51
+            },
+            "launcher_protocol": 1,
+            "max_api": 2,
+            "max_schema": 20,
+            "min_api": 1,
+            "min_schema": 15,
+            "published_at": "2026-02-20T00:00:00Z",
+            "release_id": "v1.4.2",
+            "result_schema": 20,
+            "source_sha": "1111111111111111111111111111111111111111",
+            "upgrade": {
+              "control_protocol": 3,
+              "guild_schema": 10,
+              "min_core": 15,
+              "min_guild": 1
+            }
+          },
+          "channel": "stable",
+          "check_error": null,
+          "checked_at": 1739999890,
+          "component": "api",
+          "desired": {
+            "base_abi": "debian-bookworm-amd64",
+            "channel": "stable",
+            "component": "api",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "image": "ghcr.io/jatmn/jmodguard-api",
+            "launcher": {
+              "min_revision": 45,
+              "revision": 51
+            },
+            "launcher_protocol": 1,
+            "max_api": 2,
+            "max_schema": 20,
+            "min_api": 1,
+            "min_schema": 15,
+            "published_at": "2026-02-20T00:00:00Z",
+            "release_id": "v1.4.2",
+            "result_schema": 20,
+            "source_sha": "1111111111111111111111111111111111111111",
+            "upgrade": {
+              "control_protocol": 3,
+              "guild_schema": 10,
+              "min_core": 15,
+              "min_guild": 1
+            }
+          },
+          "desired_launcher": null,
+          "installed": null,
+          "installed_at": null,
+          "installed_launcher": null,
+          "last_error": null,
+          "launcher_installed_at": 1739992810,
+          "launcher_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "observed": {
+            "admin_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "api_capability": 2,
+            "baked_launcher_revision": 48,
+            "base_abi": "debian-bookworm-amd64",
+            "base_image_sha": "3333333333333333333333333333333333333333",
+            "executable_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "guild_schema": 10,
+            "launcher_revision": 48,
+            "max_schema": 20,
+            "min_schema": 15,
+            "self_update_enabled": true,
+            "source_sha": "2222222222222222222222222222222222222222",
+            "started_at": 1739996410,
+            "update_protocol": 3
+          },
+          "observed_at": 1739999980,
+          "previous": null,
+          "state": "queued"
+        }
+      ],
+      "coordinated_upgrade_path": "/api/service-upgrade/recovery",
+      "launchers": {
+        "api": {
+          "available": 51,
+          "installable": true,
+          "minimum": 45,
+          "reason": "Current launcher supports this application. A newer launcher is optional.",
+          "running": 48,
+          "state": "optional"
+        }
+      },
+      "service_upgrade": {
+        "api": {
+          "instance": "api-1",
+          "prepared": true,
+          "ready": false,
+          "release": {
+            "base_abi": "debian-bookworm-amd64",
+            "channel": "stable",
+            "component": "api",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "image": "ghcr.io/jatmn/jmodguard-api",
+            "launcher": {
+              "min_revision": 45,
+              "revision": 51
+            },
+            "launcher_protocol": 1,
+            "max_api": 2,
+            "max_schema": 20,
+            "min_api": 1,
+            "min_schema": 15,
+            "published_at": "2026-02-20T00:00:00Z",
+            "release_id": "v1.4.2",
+            "result_schema": 20,
+            "source_sha": "1111111111111111111111111111111111111111",
+            "upgrade": {
+              "control_protocol": 3,
+              "guild_schema": 10,
+              "min_core": 15,
+              "min_guild": 1
+            }
+          },
+          "stopped": true
+        },
+        "bot": {
+          "instance": "bot-1",
+          "prepared": true,
+          "ready": false,
+          "release": {
+            "base_abi": "debian-bookworm-amd64",
+            "channel": "stable",
+            "component": "bot",
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "image": "ghcr.io/jatmn/jmodguard-bot",
+            "launcher": {
+              "min_revision": 45,
+              "revision": 51
+            },
+            "launcher_protocol": 1,
+            "max_api": 2,
+            "max_schema": 20,
+            "min_api": 1,
+            "min_schema": 15,
+            "published_at": "2026-02-20T00:00:00Z",
+            "release_id": "v1.4.2",
+            "result_schema": 20,
+            "source_sha": "1111111111111111111111111111111111111111",
+            "upgrade": {
+              "control_protocol": 3,
+              "guild_schema": 10,
+              "min_core": 15,
+              "min_guild": 1
+            }
+          },
+          "stopped": true
+        },
+        "error": null,
+        "from_core": 19,
+        "from_guild": 9,
+        "id": "upg_01",
+        "irreversible": true,
+        "phase": "starting_bot"
+      },
+      "unattended_enabled": true,
+      "webui_purge_pending": null,
+      "webui_storage_configured": true
+    },
+    "update_cadences": [
+      "off",
+      "daily",
+      "weekly",
+      "monthly"
+    ],
+    "update_channels": [
+      "latest",
+      "stable",
+      "nightly"
+    ],
+    "update_components": [
+      "api",
+      "bot",
+      "webui"
+    ],
+    "upgrade_phases": [
+      "preparing",
+      "stopping_api",
+      "stopping_bot",
+      "starting_bot",
+      "starting_api",
+      "complete",
+      "aborted"
+    ]
+  },
   "bot_actions": {
     "member_sync_operations": [
       "pause",

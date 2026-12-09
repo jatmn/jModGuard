@@ -4,6 +4,16 @@
 import assert from "./frontend-test-assert.mjs";
 import test from "node:test";
 import {
+  applicationPending,
+  componentPending,
+  formatAge,
+  formatBackupBytes,
+  formatUptime,
+  isActiveUpgradePhase,
+  releaseText,
+  shortChecksum,
+} from "../frontend/administration-model.js";
+import {
   apiBase,
   apiError,
   apiUrl,
@@ -604,4 +614,58 @@ test("markdown-preview renders headings, fences, links, spoilers, and keeps unsa
     blocks.map((node) => /** @type {{ tag: string }} */ (node).tag),
     ["h1", "blockquote", "pre", "ol"],
   );
+});
+
+test("administration-model classifies pending updates, active upgrade phases, and backup formats", () => {
+  assert.equal(isActiveUpgradePhase(null), false);
+  assert.equal(isActiveUpgradePhase("complete"), false);
+  assert.equal(isActiveUpgradePhase("aborted"), false);
+  assert.equal(isActiveUpgradePhase("starting_bot"), true);
+  assert.equal(isActiveUpgradePhase("future_phase"), true);
+
+  const releaseA = { release_id: "v1.0.0", source_sha: "a".repeat(40), digest: `sha256:${"a".repeat(64)}`, published_at: "2026-01-01T00:00:00Z" };
+  const releaseB = { release_id: "v1.0.1", source_sha: "b".repeat(40), digest: `sha256:${"b".repeat(64)}`, published_at: "2026-01-02T00:00:00Z" };
+
+  assert.equal(
+    applicationPending({ component: "webui", channel: "stable", cadence: "off", state: "failed", desired: releaseB, installed: releaseA }),
+    false,
+  );
+  assert.equal(
+    applicationPending({ component: "api", channel: "stable", cadence: "off", state: "failed", desired: releaseB, installed: releaseA }),
+    true,
+  );
+  assert.equal(
+    componentPending({
+      component: "api",
+      channel: "stable",
+      cadence: "off",
+      state: "idle",
+      desired: releaseA,
+      installed: releaseA,
+      desired_launcher: releaseB,
+      installed_launcher: releaseA,
+    }),
+    true,
+  );
+  assert.equal(releaseText(null), "No checked candidate");
+  assert.equal(releaseText(releaseA), `v1.0.0 · ${"a".repeat(40)} · 2026-01-01T00:00:00Z`);
+
+  assert.equal(formatBackupBytes(null), "unknown");
+  assert.equal(formatBackupBytes(512), "512 B");
+  assert.equal(formatBackupBytes(2048), "2.0 KiB");
+  assert.equal(formatBackupBytes(5 * 1024 * 1024), "5.0 MiB");
+  assert.equal(formatBackupBytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+  assert.equal(shortChecksum(null), "—");
+  assert.equal(shortChecksum("short"), "short");
+  assert.equal(shortChecksum("0123456789abcdef0123"), "0123456789ab…");
+
+  const nowMs = 1_800_000_000 * 1000;
+  assert.equal(formatAge(null, nowMs), "unknown");
+  assert.equal(formatAge(1_800_000_000 - 30, nowMs), "just now");
+  assert.equal(formatAge(1_800_000_000 - 180, nowMs), "3 minutes ago");
+  assert.equal(formatAge(1_800_000_000 - 7200, nowMs), "2 hours ago");
+  assert.equal(formatAge(1_800_000_000 - 172800, nowMs), "2 days ago");
+  assert.equal(formatUptime(null, nowMs), "unknown");
+  assert.equal(formatUptime(1_800_000_000 - 94418, nowMs), "1d 2h 13m 38s");
 });

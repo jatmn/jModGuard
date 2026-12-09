@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import contractFixtures from "../crates/api/src/web/api_contract_fixtures.json" with { type: "json" };
+import {
+  ACTIVE_UPGRADE_PHASES,
+  COMPONENT_DESCRIPTIONS,
+  UPDATE_CADENCES,
+  UPDATE_CHANNELS,
+  applicationPending,
+  componentPending,
+  formatAge,
+  formatBackupBytes,
+  formatUptime,
+  isActiveUpgradePhase,
+  releaseText,
+  shortChecksum,
+} from "../frontend/administration-model.js";
 import { botActionPhase, saveFailureState } from "../frontend/api-client.js";
 import {
   CASE_ACTIONS,
@@ -135,6 +149,7 @@ void noExtraKeysCheck;
  *   readonly list_controls: typeof contractFixtures.list_controls,
  *   readonly cases: typeof contractFixtures.cases,
  *   readonly config: typeof contractFixtures.config,
+ *   readonly administration: typeof contractFixtures.administration,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -453,6 +468,53 @@ const PLAN_STEP_TYPE_UNION = {
   delete_command_message: true,
   react: true,
   wait: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").UpdateComponentName, true>} */
+const UPDATE_COMPONENT_NAME_UNION = { api: true, bot: true, webui: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").UpdateChannel, true>} */
+const UPDATE_CHANNEL_UNION = { latest: true, stable: true, nightly: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").UpdateCadence, true>} */
+const UPDATE_CADENCE_UNION = { off: true, daily: true, weekly: true, monthly: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").UpgradePhase, true>} */
+const UPGRADE_PHASE_UNION = {
+  preparing: true,
+  stopping_api: true,
+  stopping_bot: true,
+  starting_bot: true,
+  starting_api: true,
+  complete: true,
+  aborted: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").LauncherStatusState, true>} */
+const LAUNCHER_STATUS_STATE_UNION = {
+  unknown: true,
+  blocked: true,
+  required_first: true,
+  optional: true,
+  satisfied: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BackupAuditAction, true>} */
+const BACKUP_AUDIT_ACTION_UNION = {
+  export_created: true,
+  export_downloaded: true,
+  restore_previewed: true,
+  restore_started: true,
+  restore_succeeded: true,
+  restore_failed: true,
+  restore_cancelled: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BackupAuditOutcome, true>} */
+const BACKUP_AUDIT_OUTCOME_UNION = {
+  success: true,
+  failed: true,
+  cancelled: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -993,4 +1055,140 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
     commandSummaryText(sample_plan_command, names, default_settings.prefix),
     /^!welcome <user>: .*gives @Moderators.*Logs Plan executed\.$/,
   );
+});
+
+test("administration updates and backups wire contracts match frontend administration-model and api-types.d.ts", () => {
+  const {
+    now_secs,
+    update_components,
+    update_channels,
+    update_cadences,
+    upgrade_phases,
+    active_upgrade_phases,
+    launcher_states,
+    sample_launcher_statuses,
+    sample_component_update,
+    sample_boot_mismatch,
+    sample_service_upgrade,
+    sample_updates_snapshot,
+    backup_audit_actions,
+    backup_audit_outcomes,
+    sample_backup_artifact,
+    sample_backup_job,
+    sample_backup_audit,
+    sample_backup_preview,
+    sample_backups_overview,
+  } = fixtures.administration;
+
+  assertMatchesUnion(
+    update_components,
+    UPDATE_COMPONENT_NAME_UNION,
+    "UpdateComponentName union must match Rust UPDATE_COMPONENTS",
+  );
+  assertMatchesUnion(
+    Object.keys(COMPONENT_DESCRIPTIONS),
+    UPDATE_COMPONENT_NAME_UNION,
+    "COMPONENT_DESCRIPTIONS must cover every Rust update component",
+  );
+  assertMatchesUnion(
+    update_channels,
+    UPDATE_CHANNEL_UNION,
+    "UpdateChannel union must match Rust UPDATE_CHANNELS",
+  );
+  assertMatchesUnion(
+    UPDATE_CHANNELS,
+    UPDATE_CHANNEL_UNION,
+    "UPDATE_CHANNELS must cover every Rust update channel",
+  );
+  assertMatchesUnion(
+    update_cadences,
+    UPDATE_CADENCE_UNION,
+    "UpdateCadence union must match Rust UPDATE_CADENCES",
+  );
+  assertMatchesUnion(
+    UPDATE_CADENCES,
+    UPDATE_CADENCE_UNION,
+    "UPDATE_CADENCES must cover every Rust update cadence",
+  );
+  assertMatchesUnion(
+    upgrade_phases,
+    UPGRADE_PHASE_UNION,
+    "UpgradePhase union must match Rust UpgradePhase variants",
+  );
+  assertMatchesUnion(
+    Object.keys(ACTIVE_UPGRADE_PHASES),
+    UPGRADE_PHASE_UNION,
+    "ACTIVE_UPGRADE_PHASES must cover every Rust UpgradePhase variant",
+  );
+  assertMatchesUnion(
+    launcher_states,
+    LAUNCHER_STATUS_STATE_UNION,
+    "LauncherStatusState union must match Rust launcher_status states",
+  );
+  assertMatchesUnion(
+    sample_launcher_statuses.map((entry) => entry.state),
+    LAUNCHER_STATUS_STATE_UNION,
+    "sample_launcher_statuses must emit every LauncherStatusState variant",
+  );
+  assertMatchesUnion(
+    backup_audit_actions,
+    BACKUP_AUDIT_ACTION_UNION,
+    "BackupAuditAction union must match Rust BackupAuditAction variants",
+  );
+  assertMatchesUnion(
+    backup_audit_outcomes,
+    BACKUP_AUDIT_OUTCOME_UNION,
+    "BackupAuditOutcome union must match Rust BackupAuditOutcome variants",
+  );
+
+  // Frontend active-phase classification must match Rust UpgradePhase::active(self) on every variant.
+  const rustActivePhases = new Set(active_upgrade_phases);
+  for (const phase of upgrade_phases) {
+    assert.equal(
+      isActiveUpgradePhase(phase),
+      rustActivePhases.has(phase),
+      `isActiveUpgradePhase("${phase}") must match Rust UpgradePhase::active()`,
+    );
+  }
+  assert.equal(isActiveUpgradePhase(sample_service_upgrade.phase), true);
+  assert.equal(sample_service_upgrade.bot.prepared, true);
+  assert.equal(sample_service_upgrade.bot.ready, false);
+
+  // Live Rust ComponentUpdate & BootMismatchRecord wire payloads work directly with administration-model helpers.
+  const nowMs = now_secs * 1000;
+  assert.equal(applicationPending(sample_component_update), true);
+  assert.equal(componentPending(sample_component_update), true);
+  assert.equal(
+    releaseText(sample_component_update.candidate),
+    "v1.4.2 · 1111111111111111111111111111111111111111 · 2026-02-20T00:00:00Z",
+  );
+  assert.equal(formatAge(sample_component_update.checked_at, nowMs), "2 minutes ago");
+  assert.equal(formatUptime(sample_component_update.observed?.started_at, nowMs), "1h 0m 0s");
+  assert.equal(sample_boot_mismatch.component, "api");
+  assert.equal(sample_boot_mismatch.expected.release_id, "v1.4.2");
+
+  // Live Rust backup wire payloads work directly with administration-model helpers.
+  assert.equal(formatBackupBytes(sample_backup_artifact.archive_bytes), "512.0 KiB");
+  assert.equal(shortChecksum(sample_backup_artifact.archive_sha256), "eeeeeeeeeeee…");
+  assert.equal(sample_backup_job.artifact?.id, sample_backup_artifact.id);
+  assert.equal(sample_backup_audit.actor_user_id, "9007199254740993");
+  assert.equal(shortChecksum(sample_backup_audit.archive_checksum), "eeeeeeeeeeee…");
+  assert.equal(sample_backup_preview.confirmation_phrase, "RESTORE EEEEEEEE");
+  assert.equal(formatBackupBytes(sample_backup_preview.evidence.total_bytes), "64.0 KiB");
+  assert.equal(sample_backup_preview.guild_stores[0]?.policy.kind, "dedicated");
+  if (sample_backup_preview.guild_stores[0]?.policy.kind === "dedicated") {
+    assert.equal(sample_backup_preview.guild_stores[0].policy.guild_id, "9007199254740993");
+  }
+
+  // Top-level UpdatesSnapshotWire and BackupsOverviewWire payloads match administration.js expectations.
+  assert.equal(sample_updates_snapshot.components.length, 1);
+  assert.equal(sample_updates_snapshot.compatibility.api?.installable, true);
+  assert.equal("reason" in (sample_updates_snapshot.compatibility.api ?? {}), false);
+  assert.equal(sample_updates_snapshot.compatibility.bot?.installable, false);
+  assert.equal(sample_updates_snapshot.compatibility.bot?.reason, "schema migration required");
+  assert.equal(sample_updates_snapshot.launchers.api?.state, "optional");
+  assert.equal(isActiveUpgradePhase(sample_updates_snapshot.service_upgrade?.phase), true);
+  assert.equal(sample_backups_overview.deployment.configured_stores.length, 2);
+  assert.equal(formatBackupBytes(sample_backups_overview.deployment.size_cap_bytes), "4.00 GiB");
+  assert.equal(sample_backups_overview.audit[0]?.actor_user_id, "9007199254740993");
 });

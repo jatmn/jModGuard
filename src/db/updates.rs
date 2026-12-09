@@ -3,6 +3,10 @@
 use super::*;
 use serde::Deserialize;
 
+pub const UPDATE_COMPONENTS: [&str; 3] = ["api", "bot", "webui"];
+pub const UPDATE_CHANNELS: [&str; 3] = ["latest", "stable", "nightly"];
+pub const UPDATE_CADENCES: [&str; 4] = ["off", "daily", "weekly", "monthly"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LauncherCompatibility {
     pub revision: u32,
@@ -50,7 +54,7 @@ impl ComponentRelease {
     pub fn validate(&self) -> Result<()> {
         validate_component(&self.component)?;
         anyhow::ensure!(
-            matches!(self.channel.as_str(), "latest" | "stable" | "nightly"),
+            UPDATE_CHANNELS.contains(&self.channel.as_str()),
             "invalid channel"
         );
         anyhow::ensure!(
@@ -168,10 +172,7 @@ pub struct ComponentUpdate {
 }
 
 fn validate_component(component: &str) -> Result<()> {
-    anyhow::ensure!(
-        matches!(component, "bot" | "api" | "webui"),
-        "invalid component"
-    );
+    anyhow::ensure!(UPDATE_COMPONENTS.contains(&component), "invalid component");
     Ok(())
 }
 
@@ -897,14 +898,8 @@ pub async fn set_update_policy(
     unattended_allowed: bool,
 ) -> Result<ComponentUpdate> {
     validate_component(component)?;
-    anyhow::ensure!(
-        matches!(channel, "latest" | "stable" | "nightly"),
-        "invalid channel"
-    );
-    anyhow::ensure!(
-        matches!(cadence, "off" | "daily" | "weekly" | "monthly"),
-        "invalid cadence"
-    );
+    anyhow::ensure!(UPDATE_CHANNELS.contains(&channel), "invalid channel");
+    anyhow::ensure!(UPDATE_CADENCES.contains(&cadence), "invalid cadence");
     anyhow::ensure!(
         unattended_allowed || cadence == "off",
         "automatic installation is disabled for this deployment"

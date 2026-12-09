@@ -32,6 +32,7 @@
     "../../frontend/appearance.js",
     "../../frontend/list-controls.js",
     "../../frontend/charts.js",
+    "../../frontend/administration-model.js",
     "../../frontend/administration.js",
     "../../frontend/api-client.js",
     "../../frontend/format-numbers.js",
