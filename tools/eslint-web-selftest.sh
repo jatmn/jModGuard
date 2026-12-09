@@ -190,6 +190,21 @@ then
 fi
 echo "PASS: ESLint keeps a sync status lookup before a deferred callback"
 
+callback_write_status=0
+callback_write_out="$(printf '%s\n' \
+    'function sawInCallback() {' \
+    '  let message;' \
+    '  [new Error("Deletion request AB401CDE")].some(err => { message = String(err.message); return message.includes(401); });' \
+    '}' \
+    'void sawInCallback;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-callback-write.js 2>&1)" || callback_write_status=$?
+if [ "$callback_write_status" -ne 1 ] || ! printf '%s\n' "$callback_write_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject a message search after assignment in the same callback (exit ${callback_write_status})" >&2
+    printf '%s\n' "$callback_write_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects a message search after assignment in the same callback"
+
 if ! printf '%s\n' \
     'function isUnauthenticated(err) {' \
     '  const msg = String(err && err.message);' \
