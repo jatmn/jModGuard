@@ -399,8 +399,68 @@ test("rule-model builds drafts, validates spam rules, and formats plain-language
   assert.equal(isCustomRuleId(custom.rule_id), true);
   assert.equal(isCustomRuleId("custom:short"), false);
   assert.equal(isCustomRuleId("invite"), false);
+  assert.deepEqual(
+    { ...custom, rule_id: "custom:0123456789abcdef" },
+    {
+      rule_id: "custom:0123456789abcdef",
+      name: "Custom rule",
+      description: "",
+      effective: {
+        name: "Custom rule",
+        description: "",
+        enabled: true,
+        dry_run: true,
+        params: { kind: "pattern", pattern: "" },
+        actions: [{ at: 1, action: "delete", duration_minutes: 0, delete_days: 0, reason: "" }],
+        whitelist_roles: [],
+        whitelist_channels: [],
+        whitelist_users: [],
+        skip_moderators: false,
+        include_channels: [],
+        log_automod: true,
+        open_case: true,
+      },
+      guild_override: null,
+      global: null,
+    },
+  );
 
   const media = newMediaRuleDraft();
+  assert.equal(isCustomRuleId(media.rule_id), true);
+  assert.deepEqual(
+    { ...media, rule_id: "custom:0123456789abcdef" },
+    {
+      rule_id: "custom:0123456789abcdef",
+      name: "No links or media",
+      description: "Delete links and media in selected channels.",
+      effective: {
+        name: "No links or media",
+        description: "Delete links and media in selected channels.",
+        enabled: false,
+        dry_run: true,
+        params: {
+          kind: "channel_content",
+          preset: MEDIA_RULE_PRESET,
+          links: true,
+          attachments: true,
+          gifs: true,
+          stickers: true,
+          channel_reply: { ...CHANNEL_REPLY_DEFAULT },
+        },
+        actions: [{ at: 1, action: "delete" }, { at: 1, action: "log" }],
+        whitelist_roles: [],
+        whitelist_channels: [],
+        whitelist_users: [],
+        skip_moderators: true,
+        include_channels: [],
+        log_automod: false,
+        open_case: false,
+      },
+      guild_override: null,
+      global: null,
+    },
+  );
+
   const savedMedia = buildCustomRuleSaveBody(
     {
       ...media.effective,

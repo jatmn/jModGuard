@@ -5,17 +5,11 @@
 import { canonicalValue } from "./rule-model.js";
 
 /**
- * @typedef {{
- *   key: string,
- *   type: "text" | "days" | "number" | "choice",
- *   label: string,
- *   hint?: string,
- *   unit?: string,
- *   min?: number,
- *   max?: number,
- *   options?: readonly string[],
- *   unlisted?: string,
- * }} CommandBehaviorFieldSpec
+ * @typedef {{ key: string, type: "text", label: string, hint?: string }} CommandTextFieldSpec
+ * @typedef {{ key: string, type: "days", label: string, hint?: string }} CommandDaysFieldSpec
+ * @typedef {{ key: string, type: "number", label: string, unit: string, min: number, max: number, hint?: string }} CommandNumberFieldSpec
+ * @typedef {{ key: string, type: "choice", label: string, options: readonly string[], unlisted: string, hint?: string }} CommandChoiceFieldSpec
+ * @typedef {CommandTextFieldSpec | CommandDaysFieldSpec | CommandNumberFieldSpec | CommandChoiceFieldSpec} CommandBehaviorFieldSpec
  * @typedef {{ does: string, fields?: readonly CommandBehaviorFieldSpec[] }} CommandBehaviorSpec
  * @typedef {{
  *   type?: string,
@@ -51,7 +45,7 @@ import { canonicalValue } from "./rule-model.js";
 // What each command behavior does and the settings it takes (#623), keyed by the
 // saved `behavior.kind` (src/types.rs Behavior). `does` starts the live summary;
 // each field edits one of the behavior's own params, so no JSON is needed.
-/** @type {CommandBehaviorFieldSpec} */
+/** @type {CommandTextFieldSpec} */
 export const COMMAND_REASON = {
   key: "default_reason",
   type: "text",
@@ -64,7 +58,7 @@ export const COMMAND_REASON = {
 // a rule or event argument, so `list` is the only default that can run. A saved
 // value outside `options` is still shown and kept: empty shows as Not set, any
 // other value is marked with `unlisted`.
-/** @type {CommandBehaviorFieldSpec} */
+/** @type {CommandChoiceFieldSpec} */
 export const COMMAND_SUBCOMMAND = {
   key: "action",
   type: "choice",
@@ -262,7 +256,7 @@ export function commandDoesParts(data, names) {
   const choice = spec.fields?.[0];
   if (choice?.type === "choice") {
     const value = params[choice.key];
-    const stale = typeof value === "string" && value && !(choice.options || []).includes(value) ? `, which ${choice.unlisted}` : "";
+    const stale = value && !choice.options.includes(String(value)) ? `, which ${choice.unlisted}` : "";
     return [`${spec.does} (default: ${value || "…"}${stale})`];
   }
   return [spec.does];
@@ -307,7 +301,7 @@ export function commandFormError(data) {
   const kind = behavior.kind || "";
   const spec = Object.hasOwn(COMMAND_BEHAVIORS, kind) ? COMMAND_BEHAVIORS[kind] : undefined;
   for (const f of spec?.fields || []) {
-    if (f.type === "number" && f.min !== undefined && f.max !== undefined && !wholeIn(behavior.params?.[f.key], f.min, f.max)) {
+    if (f.type === "number" && !wholeIn(behavior.params?.[f.key], f.min, f.max)) {
       return `${f.label} must be a whole number from ${f.min} to ${f.max}.`;
     }
   }
