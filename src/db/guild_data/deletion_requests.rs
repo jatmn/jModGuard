@@ -665,17 +665,7 @@ impl GuildDataStore {
             subject > 0 && actor > 0 && now_ms > 0,
             DeletionError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        let core = self.core.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                    tx.finish_read()?;
-                    return Err(error);
-                }
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_confirmed_scope_write_tx(scope, move |mut tx, scope| {
                 let existing = load_request(&tx, &scope, &id)?;
                 // An expired row is gone for every reader; a reused ID starts over.
                 let expired = existing
@@ -760,17 +750,7 @@ impl GuildDataStore {
     ) -> Result<Option<DeletionRequest>> {
         self.check_target(&scope.placement)?;
         anyhow::ensure!(actor > 0 && now_ms > 0, DeletionError::Invalid);
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        let core = self.core.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                    tx.finish_read()?;
-                    return Err(error);
-                }
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_confirmed_scope_write_tx(scope, move |mut tx, scope| {
                 let request = visible(load_request(&tx, &scope, &id)?, origin, now_ms)
                     .ok_or(DeletionError::NotFound)?;
                 let guild = scope.guild_id();
@@ -1003,12 +983,7 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<Option<(i64, i64)>> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
                 let row: Option<(i64, i64)> = tx
                     .query_row(
                         "SELECT subject_id,attempts FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND request_id=?3 AND state='queued'",
@@ -1042,12 +1017,7 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<u64> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
                 require_queued(&tx, &scope, &id, subject)?;
                 let pending = snapshot_count(&tx, &scope, subject)?.min(SNAPSHOT_BATCH);
                 if pending == 0 {
@@ -1093,12 +1063,7 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<DirectoryErasure> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
                 require_queued(&tx, &scope, &id, subject)?;
                 let guild = scope.guild_id();
                 let enrollment = scope.enrollment.id.clone();
@@ -1190,17 +1155,7 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<Option<CaseId>> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        let core = self.core.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                    tx.finish_read()?;
-                    return Err(error);
-                }
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_confirmed_scope_write_tx(scope, move |mut tx, scope| {
                 require_queued(&tx, &scope, &id, subject)?;
                 let page = candidate_cases(&tx, &scope, subject, after.as_ref(), CASE_BATCH)?;
                 let next = (page.len() == CASE_BATCH as usize)
@@ -1328,18 +1283,13 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                require_queued(&tx, &scope, &id, subject)?;
-                tx.ensure_mutation_receipt()?;
-                add_counts(&tx, &scope, &id, &counts, now_ms)?;
-                tx.commit()
-            })
-            .await
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
+            require_queued(&tx, &scope, &id, subject)?;
+            tx.ensure_mutation_receipt()?;
+            add_counts(&tx, &scope, &id, &counts, now_ms)?;
+            tx.commit()
+        })
+        .await
     }
 
     /// Finish a request: drop the Discord ID and keep counts until the retention period ends.
@@ -1351,12 +1301,7 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
                 require_queued(&tx, &scope, &id, subject)?;
                 tx.ensure_mutation_receipt()?;
                 tx.execute_rows(
@@ -1386,21 +1331,22 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_matching(
-                    "UPDATE guild_deletion_requests SET state='attention',attention=?4,updated_at_ms=?5
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
+            tx.ensure_mutation_receipt()?;
+            tx.execute_matching(
+                "UPDATE guild_deletion_requests SET state='attention',attention=?4,updated_at_ms=?5
                      WHERE guild_id=?1 AND enrollment_id=?2 AND request_id=?3 AND state='queued'",
-                    params![scope.guild_id(), scope.enrollment.id.as_str(), id.as_str(), code, now_ms],
-                )?;
-                tx.commit()
-            })
-            .await
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    id.as_str(),
+                    code,
+                    now_ms
+                ],
+            )?;
+            tx.commit()
+        })
+        .await
     }
 
     /// Remove expired requests. Returns how many were removed.

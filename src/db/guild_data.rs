@@ -1089,6 +1089,51 @@ impl GuildDataStore {
         Ok(())
     }
 
+    pub(super) async fn with_fenced_scope_write_tx<T, F>(
+        &self,
+        scope: GuildDataScope,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T> + Send + 'static,
+    {
+        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let expected = self.expected.clone();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn.transaction_primary_write()?;
+                tenant_logs::verify_scope(&tx, &expected, &scope, true)?;
+                f(tx, scope)
+            })
+            .await
+    }
+
+    pub(super) async fn with_confirmed_scope_write_tx<T, F>(
+        &self,
+        scope: GuildDataScope,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T> + Send + 'static,
+    {
+        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let expected = self.expected.clone();
+        let core = self.core.clone();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn.transaction_primary_write()?;
+                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
+                    tx.finish_read()?;
+                    return Err(error);
+                }
+                tenant_logs::verify_scope(&tx, &expected, &scope, true)?;
+                f(tx, scope)
+            })
+            .await
+    }
+
     fn check_target(&self, placement: &GuildPlacement) -> Result<()> {
         anyhow::ensure!(
             placement.guild_id() > 0

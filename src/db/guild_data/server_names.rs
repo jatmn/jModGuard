@@ -165,55 +165,50 @@ impl GuildDataStore {
         // Owned names may retain capacity after truncation. The write only needs JSON.
         drop(names);
         anyhow::ensure!(encoded.len() <= NAMES_MAX_BYTES, TenantDataError::Setting);
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                verify_scope(&tx, &expected, &scope, true)?;
-                let existing = read_names_row(&tx, &scope)?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|(stored, stored_setup, observed)| {
-                        *observed > observed_at_ms || (stored == &encoded && stored_setup == &setup)
-                    })
-                {
-                    tx.finish_read()?;
-                    return Ok(false);
-                }
-                tx.ensure_mutation_receipt()?;
-                tx.execute_rows(
-                    "INSERT INTO guild_server_names(guild_id,enrollment_id,names,observed_at_ms)
+        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
+            let existing = read_names_row(&tx, &scope)?;
+            if existing
+                .as_ref()
+                .is_some_and(|(stored, stored_setup, observed)| {
+                    *observed > observed_at_ms || (stored == &encoded && stored_setup == &setup)
+                })
+            {
+                tx.finish_read()?;
+                return Ok(false);
+            }
+            tx.ensure_mutation_receipt()?;
+            tx.execute_rows(
+                "INSERT INTO guild_server_names(guild_id,enrollment_id,names,observed_at_ms)
                      VALUES(?1,?2,?3,?4)
                      ON CONFLICT(guild_id) DO UPDATE SET names=excluded.names,
                        observed_at_ms=excluded.observed_at_ms
                      WHERE guild_server_names.enrollment_id=excluded.enrollment_id
                        AND guild_server_names.observed_at_ms<=excluded.observed_at_ms",
+                params![
+                    scope.guild_id(),
+                    scope.enrollment.id.as_str(),
+                    encoded,
+                    observed_at_ms,
+                ],
+                1,
+            )?;
+            if let Some(setup) = setup {
+                tx.execute_rows(
+                    "UPDATE guild_server_names SET onboarding_trap=?3
+                         WHERE guild_id=?1 AND enrollment_id=?2 AND observed_at_ms=?4",
                     params![
                         scope.guild_id(),
                         scope.enrollment.id.as_str(),
-                        encoded,
-                        observed_at_ms,
+                        setup,
+                        observed_at_ms
                     ],
                     1,
                 )?;
-                if let Some(setup) = setup {
-                    tx.execute_rows(
-                        "UPDATE guild_server_names SET onboarding_trap=?3
-                         WHERE guild_id=?1 AND enrollment_id=?2 AND observed_at_ms=?4",
-                        params![
-                            scope.guild_id(),
-                            scope.enrollment.id.as_str(),
-                            setup,
-                            observed_at_ms
-                        ],
-                        1,
-                    )?;
-                }
-                tx.commit()?;
-                Ok(true)
-            })
-            .await
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
     }
 
     /// This membership's latest role and channel names; empty before the bot
