@@ -62,6 +62,31 @@ import {
   sniffImageType,
 } from "../frontend/case-format.js";
 import {
+  commandFormError,
+  commandSummaryText,
+  deleteDaysLabel,
+  planStepFor,
+  summarizeCommandBehavior,
+} from "../frontend/command-model.js";
+import { previewInline, previewMarkdown } from "../frontend/markdown-preview.js";
+import {
+  CHANNEL_REPLY_DEFAULT,
+  MEDIA_RULE_PRESET,
+  buildCustomRuleSaveBody,
+  canonicalEqual,
+  canonicalRuleExemptions,
+  describeRuleActions,
+  formatRuleSummaryFor,
+  isCustomRuleId,
+  newCustomRuleDraft,
+  newMediaRuleDraft,
+  setSpamRuleMode,
+  spamConfigured,
+  spamRuleBan,
+  summarizeRuleActions,
+  summarizeRuleExemptions,
+} from "../frontend/rule-model.js";
+import {
   cpuPercent,
   cpuScale,
   formatBytes,
@@ -367,4 +392,216 @@ test("case-format classifies cases, sniffs evidence signatures, and formats bans
   });
   assert.equal(banPersonText(banPerson("123", "alice", "Alice", {})), "Alice (@alice)");
   assert.equal(banPersonText(banPerson("123", null, null, {})), "user 123");
+});
+
+test("rule-model builds drafts, validates spam rules, and formats plain-language summaries", () => {
+  const custom = newCustomRuleDraft();
+  assert.equal(isCustomRuleId(custom.rule_id), true);
+  assert.equal(isCustomRuleId("custom:short"), false);
+  assert.equal(isCustomRuleId("invite"), false);
+  assert.deepEqual(
+    { ...custom, rule_id: "custom:0123456789abcdef" },
+    {
+      rule_id: "custom:0123456789abcdef",
+      name: "Custom rule",
+      description: "",
+      effective: {
+        name: "Custom rule",
+        description: "",
+        enabled: true,
+        dry_run: true,
+        params: { kind: "pattern", pattern: "" },
+        actions: [{ at: 1, action: "delete", duration_minutes: 0, delete_days: 0, reason: "" }],
+        whitelist_roles: [],
+        whitelist_channels: [],
+        whitelist_users: [],
+        skip_moderators: false,
+        include_channels: [],
+        log_automod: true,
+        open_case: true,
+      },
+      guild_override: null,
+      global: null,
+    },
+  );
+
+  const media = newMediaRuleDraft();
+  assert.equal(isCustomRuleId(media.rule_id), true);
+  assert.deepEqual(
+    { ...media, rule_id: "custom:0123456789abcdef" },
+    {
+      rule_id: "custom:0123456789abcdef",
+      name: "No links or media",
+      description: "Delete links and media in selected channels.",
+      effective: {
+        name: "No links or media",
+        description: "Delete links and media in selected channels.",
+        enabled: false,
+        dry_run: true,
+        params: {
+          kind: "channel_content",
+          preset: MEDIA_RULE_PRESET,
+          links: true,
+          attachments: true,
+          gifs: true,
+          stickers: true,
+          channel_reply: { ...CHANNEL_REPLY_DEFAULT },
+        },
+        actions: [{ at: 1, action: "delete" }, { at: 1, action: "log" }],
+        whitelist_roles: [],
+        whitelist_channels: [],
+        whitelist_users: [],
+        skip_moderators: true,
+        include_channels: [],
+        log_automod: false,
+        open_case: false,
+      },
+      guild_override: null,
+      global: null,
+    },
+  );
+
+  const savedMedia = buildCustomRuleSaveBody(
+    {
+      ...media.effective,
+      enabled: true,
+      include_channels: [],
+      actions: [{ at: 1, action: "channel_reply" }],
+      params: { kind: "channel_content", preset: MEDIA_RULE_PRESET },
+    },
+    true,
+  );
+  assert.equal(savedMedia.dry_run, true);
+  assert.equal(savedMedia.enabled, false);
+  assert.deepEqual(savedMedia.params?.channel_reply, CHANNEL_REPLY_DEFAULT);
+
+  assert.equal(canonicalEqual({ b: 2, a: [1, 2] }, { a: [1, 2], b: 2 }), true);
+  assert.deepEqual(
+    canonicalRuleExemptions({
+      whitelist_roles: ["2", "1", "2"],
+      whitelist_channels: [],
+      whitelist_users: [],
+      include_channels: ["9"],
+      skip_moderators: true,
+    }),
+    {
+      whitelist_roles: ["1", "2"],
+      whitelist_channels: [],
+      whitelist_users: [],
+      include_channels: ["9"],
+      skip_moderators: true,
+    },
+  );
+
+  /** @type {import("../frontend/rule-model.js").RuleConfig} */
+  const spamRuleObj = { actions: [{ at: 1, action: "ban", purge_last_hour: true }] };
+  setSpamRuleMode(
+    spamRuleObj,
+    "attachment_flood",
+    true,
+    (k) => (k === "min_channels" ? 3 : k === "min_attachments" ? 2 : 60),
+    spamRuleBan(spamRuleObj),
+  );
+  assert.equal(spamConfigured("attachment_flood", spamRuleObj), true);
+  assert.equal(
+    describeRuleActions({
+      actions: [
+        { at: 1, action: "warn" },
+        { at: 3, action: "timeout", duration_minutes: 10 },
+      ],
+    }),
+    "Strike 1: Warn · Strike 3: Timeout 10 min",
+  );
+  assert.match(
+    formatRuleSummaryFor({
+      rule_id: "mention_spam",
+      effective: { enabled: true, dry_run: true, params: { max_mentions_in_window: 5, window_secs: 10 }, actions: [{ at: 1, action: "warn" }] },
+    }),
+    /More than 5.*10 seconds.*Warn.*Dry-run/i,
+  );
+  assert.equal(summarizeRuleActions(spamRuleObj), "Strike 1: delete (spam match); Strike 1: ban (purge 1h, spam match)");
+  assert.equal(summarizeRuleExemptions({ whitelist_roles: ["1"], skip_moderators: true }), "roles: 1; skip moderators");
+});
+
+test("command-model validates forms, projects plan steps, and formats command summaries", () => {
+  assert.equal(deleteDaysLabel(0), "Keep messages");
+  assert.equal(deleteDaysLabel(1), "Delete 1 day");
+  assert.equal(deleteDaysLabel(3), "Delete 3 days");
+
+  assert.equal(
+    summarizeCommandBehavior({
+      behavior: { kind: "plan", params: { steps: [{ type: "reply", template: "hi" }, { type: "wait", secs: 5 }] } },
+    }),
+    "plan (2): reply(template=hi); wait(secs=5)",
+  );
+
+  assert.deepEqual(planStepFor("timeout", { minutes: 0 }), { type: "timeout", minutes: 60 });
+  assert.deepEqual(planStepFor("timeout", { minutes: 15 }), { type: "timeout", minutes: 15 });
+  assert.deepEqual(planStepFor("log", { template: "ok" }), { type: "log", event: "plan_executed", template: "ok" });
+
+  assert.equal(
+    commandSummaryText(
+      {
+        name: "ban",
+        usage: "!ban <user> [reason]",
+        response: "Banned {target}",
+        permission: "mod",
+        enabled: true,
+        cooldown_secs: 5,
+        log_event: "member_ban",
+        roles: [],
+        grant_roles: ["10"],
+        channels: [],
+        behavior: { kind: "ban", params: { delete_days: 1 } },
+      },
+      { roles: [] },
+      "!",
+    ),
+    "!ban <user> [reason]: bans the target, deletes 1 day of messages and replies “Banned {target}”. Mods and up or 1 allowed role, 5s cooldown. Logs Member ban.",
+  );
+
+  assert.equal(
+    commandFormError({
+      cooldown_secs: -1,
+      roles: [],
+      grant_roles: [],
+      channels: [],
+    }),
+    "Cooldown must be a whole number of seconds.",
+  );
+  assert.equal(
+    commandFormError({
+      cooldown_secs: 0,
+      roles: [],
+      grant_roles: [],
+      channels: [],
+      behavior: { kind: "plan", params: { steps: [{ type: "add_role", role_id: "" }] } },
+    }),
+    "Step 1: choose a role.",
+  );
+  assert.equal(
+    commandFormError({
+      cooldown_secs: 0,
+      roles: [],
+      grant_roles: [],
+      channels: [],
+      behavior: { kind: "ban", params: { delete_days: 1 } },
+    }),
+    null,
+  );
+});
+
+test("markdown-preview renders headings, fences, links, spoilers, and keeps unsafe links literal", () => {
+  /** @type {import("../frontend/markdown-preview.js").ElementFactory} */
+  const h = (tag, props, ...children) => ({ tag, props: props ?? null, children });
+  const inline = previewInline("**bold** `code` [ok](https://example.test) [bad](javascript:alert(1)) ||secret||", h);
+  assert.deepEqual(
+    inline.map((node) => (typeof node === "string" ? node : /** @type {{ tag: string }} */ (node).tag)),
+    ["strong", " ", "code", " ", "a", " [bad](javascript:alert(1)) ", "details"],
+  );
+  const blocks = previewMarkdown("# Heading\n> quote\n```js\nconst x = 1;\n```\n1. first\n2. second", h);
+  assert.deepEqual(
+    blocks.map((node) => /** @type {{ tag: string }} */ (node).tag),
+    ["h1", "blockquote", "pre", "ol"],
+  );
 });

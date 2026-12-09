@@ -86,6 +86,49 @@ import {
   sniffImageType,
 } from "./case-format.js";
 import {
+  CHANNEL_REPLY_DEFAULT,
+  CUSTOM_RULE_ACTIONS,
+  MEDIA_RULE_PRESET,
+  ONBOARDING_TRAP_GUIDE,
+  ONBOARDING_TRAP_RULE,
+  RULE_ACTION_LABELS,
+  RULE_TRIGGERS,
+  buildCustomRuleSaveBody,
+  canonicalEqual,
+  canonicalIdList,
+  canonicalRuleExemptions,
+  canonicalValue,
+  formatRuleSummaryFor,
+  isCustomRuleId,
+  newCustomRuleDraft,
+  newMediaRuleDraft,
+  ruleOutcomeFor,
+  ruleStepPhrase,
+  ruleSummaryText,
+  setSpamRuleMode,
+  spamConfigured,
+  spamRule,
+  spamRuleBan,
+  summarizeRuleActions,
+  summarizeRuleExemptions,
+} from "./rule-model.js";
+import {
+  COMMAND_BEHAVIORS,
+  COMMAND_PERMISSIONS,
+  PLAN_STEP_LABELS,
+  REACT_EMOJI,
+  STEP_TIMEOUT_MAX,
+  commandFormError,
+  commandSummaryText,
+  deleteDaysLabel,
+  logEventLabel,
+  numberValue,
+  planStepFor,
+  roleShown,
+  summarizeCommandBehavior,
+} from "./command-model.js";
+import { previewMarkdown } from "./markdown-preview.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -5861,150 +5904,6 @@ function tabAnalytics() {
   );
 }
 
-function isCustomRuleId(id) {
-  const rest = String(id || "").slice("custom:".length);
-  return id?.startsWith("custom:") && rest.length >= 8 && rest.length <= 32 && /^[0-9a-f]+$/.test(rest);
-}
-
-function newCustomRuleDraft() {
-  const hex = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  return {
-    rule_id: `custom:${hex}`,
-    name: "Custom rule",
-    description: "",
-    effective: {
-      name: "Custom rule",
-      description: "",
-      enabled: true,
-      dry_run: true,
-      params: { kind: "pattern", pattern: "" },
-      actions: [{ at: 1, action: "delete", duration_minutes: 0, delete_days: 0, reason: "" }],
-      whitelist_roles: [],
-      whitelist_channels: [],
-      whitelist_users: [],
-      skip_moderators: false,
-      include_channels: [],
-      log_automod: true,
-      open_case: true,
-    },
-    guild_override: null,
-    global: null,
-  };
-}
-
-const ONBOARDING_TRAP_RULE = "onboarding_bot_trap";
-const ONBOARDING_TRAP_GUIDE = "https://github.com/jatmn/jModGuard/blob/main/docs/ONBOARDING-BOT-TRAP.md";
-
-const MEDIA_RULE_PRESET = "no_links_or_media";
-const CHANNEL_REPLY_DEFAULT = {
-  template: "{user} No links or media are allowed in {channel}.",
-  delete_after_seconds: 10,
-};
-const CUSTOM_RULE_ACTIONS = ["delete", "log", "channel_reply", "warn", "timeout", "kick", "ban"];
-
-function newMediaRuleDraft() {
-  const draft = newCustomRuleDraft();
-  const name = "No links or media";
-  const description = "Delete links and media in selected channels.";
-  return {
-    ...draft,
-    name,
-    description,
-    effective: {
-      ...draft.effective,
-      name,
-      description,
-      enabled: false,
-      skip_moderators: true,
-      log_automod: false,
-      open_case: false,
-      params: {
-        kind: "channel_content",
-        preset: MEDIA_RULE_PRESET,
-        links: true,
-        attachments: true,
-        gifs: true,
-        stickers: true,
-        channel_reply: { ...CHANNEL_REPLY_DEFAULT },
-      },
-      actions: [{ at: 1, action: "delete" }, { at: 1, action: "log" }],
-    },
-  };
-}
-
-function canonicalIdList(list) {
-  return [...new Set((Array.isArray(list) ? list : []).map(String))].sort();
-}
-
-function canonicalValue(value) {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalValue(value[key])]));
-  }
-  return value ?? null;
-}
-
-function canonicalEqual(first, second) {
-  return JSON.stringify(canonicalValue(first)) === JSON.stringify(canonicalValue(second));
-}
-
-function canonicalRuleExemptions(rule) {
-  return {
-    whitelist_roles: canonicalIdList(rule?.whitelist_roles),
-    whitelist_channels: canonicalIdList(rule?.whitelist_channels),
-    whitelist_users: canonicalIdList(rule?.whitelist_users),
-    include_channels: canonicalIdList(rule?.include_channels),
-    skip_moderators: Boolean(rule?.skip_moderators),
-  };
-}
-
-function formatRuleSummaryFor(record) {
-  const rule = record.effective || {};
-  const trigger = RULE_TRIGGERS[record.rule_id];
-  if (trigger) {
-    const shown = {};
-    for (const f of trigger.fields || []) shown[f.key] = String(rule.params?.[f.key] ?? f.fallback);
-    if (record.rule_id === "invite") {
-      const codes = Array.isArray(rule.params?.allowlist_codes)
-        ? rule.params.allowlist_codes.filter((code) => typeof code === "string")
-        : [];
-      shown.allowlist_codes = codes.join(", ");
-    }
-    const outcome = ruleOutcomeFor(record.rule_id, rule, spamRuleBan(rule));
-    return ruleSummaryText(trigger.phrase(shown), outcome, rule.enabled, rule.dry_run);
-  }
-  return record.description || "Custom automod rule.";
-}
-
-function summarizeRuleActions(rule) {
-  const list = rule?.actions ?? [];
-  if (!list.length) return "None";
-  return list.map((a) => {
-    const details = [];
-    if (a.action === "timeout" && a.duration_minutes) details.push(`${a.duration_minutes}m`);
-    if (a.action === "ban" && a.purge_last_hour) details.push("purge 1h");
-    if (a.action === "ban" && a.delete_days) details.push(`delete ${a.delete_days}d`);
-    if (a.reason) details.push(a.reason);
-    const suffix = details.length ? ` (${details.join(", ")})` : "";
-    return `Strike ${a.at ?? 1}: ${a.action}${suffix}`;
-  }).join("; ");
-}
-
-function summarizeRuleExemptions(rule) {
-  if (!rule) return "None";
-  const parts = [];
-  const roles = canonicalIdList(rule.whitelist_roles);
-  const channels = canonicalIdList(rule.whitelist_channels);
-  const users = canonicalIdList(rule.whitelist_users);
-  const include = canonicalIdList(rule.include_channels);
-  if (roles.length) parts.push(`roles: ${roles.join(", ")}`);
-  if (channels.length) parts.push(`channels: ${channels.join(", ")}`);
-  if (users.length) parts.push(`users: ${users.join(", ")}`);
-  if (include.length) parts.push(`only channels: ${include.join(", ")}`);
-  if (rule.skip_moderators) parts.push("skip moderators");
-  return parts.length ? parts.join("; ") : "None";
-}
-
 function RuleWorkbenchInspector({ record }) {
   const [pane, setPane] = useState("preview");
   if (!record) return null;
@@ -6379,228 +6278,9 @@ function ruleCard(r, options = {}) {
   );
 }
 
-function spamRule(id) {
-  return id === "attachment_flood" || id === "repeat_text";
-}
-
-function spamConfigured(id, rule) {
-  const p = rule.params || {};
-  if (id === "attachment_flood") {
-    const test =
-      (p.mode === "exact_image_test" || (p.mode === "exact_image" && rule.dry_run === true)) &&
-      (rule.actions || []).every((a) => a.action === "log") &&
-      rule.dry_run === true;
-    const enforce =
-      p.mode === "exact_image" &&
-      rule.dry_run === false &&
-      (rule.actions || []).some((a) => a.action === "delete") &&
-      (rule.actions || []).some((a) => a.action === "ban") &&
-      (rule.actions || []).every((a) => ["delete", "ban", "log"].includes(a.action));
-    return (test || enforce) && spamThresholds(p, id);
-  }
-  if (id === "repeat_text") {
-    const test =
-      p.mode === "exact_text" &&
-      rule.dry_run === true &&
-      (rule.actions || []).every((a) => a.action === "log");
-    const enforce =
-      p.mode === "exact_text" &&
-      rule.dry_run === false &&
-      (rule.actions || []).some((a) => a.action === "delete") &&
-      (rule.actions || []).some((a) => a.action === "ban") &&
-      (rule.actions || []).every((a) => ["delete", "ban", "log"].includes(a.action));
-    return (test || enforce) && spamThresholds(p, id);
-  }
-  return false;
-}
-
-function spamThresholds(p, id) {
-  const keys =
-    id === "repeat_text"
-      ? ["mode", "window_secs", "min_channels", "min_length"]
-      : ["mode", "window_secs", "min_channels", "min_attachments"];
-  if (!Object.keys(p).every((k) => keys.includes(k))) return false;
-  const ranges =
-    id === "repeat_text"
-      ? [
-          [p.window_secs, 1, 600],
-          [p.min_channels, 2, 10],
-          [p.min_length, 1, 2000],
-        ]
-      : [
-          [p.window_secs, 1, 600],
-          [p.min_channels, 2, 10],
-          [p.min_attachments, 1, 10],
-        ];
-  return ranges.every(([n, min, max]) => Number.isInteger(n) && n >= min && n <= max);
-}
-
-function buildCustomRuleSaveBody(rule, creating) {
-  const body = JSON.parse(JSON.stringify(rule));
-  if (creating) body.dry_run = true;
-  if (body.params?.preset === MEDIA_RULE_PRESET && !body.include_channels.length) body.enabled = false;
-  if (body.actions.some((action) => action.action === "channel_reply")) {
-    body.params.channel_reply ||= { ...CHANNEL_REPLY_DEFAULT };
-  }
-  return body;
-}
-
 // #621: every automod rule editor has the same layout: a live plain-language
 // summary, then Trigger, Actions, Exceptions and Scope sections, with rarely
 // used options under Advanced. Only the Trigger section differs between rules.
-
-// Built-in rule triggers. Each input keeps a full label for screen readers; the
-// visible words around it read as one short sentence. Phrases follow the bot's
-// checks in crates/bot/src/automod.rs (mention and message counts must exceed
-// the maximum; new-member links count up to the grace period).
-const RULE_TRIGGERS = {
-  mention_spam: {
-    fields: [
-      { key: "max_mentions_in_window", label: "Maximum mentions in window", fallback: 5, before: "More than", after: "mentions in" },
-      { key: "window_secs", label: "Window (seconds)", fallback: 10, after: "seconds" },
-    ],
-    hint: "Counts @everyone, @here and role mentions.",
-    phrase: (v) =>
-      `When someone sends more than ${v.max_mentions_in_window} @everyone, @here or role mentions within ${v.window_secs} seconds`,
-  },
-  velocity: {
-    fields: [
-      { key: "max_messages", label: "Maximum messages in window", fallback: 8, max: 1023, before: "More than", after: "messages in" },
-      { key: "window_secs", label: "Window (seconds)", fallback: 10, after: "seconds" },
-    ],
-    phrase: (v) => `When someone sends more than ${v.max_messages} messages within ${v.window_secs} seconds`,
-  },
-  new_member_url: {
-    fields: [
-      { key: "grace_secs", label: "Seconds after joining", fallback: 120, before: "A link or invite within", after: "seconds of joining" },
-    ],
-    phrase: (v) => `When a member posts a link or invite within ${v.grace_secs} seconds of joining`,
-  },
-  account_age: {
-    fields: [
-      { key: "min_age_days", label: "Minimum account age (days)", fallback: 3, before: "A message from an account younger than", after: "days" },
-    ],
-    hint: "Uses the Discord account's age, not time in this server.",
-    phrase: (v) => `When an account younger than ${v.min_age_days} days posts a message`,
-  },
-  attachment_flood: {
-    fields: [
-      { key: "min_attachments", label: "Common distinct images per message", fallback: 2, min: 1, max: 10, before: "The same", after: "images in" },
-      { key: "min_channels", label: "Distinct channels", fallback: 3, min: 2, max: 10, after: "channels within" },
-      { key: "window_secs", label: "Window (seconds)", fallback: 60, after: "seconds" },
-    ],
-    hint: "These thresholds apply to identical image files. The rule also matches the same filename, size and media type in two channels up to 10 seconds apart, within the rule window.",
-    phrase: (v) =>
-      `When someone posts the same ${v.min_attachments} or more images in ${v.min_channels} or more channels within ${v.window_secs} seconds`,
-  },
-  repeat_text: {
-    fields: [
-      { key: "min_length", label: "Minimum length (characters)", fallback: 20, min: 1, max: 2000, before: "The same text of at least", after: "characters in" },
-      { key: "min_channels", label: "Distinct channels", fallback: 3, min: 2, max: 10, after: "channels within" },
-      { key: "window_secs", label: "Window (seconds)", fallback: 60, after: "seconds" },
-    ],
-    hint: "Exact match. Spaces at the ends are ignored; upper and lower case differ.",
-    phrase: (v) =>
-      `When someone posts the same text (at least ${v.min_length} characters) in ${v.min_channels} or more channels within ${v.window_secs} seconds`,
-  },
-  invite: {
-    phrase: (v) =>
-      String(v.allowlist_codes || "").trim()
-        ? "When someone posts a Discord invite that isn't on the allowed list"
-        : "When someone posts a Discord invite",
-  },
-  badword: {
-    text: "A message matches your Badwords list.",
-    hint: "Manage words and advanced regex on the Badwords page.",
-    phrase: () => "When a message matches your Badwords list",
-  },
-  known_spam: {
-    text: "A message matches a saved Known spam message or URL pattern.",
-    hint: "Manage samples and URLs on the Known spam page.",
-    phrase: () => "When a message matches Known spam",
-  },
-};
-
-const RULE_ACTION_LABELS = {
-  log: "Log only",
-  channel_reply: "Reply in channel",
-  delete: "Delete message",
-  warn: "Warn",
-  timeout: "Timeout",
-  kick: "Kick",
-  ban: "Ban",
-};
-
-function banMessagesLabel(step) {
-  return step.purge_last_hour ? "Delete last hour" : step.delete_days ? `Delete ${step.delete_days} day(s)` : "Keep messages";
-}
-
-// One escalation step in the words the summary uses, e.g. "Ban (keep messages)".
-function ruleStepPhrase(step) {
-  if (step.action === "timeout") return `Timeout ${Math.max(1, Number(step.duration_minutes) || 0)} min`;
-  if (step.action === "ban") return `Ban (${banMessagesLabel(step).toLowerCase()})`;
-  if (step.action === "delete") return "Delete the message";
-  return RULE_ACTION_LABELS[step.action] || ruleActionName(step);
-}
-
-// What the bot does on a match: one step reads as itself, several as a strike list.
-function ruleOutcome(rule) {
-  const steps = describeRuleActions(rule, ruleStepPhrase);
-  if (steps === "No actions set") return "no action";
-  return steps.startsWith("Strike 1: ") && !steps.includes(" · ") ? steps.slice("Strike 1: ".length) : steps;
-}
-
-// Exact image spam and Repeated text store test and enforce as different shapes:
-// test logs only, enforce deletes then bans. Thresholds come from `number(key)`.
-function setSpamRuleMode(rule, ruleId, punish, number, ban) {
-  const textRule = ruleId === "repeat_text";
-  rule.params = textRule
-    ? {
-        mode: "exact_text",
-        min_channels: number("min_channels"),
-        window_secs: number("window_secs"),
-        min_length: number("min_length"),
-      }
-    : {
-        mode: punish ? "exact_image" : "exact_image_test",
-        min_channels: number("min_channels"),
-        min_attachments: number("min_attachments"),
-        window_secs: number("window_secs"),
-      };
-  rule.dry_run = !punish;
-  rule.actions = punish
-    ? [
-        { at: 1, action: "delete", reason: "spam match", duration_minutes: 0, delete_days: 0 },
-        { at: 1, action: "ban", reason: "spam match", duration_minutes: 0, delete_days: ban.delete_days || 0, purge_last_hour: ban.purge_last_hour === true },
-      ]
-    : [
-        {
-          at: 1,
-          action: "log",
-          reason: textRule ? "Repeated text test" : "Exact image spam test",
-          duration_minutes: 0,
-          delete_days: ban.delete_days || 0,
-          purge_last_hour: ban.purge_last_hour === true,
-        },
-      ];
-}
-
-// The ban step a spam rule keeps across test and enforce modes.
-function spamRuleBan(rule) {
-  return (rule.actions || []).find((action) => action.action === "ban") || (rule.actions || [])[0] || { purge_last_hour: true };
-}
-
-// The "then" half of a rule summary, in the bot's terms.
-function ruleOutcomeFor(ruleId, rule, spamBan) {
-  if (ruleId === "known_spam") return "Ban and delete the last hour of messages";
-  if (spamRule(ruleId)) return `Delete the messages and ban (${banMessagesLabel(spamBan).toLowerCase()})`;
-  return ruleOutcome(rule);
-}
-
-function ruleSummaryText(trigger, outcome, enabled, dryRun) {
-  const state = !enabled ? " Off: the rule is ignored." : dryRun ? " Dry-run: only logs." : "";
-  return `${trigger}: ${outcome}.${state}`;
-}
 
 function RuleSummary({ text }) {
   return h("p", { className: "rule-summary", role: "status", "aria-live": "polite" }, text);
@@ -7793,32 +7473,6 @@ function RuleEditor({ record: r }) {
   );
 }
 
-// A rule's escalation steps in plain words (#620), e.g. "Strike 1: Warn · Strike 3: Timeout 10 min".
-// Lists only the steps the bot can run: at each strike it picks the last step with the highest
-// strike count reached (RuleDef::action_for_strike), and a timeout lasts at least one minute.
-function ruleActionName(step) {
-  if (step.action === "timeout") return `Timeout ${Math.max(1, Number(step.duration_minutes) || 0)} min`;
-  if (step.action === "ban")
-    return step.purge_last_hour
-      ? "Ban and delete the last hour of messages"
-      : step.delete_days
-        ? `Ban and delete ${step.delete_days} day(s) of messages`
-        : "Ban";
-  const action = String(step.action || "unknown");
-  return action[0].toUpperCase() + action.slice(1);
-}
-function describeRuleActions(rule, name = ruleActionName) {
-  const actions = rule.actions ?? [];
-  const at = (step) => step.at ?? 0;
-  const forStrike = (strike) =>
-    actions.reduce((best, step) => (at(step) <= strike && (!best || at(step) >= at(best)) ? step : best), null);
-  // Strikes start at 1, so a step at 0 first runs on strike 1.
-  const strikes = [...new Set(actions.map((step) => Math.max(1, at(step))))].sort((a, b) => a - b);
-  return strikes.length
-    ? strikes.map((strike) => `Strike ${strike}: ${name(forStrike(strike))}`).join(" · ")
-    : "No actions set";
-}
-
 // List pages (#622): Badwords, Known spam and Known-bad images share one layout:
 // the rule's status, the add form, the list, then an optional tester or preview.
 // Each page supplies only its add form, table columns and extras.
@@ -8272,29 +7926,6 @@ function CommandEnabledCell({ record, canManage }) {
   );
 }
 
-function summarizePlanStep(step) {
-  if (!step || typeof step !== "object") return "step";
-  const type = String(step.type || "step");
-  const details = Object.entries(canonicalValue(step))
-    .filter(([k, v]) => k !== "type" && v != null && v !== "")
-    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
-  return details.length ? `${type}(${details.join(", ")})` : type;
-}
-
-function summarizeCommandBehavior(def) {
-  const behavior = def?.behavior;
-  if (!behavior || typeof behavior !== "object") return "Default";
-  const kind = String(behavior.kind || "custom");
-  const params = behavior.params && typeof behavior.params === "object" ? behavior.params : {};
-  if (kind === "plan") {
-    const steps = Array.isArray(params.steps) ? params.steps : [];
-    if (!steps.length) return "plan (0 steps)";
-    return `plan (${steps.length}): ${steps.map(summarizePlanStep).join("; ")}`;
-  }
-  const entries = Object.entries(canonicalValue(params)).filter(([, v]) => v != null && v !== "");
-  return entries.length ? `${kind} (${entries.map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ")})` : kind;
-}
-
 function CommandWorkbenchInspector({ record, prefix, canManage }) {
   if (!record) return null;
   const eff = record.effective || {};
@@ -8546,89 +8177,6 @@ function tabCommands() {
   );
 }
 
-// What each command behavior does and the settings it takes (#623), keyed by the
-// saved `behavior.kind` (src/types.rs Behavior). `does` starts the live summary;
-// each field edits one of the behavior's own params, so no JSON is needed.
-const COMMAND_REASON = { key: "default_reason", type: "text", label: "Default reason", hint: "Used when the moderator gives none." };
-// The saved action runs only when the command gets no arguments at all (run_rule,
-// run_template and run_logchannel in crates/bot), and every other subcommand needs
-// a rule or event argument, so `list` is the only default that can run. A saved
-// value outside `options` is still shown and kept: empty shows as Not set, any
-// other value is marked with `unlisted`.
-const COMMAND_SUBCOMMAND = {
-  key: "action",
-  type: "choice",
-  label: "Default subcommand",
-  hint: "Runs when the command is used with no arguments. Other subcommands must be typed.",
-  options: ["list"],
-  unlisted: "fails without arguments",
-};
-const COMMAND_BEHAVIORS = {
-  ban: { does: "bans the target", fields: [COMMAND_REASON, { key: "delete_days", type: "days", label: "Delete messages" }] },
-  softban: { does: "bans the target, deletes their last day of messages, then unbans", fields: [COMMAND_REASON] },
-  unban: { does: "unbans the target", fields: [COMMAND_REASON] },
-  kick: { does: "kicks the target", fields: [COMMAND_REASON] },
-  warn: { does: "warns the target", fields: [COMMAND_REASON] },
-  timeout: {
-    does: "times out the target",
-    fields: [{ key: "default_minutes", type: "number", label: "Default length", unit: "min", min: 0, max: 40320, hint: "Used when no minutes are given. 0 removes a timeout." }],
-  },
-  purge: { does: "deletes recent messages", fields: [{ key: "default_count", type: "number", label: "Default count", unit: "messages", min: 1, max: 100 }] },
-  slowmode: { does: "sets this channel's slowmode", fields: [{ key: "default_seconds", type: "number", label: "Default slowmode", unit: "s", min: 0, max: 21600 }] },
-  rule: { does: "manages Automod rules", fields: [COMMAND_SUBCOMMAND] },
-  template: { does: "manages log templates", fields: [COMMAND_SUBCOMMAND] },
-  logchannel: { does: "manages log channels", fields: [COMMAND_SUBCOMMAND] },
-  warns: { does: "lists the target's warnings" },
-  warn_clear: { does: "clears the target's warnings" },
-  user_info: { does: "shows a member's profile, warnings and recent cases" },
-  banlist: { does: "lists recent bans" },
-  voice: { does: "reports which voice channel a user is in" },
-  say: { does: "posts a message as the bot" },
-  setname: { does: "sets the bot's nickname" },
-  set_prefix: { does: "changes the command prefix" },
-  help: { does: "lists commands" },
-  about: { does: "shows bot info" },
-  stats: { does: "shows server counts, release state and container use" },
-  testregex: { does: "tests a regex against a sample" },
-};
-
-const COMMAND_PERMISSIONS = { everyone: "Everyone", mod: "Mods and up", admin: "Admins and up", owner: "Bot owner only" };
-
-// Action plan steps (PlanStep): the label in the step picker and the summary phrase.
-const PLAN_STEP_LABELS = {
-  reply: "Reply",
-  dm: "Send DM",
-  log: "Log",
-  add_role: "Add role",
-  remove_role: "Remove role",
-  timeout: "Timeout",
-  kick: "Kick",
-  ban: "Ban",
-  delete_command_message: "Delete command message",
-  react: "React",
-  wait: "Wait",
-};
-const STEP_TIMEOUT_MAX = 40320;
-// Common reactions offered first; "Other…" takes any Unicode emoji (the bot reacts with
-// Unicode only). None are from the bot's log emoji map, which the WebUI never copies.
-const REACT_EMOJI = ["👍", "👋", "🎉", "❤️", "👀", "🙏", "😂", "🔥", "💯", "👏"];
-
-function wholeIn(value, min, max) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
-}
-
-function daysText(days) {
-  return `${days} day${days === 1 ? "" : "s"}`;
-}
-
-function deleteDaysLabel(days) {
-  return days ? `Delete ${daysText(days)}` : "Keep messages";
-}
-
-function logEventLabel(event) {
-  return String(event).replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
-}
-
 // The log events a command can post: every event the Log channels page routes.
 function commandLogEvents() {
   const cfg = state.config || {};
@@ -8643,122 +8191,6 @@ function logEventOptions(current, withNone) {
     current && !events.includes(current) ? h("option", { key: current, value: current }, `${current} (not a log event)`) : null,
     ...events.map((event) => h("option", { key: event, value: event }, logEventLabel(event))),
   ];
-}
-
-function joinPhrases(parts) {
-  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0] || "";
-}
-
-function quoted(text) {
-  const value = String(text ?? "").trim();
-  return value ? `“${value}”` : "…";
-}
-
-function countShown(value, unit = "") {
-  return Number.isSafeInteger(value) ? `${value}${unit}` : "…";
-}
-
-function roleShown(id, names) {
-  if (!id) return "a role (none yet)";
-  const role = names.roles.find((r) => r.id === String(id));
-  return role ? `@${role.name}` : `role ${id}`;
-}
-
-function planStepPhrase(step, names) {
-  switch (step.type) {
-    case "reply": return `replies ${quoted(step.template)}`;
-    case "dm": return `DMs ${quoted(step.template)}`;
-    case "log": return `logs ${step.event ? logEventLabel(step.event) : "an event"}`;
-    case "add_role": return `gives ${roleShown(step.role_id, names)}`;
-    case "remove_role": return `removes ${roleShown(step.role_id, names)}`;
-    case "timeout": return `times out the target for ${countShown(step.minutes, " min")}`;
-    case "kick": return "kicks the target";
-    case "ban": return step.delete_days ? `bans the target (deleting ${daysText(step.delete_days)} of messages)` : "bans the target";
-    case "delete_command_message": return "deletes the command message";
-    case "react": return `reacts ${String(step.emoji || "").trim() || "…"}`;
-    case "wait": return `waits ${countShown(step.secs, "s")}`;
-    default: return `runs ${step.type || "an unknown step"}`;
-  }
-}
-
-function commandDoesParts(data, names) {
-  const behavior = data.behavior || {};
-  const params = behavior.params || {};
-  if (behavior.kind === "plan") return (params.steps || []).map((step) => planStepPhrase(step, names));
-  const spec = COMMAND_BEHAVIORS[behavior.kind];
-  if (!spec) return [`runs the ${behavior.kind || "unknown"} behavior`];
-  if (behavior.kind === "ban" && params.delete_days) return [spec.does, `deletes ${daysText(params.delete_days)} of messages`];
-  const number = (spec.fields || []).find((f) => f.type === "number");
-  if (number) return [`${spec.does} (default ${countShown(params[number.key], number.unit === "s" ? "s" : ` ${number.unit}`)})`];
-  const choice = spec.fields?.[0];
-  if (choice?.type === "choice") {
-    const value = params[choice.key];
-    const stale = value && !choice.options.includes(value) ? `, which ${choice.unlisted}` : "";
-    return [`${spec.does} (default: ${value || "…"}${stale})`];
-  }
-  return [spec.does];
-}
-
-// One sentence for the whole command, e.g. "!ban <user> [reason]: bans the target, deletes
-// 1 day of messages and replies “Banned {target}”. Mods and up, 5s cooldown."
-function commandSummaryText(data, names) {
-  const prefix = state.config?.settings?.prefix || "!";
-  const call = String(data.usage || "").trim() || `${prefix}${String(data.name || "").trim().toLowerCase() || "…"}`;
-  const parts = commandDoesParts(data, names);
-  if (String(data.response || "").trim()) parts.push(`replies ${quoted(data.response)}`);
-  const who = [COMMAND_PERMISSIONS[data.permission] || data.permission || "Everyone"];
-  const grants = data.grant_roles.length;
-  if (grants && (data.permission === "mod" || data.permission === "admin")) who[0] += ` or ${grants === 1 ? "1 allowed role" : `one of ${grants} allowed roles`}`;
-  if (data.roles.length) who.push(`with ${data.roles.length === 1 ? "1 chosen role" : `one of ${data.roles.length} roles`}`);
-  if (data.channels.length) who.push(`in ${data.channels.length === 1 ? "1 channel" : `${data.channels.length} channels`}`);
-  const cooldown = Number(data.cooldown_secs);
-  if (cooldown > 0) who.push(`${countShown(cooldown, "s")} cooldown`);
-  const logs = data.log_event ? ` Logs ${logEventLabel(data.log_event)}.` : "";
-  const off = data.enabled ? "" : " Off: the bot replies that it is disabled.";
-  return `${call}: ${parts.length ? joinPhrases(parts) : "does nothing yet"}. ${who.join(", ")}.${logs}${off}`;
-}
-
-// The first thing Save must refuse, or null. Numbers are checked here so a typo
-// stops the save with a message instead of being clamped or sent as-is.
-function commandFormError(data) {
-  if (!wholeIn(data.cooldown_secs, 0, Number.MAX_SAFE_INTEGER)) return "Cooldown must be a whole number of seconds.";
-  const behavior = data.behavior || {};
-  for (const f of COMMAND_BEHAVIORS[behavior.kind]?.fields || []) {
-    if (f.type === "number" && !wholeIn(behavior.params?.[f.key], f.min, f.max))
-      return `${f.label} must be a whole number from ${f.min} to ${f.max}.`;
-  }
-  if (behavior.kind !== "plan") return null;
-  for (const [i, step] of (behavior.params?.steps || []).entries()) {
-    const n = `Step ${i + 1}`;
-    if ((step.type === "add_role" || step.type === "remove_role") && !step.role_id) return `${n}: choose a role.`;
-    if (step.type === "timeout" && !wholeIn(step.minutes, 1, STEP_TIMEOUT_MAX)) return `${n}: timeout must be 1 to ${STEP_TIMEOUT_MAX} minutes.`;
-    if (step.type === "wait" && !wholeIn(step.secs, 1, Number.MAX_SAFE_INTEGER)) return `${n}: wait must be a whole number of seconds, at least 1.`;
-    if (step.type === "react" && !String(step.emoji || "").trim()) return `${n}: choose an emoji.`;
-    if (step.type === "log" && !step.event) return `${n}: choose a log event.`;
-  }
-  return null;
-}
-
-// The fields a step of this type saves. Shared values carry over when the type changes.
-function planStepFor(type, prev) {
-  const template = typeof prev.template === "string" ? prev.template : "";
-  switch (type) {
-    case "reply":
-    case "dm": return { type, template };
-    case "log": return { type, event: prev.event || "plan_executed", template };
-    case "add_role":
-    case "remove_role": return { type, role_id: prev.role_id || "" };
-    case "timeout": return { type, minutes: wholeIn(prev.minutes, 1, STEP_TIMEOUT_MAX) ? prev.minutes : 60 };
-    case "ban": return { type, delete_days: prev.delete_days || 0 };
-    case "react": return { type, emoji: prev.emoji || REACT_EMOJI[0] };
-    case "wait": return { type, secs: wholeIn(prev.secs, 1, Number.MAX_SAFE_INTEGER) ? prev.secs : 5 };
-    default: return { type };
-  }
-}
-
-function numberValue(raw) {
-  const text = String(raw ?? "").trim();
-  return text === "" ? NaN : Number(text);
 }
 
 function DeleteDaysSelect({ label, value, onChange }) {
@@ -9051,7 +8483,13 @@ function CommandEditor({ record: c }) {
         ),
       ),
     },
-    h(RuleSummary, { text: commandSummaryText(globalTarget ? { ...data, grant_roles: [] } : data, names) }),
+    h(RuleSummary, {
+      text: commandSummaryText(
+        globalTarget ? { ...data, grant_roles: [] } : data,
+        names,
+        state.config?.settings?.prefix || "!",
+      ),
+    }),
     fixed ? h("p", { className: "field-help" }, "Built-ins are changed one server at a time. Pick a server to edit this one.") : null,
     h(
       EditorSection,
@@ -9471,7 +8909,7 @@ function TemplateVariableChips({ event, textRef, draftKey, group, defaultValue }
 }
 
 function logPreviewText(text) {
-  return previewMarkdown(text);
+  return previewMarkdown(text, h);
 }
 
 function LogEmbedPreview({ embed }) {
@@ -14685,164 +14123,6 @@ function tabActions() {
       ),
     ),
   );
-}
-
-// Render only fixed React elements and text children so React escapes text before DOM output.
-function previewInline(text, depth = 0) {
-  if (depth >= 20) return [text];
-  const out = [];
-  let plain = "";
-  const flushPlain = () => {
-    if (plain) { out.push(plain); plain = ""; }
-  };
-  // A code opener runs to the end of its backtick run, and its closer is the
-  // next run with at least that many ticks. Index every run once, right to
-  // left, so unmatched ticks do not rescan the rest of the text.
-  let codeSpans;
-  const codeSpan = start => {
-    if (!codeSpans) {
-      codeSpans = new Map();
-      const next = [];
-      for (let end = text.length; end > 0;) {
-        if (text[end - 1] !== "`") { end--; continue; }
-        let run = end - 1;
-        while (run > 0 && text[run - 1] === "`") run--;
-        for (let i = run; i < end; i++) codeSpans.set(i, [end - i, next[end - i] ?? -1]);
-        for (let ticks = 1; ticks <= end - run; ticks++) next[ticks] = run;
-        end = run;
-      }
-    }
-    return codeSpans.get(start);
-  };
-  // Like Discord, italics skip a nested bold or underline pair, and an emphasis
-  // closer must end its delimiter run, so `*a **b** c*` and `**a *b***` nest.
-  const closing = (marker, start, skipCode = false) => {
-    const emphasis = skipCode && ["*", "_", "**", "__"].includes(marker);
-    for (let i = start; i < text.length; i++) {
-      if (text[i] === "\\") { i++; continue; }
-      if (skipCode && text[i] === "`") {
-        const [ticks, end] = codeSpan(i);
-        if (end >= 0) { i = end + ticks - 1; continue; }
-      }
-      if (i > start && emphasis && marker.length === 1 && text.startsWith(marker + marker, i)) { i++; continue; }
-      if (text.startsWith(marker, i) && (i === start || !emphasis || text[i + marker.length] !== marker[0])) return i;
-    }
-    return -1;
-  };
-  // Bracket queries advance monotonically. Reuse the next label closer,
-  // including a failed search, until the caller passes it.
-  let labelEnd;
-  let linkEnds;
-  const linkEnd = start => {
-    if (!linkEnds) {
-      linkEnds = new Map();
-      const open = [];
-      // Match destination parentheses once, with the same escape and balance
-      // rules as the forward scan. An unmatched outer '(' can contain a
-      // matched inner link, so a failed outer search cannot skip the suffix.
-      for (let i = start; i < text.length; i++) {
-        if (text[i] === "\\") { i++; continue; }
-        if (text[i] === "(") open.push(i);
-        if (text[i] === ")" && open.length) linkEnds.set(open.pop(), i);
-      }
-    }
-    return linkEnds.get(start) ?? -1;
-  };
-  const emphasisMarkers = [["***", "strong"], ["**", "strong"], ["__", "u"], ["~~", "s"], ["||", "details"], ["*", "em"], ["_", "em"]];
-  for (let i = 0; i < text.length;) {
-    const key = i;
-    const ch = text[i];
-    if (ch === "\\" && /[\\`*_{}[\]()#+\-.!>~|]/.test(text[i + 1] || "")) {
-      plain += text[i + 1]; i += 2; continue;
-    }
-    if (ch === "`") {
-      const [ticks, end] = codeSpan(i);
-      if (end >= 0) {
-        flushPlain();
-        out.push(h("code", { key }, text.slice(i + ticks, end)));
-        i = end + ticks; continue;
-      }
-    }
-    if (ch === "[") {
-      if (labelEnd === undefined || (labelEnd >= 0 && labelEnd < i + 1)) labelEnd = closing("](", i + 1);
-      if (labelEnd >= 0) {
-        const end = linkEnd(labelEnd + 1);
-        if (end >= 0) {
-          const url = text.slice(labelEnd + 2, end).replace(/\\([()])/g, "$1");
-          if (/^https?:\/\/[^\s<>\\]+$/i.test(url)) {
-            flushPlain();
-            out.push(h("a", { key, href: url, target: "_blank", rel: "noreferrer noopener" },
-              previewInline(text.slice(i + 1, labelEnd), depth + 1)));
-            i = end + 1; continue;
-          }
-          // An unsafe target stays literal, including any Markdown within it.
-          plain += text.slice(i, end + 1); i = end + 1; continue;
-        }
-      }
-    }
-    let matched = false;
-    if (ch === "*" || ch === "_" || ch === "~" || ch === "|") {
-      for (const [marker, tag] of emphasisMarkers) {
-        if (!text.startsWith(marker, i)) continue;
-        const end = closing(marker, i + marker.length, true);
-        if (end <= i + marker.length) continue;
-        let children = previewInline(text.slice(i + marker.length, end), depth + 1);
-        if (marker === "***") children = h("em", {}, children);
-        flushPlain();
-        out.push(marker === "||"
-          ? h(tag, { key, className: "preview-spoiler" }, h("summary", {}, "Spoiler"), children)
-          : h(tag, { key }, children));
-        i = end + marker.length; matched = true; break;
-      }
-    }
-    if (!matched) { plain += ch; i++; }
-  }
-  flushPlain();
-  return out;
-}
-
-function previewMarkdown(text, depth = 0) {
-  if (depth >= 20) return [text];
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const out = [];
-  const listItem = line => line.match(/^( *)([-*]|\d+\.) (.*)$/);
-  for (let i = 0; i < lines.length;) {
-    const key = i, line = lines[i];
-    const fence = line.match(/^(`{3,})([^`]*)$/);
-    if (fence) {
-      const code = [];
-      i++;
-      while (i < lines.length && !new RegExp("^`{" + fence[1].length + ",}\\s*$").test(lines[i])) code.push(lines[i++]);
-      if (i < lines.length) i++;
-      out.push(h("pre", { key }, h("code", {}, code.join("\n")))); continue;
-    }
-    if (line.startsWith(">>> ")) {
-      const quoted = [line.slice(4), ...lines.slice(i + 1)].join("\n");
-      out.push(h("blockquote", { key }, previewMarkdown(quoted, depth + 1))); break;
-    }
-    if (line.startsWith("> ")) {
-      const quoted = [];
-      while (i < lines.length && lines[i].startsWith("> ")) quoted.push(lines[i++].slice(2));
-      out.push(h("blockquote", { key }, previewMarkdown(quoted.join("\n"), depth + 1))); continue;
-    }
-    const item = listItem(line);
-    if (item) {
-      const ordered = item[2].endsWith("."), indent = item[1].length, items = [];
-      while (i < lines.length) {
-        const next = listItem(lines[i]);
-        if (!next || next[1].length !== indent || next[2].endsWith(".") !== ordered) break;
-        const body = [next[3]], itemKey = i++;
-        while (i < lines.length && lines[i].startsWith(" ".repeat(indent + 2))) body.push(lines[i++].slice(indent + 2));
-        items.push(h("li", { key: itemKey }, previewMarkdown(body.join("\n"), depth + 1)));
-      }
-      out.push(h(ordered ? "ol" : "ul", { key, ...(ordered ? { start: Number.parseInt(item[2], 10) } : {}) }, items)); continue;
-    }
-    const heading = line.match(/^(#{1,3}|-#) (.*)$/);
-    out.push(h(heading ? heading[1] === "-#" ? "small" : "h" + heading[1].length : "div", { key },
-      line === "" ? h("br") : previewInline(heading ? heading[2] : line)));
-    i++;
-  }
-  return out;
 }
 
 capturePreviewToken();

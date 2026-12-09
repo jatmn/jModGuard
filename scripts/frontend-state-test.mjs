@@ -33,6 +33,9 @@ const extractedModules = {
   ...(await import('../frontend/platform-model.js')),
   ...(await import('../frontend/template-preview.js')),
   ...(await import('../frontend/case-format.js')),
+  ...(await import('../frontend/rule-model.js')),
+  ...(await import('../frontend/command-model.js')),
+  ...(await import('../frontend/markdown-preview.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);
@@ -7205,29 +7208,79 @@ test('Markdown preview updates unsaved edits and preserves sample substitutions'
 // repeated suffix scan or make the regression depend on a wall-clock deadline.
 function previewParser(maxWork = Infinity) {
   let work = 0;
+  const RAW_TEXT = Symbol('rawText');
   const charge = amount => {
     work += amount;
     assert.ok(work <= maxWork, `preview scan work ${work} exceeds ${maxWork}`);
   };
-  const trackText = text => new Proxy({}, {
-    get(_target, key) {
-      if (typeof key === 'string' && /^\d+$/.test(key)) charge(1);
-      const value = text[key];
-      if (typeof value !== 'function') return value;
-      return (...args) => {
-        const result = value.apply(text, args);
-        if (key === 'startsWith') charge(args[0].length);
-        if (key === 'indexOf') charge((result < 0 ? text.length : result + args[0].length) - (args[1] || 0));
-        if (key === 'slice') charge(result.length);
-        return result;
-      };
-    },
-  });
-  const parserSource = source.slice(source.indexOf('function previewInline('));
-  const instrumented = parserSource.replace('  const out = [];', '  text = trackText(text);\n  const out = [];');
-  assert.notEqual(instrumented, parserSource, 'the production parser must be instrumented');
-  const render = vm.runInNewContext(instrumented + '\npreviewMarkdown', {h: React.createElement, trackText});
-  const plain = vm.runInNewContext(parserSource + '\npreviewMarkdown', {h: React.createElement});
+  const unwrap = value => {
+    if (value && typeof value === 'object') {
+      if (RAW_TEXT in value) return value[RAW_TEXT];
+      if (Array.isArray(value)) return value.map(unwrap);
+    }
+    return value;
+  };
+  const unwrapProps = props => {
+    if (!props) return props;
+    let changed = false;
+    const out = {};
+    for (const [k, v] of Object.entries(props)) {
+      const next = unwrap(v);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return changed ? out : props;
+  };
+  const trackedH = (type, props, ...children) =>
+    React.createElement(type, unwrapProps(props), ...children.map(unwrap));
+  const trackText = raw => {
+    const text = unwrap(raw);
+    if (typeof text !== 'string') return text;
+    return new Proxy({}, {
+      get(_target, key) {
+        if (key === RAW_TEXT) return text;
+        if (key === Symbol.toPrimitive || key === 'toString' || key === 'valueOf') return () => text;
+        if (typeof key === 'string' && /^\d+$/.test(key)) charge(1);
+        const value = text[key];
+        if (typeof value !== 'function') return value;
+        return (...args) => {
+          const unwrappedArgs = args.map(unwrap);
+          const result = value.apply(text, unwrappedArgs);
+          if (key === 'startsWith' || key === 'endsWith') charge(String(unwrappedArgs[0] ?? '').length);
+          else if (key === 'indexOf') {
+            const needle = String(unwrappedArgs[0] ?? '');
+            charge((result < 0 ? text.length : result + needle.length) - (Number(unwrappedArgs[1]) || 0));
+          } else if (key === 'lastIndexOf') {
+            const from = unwrappedArgs[1] === undefined ? text.length : Math.min(text.length, Math.max(0, Number(unwrappedArgs[1])));
+            charge(result < 0 ? from : from - result + String(unwrappedArgs[0] ?? '').length);
+          } else if (key === 'includes') {
+            const needle = String(unwrappedArgs[0] ?? '');
+            const from = Math.max(0, Number(unwrappedArgs[1]) || 0);
+            const found = text.indexOf(needle, from);
+            charge((found < 0 ? text.length : found + needle.length) - from);
+          } else if (key === 'slice' || key === 'substring' || key === 'substr') {
+            charge(result.length);
+            return trackText(result);
+          } else if (key === 'replace' || key === 'replaceAll') {
+            charge(text.length);
+            return trackText(result);
+          } else if (key === 'split') {
+            charge(text.length);
+            return result.map(trackText);
+          } else if (key === 'match' || key === 'matchAll' || key === 'search') {
+            charge(text.length);
+          } else if (key === 'charAt' || key === 'charCodeAt' || key === 'codePointAt') {
+            charge(1);
+          } else if (typeof result === 'string') {
+            charge(Math.max(1, text.length));
+          }
+          return result;
+        };
+      },
+    });
+  };
+  const render = input => extractedModules.previewMarkdown(trackText(input), trackedH);
+  const plain = input => extractedModules.previewMarkdown(input, React.createElement);
   return {render, plain, work: () => work};
 }
 
@@ -7248,6 +7301,8 @@ for (const [name, input, literal = true] of [
   ['unmatched pipes', '|'.repeat(64000)],
   // Each run is one tick longer than every later run, so it has no closer.
   ['shrinking backtick runs', Array.from({length: 357}, (_, i) => '`'.repeat(357 - i)).join('a'), false],
+  // Nested inline parse inside a matched link label must also charge its scans.
+  ['nested emphasis inside link label', `[${'*a* '.repeat(2000)}](https://example.test)`, false],
 ]) {
   test(`Markdown preview bounds scan work for ${name}`, t => {
     const parser = previewParser(input.length * 64);
@@ -7266,7 +7321,7 @@ for (const [name, input, literal = true] of [
     } else {
       const markup = renderToStaticMarkup(React.createElement(React.Fragment, null, plain));
       assert.equal(renderToStaticMarkup(React.createElement(React.Fragment, null, result)), markup);
-      assert.match(markup, /<code>/);
+      assert.match(markup, /<code>|<em>/);
     }
   });
 }
@@ -13911,13 +13966,17 @@ test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
   const read = file => fs.readFileSync(new URL(`../frontend/${file}`, import.meta.url), 'utf8');
   // Sample data shown as-is (a pasteable spam example and a bypass-test placeholder) is not UI chrome,
   // nor are the emoji a command's React step can save (#623).
-  const samples = [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/, /^const REACT_EMOJI = .*$/m];
-  let app = read('app.js');
-  for (const sample of samples) {
-    assert.match(app, sample, 'sample exclusion still matches its source');
-    app = app.replace(sample, '');
-  }
-  for (const [file, text] of [['app.js', app], ...['administration.js', 'icons.js', 'charts.js', 'appearance.js', 'state.js', 'index.html', 'administration/index.html'].map(file => [file, read(file)])]) {
+  const exclusions = {
+    'app.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
+    'command-model.js': [/^export const REACT_EMOJI = .*$/m],
+  };
+  const frontendJs = fs.readdirSync(new URL('../frontend/', import.meta.url)).filter(file => file.endsWith('.js')).sort();
+  for (const file of [...frontendJs, 'index.html', 'administration/index.html']) {
+    let text = read(file);
+    for (const sample of exclusions[file] ?? []) {
+      assert.match(text, sample, `sample exclusion still matches ${file}`);
+      text = text.replace(sample, '');
+    }
     const lines = text.split('\n').map((line, index) => [index + 1, line]).filter(([, line]) => glyph.test(line));
     assert.deepEqual(lines, [], `${file} uses emoji or glyph icons`);
   }
