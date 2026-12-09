@@ -1380,6 +1380,7 @@ const COVERAGE_GAP_MARK_GROWTH: u64 = 32 * 1024 * 1024;
 const COVERAGE_GAP_RESTORE_ERROR: &str = "jmodguard_coverage_gap_restore";
 const COVERAGE_GAP_MEMBERSHIP_ERROR: &str = "jmodguard_coverage_gap_membership";
 const COVERAGE_GAP_LEASE_ERROR: &str = "jmodguard_coverage_gap_lease";
+const COVERAGE_GAP_LOCAL_FENCE_ERROR: &str = "jmodguard_coverage_gap_local_fence";
 
 fn coverage_gap_receipt_admission(conn: &impl SqlExecutor) -> Result<bool> {
     // A single autocommit query covers both table presence and the fence. A
@@ -1418,6 +1419,9 @@ fn coverage_gap_batch_error(error: anyhow::Error) -> anyhow::Error {
         }
         if message.contains(COVERAGE_GAP_LEASE_ERROR) {
             return crate::db_compat::ActiveBotLeaseRejected.into();
+        }
+        if message.contains(COVERAGE_GAP_LOCAL_FENCE_ERROR) {
+            return crate::db::guild_stores::GuildWriteFenced.into();
         }
     }
     error
@@ -1488,7 +1492,7 @@ fn ensure_seed_bot(
 }
 
 fn status(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     expected_bot_id: Option<i64>,
     now_ms: i64,
@@ -1960,10 +1964,10 @@ impl GuildDataStore {
             user_id > 0 && now_ms > 0 && super::tenant_logs::valid_token(operation_id),
             MemberSyncError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
         let operation_id = operation_id.to_string();
-        self.db.with_conn(move |conn|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;tx.ensure_mutation_receipt()?;
+        write.with_write_conn(move |conn, scope|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;tx.ensure_mutation_receipt()?;
             let started:Option<i64>=tx.query_row("SELECT started_at_ms FROM guild_member_pending_bans WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND operation_id=?4",params![scope.guild_id(),scope.enrollment.id.as_str(),user_id,operation_id.as_str()],|r|Ok(r.get(0)?)).optional()?;
             let pending=started.map_or(PendingBanState::Missing,|started_at_ms|PendingBanState::Awaiting{started_at_ms});
             let PendingBanState::Awaiting{started_at_ms:started}=pending else {tx.finish_read()?;return Ok(())};
@@ -1991,7 +1995,7 @@ impl GuildDataStore {
     ) -> Result<Option<MemberPendingBanCandidate>> {
         checked_scope(self, &scope)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn|{let tx=conn.transaction_primary_snapshot()?;verify_scope(&tx,&expected,&scope,true)?;
+        self.with_read_conn(move |conn|{let tx=conn.transaction_primary_snapshot()?;verify_scope(&tx,&expected,&scope,true)?;
             let row=tx.query_row("SELECT p.user_id,p.operation_id,p.started_at_ms,d.revision FROM guild_member_pending_bans p LEFT JOIN guild_member_directory d ON d.guild_id=p.guild_id AND d.enrollment_id=p.enrollment_id AND d.user_id=p.user_id WHERE p.guild_id=?1 AND p.enrollment_id=?2 AND p.retry_after_ms<=?3 ORDER BY p.retry_after_ms,p.user_id LIMIT 1",params![scope.guild_id(),scope.enrollment.id.as_str(),now_ms],|r|Ok(MemberPendingBanCandidate{user_id:r.get(0)?,operation_id:r.get(1)?,started_at_ms:r.get(2)?,revision:r.get(3)?})).optional()?;
             tx.finish_read()?;Ok(row)
         }).await
@@ -2105,12 +2109,12 @@ impl GuildDataStore {
             !reason.is_empty() && reason.len() <= 160 && now_ms > 0 && !reason.contains('\0'),
             MemberSyncError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
         let reason = reason.to_string();
         let core = self.core.clone();
-        let hook_database = self.db.path().to_path_buf();
-        self.db.with_conn(move |conn| {
+        let hook_database = self.db_path().to_path_buf();
+        write.with_write_conn(move |conn, scope| {
             // Membership and placement checks are autocommit reads so they do not
             // extend the remote interactive write transaction.
             verify_scope(conn, &expected, &scope, true)?;
@@ -2181,6 +2185,9 @@ impl GuildDataStore {
             let joined_at_ns = scope.enrollment.joined_at_ns;
             let expected_revision = revision_before + 1;
             let fence_sql = coverage_gap_writer_fence_sql(writer_generation);
+            let local_fence_sql = format!(
+                "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id={guild_id}) THEN 1 ELSE json_set('{{}}', '{COVERAGE_GAP_LOCAL_FENCE_ERROR}', 1) END;"
+            );
             // Only a mark that queues audit recovery below (completed initial
             // import) can rely on that recovery to clear it.
             let auto_clear = i64::from(auto_clear);
@@ -2188,7 +2195,7 @@ impl GuildDataStore {
             // share one batch. The 32 MiB batch bound covers the seed row that
             // the removed COUNT used to budget on its own.
             let batch = format!(
-                "{meta_check}{fence_sql}{receipt_sql}{restore_check}{receipt_prune}UPDATE guild_member_seed SET reconciliation_needed=1,reconciliation_reason={reason_sql},gap_at_ms=MAX(coalesce(gap_at_ms,0),{now_ms}),gap_auto_clear=CASE WHEN reconciliation_needed=1 AND gap_auto_clear=0 THEN 0 WHEN initial_completed_at_ms IS NULL THEN 0 ELSE {auto_clear} END,gap_generation=gap_generation+1,directory_revision=directory_revision+1 WHERE guild_id={guild_id} AND enrollment_id={enrollment} AND directory_revision={revision_before} AND EXISTS (SELECT 1 FROM guild_memberships m WHERE m.guild_id={guild_id} AND m.enrollment_id={enrollment} AND m.active=1 AND m.joined_at_ns={joined_at_ns});
+                "{meta_check}{fence_sql}{local_fence_sql}{receipt_sql}{restore_check}{receipt_prune}UPDATE guild_member_seed SET reconciliation_needed=1,reconciliation_reason={reason_sql},gap_at_ms=MAX(coalesce(gap_at_ms,0),{now_ms}),gap_auto_clear=CASE WHEN reconciliation_needed=1 AND gap_auto_clear=0 THEN 0 WHEN initial_completed_at_ms IS NULL THEN 0 ELSE {auto_clear} END,gap_generation=gap_generation+1,directory_revision=directory_revision+1 WHERE guild_id={guild_id} AND enrollment_id={enrollment} AND directory_revision={revision_before} AND EXISTS (SELECT 1 FROM guild_memberships m WHERE m.guild_id={guild_id} AND m.enrollment_id={enrollment} AND m.active=1 AND m.joined_at_ns={joined_at_ns});
 {mark_check}
 INSERT INTO guild_member_audit_recovery(guild_id,enrollment_id,bot_id,run_id,started_at_ms,status,next_attempt_at_ms) SELECT {guild_id},{enrollment},s.bot_id,{run_id},{now_ms},'queued',{now_ms} FROM guild_member_seed s WHERE s.guild_id={guild_id} AND s.enrollment_id={enrollment} AND s.directory_revision={expected_revision} AND s.reconciliation_needed=1 AND s.reconciliation_reason={reason_sql} AND s.initial_completed_at_ms IS NOT NULL ON CONFLICT(guild_id) DO UPDATE SET run_id=excluded.run_id,started_at_ms=excluded.started_at_ms,cursor=NULL,status='queued',status_reason=NULL,processed=0,next_attempt_at_ms=excluded.next_attempt_at_ms,request_after_ms=NULL,generation=guild_member_audit_recovery.generation+1,lease_owner=NULL,lease_until_ms=NULL WHERE guild_member_audit_recovery.status='complete';
 UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(restart_requested_at_ms,0),{now_ms}) WHERE guild_id={guild_id} AND status!='complete' AND (cursor IS NOT NULL OR status='running') AND EXISTS(SELECT 1 FROM guild_member_seed s WHERE s.guild_id={guild_id} AND s.enrollment_id={enrollment} AND s.directory_revision={expected_revision} AND s.reconciliation_needed=1 AND s.reconciliation_reason={reason_sql});"
@@ -2210,9 +2217,9 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
     ) -> Result<MemberSyncStatus> {
         checked_scope(self, &scope)?;
         anyhow::ensure!(bot_id > 0 && now_ms > 0, MemberSyncError::Invalid);
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let admission=tx.query_row("SELECT enrollment_id,seed_admitted FROM guild_member_feature WHERE guild_id=?1",params![scope.guild_id()],|r|Ok((r.get::<String>(0)?,SeedAdmission::from(r.get::<bool>(1)?)))).optional()?;
@@ -2278,44 +2285,25 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
         anyhow::ensure!(bot_id > 0, MemberSyncError::Invalid);
         let expected = self.expected.clone();
         let guild = scope.guild_id();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                let fenced: i64 = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id=?1)",
-                    params![guild],
-                    |row| Ok(row.get(0)?),
-                )?;
-                if crate::db::guild_stores::GuildWriteFence::from_presence(fenced == 1)
-                    == crate::db::guild_stores::GuildWriteFence::Held
-                {
-                    tx.finish_read()?;
-                    return Err(crate::db::guild_stores::GuildWriteFenced.into());
-                }
-                verify_scope(&tx, &expected, &scope, true)?;
-                let out = status(&tx, &scope, Some(bot_id), now_ms, false)?;
+        self.with_read_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let fenced: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM guild_local_write_fence WHERE guild_id=?1)",
+                params![guild],
+                |row| Ok(row.get(0)?),
+            )?;
+            if crate::db::guild_stores::GuildWriteFence::from_presence(fenced == 1)
+                == crate::db::guild_stores::GuildWriteFence::Held
+            {
                 tx.finish_read()?;
-                Ok(out)
-            })
-            .await
-    }
-
-    /// Record the guild-local fence before any core fence row.
-    pub async fn record_local_write_fence(&self, guild: i64, fenced_at_ms: i64) -> Result<()> {
-        anyhow::ensure!(guild > 0 && fenced_at_ms > 0, MemberSyncError::Invalid);
-        self.db
-            .with_conn(move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_rows(
-                    "INSERT INTO guild_local_write_fence(guild_id, fenced_at_ms) VALUES(?1, ?2)
-                     ON CONFLICT(guild_id) DO NOTHING",
-                    params![guild, fenced_at_ms],
-                    1,
-                )?;
-                tx.commit()
-            })
-            .await
+                return Err(crate::db::guild_stores::GuildWriteFenced.into());
+            }
+            verify_scope(&tx, &expected, &scope, true)?;
+            let out = status(&tx, &scope, Some(bot_id), now_ms, false)?;
+            tx.finish_read()?;
+            Ok(out)
+        })
+        .await
     }
 
     /// Supply a known roster count for the first queued page. This is a
@@ -2381,8 +2369,7 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
         let expected = self.expected.clone();
         let fallback_scope = scope.clone();
         let projected = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
                 let projected = tx
@@ -2463,11 +2450,11 @@ UPDATE guild_member_audit_recovery SET restart_requested_at_ms=MAX(coalesce(rest
     ) -> Result<()> {
         checked_scope(self, &scope)?;
         anyhow::ensure!(user_id > 0 && !stay_id.is_empty(), MemberSyncError::Invalid);
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
         let stay_id = stay_id.to_owned();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_scope(&tx, &expected, &scope, true)?;
                 tx.ensure_mutation_receipt()?;
@@ -2769,7 +2756,7 @@ pub(super) fn bump_revision(conn: &impl SqlExecutor, scope: &GuildDataScope) -> 
     Ok(())
 }
 
-fn audit_gap_recovery_pending(conn: &impl SqlExecutor, scope: &GuildDataScope) -> Result<bool> {
+fn audit_gap_recovery_pending(conn: &impl SqlRead, scope: &GuildDataScope) -> Result<bool> {
     // A bounded audit cursor may still reveal an intervening ban and unban.
     // A current-state ban lookup alone cannot establish ordinary retention.
     conn.query_row("SELECT EXISTS(SELECT 1 FROM guild_member_audit_recovery WHERE guild_id=?1 AND enrollment_id=?2 AND status!='complete')",params![scope.guild_id(),scope.enrollment.id.as_str()],|r|Ok(r.get(0)?))
@@ -2786,7 +2773,7 @@ enum CleanupLookup {
 }
 
 fn cleanup_lookup(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     now_ms: i64,
 ) -> Result<CleanupLookup> {
@@ -2960,7 +2947,7 @@ pub(super) fn retain_confirmed_ban_history(
 }
 
 fn ingest_member_audits(
-    conn: &impl SqlExecutor,
+    conn: &crate::db_compat::Transaction,
     scope: &GuildDataScope,
     bot_id: i64,
     audits: &[MemberAuditSnapshot],
@@ -3063,7 +3050,7 @@ fn ingest_member_audits(
 }
 
 fn current_member_stay_id_tx(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     user_id: i64,
 ) -> Result<Option<String>> {
@@ -3735,10 +3722,10 @@ impl GuildDataStore {
             user_id > 0 && now_ms > 0 && !reason.is_empty() && reason.len() <= 160,
             MemberSyncError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
         let reason = reason.to_string();
-        self.db.with_conn(move |conn|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;tx.ensure_mutation_receipt()?;
+        write.with_write_conn(move |conn, scope|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;tx.ensure_mutation_receipt()?;
             let revision:i64=tx.query_row("SELECT revision FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3",params![scope.guild_id(),scope.enrollment.id.as_str(),user_id],|r|Ok(r.get(0)?)).optional()?.unwrap_or(-1);
             queue_target_check_tx(&tx,&scope,user_id,kind,&reason,revision,now_ms)?;tx.commit()
         }).await
@@ -3782,7 +3769,7 @@ impl GuildDataStore {
     ) -> Result<Option<MemberTargetCheck>> {
         checked_scope(self, &scope)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn|{let tx=conn.transaction_primary_snapshot()?;verify_scope(&tx,&expected,&scope,true)?;
+        self.with_read_conn(move |conn|{let tx=conn.transaction_primary_snapshot()?;verify_scope(&tx,&expected,&scope,true)?;
             let row=tx.query_row("SELECT user_id,kind,row_revision,reason,requested_at_ms,expected_stay_id FROM guild_member_target_checks WHERE guild_id=?1 AND enrollment_id=?2 AND next_attempt_at_ms<=?3 ORDER BY next_attempt_at_ms,user_id LIMIT 1",params![scope.guild_id(),scope.enrollment.id.as_str(),now_ms],|r|Ok((r.get::<i64>(0)?,r.get::<String>(1)?,r.get::<i64>(2)?,r.get::<String>(3)?,r.get::<i64>(4)?,r.get::<Option<String>>(5)?))).optional()?;
             tx.finish_read()?;row.map(|(user_id,kind,revision,reason,requested_at_ms,expected_stay_id)|Ok(MemberTargetCheck{user_id,kind:MemberVerifyKind::parse(&kind)?,revision,reason,requested_at_ms,expected_stay_id})).transpose()
         }).await
@@ -3796,13 +3783,13 @@ impl GuildDataStore {
         now_ms: i64,
     ) -> Result<Option<MemberDeparture>> {
         checked_scope(self, &scope)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         anyhow::ensure!(
             check.user_id == verification.user_id && check.kind == verification.kind,
             MemberSyncError::Invalid
         );
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;
+        write.with_write_conn(move |conn, scope|{let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,true)?;
             let saved=tx.query_row("SELECT row_revision,reason,requested_at_ms,expected_stay_id FROM guild_member_target_checks WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND kind=?4",params![scope.guild_id(),scope.enrollment.id.as_str(),check.user_id,check.kind.as_str()],|r|Ok(TargetCheckIdentity { revision: r.get(0)?, reason: r.get(1)?, requested_at_ms: r.get(2)?, expected_stay_id: r.get(3)? })).optional()?;
             anyhow::ensure!(saved.as_ref().is_some_and(|saved| saved.matches(&check)) && verification.revision==check.revision,MemberSyncError::Stale);
             let actual=tx.query_row("SELECT revision FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3",params![scope.guild_id(),scope.enrollment.id.as_str(),check.user_id],|r|Ok(r.get::<i64>(0)?)).optional()?;
@@ -3863,8 +3850,7 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let read_scope = scope.clone();
         let lookup = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &read_scope, true)?;
                 let lookup = cleanup_lookup(&tx, &read_scope, now_ms)?;
@@ -3877,9 +3863,10 @@ impl GuildDataStore {
             CleanupLookup::Ban(candidate) => return Ok(Some(candidate)),
             CleanupLookup::CheckMember { .. } => {}
         }
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 verify_scope(&tx, &expected, &scope, true)?;
                 // The snapshot may be stale by now; decide again under the lock.
@@ -4056,7 +4043,7 @@ impl GuildDataStore {
         checked_scope(self, &scope)?;
         anyhow::ensure!(user_id > 0, MemberSyncError::Invalid);
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| { let tx=conn.transaction_primary_snapshot()?; verify_scope(&tx,&expected,&scope,true)?;
+        self.with_read_conn(move |conn| { let tx=conn.transaction_primary_snapshot()?; verify_scope(&tx,&expected,&scope,true)?;
             let sql=format!("SELECT {PROFILE_SQL} FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3");
             let found=tx.query_row(&sql,params![scope.guild_id(),scope.enrollment.id.as_str(),user_id],profile).optional()?; tx.finish_read()?; Ok(found)
         }).await
@@ -4158,8 +4145,7 @@ impl GuildDataStore {
         );
         let ids = serde_json::to_string(&user_ids)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
                 // One statement: a remote snapshot cannot afford a round trip
@@ -4275,7 +4261,7 @@ impl GuildDataStore {
             (i64::MAX, String::from("z"), String::from("z"))
         };
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| { let tx=conn.transaction_primary_snapshot()?; verify_scope(&tx,&expected,&scope,true)?;
+        self.with_read_conn(move |conn| { let tx=conn.transaction_primary_snapshot()?; verify_scope(&tx,&expected,&scope,true)?;
             let sql="SELECT kind,occurred_at_ms,observed_at_ms,id,joined_at_ms,departed_at_ms,moderator_id,reason,outcome,source_kind FROM (
                 SELECT 'join' AS kind,joined_at_ms AS occurred_at_ms,NULL AS observed_at_ms,stay_id AS id,joined_at_ms,departed_at_ms,NULL AS moderator_id,NULL AS reason,NULL AS outcome,NULL AS source_kind,coalesce(joined_at_ms,0) AS sort_at_ms FROM guild_member_stays WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3
                 UNION ALL SELECT 'departure',departed_at_ms,NULL,stay_id,joined_at_ms,departed_at_ms,NULL,NULL,NULL,NULL,departed_at_ms FROM guild_member_stays WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND departed_at_ms IS NOT NULL
@@ -4381,7 +4367,7 @@ impl GuildDataStore {
     }
 
     fn collect_member_case_page(
-        tx: &impl crate::db::SqlExecutor,
+        tx: &impl SqlRead,
         scope: &GuildDataScope,
         user_id: i64,
         fetch: i64,
@@ -4494,9 +4480,9 @@ impl GuildDataStore {
                 && page.active_guild_count > 0,
             MemberSyncError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let row=tx.query_row("SELECT run_id,phase,cursor,generation,lease_owner,lease_until_ms,run_kind,processed FROM guild_member_sync WHERE guild_id=?1 AND enrollment_id=?2 AND bot_id=?3",params![scope.guild_id(),scope.enrollment.id.as_str(),claim.bot_id],|r|Ok((r.get::<String>(0)?,r.get::<String>(1)?,r.get::<Option<String>>(2)?,r.get::<i64>(3)?,r.get::<Option<String>>(4)?,r.get::<Option<i64>>(5)?,r.get::<String>(6)?,r.get::<i64>(7)?))).optional()?;
@@ -4628,9 +4614,9 @@ impl GuildDataStore {
             bot_id > 0 && now_ms > 0 && !operation_key.is_empty() && operation_key.len() <= 128,
             MemberSyncError::Invalid
         );
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let seed=ensure_seed_bot(&tx,&scope,bot_id)?;anyhow::ensure!(seed != SeedState::Missing,MemberSyncError::Stale);

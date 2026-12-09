@@ -261,7 +261,7 @@ fn read_request(row: &crate::db_compat::Row) -> Result<DeletionRequest> {
 }
 
 fn load_request(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     id: &CaseId,
 ) -> Result<Option<DeletionRequest>> {
@@ -494,11 +494,7 @@ struct ScannedCase {
 /// A ban for the subject is still being recorded: the member directory holds a
 /// pending ban, or a case about them is still `attempted`. Redacting now would
 /// let its settlement or a later recovery record their ID again.
-fn moderation_in_progress(
-    tx: &impl SqlExecutor,
-    scope: &GuildDataScope,
-    subject: i64,
-) -> Result<bool> {
+fn moderation_in_progress(tx: &impl SqlRead, scope: &GuildDataScope, subject: i64) -> Result<bool> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM guild_member_pending_bans WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3)
              OR EXISTS(SELECT 1 FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND deleted=0
@@ -508,7 +504,7 @@ fn moderation_in_progress(
     )
 }
 
-fn snapshot_count(tx: &impl SqlExecutor, scope: &GuildDataScope, subject: i64) -> Result<i64> {
+fn snapshot_count(tx: &impl SqlRead, scope: &GuildDataScope, subject: i64) -> Result<i64> {
     tx.query_row(
         "SELECT COUNT(*) FROM guild_message_snapshots WHERE guild_id=?1 AND enrollment_id=?2 AND author_id=?3",
         params![scope.guild_id(), scope.enrollment.id.as_str(), subject],
@@ -519,7 +515,7 @@ fn snapshot_count(tx: &impl SqlExecutor, scope: &GuildDataScope, subject: i64) -
 /// Live cases whose payload or history contains the subject's digits, after a keyset cursor.
 /// Callers decide exact matches; a longer ID containing the digits is skipped by the cursor.
 fn candidate_cases(
-    tx: &impl SqlExecutor,
+    tx: &impl SqlRead,
     scope: &GuildDataScope,
     subject: i64,
     after: Option<&CaseId>,
@@ -552,7 +548,7 @@ fn candidate_cases(
 }
 
 fn case_history_rows(
-    tx: &impl SqlExecutor,
+    tx: &impl SqlRead,
     scope: &GuildDataScope,
     case: &CaseId,
 ) -> Result<Vec<(String, String)>> {
@@ -580,7 +576,7 @@ struct PlannedCase {
 }
 
 fn plan_case(
-    tx: &impl SqlExecutor,
+    tx: &impl SqlRead,
     scope: &GuildDataScope,
     case: &CaseId,
     payload: &str,
@@ -613,7 +609,7 @@ fn plan_case(
 }
 
 fn live_evidence_count(
-    tx: &impl SqlExecutor,
+    tx: &impl SqlRead,
     scope: &GuildDataScope,
     case: &CaseId,
     all: bool,
@@ -898,8 +894,7 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let read_scope = scope.clone();
         let mut preview = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let scope = read_scope;
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
@@ -1241,8 +1236,7 @@ impl GuildDataStore {
         let expected = self.expected.clone();
         let read_scope = scope.clone();
         let evidence = self
-            .db
-            .with_conn(move |conn| {
+            .with_read_conn(move |conn| {
                 let scope = read_scope;
                 let tx = conn.transaction_primary_snapshot()?;
                 verify_scope(&tx, &expected, &scope, true)?;
@@ -1352,10 +1346,10 @@ impl GuildDataStore {
     /// Remove expired requests. Returns how many were removed.
     pub async fn prune_deletion_requests(&self, scope: GuildDataScope, now_ms: i64) -> Result<u64> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let expired = "SELECT EXISTS(SELECT 1 FROM guild_deletion_requests WHERE guild_id=?1 AND enrollment_id=?2 AND expires_at_ms<=?3)";
                 // Most sweeps find nothing; check on a snapshot before taking the writer lock.
                 let snapshot = conn.transaction_primary_snapshot()?;

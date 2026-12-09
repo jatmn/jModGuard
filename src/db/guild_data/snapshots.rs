@@ -20,8 +20,11 @@ const ROW_RESERVE: u64 = 4096;
 /// 64 pages per tree using the actual page size. This is intentionally larger
 /// than ordinary writes; commit admission remains the final allocated-byte check.
 pub(super) fn growth_reserve(tx: &impl SqlExecutor) -> Result<u64> {
-    let page_size = tx.capacity_page_size()?;
-    (page_size)
+    growth_reserve_for_page_size(tx.capacity_page_size()?)
+}
+
+fn growth_reserve_for_page_size(page_size: u64) -> Result<u64> {
+    page_size
         .checked_mul(64 * 4)
         .and_then(|n| n.checked_add(MAX_PAYLOAD as u64))
         .ok_or_else(|| SnapshotError::Invalid.into())
@@ -324,7 +327,7 @@ fn decode(row: &Row, guild_id: i64, channel_id: i64, message_id: i64) -> Result<
 }
 
 fn load(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     channel: i64,
     message: i64,
@@ -503,35 +506,6 @@ fn update(
 }
 
 impl GuildDataStore {
-    async fn capture<T, F>(&self, operation: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(Transaction) -> Result<T> + Send + Sync + 'static,
-    {
-        let deadline = self.db.connections.runtime.capture_write_deadline();
-        let operation = std::sync::Arc::new(operation);
-        let first = operation.clone();
-        match self
-            .db
-            .with_conn_before(deadline, move |conn| {
-                first(conn.transaction_capture(false)?)
-            })
-            .await
-        {
-            Err(error) if crate::db_compat::is_database_busy(&error) => {
-                // The failed transaction was rolled back before checkout
-                // returned. Re-read everything under the existing writer path
-                // once, instead of repeatedly trying to promote stale reads.
-                self.db
-                    .with_conn_before(deadline, move |conn| {
-                        operation(conn.transaction_capture(true)?)
-                    })
-                    .await
-            }
-            result => result,
-        }
-    }
-
     pub async fn update_snapshot_health(&self, update: SnapshotHealthUpdate) -> Result<()> {
         anyhow::ensure!(
             update.epoch <= i64::MAX as u64 && update.now_ms > 0,
@@ -557,27 +531,66 @@ impl GuildDataStore {
             SnapshotError::Invalid
         );
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_snapshot_maintenance_conn(move |conn| {
             // Inspect on a primary read first. If a write is needed, re-check
             // identity and health after taking the writer lock.
-            for writable in [false, true] {
-            let mut tx = if writable { conn.transaction_primary_write()? } else { conn.transaction_primary_snapshot()? };
-            verify_identity(&tx, &expected)?;
-            let (old_epoch, old_state, old_reason, old_updated, old_observed): (i64,String,Option<String>,Option<i64>,Option<i64>) = tx.query_row("SELECT epoch,state,reason,updated_at_ms,last_observed_at_ms FROM guild_snapshot_health WHERE singleton=1", (), |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-            if old_epoch == update.epoch as i64 && old_state == update.state.as_str() && old_reason.as_deref() == update.reason && update.lost_delta == 0 && update.observed_at_ms.is_none_or(|at| Some(at) == old_observed) && old_updated.is_some_and(|at| update.now_ms >= at && update.now_ms - at < 120_000) {
+            fn is_fresh(
+                tx: &impl SqlRead,
+                expected: &StoreRegistration,
+                update: &SnapshotHealthUpdate,
+            ) -> Result<bool> {
+                verify_identity(tx, expected)?;
+                let (old_epoch, old_state, old_reason, old_updated, old_observed): (
+                    i64,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                ) = tx.query_row(
+                    "SELECT epoch,state,reason,updated_at_ms,last_observed_at_ms FROM guild_snapshot_health WHERE singleton=1",
+                    (),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                Ok(old_epoch == update.epoch as i64
+                    && old_state == update.state.as_str()
+                    && old_reason.as_deref() == update.reason
+                    && update.lost_delta == 0
+                    && update
+                        .observed_at_ms
+                        .is_none_or(|at| Some(at) == old_observed)
+                    && old_updated
+                        .is_some_and(|at| update.now_ms >= at && update.now_ms - at < 120_000))
+            }
+            {
+                let read = conn.transaction_primary_snapshot()?;
+                let fresh = is_fresh(&read, &expected, &update)?;
+                read.finish_read()?;
+                if fresh {
+                    return Ok(());
+                }
+            }
+            let mut tx = conn.transaction_primary_write()?;
+            if is_fresh(&tx, &expected, &update)? {
                 tx.finish_read()?;
                 return Ok(());
             }
-            if !writable {
-                tx.finish_read()?;
-                continue;
-            }
             tx.ensure_mutation_receipt()?;
-            tx.execute_bounded("UPDATE guild_snapshot_health SET epoch=?1,state=?2,reason=?3,last_observed_at_ms=COALESCE(?4,last_observed_at_ms),lost_count=CASE WHEN epoch=?1 THEN lost_count+?5 ELSE ?5 END,expired_count=CASE WHEN epoch=?1 THEN expired_count ELSE 0 END,evicted_count=CASE WHEN epoch=?1 THEN evicted_count ELSE 0 END,counters_reset_at_ms=CASE WHEN epoch=?1 THEN counters_reset_at_ms ELSE ?6 END,updated_at_ms=?6 WHERE singleton=1",params![update.epoch as i64,update.state.as_str(),update.reason,update.observed_at_ms,update.lost_delta.min(i64::MAX as u64) as i64,update.now_ms], growth_reserve(&tx)?)?;
-            return tx.commit();
-            }
-            unreachable!("write pass returns")
-        }).await
+            let reserve = growth_reserve_for_page_size(tx.capacity_page_size()?)?;
+            tx.execute_health_update_bounded(
+                "UPDATE guild_snapshot_health SET epoch=?1,state=?2,reason=?3,last_observed_at_ms=COALESCE(?4,last_observed_at_ms),lost_count=CASE WHEN epoch=?1 THEN lost_count+?5 ELSE ?5 END,expired_count=CASE WHEN epoch=?1 THEN expired_count ELSE 0 END,evicted_count=CASE WHEN epoch=?1 THEN evicted_count ELSE 0 END,counters_reset_at_ms=CASE WHEN epoch=?1 THEN counters_reset_at_ms ELSE ?6 END,updated_at_ms=?6 WHERE singleton=1",
+                params![
+                    update.epoch as i64,
+                    update.state.as_str(),
+                    update.reason,
+                    update.observed_at_ms,
+                    update.lost_delta.min(i64::MAX as u64) as i64,
+                    update.now_ms
+                ],
+                reserve,
+            )?;
+            tx.commit()
+        })
+        .await
     }
     /// Creates a latest snapshot once. A delayed create cannot overwrite a newer edit.
     pub async fn observe_snapshot(
@@ -645,11 +658,9 @@ impl GuildDataStore {
         batch: Vec<(SnapshotObservation, i64, usize)>,
         write_clock: impl Fn() -> Result<i64> + Send + Sync + 'static,
     ) -> Result<Option<Vec<SnapshotOutcome>>> {
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        let batch_scope = scope.clone();
-        self.capture(move |mut tx| {
-            let scope = &batch_scope;
+        write.with_capture(move |mut tx, scope| {
             verify_scope(&tx, &expected, scope, true)?;
             let mut outcomes = vec![SnapshotOutcome::Stored; batch.len()];
             let mut seen = HashSet::new();
@@ -763,16 +774,16 @@ impl GuildDataStore {
         allow_insert: bool,
     ) -> Result<SnapshotTransition> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expires = validate(&observation)?;
         let edit = observation.edit_at_ms.ok_or(SnapshotError::Invalid)?;
         let incoming_bytes = bound_fields(&mut observation.fields)?;
         let expected = self.expected.clone();
-        self.capture(move |mut tx| {
+        write.with_capture(move |mut tx, scope| {
             let observation = observation.clone();
-            verify_scope(&tx, &expected, &scope, true)?;
+            verify_scope(&tx, &expected, scope, true)?;
             if observation.observed_at_ms >= expires || write_time_ms()? >= expires { tx.finish_read()?; return Ok(SnapshotTransition { outcome: SnapshotOutcome::Expired, before: None, after: None, same_revision_before: None }); }
-            let old = load(&tx, &scope, observation.channel_id, observation.message_id)?;
+            let old = load(&tx, scope, observation.channel_id, observation.message_id)?;
             if (old.is_none() && observation.fields.author_id.is_none())
                 || (!allow_insert && old.as_ref().and_then(|row| row.fields.author_id).is_none()) {
                 tx.finish_read()?;
@@ -805,7 +816,7 @@ impl GuildDataStore {
             }
             tx.prepare_capture_write()?;
             let row = MessageSnapshot { guild_id: scope.guild_id(), channel_id: observation.channel_id, message_id: observation.message_id, fields: bounded, created_at_ms: old.as_ref().map_or(observation.created_at_ms, |r| r.created_at_ms), first_observed_at_ms: old.as_ref().map_or(observation.observed_at_ms, |r| r.first_observed_at_ms), last_observed_at_ms: observation.observed_at_ms, edit_at_ms: Some(edit), expires_at_ms: old.as_ref().map_or(expires, |r| r.expires_at_ms), generation: old.as_ref().map_or(1, |r| r.generation.saturating_add(1)), coverage_epoch: observation.coverage_epoch, continuous: old.as_ref().is_some_and(|r| r.continuity_at(observation.coverage_epoch) == SnapshotContinuity::Continuous), content_supplied: content_supplied.is_supplied(), attachments_supplied: attachments_supplied.is_supplied() };
-            if old.is_some() { update(&tx, &scope, &row, bytes)?; } else { insert(&tx, &scope, &row, incoming_bytes)?; }
+            if old.is_some() { update(&tx, scope, &row, bytes)?; } else { insert(&tx, scope, &row, incoming_bytes)?; }
             tx.commit()?;
             let old = old.map(|mut row| { row.reconcile_coverage(observation.coverage_epoch); row });
             let (before, same_revision_before) = if equal {
@@ -867,15 +878,15 @@ impl GuildDataStore {
         current_epoch: u64,
     ) -> Result<Vec<Option<MessageSnapshot>>> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         anyhow::ensure!(
             channel_id > 0 && now_ms > 0 && ids.len() <= MAX_BULK && ids.iter().all(|id| *id > 0),
             SnapshotError::BatchLimit
         );
         let expected = self.expected.clone();
-        self.capture(move |mut tx| {
+        write.with_capture(move |mut tx, scope| {
             let ids = ids.clone();
-            verify_scope(&tx, &expected, &scope, true)?;
+            verify_scope(&tx, &expected, scope, true)?;
             if ids.is_empty() { tx.finish_read()?; return Ok(Vec::new()); }
             let mut unique = ids.clone();
             unique.sort_unstable();
@@ -946,61 +957,80 @@ impl GuildDataStore {
             SnapshotError::BatchLimit
         );
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
-            for writable in [false, true] {
-            let mut tx = if writable { conn.transaction_primary_write()? } else { conn.transaction_primary_snapshot()? };
-            verify_identity(&tx, &expected)?;
+        self.with_snapshot_maintenance_conn(move |conn| {
             let (subquery, args): (&str, Vec<Value>) = if expired_only {
                 ("SELECT guild_id,enrollment_id,channel_id,message_id FROM guild_message_snapshots WHERE expires_at_ms<=?1 ORDER BY expires_at_ms LIMIT ?2",
-                 vec![Value::Integer(now_ms),Value::Integer(limit as i64)])
+                 vec![Value::Integer(now_ms), Value::Integer(limit as i64)])
             } else {
                 ("SELECT guild_id,enrollment_id,channel_id,message_id FROM guild_message_snapshots ORDER BY expires_at_ms LIMIT ?1",
                  vec![Value::Integer(limit as i64)])
             };
             let count_sql = format!("SELECT COUNT(*) FROM ({subquery})");
-            let count: i64 = tx.query_row(&count_sql, params_from_iter(args.clone()), |r| Ok(r.get(0)?))?;
-            if count == 0 {
-                let last: Option<i64> = tx.query_row(
-                    "SELECT last_cleanup_at_ms FROM guild_snapshot_health WHERE singleton=1",
-                    (), |r| Ok(r.get(0)?),
+            fn inspect(
+                tx: &impl SqlRead,
+                expected: &StoreRegistration,
+                count_sql: &str,
+                args: &[Value],
+                now_ms: i64,
+            ) -> Result<Option<i64>> {
+                verify_identity(tx, expected)?;
+                let count: i64 = tx.query_row(
+                    count_sql,
+                    params_from_iter(args.iter().cloned()),
+                    |r| Ok(r.get(0)?),
                 )?;
-                if last.is_some_and(|at| now_ms >= at && now_ms - at < 300_000) {
-                    tx.finish_read()?;
-                } else {
-                    if !writable {
-                        tx.finish_read()?;
-                        continue;
-                    }
-                    tx.prepare_reclaim()?;
-                    tx.execute_reclaim_metadata_bounded(
-                        "UPDATE guild_snapshot_health SET last_cleanup_at_ms=?1,updated_at_ms=?1 WHERE singleton=1",
-                        params![now_ms], tx.capacity_page_size()?.saturating_mul(1024),
+                if count == 0 {
+                    let last: Option<i64> = tx.query_row(
+                        "SELECT last_cleanup_at_ms FROM guild_snapshot_health WHERE singleton=1",
+                        (),
+                        |r| Ok(r.get(0)?),
                     )?;
-                    tx.commit()?;
+                    if last.is_some_and(|at| now_ms >= at && now_ms - at < 300_000) {
+                        return Ok(None);
+                    }
                 }
+                Ok(Some(count))
+            }
+            {
+                let read = conn.transaction_primary_snapshot()?;
+                let work = inspect(&read, &expected, &count_sql, &args, now_ms)?;
+                read.finish_read()?;
+                if work.is_none() {
+                    return Ok(0);
+                }
+            }
+            let mut tx = conn.transaction_primary_write()?;
+            let Some(count) = inspect(&tx, &expected, &count_sql, &args, now_ms)? else {
+                tx.finish_read()?;
+                return Ok(0);
+            };
+            if count == 0 {
+                tx.prepare_reclaim()?;
+                tx.execute_reclaim_health_bounded(
+                    "UPDATE guild_snapshot_health SET last_cleanup_at_ms=?1,updated_at_ms=?1 WHERE singleton=1",
+                    params![now_ms],
+                    tx.capacity_page_size()?.saturating_mul(1024),
+                )?;
+                tx.commit()?;
                 return Ok(0);
             }
-            if !writable {
-                tx.finish_read()?;
-                continue;
-            }
             tx.prepare_reclaim()?;
-            let delete_sql = format!("DELETE FROM guild_message_snapshots WHERE (guild_id,enrollment_id,channel_id,message_id) IN ({subquery})");
+            let delete_sql = format!(
+                "DELETE FROM guild_message_snapshots WHERE (guild_id,enrollment_id,channel_id,message_id) IN ({subquery})"
+            );
             let bound = tx.capacity_page_size()?.saturating_mul(1024);
-            tx.execute_reclaim_bounded(&delete_sql, params_from_iter(args), bound)?;
+            tx.execute_reclaim_snapshots_bounded(&delete_sql, params_from_iter(args), bound)?;
             let metadata_sql = if expired_only {
                 "UPDATE guild_snapshot_health SET last_cleanup_at_ms=?1,updated_at_ms=?1,physical_sample_at_ms=NULL,expired_count=expired_count+?2 WHERE singleton=1"
             } else {
                 "UPDATE guild_snapshot_health SET last_cleanup_at_ms=?1,updated_at_ms=?1,physical_sample_at_ms=NULL,evicted_count=evicted_count+?2 WHERE singleton=1"
             };
-            tx.execute_reclaim_metadata_bounded(
-                metadata_sql, params![now_ms, count], growth_reserve(&tx)?,
-            )?;
+            let reserve = growth_reserve_for_page_size(tx.capacity_page_size()?)?;
+            tx.execute_reclaim_health_bounded(metadata_sql, params![now_ms, count], reserve)?;
             tx.commit()?;
-            return Ok(count as usize);
-            }
-            unreachable!("write pass returns")
-        }).await
+            Ok(count as usize)
+        })
+        .await
     }
 }
 
@@ -1152,6 +1182,9 @@ mod capture_tests {
             rand::random::<u128>()
         ));
         let registration = StoreRegistration::from_parts(StoreId::new(), StorePolicy::Shared);
+        let placement =
+            GuildPlacement::from_parts(10, registration.id().clone(), format!("{:032x}", 1u128))
+                .unwrap();
         let store = GuildDataStore::initialize(
             GuildStoreOptions {
                 read_only: false,
@@ -1166,8 +1199,9 @@ mod capture_tests {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = attempts.clone();
         let writer_path = path.clone();
-        let result = store
-            .capture(move |mut tx| {
+        let write = store.authorize_guild_write(placement).await.unwrap();
+        let result = write
+            .with_capture(move |mut tx, _| {
                 let attempt = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let lost: i64 = tx.query_row(
                     "SELECT lost_count FROM guild_snapshot_health WHERE singleton=1",

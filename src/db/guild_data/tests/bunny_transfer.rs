@@ -79,7 +79,7 @@ async fn bunny_attempts_are_single_use_scoped_and_guard_generic_settlement() {
         );
     }
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF;")?;
             for sql in [
@@ -129,7 +129,7 @@ async fn bunny_attempts_are_single_use_scoped_and_guard_generic_settlement() {
         .await
         .unwrap();
     let receipts = store
-        .db
+        .test_db()
         .with_conn(|c| {
             c.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |r| {
                 Ok(r.get::<i64>(0)?)
@@ -143,7 +143,7 @@ async fn bunny_attempts_are_single_use_scoped_and_guard_generic_settlement() {
         .unwrap();
     assert_eq!(
         store
-            .db
+            .test_db()
             .with_conn(
                 |c| c.query_row("SELECT COUNT(*) FROM mutation_receipts", (), |r| Ok(r
                     .get::<i64>(

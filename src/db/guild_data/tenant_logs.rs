@@ -86,7 +86,7 @@ pub(super) enum ScopeRequirement {
     IncludingClosed,
 }
 
-fn membership(conn: &impl SqlExecutor, guild: i64) -> Result<Option<StoredMembership>> {
+fn membership(conn: &impl SqlRead, guild: i64) -> Result<Option<StoredMembership>> {
     conn.query_row("SELECT enrollment_id,joined_at_ns,active,config_revision FROM guild_memberships WHERE guild_id=?1", params![guild], |r| Ok(StoredMembership {
         id: r.get(0)?,
         joined_at_ns: r.get(1)?,
@@ -96,7 +96,7 @@ fn membership(conn: &impl SqlExecutor, guild: i64) -> Result<Option<StoredMember
 }
 
 pub(super) fn verify_membership(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     scope: &GuildDataScope,
     requirement: ScopeRequirement,
@@ -118,7 +118,7 @@ pub(super) fn verify_membership(
 
 // Compatibility adapter for data operations that require the existing tuple contract.
 pub(super) fn verify_scope(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     expected: &StoreRegistration,
     scope: &GuildDataScope,
     require_active: bool,
@@ -137,9 +137,9 @@ impl GuildDataStore {
     /// No automatic adoption, replacement, rejoin or reopening of a closed scope.
     pub async fn bind_initial_membership(&self, scope: GuildDataScope) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_bound_placement(&tx, &expected, &scope.placement)?;
             if membership(&tx, scope.guild_id())?.is_some() {
@@ -159,24 +159,23 @@ impl GuildDataStore {
     ) -> Result<Option<(GuildEnrollment, bool)>> {
         self.check_target(&placement)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                verify_bound_placement(&tx, &expected, &placement)?;
-                let row = membership(&tx, placement.guild_id())?;
-                tx.finish_read()?;
-                Ok(row.map(|stored| {
-                    (
-                        GuildEnrollment {
-                            guild_id: placement.guild_id(),
-                            id: stored.id,
-                            joined_at_ns: stored.joined_at_ns,
-                        },
-                        stored.state == MembershipState::Active,
-                    )
-                }))
-            })
-            .await
+        self.with_read_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            verify_bound_placement(&tx, &expected, &placement)?;
+            let row = membership(&tx, placement.guild_id())?;
+            tx.finish_read()?;
+            Ok(row.map(|stored| {
+                (
+                    GuildEnrollment {
+                        guild_id: placement.guild_id(),
+                        id: stored.id,
+                        joined_at_ns: stored.joined_at_ns,
+                    },
+                    stored.state == MembershipState::Active,
+                )
+            }))
+        })
+        .await
     }
 
     /// Close this exact membership and remove its log mappings atomically. Keep a
@@ -184,10 +183,10 @@ impl GuildDataStore {
     /// coordinated directory/backup cleanup and subsequent enrollment are future work.
     pub async fn close_membership(&self, scope: GuildDataScope) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 let stored =
                     verify_membership(&tx, &expected, &scope, ScopeRequirement::IncludingClosed)?;
@@ -215,7 +214,7 @@ impl GuildDataStore {
     pub async fn log_channels(&self, scope: GuildDataScope) -> Result<LogChannelSnapshot> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let revision = verify_membership(&tx, &expected, &scope, ScopeRequirement::Active)?.revision;
             let mut stmt = tx.prepare("SELECT event_type,channel_id FROM guild_log_channels WHERE guild_id=?1 AND enrollment_id=?2 ORDER BY event_type")?;
@@ -239,7 +238,7 @@ impl GuildDataStore {
         channel: Option<i64>,
     ) -> Result<String> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         anyhow::ensure!(valid_token(revision), TenantDataError::Revision);
         anyhow::ensure!(
             crate::types::EVENT_TYPES.contains(&event) && channel.is_none_or(|id| id > 0),
@@ -248,7 +247,7 @@ impl GuildDataStore {
         let revision = revision.to_owned();
         let event = event.to_owned();
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             let current_revision = verify_membership(&tx, &expected, &scope, ScopeRequirement::Active)?.revision;
             anyhow::ensure!(revision == current_revision, TenantDataError::Revision);

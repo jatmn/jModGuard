@@ -173,7 +173,7 @@ async fn shared_store_member_cleanup_and_erasure_preserve_the_other_guild() {
     assert!(store.erase_closed_scope(scope).await.unwrap());
     // A public lookup refuses the erased scope, so inspect the target rows directly.
     let remaining: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_directory WHERE guild_id=10",
@@ -212,7 +212,7 @@ async fn member_orders_seek_the_scoped_indexes_after_schema_21_upgrade() {
 
     let store = GuildDataStore::initialize(f.options(), reg).unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let count: i64 = conn.query_row(
                 "SELECT count(*) FROM guild_member_directory WHERE name_sort_key LIKE 'member %'",
@@ -344,7 +344,7 @@ async fn member_name_sort_key_skips_empty_names_after_schema_22_upgrade() {
 
     let store = GuildDataStore::initialize(f.options(), reg).unwrap();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT user_id, name_sort_key FROM guild_member_directory
@@ -447,7 +447,7 @@ async fn version_eight_upgrade_admits_existing_enrollment_once() {
             .len(),
         1
     );
-    store.db.with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_cases SET deleted=1,payload=NULL WHERE guild_id=10 AND case_id='cccccccccccccccccccccccccccccccc'",())?;tx.commit()}).await.unwrap();
+    store.test_db().with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_cases SET deleted=1,payload=NULL WHERE guild_id=10 AND case_id='cccccccccccccccccccccccccccccccc'",())?;tx.commit()}).await.unwrap();
     assert!(
         store
             .member_history(scope.clone(), 77, None, 50)
@@ -457,7 +457,7 @@ async fn version_eight_upgrade_admits_existing_enrollment_once() {
             .is_empty()
     );
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -518,7 +518,7 @@ async fn long_request_lease_commits_member_and_audit_pages_after_ninety_seconds(
 
     // The separate audit recovery lane uses the same lease budget.
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -764,7 +764,7 @@ async fn one_time_seed_batch_search_and_missing_checkpoint_fail_closed() {
         Some(61_005)
     );
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -813,7 +813,7 @@ async fn ban_retains_stay_and_same_state_delivery_remains_unresolved_observation
     assert!(!banned.is_current);
     assert_eq!(banned.departed_at_ms, None);
     let ended_unknown: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=77",
@@ -831,7 +831,7 @@ async fn ban_retains_stay_and_same_state_delivery_remains_unresolved_observation
         .unwrap();
     assert_eq!(departed.completed_stay_ms, Some(2_500));
     let ended_unknown: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=77",
@@ -877,7 +877,7 @@ async fn pending_ban_fences_cleanup_until_verified_or_failed() {
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -1010,7 +1010,7 @@ async fn complete_for_checks(store: &GuildDataStore, scope: &GuildDataScope) {
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -1055,7 +1055,7 @@ async fn directory_totals_report_import_and_gap_coverage() {
     assert_eq!((importing.current, importing.known), (1, 1));
     assert_eq!(importing.coverage, DirectoryCoverage::Importing);
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -1283,11 +1283,7 @@ async fn display_names_read_only_name_columns_in_one_bounded_lookup() {
         local.observe_member(scope.clone(), member).await.unwrap();
     }
     let (fixture, db) = HranaFixture::sqlite_backed_database(&f.store_path).await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    };
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
     let ids = vec![big, 82, 81, 80, 79, 78, 77];
     let directory_reads = |statements: Vec<String>| {
         statements
@@ -1461,7 +1457,7 @@ async fn closed_scope_erasure_removes_pending_rejoin_notes() {
     store.close_membership(scope.clone()).await.unwrap();
     assert!(store.erase_closed_scope(scope.clone()).await.unwrap());
     let pending: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_pending_rejoin_notes WHERE guild_id=10",
@@ -1522,7 +1518,7 @@ async fn current_rejoin_note_pairs_receipt_with_the_current_stay() {
     let receipt_scope = scope.clone();
     let receipt_stay = old_stay.clone();
     let changed = store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "UPDATE guild_member_pending_rejoin_notes SET stay_id=?4,joined_at_ms=1000
@@ -1578,11 +1574,7 @@ async fn rejoin_receipt_timeout_reopens_a_verified_stay_snapshot() {
         .unwrap()
         .unwrap();
     let (fixture, db) = HranaFixture::sqlite_backed_database(&f.store_path).await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    };
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
 
     fixture.timeout_next_matching_cursor("guild_member_pending_rejoin_notes");
     let before = fixture.read_begins();
@@ -1620,7 +1612,7 @@ async fn live_and_page_rejoins_use_new_stays_without_old_join_reuse() {
         Some(2_500)
     );
     let stays: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=10",
@@ -1716,7 +1708,7 @@ async fn live_and_page_rejoins_use_new_stays_without_old_join_reuse() {
         Some(5_500)
     );
     let stay: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT joined_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=10",
@@ -1793,7 +1785,7 @@ async fn changed_join_and_delayed_leave_preserve_new_stay() {
         )
         .await
         .unwrap();
-    let stays=store.db.with_conn(|conn|{let mut stmt=conn.prepare("SELECT joined_at_ms,ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=11 ORDER BY joined_at_ms")?;let rows=stmt.query_map((),|r|Ok((r.get::<i64>(0)?,r.get::<bool>(1)?)))?;rows.collect::<std::result::Result<Vec<_>,_>>()} ).await.unwrap();
+    let stays=store.test_db().with_conn(|conn|{let mut stmt=conn.prepare("SELECT joined_at_ms,ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=11 ORDER BY joined_at_ms")?;let rows=stmt.query_map((),|r|Ok((r.get::<i64>(0)?,r.get::<bool>(1)?)))?;rows.collect::<std::result::Result<Vec<_>,_>>()} ).await.unwrap();
     assert_eq!(stays, vec![(500, true), (3_000, false)]);
     assert!(matches!(
         store
@@ -1834,7 +1826,7 @@ async fn missing_cache_departure_uses_saved_join_and_positive_update_starts_new_
     assert!(member.is_current);
     assert_eq!(member.joined_at_ms, Some(2_500));
     assert_eq!(member.departed_at_ms, None);
-    let stays = store.db.with_conn(|conn| {
+    let stays = store.test_db().with_conn(|conn| {
         let mut stmt = conn.prepare("SELECT joined_at_ms,departed_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=21 ORDER BY joined_at_ms")?;
         let rows = stmt.query_map((), |r| Ok((r.get::<Option<i64>>(0)?, r.get::<Option<i64>>(1)?)))?;
         rows.collect::<std::result::Result<Vec<_>,_>>()
@@ -1903,7 +1895,7 @@ async fn delayed_old_join_update_cannot_resurrect_departed_member() {
     assert_eq!(check.user_id, 23);
     assert_eq!(check.revision, member.revision);
     let stays: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=23",
@@ -1942,7 +1934,7 @@ async fn older_join_token_cannot_replace_current_newer_stay() {
     assert_eq!(check.user_id, 24);
     assert_eq!(check.revision, member.revision);
     let stays: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_stays WHERE guild_id=10 AND user_id=24",
@@ -2214,7 +2206,7 @@ async fn verified_absence_has_unknown_event_time_and_gap_cleanup_is_targeted() {
         "unknown event time paginates by verification time without inventing a dated departure"
     );
     let ended: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=12",
@@ -2237,7 +2229,7 @@ async fn verified_absence_has_unknown_event_time_and_gap_cleanup_is_targeted() {
     assert_eq!(departed.departed_at_ms, 2_200);
     assert_eq!(departed.completed_stay_ms, Some(1_700));
     let stay: (Option<i64>, bool) = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT departed_at_ms,ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=12",
@@ -2464,7 +2456,7 @@ async fn retry_requeues_audit_pagination_stall_after_initial_complete() {
         .initialize_member_directory(scope.clone(), 42, 5_000)
         .await
         .unwrap();
-    store.db.with_conn(|conn| {
+    store.test_db().with_conn(|conn| {
         let mut tx = conn.transaction_primary_write()?;
         tx.ensure_mutation_receipt()?;
         tx.member_execute(
@@ -2515,7 +2507,7 @@ async fn retry_does_not_resume_paused_reconciliation_for_stalled_audit() {
         .initialize_member_directory(scope.clone(), 42, 5_000)
         .await
         .unwrap();
-    store.db.with_conn(|conn| {
+    store.test_db().with_conn(|conn| {
         let mut tx = conn.transaction_primary_write()?;
         tx.ensure_mutation_receipt()?;
         tx.member_execute("UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10", ())?;
@@ -2585,7 +2577,7 @@ async fn control_status_failure_rolls_back_instead_of_reporting_committed_failur
     // A trigger changes the bot identity after the control update, so the
     // subsequent status projection fails. The control must roll back with it.
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "CREATE TRIGGER bad_pause_status AFTER UPDATE OF status ON guild_member_sync WHEN NEW.status='paused' BEGIN UPDATE guild_member_seed SET bot_id=999 WHERE guild_id=NEW.guild_id; END;",
@@ -2607,7 +2599,7 @@ async fn control_status_failure_rolls_back_instead_of_reporting_committed_failur
             .is_err()
     );
     let (state, bot_id): (String, i64) = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT s.status,seed.bot_id FROM guild_member_sync s JOIN guild_member_seed seed USING(guild_id) WHERE s.guild_id=10",
@@ -2705,7 +2697,7 @@ async fn foreign_audit_recovery_commit_survives_modest_capacity_headroom() {
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let allocated = crate::capacity::sample(conn)?.allocated_bytes;
             conn.set_test_capacity_limits(
@@ -2747,7 +2739,7 @@ async fn foreign_audit_recovery_commit_survives_modest_capacity_headroom() {
         .expect("foreign audit must materialize a guild case");
     assert!(!case.removed);
     let indexed: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND user_id=55",
@@ -2799,7 +2791,7 @@ async fn retry_clears_only_permission_deadline_and_audit_only_keeps_completion()
             .unwrap()
             .is_some()
     );
-    store.db.with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10",())?;tx.member_execute("UPDATE guild_member_sync SET phase='complete',status='complete',lease_owner=NULL,lease_until_ms=NULL WHERE guild_id=10",())?;tx.commit()}).await.unwrap();
+    store.test_db().with_conn(|conn|{let mut tx=conn.transaction_primary_write()?;tx.ensure_mutation_receipt()?;tx.member_execute("UPDATE guild_member_seed SET initial_completed_at_ms=5000 WHERE guild_id=10",())?;tx.member_execute("UPDATE guild_member_sync SET phase='complete',status='complete',lease_owner=NULL,lease_until_ms=NULL WHERE guild_id=10",())?;tx.commit()}).await.unwrap();
     store
         .mark_member_reconciliation_needed(
             scope.clone(),
@@ -3094,7 +3086,7 @@ async fn confirmed_ban_page_closes_open_stay_without_leave_time() {
     assert_eq!(member.joined_at_ms, Some(500));
     assert_eq!(member.departed_at_ms, None);
     let ended_unknown: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=63",
@@ -3115,7 +3107,7 @@ async fn confirmed_ban_page_closes_open_stay_without_leave_time() {
     let resolved = store.get_member(scope.clone(), 63).await.unwrap().unwrap();
     assert_eq!(resolved.departed_at_ms, Some(17_000));
     let ended_unknown: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=63",
@@ -3616,7 +3608,7 @@ async fn eligible_first_status_is_queued_but_admitted_missing_metadata_fails_clo
         admitted.run_id
     );
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -4938,7 +4930,7 @@ async fn version_nine_upgrade_preserves_completion_and_unknown_time_history() {
     assert_eq!(history.entries[0].kind, "ban_absent_state_observation");
     assert_eq!(history.entries[0].occurred_at_ms, None);
     let version: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
         .await
         .unwrap();
@@ -4996,7 +4988,7 @@ async fn version_ten_upgrade_preserves_existing_run_and_marks_old_phase_counts_u
     assert_eq!(status.audit_processed, None);
     assert!(status.local_history_complete);
     let version: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
         .await
         .unwrap();
@@ -5046,7 +5038,7 @@ async fn legacy_case_backfill_retains_only_confirmed_bans() {
     // Remove the row made by the live trigger before recording the departures.
     let enrollment_id = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "DELETE FROM guild_member_directory WHERE guild_id=10 AND enrollment_id=?1 AND user_id=84",
@@ -5218,7 +5210,7 @@ async fn admitted_missing_sync_job_rejects_controls_without_reseeding() {
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -5492,7 +5484,7 @@ async fn measured_second_member_page_accounts_for_competing_paced_check() {
         .await
         .unwrap();
     let measured: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT member_page_interval_ms FROM guild_member_sync WHERE guild_id=10",
@@ -5693,7 +5685,7 @@ async fn completed_audit_recovery_clears_only_a_short_restart_gap() {
     assert_eq!((status.gap_at, status.reconciliation_reason), (None, None));
     // Cleanup keeps its membership-check boundary across the cleared gap.
     let gap_at: Option<i64> = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT gap_at_ms FROM guild_member_seed WHERE guild_id=10",
@@ -5735,7 +5727,7 @@ async fn completed_audit_recovery_clears_only_a_short_restart_gap() {
             "{first:?} then {second:?} must need Reconcile"
         );
         store
-            .db
+            .test_db()
             .with_conn(|conn| {
                 let mut tx = conn.transaction_primary_write()?;
                 tx.ensure_mutation_receipt()?;
@@ -6027,7 +6019,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
     }
 
     reopened
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "CREATE TRIGGER refuse_unresolved_delete BEFORE DELETE ON guild_member_unresolved_audits BEGIN SELECT RAISE(ABORT,'test rollback'); END",
@@ -6057,7 +6049,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
             .is_none()
     );
     reopened
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "DROP TRIGGER refuse_unresolved_delete",
@@ -6137,7 +6129,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
         .unwrap()
         .unwrap();
     let revision_before: i64 = reopened
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77",
@@ -6159,7 +6151,7 @@ async fn own_audit_stages_until_exact_link_then_replay_keeps_distinct_actions() 
         .await
         .unwrap();
     let revision_after: i64 = reopened
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT revision FROM guild_member_directory WHERE guild_id=10 AND user_id=77",
@@ -6394,13 +6386,13 @@ async fn version_eleven_upgrade_keeps_completed_seed_and_reconcile_cursor() {
         .unwrap();
     assert_eq!(claim.cursor.as_deref(), Some("123"));
     let version: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| conn.query_row("PRAGMA user_version", (), |r| Ok(r.get(0)?)))
         .await
         .unwrap();
     assert_eq!(version, VERSION);
     let unresolved_table: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='guild_member_unresolved_audits'", (), |r| Ok(r.get(0)?)))
         .await
         .unwrap();
@@ -6914,7 +6906,7 @@ async fn linking_an_audit_that_is_already_attached_still_retains_the_unban() {
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let mut tx = conn.transaction_primary_write()?;
             tx.ensure_mutation_receipt()?;
@@ -7621,13 +7613,9 @@ async fn coverage_gap_mark_commits_with_hrana_latency_within_transaction_lifetim
         elapsed,
     )
     .await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    }
-    .with_core_write_fence(core_db);
-    assert!(remote.db.is_remote());
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
+        .with_core_write_fence(core_db);
+    assert!(remote.test_db().is_remote());
 
     remote
         .mark_member_reconciliation_needed(
@@ -7661,7 +7649,7 @@ async fn coverage_gap_mark_commits_with_hrana_latency_within_transaction_lifetim
         .await
         .unwrap();
     fixture.assert_committed_within_lifetime(2);
-    let persisted = local.db.with_conn(|conn| {
+    let persisted = local.test_db().with_conn(|conn| {
         conn.query_row(
             "SELECT s.reconciliation_needed,s.reconciliation_reason,s.gap_at_ms,s.gap_generation,a.status,a.restart_requested_at_ms FROM guild_member_seed s JOIN guild_member_audit_recovery a USING(guild_id,enrollment_id) WHERE s.guild_id=10",
             (),
@@ -7685,7 +7673,7 @@ async fn coverage_gap_persisted_mark(
     store: &GuildDataStore,
 ) -> (bool, Option<String>, i64, i64, i64) {
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT s.reconciliation_needed,s.reconciliation_reason,s.gap_generation,s.directory_revision,(SELECT COUNT(*) FROM guild_member_audit_recovery a WHERE a.guild_id=s.guild_id)+(SELECT COUNT(*) FROM mutation_receipts) FROM guild_member_seed s WHERE s.guild_id=10",
@@ -7698,12 +7686,8 @@ async fn coverage_gap_persisted_mark(
 }
 
 fn armed_coverage_gap_store(local: &GuildDataStore, catalog: &Db) -> GuildDataStore {
-    GuildDataStore {
-        db: local.db.clone(),
-        expected: local.expected.clone(),
-        core: None,
-    }
-    .with_core_write_fence(catalog.clone())
+    GuildDataStore::from_parts_for_test(local.test_db().clone(), local.expected.clone(), None)
+        .with_core_write_fence(catalog.clone())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7744,11 +7728,7 @@ async fn assert_coverage_gap_epoch_race(http: bool) {
         .await;
         (
             Some(fixture),
-            GuildDataStore {
-                db,
-                expected: local.expected.clone(),
-                core: None,
-            },
+            GuildDataStore::from_parts_for_test(db, local.expected.clone(), None),
         )
     } else {
         (None, local.clone())
@@ -7757,7 +7737,7 @@ async fn assert_coverage_gap_epoch_race(http: bool) {
     let before = coverage_gap_persisted_mark(&local).await;
     let path = f.store_path.clone();
     super::super::member_directory::test_set_coverage_gap_after_writer_fence(
-        remote.db.path(),
+        remote.test_db().path(),
         Some(Box::new(move || {
             let conn = crate::db_compat::Connection::open(&path).unwrap();
             conn.execute_batch_bounded(
@@ -7772,7 +7752,7 @@ async fn assert_coverage_gap_epoch_race(http: bool) {
         .await
         .unwrap_err();
     super::super::member_directory::test_set_coverage_gap_after_writer_fence(
-        remote.db.path(),
+        remote.test_db().path(),
         None,
     );
     assert!(super::lease_rejected(&error), "{error:#}");
@@ -7791,12 +7771,8 @@ async fn coverage_gap_mark_requires_the_replacement_epoch_over_http() {
         std::time::Duration::from_secs(5),
     )
     .await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    }
-    .with_core_write_fence(f.catalog.clone());
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
+        .with_core_write_fence(f.catalog.clone());
     // First no epoch exists; then the old epoch remains until propagation.
     for (index, owner) in ["ab".repeat(16), "cd".repeat(16)].into_iter().enumerate() {
         assert!(
@@ -7869,14 +7845,17 @@ async fn coverage_gap_mark_rolls_back_when_the_lease_is_lost_before_commit() {
     let remote = armed_coverage_gap_store(&local, &f.catalog);
     let before = coverage_gap_persisted_mark(&local).await;
     super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.db.path(),
+        remote.test_db().path(),
         Some(delete_active_bot_lease(f.catalog_path.clone())),
     );
     let error = remote
         .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(remote.db.path(), None);
+    super::super::member_directory::test_set_coverage_gap_after_batch(
+        remote.test_db().path(),
+        None,
+    );
     assert!(super::lease_rejected(&error), "{error:#}");
     assert_eq!(coverage_gap_persisted_mark(&local).await, before);
     assert!(!before.0);
@@ -7918,22 +7897,21 @@ async fn coverage_gap_mark_rolls_back_when_the_lease_is_lost_before_commit_over_
         .unwrap();
     let (_fixture, db) =
         HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    }
-    .with_core_write_fence(f.catalog.clone());
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
+        .with_core_write_fence(f.catalog.clone());
     let before = coverage_gap_persisted_mark(&local).await;
     super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.db.path(),
+        remote.test_db().path(),
         Some(delete_active_bot_lease(f.catalog_path.clone())),
     );
     let error = remote
         .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(remote.db.path(), None);
+    super::super::member_directory::test_set_coverage_gap_after_batch(
+        remote.test_db().path(),
+        None,
+    );
     assert!(super::lease_rejected(&error), "{error:#}");
     assert_eq!(coverage_gap_persisted_mark(&local).await, before);
     assert!(!before.0);
@@ -7973,12 +7951,8 @@ async fn assert_admitted_lease_loss_rolls_back(http: bool, kind: AdmittedLeaseLo
         let (fixture, db) =
             HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5))
                 .await;
-        let remote = GuildDataStore {
-            db,
-            expected: local.expected.clone(),
-            core: None,
-        }
-        .with_core_write_fence(f.catalog.clone());
+        let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None)
+            .with_core_write_fence(f.catalog.clone());
         http_fixture = Some(fixture);
         remote
     } else {
@@ -7988,7 +7962,7 @@ async fn assert_admitted_lease_loss_rolls_back(http: bool, kind: AdmittedLeaseLo
     let catalog = f.catalog.clone();
     let path = f.catalog_path.clone();
     super::super::member_directory::test_set_coverage_gap_after_batch(
-        remote.db.path(),
+        remote.test_db().path(),
         Some(Box::new(move || {
             let conn = Connection::open(&path).unwrap();
             match kind {
@@ -8024,7 +7998,10 @@ async fn assert_admitted_lease_loss_rolls_back(http: bool, kind: AdmittedLeaseLo
         .mark_member_reconciliation_needed(scope, CoverageGap::Observed("gateway_gap"), 3_000)
         .await
         .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_batch(remote.db.path(), None);
+    super::super::member_directory::test_set_coverage_gap_after_batch(
+        remote.test_db().path(),
+        None,
+    );
     assert!(super::lease_rejected(&error), "{error:#}");
     assert_eq!(coverage_gap_persisted_mark(&local).await, before);
     assert!(!before.0);
@@ -8058,7 +8035,7 @@ async fn coverage_gap_receipt_admission_fails_before_begin() {
     let (_f, store, scope) = ready_with_probe(&probe).await;
     complete_for_checks(&store, &scope).await;
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','1');",
@@ -8072,7 +8049,7 @@ async fn coverage_gap_receipt_admission_fails_before_begin() {
     let queries_for_hook = queries_before_admission.clone();
     let probe_for_hook = probe.clone();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.db.path(),
+        store.test_db().path(),
         Some(Box::new(move || {
             queries_for_hook.store(
                 probe_for_hook.queries(),
@@ -8119,7 +8096,7 @@ async fn assert_restore_fence_after_admission_rolls_back(
     complete_for_checks(&local, &scope).await;
     if meta_present {
         local
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta(key,value) VALUES('restore_fence','0');",
@@ -8132,11 +8109,7 @@ async fn assert_restore_fence_after_admission_rolls_back(
     }
     let (_fixture, db) =
         HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    };
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
     remote
         .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("first_gap"), 3_000)
         .await
@@ -8144,12 +8117,12 @@ async fn assert_restore_fence_after_admission_rolls_back(
     let before = coverage_gap_persisted_mark(&local).await;
     let local_for_hook = local.clone();
     super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
-        remote.db.path(),
+        remote.test_db().path(),
         Some(Box::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.block_on(async {
                     local_for_hook
-                        .db
+                        .test_db()
                         .with_conn(move |conn| {
                             let mut tx = conn.transaction_primary_write()?;
                             tx.ensure_mutation_receipt()?;
@@ -8182,7 +8155,7 @@ async fn assert_restore_fence_after_admission_rolls_back(
         .await
         .unwrap_err();
     super::super::member_directory::test_set_coverage_gap_after_receipt_admission(
-        remote.db.path(),
+        remote.test_db().path(),
         None,
     );
     assert!(
@@ -8221,7 +8194,7 @@ async fn remote_cleanup_lookup_takes_the_writer_lock_only_to_queue_a_check() {
         let (f, local, scope) = ready().await;
         complete_for_checks(&local, &scope).await;
         local
-            .db
+            .test_db()
             .with_conn(move |conn| {
                 let mut tx = conn.transaction_primary_write()?;
                 tx.ensure_mutation_receipt()?;
@@ -8252,11 +8225,7 @@ async fn remote_cleanup_lookup_takes_the_writer_lock_only_to_queue_a_check() {
         let (fixture, db) =
             HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5))
                 .await;
-        let remote = GuildDataStore {
-            db,
-            expected: local.expected.clone(),
-            core: None,
-        };
+        let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
         let begins = fixture.immediate_begins();
         let candidate = remote
             .next_member_cleanup_candidate(scope.clone(), now_ms)
@@ -8293,11 +8262,7 @@ async fn coverage_gap_mark_returns_rate_limit_before_begin_without_backoff() {
     complete_for_checks(&local, &scope).await;
     let (fixture, db) =
         HranaFixture::delayed_database(&f.store_path, Duration::ZERO, Duration::from_secs(5)).await;
-    let remote = GuildDataStore {
-        db,
-        expected: local.expected.clone(),
-        core: None,
-    };
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
     fixture.fail_next_meta_probe();
     let begins = fixture.immediate_begins();
     let error = tokio::time::timeout(
@@ -8345,7 +8310,7 @@ async fn coverage_gap_mark_rolls_back_mid_batch_and_retries() {
     let (_f, store, scope) = ready().await;
     complete_for_checks(&store, &scope).await;
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded(
                 "CREATE TRIGGER coverage_gap_fail BEFORE INSERT ON guild_member_audit_recovery BEGIN SELECT RAISE(ABORT, 'injected mark failure'); END",
@@ -8373,7 +8338,7 @@ async fn coverage_gap_mark_rolls_back_mid_batch_and_retries() {
         .unwrap();
     assert!(!status.reconciliation_needed);
     store
-        .db
+        .test_db()
         .with_conn(|conn| {
             conn.execute_batch_bounded("DROP TRIGGER coverage_gap_fail", 64 * 1024 * 1024)?;
             Ok(())
@@ -8470,16 +8435,18 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         let entered = Mutex::new(Some(entered_tx));
         let (release_tx, release_rx) = mpsc::channel();
         let release = Mutex::new(release_rx);
-        first.db.install_commit_lease_probe(Arc::new(move |commit| {
-            if let Some(entered) = entered.lock().unwrap().take() {
-                let _ = entered.send(());
-                release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))?;
-            }
-            commit()
-        }));
+        first
+            .test_db()
+            .install_commit_lease_probe(Arc::new(move |commit| {
+                if let Some(entered) = entered.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))?;
+                }
+                commit()
+            }));
         let first_scope = scope.clone();
         let reconcile_run = claim.run_id.clone();
         let first_claim = claim.clone();
@@ -8521,10 +8488,10 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
             }
         };
         tokio::pin!(rival);
-        let idle_before = store.db.connections.idle.lock().unwrap().len();
+        let idle_before = store.test_db().connections.idle.lock().unwrap().len();
         assert!(idle_before > 0);
         let rival_entered = async {
-            while store.db.connections.idle.lock().unwrap().len() == idle_before {
+            while store.test_db().connections.idle.lock().unwrap().len() == idle_before {
                 tokio::task::yield_now().await;
             }
         };
@@ -8576,7 +8543,7 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         assert!(status.reconciliation_needed, "mark_first={mark_first}");
         assert_eq!(status.reconciliation_reason.as_deref(), Some("newer_gap"));
         let generation = store
-            .db
+            .test_db()
             .with_conn(|conn| {
                 conn.query_row(
                     "SELECT gap_generation FROM guild_member_seed WHERE guild_id=10",
@@ -8596,7 +8563,7 @@ async fn coverage_gap_mark_batches_writes_for_remote_transport() {
     let probe = std::sync::Arc::new(crate::db_compat::StartupProbe::default());
     let (_f, mut store, scope) = ready_with_probe(&probe).await;
     complete_for_checks(&store, &scope).await;
-    crate::db::test_mark_connection_pool_remote(&mut store.db);
+    crate::db::test_mark_connection_pool_remote(store.test_db_mut());
     let queries = probe.queries();
     store
         .mark_member_reconciliation_needed(
@@ -8640,7 +8607,7 @@ async fn coverage_gap_mark_skips_audit_recovery_until_initial_completion() {
         .await
         .unwrap();
     let audit: Option<i64> = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx
@@ -8679,7 +8646,7 @@ async fn coverage_gap_mark_rejects_closed_membership() {
         .unwrap_err();
     assert!(error.is::<TenantDataError>());
     let audit: Option<i64> = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx
@@ -8705,7 +8672,7 @@ async fn coverage_gap_mark_rejects_membership_closed_after_scope_check() {
     let store_for_close = store.clone();
     let scope_for_close = scope.clone();
     super::super::member_directory::test_set_coverage_gap_after_scope_verify(
-        store.db.path(),
+        store.test_db().path(),
         Some(Box::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle
@@ -8722,10 +8689,13 @@ async fn coverage_gap_mark_rejects_membership_closed_after_scope_check() {
         )
         .await
         .unwrap_err();
-    super::super::member_directory::test_set_coverage_gap_after_scope_verify(store.db.path(), None);
+    super::super::member_directory::test_set_coverage_gap_after_scope_verify(
+        store.test_db().path(),
+        None,
+    );
     assert!(error.is::<TenantDataError>());
     let reconciliation_needed: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx.query_row(
@@ -8748,12 +8718,12 @@ async fn coverage_gap_mark_rejects_stale_directory_revision_snapshot() {
     complete_for_checks(&store, &scope).await;
     let store_for_bump = store.clone();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.db.path(),
+        store.test_db().path(),
         Some(Box::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.block_on(async {
                     store_for_bump
-                        .db
+                        .test_db()
                         .with_conn(|conn| {
                             let mut tx = conn.transaction_primary_write()?;
                             tx.ensure_mutation_receipt()?;
@@ -8779,12 +8749,12 @@ async fn coverage_gap_mark_rejects_stale_directory_revision_snapshot() {
         .await
         .unwrap_err();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.db.path(),
+        store.test_db().path(),
         None,
     );
     assert!(error.is::<TenantDataError>());
     let reconciliation_needed: bool = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx.query_row(
@@ -8807,12 +8777,12 @@ async fn coverage_gap_mark_rejects_foreign_gap_reason_at_bumped_revision() {
     complete_for_checks(&store, &scope).await;
     let store_for_bump = store.clone();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.db.path(),
+        store.test_db().path(),
         Some(Box::new(move || {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.block_on(async {
                     store_for_bump
-                        .db
+                        .test_db()
                         .with_conn(|conn| {
                             let mut tx = conn.transaction_primary_write()?;
                             tx.ensure_mutation_receipt()?;
@@ -8838,12 +8808,12 @@ async fn coverage_gap_mark_rejects_foreign_gap_reason_at_bumped_revision() {
         .await
         .unwrap_err();
     super::super::member_directory::test_set_coverage_gap_after_revision_snapshot(
-        store.db.path(),
+        store.test_db().path(),
         None,
     );
     assert!(error.is::<TenantDataError>());
     let reason: Option<String> = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx.query_row(
@@ -8893,7 +8863,7 @@ async fn coverage_gap_mark_is_idempotent_across_retries() {
         .await
         .unwrap();
     let generation: i64 = store
-        .db
+        .test_db()
         .with_conn(|conn| {
             let tx = conn.transaction_primary_snapshot()?;
             let row = tx.query_row(
@@ -8954,7 +8924,7 @@ async fn member_page_statements_scale_by_batch_not_by_member() {
 async fn cleanup_candidate_plan_uses_the_existing_scoped_index() {
     let (_fixture, store, scope) = ready().await;
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             crate::db::tests::assert_index_plan(
                 conn,
@@ -9073,7 +9043,7 @@ async fn member_case_entries_lookup_is_index_bounded_before_payload_join() {
     assert_eq!(entries.len(), 8);
     assert_eq!(entries[0].occurred_at_ms, Some(2_000_000));
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             let sql = GuildDataStore::member_case_entries_lookup_sql();
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -9152,7 +9122,7 @@ async fn member_subject_case_entries_lookup_is_index_bounded_during_backfill() {
     assert!(truncated);
     assert_eq!(entries.len(), 8);
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             let sql = GuildDataStore::member_case_entries_lookup_sql();
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -9222,7 +9192,7 @@ async fn member_case_entries_reports_stale_while_index_backfill_pending() {
         .unwrap();
     let enrollment_id = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2",
@@ -9284,7 +9254,7 @@ async fn member_case_entries_reports_stale_for_nonempty_partial_index_during_bac
     let enrollment_id = scope.enrollment.id.clone();
     let enrollment_for_lookup = enrollment_id.clone();
     let older_case_id = store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.query_row(
                 "SELECT case_id FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2 ORDER BY occurred_at_ms ASC LIMIT 1",
@@ -9295,7 +9265,7 @@ async fn member_case_entries_reports_stale_for_nonempty_partial_index_during_bac
         .await
         .unwrap();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "DELETE FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2 AND case_id=?3",
@@ -9518,7 +9488,7 @@ async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
     }
     let enrollment_id = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "INSERT INTO guild_member_case_index(guild_id,enrollment_id,user_id,case_id,action_kind,occurred_at_ms) VALUES(10,?1,?2,'missing-old','kick',1)",
@@ -9539,7 +9509,7 @@ async fn member_case_entries_index_gap_is_limited_to_the_recent_window() {
     let enrollment_id = scope.enrollment.id.clone();
     let plan_scope = scope.clone();
     store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.execute_bounded(
                 "INSERT INTO guild_member_case_index(guild_id,enrollment_id,user_id,case_id,action_kind,occurred_at_ms) VALUES(10,?1,?2,'missing-new','kick',50000)",
@@ -9638,7 +9608,7 @@ async fn record_case_commits_when_member_case_trigger_populates_index() {
         RecordCase::Created(case_id)
     );
     let indexed = store
-        .db
+        .test_db()
         .with_conn(move |conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM guild_member_case_index WHERE guild_id=10 AND enrollment_id=?1 AND user_id=?2",
@@ -9700,4 +9670,146 @@ async fn member_case_entries_includes_audit_import_after_backfill() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].kind, "ban");
     assert_eq!(entries[0].occurred_at_ms, Some(12_000));
+}
+
+#[tokio::test]
+async fn next_member_cleanup_candidate_refuses_target_check_write_while_guild_fenced() {
+    let (f, store, scope) = ready().await;
+    let store = store.with_core_write_fence(f.catalog.clone());
+    store
+        .initialize_member_directory(scope.clone(), 42, 1_000)
+        .await
+        .unwrap();
+    store
+        .observe_member(scope.clone(), observed(85, Some(500), 1_000))
+        .await
+        .unwrap();
+    store.depart_member(scope.clone(), 85, 1_100).await.unwrap();
+
+    let destination = StoreId::parse(&format!("{:032x}", 99u128)).unwrap();
+    register_store(
+        &f.catalog,
+        destination.clone(),
+        StorePolicy::Dedicated {
+            guild_id: scope.guild_id(),
+        },
+    )
+    .await
+    .unwrap();
+    let generation = format!("{:032x}", 100u128);
+    store
+        .publish_guild_write_fence(
+            scope.guild_id(),
+            2_000,
+            &generation,
+            destination.as_str(),
+            &generation,
+        )
+        .await
+        .unwrap();
+
+    let error = store
+        .next_member_cleanup_candidate(scope.clone(), 301_101)
+        .await
+        .unwrap_err();
+    assert!(
+        error.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced, got {error:#}"
+    );
+    assert!(
+        store
+            .next_member_target_check(scope.clone(), 301_101)
+            .await
+            .unwrap()
+            .is_none(),
+        "fenced cleanup lookup must not queue a target check"
+    );
+
+    let guild_id = scope.guild_id();
+    f.catalog
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "DELETE FROM guild_write_fences WHERE guild_id=?1",
+                params![guild_id],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Even after the core pre-check passes (simulating a fence published
+    // between authorize_guild_write and BEGIN IMMEDIATE), guild_local_write_fence
+    // must still block both ordinary writes and mark_coverage_gap under the guild
+    // writer lock.
+    let local_err = store
+        .next_member_cleanup_candidate(scope.clone(), 301_101)
+        .await
+        .unwrap_err();
+    assert!(
+        local_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from local fence, got {local_err:#}"
+    );
+    let gap_err = store
+        .mark_member_reconciliation_needed(scope.clone(), CoverageGap::Observed("fenced"), 301_101)
+        .await
+        .unwrap_err();
+    assert!(
+        gap_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from mark_coverage_gap local fence, got {gap_err:#}"
+    );
+    let snap_err = store
+        .observe_snapshot(
+            scope.clone(),
+            SnapshotObservation {
+                channel_id: 50,
+                message_id: 500,
+                fields: SnapshotFields {
+                    author_id: Some(85),
+                    author_name: Some("user".into()),
+                    content: Some("hello".into()),
+                    content_truncated: false,
+                    content_original_bytes: None,
+                    attachments: Some(Vec::new()),
+                    attachments_truncated: false,
+                    attachments_omitted: None,
+                },
+                created_at_ms: 1_000,
+                observed_at_ms: 1_000,
+                edit_at_ms: None,
+                coverage_epoch: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        snap_err.downcast_ref::<GuildWriteFenced>().is_some(),
+        "expected GuildWriteFenced from capture local fence, got {snap_err:#}"
+    );
+
+    store
+        .test_db()
+        .with_conn(move |conn| {
+            conn.execute_bounded(
+                "DELETE FROM guild_local_write_fence WHERE guild_id=?1",
+                params![guild_id],
+                65_536,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .next_member_cleanup_candidate(scope.clone(), 301_101)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let check = store
+        .next_member_target_check(scope, 301_101)
+        .await
+        .unwrap()
+        .expect("unfenced cleanup lookup queues the target check");
+    assert_eq!(check.user_id, 85);
+    assert_eq!(check.reason, "cleanup_before_initial_coverage");
 }

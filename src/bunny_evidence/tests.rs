@@ -1,7 +1,7 @@
 use super::*;
 use crate::db::guild_stores::*;
 use crate::db::{Db, GuildEnrollment};
-use crate::db_compat::{Connection, SqlExecutor};
+use crate::db_compat::Connection;
 use hyper::service::service_fn;
 use std::collections::HashMap;
 use std::io::Cursor;

@@ -158,7 +158,7 @@ async fn snapshot(store: &GuildDataStore, scope: &GuildDataScope, message: i64, 
 fn count(store: &GuildDataStore, sql: &str) -> i64 {
     let sql = sql.to_owned();
     store
-        .db
+        .test_db()
         .with_conn_sync(move |conn| conn.query_row(&sql, (), |r| Ok(r.get::<i64>(0)?)))
         .unwrap()
 }
@@ -166,7 +166,7 @@ fn count(store: &GuildDataStore, sql: &str) -> i64 {
 fn seed_directory(store: &GuildDataStore, scope: &GuildDataScope) {
     let enrollment = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn_sync(move |conn| {
             conn.execute_batch_bounded(
                 &format!(
@@ -485,7 +485,7 @@ async fn erasure_redacts_cases_history_evidence_and_member_data_for_one_account(
 
     // Without a grant the case and its history remain immutable.
     let enrollment = scope.enrollment.id.clone();
-    let blocked = store.db.with_conn_sync(move |conn| {
+    let blocked = store.test_db().with_conn_sync(move |conn| {
         conn.execute_batch_bounded(
             &format!("UPDATE guild_case_history SET payload='{{}}' WHERE guild_id=10 AND enrollment_id='{enrollment}'"),
             1024 * 1024,
@@ -735,7 +735,7 @@ async fn interrupted_erasure_resumes_without_double_counting_or_early_completion
     // A ban for the requester is still being recorded.
     let enrollment = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn_sync(move |conn| {
             conn.execute_batch_bounded(
                 &format!("INSERT INTO guild_member_pending_bans VALUES(10,'{enrollment}',{SUBJECT},'op',1,1)"),
@@ -808,7 +808,7 @@ async fn interrupted_erasure_resumes_without_double_counting_or_early_completion
 
     let enrollment = scope.enrollment.id.clone();
     store
-        .db
+        .test_db()
         .with_conn_sync(move |conn| {
             conn.execute_batch_bounded(
                 &format!(

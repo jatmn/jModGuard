@@ -2499,18 +2499,21 @@ pub async fn mark_enrolled_unbanned(
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
         super::enrollments::verify_enrollment_conn(&tx, &enrollment)?;
-        super::guild_stores::refuse_fenced_write(&tx, enrollment.guild_id)?;
-        tx.ensure_mutation_receipt()?;
-        super::gateway_ban_deliveries::record_unban_boundary_conn(
-            &tx,
-            &enrollment,
-            user_id,
-            &observed_at,
-        )?;
-        tx.execute_matching(
-            "UPDATE bans SET active = 0 WHERE guild_id = ?1 AND user_id = ?2 AND active = 1 AND julianday(created_at) <= julianday(?3)",
-            params![guild_id, user_id, observed_at],
-        )?;
+        {
+            let mut unfenced =
+                super::guild_stores::authorize_guild_write_mut(&mut tx, enrollment.guild_id)?;
+            unfenced.tx_mut().ensure_mutation_receipt()?;
+            super::gateway_ban_deliveries::record_unban_boundary_conn(
+                &unfenced.as_ref(),
+                &enrollment,
+                user_id,
+                &observed_at,
+            )?;
+            unfenced.tx().execute_matching(
+                "UPDATE bans SET active = 0 WHERE guild_id = ?1 AND user_id = ?2 AND active = 1 AND julianday(created_at) <= julianday(?3)",
+                params![guild_id, user_id, observed_at],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     })

@@ -149,7 +149,7 @@ enum HistoryReplayIdentity {
 }
 
 fn history_parent(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     case: &CaseId,
 ) -> Result<HistoryParent> {
@@ -216,7 +216,7 @@ impl GuildDataStore {
         replay_identity: HistoryReplayIdentity,
     ) -> Result<AppendCaseHistory> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         validate(&data, limits)?;
         let payload = serde_json::to_string(&data)?;
         anyhow::ensure!(
@@ -225,7 +225,7 @@ impl GuildDataStore {
         );
         let expected = self.expected.clone();
         let core = self.core.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx=conn.transaction_primary_write()?;
             if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
                 tx.finish_read()?;
@@ -273,7 +273,7 @@ impl GuildDataStore {
         self.check_target(&scope.placement)?;
         limits.validate()?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
             let tx=conn.transaction_primary_snapshot()?;
             verify_scope(&tx,&expected,&scope,true)?;
             if history_parent(&tx,&scope,&case)? == HistoryParent::Unavailable { tx.finish_read()?; return Ok(None); }
@@ -356,7 +356,7 @@ impl GuildDataStore {
         limits.entry.page(count)?;
         anyhow::ensure!(after_sequence >= 0, CaseError::Invalid);
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
             let tx=conn.transaction_primary_snapshot()?;
             verify_scope(&tx,&expected,&scope,true)?;
             if history_parent(&tx,&scope,&case)? == HistoryParent::Unavailable { tx.finish_read()?; return Ok(Vec::new()); }

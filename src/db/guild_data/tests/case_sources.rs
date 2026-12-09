@@ -134,7 +134,7 @@ async fn concurrent_links_conflicts_and_retries_do_not_rewrite_or_add_receipts()
                 .is_err()
         );
     }
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch_bounded("CREATE TRIGGER refuse_source BEFORE INSERT ON guild_case_sources BEGIN SELECT RAISE(ABORT,'unexpected write'); END; CREATE TRIGGER refuse_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END; CREATE TRIGGER refuse_profile_rewrite BEFORE UPDATE ON guild_member_directory BEGIN SELECT RAISE(ABORT,'unexpected member profile rewrite'); END", 64 * 1024 * 1024)?;
         Ok(())
     }).await.unwrap();
@@ -227,7 +227,7 @@ async fn late_link_and_removal_race_preserve_replay_suppression_without_content(
         );
     }
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             let payloads: i64 = c.query_row(
                 "SELECT COUNT(*) FROM guild_cases WHERE payload IS NOT NULL",
@@ -339,7 +339,7 @@ async fn source_cleanup_is_atomic_owned_and_refuses_closed_or_wrong_scopes() {
             .await
             .is_err()
     );
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch_bounded("CREATE TRIGGER refuse_source_delete BEFORE DELETE ON guild_case_sources BEGIN SELECT RAISE(ABORT,'retain'); END", 64 * 1024 * 1024)?;
         Ok(())
     }).await.unwrap();
@@ -350,7 +350,7 @@ async fn source_cleanup_is_atomic_owned_and_refuses_closed_or_wrong_scopes() {
             .is_err()
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row(
@@ -392,7 +392,7 @@ async fn source_cleanup_is_atomic_owned_and_refuses_closed_or_wrong_scopes() {
         Some(found(&other, false))
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row(
@@ -419,7 +419,7 @@ async fn raw_sql_guards_protect_sources_and_rollback_parent_insert() {
         .link_case_source(a.clone(), id, audit(1), original.clone())
         .await
         .unwrap();
-    store.db.with_conn(|c| {
+    store.test_db().with_conn(|c| {
         c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF")?;
         for sql in [
             "UPDATE guild_case_sources SET case_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
@@ -512,7 +512,7 @@ async fn version_four_upgrade_indexes_live_removed_and_closed_cases() {
     assert!(GuildDataStore::initialize(f.options(), foreign).is_err());
     let store = GuildDataStore::initialize(f.options(), reg).unwrap();
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM guild_case_sources", (), |r| Ok(r

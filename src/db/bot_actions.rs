@@ -468,13 +468,13 @@ pub async fn claim_bot_action(db: &Db, now: i64) -> Result<Option<BotAction>> {
 
 /// Revalidate a positive scheduler advisory on the primary.
 pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAction>> {
-    let write_deadline = if db.is_remote() && !db.is_read_only() {
-        let write_deadline = db.connections.runtime.capture_write_deadline();
+    if db.is_remote() && !db.is_read_only() {
+        let write_deadline = db.capture_write_deadline();
         #[cfg(test)]
         let after_due_read = db.after_advised_due_read.lock().unwrap().take();
         let result = db
             .with_conn_before(write_deadline, move |conn| {
-                claim_advised_bot_action_conn(
+                claim_advised_bot_action_bounded(
                     conn,
                     now,
                     true,
@@ -485,42 +485,50 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
             .await;
         match result {
             // A concurrent commit can invalidate a deferred transaction's
-            // promotion. Recheck due work on a fresh primary snapshot.
+            // promotion. Recheck due work on a fresh primary snapshot under
+            // the original captured write deadline.
             Err(ref error) if crate::db_compat::is_database_busy(error) => {
                 #[cfg(test)]
                 if let Some(hook) = db.after_advised_busy.lock().unwrap().take() {
                     hook();
                 }
-                write_deadline
+                return db
+                    .with_conn_before(write_deadline, move |conn| {
+                        claim_advised_bot_action_bounded(
+                            conn,
+                            now,
+                            false,
+                            #[cfg(test)]
+                            None,
+                        )
+                    })
+                    .await;
             }
             result => return result,
         }
-    } else {
-        None
-    };
-    db.with_conn_before(write_deadline, move |conn| {
-        claim_advised_bot_action_conn(
-            conn,
-            now,
-            false,
-            #[cfg(test)]
-            None,
-        )
+    }
+    db.with_conn(move |conn| {
+        let tx = conn.transaction_primary_snapshot()?;
+        let due: bool = tx.query_row(&poll_due_sql(), params![now], |r| Ok(r.get(0)?))?;
+        tx.finish_read()?;
+        if !due {
+            return Ok(None);
+        }
+        claim_bot_action_tx(conn.transaction_immediate()?, now)
     })
     .await
 }
 
-fn claim_advised_bot_action_conn(
+fn claim_advised_bot_action_bounded(
     conn: super::BoundedConnection<'_>,
     now: i64,
     promote: bool,
     #[cfg(test)] after_due_read: Option<super::AdvisedClaimHook>,
 ) -> Result<Option<BotAction>> {
-    let (connection, deadline) = conn.connection_and_deadline();
     let mut tx = if promote {
         conn.transaction_capture(false)?
     } else {
-        connection.transaction_primary_snapshot_before(deadline)?
+        conn.transaction_primary_snapshot()?
     };
     let due: bool = tx.query_row(&poll_due_sql(), params![now], |r| Ok(r.get(0)?))?;
     if !due {
@@ -537,7 +545,7 @@ fn claim_advised_bot_action_conn(
         tx
     } else {
         tx.finish_read()?;
-        connection.transaction_immediate_before(deadline)?
+        conn.transaction_immediate()?
     };
     claim_bot_action_tx(tx, now)
 }
@@ -673,9 +681,15 @@ async fn finish_bot_action_inner(
             } else {
                 (state, outcome)
             };
-        let write_fenced = policy == CompletionPolicy::Dispatched
-            && state == ActionState::Succeeded
-            && super::guild_stores::guild_write_fenced(&tx, job.guild_id)?;
+        let check_fence = state == ActionState::Succeeded
+            && (policy == CompletionPolicy::Dispatched
+                || matches!(job.action, Action::SetLogChannel { .. }));
+        let unfenced_guild = if check_fence {
+            super::guild_stores::try_authorize_guild_write(&tx, job.guild_id)?
+        } else {
+            None
+        };
+        let write_fenced = check_fence && unfenced_guild.is_none();
         let (state, outcome) = if write_fenced && matches!(job.action, Action::SetLogChannel { .. })
         {
             (ActionState::Failed, "guild_move_fenced".to_owned())
@@ -745,7 +759,9 @@ async fn finish_bot_action_inner(
                 }
                 Action::Unban { .. } => {}
                 Action::SetLogChannel { event, channel_id } => {
-                    write_log_channel_conn(&tx, job.guild_id, event, *channel_id)?;
+                    if let Some(unfenced) = unfenced_guild {
+                        write_log_channel_conn(&unfenced, event, *channel_id)?;
+                    }
                 }
                 Action::MemberSync { .. } => {}
                 Action::LeaveGuild {} => {}
@@ -933,10 +949,15 @@ fn ban_or_unban_saved_since(
 /// Reconcile that provisional row once, in the same transaction as its inbox save.
 /// Completion with an already saved/projected echo has no pending marker, and
 /// consuming the marker prevents redeliveries from re-dating or resurrecting it.
-pub(super) fn reconcile_queued_ban_echo_conn(
-    conn: &impl SqlExecutor,
+pub(super) fn reconcile_queued_ban_echo_conn<E: SqlExecutor>(
+    unfenced: &super::guild_stores::UnfencedGuild<'_, E>,
     delivery: &GatewayBanDelivery,
 ) -> Result<()> {
+    anyhow::ensure!(
+        unfenced.guild_id() == delivery.enrollment.guild_id,
+        "unfenced guild capability does not match target guild"
+    );
+    let conn = unfenced.conn();
     let GatewayBanPayload::Ban {
         owned_by_bot: true,
         operation_id: Some(operation),
@@ -1040,10 +1061,13 @@ async fn cancel_bot_action_inner(db: &Db, scope: ActionScope, id: &str) -> Resul
 }
 
 /// Direct bot/config writers supersede queued log changes in the same transaction.
-pub(super) fn supersede_log_action(conn: &impl SqlExecutor, guild: i64, event: &str) -> Result<()> {
+pub(super) fn supersede_log_action<E: SqlExecutor>(
+    unfenced: &super::guild_stores::UnfencedGuild<'_, E>,
+    event: &str,
+) -> Result<()> {
     supersede_resource_action_with(
-        conn,
-        guild,
+        unfenced.conn(),
+        unfenced.guild_id(),
         &format!("log:{event}"),
         "superseded_by_config_write",
     )

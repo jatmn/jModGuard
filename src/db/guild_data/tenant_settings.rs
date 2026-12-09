@@ -83,8 +83,7 @@ impl GuildDataStore {
     pub async fn tenant_settings(&self, scope: GuildDataScope) -> Result<TenantSettings> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
+        self.with_read_conn(move |conn| {
                 let tx = conn.transaction_primary_snapshot()?;
                 let (_, revision) = verify_scope(&tx, &expected, &scope, true)?;
                 let row = tx
@@ -144,14 +143,14 @@ impl GuildDataStore {
         encoded: String,
     ) -> Result<String> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         anyhow::ensure!(valid_token(revision), TenantDataError::Revision);
         let revision = revision.to_owned();
         let expected = self.expected.clone();
         let core = self.core.clone();
         let name = column.name();
-        self.db
-            .with_conn(move |conn| {
+        write
+            .with_write_conn(move |conn, scope| {
                 let mut tx = conn.transaction_primary_write()?;
                 if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
                     tx.finish_read()?;

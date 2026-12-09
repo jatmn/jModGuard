@@ -114,7 +114,7 @@ async fn reservation_ready_read_and_retries_preserve_one_owned_object() {
             .await
             .is_err()
     );
-    store.db.with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER no_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
+    store.test_db().with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER no_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'unexpected receipt'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
     assert!(
         !store
             .reserve_case_evidence(a.clone(), case.clone(), id.clone(), req, limits())
@@ -230,7 +230,7 @@ async fn removed_inflight_upload_must_settle_before_delete_and_parent_purge() {
         1
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM guild_case_evidence", (), |r| Ok(
@@ -513,7 +513,7 @@ async fn removal_racing_settlement_always_hides_evidence_and_schedules_cleanup()
             .len(),
         1
     );
-    store.db.with_conn(|c|{assert_eq!(c.query_row("SELECT COUNT(*) FROM guild_case_evidence WHERE channel_id IS NOT NULL OR message_id IS NOT NULL OR attachment_id IS NOT NULL OR sha256 IS NOT NULL",(),|r|Ok(r.get::<i64>(0)?))?,0);Ok(())}).await.unwrap();
+    store.test_db().with_conn(|c|{assert_eq!(c.query_row("SELECT COUNT(*) FROM guild_case_evidence WHERE channel_id IS NOT NULL OR message_id IS NOT NULL OR attachment_id IS NOT NULL OR sha256 IS NOT NULL",(),|r|Ok(r.get::<i64>(0)?))?,0);Ok(())}).await.unwrap();
 }
 
 #[tokio::test]
@@ -527,7 +527,7 @@ async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
         .reserve_case_evidence(a.clone(), case.clone(), id.clone(), request(), limits())
         .await
         .unwrap();
-    store.db.with_conn(|c|{
+    store.test_db().with_conn(|c|{
         c.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA recursive_triggers=OFF")?;
         for sql in ["DELETE FROM guild_case_evidence","INSERT OR REPLACE INTO guild_case_evidence SELECT * FROM guild_case_evidence","UPDATE guild_case_evidence SET reserved_bytes=5","UPDATE guild_case_evidence SET channel_id=99","UPDATE guild_case_evidence SET state=3,cancelled=1,channel_id=NULL,message_id=NULL,attachment_id=NULL","INSERT INTO guild_case_evidence SELECT 20,enrollment_id,case_id,evidence_id,storage_id,reserved_bytes,state,cancelled,channel_id,message_id,attachment_id,sha256 FROM guild_case_evidence"] {assert!(c.execute_batch_bounded(sql, 64 * 1024 * 1024).is_err(),"accepted {sql}");}
         c.execute_batch_bounded("CREATE TRIGGER refuse_cancel BEFORE UPDATE ON guild_case_evidence BEGIN SELECT RAISE(ABORT,'keep'); END", 64 * 1024 * 1024)?;Ok(())
@@ -549,7 +549,7 @@ async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
         EvidenceCancellation::NotCancelled
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             c.execute_batch_bounded("DROP TRIGGER refuse_cancel", 64 * 1024 * 1024)?;
             Ok(())
@@ -566,7 +566,7 @@ async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
         .await
         .unwrap();
     store.close_membership(a.clone()).await.unwrap();
-    store.db.with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER refuse_purge BEFORE DELETE ON guild_case_evidence BEGIN SELECT RAISE(ABORT,'keep'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
+    store.test_db().with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER refuse_purge BEFORE DELETE ON guild_case_evidence BEGIN SELECT RAISE(ABORT,'keep'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
     assert!(
         store
             .purge_closed_cases(a.clone(), 1, CaseLimits::default())
@@ -574,7 +574,7 @@ async fn sql_guards_and_failed_cancellation_preserve_parent_and_metadata() {
             .is_err()
     );
     store
-        .db
+        .test_db()
         .with_conn(|c| {
             assert_eq!(
                 c.query_row("SELECT COUNT(*) FROM guild_cases", (), |r| Ok(

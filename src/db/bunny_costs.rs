@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Datelike as _, Months, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{BoundedWrites as _, Db, OptionalExtension as _, Result, SqlExecutor, params};
+use super::{BoundedWrites as _, Db, OptionalExtension as _, Result, params};
 
 pub type SourceDigest = [u8; 32];
 pub type CostDays = BTreeMap<NaiveDate, BunnyDayCost>;

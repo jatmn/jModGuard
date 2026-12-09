@@ -441,8 +441,41 @@ impl GrowthGuard {
     }
 }
 
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_runtime_id() -> u64 {
+    NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Write-operation deadline captured from a specific [`DbRuntime`] before checkout.
+///
+/// Remote runtimes always carry a concrete deadline (`Some(Instant)`); local
+/// SQLite runtimes carry an unbounded local deadline (`None`). Private fields
+/// prevent callers from forging an uncaptured `None` or arbitrary `Instant`
+/// when calling [`crate::db::Db::with_conn_before`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CaptureWriteDeadline {
+    runtime_id: u64,
+    deadline: Option<Instant>,
+}
+
+impl CaptureWriteDeadline {
+    pub(crate) fn for_runtime(self, runtime: &DbRuntime) -> Result<Option<Instant>> {
+        anyhow::ensure!(
+            self.runtime_id == runtime.runtime_id,
+            "capture write deadline belongs to a different database"
+        );
+        anyhow::ensure!(
+            self.deadline.is_some() || !runtime.is_remote(),
+            "remote capture requires a checkout write deadline"
+        );
+        Ok(self.deadline)
+    }
+}
+
 #[derive(Clone)]
 pub struct DbRuntime {
+    runtime_id: u64,
     handle: tokio::runtime::Handle,
     _thread: Arc<RuntimeThread>,
     operation_timeout: Option<Duration>,
@@ -472,6 +505,7 @@ impl DbRuntime {
 
     pub fn for_operation_timeout(&self, operation_timeout: Option<Duration>) -> Self {
         Self {
+            runtime_id: next_runtime_id(),
             operation_timeout,
             ..self.clone()
         }
@@ -532,6 +566,7 @@ impl DbRuntime {
             probe.runtime_starts.fetch_add(1, Ordering::Relaxed);
         }
         Ok(Self {
+            runtime_id: next_runtime_id(),
             handle,
             _thread: Arc::new(RuntimeThread {
                 shutdown: Mutex::new(Some(shutdown_tx)),
@@ -857,9 +892,13 @@ impl DbRuntime {
         self.operation_timeout
     }
 
-    pub(crate) fn capture_write_deadline(&self) -> Option<Instant> {
-        self.operation_limit()
-            .map(|limit| self.snapshot_now() + limit)
+    pub(crate) fn capture_write_deadline(&self) -> CaptureWriteDeadline {
+        CaptureWriteDeadline {
+            runtime_id: self.runtime_id,
+            deadline: self
+                .operation_limit()
+                .map(|limit| self.snapshot_now() + limit),
+        }
     }
 
     /// Time a local wait against an existing deadline without blaming the primary.
@@ -1433,6 +1472,71 @@ pub trait SqlExecutor {
     /// }
     /// ```
     fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>>;
+}
+
+/// Read-only query interface for database connections and snapshot transactions.
+///
+/// Implemented for [`Connection`], [`Transaction`], and read-only transaction
+/// views such as guild-store snapshot transactions so shared read helpers and
+/// read closures cannot execute or commit mutations at compile time.
+pub(crate) trait SqlRead {
+    fn is_write_transaction(&self) -> bool;
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send;
+
+    fn prepare(&self, sql: &str) -> Result<Statement>;
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>>;
+}
+
+impl SqlRead for Connection {
+    fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
+    }
+}
+
+impl SqlRead for Transaction {
+    fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2272,6 +2376,19 @@ impl Connection {
     pub fn take_config_version(&self) -> u64 {
         self.config_version.swap(0, Ordering::AcqRel)
     }
+
+    pub(crate) fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    pub(crate) fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
 }
 
 impl crate::db::BoundedConnection<'_> {
@@ -2283,11 +2400,24 @@ impl crate::db::BoundedConnection<'_> {
     #[track_caller]
     pub(crate) fn transaction_capture(&self, immediate: bool) -> Result<Transaction> {
         let (connection, write_deadline) = self.connection_and_deadline();
-        anyhow::ensure!(
-            write_deadline.is_some() || !connection.runtime.is_remote(),
-            "remote capture requires a checkout write deadline"
-        );
-        connection.transaction_capture_with_deadline(write_deadline, immediate)
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_capture_with_deadline(deadline, immediate)
+    }
+
+    /// Starts a primary snapshot with its read budget capped by the captured write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_primary_snapshot(&self) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_primary_snapshot_before(deadline)
+    }
+
+    /// Starts and prepares an immediate write under the captured write deadline.
+    #[track_caller]
+    pub(crate) fn transaction_immediate(&self) -> Result<Transaction> {
+        let (connection, write_deadline) = self.connection_and_deadline();
+        let deadline = write_deadline.for_runtime(&connection.runtime)?;
+        connection.transaction_immediate_before(deadline)
     }
 }
 
@@ -3356,6 +3486,27 @@ impl Transaction {
         }
     }
 
+    pub(crate) fn query_row<T, P, F>(&self, sql: &str, params: P, map: F) -> Result<T>
+    where
+        T: Send,
+        P: IntoParams + Send,
+        F: FnOnce(&Row) -> Result<T> + Send,
+    {
+        SqlExecutor::query_row(self, sql, params, map)
+    }
+
+    pub(crate) fn prepare(&self, sql: &str) -> Result<Statement> {
+        SqlExecutor::prepare(self, sql)
+    }
+
+    pub(crate) fn is_write_transaction(&self) -> bool {
+        SqlExecutor::is_write_transaction(self)
+    }
+
+    pub(crate) fn schema_verification_slot(&self) -> Arc<Mutex<Option<SchemaVerification>>> {
+        SqlExecutor::schema_verification_slot(self)
+    }
+
     /// Reuse the parser verdict for parameterized, application-generated
     /// templates. Bindings and database results never enter the SQL verdict cache.
     pub(crate) fn prepare_read_template(&self, sql: &str) -> Result<Statement> {
@@ -4340,8 +4491,13 @@ mod tests {
             )
             .unwrap();
         let writer = Connection::open(&path).unwrap();
+        let deadline = reader
+            .runtime
+            .capture_write_deadline()
+            .for_runtime(&reader.runtime)
+            .unwrap();
         let mut capture = reader
-            .transaction_capture_with_deadline(reader.runtime.capture_write_deadline(), false)
+            .transaction_capture_with_deadline(deadline, false)
             .unwrap();
         let before: i64 = capture
             .query_row("SELECT value FROM counter", (), |r| Ok(r.get(0)?))

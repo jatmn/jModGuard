@@ -2005,20 +2005,34 @@ async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_capture_requires_a_checkout_write_deadline() {
+async fn remote_capture_rejects_deadline_from_different_database() {
     let fixture = HranaFixture::start().await;
     let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
+    let other_remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
+    let local_path = super::tmp_db_path("remote_capture_foreign_deadline");
+    let local = Db::open(&local_path, 2).unwrap();
 
-    let error = remote
-        .with_conn_before(None, |conn| conn.transaction_capture(false)?.finish_read())
-        .await
-        .unwrap_err();
+    for foreign_deadline in [
+        local.capture_write_deadline(),
+        other_remote.capture_write_deadline(),
+    ] {
+        let error = remote
+            .with_conn_before(foreign_deadline, |conn| {
+                conn.transaction_capture(false)?.finish_read()
+            })
+            .await
+            .unwrap_err();
 
-    assert_eq!(
-        error.to_string(),
-        "remote capture requires a checkout write deadline"
-    );
-    assert!(fixture.take_statements().is_empty(), "capture started SQL");
+        assert_eq!(
+            error.to_string(),
+            "capture write deadline belongs to a different database"
+        );
+        assert!(fixture.take_statements().is_empty(), "capture started SQL");
+    }
+
+    drop(other_remote);
+    drop(local);
+    super::cleanup_db(&local_path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2028,7 +2042,7 @@ async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
     let (fixture, _) = HranaFixture::sqlite_backed_database(&path).await;
     let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
     let clock = install_clock(&remote);
-    let deadline = remote.connections.runtime.capture_write_deadline();
+    let deadline = remote.capture_write_deadline();
 
     remote
         .with_conn_before(deadline, move |conn| {
@@ -2067,7 +2081,7 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
     let clock = install_clock(&remote);
     for reclaim in [false, true] {
         let clock = Arc::clone(&clock);
-        let deadline = remote.runtime.capture_write_deadline();
+        let deadline = remote.capture_write_deadline();
         let error = remote
             .with_conn_before(deadline, move |conn| {
                 let mut tx = conn.transaction_capture(false)?;

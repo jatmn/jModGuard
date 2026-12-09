@@ -144,12 +144,89 @@ fn read_guild_write_fence(conn: &impl SqlExecutor, guild: i64) -> Result<GuildWr
     )
 }
 
+/// Proof that `guild_id` has no active row in `guild_write_fences` within the
+/// borrowed executor/transaction.
+///
+/// Private fields guarantee this token can only be constructed by
+/// [`authorize_guild_write`] or [`try_authorize_guild_write`].
+pub(super) struct UnfencedGuild<'tx, E: SqlExecutor> {
+    conn: &'tx E,
+    guild_id: i64,
+}
+
+impl<'tx, E: SqlExecutor> UnfencedGuild<'tx, E> {
+    pub(super) fn conn(&self) -> &'tx E {
+        self.conn
+    }
+
+    pub(super) fn guild_id(&self) -> i64 {
+        self.guild_id
+    }
+}
+
+/// Proof that `guild_id` has no active row in `guild_write_fences` within the
+/// borrowed mutable write transaction.
+///
+/// Private fields guarantee this token can only be constructed by
+/// [`authorize_guild_write_mut`].
+pub(super) struct UnfencedGuildTx<'tx> {
+    tx: &'tx mut crate::db_compat::Transaction,
+    guild_id: i64,
+}
+
+impl UnfencedGuildTx<'_> {
+    pub(super) fn tx(&self) -> &crate::db_compat::Transaction {
+        self.tx
+    }
+
+    pub(super) fn tx_mut(&mut self) -> &mut crate::db_compat::Transaction {
+        self.tx
+    }
+
+    pub(super) fn guild_id(&self) -> i64 {
+        self.guild_id
+    }
+
+    pub(super) fn as_ref(&self) -> UnfencedGuild<'_, crate::db_compat::Transaction> {
+        UnfencedGuild {
+            conn: self.tx,
+            guild_id: self.guild_id,
+        }
+    }
+}
+
 pub(super) fn guild_write_fenced(conn: &impl SqlExecutor, guild: i64) -> Result<bool> {
     Ok(read_guild_write_fence(conn, guild)? == GuildWriteFence::Held)
 }
 
 pub(super) fn refuse_fenced_write(conn: &impl SqlExecutor, guild: i64) -> Result<()> {
     read_guild_write_fence(conn, guild)?.refuse_write()
+}
+
+pub(super) fn authorize_guild_write<E: SqlExecutor>(
+    conn: &E,
+    guild_id: i64,
+) -> Result<UnfencedGuild<'_, E>> {
+    refuse_fenced_write(conn, guild_id)?;
+    Ok(UnfencedGuild { conn, guild_id })
+}
+
+pub(super) fn try_authorize_guild_write<E: SqlExecutor>(
+    conn: &E,
+    guild_id: i64,
+) -> Result<Option<UnfencedGuild<'_, E>>> {
+    match read_guild_write_fence(conn, guild_id)? {
+        GuildWriteFence::Clear => Ok(Some(UnfencedGuild { conn, guild_id })),
+        GuildWriteFence::Held => Ok(None),
+    }
+}
+
+pub(super) fn authorize_guild_write_mut(
+    tx: &mut crate::db_compat::Transaction,
+    guild_id: i64,
+) -> Result<UnfencedGuildTx<'_>> {
+    refuse_fenced_write(tx, guild_id)?;
+    Ok(UnfencedGuildTx { tx, guild_id })
 }
 
 pub async fn guild_is_write_fenced(db: &Db, guild: i64) -> Result<bool> {
@@ -473,8 +550,10 @@ pub async fn clear_erased_placement(
     let expected = expected.clone();
     db.with_conn(move |conn| {
         let mut tx = conn.transaction_primary_write()?;
-        refuse_fenced_write(&tx, guild)?;
-        let cleared = clear_erased_placement_conn(&mut tx, &expected)?;
+        let cleared = {
+            let mut unfenced = authorize_guild_write_mut(&mut tx, guild)?;
+            clear_erased_placement_conn(&mut unfenced, &expected)?
+        };
         if cleared {
             tx.commit()?;
         } else {
@@ -485,12 +564,18 @@ pub async fn clear_erased_placement(
     .await
 }
 
-/// Caller holds the fenced primary write transaction. False proves absence.
+/// Caller holds an unfenced primary write transaction for `expected.guild_id()`.
+/// False proves absence.
 pub(super) fn clear_erased_placement_conn(
-    tx: &mut crate::db_compat::Transaction,
+    unfenced: &mut UnfencedGuildTx<'_>,
     expected: &GuildPlacement,
 ) -> Result<bool> {
     let guild = expected.guild_id();
+    anyhow::ensure!(
+        unfenced.guild_id() == guild,
+        "unfenced guild capability does not match target guild"
+    );
+    let tx = unfenced.tx_mut();
     let Some(current) = placement_conn(tx, guild)? else {
         return Ok(false);
     };

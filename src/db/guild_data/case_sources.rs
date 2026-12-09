@@ -50,7 +50,7 @@ enum SourceSlot {
 }
 
 pub(super) fn source_match(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     key: &str,
 ) -> Result<Option<CaseSourceMatch>> {
@@ -88,7 +88,7 @@ impl GuildDataStore {
         source: CaseSource,
     ) -> Result<LinkCaseSource> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let anchor = anchor.key()?;
         let audit_entry_id = match &source {
             CaseSource::DiscordAudit { entry_id } => Some(*entry_id),
@@ -97,7 +97,7 @@ impl GuildDataStore {
         let key = source.key()?;
         let kind = source.kind();
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let parent = source_match(&tx, &scope, &anchor)?.ok_or(CaseError::Conflict)?;

@@ -774,13 +774,14 @@ fn list_log_channels_conn(conn: &impl SqlExecutor, guild_id: i64) -> Result<Vec<
 }
 
 /// Shared mapping/version semantics for direct writes and queued completion.
-/// The caller owns the transaction and any queue state or supersession update.
-pub(super) fn write_log_channel_conn(
-    conn: &impl SqlExecutor,
-    guild_id: i64,
+/// The caller owns the unfenced transaction and any queue state or supersession update.
+pub(super) fn write_log_channel_conn<E: SqlExecutor>(
+    unfenced: &super::guild_stores::UnfencedGuild<'_, E>,
     event: &str,
     channel_id: Option<i64>,
 ) -> Result<()> {
+    let conn = unfenced.conn();
+    let guild_id = unfenced.guild_id();
     anyhow::ensure!(
         event != crate::types::SYSTEM_LOG_EVENT,
         "system log channels require approval in System log channels"
@@ -816,9 +817,9 @@ pub async fn upsert_log_channel(
     let event = event.to_string();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
-        super::guild_stores::refuse_fenced_write(&tx, guild_id)?;
-        write_log_channel_conn(&tx, guild_id, &event, Some(channel_id))?;
-        supersede_log_action(&tx, guild_id, &event)?;
+        let unfenced = super::guild_stores::authorize_guild_write(&tx, guild_id)?;
+        write_log_channel_conn(&unfenced, &event, Some(channel_id))?;
+        supersede_log_action(&unfenced, &event)?;
         tx.commit()?;
         Ok(())
     })
@@ -829,10 +830,10 @@ pub async fn delete_log_channel(db: &Db, guild_id: i64, event: &str) -> Result<(
     let event = event.to_owned();
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
-        super::guild_stores::refuse_fenced_write(&tx, guild_id)?;
-        write_log_channel_conn(&tx, guild_id, &event, None)?;
+        let unfenced = super::guild_stores::authorize_guild_write(&tx, guild_id)?;
+        write_log_channel_conn(&unfenced, &event, None)?;
         // A clear supersedes queued intent even when the mapping is absent.
-        supersede_log_action(&tx, guild_id, &event)?;
+        supersede_log_action(&unfenced, &event)?;
         tx.commit()?;
         Ok(())
     })

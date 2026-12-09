@@ -32,34 +32,41 @@ use crate::types::{
 
 mod bounded_write {
     use super::{Connection, Db, Result};
-    use tokio::time::Instant;
+    use crate::db_compat::CaptureWriteDeadline;
 
-    /// Borrows the connection checked out by [`Db::with_conn_before`] with its deadline.
+    /// Borrows the connection checked out by [`Db::with_conn_before`] with its
+    /// captured [`CaptureWriteDeadline`].
     pub(crate) struct BoundedConnection<'conn> {
         connection: &'conn Connection,
-        write_deadline: Option<Instant>,
+        write_deadline: CaptureWriteDeadline,
     }
 
     impl BoundedConnection<'_> {
-        pub(crate) fn connection_and_deadline(&self) -> (&Connection, Option<Instant>) {
+        pub(crate) fn connection_and_deadline(&self) -> (&Connection, CaptureWriteDeadline) {
             (self.connection, self.write_deadline)
         }
     }
 
     impl Db {
+        /// Pin a write deadline for this pool before the first checkout attempt.
+        pub(crate) fn capture_write_deadline(&self) -> CaptureWriteDeadline {
+            self.connections.runtime.capture_write_deadline()
+        }
+
         /// Applies the pinned write deadline to pool waits, checkout, and the connection
-        /// passed to `f`. Use [`crate::db_compat::DbRuntime::capture_write_deadline`]
-        /// to pin the deadline before the first checkout attempt.
+        /// passed to `f`. Use [`Db::capture_write_deadline`] to pin the deadline before
+        /// the first checkout attempt.
         pub(crate) async fn with_conn_before<T, F>(
             &self,
-            write_deadline: Option<Instant>,
+            write_deadline: CaptureWriteDeadline,
             f: F,
         ) -> Result<T>
         where
             F: FnOnce(BoundedConnection<'_>) -> Result<T> + Send + 'static,
             T: Send + 'static,
         {
-            self.with_conn_deadline(write_deadline, move |connection| {
+            let deadline = write_deadline.for_runtime(&self.connections.runtime)?;
+            self.with_conn_deadline(deadline, move |connection| {
                 f(BoundedConnection {
                     connection,
                     write_deadline,

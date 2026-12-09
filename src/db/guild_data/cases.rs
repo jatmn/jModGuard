@@ -429,7 +429,7 @@ impl GuildDataStore {
         hide_from_member_history: bool,
     ) -> Result<RecordCase> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         validate_data(&data, limits)?;
         let source = data.source.key()?;
         data.reason = data
@@ -441,7 +441,7 @@ impl GuildDataStore {
             CaseError::Limit
         );
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             #[cfg(any(test, feature = "test-support"))]
             // Dropping the receiver signals that the blocking call has exited, even on error.
             let _call_lifetime = take_case_record_stall(&source).map(|stall| stall());
@@ -509,7 +509,7 @@ impl GuildDataStore {
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_test_write_conn(move |conn| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             tx.ensure_mutation_receipt()?;
@@ -538,7 +538,7 @@ impl GuildDataStore {
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        self.with_test_write_conn(move |conn| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             tx.ensure_mutation_receipt()?;
@@ -750,10 +750,10 @@ impl GuildDataStore {
         limits: CaseLimits,
     ) -> Result<usize> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         limits.page(count)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             let (active,_) = verify_scope(&tx, &expected, &scope, false)?;
             anyhow::ensure!(!active, CaseError::Active);
@@ -775,10 +775,10 @@ impl GuildDataStore {
         limits: CaseLimits,
     ) -> Result<Option<CaseData>> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let final_outcome = FinalCaseOutcome::from_outcome(&outcome)?;
         let expected = self.expected.clone();
-        self.db.with_conn(move |conn| {
+        write.with_write_conn(move |conn, scope| {
             let mut tx = conn.transaction_primary_write()?;
             verify_scope(&tx, &expected, &scope, true)?;
             let payload: Option<String> = tx.query_row(
@@ -841,8 +841,7 @@ impl GuildDataStore {
         let tag = tag.to_owned();
         let expected = self.expected.clone();
         let chosen = self
-            .db
-            .with_conn({
+            .with_read_conn({
                 let scope = scope.clone();
                 move |conn| {
                     let tx = conn.transaction_primary_snapshot()?;

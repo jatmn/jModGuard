@@ -170,7 +170,7 @@ fn decode_record(row: &Row, scope: &GuildDataScope) -> Result<Record> {
 }
 
 pub(super) fn record(
-    conn: &impl SqlExecutor,
+    conn: &impl SqlRead,
     scope: &GuildDataScope,
     id: &CaseId,
 ) -> Result<Option<Record>> {
@@ -182,7 +182,7 @@ pub(super) fn record(
     )
     .optional()
 }
-fn live(conn: &impl SqlExecutor, scope: &GuildDataScope, case: &CaseId) -> Result<bool> {
+fn live(conn: &impl SqlRead, scope: &GuildDataScope, case: &CaseId) -> Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM guild_cases WHERE guild_id=?1 AND enrollment_id=?2 AND case_id=?3 AND deleted=0)",params![scope.guild_id(),scope.enrollment.id.as_str(),case.as_str()],|r|Ok(r.get(0)?))
 }
 
@@ -208,19 +208,18 @@ impl GuildDataStore {
     ) -> Result<Option<EvidenceJob>> {
         self.check_target(&scope.placement)?;
         let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_snapshot()?;
-                let (active, _) = verify_scope(&tx, &expected, &scope, false)?;
-                let mut job = record(&tx, &scope, &id)?.map(|r| r.job);
-                if let Some(job) = job.as_mut() {
-                    anyhow::ensure!(job.case_id == case, CaseError::Conflict);
-                    job.cancellation = job.cancellation.for_membership(active);
-                }
-                tx.finish_read()?;
-                Ok(job)
-            })
-            .await
+        self.with_read_conn(move |conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let (active, _) = verify_scope(&tx, &expected, &scope, false)?;
+            let mut job = record(&tx, &scope, &id)?.map(|r| r.job);
+            if let Some(job) = job.as_mut() {
+                anyhow::ensure!(job.case_id == case, CaseError::Conflict);
+                job.cancellation = job.cancellation.for_membership(active);
+            }
+            tx.finish_read()?;
+            Ok(job)
+        })
+        .await
     }
 
     /// Reserve before any external write. Existing reservations are snapshots for
@@ -234,7 +233,7 @@ impl GuildDataStore {
         limits: EvidenceLimits,
     ) -> Result<ReserveEvidence> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         limits.validate()?;
         anyhow::ensure!(
             request.bytes > 0 && request.bytes <= limits.max_file_bytes,
@@ -247,7 +246,7 @@ impl GuildDataStore {
             CaseError::Invalid
         );
         let expected = self.expected.clone();
-        self.db.with_conn(move|conn|{
+        write.with_write_conn(move|conn, scope|{
             let mut tx=conn.transaction_primary_write()?;
             verify_scope(&tx,&expected,&scope,true)?;
             anyhow::ensure!(live(&tx,&scope,&case)?,CaseError::Conflict);
@@ -274,7 +273,7 @@ impl GuildDataStore {
         result: EvidenceCapture,
     ) -> Result<EvidenceState> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         if let EvidenceCapture::Stored { bytes, sha256 } = &result {
             anyhow::ensure!(
                 *bytes > 0
@@ -286,7 +285,7 @@ impl GuildDataStore {
             );
         }
         let expected = self.expected.clone();
-        self.db.with_conn(move|conn|{
+        write.with_write_conn(move|conn, scope|{
             let mut tx=conn.transaction_primary_write()?;
             let (active,_)=verify_scope(&tx,&expected,&scope,false)?;
             let old=record(&tx,&scope,&id)?.ok_or(CaseError::Conflict)?;
@@ -319,9 +318,9 @@ impl GuildDataStore {
         id: CaseId,
     ) -> Result<bool> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         let expected = self.expected.clone();
-        self.db.with_conn(move|conn|{
+        write.with_write_conn(move|conn, scope|{
             let mut tx=conn.transaction_primary_write()?;verify_scope(&tx,&expected,&scope,false)?;
             let old=record(&tx,&scope,&id)?.ok_or(CaseError::Conflict)?;
             anyhow::ensure!(old.job.case_id==case,CaseError::Conflict);
@@ -397,11 +396,11 @@ impl GuildDataStore {
         limits: EvidenceLimits,
     ) -> Result<usize> {
         self.check_target(&scope.placement)?;
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
+        let write = self.authorize_guild_write(scope).await?;
         limits.validate()?;
         anyhow::ensure!(count > 0 && count <= limits.max_page_size, CaseError::Limit);
         let expected = self.expected.clone();
-        self.db.with_conn(move|conn|{
+        write.with_write_conn(move|conn, scope|{
             let mut tx=conn.transaction_primary_write()?;
             let (active,_)=verify_scope(&tx,&expected,&scope,false)?;
             anyhow::ensure!(!active,CaseError::Active);
@@ -432,7 +431,7 @@ impl GuildDataStore {
             EvidenceWork::Cleanup => -1,
         };
         let expected = self.expected.clone();
-        self.db.with_conn(move|conn|{
+        self.with_read_conn(move|conn|{
             let tx=conn.transaction_primary_snapshot()?;let (active,_)=verify_scope(&tx,&expected,&scope,false)?;
             let mut stmt=tx.prepare("SELECT case_id,evidence_id,storage_id,reserved_bytes,state,cancelled FROM guild_case_evidence WHERE guild_id=?1 AND enrollment_id=?2 AND (state=?3 OR (?3=-1 AND (state=2 OR (state=0 AND cancelled=1)))) AND evidence_id>?4 ORDER BY evidence_id LIMIT ?5")?;
             let rows=stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),state,after.as_ref().map_or("",CaseId::as_str),i64::from(count)],|r|{let mut job=job(r,&scope)?;job.cancellation=job.cancellation.for_membership(active);Ok(job)})?;
