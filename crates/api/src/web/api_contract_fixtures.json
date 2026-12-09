@@ -1,0 +1,270 @@
+{
+  "bot_actions": {
+    "member_sync_operations": [
+      "pause",
+      "resume",
+      "retry",
+      "reconcile"
+    ],
+    "sample_action": {
+      "action": {
+        "delete_message_days": 1,
+        "duration_minutes": 60,
+        "kind": "ban",
+        "reason": "spam",
+        "user_id": "234567890123456789"
+      },
+      "actor_id": "9007199254740993",
+      "created_at": 1740000000,
+      "enrollment_id": "enr_01",
+      "expires_at": 1740000600,
+      "guild_id": "123456789012345678",
+      "id": "act_01",
+      "joined_at_ns": "1740000000000000000",
+      "outcome": null,
+      "state": "running"
+    },
+    "sample_action_payloads": [
+      {
+        "delete_message_days": 1,
+        "duration_minutes": 60,
+        "kind": "ban",
+        "reason": "spam",
+        "user_id": "234567890123456789"
+      },
+      {
+        "kind": "unban",
+        "reason": "appeal accepted",
+        "user_id": "234567890123456789"
+      },
+      {
+        "channel_id": "345678901234567890",
+        "event": "member_ban",
+        "kind": "set_log_channel"
+      },
+      {
+        "kind": "member_sync",
+        "operation": "reconcile"
+      },
+      {
+        "kind": "leave_guild"
+      }
+    ],
+    "states": [
+      "pending",
+      "claimed",
+      "running",
+      "succeeded",
+      "failed",
+      "uncertain",
+      "cancelled",
+      "expired"
+    ]
+  },
+  "deletions": {
+    "origins": [
+      "guild",
+      "operator"
+    ],
+    "sample_active_request": {
+      "attempts": 2,
+      "attention": "moderation_in_progress",
+      "completed_at_ms": null,
+      "confirmed_at_ms": 1740000120000,
+      "confirmed_by": "9007199254740993",
+      "created_at_ms": 1740000000000,
+      "created_by": "9007199254740993",
+      "expires_at_ms": null,
+      "origin": "operator",
+      "request_id": "fedcba9876543210fedcba9876543210",
+      "result": {
+        "audit_records": 0,
+        "cases_redacted": 0,
+        "core_records": 0,
+        "directory_entries": 0,
+        "evidence_items": 0,
+        "history_entries": 0,
+        "message_snapshots": 0,
+        "retained_active_bans": 0
+      },
+      "state": "attention",
+      "subject_id": "123456789012345678",
+      "updated_at_ms": 1740000240000,
+      "verification": "signed_in_ticket",
+      "verified_at_ms": 1740000060000,
+      "verified_by": "9007199254740993"
+    },
+    "sample_complete_request": {
+      "attempts": 1,
+      "attention": null,
+      "completed_at_ms": 1740000180000,
+      "confirmed_at_ms": 1740000120000,
+      "confirmed_by": "9007199254740993",
+      "created_at_ms": 1740000000000,
+      "created_by": "9007199254740993",
+      "expires_at_ms": 1747776180000,
+      "origin": "guild",
+      "request_id": "0123456789abcdef0123456789abcdef",
+      "result": {
+        "audit_records": 6,
+        "cases_redacted": 3,
+        "core_records": 7,
+        "directory_entries": 1,
+        "evidence_items": 5,
+        "history_entries": 4,
+        "message_snapshots": 2,
+        "retained_active_bans": 1
+      },
+      "state": "complete",
+      "subject_id": null,
+      "updated_at_ms": 1740000180000,
+      "verification": "discord_dm",
+      "verified_at_ms": 1740000060000,
+      "verified_by": "9007199254740993"
+    },
+    "sample_preview": {
+      "audit_records": 7,
+      "cases_about": 3,
+      "cases_mentioning": 4,
+      "directory_entries": 1,
+      "evidence_items": 6,
+      "history_entries": 5,
+      "message_snapshots": 2,
+      "moderation_in_progress": true
+    },
+    "states": [
+      "verifying",
+      "verified",
+      "queued",
+      "attention",
+      "complete"
+    ],
+    "verification_methods": [
+      "discord_dm",
+      "server_message",
+      "signed_in_ticket",
+      "other_channel"
+    ]
+  },
+  "list_controls": {
+    "sort_directions": [
+      "asc",
+      "desc"
+    ]
+  },
+  "resources": {
+    "cpu_limits": [
+      {
+        "Millicores": 1500
+      },
+      "Unlimited"
+    ],
+    "current_available": {
+      "age_ms": 4000,
+      "availability": "available",
+      "cpu_tenths": 300,
+      "disk": [
+        {
+          "bytes": 4096,
+          "complete": true,
+          "kind": "tmp",
+          "limit_bytes": 1073741824,
+          "path": "/tmp",
+          "reason": null
+        }
+      ],
+      "gauges": {
+        "active_sessions": 3
+      },
+      "info": {
+        "commit": "abcdef1",
+        "cpu_limit": {
+          "Millicores": 1500
+        },
+        "pod": "api-1",
+        "ready": true,
+        "region": "us-east",
+        "schedulable_cpus": 2,
+        "started_at_ms": 1739999410000,
+        "version": "0.2.5"
+      },
+      "interval_ms": 5000,
+      "memory": {
+        "limit": {
+          "Bytes": 536870912
+        },
+        "program_bytes": 134217728,
+        "source": "CgroupStat"
+      },
+      "sampled_at_ms": 1740000006000,
+      "stale": false,
+      "stale_after_ms": 15000,
+      "uptime_ms": 600000
+    },
+    "current_stale": {
+      "age_ms": 60000,
+      "availability": "available",
+      "cpu_tenths": 125,
+      "disk": [],
+      "gauges": {},
+      "info": {
+        "commit": null,
+        "cpu_limit": "Unlimited",
+        "pod": null,
+        "ready": true,
+        "region": null,
+        "schedulable_cpus": 4,
+        "started_at_ms": 1739999410000,
+        "version": "0.2.5"
+      },
+      "interval_ms": 5000,
+      "memory": {
+        "limit": "Unlimited",
+        "program_bytes": 67108864,
+        "source": "CgroupUsage"
+      },
+      "sampled_at_ms": 1739999950000,
+      "stale": true,
+      "stale_after_ms": 15000,
+      "uptime_ms": 600000
+    },
+    "current_unavailable": {
+      "availability": "unavailable",
+      "stale": false
+    },
+    "memory_limits": [
+      {
+        "Bytes": 536870912
+      },
+      "Unlimited"
+    ],
+    "memory_sources": [
+      "CgroupStat",
+      "CgroupUsage"
+    ],
+    "now_ms": 1740000010000
+  },
+  "save_errors": {
+    "expired": {
+      "body": {
+        "code": "save_expired",
+        "error": "Save expired before it was applied. Save again to make a new attempt."
+      },
+      "status": 409
+    },
+    "pending": {
+      "body": {
+        "code": "save_pending",
+        "error": "Save accepted and still pending. Retry this save to check its result."
+      },
+      "status": 202
+    },
+    "unknown": {
+      "body": {
+        "code": "save_unknown",
+        "error": "Save outcome unavailable. Check the current configuration before saving again."
+      },
+      "status": 409
+    }
+  }
+}

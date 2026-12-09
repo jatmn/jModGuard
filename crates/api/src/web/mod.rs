@@ -4804,6 +4804,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod api_contract_tests;
+
+#[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
     reason = "enrollment_tests simulates bot-side enrollment, queue worker, and direct DB verification"

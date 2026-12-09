@@ -8,7 +8,7 @@ const SEARCH_LIMIT = 200;
 export const SEARCH_DELAY_MS = 300;
 const commonKeys = ["q", "from", "to"];
 /** @typedef {"50" | "100" | "250" | "500" | "1000" | "all"} ListPageSizeValue */
-/** @typedef {"asc" | "desc"} ListSortDir */
+/** @typedef {import("./api-types.d.ts").SortDirection} ListSortDir */
 /** @typedef {{ label: string }} ListFilterOption */
 /**
  * @typedef {{

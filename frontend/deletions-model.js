@@ -3,7 +3,12 @@
  * summary generation shared by server and owner deletion views.
  */
 
-/** @type {readonly (readonly [string, string])[]} */
+/** @typedef {import("./api-types.d.ts").VerificationMethod} VerificationMethod */
+/** @typedef {import("./api-types.d.ts").DeletionState} DeletionState */
+/** @typedef {import("./api-types.d.ts").ErasureCounts} ErasureCounts */
+/** @typedef {import("./api-types.d.ts").DeletionRequest} DeletionRequest */
+
+/** @type {readonly (readonly [VerificationMethod, string])[]} */
 export const DELETION_METHODS = [
   ["discord_dm", "A direct message from that account"],
   ["server_message", "A message from that account in this server"],
@@ -11,7 +16,7 @@ export const DELETION_METHODS = [
   ["other_channel", "Another reply from that account"],
 ];
 
-/** @type {Record<string, { label: string, badge: string }>} */
+/** @type {Record<DeletionState, { label: string, badge: string }>} */
 export const DELETION_STATES = {
   verifying: { label: "Waiting for verification", badge: "badge-warning" },
   verified: { label: "Verified, waiting for confirmation", badge: "badge-info" },
@@ -29,7 +34,7 @@ export const DELETION_ATTENTION = {
   servers_missing: "Some servers have no finished request yet. The result is shown once every server is complete.",
 };
 
-/** @type {readonly (readonly [string, string])[]} */
+/** @type {readonly (readonly [Exclude<keyof ErasureCounts, "retained_active_bans">, string])[]} */
 export const DELETION_COUNTS = [
   ["directory_entries", "member-directory entries"],
   ["message_snapshots", "saved message snapshots"],
@@ -65,14 +70,13 @@ export function deletionDate(ms) {
  * Private result for the handler to send the requester. It never contains the
  * requester's ID, names or message text.
  *
- * @param {{
- *   request_id?: string | null,
- *   completed_at_ms?: number | null,
- *   result?: Record<string, unknown> | null,
+ * @param {Pick<Partial<DeletionRequest>, "request_id" | "completed_at_ms"> & {
+ *   result?: Partial<ErasureCounts> | null,
  * }} request
  * @param {string} where
  */
 export function deletionResultText(request, where) {
+  /** @type {Partial<ErasureCounts>} */
   const result = request.result || {};
   const removed = DELETION_COUNTS
     .filter(([key]) => Number(result[key]) > 0)

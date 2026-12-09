@@ -195,9 +195,9 @@ classify() {
     */Cargo.toml|*/Cargo.lock|*/package.json|*/package-lock.json|*/npm-shrinkwrap.json|*/yarn.lock|*/pnpm-lock.yaml|*/bun.lock|*/bun.lockb|*/.npmrc|*/.gitignore|/.github/workflows/socket.yml)
       dependency_scan=1 ;;
   esac
-  # Frontend tests replay template previews and check command and audit types.
+  # Frontend tests replay template previews, API wire contracts, and command/audit types.
   case "$path" in
-    crates/api/src/web/template_preview_cases.json|src/log_embeds.rs|src/types.rs)
+    crates/api/src/web/api_contract_fixtures.json|crates/api/src/web/template_preview_cases.json|src/log_embeds.rs|src/types.rs)
       add frontend ;;
   esac
   case "$path" in
@@ -329,7 +329,7 @@ classify() {
       add contracts
       return
       ;;
-    scripts/frontend-modules-test.mjs|scripts/frontend-state-test.mjs|scripts/frontend-test-assert.mjs|scripts/frontend-contrast-test.mjs|scripts/frontend-warmup-test.mjs|scripts/frontend-sr-only-test.mjs|scripts/package-webui.mjs|scripts/package-webui-test.mjs|scripts/administration-state-test.mjs|scripts/require-host-eslint-node.sh|tools/eslint/*|tools/eslint-web-selftest.sh)
+    scripts/frontend-api-contract-test.mjs|scripts/frontend-modules-test.mjs|scripts/frontend-state-test.mjs|scripts/frontend-test-assert.mjs|scripts/frontend-contrast-test.mjs|scripts/frontend-warmup-test.mjs|scripts/frontend-sr-only-test.mjs|scripts/package-webui.mjs|scripts/package-webui-test.mjs|scripts/administration-state-test.mjs|scripts/require-host-eslint-node.sh|tools/eslint/*|tools/eslint-web-selftest.sh)
       add frontend
       return
       ;;

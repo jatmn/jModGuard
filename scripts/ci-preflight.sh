@@ -1114,6 +1114,7 @@ if should_run frontend; then
   run_node_test tools/eslint/test-flake.test.js || exit $?
   node scripts/check-test-flakes.mjs eslint
 
+  run_node_test scripts/frontend-api-contract-test.mjs || exit $?
   run_node_test scripts/frontend-modules-test.mjs || exit $?
   run_node_test scripts/frontend-state-test.mjs || exit $?
   run_node_test scripts/frontend-contrast-test.mjs || exit $?

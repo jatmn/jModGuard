@@ -33,7 +33,7 @@ impl<'a> ActionState<'a> {
         }
     }
 
-    fn as_str(self) -> &'a str {
+    const fn as_str(self) -> &'a str {
         match self {
             Self::Pending => "pending",
             Self::Claimed => "claimed",
@@ -47,10 +47,47 @@ impl<'a> ActionState<'a> {
         }
     }
 
+    const fn next_known(self) -> Option<Self> {
+        match self {
+            Self::Pending => Some(Self::Claimed),
+            Self::Claimed => Some(Self::Running),
+            Self::Running => Some(Self::Succeeded),
+            Self::Succeeded => Some(Self::Failed),
+            Self::Failed => Some(Self::Uncertain),
+            Self::Uncertain => Some(Self::Cancelled),
+            Self::Cancelled => Some(Self::Expired),
+            Self::Expired | Self::Other(_) => None,
+        }
+    }
+
     fn is_completion(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Uncertain)
     }
 }
+
+const fn collect_bot_action_states<const N: usize>() -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut current = Some(ActionState::Pending);
+    let mut idx = 0;
+    while let Some(state) = current {
+        assert!(
+            idx < N,
+            "BOT_ACTION_STATES length too small for ActionState"
+        );
+        out[idx] = state.as_str();
+        idx += 1;
+        current = state.next_known();
+    }
+    assert!(
+        idx == N,
+        "BOT_ACTION_STATES length does not match ActionState"
+    );
+    out
+}
+
+/// Known durable bot-action wire states exposed over the dashboard API.
+/// Generated directly from an exhaustive traversal of [`ActionState`].
+pub const BOT_ACTION_STATES: [&str; 8] = collect_bot_action_states::<8>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompletionPolicy {
