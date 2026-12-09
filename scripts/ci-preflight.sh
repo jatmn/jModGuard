@@ -1088,8 +1088,8 @@ if should_run supply-chain; then
   ensure_cargo_tool cargo-deny cargo-deny "$cargo_deny_version"
   ensure_cargo_tool cargo-audit cargo-audit "$cargo_audit_version"
 
-  echo 'ci-preflight: cargo deny check bans licenses sources'
-  cargo deny check bans licenses sources
+  echo 'ci-preflight: cargo deny --workspace check bans licenses sources'
+  cargo deny --workspace check bans licenses sources
 
   echo 'ci-preflight: cargo audit'
   run_cargo_audit_gate
