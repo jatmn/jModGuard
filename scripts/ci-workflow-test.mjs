@@ -1373,28 +1373,28 @@ prev=""
 has_paginate=0
 has_per_page=0
 for arg in "$@"; do
-  if [[ "\$prev" == --method ]]; then method="\$arg"; fi
-  if [[ "\$arg" == --paginate ]]; then has_paginate=1; fi
-  if [[ "\$arg" =~ (^|[?&])per_page=100(\$|&) ]]; then has_per_page=1; fi
-  case "\$arg" in
-    /users/*|/user/*|/orgs/*) req_path="\$arg" ;;
+  if [[ "$prev" == --method ]]; then method="$arg"; fi
+  if [[ "$arg" == --paginate ]]; then has_paginate=1; fi
+  if [[ "$arg" =~ (^|[?&])per_page=100($|&) ]]; then has_per_page=1; fi
+  case "$arg" in
+    /users/*|/user/*|/orgs/*) req_path="$arg" ;;
   esac
-  prev="\$arg"
+  prev="$arg"
 done
-printf 'method=%s path=%s\\n' "\$method" "\$req_path" >>${JSON.stringify(ghLog)}
-if [[ "\$method" == DELETE ]]; then
+printf 'method=%s path=%s\\n' "$method" "$req_path" >>${JSON.stringify(ghLog)}
+if [[ "$method" == DELETE ]]; then
   exit ${deleteStatus}
 fi
 n=0
-if [[ -f ${JSON.stringify(stateFile)} ]]; then n=\$(cat ${JSON.stringify(stateFile)}); fi
-n=\$((n + 1))
-printf '%s' "\$n" >${JSON.stringify(stateFile)}
+if [[ -f ${JSON.stringify(stateFile)} ]]; then n=$(cat ${JSON.stringify(stateFile)}); fi
+n=$((n + 1))
+printf '%s' "$n" >${JSON.stringify(stateFile)}
 emit_all=0
-if [[ "\$has_paginate" == 1 && "\$has_per_page" == 1 ]]; then emit_all=1; fi
-node ${JSON.stringify(path.join(dir, "emit-pages.mjs"))} ${JSON.stringify(responsesFile)} "\$n" "\$emit_all" ${options.timeoutFrom || 0} ${JSON.stringify(pagesLog)}
+if [[ "$has_paginate" == 1 && "$has_per_page" == 1 ]]; then emit_all=1; fi
+node ${JSON.stringify(path.join(dir, "emit-pages.mjs"))} ${JSON.stringify(responsesFile)} "$n" "$emit_all" ${options.timeoutFrom || 0} ${JSON.stringify(pagesLog)}
 `);
   fs.writeFileSync(path.join(bin, "docker"), `#!/bin/bash
-printf '%s\\n' "\$*" >>${JSON.stringify(dockerLog)}
+printf '%s\\n' "$*" >>${JSON.stringify(dockerLog)}
 if [[ "$1 $2" == "buildx build" ]]; then exit ${options.pushStatus || 0}; fi
 exit 0
 `);

@@ -10,7 +10,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
 // behavior is covered separately with real React/DOM and browser checks.
 const appSource = fs.readFileSync(path.join(root, "frontend/app.js"), "utf8");
-const src = appSource.slice(appSource.indexOf("let state ="))
+const stateStart = appSource.indexOf("const state =");
+assert.ok(stateStart >= 0, "frontend/app.js must define const state =");
+const src = appSource.slice(stateStart)
   .replace(/\ncapturePreviewToken\(\);\nroot.render\(h\(App\)\);\ninit\(\);\n/, "\n");
 
 function loadFrontend(fetchImpl, clock, timers) {

@@ -24,8 +24,8 @@ if [ -e "$REPO_ROOT/frontend/package.json" ] || [ -d "$REPO_ROOT/frontend/node_m
 fi
 
 cd "$REPO_ROOT"
-"$ESLINT" -c "$CONFIG" frontend
-echo "PASS: browser JavaScript matches the ESLint rules"
+"$ESLINT" -c "$CONFIG" frontend scripts/check-test-flakes.mjs scripts/check-test-flakes.test.mjs scripts/ci-workflow-test.mjs scripts/frontend-test-assert.mjs scripts/package-webui.mjs scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs tools/webui/build.mjs tools/eslint/*.js
+echo "PASS: browser and host tooling JavaScript matches the ESLint rules"
 
 # Exit 1 is a reported rule error. Exit 0 means the name was allowed.
 # Any other status is an ESLint failure, not proof that the rule ran.
@@ -509,5 +509,23 @@ then
     exit 1
 fi
 echo "PASS: ESLint accepts a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source"
+
+html_sink_status=0
+html_sink_out="$(printf '%s\n' \
+    'function unsafeRender(el, raw) {' \
+    '  el.innerHTML = raw;' \
+    '  el.outerHTML = raw;' \
+    '  el.insertAdjacentHTML("beforeend", raw);' \
+    '  return { dangerouslySetInnerHTML: { __html: raw } };' \
+    '}' \
+    'void unsafeRender;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-html-sink-probe.js 2>&1)" || html_sink_status=$?
+html_sink_hits="$(printf '%s\n' "$html_sink_out" | grep -cE 'no-restricted-(properties|syntax)' || true)"
+if [ "$html_sink_status" -ne 1 ] || [ "$html_sink_hits" -ne 4 ]; then
+    echo "FAIL: ESLint reported ${html_sink_hits} HTML sink violations, expected 4 (exit ${html_sink_status})" >&2
+    printf '%s\n' "$html_sink_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects innerHTML, outerHTML, insertAdjacentHTML, and dangerouslySetInnerHTML"
 
 echo "ESLint web self-test: PASS"

@@ -4082,7 +4082,7 @@ async function logout() {
   }
 }
 
-let state = {
+const state = {
   me: null,
   guilds: [],
   guildId: null,
@@ -5405,7 +5405,7 @@ function applyConfigPatch(res) {
       config.rules = (config.rules || []).filter((rule) => rule.rule_id !== patch.id);
       return true;
     }
-    let row = config.rules?.find((rule) => rule.rule_id === patch.id);
+    const row = config.rules?.find((rule) => rule.rule_id === patch.id);
     if (!row && custom && patch.value) {
       config.rules ||= [];
       config.rules.push({
@@ -5761,7 +5761,7 @@ function ActiveShieldsCard({ rules }) {
   );
 }
 
-function OwnerInfraStrip({ guildId }) {
+function OwnerInfraStrip({ guildId: _guildId }) {
   const [infra, setInfra] = useState(() => (ownerInfraCache && Date.now() - ownerInfraCache.at < OWNER_INFRA_TTL_MS ? ownerInfraCache.data : null));
   const [loading, setLoading] = useState(() => !infra);
   useEffect(() => {
@@ -11147,7 +11147,7 @@ function tabMembers() {
             }
             renderStatus(sync);
             schedulePoll();
-          } catch (error) {
+          } catch (_error) {
             // Keep the acknowledged request visible and retry its receipt on the next poll.
           }
         }
@@ -11250,7 +11250,7 @@ function tabMembers() {
         setMemberRows(page.members.length
           ? { rows: page.members, renderRow }
           : { fallback: h(Table.Tr, {}, emptyMembersCell) });
-      } catch (error) {
+      } catch (_error) {
         if (!aliveHere() || request !== listRequest) return;
         setPagination({ first: !after, next: true, label: "" });
         setMemberRows({ fallback:
@@ -15359,8 +15359,7 @@ function tabActions() {
   );
 }
 
-// Render only fixed React elements and text children: React escapes HTML before
-// it reaches the DOM. Never parse user text as HTML or use innerHTML here.
+// Render only fixed React elements and text children so React escapes text before DOM output.
 function previewInline(text, depth = 0) {
   if (depth >= 20) return [text];
   const out = [];
