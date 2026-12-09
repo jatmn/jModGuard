@@ -228,7 +228,11 @@ echo 'ci-preflight test: missing setsid rejected before frontend setup'
 frontend_root="$fixture/frontend"
 mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint" "$frontend_root/tools/eslint/node_modules/.bin"
 printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/eslint"
-printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/tsc"
+cat >"$frontend_root/tools/eslint/node_modules/.bin/tsc" <<'SH'
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$CI_PREFLIGHT_TEST_TSC_LOG"
+SH
 chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint" "$frontend_root/tools/eslint/node_modules/.bin/tsc"
 printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.json"
 git init -q "$frontend_root"
@@ -326,11 +330,14 @@ run_fixture_preflight() {
   local major="$1" label="$2"
   shift 2
   local node_log="$fixture/node-argv"
+  local tsc_log="$fixture/tsc-argv"
   : >"$node_log"
+  : >"$tsc_log"
   if ! (
     cd "$frontend_root"
     # The hosted event's revisions are for the checkout, not this repository.
     PATH="$fixture/bin:$PATH" CI_PREFLIGHT_TEST_NODE_MAJOR="$major" CI_PREFLIGHT_TEST_NODE_LOG="$node_log" \
+      CI_PREFLIGHT_TEST_TSC_LOG="$tsc_log" \
       NODE_OPTIONS="--require=\"$fixture/node-noisy-preload.cjs\" --require=\"$CI_PREFLIGHT_TEST_NODE_PROBE\"" \
       JMODGUARD_DIFF_BASE="$fixture_base" JMODGUARD_DIFF_HEAD="$fixture_base" JMODGUARD_REQUIRE_DESCENDANT=0 \
       CI_PREFLIGHT_TEST_SPACED_FILE="$spaced_file" /bin/bash scripts/ci-preflight.sh "$@"
@@ -379,8 +386,9 @@ mapfile -t frontend_test_files < <(
 check_node_timeout_flag() {
   local major="$1" expected_timeout="$2" label="frontend Node major '$1'"
   run_fixture_preflight "$major" "$label" --only frontend
-  grep -Fq 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json' "$fixture/preflight.log" \
-    || fail "$label: frontend preflight must run tsc --noEmit"
+  if ! diff -u <(printf '%s\n' "--noEmit -p $frontend_root/tools/eslint/tsconfig.json") "$fixture/tsc-argv"; then
+    fail "$label: frontend preflight did not invoke tsc with expected arguments"
+  fi
   check_node_invocations "$label" "$expected_timeout" "${frontend_test_files[@]}" "$spaced_file"
 }
 

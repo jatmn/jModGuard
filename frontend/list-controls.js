@@ -599,7 +599,11 @@ export async function readListPage({ read, path, query, collection, size, signal
     if (first !== undefined && shouldContinue?.() === false) return null;
     const page = await readListChunk(read, `${path}?${params}`, signal);
     first ??= page;
-    const batch = Array.isArray(page[collection]) ? page[collection] : [];
+    const rawBatch = page[collection];
+    if (rawBatch !== undefined && rawBatch !== null && !Array.isArray(rawBatch)) {
+      throw new Error(`Invalid list response: expected ${collection} array. Refresh to try again.`);
+    }
+    const batch = rawBatch ?? [];
     rows.push(...batch);
     Object.assign(names, page.names);
     Object.assign(summaries, page.summaries);
