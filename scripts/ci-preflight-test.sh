@@ -235,6 +235,7 @@ printf '%s\n' "$*" >>"$CI_PREFLIGHT_TEST_TSC_LOG"
 SH
 chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint" "$frontend_root/tools/eslint/node_modules/.bin/tsc"
 printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.json"
+printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.node.json"
 git init -q "$frontend_root"
 git -C "$frontend_root" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
   commit --allow-empty -qm 'Fixture base'
@@ -386,7 +387,9 @@ mapfile -t frontend_test_files < <(
 check_node_timeout_flag() {
   local major="$1" expected_timeout="$2" label="frontend Node major '$1'"
   run_fixture_preflight "$major" "$label" --only frontend
-  if ! diff -u <(printf '%s\n' "--noEmit -p $frontend_root/tools/eslint/tsconfig.json") "$fixture/tsc-argv"; then
+  if ! diff -u <(printf '%s\n' \
+    "--noEmit -p $frontend_root/tools/eslint/tsconfig.json" \
+    "--noEmit -p $frontend_root/tools/eslint/tsconfig.node.json") "$fixture/tsc-argv"; then
     fail "$label: frontend preflight did not invoke tsc with expected arguments"
   fi
   check_node_invocations "$label" "$expected_timeout" "${frontend_test_files[@]}" "$spaced_file"

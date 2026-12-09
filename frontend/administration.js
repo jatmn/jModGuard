@@ -35,7 +35,7 @@ const h = React.createElement;
  *   executable_sha256?: string,
  *   started_at?: number,
  *   max_schema?: number,
- *   guild_schema?: number,
+ *   guild_schema?: number | null,
  *   self_update_enabled?: boolean,
  * }} ObservedComponent
  */
@@ -45,19 +45,20 @@ const h = React.createElement;
  *   channel: string,
  *   cadence: string,
  *   state: string,
- *   observed_at?: number,
+ *   observed_at?: number | null,
  *   observed?: ObservedComponent | null,
- *   installed_at?: number,
+ *   installed_at?: number | null,
  *   installed?: ReleaseInfo | null,
  *   previous?: ReleaseInfo | null,
  *   desired?: ReleaseInfo | null,
  *   candidate?: ReleaseInfo | null,
- *   checked_at?: number,
+ *   checked_at?: number | null,
  *   check_error?: string | null,
  *   last_error?: string | null,
  *   desired_launcher?: ReleaseInfo | null,
  *   installed_launcher?: ReleaseInfo | null,
  *   launcher_sha256?: string | null,
+ *   launcher_installed_at?: number | null,
  * }} ComponentRecord
  */
 /**
@@ -70,10 +71,10 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   installable?: boolean,
- *   reason?: string,
+ *   reason?: string | null,
  *   running?: number | null,
- *   minimum?: number,
- *   available?: number,
+ *   minimum?: number | null,
+ *   available?: number | null,
  * }} ComponentCheckInfo
  */
 /**
@@ -99,7 +100,8 @@ const h = React.createElement;
  *   state: string,
  *   phase?: string,
  *   message?: string,
- *   error?: string,
+ *   finished_at?: number | null,
+ *   error?: string | null,
  * }} BackupJob
  */
 /**
@@ -160,7 +162,7 @@ const h = React.createElement;
  * @typedef {{
  *   preview_id: string,
  *   compatible: boolean,
- *   refusal_reason?: string,
+ *   refusal_reason?: string | null,
  *   confirmation_phrase: string,
  *   archive_sha256: string,
  *   release_version: string,

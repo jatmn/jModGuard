@@ -1109,6 +1109,8 @@ if should_run frontend; then
   bash tools/eslint-web-selftest.sh
   echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json'
   "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.json"
+  echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.node.json'
+  "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.node.json"
   run_node_test tools/eslint/test-flake.test.js || exit $?
   node scripts/check-test-flakes.mjs eslint
 
