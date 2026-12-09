@@ -61,3 +61,23 @@ tower-sessions = { version = "0.15", default-features = false, features = ["memo
 [patch.crates-io]
 libsql-sqlite3-parser = { git = "https://github.com/jatmn/jModGuard", rev = "f2391d613c4bb8018873964e779341f50ce05447" }
 tokio-tungstenite = { path = "vendor/tokio-tungstenite" }
+
+[profile.dev]
+debug = 0
+codegen-units = 16
+
+[profile.test]
+debug = 0
+codegen-units = 16
+
+[workspace.lints.rust]
+unused_macro_rules = "warn"
+
+[workspace.lints.clippy]
+allow_attributes = "warn"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints]
+workspace = true

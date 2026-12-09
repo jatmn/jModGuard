@@ -52,6 +52,7 @@ expect "contracts" docs/INSTALL.md
 expect "contracts" README.md
 expect "contracts" config.example.toml
 expect "contracts" AGENTS.md
+expect "contracts" Makefile
 expect "contracts runner-tests" docs/CI.md
 # Browser files reach Rust only through the default embed-ui feature, so they
 # skip the API built without it. A real API change still runs both halves once,
@@ -125,7 +126,7 @@ for group in $core_omits; do
   esac
 done
 expect "$rust" vendor/tokio-tungstenite/src/lib.rs
-expect_each "$rust" Cargo.lock deny.toml Cargo.toml
+expect_each "$rust" Cargo.lock deny.toml Cargo.toml clippy.toml .config/nextest.toml
 expect_each "$all" .github/workflows/ci.yml .github/workflows/publish.yml \
   scripts/select-checks.sh scripts/select-checks-test.sh scripts/ci-workflow-test.mjs scripts/ci-preflight.sh scripts/ci-setup.sh
 expect_each "contracts frontend publish-tests supply-chain" LICENSE LICENSE.md
@@ -187,7 +188,8 @@ git init -q --initial-branch=main "$scratch/repo"
   echo notes >docs/new.md
   git add .
   git commit -qm docs
-  export JMODGUARD_DIFF_BASE="$base" JMODGUARD_DIFF_HEAD="$(git rev-parse HEAD)"
+  docs_head="$(git rev-parse HEAD)"
+  export JMODGUARD_DIFF_BASE="$base" JMODGUARD_DIFF_HEAD="$docs_head"
   for event in pull_request push; do
     GITHUB_EVENT_NAME="$event" GITHUB_REF_TYPE=branch bash "$selector" plan >"$scratch/$event"
   done

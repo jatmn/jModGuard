@@ -14,6 +14,21 @@ export const frontendTests = [
     "scripts/package-webui-test.mjs",
 ];
 
+const sharedRules = {
+    "no-unused-vars": ["error", {
+        args: "all",
+        argsIgnorePattern: "^_",
+        caughtErrors: "all",
+        caughtErrorsIgnorePattern: "^_",
+        ignoreRestSiblings: true,
+    }],
+    "no-empty": ["error", { allowEmptyCatch: true }],
+    "preserve-caught-error": "off",
+    "eqeqeq": ["error", "always", { null: "ignore" }],
+    "no-var": "error",
+    "prefer-const": "error",
+};
+
 export default defineConfig([
     {
         files: [
@@ -31,14 +46,65 @@ export default defineConfig([
             jmodguard: { rules: { "no-auth-status-substring": noAuthStatusSubstring } },
         },
         rules: {
-            // catch (_) {} and unused parameters are intentional on existing pages.
-            "no-unused-vars": ["error", {
-                args: "none",
-                caughtErrors: "none",
-            }],
-            "no-empty": ["error", { allowEmptyCatch: true }],
-            "preserve-caught-error": "off",
+            ...sharedRules,
             "jmodguard/no-auth-status-substring": "error",
+            "no-restricted-properties": ["error",
+                {
+                    property: "innerHTML",
+                    message: "Render via React elements or textContent; do not assign innerHTML.",
+                },
+                {
+                    property: "outerHTML",
+                    message: "Render via React elements or textContent; do not assign outerHTML.",
+                },
+                {
+                    property: "insertAdjacentHTML",
+                    message: "Render via React elements or textContent; do not call insertAdjacentHTML.",
+                },
+                {
+                    property: "dangerouslySetInnerHTML",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+            ],
+            "no-restricted-syntax": ["error",
+                {
+                    selector: "Property[computed=false][key.name='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "Property[key.value='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "Property[key.type='TemplateLiteral'][key.expressions.length=0][key.quasis.0.value.cooked='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+            ],
+        },
+    },
+    {
+        files: [
+            "scripts/*.mjs",
+            "tools/webui/*.mjs",
+            "tools/eslint/*.js",
+        ],
+        ignores: frontendTests,
+        extends: [js.configs.recommended],
+        languageOptions: {
+            ecmaVersion: 2024,
+            sourceType: "module",
+            globals: {
+                ...globals.node,
+            },
+        },
+        rules: {
+            ...sharedRules,
+            // Workflow contract tests spell out exact YAML indentation spaces in regexes.
+            "no-regex-spaces": "off",
         },
     },
     {

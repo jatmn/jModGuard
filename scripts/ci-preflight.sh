@@ -683,12 +683,18 @@ run_timed_cargo_test() {
 
   if [ "$can_nextest" -eq 1 ]; then
     local nextest_args=(nextest run --locked --profile default)
-    cfg="$(mktemp)"
-    cat >"$cfg" <<'EOF'
+    local tmp_cfg=""
+    if [ -f "$root/.config/nextest.toml" ]; then
+      cfg="$root/.config/nextest.toml"
+    else
+      tmp_cfg="$(mktemp)"
+      cfg="$tmp_cfg"
+      cat >"$cfg" <<'EOF'
 [profile.default.slow-timeout]
 period = "60s"
 terminate-after = 3
 EOF
+    fi
     # The slow cases wait on timers, leases and deadlines, not the CPU: they
     # take the same time at any concurrency, so two per core finishes sooner.
     nextest_args+=(--config-file "$cfg" --failure-output immediate
@@ -739,12 +745,12 @@ EOF
       cargo "${nextest_args[@]}"
       local nextest_rc=$?
       set -e
-      rm -f "$cfg"
+      rm -f "$tmp_cfg"
       [ "$nextest_rc" -eq 0 ] || return "$nextest_rc"
       run_timed_cargo_test_doctests "${cargo_args[@]}"
       return $?
     fi
-    rm -f "$cfg"
+    rm -f "$tmp_cfg"
     echo 'ci-preflight: cargo-nextest cannot express this cargo test command; using GNU timeout per test'
   fi
 
@@ -851,13 +857,57 @@ whitespace_check() {
   git diff --check
 }
 
+ensure_npm_prefix() {
+  local prefix=$1
+  local lockfile="$root/$prefix/package-lock.json"
+  local stamp="$root/$prefix/node_modules/.jmodguard-lock-sha"
+  local lock_key="" platform_id="" lock_sha="" lock_path="" tmp_stamp=""
+  if [ -f "$lockfile" ]; then
+    lock_sha="$(sha256sum "$lockfile" | awk '{print $1}')"
+    platform_id="$(uname -s)-$(uname -m)-$(node -v 2>/dev/null || echo unknown)"
+    lock_key="${platform_id}:${lock_sha}"
+  fi
+
+  _ensure_npm_prefix_body() {
+    if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_FORCE_NPM_CI:-0}" = 1 ] \
+      || [ ! -d "$root/$prefix/node_modules" ] \
+      || [ -z "$lock_key" ] \
+      || [ ! -f "$stamp" ] \
+      || [ "$(cat "$stamp" 2>/dev/null || true)" != "$lock_key" ]; then
+      rm -f "$stamp"
+      echo "ci-preflight: npm ci --ignore-scripts --prefix $prefix"
+      npm ci --ignore-scripts --prefix "$prefix"
+      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
+      npm audit --prefix "$prefix" --audit-level=high
+      if [ -n "$lock_key" ] && [ -d "$root/$prefix/node_modules" ]; then
+        tmp_stamp="$(mktemp "$root/$prefix/node_modules/.jmodguard-lock-sha.XXXXXX")"
+        printf '%s\n' "$lock_key" >"$tmp_stamp"
+        mv -f "$tmp_stamp" "$stamp"
+      fi
+    else
+      echo "ci-preflight: reusing cached $prefix/node_modules (lockfile and platform match)"
+      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
+      npm audit --prefix "$prefix" --audit-level=high
+    fi
+  }
+
+  if command -v flock >/dev/null 2>&1; then
+    lock_path="${TMPDIR:-/tmp}/jmodguard-npm-$(printf '%s' "$root/$prefix" | sha256sum | awk '{print $1}').lock"
+    (
+      flock -x 9
+      _ensure_npm_prefix_body
+    ) 9>"$lock_path"
+  else
+    _ensure_npm_prefix_body
+  fi
+}
+
 # Rust's default embed-ui and the publication tests consume the same built assets.
 if should_run api-clippy || should_run api-embed-clippy || should_run api-test || should_run api-build \
   || should_run integration-clippy || should_run integration || should_run dylint \
   || should_run frontend || should_run publish-tests; then
   bash scripts/require-host-eslint-node.sh
-  npm ci --ignore-scripts --prefix tools/webui
-  npm audit --prefix tools/webui --audit-level=high
+  ensure_npm_prefix tools/webui
   npm run build --prefix tools/webui
 fi
 
@@ -1030,6 +1080,9 @@ if should_run contracts; then
   echo 'ci-preflight: bash scripts/check-smt-models.sh'
   bash scripts/check-smt-models.sh
 
+  echo 'ci-preflight: bash scripts/check-shellcheck.sh'
+  bash scripts/check-shellcheck.sh
+
   echo 'ci-preflight: bash scripts/public-install-acceptance-test.sh'
   bash scripts/public-install-acceptance-test.sh
 
@@ -1038,6 +1091,11 @@ if should_run contracts; then
 fi
 
 if should_run pullfrog; then
+  bash scripts/require-host-eslint-node.sh
+  ensure_npm_prefix tools/eslint
+  echo 'ci-preflight: eslint scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs'
+  "$root/tools/eslint/node_modules/.bin/eslint" -c "$root/tools/eslint/eslint.config.js" \
+    scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs
   run_node_test scripts/pullfrog-command-check.test.mjs || exit $?
 fi
 
@@ -1045,11 +1103,7 @@ if should_run frontend; then
   echo 'ci-preflight: bash scripts/require-host-eslint-node.sh'
   bash scripts/require-host-eslint-node.sh
 
-  echo 'ci-preflight: npm ci --ignore-scripts --prefix tools/eslint'
-  npm ci --ignore-scripts --prefix tools/eslint
-
-  echo 'ci-preflight: npm audit --prefix tools/eslint --audit-level=high'
-  npm audit --prefix tools/eslint --audit-level=high
+  ensure_npm_prefix tools/eslint
 
   echo 'ci-preflight: bash tools/eslint-web-selftest.sh'
   bash tools/eslint-web-selftest.sh
@@ -1085,8 +1139,8 @@ if should_run supply-chain; then
   ensure_cargo_tool cargo-deny cargo-deny "$cargo_deny_version"
   ensure_cargo_tool cargo-audit cargo-audit "$cargo_audit_version"
 
-  echo 'ci-preflight: cargo deny check bans licenses sources'
-  cargo deny check bans licenses sources
+  echo 'ci-preflight: cargo deny --workspace check bans licenses sources'
+  cargo deny --workspace check bans licenses sources
 
   echo 'ci-preflight: cargo audit'
   run_cargo_audit_gate

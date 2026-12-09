@@ -225,7 +225,7 @@ classify() {
       add runner-tests
       return
       ;;
-    Cargo.lock|deny.toml|Cargo.toml)
+    Cargo.lock|deny.toml|Cargo.toml|clippy.toml|.config/nextest.toml)
       all_rust
       return
       ;;
@@ -313,7 +313,7 @@ classify() {
       add boundaries
       return
       ;;
-    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh)
+    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|scripts/check-shellcheck.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh)
       add contracts
       return
       ;;
@@ -377,7 +377,7 @@ classify() {
       ;;
     *)
       case "$path" in
-        *.md|LICENSE|AGENTS.md|README.md|development.md|config.example.toml) add contracts ;;
+        *.md|LICENSE|Makefile|config.example.toml) add contracts ;;
         *) all_groups "unclassified path: $path" ;;
       esac
       ;;

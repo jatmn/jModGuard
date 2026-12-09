@@ -34,7 +34,8 @@ cleanup_test_signing() {
 }
 TEST_SIGNING_TRAP="$(trap -p EXIT || true)"
 trap 'cleanup_test_signing' EXIT
-COSIGN_PASSWORD="$TEST_SIGNING_PASSWORD" cosign generate-key-pair \
+# shellcheck disable=SC2218 # invokes real cosign binary before later test mock
+COSIGN_PASSWORD="$TEST_SIGNING_PASSWORD" command cosign generate-key-pair \
   --output-key-prefix "$TEST_SIGNING_DIR/update-signing"
 SIGNING_KEY_VALUE="$(<"$TEST_SIGNING_DIR/update-signing.key")"
 SIGNING_PASSWORD_VALUE="$TEST_SIGNING_PASSWORD"
@@ -186,6 +187,7 @@ grep -Fq 'docker "$@" || publish_fail "docker failed: $*"' "$root/scripts/publis
   push_trace="$TEST_SIGNING_DIR/push-trace"
   push_metadata="$TEST_SIGNING_DIR/build-metadata"
   build_context="$TEST_SIGNING_DIR/source context"
+  # shellcheck disable=SC2034 # referenced by nameref in argv_matches
   build=(buildx build --cache-from "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache" --tag "$(staging_ref api)" "$build_context")
   push=(buildx build --push --cache-from "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache" --cache-to "type=registry,ref=ghcr.io/jatmn/jmodguard-api:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" --tag "$(staging_ref api)" "$build_context" --metadata-file "$push_metadata")
   push_error='ERROR: failed to push: blob unknown to registry'
@@ -552,7 +554,6 @@ FAIL_RUNTIME=0
 FAIL_SIGN=0
 PROMOTE_CREATE_ATTEMPTS=0
 MOCK_PROMOTE_FAIL_ON=""
-PUBLISH_SHA="$HEAD_SHA"
 SOURCE_LAYOUT=current
 TRACE_FILE=""
 PUBLISH_TEST_TRACE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/publish-traces-XXXXXX")"
@@ -742,7 +743,6 @@ exercise_publish() {
     PLAN_JSON="$(plan_json "$mode" "$ref" "$HEAD_SHA" "$sha" "")"
   fi
   export PLAN_JSON
-  PUBLISH_SHA="$sha"
   local scratch saved_tmp
   saved_tmp="${TMPDIR:-/tmp}"
   scratch="$(mktemp -d "${saved_tmp}/publish-exercise-XXXXXX")"
@@ -1004,7 +1004,7 @@ for component in bot api; do
     || fail "historical ${component} must receive the legacy final-image check"
   [[ "$BUILD_LINE" != *'io.jmodguard.launcher-protocol'* ]] \
     || fail "historical ${component} must not claim updater compatibility"
-  if ( PUBLISHED_AT='2026-10-27T99:00:00Z' not_after_from_published_at "$PUBLISHED_AT" ) >/dev/null 2>&1; then
+  if ( not_after_from_published_at '2026-10-27T99:00:00Z' ) >/dev/null 2>&1; then
   fail 'invalid publication timestamps must not compute expiry'
 fi
 printf '%s\n' "$BUILD_LINE" | grep -Eq 'io\.jmodguard\.published-at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' \
@@ -1043,6 +1043,7 @@ run_docker() {
     *) fail "unexpected historical verifier command: $*" ;;
   esac
 }
+# shellcheck disable=SC2218 # defined by sourced scripts/publish-image.sh
 verify_published_image bot historical-image "sha256:$(printf 'b%.0s' {1..64})" . legacy
 
 partial_source="$(mktemp -d "${TMPDIR:-/tmp}/partial-source-XXXXXX")"
@@ -1858,7 +1859,8 @@ _JMG_SIGNING_PASSWORD=""
 
 reload_publisher
 WRONG_SIGNING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wrong-signing-XXXXXX")"
-COSIGN_PASSWORD="$TEST_SIGNING_PASSWORD" cosign generate-key-pair --output-key-prefix "$WRONG_SIGNING_DIR/wrong"
+# shellcheck disable=SC2218 # invokes real cosign binary before later test mock
+COSIGN_PASSWORD="$TEST_SIGNING_PASSWORD" command cosign generate-key-pair --output-key-prefix "$WRONG_SIGNING_DIR/wrong"
 JMODGUARD_UPDATE_SIGNING_KEY="$(<"$WRONG_SIGNING_DIR/wrong.key")"
 JMODGUARD_UPDATE_SIGNING_PASSWORD="$TEST_SIGNING_PASSWORD"
 if exercise_publish 1 >/dev/null 2>&1; then

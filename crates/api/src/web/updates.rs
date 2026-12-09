@@ -675,7 +675,7 @@ where
                 "update lease expired or changed"
             );
         }
-        #[allow(unreachable_code)]
+        #[expect(unreachable_code, reason = "pins async block error type for ?")]
         Ok::<(), anyhow::Error>(())
     };
     let result = tokio::select! {

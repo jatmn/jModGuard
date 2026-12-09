@@ -41,3 +41,6 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 libsql = { version = "0.10.0", default-features = false, features = ["core"] }
 libc = "0.2"
 tracing-subscriber = "0.3"
+
+[lints]
+workspace = true
