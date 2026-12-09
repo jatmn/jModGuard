@@ -13,7 +13,8 @@ fail() {
 # Outer `#[allow(...)]` attributes are enforced at compile time via
 # `[workspace.lints.clippy] allow_attributes = "warn"` in Cargo.toml.
 # Clippy's `allow_attributes` skips inner `#![allow(...)]` attributes, so the
-# single-pass Rust scanner below rejects inner `#![allow(...)]` as well.
+# single-pass Rust scanner below rejects inner `#![allow(...)]`, raw-identifier
+# `#![r#allow(...)]`, and conditional `#![cfg_attr(..., allow(...))]` as well.
 
 # Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
 # grew a private prefix instead, and other call sites kept the old iterator.
@@ -65,20 +66,25 @@ scalar_clip_hits() {
       while (i <= n) {
         if (in_raw) {
           clen = raw_close_len(line, i)
-          if (clen) { in_raw = 0; i += clen; continue }
+          if (clen) { in_raw = 0; out = out " "; i += clen; continue }
           i++
           continue
         }
         if (block_depth > 0) {
           if (substr(line, i, 2) == "/*") { block_depth++; i += 2; continue }
-          if (substr(line, i, 2) == "*/") { block_depth--; i += 2; continue }
+          if (substr(line, i, 2) == "*/") {
+            block_depth--
+            if (block_depth == 0) out = out " "
+            i += 2
+            continue
+          }
           i++
           continue
         }
         if (in_string) {
           c = substr(line, i, 1)
           if (c == "\\") { i += 2; continue }
-          if (c == "\"") { in_string = 0; i++; continue }
+          if (c == "\"") { in_string = 0; out = out " "; i++; continue }
           i++
           continue
         }
@@ -86,12 +92,18 @@ scalar_clip_hits() {
         if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
         if (substr(line, i, 1) == apos) {
           clen = char_len(line, i)
-          if (clen) { i += clen; continue }
+          if (clen) { out = out " "; i += clen; continue }
         }
         c = substr(line, i, 1)
         if (c == "\"") {
           hashes = opening_raw_hashes(line, i)
-          if (hashes >= 0) { in_raw = 1; raw_need = hashes; i++; continue }
+          if (hashes >= 0) {
+            if (hashes > 0) out = substr(out, 1, length(out) - hashes)
+            in_raw = 1
+            raw_need = hashes
+            i++
+            continue
+          }
           in_string = 1
           i++
           continue
@@ -101,64 +113,141 @@ scalar_clip_hits() {
       }
       return out
     }
-    function scan_inner_allow(code,    i, n, c, start, word, hit) {
+    function find_allow_in_attr(start, end,    i, depth, close_idx, seg_start, seg_end, seen_pred, hit, t) {
+      if (start > end) return 0
+      # Direct `allow(...)` (raw `r#allow(...)` is normalized to `allow` during tokenization).
+      if (tok_val[start] == "allow" && start + 1 <= end && tok_val[start + 1] == "(") {
+        return tok_line[start]
+      }
+      # Conditional `cfg_attr(predicate, attr1, attr2, ...)` (including `r#cfg_attr` and nesting).
+      if (tok_val[start] == "cfg_attr" && start + 1 <= end && tok_val[start + 1] == "(") {
+        depth = 0
+        close_idx = 0
+        for (i = start + 1; i <= end; i++) {
+          t = tok_val[i]
+          if (t == "(" || t == "[" || t == "{") depth++
+          else if (t == ")" || t == "]" || t == "}") {
+            depth--
+            if (depth == 0) {
+              close_idx = i
+              break
+            }
+          }
+        }
+        if (close_idx == 0) return 0
+        depth = 0
+        seen_pred = 0
+        seg_start = start + 2
+        for (i = start + 2; i <= close_idx; i++) {
+          t = (i < close_idx) ? tok_val[i] : ","
+          if (i < close_idx) {
+            if (t == "(" || t == "[" || t == "{") { depth++; continue }
+            if (t == ")" || t == "]" || t == "}") { depth--; continue }
+          }
+          if (depth == 0 && t == ",") {
+            seg_end = i - 1
+            if (seen_pred && seg_start <= seg_end) {
+              hit = find_allow_in_attr(seg_start, seg_end)
+              if (hit > 0) return hit
+            }
+            seen_pred = 1
+            seg_start = i + 1
+          }
+        }
+      }
+      return 0
+    }
+    function scan_inner_allow(code, fname, lineno,    i, n, c, start, word, hit_line) {
       n = length(code)
       i = 1
-      hit = 0
       while (i <= n) {
         c = substr(code, i, 1)
         if (c ~ /[[:space:]]/) { i++; continue }
-        if (inner_allow == 0) {
-          if (c == "#") inner_allow = 1
-          i++
-          continue
-        }
-        if (inner_allow == 1) {
-          if (c == "!") { inner_allow = 2; i++; continue }
-          inner_allow = (c == "#") ? 1 : 0
-          i++
-          continue
-        }
-        if (inner_allow == 2) {
-          if (c == "[") { inner_allow = 3; i++; continue }
-          inner_allow = (c == "#") ? 1 : 0
-          i++
-          continue
-        }
-        if (inner_allow == 3) {
-          if (c ~ /[[:alpha:]_]/) {
-            start = i
-            while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
-            word = substr(code, start, i - start)
-            inner_allow = (word == "allow") ? 4 : 0
-            continue
-          }
-          inner_allow = (c == "#") ? 1 : 0
-          i++
-          continue
-        }
-        if (inner_allow == 4) {
-          if (c == "(") {
-            hit = 1
-            inner_allow = 0
+        if (!in_inner_attr) {
+          if (inner_prefix == 0) {
+            if (c == "#") inner_prefix = 1
             i++
             continue
           }
-          inner_allow = (c == "#") ? 1 : 0
+          if (inner_prefix == 1) {
+            if (c == "!") { inner_prefix = 2; i++; continue }
+            inner_prefix = (c == "#") ? 1 : 0
+            i++
+            continue
+          }
+          if (inner_prefix == 2) {
+            if (c == "[") {
+              in_inner_attr = 1
+              inner_depth = 1
+              ntok = 0
+              inner_prefix = 0
+              i++
+              continue
+            }
+            inner_prefix = (c == "#") ? 1 : 0
+            i++
+            continue
+          }
+        }
+        if (c == "[") {
+          inner_depth++
+          tok_val[++ntok] = "["
+          tok_line[ntok] = lineno
           i++
           continue
         }
+        if (c == "]") {
+          inner_depth--
+          if (inner_depth == 0) {
+            hit_line = find_allow_in_attr(1, ntok)
+            if (hit_line > 0) {
+              printf "%s:%d: do not use inner #![allow(...)]; use item-scoped #[expect(...)] instead\n", fname, hit_line
+              bad = 1
+            }
+            in_inner_attr = 0
+            ntok = 0
+            inner_prefix = 0
+            i++
+            continue
+          }
+          tok_val[++ntok] = "]"
+          tok_line[ntok] = lineno
+          i++
+          continue
+        }
+        if (substr(code, i, 2) == "r#" && i + 2 <= n && substr(code, i + 2, 1) ~ /[[:alpha:]_]/) {
+          i += 2
+          start = i
+          while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
+          word = substr(code, start, i - start)
+          tok_val[++ntok] = word
+          tok_line[ntok] = lineno
+          continue
+        }
+        if (c ~ /[[:alpha:]_]/) {
+          start = i
+          while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
+          word = substr(code, start, i - start)
+          tok_val[++ntok] = word
+          tok_line[ntok] = lineno
+          continue
+        }
+        if (substr(code, i, 2) == "::") {
+          tok_val[++ntok] = "::"
+          tok_line[ntok] = lineno
+          i += 2
+          continue
+        }
+        tok_val[++ntok] = c
+        tok_line[ntok] = lineno
+        i++
       }
-      return hit
     }
-    FNR == 1 { pending_paren = 0; pending_bare = 0; inner_allow = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
+    FNR == 1 { pending_paren = 0; pending_bare = 0; inner_prefix = 0; in_inner_attr = 0; inner_depth = 0; ntok = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
-      if (scan_inner_allow(code)) {
-        printf "%s:%d: do not use inner #![allow(...)]; use item-scoped #[expect(...)] instead\n", FILENAME, FNR
-        bad = 1
-      }
+      scan_inner_allow(code, FILENAME, FNR)
       if (pending_paren && code ~ /^[[:space:]]*\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
@@ -230,6 +319,20 @@ fn nested_doc() {}
     allow(clippy::too_many_arguments)
 ]
 #![allow_custom(foo)]
+#![r#allow(clippy::unwrap_used)]
+#![cfg_attr(unix, allow(clippy::unwrap_used))]
+#![r#cfg_attr(unix, r#allow(clippy::unwrap_used))]
+#![cfg_attr(
+    all(unix, not(windows)),
+    warn(unused),
+    allow(clippy::unwrap_used)
+)]
+#![cfg_attr(unix, cfg_attr(debug_assertions, allow(clippy::unwrap_used)))]
+#![cfg_attr(allow, warn(unused))]
+#![cfg_attr(feature = "allow", warn(unused))]
+#![cfg_attr(unix, allow_custom(foo))]
+#![cfg_attr(unix, my_tool::allow(foo))]
+#![doc = r#"#![allow(unused)]"#]
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
@@ -237,10 +340,13 @@ rm -f "$scalar_fixture"
 # 22 hides () behind a comment between chars and take. 33 is the call after a
 # character quote. iterator_field is std::iter::Chars::take, not chars().take().
 # Doc text, raw docs, and the call after an inner */ inside an outer block comment
-# must not be reported. 39, 41, and 43 are single-line and multiline inner
-# #![allow(...)] attributes; 45 is a distinct identifier and must not match.
+# must not be reported. 39, 40, and 43 are single-line and multiline inner
+# #![allow(...)] attributes; 46 is #![r#allow(...)]; 47, 48, 52, and 54 are
+# single-line, raw-identifier, multiline, and nested #![cfg_attr(..., allow(...))]
+# attributes. 45 and 55-59 are distinct identifiers, predicate-only `allow`,
+# scoped tool paths, or raw-string docs and must not match.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19,22,33,39,41,43" ]; then
+if [ "$scalar_lines" != "2,5,15,19,22,33,39,40,43,46,47,48,52,54" ]; then
   printf '%s\n' "$scalar_past" >&2
   fail "scalar clip and inner-allow check no longer rejects expected fixtures (lines: ${scalar_lines:-none})"
 fi
