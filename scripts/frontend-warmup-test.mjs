@@ -6,6 +6,11 @@ import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import * as apiClient from "../frontend/api-client.js";
+import * as caseFormat from "../frontend/case-format.js";
+import * as formatNumbers from "../frontend/format-numbers.js";
+import * as platformModel from "../frontend/platform-model.js";
+import * as templatePreview from "../frontend/template-preview.js";
+import * as usageModel from "../frontend/usage-model.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
@@ -21,6 +26,11 @@ function loadFrontend(fetchImpl, clock, timers) {
   let view = "startup-view";
   const context = vm.createContext({
     ...apiClient,
+    ...caseFormat,
+    ...formatNumbers,
+    ...platformModel,
+    ...templatePreview,
+    ...usageModel,
     fetch: fetchImpl, showView(next) { view = next; },
     ui: { getSnapshot: () => ({ view }) },
     setStartupStatus() {}, showPreviewUnavailable() {},
