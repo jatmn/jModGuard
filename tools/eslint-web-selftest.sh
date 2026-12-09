@@ -516,16 +516,38 @@ html_sink_out="$(printf '%s\n' \
     '  el.innerHTML = raw;' \
     '  el.outerHTML = raw;' \
     '  el.insertAdjacentHTML("beforeend", raw);' \
-    '  return { dangerouslySetInnerHTML: { __html: raw } };' \
+    '  el["innerHTML"] = raw;' \
+    '  el[`outerHTML`] = raw;' \
+    '  return [' \
+    '    { dangerouslySetInnerHTML: { __html: raw } },' \
+    '    { "dangerouslySetInnerHTML": { __html: raw } },' \
+    '    { ["dangerouslySetInnerHTML"]: { __html: raw } },' \
+    '    { [`dangerouslySetInnerHTML`]: { __html: raw } },' \
+    '  ];' \
     '}' \
     'void unsafeRender;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-html-sink-probe.js 2>&1)" || html_sink_status=$?
 html_sink_hits="$(printf '%s\n' "$html_sink_out" | grep -cE 'no-restricted-(properties|syntax)' || true)"
-if [ "$html_sink_status" -ne 1 ] || [ "$html_sink_hits" -ne 4 ]; then
-    echo "FAIL: ESLint reported ${html_sink_hits} HTML sink violations, expected 4 (exit ${html_sink_status})" >&2
+if [ "$html_sink_status" -ne 1 ] || [ "$html_sink_hits" -ne 9 ]; then
+    echo "FAIL: ESLint reported ${html_sink_hits} HTML sink violations, expected 9 (exit ${html_sink_status})" >&2
     printf '%s\n' "$html_sink_out" >&2
     exit 1
 fi
-echo "PASS: ESLint rejects innerHTML, outerHTML, insertAdjacentHTML, and dangerouslySetInnerHTML"
+echo "PASS: ESLint rejects direct, bracket, quoted, computed, and template raw HTML sinks"
+
+unused_probe_status=0
+unused_probe_out="$(printf '%s\n' \
+    'function leadingUnused(unusedFirst, usedSecond) {' \
+    '  try { return usedSecond; } catch (unusedErr) { return 0; }' \
+    '}' \
+    'void leadingUnused;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-unused-probe.js 2>&1)" || unused_probe_status=$?
+unused_probe_hits="$(printf '%s\n' "$unused_probe_out" | grep -c 'no-unused-vars' || true)"
+if [ "$unused_probe_status" -ne 1 ] || [ "$unused_probe_hits" -ne 2 ]; then
+    echo "FAIL: ESLint reported ${unused_probe_hits} unused-var violations for leading arg + catch binding, expected 2 (exit ${unused_probe_status})" >&2
+    printf '%s\n' "$unused_probe_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects unused leading parameters and unused catch bindings unless underscore-prefixed"
 
 echo "ESLint web self-test: PASS"

@@ -10,9 +10,10 @@ fail() {
   exit 1
 }
 
-# Note: `#[allow(...)]` suppressions (including `clippy::too_many_arguments`)
-# are enforced at compile time via `[workspace.lints.clippy] allow_attributes = "warn"`
-# in Cargo.toml rather than a shell lexer.
+# Outer `#[allow(...)]` attributes are enforced at compile time via
+# `[workspace.lints.clippy] allow_attributes = "warn"` in Cargo.toml.
+# Clippy's `allow_attributes` skips inner `#![allow(...)]` attributes, so the
+# single-pass Rust scanner below rejects inner `#![allow(...)]` as well.
 
 # Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
 # grew a private prefix instead, and other call sites kept the old iterator.
@@ -104,6 +105,10 @@ scalar_clip_hits() {
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
+      if (code ~ /#![[:space:]]*\[[[:space:]]*allow[[:space:]]*\(/) {
+        printf "%s:%d: do not use inner #![allow(...)]; use item-scoped #[expect(...)] instead\n", FILENAME, FNR
+        bad = 1
+      }
       if (pending_paren && code ~ /^[[:space:]]*\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
@@ -168,6 +173,7 @@ fn after_quote(text: &str) -> String {
 fn raw_doc() {}
 /** outer /* inner */ text.chars().take(3) still doc */
 fn nested_doc() {}
+#![allow(clippy::too_many_arguments)]
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
@@ -175,11 +181,11 @@ rm -f "$scalar_fixture"
 # 22 hides () behind a comment between chars and take. 33 is the call after a
 # character quote. iterator_field is std::iter::Chars::take, not chars().take().
 # Doc text, raw docs, and the call after an inner */ inside an outer block comment
-# must not be reported.
+# must not be reported. 39 is an inner #![allow(...)] attribute.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19,22,33" ]; then
+if [ "$scalar_lines" != "2,5,15,19,22,33,39" ]; then
   printf '%s\n' "$scalar_past" >&2
-  fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
+  fail "scalar clip and inner-allow check no longer rejects expected fixtures (lines: ${scalar_lines:-none})"
 fi
 scalar_tree=()
 while IFS= read -r path; do

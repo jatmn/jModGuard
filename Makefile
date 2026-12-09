@@ -1,16 +1,14 @@
 .PHONY: help verify-fast check-fmt check-core check-runtime check-bot check-api check-updater check-frontend check-contracts check-boundaries check-smt check-supply-chain check-affected
 
-TEST_RUNNER := $(shell command -v cargo-nextest >/dev/null 2>&1 && echo "cargo nextest run" || echo "cargo test")
-
 help:
 	@printf '%s\n' \
 	  'Common local verification targets:' \
 	  '  make verify-fast       fmt, boundaries, shellcheck, pinned-facts, cargo-deny' \
-	  '  make check-core        clippy + tests for jmodguard' \
-	  '  make check-runtime     clippy + tests for jmodguard-runtime' \
-	  '  make check-bot         clippy + tests for jmodguard-bot' \
-	  '  make check-api         webui build + clippy (both feature modes) + api tests' \
-	  '  make check-updater     clippy + tests for jmodguard-updater' \
+	  '  make check-core        clippy + tests + doctests for jmodguard' \
+	  '  make check-runtime     clippy + tests + doctests for jmodguard-runtime' \
+	  '  make check-bot         clippy + tests + doctests for jmodguard-bot' \
+	  '  make check-api         webui build + clippy (both feature modes) + api tests + doctests' \
+	  '  make check-updater     clippy + tests + doctests for jmodguard-updater' \
 	  '  make check-frontend    ESLint + frontend test suites' \
 	  '  make check-contracts   contracts lane (workflow, flakes, select-checks, facts, smt, shellcheck)' \
 	  '  make check-boundaries  service/dependency boundary checks' \
@@ -27,23 +25,19 @@ check-fmt:
 	cargo fmt --check
 
 check-core:
-	cargo clippy --locked -p jmodguard --all-targets -- -D warnings
-	$(TEST_RUNNER) --locked -p jmodguard
+	bash scripts/ci-preflight.sh --only core-clippy --only core
 
 check-runtime:
-	cargo clippy --locked -p jmodguard-runtime --all-targets -- -D warnings
-	$(TEST_RUNNER) --locked -p jmodguard-runtime
+	bash scripts/ci-preflight.sh --only runtime-clippy --only runtime
 
 check-bot:
-	cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
-	$(TEST_RUNNER) --locked -p jmodguard-bot
+	bash scripts/ci-preflight.sh --only bot-clippy --only bot-test
 
 check-api:
 	bash scripts/ci-preflight.sh --only api-clippy --only api-test --only api-no-default
 
 check-updater:
-	cargo clippy --locked -p jmodguard-updater --all-targets -- -D warnings
-	$(TEST_RUNNER) --locked -p jmodguard-updater
+	bash scripts/ci-preflight.sh --only updater-clippy --only updater
 
 check-frontend:
 	bash scripts/ci-preflight.sh --only frontend

@@ -16,7 +16,9 @@ export const frontendTests = [
 
 const sharedRules = {
     "no-unused-vars": ["error", {
+        args: "all",
         argsIgnorePattern: "^_",
+        caughtErrors: "all",
         caughtErrorsIgnorePattern: "^_",
         ignoreRestSiblings: true,
     }],
@@ -59,10 +61,26 @@ export default defineConfig([
                     property: "insertAdjacentHTML",
                     message: "Render via React elements or textContent; do not call insertAdjacentHTML.",
                 },
+                {
+                    property: "dangerouslySetInnerHTML",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
             ],
             "no-restricted-syntax": ["error",
                 {
-                    selector: "Property[key.name='dangerouslySetInnerHTML']",
+                    selector: "Property[computed=false][key.name='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "Property[key.value='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "Property[key.type='TemplateLiteral'][key.expressions.length=0][key.quasis.0.value.cooked='dangerouslySetInnerHTML']",
+                    message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
+                },
+                {
+                    selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
                     message: "Render via React elements and text children; do not use dangerouslySetInnerHTML.",
                 },
             ],

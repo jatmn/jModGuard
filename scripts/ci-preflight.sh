@@ -861,24 +861,44 @@ ensure_npm_prefix() {
   local prefix=$1
   local lockfile="$root/$prefix/package-lock.json"
   local stamp="$root/$prefix/node_modules/.jmodguard-lock-sha"
-  local lock_sha=""
+  local lock_key="" platform_id="" lock_sha="" lock_path="" tmp_stamp=""
   if [ -f "$lockfile" ]; then
     lock_sha="$(sha256sum "$lockfile" | awk '{print $1}')"
+    platform_id="$(uname -s)-$(uname -m)-$(node -v 2>/dev/null || echo unknown)"
+    lock_key="${platform_id}:${lock_sha}"
   fi
-  if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_FORCE_NPM_CI:-0}" = 1 ] \
-    || [ ! -d "$root/$prefix/node_modules" ] \
-    || [ -z "$lock_sha" ] \
-    || [ ! -f "$stamp" ] \
-    || [ "$(cat "$stamp" 2>/dev/null || true)" != "$lock_sha" ]; then
-    echo "ci-preflight: npm ci --ignore-scripts --prefix $prefix"
-    npm ci --ignore-scripts --prefix "$prefix"
-    if [ -n "$lock_sha" ] && [ -d "$root/$prefix/node_modules" ]; then
-      printf '%s\n' "$lock_sha" >"$stamp"
+
+  _ensure_npm_prefix_body() {
+    if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_FORCE_NPM_CI:-0}" = 1 ] \
+      || [ ! -d "$root/$prefix/node_modules" ] \
+      || [ -z "$lock_key" ] \
+      || [ ! -f "$stamp" ] \
+      || [ "$(cat "$stamp" 2>/dev/null || true)" != "$lock_key" ]; then
+      rm -f "$stamp"
+      echo "ci-preflight: npm ci --ignore-scripts --prefix $prefix"
+      npm ci --ignore-scripts --prefix "$prefix"
+      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
+      npm audit --prefix "$prefix" --audit-level=high
+      if [ -n "$lock_key" ] && [ -d "$root/$prefix/node_modules" ]; then
+        tmp_stamp="$(mktemp "$root/$prefix/node_modules/.jmodguard-lock-sha.XXXXXX")"
+        printf '%s\n' "$lock_key" >"$tmp_stamp"
+        mv -f "$tmp_stamp" "$stamp"
+      fi
+    else
+      echo "ci-preflight: reusing cached $prefix/node_modules (lockfile and platform match)"
+      echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
+      npm audit --prefix "$prefix" --audit-level=high
     fi
-    echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
-    npm audit --prefix "$prefix" --audit-level=high
+  }
+
+  if command -v flock >/dev/null 2>&1; then
+    lock_path="${TMPDIR:-/tmp}/jmodguard-npm-$(printf '%s' "$root/$prefix" | sha256sum | awk '{print $1}').lock"
+    (
+      flock -x 9
+      _ensure_npm_prefix_body
+    ) 9>"$lock_path"
   else
-    echo "ci-preflight: reusing cached $prefix/node_modules (lockfile matches)"
+    _ensure_npm_prefix_body
   fi
 }
 
@@ -1071,6 +1091,11 @@ if should_run contracts; then
 fi
 
 if should_run pullfrog; then
+  bash scripts/require-host-eslint-node.sh
+  ensure_npm_prefix tools/eslint
+  echo 'ci-preflight: eslint scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs'
+  "$root/tools/eslint/node_modules/.bin/eslint" -c "$root/tools/eslint/eslint.config.js" \
+    scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs
   run_node_test scripts/pullfrog-command-check.test.mjs || exit $?
 fi
 

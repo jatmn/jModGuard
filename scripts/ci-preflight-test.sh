@@ -226,7 +226,9 @@ echo 'ci-preflight test: missing setsid rejected before frontend setup'
 # workflow contract script from the repository root, plus the flake checker body
 # in a minimal ESLint fixture without npm package installation.
 frontend_root="$fixture/frontend"
-mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint"
+mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint" "$frontend_root/tools/eslint/node_modules/.bin"
+printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/eslint"
+chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint"
 git init -q "$frontend_root"
 git -C "$frontend_root" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
   commit --allow-empty -qm 'Fixture base'
