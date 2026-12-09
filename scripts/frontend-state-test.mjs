@@ -7235,7 +7235,7 @@ function previewParser(maxWork = Infinity) {
     const cleanProps = unwrapProps(props);
     const cleanChildren = children.map(unwrap);
     for (const child of cleanChildren) {
-      assert.equal(child && typeof child === 'object' && child[RAW_TEXT] !== undefined, false, 'tracked string must unwrap before React');
+      assert.ok(child?.[RAW_TEXT] === undefined, 'tracked string must unwrap before React');
     }
     return React.createElement(type, cleanProps, ...cleanChildren);
   };
@@ -7243,9 +7243,6 @@ function previewParser(maxWork = Infinity) {
     const text = unwrap(raw);
     if (typeof text !== 'string') return text;
     return new Proxy({}, {
-      has(target, key) {
-        return key === RAW_TEXT || key in target;
-      },
       get(_target, key) {
         if (key === RAW_TEXT) return text;
         if (key === Symbol.toPrimitive || key === 'toString' || key === 'valueOf') return () => text;

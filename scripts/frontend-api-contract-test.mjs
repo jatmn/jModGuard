@@ -129,6 +129,9 @@ void noExtraKeysCheck;
  *   readonly system_unattributed_bytes: number,
  *   readonly unexpected_category_bytes: number,
  * }} ExtraNestedCategories
+ * @typedef {Omit<import("../frontend/api-types.d.ts").DatabaseUsageDetails, "categories"> & {
+ *   readonly categories: ExtraNestedCategories,
+ * }} NestedExtraUsageDetails
  * @typedef {readonly [
  *   { readonly kind: "ban", readonly user_id: string, readonly reason: string, readonly delete_message_days: number, readonly unexpected_field: boolean }
  * ]} ExtraUnionArrayPayload
@@ -136,8 +139,8 @@ void noExtraKeysCheck;
 /** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").ApiContractFixtures, ExtraTopLevelFixture>>} */
 // @ts-expect-error AssertNoExtraKeys must reject an undeclared top-level key
 const canaryExtraTopLevel = true;
-/** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").DatabaseUsageCategories, ExtraNestedCategories>>} */
-// @ts-expect-error AssertNoExtraKeys must reject an undeclared deeply nested key
+/** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").DatabaseUsageDetails, NestedExtraUsageDetails>>} */
+// @ts-expect-error AssertNoExtraKeys must recursively reject an undeclared deeply nested key
 const canaryExtraNested = true;
 /** @type {RequireAllTrue<AssertNoExtraKeys<readonly import("../frontend/api-types.d.ts").BotActionPayload[], ExtraUnionArrayPayload>>} */
 // @ts-expect-error AssertNoExtraKeys must reject an undeclared key inside a union-array element
