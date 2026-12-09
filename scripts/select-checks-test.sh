@@ -125,7 +125,7 @@ for group in $core_omits; do
   esac
 done
 expect "$rust" vendor/tokio-tungstenite/src/lib.rs
-expect_each "$rust" Cargo.lock deny.toml Cargo.toml
+expect_each "$rust" Cargo.lock deny.toml Cargo.toml clippy.toml .config/nextest.toml
 expect_each "$all" .github/workflows/ci.yml .github/workflows/publish.yml \
   scripts/select-checks.sh scripts/select-checks-test.sh scripts/ci-workflow-test.mjs scripts/ci-preflight.sh scripts/ci-setup.sh
 expect_each "contracts frontend publish-tests supply-chain" LICENSE LICENSE.md

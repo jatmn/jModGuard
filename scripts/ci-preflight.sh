@@ -683,12 +683,18 @@ run_timed_cargo_test() {
 
   if [ "$can_nextest" -eq 1 ]; then
     local nextest_args=(nextest run --locked --profile default)
-    cfg="$(mktemp)"
-    cat >"$cfg" <<'EOF'
+    local tmp_cfg=""
+    if [ -f "$root/.config/nextest.toml" ]; then
+      cfg="$root/.config/nextest.toml"
+    else
+      tmp_cfg="$(mktemp)"
+      cfg="$tmp_cfg"
+      cat >"$cfg" <<'EOF'
 [profile.default.slow-timeout]
 period = "60s"
 terminate-after = 3
 EOF
+    fi
     # The slow cases wait on timers, leases and deadlines, not the CPU: they
     # take the same time at any concurrency, so two per core finishes sooner.
     nextest_args+=(--config-file "$cfg" --failure-output immediate
@@ -739,12 +745,12 @@ EOF
       cargo "${nextest_args[@]}"
       local nextest_rc=$?
       set -e
-      rm -f "$cfg"
+      rm -f "$tmp_cfg"
       [ "$nextest_rc" -eq 0 ] || return "$nextest_rc"
       run_timed_cargo_test_doctests "${cargo_args[@]}"
       return $?
     fi
-    rm -f "$cfg"
+    rm -f "$tmp_cfg"
     echo 'ci-preflight: cargo-nextest cannot express this cargo test command; using GNU timeout per test'
   fi
 

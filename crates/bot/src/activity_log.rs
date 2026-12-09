@@ -295,13 +295,12 @@ pub(crate) fn thread_created_at(
 }
 
 // Serenity 0.12.5 drops newly_created; the snowflake window is the creation signal.
-#[allow(clippy::manual_abs_diff)] // unsigned_abs does not panic when the difference is i64::MIN.
 fn thread_snowflake_is_new(id: u64, now: chrono::DateTime<chrono::Utc>) -> bool {
     if id == 0 {
         return false;
     }
     let created = ChannelId::new(id).created_at().unix_timestamp();
-    (now.timestamp() - created).unsigned_abs() <= 60
+    now.timestamp().abs_diff(created) <= 60
 }
 
 pub(crate) fn thread_deleted(thread: &ThreadView) -> Option<ActivityReport> {

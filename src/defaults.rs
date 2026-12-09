@@ -189,7 +189,10 @@ pub fn custom_command_fixture(name: &str) -> CommandDef {
     }
 }
 
-#[allow(clippy::vec_init_then_push)]
+#[expect(
+    clippy::vec_init_then_push,
+    reason = "keeps each built-in command definition readable"
+)]
 pub fn default_commands() -> Vec<CommandDef> {
     let mut out = Vec::new();
     out.push(cmd(

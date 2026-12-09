@@ -10,148 +10,9 @@ fail() {
   exit 1
 }
 
-# #[allow(clippy::too_many_arguments)] never fails when the function shrinks.
-# #1164 added three of those on the backup restore path. #[expect] is the budget:
-# the lint must still fire, or the arguments belong in a struct.
-argument_budget_hits() {
-  awk '
-    function report() {
-      printf "%s:%d: use #[expect(clippy::too_many_arguments)] so a function that fits the threshold fails the build, or group the arguments into a struct\n", FILENAME, start_line
-      bad = 1
-    }
-    function finish_allow() {
-      normalized = body
-      gsub(/[[:space:]]+/, "", normalized)
-      if (normalized ~ /clippy::too_many_arguments([^[:alnum:]_]|$)/) report()
-      capturing = 0
-      body = ""
-    }
-    function end_word() {
-      if (word == "allow" && bracket_before_word) want_allow_paren = 1
-      if (word != "") bracket_before_word = 0
-      word = ""
-    }
-    function feed(c) {
-      if (c == ";" || c == "#") want_allow_paren = 0
-      if (c == "[") bracket_before_word = 1
-      if (want_allow_paren && !capturing) {
-        if (c ~ /[[:space:]]/) return
-        if (c == "(") {
-          want_allow_paren = 0
-          capturing = 1
-          depth = 1
-          body = ""
-          start_line = FNR
-          return
-        }
-        if (c ~ /[[:alnum:]_]/) want_allow_paren = 0
-        return
-      }
-      if (capturing) {
-        if (c == "(") { depth++; return }
-        if (c == ")") {
-          depth--
-          if (depth == 0) finish_allow()
-          return
-        }
-        body = body c
-        return
-      }
-      if (c ~ /[[:alnum:]_]/) { word = word c; return }
-      end_word()
-      if (want_allow_paren && c == "(") {
-        want_allow_paren = 0
-        capturing = 1
-        depth = 1
-        body = ""
-        start_line = FNR
-      }
-    }
-    function char_len(s, i,    n, c, j, q) {
-      q = sprintf("%c", 39)
-      n = length(s)
-      if (substr(s, i, 1) != q || i >= n) return 0
-      c = substr(s, i + 1, 1)
-      if (c == "" || c == q) return 0
-      if (c != "\\") return substr(s, i + 2, 1) == q ? 3 : 0
-      c = substr(s, i + 2, 1)
-      if (c == "u") {
-        if (substr(s, i + 3, 1) != "{") return 0
-        j = i + 4
-        if (substr(s, j, 1) !~ /[0-9a-fA-F]/) return 0
-        while (j <= n && substr(s, j, 1) ~ /[0-9a-fA-F]/) j++
-        if (substr(s, j, 1) != "}" || substr(s, j + 1, 1) != q) return 0
-        return j + 2 - i
-      }
-      if (c == "x") {
-        if (substr(s, i + 3, 2) ~ /^[0-9a-fA-F][0-9a-fA-F]$/ && substr(s, i + 5, 1) == q) return 6
-        return 0
-      }
-      return substr(s, i + 3, 1) == q ? 4 : 0
-    }
-    function opening_raw_hashes(s, q,    k, hashes) {
-      k = q - 1
-      hashes = 0
-      while (k >= 1 && substr(s, k, 1) == "#") { hashes++; k-- }
-      if (k < 1 || substr(s, k, 1) != "r") return -1
-      k--
-      if (k >= 1 && (substr(s, k, 1) == "b" || substr(s, k, 1) == "c")) k--
-      if (k >= 1 && substr(s, k, 1) ~ /[[:alnum:]_]/) return -1
-      return hashes
-    }
-    function raw_close_len(s, i,    h) {
-      if (substr(s, i, 1) != "\"") return 0
-      for (h = 1; h <= raw_need; h++) if (substr(s, i + h, 1) != "#") return 0
-      return 1 + raw_need
-    }
-    FNR == 1 {
-      block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0
-      capturing = 0; want_allow_paren = 0; bracket_before_word = 0
-      depth = 0; body = ""; word = ""
-    }
-    {
-      line = $0
-      n = length(line)
-      i = 1
-      while (i <= n) {
-        if (in_raw) {
-          clen = raw_close_len(line, i)
-          if (clen) { in_raw = 0; i += clen; continue }
-          i++
-          continue
-        }
-        if (block_depth > 0) {
-          if (substr(line, i, 2) == "/*") { block_depth++; i += 2; continue }
-          if (substr(line, i, 2) == "*/") { block_depth--; i += 2; continue }
-          i++
-          continue
-        }
-        if (in_string) {
-          if (substr(line, i, 1) == "\\") { i += 2; continue }
-          if (substr(line, i, 1) == "\"") { in_string = 0; i++; continue }
-          i++
-          continue
-        }
-        if (substr(line, i, 2) == "//") break
-        if (substr(line, i, 2) == "/*") { block_depth = 1; i += 2; continue }
-        clen = char_len(line, i)
-        if (clen) { i += clen; continue }
-        if (substr(line, i, 1) == "\"") {
-          hashes = opening_raw_hashes(line, i)
-          if (hashes >= 0) { in_raw = 1; raw_need = hashes; i++; continue }
-          in_string = 1
-          i++
-          continue
-        }
-        feed(substr(line, i, 1))
-        i++
-      }
-      if (!in_string && !in_raw && block_depth == 0 && !capturing) end_word()
-    }
-    END { exit bad ? 1 : 0 }
-  ' "$@"
-}
-
+# Note: `#[allow(...)]` suppressions (including `clippy::too_many_arguments`)
+# are enforced at compile time via `[workspace.lints.clippy] allow_attributes = "warn"`
+# in Cargo.toml rather than a shell lexer.
 
 # Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
 # grew a private prefix instead, and other call sites kept the old iterator.
@@ -267,58 +128,6 @@ scalar_clip_hits() {
   ' "$@"
 }
 
-argument_fixture="$(mktemp)"
-cat >"$argument_fixture" <<'EOF'
-#[allow(clippy::too_many_arguments)]
-pub async fn apply_restore_to_deployment() {}
-    #[allow(clippy::too_many_arguments)]
-    async fn send_req() {}
-#[allow(clippy::too_many_arguments, reason = "Existing signature")]
-fn with_reason() {}
-#[allow(dead_code, clippy::too_many_arguments)]
-fn listed() {}
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Existing signature"
-)]
-fn multiline() {}
-#[expect(clippy::too_many_arguments)]
-fn budgeted() {}
-#[expect(clippy::too_many_arguments, reason = "Existing signature")]
-fn budgeted_reason() {}
-/// allow(clippy::too_many_arguments)
-fn documented() {}
-#[allow(clippy::too_many_lines)]
-fn other_lint() {}
-#[allow(clippy::too_many_arguments)] // Private bounded admission tuple, no external API.
-fn commented() {}
-const QUOTE: char = '"';
-#[allow(clippy::too_many_arguments)]
-fn after_char_quote() {}
-const SAMPLE: &str = r#"#[allow(clippy::too_many_arguments)]"#;
-fn raw_string_is_not_an_attribute() {}
-const NESTED: &str = r##"say "#[allow(clippy::too_many_arguments)]" please"##;
-#[allow(clippy::too_many_arguments)]
-fn after_raw() {}
-/* outer /* #[allow(clippy::too_many_arguments)] */ still a comment */
-#[allow(clippy::too_many_arguments)]
-fn after_nested_comment() {}
-#[allow /* mid */ (clippy::too_many_arguments)]
-fn comment_before_paren() {}
-#[allow(clippy :: too_many_arguments)]
-fn spaced_colons() {}
-use self::permit as allow;
-#[allow(clippy::too_many_arguments)]
-fn after_use_allow_alias() {}
-EOF
-argument_past="$(argument_budget_hits "$argument_fixture" || true)"
-rm -f "$argument_fixture"
-argument_lines="$(printf '%s\n' "$argument_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33,35,37,40" ]; then
-  printf '%s\n' "$argument_past" >&2
-  fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, a split attribute, and an allow after a character quote (lines: ${argument_lines:-none})"
-fi
-
 scalar_fixture="$(mktemp)"
 cat >"$scalar_fixture" <<'EOF'
 fn short(name: &str) -> String {
@@ -372,7 +181,6 @@ if [ "$scalar_lines" != "2,5,15,19,22,33" ]; then
   printf '%s\n' "$scalar_past" >&2
   fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
 fi
-argument_tree=()
 scalar_tree=()
 while IFS= read -r path; do
   # tools/dylint edits do not select the boundaries group. Scanning them
@@ -380,7 +188,6 @@ while IFS= read -r path; do
   case "$path" in
     vendor/*|tools/*) continue ;;
   esac
-  argument_tree+=("$path")
   scalar_tree+=("$path")
 done < <(git ls-files '*.rs')
 if [ "${#scalar_tree[@]}" -eq 0 ]; then
@@ -392,23 +199,6 @@ if [ -n "$scalar_now" ]; then
   fail 'scalar clip check failed'
 fi
 echo 'Scalar prefixes use jmodguard::scalars::clip'
-
-if [ "${#argument_tree[@]}" -eq 0 ]; then
-  fail 'argument budget found no Rust sources'
-fi
-set +e
-argument_now="$(argument_budget_hits "${argument_tree[@]}" 2>&1)"
-argument_scan_status=$?
-set -e
-if [ -n "$argument_now" ]; then
-  printf '%s
-' "$argument_now" >&2
-  fail 'argument budget failed'
-fi
-if [ "$argument_scan_status" -ne 0 ]; then
-  fail 'argument budget scanner failed'
-fi
-echo 'Argument-count suppressions use #[expect(clippy::too_many_arguments)]'
 
 api_paths=()
 while IFS= read -r -d '' path; do

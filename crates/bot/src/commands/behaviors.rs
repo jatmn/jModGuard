@@ -246,7 +246,10 @@ async fn run_with_clock(
                 env.guild_id.get(),
                 target.get(),
             )?;
-            #[allow(unused_assignments)]
+            #[expect(
+                unused_assignments,
+                reason = "dm_outcome is initialized before conditional branch updates"
+            )]
             let mut dm_outcome = None;
             // The deadline is saved before log delivery, which may not finish.
             let mut log_ban = false;

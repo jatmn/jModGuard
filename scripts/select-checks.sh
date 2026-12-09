@@ -225,7 +225,7 @@ classify() {
       add runner-tests
       return
       ;;
-    Cargo.lock|deny.toml|Cargo.toml)
+    Cargo.lock|deny.toml|Cargo.toml|clippy.toml|.config/nextest.toml)
       all_rust
       return
       ;;
