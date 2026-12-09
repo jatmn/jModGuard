@@ -28,6 +28,7 @@ if (jsFiles.length !== 3 || !["app.js", "administration.js", "webui-runtime.js"]
   throw new Error("WebUI build must emit the two entries and one shared runtime");
 }
 // Preserve project and dependency license text inside the existing assets.
+/** @param {string} directory */
 function licenseText(directory) {
   const name = fs.readdirSync(directory).find((name) => /^licen[cs]e(?:\.(?:md|txt))?$/i.test(name));
   if (name) return fs.readFileSync(path.join(directory, name), "utf8").replaceAll("*/", "* /");

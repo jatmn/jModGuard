@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { MantineProvider, NativeSelect, Notifications } from "../tools/webui/mantine.js";
 
+/** @type {import("@mantine/core").MantineColorSchemeManager} */
 const colorSchemeManager = {
   get: fallback => fallback,
   set() {},
@@ -9,9 +10,16 @@ const colorSchemeManager = {
   unsubscribe() {},
 };
 
+/** @type {Record<string, string>} */
+const STATUS_COLOR_VARS = { red: "--bad", green: "--good", yellow: "--warn" };
+
+/**
+ * @param {string} [variant]
+ * @param {string} [color]
+ */
 function buttonVariantColors(variant = "default", color) {
   if (variant === "filled") {
-    const status = { red: "--bad", green: "--good", yellow: "--warn" }[color];
+    const status = color ? STATUS_COLOR_VARS[color] : undefined;
     if (status) {
       return {
         bg: `var(${status})`,
@@ -28,7 +36,7 @@ function buttonVariantColors(variant = "default", color) {
     };
   }
   if (variant === "outline") {
-    const status = { red: "--bad", green: "--good", yellow: "--warn" }[color];
+    const status = color ? STATUS_COLOR_VARS[color] : undefined;
     if (status) {
       return {
         bg: `color-mix(in oklab, var(${status}) 6%, var(--panel))`,
@@ -86,6 +94,7 @@ const selectChevron = React.createElement(
   React.createElement("path", { d: "M6 9l6 6l6-6" }),
 );
 
+/** @type {import("@mantine/core").MantineThemeOverride} */
 const webuiTheme = {
   fontFamily: "var(--font-sans)",
   fontFamilyMonospace: "var(--font-mono)",
@@ -119,6 +128,7 @@ const webuiTheme = {
     Paper: { defaultProps: { radius: "md" } },
     Input: {
       defaultProps: { size: "md" },
+      /** @param {unknown} _theme @param {{ variant?: string, error?: unknown, success?: unknown }} props */
       styles: (_theme, { variant, error, success }) => variant === "unstyled" ? {} : {
         wrapper: {
           "--input-bg": variant === "filled" ? "var(--panel2)" : "var(--input)",
@@ -152,6 +162,7 @@ const webuiTheme = {
     },
     Button: {
       defaultProps: { variant: "default", size: "md" },
+      /** @param {unknown} _theme @param {{ variant?: string, color?: string }} props */
       vars: (_theme, { variant = "default", color }) => {
         const { bg, hover, color: fg, bd } = buttonVariantColors(variant, color);
         return {
@@ -166,6 +177,7 @@ const webuiTheme = {
     },
     ActionIcon: {
       defaultProps: { variant: "default", size: "sm" },
+      /** @param {unknown} _theme @param {{ variant?: string, color?: string }} props */
       vars: (_theme, { variant = "default", color }) => {
         const { bg, hover, color: fg, bd } = buttonVariantColors(variant, color);
         return {
@@ -286,6 +298,14 @@ function webuiColors() {
   };
 }
 
+/**
+ * @param {{
+ *   scheme: "light" | "dark",
+ *   notifications?: boolean,
+ *   notificationsLive?: boolean,
+ *   children?: import("react").ReactNode,
+ * }} props
+ */
 export function WebuiTheme({ scheme, notifications: showNotifications = true, notificationsLive = true, children }) {
   return React.createElement(MantineProvider, {
     theme: webuiTheme,
@@ -306,19 +326,38 @@ export function WebuiTheme({ scheme, notifications: showNotifications = true, no
 }
 
 // Preference and resolved theme differ while following the system.
-/** @typedef {{kind: "system"} | {kind: "fixed", theme: string}} AppearanceSelection */
+/** @typedef {"system" | "light" | "dark"} AppearancePreference */
+/** @typedef {{kind: "system"} | {kind: "fixed", theme: "light" | "dark"}} AppearanceSelection */
+/**
+ * @param {AppearancePreference} preference
+ * @returns {AppearanceSelection}
+ */
 function appearanceSelection(preference) {
   return preference === "system" ? { kind: "system" } : { kind: "fixed", theme: preference };
 }
+/**
+ * @param {AppearanceSelection} selection
+ * @param {boolean} systemDark
+ * @returns {"light" | "dark"}
+ */
 function resolvedAppearance(selection, systemDark) {
   return (selection.kind === "system" ? systemDark : selection.theme === "dark") ? "dark" : "light";
 }
 
+/**
+ * @param {string | null | undefined} value
+ * @returns {value is AppearancePreference}
+ */
+function isAppearancePreference(value) {
+  return value === "system" || value === "light" || value === "dark";
+}
+
 export function useAppearance() {
-  const [preference, setPreference] = useState(() => {
+  const [preference, setPreference] = useState(/** @returns {AppearancePreference} */ () => {
+    /** @type {string | null | undefined} */
     let saved;
     try { saved = window.localStorage.getItem("jmodguard.theme"); } catch (_) {}
-    return ["system", "light", "dark"].includes(saved) ? saved : "system";
+    return isAppearancePreference(saved) ? saved : "system";
   });
   const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
   const scheme = resolvedAppearance(appearanceSelection(preference), systemDark);
@@ -334,20 +373,22 @@ export function useAppearance() {
     document.documentElement.dataset.mantineColorScheme = scheme;
     const meta = document.querySelector('meta[name="theme-color"]');
     const sidebar = window.getComputedStyle(document.documentElement).getPropertyValue("--sidebar").trim();
-    if (meta && sidebar) meta.content = sidebar;
+    if (meta && sidebar) meta.setAttribute("content", sidebar);
   }, [scheme]);
   return { preference, setPreference, scheme };
 }
 
+/** @param {{ preference: AppearancePreference, setPreference: (value: AppearancePreference) => void }} props */
 export function Appearance({ preference, setPreference }) {
   return React.createElement("label", { className: "theme-picker" }, "Appearance ",
     React.createElement(NativeSelect, {
       size: "sm", "aria-label": "Appearance", value: preference,
       onChange: event => {
         const value = event.target.value;
+        if (!isAppearancePreference(value)) return;
         setPreference(value);
         try { window.localStorage.setItem("jmodguard.theme", value); } catch (_) {}
       },
     }, ...["system", "light", "dark"].map(value =>
-      React.createElement("option", { key: value, value }, value[0].toUpperCase() + value.slice(1)))));
+      React.createElement("option", { key: value, value }, value.slice(0, 1).toUpperCase() + value.slice(1)))));
 }

@@ -1,5 +1,9 @@
 // Use 1Password's documented field opt-out on non-login controls.
 // Sign-in and token fields should set their own autocomplete value.
+/**
+ * @template {Record<string, unknown>} T
+ * @param {T} [props]
+ */
 export function noAutofill(props) {
   return {
     ...props,
