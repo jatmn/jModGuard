@@ -101,11 +101,61 @@ scalar_clip_hits() {
       }
       return out
     }
-    FNR == 1 { pending_paren = 0; pending_bare = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
+    function scan_inner_allow(code,    i, n, c, start, word, hit) {
+      n = length(code)
+      i = 1
+      hit = 0
+      while (i <= n) {
+        c = substr(code, i, 1)
+        if (c ~ /[[:space:]]/) { i++; continue }
+        if (inner_allow == 0) {
+          if (c == "#") inner_allow = 1
+          i++
+          continue
+        }
+        if (inner_allow == 1) {
+          if (c == "!") { inner_allow = 2; i++; continue }
+          inner_allow = (c == "#") ? 1 : 0
+          i++
+          continue
+        }
+        if (inner_allow == 2) {
+          if (c == "[") { inner_allow = 3; i++; continue }
+          inner_allow = (c == "#") ? 1 : 0
+          i++
+          continue
+        }
+        if (inner_allow == 3) {
+          if (c ~ /[[:alpha:]_]/) {
+            start = i
+            while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
+            word = substr(code, start, i - start)
+            inner_allow = (word == "allow") ? 4 : 0
+            continue
+          }
+          inner_allow = (c == "#") ? 1 : 0
+          i++
+          continue
+        }
+        if (inner_allow == 4) {
+          if (c == "(") {
+            hit = 1
+            inner_allow = 0
+            i++
+            continue
+          }
+          inner_allow = (c == "#") ? 1 : 0
+          i++
+          continue
+        }
+      }
+      return hit
+    }
+    FNR == 1 { pending_paren = 0; pending_bare = 0; inner_allow = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
-      if (code ~ /#![[:space:]]*\[[[:space:]]*allow[[:space:]]*\(/) {
+      if (scan_inner_allow(code)) {
         printf "%s:%d: do not use inner #![allow(...)]; use item-scoped #[expect(...)] instead\n", FILENAME, FNR
         bad = 1
       }
@@ -174,6 +224,12 @@ fn raw_doc() {}
 /** outer /* inner */ text.chars().take(3) still doc */
 fn nested_doc() {}
 #![allow(clippy::too_many_arguments)]
+#![allow // split across lines
+    (clippy::too_many_arguments)]
+#![
+    allow(clippy::too_many_arguments)
+]
+#![allow_custom(foo)]
 EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
@@ -181,9 +237,10 @@ rm -f "$scalar_fixture"
 # 22 hides () behind a comment between chars and take. 33 is the call after a
 # character quote. iterator_field is std::iter::Chars::take, not chars().take().
 # Doc text, raw docs, and the call after an inner */ inside an outer block comment
-# must not be reported. 39 is an inner #![allow(...)] attribute.
+# must not be reported. 39, 41, and 43 are single-line and multiline inner
+# #![allow(...)] attributes; 45 is a distinct identifier and must not match.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19,22,33,39" ]; then
+if [ "$scalar_lines" != "2,5,15,19,22,33,39,41,43" ]; then
   printf '%s\n' "$scalar_past" >&2
   fail "scalar clip and inner-allow check no longer rejects expected fixtures (lines: ${scalar_lines:-none})"
 fi
