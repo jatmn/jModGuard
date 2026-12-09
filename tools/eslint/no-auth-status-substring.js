@@ -83,30 +83,12 @@ function mergeKind(prev, next) {
     return next === undefined ? prev ?? NO : next;
 }
 
-function assignmentIsDeferred(context, node) {
-    const ancestors = context.sourceCode.getAncestors(node);
-    let callback = undefined;
-    for (let i = ancestors.length - 1; i >= 0; i--) {
-        const anc = ancestors[i];
-        if (anc.type === "ArrowFunctionExpression" || anc.type === "FunctionExpression") {
-            callback = anc;
-            break;
-        }
-    }
-    if (!callback) return false;
-    for (const anc of ancestors) {
-        if (anc.type !== "CallExpression" || !anc.arguments.includes(callback)) continue;
-        if (deferredCalleeMatch(anc.callee)) return true;
-    }
-    return false;
-}
-
 function inferStringKind(node, lookupKind) {
     node = unwrap(node);
     if (!node) return NO;
     if (node.type === "Literal") return typeof node.value === "string" ? YES : NO;
     if (node.type === "TemplateLiteral") return YES;
-    if (node.type === "Identifier") return lookupKind(node.name) ?? NO;
+    if (node.type === "Identifier") return lookupKind(node) ?? NO;
     if (node.type === "ArrayExpression") return NO;
     if (node.type === "CallExpression") {
         if (node.callee.type === "Identifier" && node.callee.name === "String") return YES;
@@ -152,14 +134,6 @@ function inferStringKind(node, lookupKind) {
     return NO;
 }
 
-function resolveNeedle(node, lookupNeedle) {
-    const direct = searchedText(node);
-    if (direct) return direct;
-    node = unwrap(node);
-    if (node?.type === "Identifier") return lookupNeedle(node.name);
-    return undefined;
-}
-
 function deferredCalleeMatch(callee) {
     callee = unwrap(callee);
     if (callee?.type === "Identifier" && deferredCallees.has(callee.name)) return true;
@@ -171,13 +145,114 @@ function deferredCalleeMatch(callee) {
     return false;
 }
 
-function branchStatements(branch) {
-    if (!branch) return [];
-    return branch.type === "BlockStatement" ? branch.body : [branch];
+function isFunction(node) {
+    return (
+        node.type === "FunctionDeclaration" ||
+        node.type === "FunctionExpression" ||
+        node.type === "ArrowFunctionExpression"
+    );
 }
 
-function statementContains(context, stmt, node) {
-    return context.sourceCode.getAncestors(node).includes(stmt);
+function isDeferredCallback(fn) {
+    const call = fn.parent;
+    return call?.type === "CallExpression" && call.arguments.includes(fn) && deferredCalleeMatch(call.callee);
+}
+
+function contains(outer, inner) {
+    return outer.range[0] <= inner.range[0] && inner.range[1] <= outer.range[1];
+}
+
+// True when `child` runs only on some paths through `parent`.
+function isConditionalEdge(parent, child) {
+    switch (parent.type) {
+        case "IfStatement":
+        case "ConditionalExpression":
+            return child !== parent.test;
+        case "LogicalExpression":
+            return child === parent.right;
+        case "AssignmentExpression":
+            return child === parent.right && ["||=", "&&=", "??="].includes(parent.operator);
+        case "AssignmentPattern":
+            return child === parent.right;
+        case "WhileStatement":
+            return child === parent.body;
+        case "ForStatement":
+            return child !== parent.init;
+        case "ForInStatement":
+        case "ForOfStatement":
+            return child !== parent.right;
+        case "SwitchStatement":
+            return child !== parent.discriminant;
+        case "TryStatement":
+            return child !== parent.finalizer;
+        case "ChainExpression":
+            return true;
+        default:
+            return isFunction(parent);
+    }
+}
+
+function runsWhenever(node, stmt) {
+    for (let child = node; child !== stmt; child = child.parent) {
+        if (isConditionalEdge(child.parent, child)) return false;
+    }
+    return true;
+}
+
+// True when every normal completion of `stmt` runs one of `writes`.
+function definitelyWrites(stmt, writes) {
+    if (writes.some((w) => contains(stmt, w.node) && runsWhenever(w.node, stmt))) return true;
+    if (stmt.type === "IfStatement") {
+        return Boolean(stmt.alternate) && definitelyWrites(stmt.consequent, writes) && definitelyWrites(stmt.alternate, writes);
+    }
+    if (stmt.type === "BlockStatement") return stmt.body.some((inner) => definitelyWrites(inner, writes));
+    return false;
+}
+
+function statementList(node) {
+    if (node.type === "Program" || node.type === "BlockStatement" || node.type === "StaticBlock") return node.body;
+    if (node.type === "SwitchCase") return node.consequent;
+    return undefined;
+}
+
+function propertyKey(prop) {
+    if (prop.computed) return prop.key.type === "Literal" ? prop.key.value : undefined;
+    return prop.key.name ?? prop.key.value;
+}
+
+// Describe the write of `id`: the node it spans, and where its value comes from.
+function describeWrite(id) {
+    let child = id;
+    let patternKind;
+    let fallback;
+    for (let parent = id.parent; parent; child = parent, parent = parent.parent) {
+        if (parent.type === "Property" && parent.parent?.type === "ObjectPattern" && parent.value === child) {
+            patternKind ??= propertyKey(parent) === "message" ? YES : NO;
+        } else if (parent.type === "ArrayPattern" || parent.type === "RestElement") {
+            patternKind ??= NO;
+        } else if (parent.type === "AssignmentPattern" && parent.left === child) {
+            fallback ??= parent.right;
+        } else if (parent.type !== "ObjectPattern") {
+            break;
+        }
+    }
+    const root = child;
+    const container = root.parent;
+    const write = { node: root, patternKind, value: fallback };
+    if (container?.type === "VariableDeclarator" && container.id === root) {
+        write.node = container;
+        const loop = container.parent.parent;
+        const loopHead = (loop?.type === "ForInStatement" || loop?.type === "ForOfStatement") && loop.left === container.parent;
+        if (!loopHead) write.value = container.init ?? fallback;
+    } else if (container?.type === "AssignmentExpression" && container.left === root) {
+        write.node = container;
+        if (container.operator === "=") write.value = container.right;
+        else write.compound = container;
+    } else if (container?.type === "UpdateExpression") {
+        write.node = container;
+        write.compound = container;
+    }
+    return write;
 }
 
 export default {
@@ -192,315 +267,116 @@ export default {
         schema: [],
     },
     create(context) {
-        const scopes = [{ kind: "program", names: new Map(), needles: new Map() }];
-        const functionScopeByAst = new WeakMap();
-        const declarationScope = new Map();
-        const parameterBindings = new Set();
-        function push(kind) {
-            scopes.push({ kind, names: new Map(), needles: new Map() });
-        }
-        function deferredCallbackScopeIndex(node) {
-            const ancestors = context.sourceCode.getAncestors(node);
-            for (let i = ancestors.length - 1; i >= 0; i--) {
-                const fnNode = ancestors[i];
-                if (fnNode.type !== "ArrowFunctionExpression" && fnNode.type !== "FunctionExpression") continue;
-                for (const anc of ancestors) {
-                    if (anc.type !== "CallExpression" || !anc.arguments.includes(fnNode)) continue;
-                    if (deferredCalleeMatch(anc.callee)) {
-                        return functionScopeByAst.get(fnNode) ?? scopes.length - 1;
-                    }
-                }
-            }
-            return scopes.length - 1;
-        }
-        function definiteAssignNeedle(stmt, name, rhsNeedle) {
-            if (stmt.type === "BlockStatement") {
-                let last;
-                for (const inner of stmt.body) {
-                    const value = definiteAssignNeedle(inner, name, rhsNeedle);
-                    if (value) last = value;
-                }
-                return last;
-            }
-            if (stmt.type !== "ExpressionStatement") return undefined;
-            const expr = unwrap(stmt.expression);
-            if (
-                expr?.type === "AssignmentExpression" &&
-                expr.operator === "=" &&
-                expr.left.type === "Identifier" &&
-                expr.left.name === name
-            ) {
-                return resolveNeedle(expr.right, rhsNeedle);
-            }
-            return undefined;
-        }
-        function optionalIfPreserves401(ifStmt, name, needleBeforeIf) {
-            if (!needleBeforeIf || !mentions401(needleBeforeIf.text)) return false;
-            const cons = definiteAssignNeedle(ifStmt.consequent, name, lookupNeedle);
-            const alt = ifStmt.alternate ? definiteAssignNeedle(ifStmt.alternate, name, lookupNeedle) : undefined;
-            if (cons && !alt && !mentions401(cons.text)) return true;
-            return false;
-        }
-        function lookupNeedleAt(name, atNode) {
-            if (parameterBindings.has(name)) {
-                const bindIdx = bindingScopeIndex(name);
-                if (bindIdx !== -1 && scopes[bindIdx].kind === "function") return undefined;
-            }
-            const declScope = declarationScope.get(name);
-            let needle = declScope?.needles.get(name);
-            if (needle === undefined) {
-                const bindIdx = bindingScopeIndex(name);
-                if (bindIdx !== -1) needle = scopes[bindIdx].needles.get(name);
-            }
-            const ancestors = context.sourceCode.getAncestors(atNode);
-            const block = ancestors.findLast((anc) => anc.type === "BlockStatement");
-            if (!block) return needle;
+        const sourceCode = context.sourceCode;
+        const writesByVariable = new Map();
+        const writeKinds = new Map();
+        const writeNeedles = new Map();
 
-            function rhsNeedle(node) {
-                return resolveNeedle(node, (ident) => lookupNeedleAt(ident, atNode));
-            }
-            function applyStmt(stmt) {
-                if (statementContains(context, stmt, atNode)) {
-                    if (stmt.type === "IfStatement") {
-                        const branch = statementContains(context, stmt.consequent, atNode)
-                            ? stmt.consequent
-                            : stmt.alternate && statementContains(context, stmt.alternate, atNode)
-                              ? stmt.alternate
-                              : undefined;
-                        for (const inner of branchStatements(branch)) {
-                            if (statementContains(context, inner, atNode)) {
-                                applyStmt(inner);
-                                break;
-                            }
-                            applyStmt(inner);
-                        }
-                    } else if (stmt.type === "BlockStatement") {
-                        for (const inner of stmt.body) {
-                            if (statementContains(context, inner, atNode)) {
-                                applyStmt(inner);
-                                break;
-                            }
-                            applyStmt(inner);
-                        }
-                    }
-                    return;
-                }
-                if (stmt.type === "ExpressionStatement") {
-                    const expr = unwrap(stmt.expression);
-                    if (
-                        expr?.type === "AssignmentExpression" &&
-                        expr.operator === "=" &&
-                        expr.left.type === "Identifier" &&
-                        expr.left.name === name
-                    ) {
-                        needle = resolveNeedle(expr.right, rhsNeedle) ?? needle;
-                    }
-                } else if (stmt.type === "IfStatement" && optionalIfPreserves401(stmt, name, needle)) {
-                    return;
-                }
-            }
-            for (const stmt of block.body) {
-                if (statementContains(context, stmt, atNode)) {
-                    applyStmt(stmt);
-                    break;
-                }
-                applyStmt(stmt);
-            }
-            return needle;
-        }
-        function currentFunctionIndex() {
-            for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].kind === "function") return i;
-            }
-            return 0;
-        }
-        function lookupKind(name) {
-            for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].names.has(name)) return scopes[i].names.get(name);
+        function resolve(id) {
+            for (let scope = sourceCode.getScope(id); scope; scope = scope.upper) {
+                const variable = scope.set.get(id.name);
+                if (variable) return variable;
             }
             return undefined;
         }
-        function bindingScopeIndex(name) {
-            for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].names.has(name)) return i;
+
+        function writesOf(variable) {
+            let writes = writesByVariable.get(variable);
+            if (writes) return writes;
+            const ids = new Set(variable.references.filter((ref) => ref.isWrite()).map((ref) => ref.identifier));
+            for (const def of variable.defs) {
+                if (def.type === "Parameter" || def.type === "CatchClause") ids.add(def.name);
             }
-            return -1;
+            writes = [...ids].map(describeWrite);
+            writesByVariable.set(variable, writes);
+            return writes;
         }
-        function lookupNeedle(name) {
-            const idx = bindingScopeIndex(name);
-            if (idx === -1) return undefined;
-            return scopes[idx].needles.get(name);
-        }
-        function functionScope() {
-            for (let i = scopes.length - 1; i >= 0; i--) {
-                if (scopes[i].kind === "function") return scopes[i];
-            }
-            return scopes[0];
-        }
-        function bind(name, kind, needle, hoisted) {
-            const scope = hoisted ? functionScope() : scopes[scopes.length - 1];
-            if (!declarationScope.has(name)) declarationScope.set(name, scope);
-            scope.names.set(name, kind);
-            if (needle) scope.needles.set(name, needle);
-            else scope.needles.delete(name);
-        }
-        function write(name, kind, needle, context, node, replace) {
-            const fn = currentFunctionIndex();
-            const deferred = assignmentIsDeferred(context, node);
-            const bindScope = bindingScopeIndex(name);
-            if (bindScope === -1) {
-                const scope = scopes[scopes.length - 1];
-                scope.names.set(name, kind);
-                if (needle) scope.needles.set(name, needle);
-                else scope.needles.delete(name);
-                return;
-            }
-            if (bindScope < fn && deferred) {
-                const scope = scopes[deferredCallbackScopeIndex(node)];
-                scope.names.set(name, kind);
-                if (needle) scope.needles.set(name, needle);
-                else scope.needles.delete(name);
-                return;
-            }
-            const nextKind = replace ? kind : mergeKind(scopes[bindScope].names.get(name), kind);
-            scopes[bindScope].names.set(name, nextKind);
-            if (needle) scopes[bindScope].needles.set(name, needle);
-            else scopes[bindScope].needles.delete(name);
-        }
-        function bindPattern(pattern, kind, hoisted) {
-            if (!pattern) return;
-            if (pattern.type === "Identifier") bind(pattern.name, kind, undefined, hoisted);
-            else if (pattern.type === "AssignmentPattern") {
-                bindPattern(pattern.left, inferStringKind(pattern.right, lookupKind), hoisted);
-            } else if (pattern.type === "RestElement") bindPattern(pattern.argument, NO, hoisted);
-            else if (pattern.type === "ObjectPattern") {
-                for (const prop of pattern.properties) {
-                    if (prop.type === "RestElement") bindPattern(prop, NO, hoisted);
-                    else {
-                        const key = prop.key?.name ?? prop.key?.value;
-                        bindPattern(prop.value, key === "message" ? YES : NO, hoisted);
+
+        // Writes whose value can be the one read at `at`: earlier in source,
+        // not inside a deferred callback that `at` is outside of, and not
+        // overwritten on every path between the write and the read.
+        function reachingWrites(id) {
+            const variable = resolve(id);
+            if (!variable) return [];
+            const writes = writesOf(variable);
+            return writes.filter((write) => {
+                if (write.node.range[1] > id.range[0]) return false;
+                for (const anc of sourceCode.getAncestors(write.node)) {
+                    if (isFunction(anc) && !contains(anc, id) && isDeferredCallback(anc)) return false;
+                }
+                const later = writes.filter(
+                    (other) => other.node.range[0] >= write.node.range[1] && other.node.range[1] <= id.range[0],
+                );
+                if (later.length === 0) return true;
+                for (let child = id; child.parent; child = child.parent) {
+                    const list = statementList(child.parent);
+                    if (!list) continue;
+                    for (const stmt of list) {
+                        if (stmt === child) break;
+                        if (definitelyWrites(stmt, later)) return false;
                     }
                 }
-            } else if (pattern.type === "ArrayPattern") {
-                for (const element of pattern.elements) bindPattern(element, NO, hoisted);
+                return true;
+            });
+        }
+
+        function kindAt(id) {
+            return reachingWrites(id).some((write) => writeKind(write) === YES) ? YES : NO;
+        }
+
+        function writeKind(write) {
+            if (writeKinds.has(write)) return writeKinds.get(write);
+            let kind;
+            if (write.compound) {
+                const op = write.compound.operator;
+                kind =
+                    op === "+=" || op === "||=" || op === "??=" || op === "&&="
+                        ? mergeKind(kindAt(write.compound.left), inferStringKind(write.compound.right, kindAt))
+                        : NO;
+            } else {
+                const value = write.value ? inferStringKind(write.value, kindAt) : NO;
+                kind = write.patternKind === YES || value === YES ? YES : NO;
             }
+            writeKinds.set(write, kind);
+            return kind;
         }
-        function bindParam(param) {
-            if (!param) return;
-            if (param.type === "Identifier") parameterBindings.add(param.name);
-            if (param.type === "AssignmentPattern") {
-                if (param.left.type === "Identifier") parameterBindings.add(param.left.name);
-                bindPattern(param.left, inferStringKind(param.right, lookupKind), false);
-            } else if (param.type === "RestElement") bindPattern(param.argument, NO, false);
-            else bindPattern(param, NO, false);
+
+        function needlesOf(node) {
+            const direct = searchedText(node);
+            if (direct) return [direct];
+            node = unwrap(node);
+            if (node?.type === "ConditionalExpression") return [...needlesOf(node.consequent), ...needlesOf(node.alternate)];
+            if (node?.type === "LogicalExpression") return [...needlesOf(node.left), ...needlesOf(node.right)];
+            if (node?.type !== "Identifier") return [];
+            return reachingWrites(node).flatMap((write) => {
+                if (write.compound || write.patternKind !== undefined || !write.value) return [];
+                if (!writeNeedles.has(write)) writeNeedles.set(write, needlesOf(write.value));
+                return writeNeedles.get(write);
+            });
         }
-        function bindDeclarator(id, init, hoisted) {
-            const needle = resolveNeedle(init, lookupNeedle);
-            const kind = inferStringKind(init, lookupKind);
-            if (id.type === "Identifier") bind(id.name, kind, needle, hoisted);
-            else bindPattern(id, NO, hoisted);
-        }
+
         function isMessage(node) {
-            return inferStringKind(node, lookupKind) === YES;
+            return inferStringKind(node, kindAt) === YES;
         }
-        function inOptionalIfBranch(node) {
-            const ancestors = context.sourceCode.getAncestors(node);
-            for (let i = ancestors.length - 1; i >= 0; i--) {
-                const anc = ancestors[i];
-                if (anc.type !== "IfStatement") continue;
-                const inBranch =
-                    statementContains(context, anc.consequent, node) ||
-                    (anc.alternate && statementContains(context, anc.alternate, node));
-                if (!inBranch) return false;
-                return anc.alternate == null;
-            }
-            return false;
-        }
-        function reportIf401(node, receiver, argNode) {
-            const found = resolveNeedle(argNode, (ident) => lookupNeedleAt(ident, node));
-            if (!found || !mentions401(found.text)) return;
-            const method = methodName(node.callee);
-            if ((method === "includes" || method === "indexOf") && found.kind === "number") {
-                if (!isMessage(receiver)) return;
-            }
-            context.report({ node, messageId: "substring" });
-        }
+
         return {
-            "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression"(node) {
-                push("function");
-                functionScopeByAst.set(node, scopes.length - 1);
-                if (node.id?.type === "Identifier") bind(node.id.name, NO, undefined, false);
-                for (const param of node.params) bindParam(param);
-            },
-            "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression:exit"() {
-                scopes.pop();
-            },
-            BlockStatement() {
-                push("block");
-            },
-            "BlockStatement:exit"() {
-                scopes.pop();
-            },
-            "ForStatement, ForInStatement, ForOfStatement"() {
-                push("block");
-            },
-            "ForStatement, ForInStatement, ForOfStatement:exit"() {
-                scopes.pop();
-            },
-            SwitchStatement() {
-                push("block");
-            },
-            "SwitchStatement:exit"() {
-                scopes.pop();
-            },
-            CatchClause(node) {
-                push("block");
-                bindParam(node.param);
-            },
-            "CatchClause:exit"() {
-                scopes.pop();
-            },
-            VariableDeclarator(node) {
-                const hoisted = node.parent?.kind === "var";
-                bindDeclarator(node.id, node.init, hoisted);
-            },
-            AssignmentExpression(node) {
-                if (node.left.type !== "Identifier") return;
-                const name = node.left.name;
-                if (node.operator === "=") {
-                    if (inOptionalIfBranch(node)) return;
-                    write(
-                        name,
-                        inferStringKind(node.right, lookupKind),
-                        resolveNeedle(node.right, lookupNeedle),
-                        context,
-                        node,
-                        true,
-                    );
-                } else if (node.operator.endsWith("=")) {
-                    const prev = lookupKind(name) ?? NO;
-                    const kind = prev === YES ? YES : inferStringKind(node.right, lookupKind);
-                    write(name, kind, undefined, context, node, true);
-                }
-            },
             CallExpression(node) {
                 const method = methodName(node.callee);
                 const callee = unwrap(node.callee);
                 const receiver = callee?.type === "MemberExpression" ? callee.object : undefined;
                 if (method === "test" || method === "exec") {
-                    const pattern =
-                        receiver?.type === "Literal" && receiver.regex
-                            ? { text: receiver.regex.pattern, kind: "regex" }
-                            : receiver?.type === "Identifier"
-                              ? lookupNeedle(receiver.name)
-                              : undefined;
-                    if (pattern && mentions401(pattern.text) && isMessage(node.arguments[0])) {
+                    const patterns = receiver ? needlesOf(receiver) : [];
+                    if (patterns.some((p) => mentions401(p.text)) && isMessage(node.arguments[0])) {
                         context.report({ node, messageId: "substring" });
                     }
                     return;
                 }
                 if (!searchMethods.has(method)) return;
-                reportIf401(node, receiver, node.arguments[0]);
+                const numericOnly = method === "includes" || method === "indexOf";
+                const found = needlesOf(node.arguments[0]).filter((needle) => mentions401(needle.text));
+                if (found.length === 0) return;
+                if (numericOnly && found.every((needle) => needle.kind === "number") && !isMessage(receiver)) return;
+                context.report({ node, messageId: "substring" });
             },
         };
     },
