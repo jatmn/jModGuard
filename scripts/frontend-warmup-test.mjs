@@ -10,6 +10,7 @@ import * as caseFormat from "../frontend/case-format.js";
 import * as commandModel from "../frontend/command-model.js";
 import * as formatNumbers from "../frontend/format-numbers.js";
 import * as markdownPreview from "../frontend/markdown-preview.js";
+import * as membersModel from "../frontend/members-model.js";
 import * as platformModel from "../frontend/platform-model.js";
 import * as ruleModel from "../frontend/rule-model.js";
 import * as templatePreview from "../frontend/template-preview.js";
@@ -33,6 +34,7 @@ function loadFrontend(fetchImpl, clock, timers) {
     ...commandModel,
     ...formatNumbers,
     ...markdownPreview,
+    ...membersModel,
     ...platformModel,
     ...ruleModel,
     ...templatePreview,

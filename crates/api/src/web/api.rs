@@ -1338,12 +1338,12 @@ pub async fn test_regex(
 
 #[derive(Deserialize)]
 pub struct BansQuery {
-    limit: Option<i64>,
-    reason: Option<String>,
+    pub(super) limit: Option<i64>,
+    pub(super) reason: Option<String>,
     #[serde(default)]
-    skip_metadata: bool,
+    pub(super) skip_metadata: bool,
     #[serde(flatten)]
-    list: super::list_controls::ListQuery<db::BanListSort, db::BanListStatus>,
+    pub(super) list: super::list_controls::ListQuery<db::BanListSort, db::BanListStatus>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1366,13 +1366,13 @@ fn ban_list_subject(raw: Option<&str>) -> ApiResult<Option<db::BanListSubject>> 
 
 #[derive(Deserialize)]
 pub struct EventsQuery {
-    event: Option<String>,
+    pub(super) event: Option<String>,
     #[serde(default, deserialize_with = "crate::ids::de_opt_u64")]
-    user: Option<u64>,
-    limit: Option<i64>,
+    pub(super) user: Option<u64>,
+    pub(super) limit: Option<i64>,
     // The Audit Log has no outcome filter; the shared parameter is ignored.
     #[serde(flatten)]
-    list: super::list_controls::ListQuery<db::EventListSort, serde::de::IgnoredAny>,
+    pub(super) list: super::list_controls::ListQuery<db::EventListSort, serde::de::IgnoredAny>,
 }
 
 /// Directory members whose names or IDs match `text`, for the Audit Log's
@@ -1726,14 +1726,14 @@ pub async fn unban(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BanBody {
-    request_id: String,
+    pub(super) request_id: String,
     #[serde(deserialize_with = "crate::ids::de_u64")]
-    user_id: u64,
-    reason: Option<String>,
+    pub(super) user_id: u64,
+    pub(super) reason: Option<String>,
     #[serde(default)]
-    delete_message_days: u8,
+    pub(super) delete_message_days: u8,
     #[serde(default)]
-    duration_minutes: Option<u32>,
+    pub(super) duration_minutes: Option<u32>,
 }
 
 /// Queue a real Discord ban. The bot rechecks the requester and the target,
@@ -1772,7 +1772,7 @@ pub async fn ban(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BanReasonBody {
-    reason: String,
+    pub(super) reason: String,
 }
 
 /// Replace the jModGuard reason shown for one ban. Only our record changes:

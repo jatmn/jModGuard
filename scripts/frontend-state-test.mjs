@@ -36,6 +36,7 @@ const extractedModules = {
   ...(await import('../frontend/rule-model.js')),
   ...(await import('../frontend/command-model.js')),
   ...(await import('../frontend/markdown-preview.js')),
+  ...(await import('../frontend/members-model.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);

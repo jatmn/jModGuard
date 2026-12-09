@@ -23,18 +23,18 @@ use tower_sessions::Session;
 
 #[derive(Deserialize)]
 pub struct MembersQuery {
-    q: Option<String>,
-    status: Option<MemberStatusFilter>,
+    pub(super) q: Option<String>,
+    pub(super) status: Option<MemberStatusFilter>,
     #[serde(alias = "from")]
-    joined_from: Option<String>,
+    pub(super) joined_from: Option<String>,
     #[serde(alias = "to")]
-    joined_to: Option<String>,
-    sort: Option<String>,
-    dir: Option<SortDirection>,
-    after: Option<String>,
-    limit: Option<u32>,
+    pub(super) joined_to: Option<String>,
+    pub(super) sort: Option<String>,
+    pub(super) dir: Option<SortDirection>,
+    pub(super) after: Option<String>,
+    pub(super) limit: Option<u32>,
     #[serde(default)]
-    include_total: bool,
+    pub(super) include_total: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,8 +46,8 @@ struct MembersCursor {
 
 #[derive(Deserialize)]
 pub struct HistoryQuery {
-    after: Option<String>,
-    limit: Option<u32>,
+    pub(super) after: Option<String>,
+    pub(super) limit: Option<u32>,
 }
 
 const MEMBER_NAME_LOOKUP_LIMIT: usize = 25;
@@ -55,14 +55,14 @@ const MEMBER_NAME_LOOKUP_LIMIT: usize = 25;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberNamesBody {
-    user_ids: Vec<String>,
+    pub(super) user_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncActionBody {
-    request_id: String,
-    operation: MemberSyncOperation,
+    pub(super) request_id: String,
+    pub(super) operation: MemberSyncOperation,
 }
 
 async fn scoped(

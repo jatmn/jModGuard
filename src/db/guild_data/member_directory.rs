@@ -747,7 +747,7 @@ impl<'a> SyncState<'a> {
         }
     }
 
-    fn as_str(self) -> &'a str {
+    const fn as_str(self) -> &'a str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
@@ -756,6 +756,17 @@ impl<'a> SyncState<'a> {
             Self::NeedsAttention => "needs_attention",
             Self::Complete => "complete",
             Self::Other(value) => value,
+        }
+    }
+
+    const fn next_known(self) -> Option<Self> {
+        match self {
+            Self::Queued => Some(Self::Running),
+            Self::Running => Some(Self::Waiting),
+            Self::Waiting => Some(Self::Paused),
+            Self::Paused => Some(Self::NeedsAttention),
+            Self::NeedsAttention => Some(Self::Complete),
+            Self::Complete | Self::Other(_) => None,
         }
     }
 
@@ -813,6 +824,28 @@ impl<'a> SyncState<'a> {
         }
     }
 }
+
+const fn collect_member_sync_states<const N: usize>() -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut current = Some(SyncState::Queued);
+    let mut idx = 0;
+    while let Some(state) = current {
+        assert!(idx < N, "MEMBER_SYNC_STATES length too small for SyncState");
+        out[idx] = state.as_str();
+        idx += 1;
+        current = state.next_known();
+    }
+    assert!(
+        idx == N,
+        "MEMBER_SYNC_STATES length does not match SyncState"
+    );
+    out
+}
+
+/// Known durable member-sync state values produced by the sync store and
+/// serialized in [`MemberSyncStatus::status`]. Generated directly from an
+/// exhaustive traversal of [`SyncState`].
+pub const MEMBER_SYNC_STATES: [&str; 6] = collect_member_sync_states::<6>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SyncRunKind {

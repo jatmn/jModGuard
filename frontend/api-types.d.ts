@@ -863,6 +863,151 @@ export interface BackupPreviewWire {
   readonly warnings: readonly string[];
 }
 
+export type MemberStatusFilter = "current" | "banned" | "previously_banned" | "all";
+
+export type MemberSort = "name" | "user_id" | "joined" | "status";
+
+export type MemberSyncPhase = "members" | "bans" | "verify" | "audit" | "complete";
+
+export type MemberSyncState =
+  | "queued"
+  | "running"
+  | "waiting"
+  | "paused"
+  | "needs_attention"
+  | "complete";
+
+export interface MemberProfileWire {
+  readonly user_id: string;
+  readonly display_name: string;
+  readonly username: string | null;
+  readonly global_name: string | null;
+  readonly nickname: string | null;
+  readonly is_current: boolean;
+  readonly is_banned: boolean;
+  readonly ever_banned: boolean;
+  readonly current_ban_reason: string | null;
+  readonly joined_at_ms: number | null;
+  readonly departed_at_ms: number | null;
+  readonly observed_at_ms: number;
+  readonly revision: number;
+}
+
+export interface DirectoryTotalsWire {
+  readonly current: number;
+  readonly banned: number;
+  readonly known: number;
+  readonly coverage: DirectoryCoverage;
+  readonly reconciliation_reason?: string;
+  readonly gap_at?: number;
+  readonly status_reason?: string;
+  readonly next_attempt_at?: number;
+}
+
+export interface MemberHistoryEntryWire {
+  readonly kind: string;
+  readonly occurred_at_ms: number | null;
+  readonly observed_at_ms: number | null;
+  readonly stay_id: string | null;
+  readonly observation_id: string | null;
+  readonly case_id: string | null;
+  readonly joined_at_ms: number | null;
+  readonly departed_at_ms: number | null;
+  readonly moderator_id: string | null;
+  readonly reason: string | null;
+  readonly outcome: string | null;
+  readonly source_kind: string | null;
+}
+
+export interface MemberHistoryPageWire {
+  readonly entries: readonly MemberHistoryEntryWire[];
+  readonly next_cursor: string | null;
+}
+
+export interface MemberSyncStatusWire {
+  readonly coverage: DirectoryCoverage;
+  readonly automatic_reconcile_at: number | null;
+  readonly initial_completed_at: number | null;
+  readonly reconciliation_needed: boolean;
+  readonly reconciliation_reason: string | null;
+  readonly gap_at: number | null;
+  readonly gap_auto_clear: boolean;
+  readonly audit_recovery_pending: boolean;
+  readonly audit_recovery_status: string | null;
+  readonly audit_recovery_reason: string | null;
+  readonly audit_recovery_phase: string | null;
+  readonly audit_recovery_processed: number;
+  readonly audit_recovery_next_attempt_at: number | null;
+  readonly audit_recovery_last_progress_at: number | null;
+  readonly run_id: string | null;
+  readonly run_kind: string | null;
+  /** Known `MemberSyncPhase` literals plus stored/legacy strings (e.g. `local_history`). */
+  readonly phase: MemberSyncPhase | (string & {}) | null;
+  /** Known `MemberSyncState` literals plus unrecognized stored strings (`SyncState::Other`). */
+  readonly status: MemberSyncState | (string & {});
+  readonly status_reason: string | null;
+  readonly progress_revision: number;
+  readonly processed: number;
+  readonly member_processed: number | null;
+  readonly ban_processed: number | null;
+  readonly verify_processed: number | null;
+  readonly audit_processed: number | null;
+  readonly local_history_complete: boolean;
+  readonly inserted: number;
+  readonly updated: number;
+  readonly unchanged: number;
+  readonly total_estimate: number | null;
+  readonly total_is_estimated: boolean;
+  readonly percent: number | null;
+  readonly started_at: number | null;
+  readonly last_progress_at: number | null;
+  readonly as_of: number;
+  readonly next_attempt_at: number | null;
+  readonly phase_remaining_seconds: number | null;
+  readonly phase_finish_at: number | null;
+  readonly overall_remaining_seconds: number | null;
+  readonly overall_finish_at: number | null;
+  readonly estimate_reason: string | null;
+  readonly last_success_at: number | null;
+  readonly last_success_processed: number | null;
+  readonly last_success_inserted: number | null;
+  readonly last_success_updated: number | null;
+  readonly last_success_unchanged: number | null;
+  readonly unseen_candidate_count: number;
+}
+
+export type BanListSort = "subject" | "id" | "reason" | "actor" | "date" | "status";
+
+export type BanListStatus = "active" | "unbanned";
+
+export type EventListSort = "date" | "event" | "user" | "actor";
+
+export interface BanRowWire {
+  readonly id: number;
+  readonly guild_id: string;
+  readonly user_id: string;
+  readonly user_name: string | null;
+  readonly user_display_name: string | null;
+  readonly moderator_id: string | null;
+  readonly moderator_name: string | null;
+  readonly reason: string | null;
+  readonly created_at: string;
+  readonly active: boolean;
+  readonly edited_reason: string | null;
+  readonly reason_edited_by: string | null;
+  readonly reason_edited_at: string | null;
+}
+
+export interface BanListModeratorWire {
+  readonly id: string;
+  readonly name: string | null;
+}
+
+export interface BanReasonEditWire {
+  readonly changed: boolean;
+  readonly reason: string;
+}
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -954,5 +1099,25 @@ export interface ApiContractFixtures {
     readonly sample_backup_audit: BackupAuditEntryWire;
     readonly sample_backup_preview: BackupPreviewWire;
     readonly sample_backups_overview: BackupsOverviewWire;
+  };
+  readonly members: {
+    readonly now_ms: number;
+    readonly status_filters: readonly MemberStatusFilter[];
+    readonly sorts: readonly MemberSort[];
+    readonly sync_phases: readonly MemberSyncPhase[];
+    readonly sync_states: readonly MemberSyncState[];
+    readonly sample_profile: MemberProfileWire;
+    readonly sample_directory_totals: DirectoryTotalsWire;
+    readonly sample_clean_directory_totals: DirectoryTotalsWire;
+    readonly sample_history_page: MemberHistoryPageWire;
+    readonly sample_sync_status: MemberSyncStatusWire;
+  };
+  readonly bans: {
+    readonly sorts: readonly BanListSort[];
+    readonly statuses: readonly BanListStatus[];
+    readonly event_sorts: readonly EventListSort[];
+    readonly sample_ban: BanRowWire;
+    readonly sample_moderator: BanListModeratorWire;
+    readonly sample_reason_edit: BanReasonEditWire;
   };
 }

@@ -663,6 +663,49 @@
       "aborted"
     ]
   },
+  "bans": {
+    "event_sorts": [
+      "date",
+      "event",
+      "user",
+      "actor"
+    ],
+    "sample_ban": {
+      "active": true,
+      "created_at": "2026-02-20T00:00:00Z",
+      "edited_reason": "Phishing links in #general",
+      "guild_id": "9007199254740993",
+      "id": 42,
+      "moderator_id": "234567890123456789",
+      "moderator_name": "Moderator",
+      "reason": "Spam links",
+      "reason_edited_at": "2026-02-20T00:05:00Z",
+      "reason_edited_by": "345678901234567890",
+      "user_display_name": "Spammer",
+      "user_id": "123456789012345678",
+      "user_name": "spammer"
+    },
+    "sample_moderator": {
+      "id": "234567890123456789",
+      "name": "Moderator"
+    },
+    "sample_reason_edit": {
+      "changed": true,
+      "reason": "Phishing links in #general"
+    },
+    "sorts": [
+      "subject",
+      "id",
+      "reason",
+      "actor",
+      "date",
+      "status"
+    ],
+    "statuses": [
+      "active",
+      "unbanned"
+    ]
+  },
   "bot_actions": {
     "member_sync_operations": [
       "pause",
@@ -1482,6 +1525,135 @@
     "sort_directions": [
       "asc",
       "desc"
+    ]
+  },
+  "members": {
+    "now_ms": 1740000010000,
+    "sample_clean_directory_totals": {
+      "banned": 3,
+      "coverage": "complete",
+      "current": 120,
+      "known": 125
+    },
+    "sample_directory_totals": {
+      "banned": 3,
+      "coverage": "uncertain",
+      "current": 120,
+      "gap_at": 1739999400000,
+      "known": 125,
+      "next_attempt_at": 1740000600000,
+      "reconciliation_reason": "bot restarted",
+      "status_reason": "awaiting scheduled reconciliation"
+    },
+    "sample_history_page": {
+      "entries": [
+        {
+          "case_id": "case_01",
+          "departed_at_ms": 1739900000000,
+          "joined_at_ms": 1739000000000,
+          "kind": "ban",
+          "moderator_id": "9007199254740993",
+          "observation_id": "obs_01",
+          "observed_at_ms": 1739900001000,
+          "occurred_at_ms": 1739900000000,
+          "outcome": "succeeded",
+          "reason": "Repeated spam",
+          "source_kind": "application",
+          "stay_id": "stay_01"
+        }
+      ],
+      "next_cursor": "cursor_hist_1"
+    },
+    "sample_profile": {
+      "current_ban_reason": null,
+      "departed_at_ms": null,
+      "display_name": "Alice",
+      "ever_banned": true,
+      "global_name": "Alice",
+      "is_banned": false,
+      "is_current": true,
+      "joined_at_ms": 1739000000000,
+      "nickname": "Mod Alice",
+      "observed_at_ms": 1740000010000,
+      "revision": 4,
+      "user_id": "123456789012345678",
+      "username": "alice"
+    },
+    "sample_sync_status": {
+      "as_of": 1740000010000,
+      "audit_processed": 0,
+      "audit_recovery_last_progress_at": null,
+      "audit_recovery_next_attempt_at": null,
+      "audit_recovery_pending": false,
+      "audit_recovery_phase": null,
+      "audit_recovery_processed": 0,
+      "audit_recovery_reason": null,
+      "audit_recovery_status": null,
+      "automatic_reconcile_at": null,
+      "ban_processed": 0,
+      "coverage": "importing",
+      "estimate_reason": null,
+      "gap_at": null,
+      "gap_auto_clear": false,
+      "initial_completed_at": null,
+      "inserted": 58,
+      "last_progress_at": 1740000005000,
+      "last_success_at": null,
+      "last_success_inserted": null,
+      "last_success_processed": null,
+      "last_success_unchanged": null,
+      "last_success_updated": null,
+      "local_history_complete": false,
+      "member_processed": 60,
+      "next_attempt_at": null,
+      "overall_finish_at": 1740000070000,
+      "overall_remaining_seconds": 60,
+      "percent": 50.0,
+      "phase": "members",
+      "phase_finish_at": 1740000040000,
+      "phase_remaining_seconds": 30,
+      "processed": 60,
+      "progress_revision": 5,
+      "reconciliation_needed": false,
+      "reconciliation_reason": null,
+      "run_id": "run_01",
+      "run_kind": "initial",
+      "started_at": 1739999950000,
+      "status": "running",
+      "status_reason": null,
+      "total_estimate": 120,
+      "total_is_estimated": false,
+      "unchanged": 0,
+      "unseen_candidate_count": 0,
+      "updated": 2,
+      "verify_processed": null
+    },
+    "sorts": [
+      "name",
+      "user_id",
+      "joined",
+      "status"
+    ],
+    "status_filters": [
+      "current",
+      "banned",
+      "previously_banned",
+      "all"
+    ],
+    "sync_phases": [
+      "members",
+      "bans",
+      "verify",
+      "audit",
+      "complete"
+    ],
+    "sync_states": [
+      "queued",
+      "running",
+      "waiting",
+      "paused",
+      "needs_attention",
+      "complete"
     ]
   },
   "platform_analytics": {

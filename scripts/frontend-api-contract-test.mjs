@@ -42,6 +42,17 @@ import {
   deletionResultText,
 } from "../frontend/deletions-model.js";
 import {
+  MEMBER_DIRECTORY_COVERAGE,
+  MEMBER_SYNC_STATUS_LABELS,
+  banReceiptText,
+  botActionOutcomeText,
+  formatMemberDirectoryBadge,
+  memberDuration,
+  memberGapCause,
+  memberPageLabel,
+  memberSyncStatusLabel,
+} from "../frontend/members-model.js";
+import {
   PLATFORM_METRICS,
   platformActions,
   platformRankings,
@@ -150,6 +161,8 @@ void noExtraKeysCheck;
  *   readonly cases: typeof contractFixtures.cases,
  *   readonly config: typeof contractFixtures.config,
  *   readonly administration: typeof contractFixtures.administration,
+ *   readonly members: typeof contractFixtures.members,
+ *   readonly bans: typeof contractFixtures.bans,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -515,6 +528,65 @@ const BACKUP_AUDIT_OUTCOME_UNION = {
   success: true,
   failed: true,
   cancelled: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemberStatusFilter, true>} */
+const MEMBER_STATUS_FILTER_UNION = {
+  current: true,
+  banned: true,
+  previously_banned: true,
+  all: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemberSort, true>} */
+const MEMBER_SORT_UNION = {
+  name: true,
+  user_id: true,
+  joined: true,
+  status: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemberSyncPhase, true>} */
+const MEMBER_SYNC_PHASE_UNION = {
+  members: true,
+  bans: true,
+  verify: true,
+  audit: true,
+  complete: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemberSyncState, true>} */
+const MEMBER_SYNC_STATE_UNION = {
+  queued: true,
+  running: true,
+  waiting: true,
+  paused: true,
+  needs_attention: true,
+  complete: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BanListSort, true>} */
+const BAN_LIST_SORT_UNION = {
+  subject: true,
+  id: true,
+  reason: true,
+  actor: true,
+  date: true,
+  status: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BanListStatus, true>} */
+const BAN_LIST_STATUS_UNION = {
+  active: true,
+  unbanned: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").EventListSort, true>} */
+const EVENT_LIST_SORT_UNION = {
+  date: true,
+  event: true,
+  user: true,
+  actor: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -1191,4 +1263,118 @@ test("administration updates and backups wire contracts match frontend administr
   assert.equal(sample_backups_overview.deployment.configured_stores.length, 2);
   assert.equal(formatBackupBytes(sample_backups_overview.deployment.size_cap_bytes), "4.00 GiB");
   assert.equal(sample_backups_overview.audit[0]?.actor_user_id, "9007199254740993");
+});
+
+test("members and bans wire contracts match frontend members-model and api-types.d.ts", () => {
+  const {
+    status_filters,
+    sorts: member_sorts,
+    sync_phases,
+    sync_states,
+    sample_profile,
+    sample_directory_totals,
+    sample_clean_directory_totals,
+    sample_history_page,
+    sample_sync_status,
+  } = fixtures.members;
+  const {
+    sorts: ban_sorts,
+    statuses: ban_statuses,
+    event_sorts,
+    sample_ban,
+    sample_moderator,
+    sample_reason_edit,
+  } = fixtures.bans;
+
+  assertMatchesUnion(
+    status_filters,
+    MEMBER_STATUS_FILTER_UNION,
+    "MemberStatusFilter union must match Rust MemberStatusFilter",
+  );
+  assertMatchesUnion(
+    member_sorts,
+    MEMBER_SORT_UNION,
+    "MemberSort union must match Rust MemberSort",
+  );
+  assertMatchesUnion(
+    sync_phases,
+    MEMBER_SYNC_PHASE_UNION,
+    "MemberSyncPhase union must match Rust MemberSyncPhase",
+  );
+  assertMatchesUnion(
+    sync_states,
+    MEMBER_SYNC_STATE_UNION,
+    "MemberSyncState union must match Rust MEMBER_SYNC_STATES",
+  );
+  assertMatchesUnion(
+    Object.keys(MEMBER_SYNC_STATUS_LABELS),
+    MEMBER_SYNC_STATE_UNION,
+    "MEMBER_SYNC_STATUS_LABELS must cover every Rust MemberSyncState",
+  );
+  assert.deepEqual(
+    Object.keys(MEMBER_DIRECTORY_COVERAGE).sort(),
+    [
+      ...fixtures.platform_analytics.directory_coverages.filter((c) => c !== "complete"),
+      "unavailable",
+    ].sort(),
+    "MEMBER_DIRECTORY_COVERAGE must cover every non-complete DirectoryCoverage plus unavailable",
+  );
+  assertMatchesUnion(
+    ban_sorts,
+    BAN_LIST_SORT_UNION,
+    "BanListSort union must match Rust BanListSort",
+  );
+  assertMatchesUnion(
+    ban_statuses,
+    BAN_LIST_STATUS_UNION,
+    "BanListStatus union must match Rust BanListStatus",
+  );
+  assertMatchesUnion(
+    event_sorts,
+    EVENT_LIST_SORT_UNION,
+    "EventListSort union must match Rust EventListSort",
+  );
+
+  // Live Rust DirectoryTotals & MemberSyncStatus wire payloads work directly with members-model helpers.
+  const uncertainBadge = formatMemberDirectoryBadge(sample_directory_totals, "9007199254740993");
+  assert.ok(uncertainBadge);
+  assert.equal(uncertainBadge.label, "unverified");
+  assert.match(uncertainBadge.title, /planned bot restart/);
+  assert.match(uncertainBadge.title, /awaiting scheduled reconciliation/);
+  assert.match(uncertainBadge.title, /Next attempt:/);
+  assert.equal(formatMemberDirectoryBadge(sample_clean_directory_totals, "9007199254740993"), null);
+  assert.equal("reconciliation_reason" in sample_clean_directory_totals, false);
+
+  const importingBadge = formatMemberDirectoryBadge(sample_sync_status, "9007199254740993", {
+    importingLabel: "partial",
+  });
+  assert.ok(importingBadge);
+  assert.equal(importingBadge.label, "partial");
+  assert.equal(memberSyncStatusLabel(sample_sync_status.status), "Running");
+  assert.equal(memberSyncStatusLabel("future_sync_state"), "future_sync_state");
+  assert.equal(memberDuration((sample_sync_status.overall_remaining_seconds ?? 0) * 1000), "1 min");
+  assert.equal(
+    memberPageLabel(1, 0, 1, sample_directory_totals.current),
+    `Page 1 · ${(1).toLocaleString()}–${(1).toLocaleString()} of ${sample_directory_totals.current.toLocaleString()}`,
+  );
+  assert.equal(sample_profile.user_id, "123456789012345678");
+  assert.equal(sample_history_page.entries[0]?.moderator_id, "9007199254740993");
+  assert.match(memberGapCause(sample_directory_totals.reconciliation_reason, ""), /planned bot restart/);
+
+  // Live Rust BanRow, BanListModerator, BanReasonEdit, and BotAction wire payloads.
+  assert.equal(sample_ban.guild_id, "9007199254740993");
+  assert.equal(sample_ban.user_id, "123456789012345678");
+  assert.equal(sample_ban.moderator_id, "234567890123456789");
+  assert.equal(sample_ban.reason_edited_by, "345678901234567890");
+  assert.equal(sample_moderator.id, "234567890123456789");
+  assert.equal(sample_reason_edit.changed, true);
+  assert.equal(botActionOutcomeText(fixtures.bot_actions.sample_action), null);
+  assert.equal(
+    banReceiptText(fixtures.bot_actions.sample_action),
+    "The bot is banning this user…",
+  );
+  assert.equal(
+    banReceiptText({ ...fixtures.bot_actions.sample_action, state: "succeeded", outcome: "banned" }),
+    "Banned in Discord.",
+  );
 });
