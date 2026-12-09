@@ -3,6 +3,7 @@
 scripts/check-test-flakes.test.mjs
 scripts/pullfrog-command-check.test.mjs
 tools/eslint/test-flake.test.js
+scripts/frontend-modules-test.mjs
 scripts/frontend-state-test.mjs
 scripts/frontend-contrast-test.mjs
 scripts/frontend-warmup-test.mjs
