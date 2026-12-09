@@ -857,13 +857,37 @@ whitespace_check() {
   git diff --check
 }
 
+ensure_npm_prefix() {
+  local prefix=$1
+  local lockfile="$root/$prefix/package-lock.json"
+  local stamp="$root/$prefix/node_modules/.jmodguard-lock-sha"
+  local lock_sha=""
+  if [ -f "$lockfile" ]; then
+    lock_sha="$(sha256sum "$lockfile" | awk '{print $1}')"
+  fi
+  if [ "${GITHUB_ACTIONS:-}" = true ] || [ "${JMODGUARD_FORCE_NPM_CI:-0}" = 1 ] \
+    || [ ! -d "$root/$prefix/node_modules" ] \
+    || [ -z "$lock_sha" ] \
+    || [ ! -f "$stamp" ] \
+    || [ "$(cat "$stamp" 2>/dev/null || true)" != "$lock_sha" ]; then
+    echo "ci-preflight: npm ci --ignore-scripts --prefix $prefix"
+    npm ci --ignore-scripts --prefix "$prefix"
+    if [ -n "$lock_sha" ] && [ -d "$root/$prefix/node_modules" ]; then
+      printf '%s\n' "$lock_sha" >"$stamp"
+    fi
+    echo "ci-preflight: npm audit --prefix $prefix --audit-level=high"
+    npm audit --prefix "$prefix" --audit-level=high
+  else
+    echo "ci-preflight: reusing cached $prefix/node_modules (lockfile matches)"
+  fi
+}
+
 # Rust's default embed-ui and the publication tests consume the same built assets.
 if should_run api-clippy || should_run api-embed-clippy || should_run api-test || should_run api-build \
   || should_run integration-clippy || should_run integration || should_run dylint \
   || should_run frontend || should_run publish-tests; then
   bash scripts/require-host-eslint-node.sh
-  npm ci --ignore-scripts --prefix tools/webui
-  npm audit --prefix tools/webui --audit-level=high
+  ensure_npm_prefix tools/webui
   npm run build --prefix tools/webui
 fi
 
@@ -1054,11 +1078,7 @@ if should_run frontend; then
   echo 'ci-preflight: bash scripts/require-host-eslint-node.sh'
   bash scripts/require-host-eslint-node.sh
 
-  echo 'ci-preflight: npm ci --ignore-scripts --prefix tools/eslint'
-  npm ci --ignore-scripts --prefix tools/eslint
-
-  echo 'ci-preflight: npm audit --prefix tools/eslint --audit-level=high'
-  npm audit --prefix tools/eslint --audit-level=high
+  ensure_npm_prefix tools/eslint
 
   echo 'ci-preflight: bash tools/eslint-web-selftest.sh'
   bash tools/eslint-web-selftest.sh

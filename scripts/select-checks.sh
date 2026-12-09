@@ -377,7 +377,7 @@ classify() {
       ;;
     *)
       case "$path" in
-        *.md|LICENSE|config.example.toml) add contracts ;;
+        *.md|LICENSE|Makefile|config.example.toml) add contracts ;;
         *) all_groups "unclassified path: $path" ;;
       esac
       ;;

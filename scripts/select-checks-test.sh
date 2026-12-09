@@ -52,6 +52,7 @@ expect "contracts" docs/INSTALL.md
 expect "contracts" README.md
 expect "contracts" config.example.toml
 expect "contracts" AGENTS.md
+expect "contracts" Makefile
 expect "contracts runner-tests" docs/CI.md
 # Browser files reach Rust only through the default embed-ui feature, so they
 # skip the API built without it. A real API change still runs both halves once,

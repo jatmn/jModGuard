@@ -27,6 +27,19 @@ if ! command -v z3 >/dev/null 2>&1; then
     echo 'check-smt-models: z3 is required in CI (install with: apt-get install -y z3)' >&2
     exit 2
   fi
+  if [ "${JMODGUARD_ALLOW_MISSING_Z3:-0}" != 1 ]; then
+    smt_dirty="$(git status --porcelain -- tests/models 2>/dev/null || true)"
+    if [ -z "$smt_dirty" ]; then
+      base_ref="${JMODGUARD_PREFLIGHT_BASE:-origin/main}"
+      if merge_base="$(git merge-base "$base_ref" HEAD 2>/dev/null)"; then
+        smt_dirty="$(git diff --name-only "$merge_base" -- tests/models 2>/dev/null || true)"
+      fi
+    fi
+    if [ -n "$smt_dirty" ]; then
+      echo 'check-smt-models: tests/models/ changed locally but z3 is not installed; install z3 or set JMODGUARD_ALLOW_MISSING_Z3=1 to skip' >&2
+      exit 2
+    fi
+  fi
   echo 'check-smt-models: z3 not installed locally; skipping formal model verification' >&2
   exit 0
 fi
