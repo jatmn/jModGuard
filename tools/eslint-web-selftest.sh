@@ -345,6 +345,43 @@ if [ "$conditional_needle_status" -ne 1 ] || ! printf '%s\n' "$conditional_needl
 fi
 echo "PASS: ESLint rejects message search with a conditionally updated 401 needle"
 
+if printf '%s\n' \
+    'function isUnauthenticated(err, use404) {' \
+    '  let needle = 401;' \
+    '  if (use404) {' \
+    '    needle = 404;' \
+    '    return err.message.includes(needle);' \
+    '  }' \
+    '  return false;' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-definite-404-branch.js 2>&1 \
+    | grep -q 'no-auth-status-substring'
+then
+    echo "FAIL: ESLint rejected a message search that can only see 404" >&2
+    exit 1
+fi
+echo "PASS: ESLint accepts a message search after a definite 404 assignment in the same branch"
+
+deferred_branch_message_status=0
+deferred_branch_message_out="$(printf '%s\n' \
+    'function isUnauthenticated(err, hasResponse) {' \
+    '  let message = "";' \
+    '  return Promise.resolve().then(() => {' \
+    '    if (hasResponse) message = err.responseText;' \
+    '    else message = err.message;' \
+    '    return message.includes(401);' \
+    '  });' \
+    '}' \
+    'void isUnauthenticated;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-deferred-branch-message.js 2>&1)" || deferred_branch_message_status=$?
+if [ "$deferred_branch_message_status" -ne 1 ] || ! printf '%s\n' "$deferred_branch_message_out" | grep -q 'no-auth-status-substring'; then
+    echo "FAIL: ESLint did not reject message search after nested branches in deferred callback (exit ${deferred_branch_message_status})" >&2
+    printf '%s\n' "$deferred_branch_message_out" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects message search after nested branches in a deferred callback"
+
 nullish_message_status=0
 nullish_message_out="$(printf '%s\n' \
     'function isUnauthenticated(err) {' \

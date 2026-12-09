@@ -96,13 +96,7 @@ function assignmentIsDeferred(context, node) {
     if (!callback) return false;
     for (const anc of ancestors) {
         if (anc.type !== "CallExpression" || !anc.arguments.includes(callback)) continue;
-        const callee = unwrap(anc.callee);
-        if (callee?.type === "Identifier" && deferredCallees.has(callee.name)) return true;
-        if (callee?.type === "MemberExpression") {
-            const prop = callee.computed ? undefined : callee.property.name;
-            if (prop === "then" || prop === "catch" || prop === "finally") return true;
-            if (prop && deferredCallees.has(prop)) return true;
-        }
+        if (deferredCalleeMatch(anc.callee)) return true;
     }
     return false;
 }
@@ -166,6 +160,26 @@ function resolveNeedle(node, lookupNeedle) {
     return undefined;
 }
 
+function deferredCalleeMatch(callee) {
+    callee = unwrap(callee);
+    if (callee?.type === "Identifier" && deferredCallees.has(callee.name)) return true;
+    if (callee?.type === "MemberExpression") {
+        const prop = callee.computed ? undefined : callee.property.name;
+        if (prop === "then" || prop === "catch" || prop === "finally") return true;
+        if (prop && deferredCallees.has(prop)) return true;
+    }
+    return false;
+}
+
+function branchStatements(branch) {
+    if (!branch) return [];
+    return branch.type === "BlockStatement" ? branch.body : [branch];
+}
+
+function statementContains(context, stmt, node) {
+    return context.sourceCode.getAncestors(node).includes(stmt);
+}
+
 export default {
     meta: {
         type: "problem",
@@ -179,8 +193,120 @@ export default {
     },
     create(context) {
         const scopes = [{ kind: "program", names: new Map(), needles: new Map() }];
+        const functionScopeByAst = new WeakMap();
+        const declarationScope = new Map();
+        const parameterBindings = new Set();
         function push(kind) {
             scopes.push({ kind, names: new Map(), needles: new Map() });
+        }
+        function deferredCallbackScopeIndex(node) {
+            const ancestors = context.sourceCode.getAncestors(node);
+            for (let i = ancestors.length - 1; i >= 0; i--) {
+                const fnNode = ancestors[i];
+                if (fnNode.type !== "ArrowFunctionExpression" && fnNode.type !== "FunctionExpression") continue;
+                for (const anc of ancestors) {
+                    if (anc.type !== "CallExpression" || !anc.arguments.includes(fnNode)) continue;
+                    if (deferredCalleeMatch(anc.callee)) {
+                        return functionScopeByAst.get(fnNode) ?? scopes.length - 1;
+                    }
+                }
+            }
+            return scopes.length - 1;
+        }
+        function definiteAssignNeedle(stmt, name, rhsNeedle) {
+            if (stmt.type === "BlockStatement") {
+                let last;
+                for (const inner of stmt.body) {
+                    const value = definiteAssignNeedle(inner, name, rhsNeedle);
+                    if (value) last = value;
+                }
+                return last;
+            }
+            if (stmt.type !== "ExpressionStatement") return undefined;
+            const expr = unwrap(stmt.expression);
+            if (
+                expr?.type === "AssignmentExpression" &&
+                expr.operator === "=" &&
+                expr.left.type === "Identifier" &&
+                expr.left.name === name
+            ) {
+                return resolveNeedle(expr.right, rhsNeedle);
+            }
+            return undefined;
+        }
+        function optionalIfPreserves401(ifStmt, name, needleBeforeIf) {
+            if (!needleBeforeIf || !mentions401(needleBeforeIf.text)) return false;
+            const cons = definiteAssignNeedle(ifStmt.consequent, name, lookupNeedle);
+            const alt = ifStmt.alternate ? definiteAssignNeedle(ifStmt.alternate, name, lookupNeedle) : undefined;
+            if (cons && !alt && !mentions401(cons.text)) return true;
+            return false;
+        }
+        function lookupNeedleAt(name, atNode) {
+            if (parameterBindings.has(name)) {
+                const bindIdx = bindingScopeIndex(name);
+                if (bindIdx !== -1 && scopes[bindIdx].kind === "function") return undefined;
+            }
+            const declScope = declarationScope.get(name);
+            let needle = declScope?.needles.get(name);
+            if (needle === undefined) {
+                const bindIdx = bindingScopeIndex(name);
+                if (bindIdx !== -1) needle = scopes[bindIdx].needles.get(name);
+            }
+            const ancestors = context.sourceCode.getAncestors(atNode);
+            const block = ancestors.findLast((anc) => anc.type === "BlockStatement");
+            if (!block) return needle;
+
+            function rhsNeedle(node) {
+                return resolveNeedle(node, (ident) => lookupNeedleAt(ident, atNode));
+            }
+            function applyStmt(stmt) {
+                if (statementContains(context, stmt, atNode)) {
+                    if (stmt.type === "IfStatement") {
+                        const branch = statementContains(context, stmt.consequent, atNode)
+                            ? stmt.consequent
+                            : stmt.alternate && statementContains(context, stmt.alternate, atNode)
+                              ? stmt.alternate
+                              : undefined;
+                        for (const inner of branchStatements(branch)) {
+                            if (statementContains(context, inner, atNode)) {
+                                applyStmt(inner);
+                                break;
+                            }
+                            applyStmt(inner);
+                        }
+                    } else if (stmt.type === "BlockStatement") {
+                        for (const inner of stmt.body) {
+                            if (statementContains(context, inner, atNode)) {
+                                applyStmt(inner);
+                                break;
+                            }
+                            applyStmt(inner);
+                        }
+                    }
+                    return;
+                }
+                if (stmt.type === "ExpressionStatement") {
+                    const expr = unwrap(stmt.expression);
+                    if (
+                        expr?.type === "AssignmentExpression" &&
+                        expr.operator === "=" &&
+                        expr.left.type === "Identifier" &&
+                        expr.left.name === name
+                    ) {
+                        needle = resolveNeedle(expr.right, rhsNeedle) ?? needle;
+                    }
+                } else if (stmt.type === "IfStatement" && optionalIfPreserves401(stmt, name, needle)) {
+                    return;
+                }
+            }
+            for (const stmt of block.body) {
+                if (statementContains(context, stmt, atNode)) {
+                    applyStmt(stmt);
+                    break;
+                }
+                applyStmt(stmt);
+            }
+            return needle;
         }
         function currentFunctionIndex() {
             for (let i = scopes.length - 1; i >= 0; i--) {
@@ -213,6 +339,7 @@ export default {
         }
         function bind(name, kind, needle, hoisted) {
             const scope = hoisted ? functionScope() : scopes[scopes.length - 1];
+            if (!declarationScope.has(name)) declarationScope.set(name, scope);
             scope.names.set(name, kind);
             if (needle) scope.needles.set(name, needle);
             else scope.needles.delete(name);
@@ -229,7 +356,7 @@ export default {
                 return;
             }
             if (bindScope < fn && deferred) {
-                const scope = scopes[scopes.length - 1];
+                const scope = scopes[deferredCallbackScopeIndex(node)];
                 scope.names.set(name, kind);
                 if (needle) scope.needles.set(name, needle);
                 else scope.needles.delete(name);
@@ -260,7 +387,9 @@ export default {
         }
         function bindParam(param) {
             if (!param) return;
+            if (param.type === "Identifier") parameterBindings.add(param.name);
             if (param.type === "AssignmentPattern") {
+                if (param.left.type === "Identifier") parameterBindings.add(param.left.name);
                 bindPattern(param.left, inferStringKind(param.right, lookupKind), false);
             } else if (param.type === "RestElement") bindPattern(param.argument, NO, false);
             else bindPattern(param, NO, false);
@@ -274,11 +403,21 @@ export default {
         function isMessage(node) {
             return inferStringKind(node, lookupKind) === YES;
         }
-        function assignmentInIfBranch(context, node) {
-            return context.sourceCode.getAncestors(node).some((anc) => anc.type === "IfStatement");
+        function inOptionalIfBranch(node) {
+            const ancestors = context.sourceCode.getAncestors(node);
+            for (let i = ancestors.length - 1; i >= 0; i--) {
+                const anc = ancestors[i];
+                if (anc.type !== "IfStatement") continue;
+                const inBranch =
+                    statementContains(context, anc.consequent, node) ||
+                    (anc.alternate && statementContains(context, anc.alternate, node));
+                if (!inBranch) return false;
+                return anc.alternate == null;
+            }
+            return false;
         }
         function reportIf401(node, receiver, argNode) {
-            const found = resolveNeedle(argNode, lookupNeedle);
+            const found = resolveNeedle(argNode, (ident) => lookupNeedleAt(ident, node));
             if (!found || !mentions401(found.text)) return;
             const method = methodName(node.callee);
             if ((method === "includes" || method === "indexOf") && found.kind === "number") {
@@ -289,6 +428,7 @@ export default {
         return {
             "FunctionDeclaration, FunctionExpression, ArrowFunctionExpression"(node) {
                 push("function");
+                functionScopeByAst.set(node, scopes.length - 1);
                 if (node.id?.type === "Identifier") bind(node.id.name, NO, undefined, false);
                 for (const param of node.params) bindParam(param);
             },
@@ -328,17 +468,15 @@ export default {
                 if (node.left.type !== "Identifier") return;
                 const name = node.left.name;
                 if (node.operator === "=") {
-                    let needle = resolveNeedle(node.right, lookupNeedle);
-                    const prevNeedle = lookupNeedle(name);
-                    if (
-                        assignmentInIfBranch(context, node) &&
-                        prevNeedle &&
-                        mentions401(prevNeedle.text) &&
-                        (!needle || !mentions401(needle.text))
-                    ) {
-                        needle = prevNeedle;
-                    }
-                    write(name, inferStringKind(node.right, lookupKind), needle, context, node, true);
+                    if (inOptionalIfBranch(node)) return;
+                    write(
+                        name,
+                        inferStringKind(node.right, lookupKind),
+                        resolveNeedle(node.right, lookupNeedle),
+                        context,
+                        node,
+                        true,
+                    );
                 } else if (node.operator.endsWith("=")) {
                     const prev = lookupKind(name) ?? NO;
                     const kind = prev === YES ? YES : inferStringKind(node.right, lookupKind);
