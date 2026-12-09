@@ -3,6 +3,9 @@
  * display-name formatting (#625) helpers.
  */
 
+/** @typedef {import("./api-types.d.ts").CaseAction} CaseAction */
+/** @typedef {import("./api-types.d.ts").CaseOutcome} CaseOutcome */
+/** @typedef {import("./api-types.d.ts").CaseSourceKind} CaseSourceKind */
 /** @typedef {{ label: string, badge: string, icon: string }} CaseActionStyle */
 /** @typedef {{ label: string, badge: string, icon: string, intent: string, result: string }} CaseOutcomeStyle */
 /** @typedef {{ display_name?: string | null, username?: string | null }} DirectoryNameEntry */
@@ -13,7 +16,7 @@ export function caseCleanupState(cleanupPending) {
 }
 
 // Case file (#624): one label, badge color and icon per stored action and outcome.
-/** @type {Record<string, CaseActionStyle>} */
+/** @type {Record<CaseAction, CaseActionStyle>} */
 export const CASE_ACTIONS = {
   ban: { label: "Ban", badge: "badge-error", icon: "hammer" },
   kick: { label: "Kick", badge: "badge-error", icon: "log-out" },
@@ -24,7 +27,7 @@ export const CASE_ACTIONS = {
   timeout_removal: { label: "Timeout removed", badge: "badge-success", icon: "clock" },
 };
 
-/** @type {Record<string, CaseOutcomeStyle>} */
+/** @type {Record<CaseOutcome, CaseOutcomeStyle>} */
 export const CASE_OUTCOMES = {
   succeeded: { label: "Succeeded", badge: "badge-success", icon: "check-circle", intent: "success", result: "Discord action succeeded" },
   failed: { label: "Failed", badge: "badge-error", icon: "x-circle", intent: "danger", result: "Discord action failed" },
@@ -32,7 +35,7 @@ export const CASE_OUTCOMES = {
   attempted: { label: "Attempted", badge: "badge-info", icon: "clock", intent: "info", result: "Waiting for Discord's result" },
 };
 
-/** @type {Record<string, string>} */
+/** @type {Record<CaseSourceKind, string>} */
 export const CASE_SOURCES = {
   application: "Recorded by jModGuard when it acted",
   discord_audit: "From the Discord audit log",
@@ -41,7 +44,7 @@ export const CASE_SOURCES = {
 
 /**
  * @template T
- * @param {Record<string, T>} table
+ * @param {Partial<Record<string, T>>} table
  * @param {string | null | undefined} value
  * @returns {T | null}
  */

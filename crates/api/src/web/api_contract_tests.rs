@@ -1,14 +1,25 @@
+use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
-use super::{ApiError, resources, save};
+use super::{ApiError, resources, save, usage};
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db::guild_data::{
-    DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState, ErasureCounts,
-    ErasurePreview, VerificationMethod,
+    CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort, CaseSource,
+    CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState,
+    DirectoryCoverage, ErasureCounts, ErasurePreview, TextEvidence, VerificationMethod,
 };
-use crate::db::{BOT_ACTION_STATES, BotAction};
+use crate::db::{
+    ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BotAction, CapacityRuntimeStatus,
+    GuildActivityTotals, PlatformAnalytics, PreviousTotals,
+};
+use axum::extract::Query;
+use axum::http::Uri;
 use axum::response::IntoResponse;
+use jmodguard::ban_reason::BanAttemptTag;
+use jmodguard::capacity::{GROWTH_STOP_BYTES, PRESSURE_BYTES, SNAPSHOT_PAUSE_BYTES};
 use jmodguard::cgroup::{CgroupScopes, CpuLimit, MemoryLimit, MemorySource, MemoryUse};
+use jmodguard::db::guild_stores::StorePolicy;
+use jmodguard::db::usage::{BreakdownQuality, DatabaseUsage, SnapshotHealth, UsageCategories};
 use jmodguard::resources::{DiskUse, ProcessInfo, ProcessStatus};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -124,6 +135,119 @@ fn all_sort_directions() -> Vec<SortDirection> {
     collect_chain(SortDirection::Asc, |dir| match dir {
         SortDirection::Asc => Some(SortDirection::Desc),
         SortDirection::Desc => None,
+    })
+}
+
+fn all_case_actions() -> Vec<CaseAction> {
+    collect_chain(CaseAction::Ban, |action| match action {
+        CaseAction::Ban => Some(CaseAction::Delete),
+        CaseAction::Delete => Some(CaseAction::Kick),
+        CaseAction::Kick => Some(CaseAction::Warning),
+        CaseAction::Warning => Some(CaseAction::Timeout),
+        CaseAction::Timeout => Some(CaseAction::Unban),
+        CaseAction::Unban => Some(CaseAction::TimeoutRemoval),
+        CaseAction::TimeoutRemoval => None,
+    })
+}
+
+fn all_case_outcomes() -> Vec<CaseOutcome> {
+    collect_chain(CaseOutcome::Attempted, |outcome| match outcome {
+        CaseOutcome::Attempted => Some(CaseOutcome::Succeeded),
+        CaseOutcome::Succeeded => Some(CaseOutcome::Failed),
+        CaseOutcome::Failed => Some(CaseOutcome::Uncertain),
+        CaseOutcome::Uncertain => None,
+    })
+}
+
+fn all_case_source_kinds() -> Vec<CaseSourceKind> {
+    collect_chain(CaseSourceKind::Application, |kind| match kind {
+        CaseSourceKind::Application => Some(CaseSourceKind::GatewayObservation),
+        CaseSourceKind::GatewayObservation => Some(CaseSourceKind::DiscordAudit),
+        CaseSourceKind::DiscordAudit => None,
+    })
+}
+
+fn all_case_sorts() -> Vec<CaseSort> {
+    collect_chain(CaseSort::Date, |sort| match sort {
+        CaseSort::Date => Some(CaseSort::Case),
+        CaseSort::Case => Some(CaseSort::Action),
+        CaseSort::Action => Some(CaseSort::Subject),
+        CaseSort::Subject => Some(CaseSort::Actor),
+        CaseSort::Actor => Some(CaseSort::Outcome),
+        CaseSort::Outcome => None,
+    })
+}
+
+fn all_sample_case_sources() -> Vec<CaseSource> {
+    let op_id = CaseId::try_from("0123456789abcdef0123456789abcdef".to_owned())
+        .expect("valid case operation id");
+    let obs_id = CaseId::try_from("fedcba9876543210fedcba9876543210".to_owned())
+        .expect("valid case observation id");
+    collect_chain(
+        CaseSource::Application {
+            operation_id: op_id,
+        },
+        move |source| match source {
+            CaseSource::Application { .. } => Some(CaseSource::GatewayObservation {
+                observation_id: obs_id.clone(),
+            }),
+            CaseSource::GatewayObservation { .. } => Some(CaseSource::DiscordAudit {
+                entry_id: 9007199254740993,
+            }),
+            CaseSource::DiscordAudit { .. } => None,
+        },
+    )
+}
+
+fn all_database_kinds() -> Vec<usage::DatabaseKind> {
+    collect_chain(usage::DatabaseKind::Core, |kind| match kind {
+        usage::DatabaseKind::Core => Some(usage::DatabaseKind::Guild),
+        usage::DatabaseKind::Guild => None,
+    })
+}
+
+fn all_usage_health_statuses() -> Vec<usage::UsageHealthStatus> {
+    collect_chain(usage::UsageHealthStatus::Normal, |status| match status {
+        usage::UsageHealthStatus::Normal => Some(usage::UsageHealthStatus::Pressure),
+        usage::UsageHealthStatus::Pressure => Some(usage::UsageHealthStatus::CapturePaused),
+        usage::UsageHealthStatus::CapturePaused => Some(usage::UsageHealthStatus::GrowthStopped),
+        usage::UsageHealthStatus::GrowthStopped => {
+            Some(usage::UsageHealthStatus::ApplicationPaused)
+        }
+        usage::UsageHealthStatus::ApplicationPaused => Some(usage::UsageHealthStatus::Stale),
+        usage::UsageHealthStatus::Stale => Some(usage::UsageHealthStatus::Unavailable),
+        usage::UsageHealthStatus::Unavailable => None,
+    })
+}
+
+fn all_breakdown_qualities() -> Vec<BreakdownQuality> {
+    collect_chain(BreakdownQuality::Measured, |quality| match quality {
+        BreakdownQuality::Measured => Some(BreakdownQuality::Estimated),
+        BreakdownQuality::Estimated => Some(BreakdownQuality::Unavailable),
+        BreakdownQuality::Unavailable => None,
+    })
+}
+
+fn all_store_policies() -> Vec<Value> {
+    collect_chain(StorePolicy::Shared, |policy| match policy {
+        StorePolicy::Shared => Some(StorePolicy::Dedicated {
+            guild_id: 9007199254740993,
+        }),
+        StorePolicy::Dedicated { .. } => None,
+    })
+    .into_iter()
+    .map(usage::policy)
+    .collect()
+}
+
+fn all_directory_coverages() -> Vec<DirectoryCoverage> {
+    collect_chain(DirectoryCoverage::Complete, |coverage| match coverage {
+        DirectoryCoverage::Complete => Some(DirectoryCoverage::NotStarted),
+        DirectoryCoverage::NotStarted => Some(DirectoryCoverage::Importing),
+        DirectoryCoverage::Importing => Some(DirectoryCoverage::Stalled),
+        DirectoryCoverage::Stalled => Some(DirectoryCoverage::Reconciling),
+        DirectoryCoverage::Reconciling => Some(DirectoryCoverage::Uncertain),
+        DirectoryCoverage::Uncertain => None,
     })
 }
 
@@ -279,6 +403,208 @@ async fn build_live_contract_fixtures() -> Value {
         gauges: BTreeMap::new(),
     };
 
+    let sample_case_sources = all_sample_case_sources();
+    let sample_case_summary = CaseSummary {
+        action: CaseAction::Ban,
+        outcome: CaseOutcome::Succeeded,
+        subject_id: 234567890123456789,
+        actor_id: Some(9007199254740993),
+        source_kind: CaseSourceKind::Application,
+        occurred_at_ms: 1_740_000_000_000,
+        subject_redacted: false,
+        actor_redacted: false,
+    };
+    let sample_redacted_summary = CaseSummary {
+        action: CaseAction::Warning,
+        outcome: CaseOutcome::Uncertain,
+        subject_id: 0,
+        actor_id: None,
+        source_kind: CaseSourceKind::GatewayObservation,
+        occurred_at_ms: 1_740_000_060_000,
+        subject_redacted: true,
+        actor_redacted: true,
+    };
+    let sample_case = CaseData {
+        ban_attempt_tag: Some(
+            BanAttemptTag::try_from("0123456789abcdef0123".to_owned()).expect("valid ban tag"),
+        ),
+        source: sample_case_sources[0].clone(),
+        action: CaseAction::Ban,
+        outcome: CaseOutcome::Succeeded,
+        subject_id: 234567890123456789,
+        actor_id: None,
+        occurred_at_ms: 1_740_000_000_000,
+        reason: Some("[automod:spam] repeated invite flood".to_owned()),
+        evidence: CaseEvidence::Text(vec![TextEvidence {
+            channel_id: 345678901234567890,
+            message_id: 456789012345678901,
+            author_id: 234567890123456789,
+            occurred_at_ms: 1_739_999_995_000,
+            text: "join discord.gg/example".to_owned(),
+        }]),
+        redacted: CaseRedaction::default(),
+    };
+    let sample_redacted_case = CaseData {
+        ban_attempt_tag: None,
+        source: sample_case_sources[2].clone(),
+        action: CaseAction::Delete,
+        outcome: CaseOutcome::Failed,
+        subject_id: 0,
+        actor_id: None,
+        occurred_at_ms: 1_740_000_120_000,
+        reason: None,
+        evidence: CaseEvidence::Unavailable,
+        redacted: CaseRedaction {
+            subject: true,
+            actor: true,
+            reason: true,
+            evidence: true,
+            mentions: true,
+        },
+    };
+
+    let sample_guild_usage = DatabaseUsage {
+        sampled_at: 1_740_000_005,
+        allocated_bytes: 120_000_000,
+        page_count: 30_000,
+        page_size: 4_000,
+        freelist_count: 500,
+        reusable_bytes: 2_000_000,
+        snapshot_count: Some(42),
+        snapshot_logical_bytes: Some(1_500_000),
+        snapshot_health: Some(SnapshotHealth {
+            epoch: 3,
+            state: "capturing".to_owned(),
+            reason: None,
+            capacity_paused: false,
+            last_observed_at_ms: Some(now_ms - 10_000),
+            last_cleanup_at_ms: Some(now_ms - 60_000),
+            lost_count: 1,
+            expired_count: 2,
+            evicted_count: 3,
+            counters_reset_at_ms: Some(now_ms - 3_600_000),
+            estimated_snapshot_bytes: 2_500_000,
+            updated_at_ms: Some(now_ms - 15_000),
+        }),
+        oldest_snapshot_at_ms: Some(now_ms - 7_200_000),
+        breakdown_quality: BreakdownQuality::Measured,
+        breakdown_error_code: None,
+        category_sampled_at: Some(1_740_000_000),
+        categories: UsageCategories {
+            snapshot_data_bytes: Some(40_000_000),
+            moderation_evidence_data_bytes: Some(30_000_000),
+            configuration_data_bytes: Some(10_000_000),
+            operational_data_bytes: Some(15_000_000),
+            index_bytes: Some(20_000_000),
+            reusable_bytes: 2_000_000,
+            system_unattributed_bytes: Some(3_000_000),
+        },
+    };
+    let sample_measured_guild = usage::measured_at(
+        usage::UsageTarget {
+            id: "guild_01".to_owned(),
+            kind: usage::DatabaseKind::Guild,
+            policy: usage::policy(StorePolicy::Dedicated {
+                guild_id: 9007199254740993,
+            }),
+        },
+        Some(sample_guild_usage),
+        false,
+        None,
+        Some(CapacityRuntimeStatus {
+            growth_paused: false,
+            startup_deferred: false,
+            reason: None,
+        }),
+        now_ms,
+    );
+    let sample_unavailable_core = usage::measured_at(
+        usage::UsageTarget {
+            id: "core".to_owned(),
+            kind: usage::DatabaseKind::Core,
+            policy: Value::Null,
+        },
+        None,
+        false,
+        Some("timeout"),
+        Some(CapacityRuntimeStatus {
+            growth_paused: false,
+            startup_deferred: false,
+            reason: None,
+        }),
+        now_ms,
+    );
+
+    let sample_platform_analytics = PlatformAnalytics {
+        window_days: 30,
+        series: vec![AnalyticsPoint {
+            day: "2026-02-20".to_owned(),
+            warns: 4,
+            bans: 2,
+            automod: 5,
+            mod_actions: 3,
+            timeouts: 1,
+            joins: 12,
+            leaves: 3,
+        }],
+        previous: PreviousTotals {
+            warns: 2,
+            bans: 1,
+            automod: 3,
+            mod_actions: 2,
+            timeouts: 0,
+            joins: Some(8),
+            leaves: Some(2),
+        },
+        servers: 1,
+        guilds: vec![
+            GuildActivityTotals {
+                guild_id: 9007199254740993,
+                active: true,
+                name: Some("Alpha".to_owned()),
+                icon_hash: Some("a_1234567890abcdef".to_owned()),
+                warns: 4,
+                bans: 2,
+                automod: 5,
+                mod_actions: 3,
+                timeouts: 1,
+                joins: 12,
+                leaves: 3,
+                previous: PreviousTotals {
+                    warns: 2,
+                    bans: 1,
+                    automod: 3,
+                    mod_actions: 2,
+                    timeouts: 0,
+                    joins: Some(8),
+                    leaves: Some(2),
+                },
+            },
+            GuildActivityTotals {
+                guild_id: 123456789012345678,
+                active: false,
+                name: None,
+                icon_hash: None,
+                warns: 0,
+                bans: 0,
+                automod: 0,
+                mod_actions: 0,
+                timeouts: 0,
+                joins: 0,
+                leaves: 0,
+                previous: PreviousTotals {
+                    warns: 0,
+                    bans: 0,
+                    automod: 0,
+                    mod_actions: 0,
+                    timeouts: 0,
+                    joins: None,
+                    leaves: None,
+                },
+            },
+        ],
+    };
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -306,6 +632,31 @@ async fn build_live_contract_fixtures() -> Value {
         },
         "list_controls": {
             "sort_directions": all_sort_directions(),
+        },
+        "cases": {
+            "actions": all_case_actions(),
+            "outcomes": all_case_outcomes(),
+            "source_kinds": all_case_source_kinds(),
+            "sorts": all_case_sorts(),
+            "sample_sources": sample_case_sources,
+            "sample_summary": sample_case_summary,
+            "sample_redacted_summary": sample_redacted_summary,
+            "sample_case": sample_case,
+            "sample_redacted_case": sample_redacted_case,
+        },
+        "database_usage": {
+            "now_ms": now_ms,
+            "database_kinds": all_database_kinds(),
+            "health_statuses": all_usage_health_statuses(),
+            "breakdown_qualities": all_breakdown_qualities(),
+            "policies": all_store_policies(),
+            "sample_measured_guild": sample_measured_guild,
+            "sample_unavailable_core": sample_unavailable_core,
+        },
+        "platform_analytics": {
+            "ranges": ANALYTICS_RANGES,
+            "directory_coverages": all_directory_coverages(),
+            "sample_analytics": sample_platform_analytics,
         },
     })
 }
@@ -378,4 +729,134 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         .expect("ListQuery accepts legacy status alias");
         assert_eq!(legacy.outcome.as_deref(), Some("resolved"));
     }
+
+    // Private CaseData ban_attempt_tag must never leak onto the wire.
+    assert!(
+        actual["cases"]["sample_case"]
+            .get("ban_attempt_tag")
+            .is_none()
+    );
+
+    for source in expected["cases"]["sample_sources"]
+        .as_array()
+        .expect("sample_sources array")
+    {
+        let parsed: CaseSource =
+            serde_json::from_value(source.clone()).expect("CaseSource deserializes");
+        assert_eq!(
+            serde_json::to_value(parsed).expect("re-serialize CaseSource"),
+            *source
+        );
+    }
+
+    for action in expected["cases"]["actions"]
+        .as_array()
+        .expect("case actions array")
+    {
+        let action_str = action.as_str().expect("case action string");
+        let uri: Uri = format!("/api/guilds/1/cases?action={action_str}")
+            .parse()
+            .expect("valid case action URI");
+        let _: Query<CasePage> =
+            Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseAction");
+    }
+    for outcome in expected["cases"]["outcomes"]
+        .as_array()
+        .expect("case outcomes array")
+    {
+        let outcome_str = outcome.as_str().expect("case outcome string");
+        let uri: Uri = format!("/api/guilds/1/cases?outcome={outcome_str}")
+            .parse()
+            .expect("valid case outcome URI");
+        let _: Query<CasePage> =
+            Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseOutcome");
+    }
+    for sort in expected["cases"]["sorts"]
+        .as_array()
+        .expect("case sorts array")
+    {
+        let sort_str = sort.as_str().expect("case sort string");
+        for dir in expected["list_controls"]["sort_directions"]
+            .as_array()
+            .expect("sort directions array")
+        {
+            let dir_str = dir.as_str().expect("sort dir string");
+            let uri: Uri = format!("/api/guilds/1/cases?sort={sort_str}&dir={dir_str}")
+                .parse()
+                .expect("valid case sort URI");
+            let _: Query<CasePage> =
+                Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseSort and dir");
+        }
+    }
+
+    // Verify usage::measured_at emits every UsageHealthStatus variant under its matching condition.
+    let base_usage = |allocated_bytes: u64| DatabaseUsage {
+        sampled_at: 1_740_000_005,
+        allocated_bytes,
+        page_count: 100,
+        page_size: 4_000,
+        freelist_count: 0,
+        reusable_bytes: 0,
+        snapshot_count: None,
+        snapshot_logical_bytes: None,
+        snapshot_health: None,
+        oldest_snapshot_at_ms: None,
+        breakdown_quality: BreakdownQuality::Unavailable,
+        breakdown_error_code: None,
+        category_sampled_at: None,
+        categories: UsageCategories {
+            snapshot_data_bytes: None,
+            moderation_evidence_data_bytes: None,
+            configuration_data_bytes: None,
+            operational_data_bytes: None,
+            index_bytes: None,
+            reusable_bytes: 0,
+            system_unattributed_bytes: None,
+        },
+    };
+    let status_for = |usage_sample: Option<DatabaseUsage>, stale: bool, growth_paused: bool| {
+        let value = usage::measured_at(
+            usage::UsageTarget {
+                id: "core".to_owned(),
+                kind: usage::DatabaseKind::Core,
+                policy: Value::Null,
+            },
+            usage_sample,
+            stale,
+            None,
+            Some(CapacityRuntimeStatus {
+                growth_paused,
+                startup_deferred: false,
+                reason: None,
+            }),
+            1_740_000_010_000,
+        );
+        value["status"].as_str().expect("status string").to_owned()
+    };
+    let observed_statuses: Vec<Value> = vec![
+        Value::String(status_for(
+            Some(base_usage(PRESSURE_BYTES - 1)),
+            false,
+            false,
+        )),
+        Value::String(status_for(Some(base_usage(PRESSURE_BYTES)), false, false)),
+        Value::String(status_for(
+            Some(base_usage(SNAPSHOT_PAUSE_BYTES)),
+            false,
+            false,
+        )),
+        Value::String(status_for(
+            Some(base_usage(GROWTH_STOP_BYTES)),
+            false,
+            false,
+        )),
+        Value::String(status_for(Some(base_usage(1)), false, true)),
+        Value::String(status_for(Some(base_usage(1)), true, false)),
+        Value::String(status_for(None, false, false)),
+    ];
+    assert_eq!(
+        Value::Array(observed_statuses),
+        actual["database_usage"]["health_statuses"],
+        "usage::measured_at must emit every UsageHealthStatus variant"
+    );
 }

@@ -12,6 +12,7 @@ use jmodguard::capacity::{
 };
 use jmodguard::db::guild_stores::{StorePolicy, StoreRegistration};
 use jmodguard::db::usage::{DatabaseUsage, measure_database_usage};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -134,7 +135,26 @@ pub(super) async fn authorize(
     Ok(())
 }
 
-fn policy(policy: StorePolicy) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DatabaseKind {
+    Core,
+    Guild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UsageHealthStatus {
+    Normal,
+    Pressure,
+    CapturePaused,
+    GrowthStopped,
+    ApplicationPaused,
+    Stale,
+    Unavailable,
+}
+
+pub(super) fn policy(policy: StorePolicy) -> Value {
     match policy {
         StorePolicy::Shared => json!({"kind":"shared"}),
         StorePolicy::Dedicated { guild_id } => {
@@ -143,32 +163,56 @@ fn policy(policy: StorePolicy) -> Value {
     }
 }
 
+pub(super) struct UsageTarget {
+    pub(super) id: String,
+    pub(super) kind: DatabaseKind,
+    pub(super) policy: Value,
+}
+
 fn measured(
     id: String,
-    kind: &str,
+    kind: DatabaseKind,
     policy: Value,
     usage: Option<DatabaseUsage>,
     stale: bool,
     error_code: Option<&str>,
     runtime: Option<jmodguard::db::CapacityRuntimeStatus>,
 ) -> Value {
+    measured_at(
+        UsageTarget { id, kind, policy },
+        usage,
+        stale,
+        error_code,
+        runtime,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+pub(super) fn measured_at(
+    target: UsageTarget,
+    usage: Option<DatabaseUsage>,
+    stale: bool,
+    error_code: Option<&str>,
+    runtime: Option<jmodguard::db::CapacityRuntimeStatus>,
+    now_ms: i64,
+) -> Value {
+    let UsageTarget { id, kind, policy } = target;
     let allocated = usage.as_ref().map(|u| u.allocated_bytes);
     let status = match allocated {
-        None => "unavailable",
-        Some(n) if n >= GROWTH_STOP_BYTES => "growth_stopped",
-        Some(n) if n >= SNAPSHOT_PAUSE_BYTES => "capture_paused",
-        Some(n) if n >= PRESSURE_BYTES => "pressure",
-        Some(_) => "normal",
+        None => UsageHealthStatus::Unavailable,
+        Some(n) if n >= GROWTH_STOP_BYTES => UsageHealthStatus::GrowthStopped,
+        Some(n) if n >= SNAPSHOT_PAUSE_BYTES => UsageHealthStatus::CapturePaused,
+        Some(n) if n >= PRESSURE_BYTES => UsageHealthStatus::Pressure,
+        Some(_) => UsageHealthStatus::Normal,
     };
     let status = if stale {
-        "stale"
+        UsageHealthStatus::Stale
     } else if runtime.as_ref().is_some_and(|r| r.growth_paused) {
-        "application_paused"
+        UsageHealthStatus::ApplicationPaused
     } else {
         status
     };
     let health = usage.as_ref().and_then(|u| u.snapshot_health.as_ref());
-    let now_ms = chrono::Utc::now().timestamp_millis();
     let heartbeat_age_ms = health
         .and_then(|h| h.updated_at_ms)
         .and_then(|at| (at <= now_ms).then_some(now_ms - at));
@@ -210,7 +254,7 @@ fn measured(
     // cannot verify across processes. Do not present a derived estimate as a
     // checked write allowance.
     let effective_allowance: Option<u64> = None;
-    let label = if kind == "core" {
+    let label = if kind == DatabaseKind::Core {
         "Core database"
     } else if policy["kind"] == "shared" {
         "Shared guild database"
@@ -281,7 +325,7 @@ async fn probe_core(app: &Arc<ApiState>, details: bool) -> Value {
     };
     measured(
         "core".into(),
-        "core",
+        DatabaseKind::Core,
         Value::Null,
         result.ok().and_then(Result::ok).and_then(Result::ok),
         false,
@@ -323,7 +367,7 @@ async fn probe_guild(app: &Arc<ApiState>, id: &str, details: bool) -> Result<Opt
     let Some(store) = store else { return Ok(None) };
     Ok(Some(measured(
         id.to_owned(),
-        "guild",
+        DatabaseKind::Guild,
         policy(store.0.policy()),
         store.1,
         false,
@@ -367,7 +411,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
             for registration in &catalog[next..] {
                 rows.push(measured(
                     registration.id().as_str().to_owned(),
-                    "guild",
+                    DatabaseKind::Guild,
                     policy(registration.policy()),
                     None,
                     false,
@@ -396,7 +440,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 rows.push(a.ok().flatten().unwrap_or_else(|| {
                     measured(
                         left,
-                        "guild",
+                        DatabaseKind::Guild,
                         policy(catalog[next].policy()),
                         None,
                         false,
@@ -408,7 +452,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                     rows.push(b.ok().flatten().unwrap_or_else(|| {
                         measured(
                             right,
-                            "guild",
+                            DatabaseKind::Guild,
                             policy(catalog[next + 1].policy()),
                             None,
                             false,
@@ -421,7 +465,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
             Err(_) => {
                 rows.push(measured(
                     left,
-                    "guild",
+                    DatabaseKind::Guild,
                     policy(catalog[next].policy()),
                     None,
                     false,
@@ -431,7 +475,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 if let Some(right) = right {
                     rows.push(measured(
                         right,
-                        "guild",
+                        DatabaseKind::Guild,
                         policy(catalog[next + 1].policy()),
                         None,
                         false,
