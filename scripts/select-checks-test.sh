@@ -87,7 +87,7 @@ expect_each "contracts dylint supply-chain" \
 expect_each "contracts frontend dylint supply-chain" scripts/check-test-flakes.mjs scripts/check-test-flakes.test.mjs tools/test-flake-allowlist.tsv
 expect_each "contracts bootstrap supply-chain" scripts/bootstrap-container.sh scripts/bootstrap-container-test.sh
 expect "contracts remote-database supply-chain" scripts/ci-remote-database.sh
-expect "contracts boundaries supply-chain" scripts/check-service-boundaries.sh
+expect_each "contracts boundaries supply-chain" scripts/check-service-boundaries.sh scripts/check-service-boundaries-test.sh
 expect_each "contracts pullfrog" \
   scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs .github/workflows/pullfrog.yml .github/dependabot.yml
 expect_each "contracts" scripts/public-install-acceptance-test.sh scripts/dependabot-config-test.sh scripts/check-pinned-facts.sh scripts/check-smt-models.sh tests/models/case-pagination.smt2 tests/models/expected-verdicts.tsv .githooks/pre-push scripts/install-git-hooks.sh

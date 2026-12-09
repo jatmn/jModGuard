@@ -1069,6 +1069,8 @@ else
 fi
 
 if should_run boundaries; then
+  echo 'ci-preflight: bash scripts/check-service-boundaries-test.sh'
+  bash scripts/check-service-boundaries-test.sh
   echo 'ci-preflight: bash scripts/check-service-boundaries.sh'
   bash scripts/check-service-boundaries.sh
 fi

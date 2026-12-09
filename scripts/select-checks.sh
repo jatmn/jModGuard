@@ -309,7 +309,7 @@ classify() {
       add remote-database
       return
       ;;
-    scripts/check-service-boundaries.sh)
+    scripts/check-service-boundaries.sh|scripts/check-service-boundaries-test.sh)
       add boundaries
       return
       ;;
