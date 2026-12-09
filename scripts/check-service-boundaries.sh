@@ -100,15 +100,17 @@ scalar_clip_hits() {
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
-      if (pending && code ~ /^[[:space:]]*\.take\(/) {
+      if (pending && code ~ /^[[:space:]]*(\(\)[[:space:]]*)?\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
       }
       pending = 0
-      if (code ~ /\.chars\(\)[[:space:]]*\.take\(/) {
+      if (code ~ /\.chars\(\)[[:space:]]*\.take\(/ ||
+          code ~ /\.chars[[:space:]]*\([[:space:]]*\)[[:space:]]*\.take\(/ ||
+          code ~ /\.chars[[:space:]]+\.take\(/) {
         printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
         bad = 1
-      } else if (code ~ /\.chars\(\)[[:space:]]*$/) {
+      } else if (code ~ /\.chars([[:space:]]*\([[:space:]]*\))?[[:space:]]*$/) {
         pending = 1
       }
     }
@@ -138,6 +140,9 @@ fn commented(label: &str) -> String {
 fn blocked(label: &str) -> String {
     label.chars() /* mid */ .take(3).collect()
 }
+fn spaced_paren(label: &str) -> String {
+    label.chars /* mid */ ().take(3).collect()
+}
 /// Do not use `label.chars().take(limit)`.
 fn documented() {}
 #[doc = "label.chars().take(limit)"]
@@ -154,10 +159,11 @@ EOF
 scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
 rm -f "$scalar_fixture"
 # 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
-# 27 is the call after a character quote. Doc text, raw docs, and the call
-# after an inner */ inside an outer block comment must not be reported.
+# 22 hides () behind a comment between chars and take. 30 is the call after a
+# character quote. Doc text, raw docs, and the call after an inner */ inside an
+# outer block comment must not be reported.
 scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19,27" ]; then
+if [ "$scalar_lines" != "2,5,15,19,22,30" ]; then
   printf '%s\n' "$scalar_past" >&2
   fail "scalar clip check no longer rejects the prefixes from #1226 (70f557d^) and #1229 (9b4c33a^), including a comment between chars() and take() (lines: ${scalar_lines:-none})"
 fi
