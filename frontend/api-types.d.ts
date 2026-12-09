@@ -1008,6 +1008,111 @@ export interface BanReasonEditWire {
   readonly reason: string;
 }
 
+export type AuditExtraEventType =
+  | "ban_reason_edit"
+  | "command_enabled"
+  | "server_admin_requested"
+  | "server_admin_approved"
+  | "server_admin_denied"
+  | "server_enrollment_requested"
+  | "server_enrollment_approved"
+  | "server_enrollment_denied"
+  | "server_enrollment_removed";
+
+export interface EventRowWire {
+  readonly id: number;
+  readonly guild_id: string;
+  /** Known core/extra audit event literals plus unrecognized stored strings. */
+  readonly event_type: CoreLogEventType | AuditExtraEventType | (string & {});
+  readonly user_id: string | null;
+  readonly actor_id: string | null;
+  readonly data: string | null;
+  readonly created_at: string;
+}
+
+export type BunnyService =
+  | "magic_containers"
+  | "core_database"
+  | "guild_database"
+  | "storage"
+  | "cdn";
+
+export type BunnyCurrentStatus = "available" | "partial" | "unavailable";
+
+export interface BunnyMagicBreakdownWire {
+  readonly cpu: number | null;
+  readonly ram: number | null;
+  readonly egress: number | null;
+  readonly egress_rate_unknown: boolean;
+  readonly volume: number | null;
+}
+
+export interface BunnyCpuAveragesWire {
+  readonly sampled_at: string;
+  readonly min: number;
+  readonly max: number;
+}
+
+export type BunnyDailySeries = Readonly<Partial<Record<string, number>>>;
+
+export interface BunnyCdnUsageWire {
+  readonly bandwidth_bytes: number;
+  readonly requests: number;
+  readonly cache_hit_rate: number;
+  readonly origin_bytes: number;
+  readonly origin_response_ms: number;
+  readonly errors: readonly [number | null, number | null, number | null];
+  readonly top_countries: readonly (readonly [string, number])[];
+  readonly bandwidth: BunnyDailySeries;
+  readonly requests_served: BunnyDailySeries;
+  readonly cache_hit: BunnyDailySeries;
+  readonly origin_traffic: BunnyDailySeries;
+  readonly origin_response: BunnyDailySeries;
+  readonly error_charts: readonly [BunnyDailySeries, BunnyDailySeries, BunnyDailySeries];
+}
+
+export interface BunnyCurrentCostWire {
+  readonly status: BunnyCurrentStatus;
+  readonly configured_resources: number;
+  readonly month_to_date_usd: number | null;
+  readonly projected_usd: number | null;
+  readonly projection_partial?: boolean;
+  readonly last_updated_secs: number | null;
+  readonly partial: boolean;
+}
+
+export interface BunnyHistoricalCostWire {
+  readonly usd: number | null;
+  readonly partial: boolean;
+  readonly egress_rate_unknown: boolean;
+  readonly resource_changed?: boolean;
+}
+
+export interface BunnyHistoryMonthWire {
+  readonly month: string;
+  readonly magic_containers: BunnyHistoricalCostWire | null;
+  readonly database: BunnyHistoricalCostWire | null;
+  readonly storage: BunnyHistoricalCostWire | null;
+  readonly cdn?: BunnyHistoricalCostWire | null;
+}
+
+export interface BunnyCostReportWire {
+  readonly month: string;
+  readonly magic_containers: BunnyCurrentCostWire;
+  readonly magic_breakdown: BunnyMagicBreakdownWire | null;
+  readonly magic_cpu_hourly_averages: BunnyCpuAveragesWire | null;
+  readonly database: BunnyCurrentCostWire;
+  readonly storage: BunnyCurrentCostWire;
+  readonly cdn: BunnyCurrentCostWire;
+  readonly cdn_usage?: BunnyCdnUsageWire;
+  readonly history: readonly BunnyHistoryMonthWire[];
+}
+
+export type BunnyCostProviderWire =
+  | { readonly status: "not_configured"; readonly reason: string }
+  | { readonly status: "unavailable"; readonly reason: string }
+  | ({ readonly status: "configured" } & BunnyCostReportWire);
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -1119,5 +1224,16 @@ export interface ApiContractFixtures {
     readonly sample_ban: BanRowWire;
     readonly sample_moderator: BanListModeratorWire;
     readonly sample_reason_edit: BanReasonEditWire;
+  };
+  readonly audit: {
+    readonly extra_event_types: readonly AuditExtraEventType[];
+    readonly sample_event: EventRowWire;
+  };
+  readonly bunny_costs: {
+    readonly services: readonly BunnyService[];
+    readonly current_statuses: readonly BunnyCurrentStatus[];
+    readonly sample_not_configured: Extract<BunnyCostProviderWire, { readonly status: "not_configured" }>;
+    readonly sample_unavailable: Extract<BunnyCostProviderWire, { readonly status: "unavailable" }>;
+    readonly sample_configured: Extract<BunnyCostProviderWire, { readonly status: "configured" }>;
   };
 }

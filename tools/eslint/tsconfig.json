@@ -47,6 +47,8 @@
     "../../frontend/command-model.js",
     "../../frontend/markdown-preview.js",
     "../../frontend/members-model.js",
+    "../../frontend/audit-model.js",
+    "../../frontend/costs-model.js",
     "../webui/mantine.js"
   ]
 }

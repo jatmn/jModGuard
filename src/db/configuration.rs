@@ -2415,7 +2415,7 @@ pub(super) async fn set_enrolled_command_enabled(
             super::moderation::insert_event_conn(
                 &tx,
                 request_guild,
-                "command_enabled",
+                super::moderation::COMMAND_ENABLED_EVENT,
                 None,
                 Some(actor_id),
                 Some(audit.to_string()),

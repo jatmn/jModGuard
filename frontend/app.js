@@ -141,6 +141,19 @@ import {
   memberTime,
 } from "./members-model.js";
 import {
+  AUDIT_EXTRA_EVENT_TYPES,
+  auditEventSummary,
+} from "./audit-model.js";
+import {
+  BUNNY_COST_SERVICES,
+  bunnyCpuAverageText,
+  bunnyHistoryRows,
+  bunnyRefreshStatus,
+  bunnyUnavailableMessage,
+  bunnyUsd,
+  sumBunnyEstimates,
+} from "./costs-model.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -2620,44 +2633,8 @@ function gaugeChart(points, title, name, from, to, format) {
   });
 }
 
-const BUNNY_COST_SERVICES = [
-  ["magic_containers", "Magic Containers", "accent"],
-  ["database", "Database", "ok"],
-  ["storage", "Storage", "warn"],
-  ["cdn", "CDN", "muted"],
-];
-
-const bunnyCpuFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
-
-const bunnyUsdFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-function bunnyUsd(amount) {
-  if (!Number.isFinite(amount) || amount < 0) return "Not available";
-  if (amount > 0 && amount < 0.01) return "<$0.01";
-  return `$${bunnyUsdFormat.format(amount)}`;
-}
-
 function BunnyCostHistory({ history, services, configured }) {
-  const rows = history.map((month) => {
-    const parts = services.map(([key, label, tone]) => {
-      const cost = month[key];
-      // A month can combine a known estimate with another resource's unknown egress rate.
-      const value = cost?.usd;
-      return {
-        key, label, tone, value,
-        partial: cost?.partial || (key === "magic_containers" && Number.isFinite(value)),
-        changed: cost?.resource_changed === true,
-        display: !cost?.egress_rate_unknown ? bunnyUsd(value)
-          : Number.isFinite(value) ? `${bunnyUsd(value)} + unknown egress rate` : "Unknown egress rate",
-      };
-    });
-    return {
-      month: month.month,
-      parts,
-      subtotal: sumBunnyEstimates(parts.map((part) => part.value)),
-      unknown: configured.some(([key]) => month[key]?.egress_rate_unknown || !Number.isFinite(month[key]?.usd)),
-    };
-  });
+  const rows = bunnyHistoryRows(history, services, configured);
   const max = Math.max(0, ...rows.map((row) => row.subtotal).filter(Number.isFinite)) || 1;
   const marks = (part) => `${part.partial ? " (partial)" : ""}${part.changed ? " (resource changed)" : ""}`;
   return h("div", null,
@@ -2689,17 +2666,6 @@ function BunnyCostHistory({ history, services, configured }) {
       ? h("p", { className: "an-note muted" }, "“Resource changed” marks the last month with estimates for a previously configured resource. That month and earlier months include them.")
       : null,
   );
-}
-
-function sumBunnyEstimates(amounts) {
-  const available = amounts.filter(Number.isFinite);
-  return available.length ? available.reduce((sum, amount) => sum + amount, 0) : null;
-}
-
-function bunnyRefreshStatus(service) {
-  if (service?.status === "available") return null;
-  if (service?.status === "partial") return "Some configured figures are unavailable";
-  return service?.last_updated_secs ? "Not available · last successful figures shown" : "Not available";
 }
 
 function BunnyCdnPanel({ provider }) {
@@ -2750,12 +2716,7 @@ function BunnyCdnPanel({ provider }) {
 
 function BunnyCostPanel({ provider }) {
   if (provider.status === "unavailable") {
-    const messages = {
-      invalid_collector_configuration: "Check the scoped statistics keys and resource IDs, then restart the API.",
-      collector_start_failed: "The Bunny statistics collector could not start. Check the API logs.",
-    };
-    const message = messages[provider.reason] ?? "Bunny statistics could not be read. Check the API logs.";
-    return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("p", { className: "an-note muted" }, message));
+    return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("p", { className: "an-note muted" }, bunnyUnavailableMessage(provider.reason)));
   }
   const breakdown = provider.magic_breakdown;
   const cpu = provider.magic_cpu_hourly_averages;
@@ -2764,12 +2725,7 @@ function BunnyCostPanel({ provider }) {
   const services = BUNNY_COST_SERVICES.filter(([key]) => key !== "cdn" || hasCdn);
   const configured = services.filter(([key]) => provider[key]?.configured_resources > 0);
   const total = (field) => bunnyUsd(sumBunnyEstimates(configured.map(([key]) => provider[key][field])));
-  let cpuAverage = "Not available";
-  if (cpu) {
-    const min = bunnyCpuFormat.format(cpu.min);
-    const max = bunnyCpuFormat.format(cpu.max);
-    cpuAverage = min === max ? min : `${min}–${max}`;
-  }
+  const cpuAverage = bunnyCpuAverageText(cpu);
   return analyticsPanel("Bunny cost estimates", "resources-bunny-costs", h("div", { className: "sf-stack" },
     h("p", { className: "an-note muted" },
       `${provider.month} (UTC). Bunny’s monthly figure is the authoritative Magic Containers projection. Partial estimates cover CPU, RAM, egress, and allocated volumes when available.`,
@@ -12529,101 +12485,6 @@ function TableWindow({ rows, renderRow, canMove = () => true, table }) {
       ),
     ),
   );
-}
-// Audit Log events written outside the log-channel routes in event_types.
-const AUDIT_EXTRA_EVENT_TYPES = [
-  "ban_reason_edit", "command_enabled",
-  "server_admin_requested", "server_admin_approved", "server_admin_denied",
-  "server_enrollment_requested", "server_enrollment_approved", "server_enrollment_denied", "server_enrollment_removed",
-];
-// Command rows are written after the command succeeds, but `!timeout` stores
-// "timeout" both when it adds and when it removes a timeout.
-const AUDIT_MOD_ACTION_DONE = {
-  ban: "Banned", kick: "Kicked", softban: "Softbanned", unban: "Unbanned", timeout: "Timeout changed",
-  warn: "Warned", warnclear: "Warnings cleared", purge: "Purged", slowmode: "Slowmode set",
-};
-
-function auditText(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : typeof value === "number" ? String(value) : null;
-}
-
-function auditReason(label, data, empty = "No reason given") {
-  return `${label}: ${auditText(data.reason) ?? empty}`;
-}
-
-function auditSource(data) {
-  return data.source === "discord" ? "via Discord" : data.source === "webui" ? "via the Web UI" : null;
-}
-
-function auditTime(value) {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? null
-    : date.toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
-}
-
-// One readable line per event type. Each returns only fields people need:
-// internal payload fields such as audit_after_ms or action_id stay in Raw.
-const AUDIT_EVENT_SUMMARIES = {
-  member_join: () => ["Joined the server"],
-  member_leave: () => ["Left the server"],
-  member_ban: (data) => [
-    auditReason("Banned", data, "Reason unavailable"),
-    auditSource(data),
-  ],
-  member_unban: (data) => [
-    auditText(data.reason) ? auditReason("Unbanned", data) : "Unbanned",
-    auditSource(data),
-    data.outcome === "already_unbanned" ? "Already unbanned" : null,
-  ],
-  member_kick: (data) => [auditReason("Kicked", data)],
-  message_edit: () => ["Message edited"],
-  message_delete: () => ["Message deleted"],
-  message_bulk_delete: () => ["Messages deleted in bulk"],
-  // Automod rows store the rule's action, also after a failed or skipped attempt.
-  automod: (data) => [
-    auditReason(auditText(data.action) ? `Automod ${auditText(data.action)} action` : "Automod action", data),
-    auditText(data.rule) ? `Rule: ${data.rule}` : null,
-  ],
-  mod_action: (data) => [
-    auditReason(AUDIT_MOD_ACTION_DONE[data.action] ?? "Moderation command", data),
-    "via command",
-  ],
-  timeout_add: (data) => [auditTime(data.until) ? `Timed out until ${auditTime(data.until)}` : "Timed out"],
-  timeout_remove: () => ["Timeout removed"],
-  plan_executed: (data) => [
-    auditText(data.command) ? `Ran command ${data.command}` : "Ran a command",
-    Number.isInteger(data.steps) ? `${data.steps} ${data.steps === 1 ? "step" : "steps"}` : null,
-  ],
-  system: (data) => ["System event", auditText(data.message) ?? auditText(data.reason)],
-  ban_reason_edit: (data) => [
-    `Ban reason changed from “${auditText(data.previous_reason) ?? "No reason given"}” to “${auditText(data.reason) ?? "No reason given"}”`,
-  ],
-  server_admin_requested: () => ["Requested server admin access"],
-  server_admin_approved: () => ["Server admin request approved"],
-  server_admin_denied: () => ["Server admin request denied"],
-  server_enrollment_requested: () => ["Requested server enrollment"],
-  server_enrollment_approved: () => ["Server enrollment request approved"],
-  server_enrollment_denied: () => ["Server enrollment request denied"],
-  server_enrollment_removed: () => ["Removed server enrollment"],
-  command_enabled: (data) => [
-    `Command ${auditText(data.command) ?? "unknown"} turned ${data.enabled ? "on" : "off"}`,
-    data.scope === "global" ? "for every server" : "for this server",
-  ],
-};
-
-// The readable summary, or null when the type is unknown or the data is not a JSON object.
-function auditEventSummary(record) {
-  const format = Object.hasOwn(AUDIT_EVENT_SUMMARIES, record.event_type) ? AUDIT_EVENT_SUMMARIES[record.event_type] : null;
-  if (!format) return null;
-  let data;
-  try {
-    data = JSON.parse(record.data || "{}");
-  } catch (_) {
-    return null;
-  }
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  return { text: format(data).filter(Boolean).join(" · "), banId: data.ban_id ?? null };
 }
 
 function AuditRawDetails({ data }) {

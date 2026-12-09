@@ -318,6 +318,27 @@ pub struct BanRow {
 /// Audit event for one jModGuard reason edit on a ban row. Its data holds the
 /// row ID and the previous and new reason; the ban row's own reason is kept.
 pub const BAN_REASON_EDIT_EVENT: &str = "ban_reason_edit";
+pub const COMMAND_ENABLED_EVENT: &str = "command_enabled";
+pub const SERVER_ADMIN_REQUESTED_EVENT: &str = "server_admin_requested";
+pub const SERVER_ADMIN_APPROVED_EVENT: &str = "server_admin_approved";
+pub const SERVER_ADMIN_DENIED_EVENT: &str = "server_admin_denied";
+pub const SERVER_ENROLLMENT_REQUESTED_EVENT: &str = "server_enrollment_requested";
+pub const SERVER_ENROLLMENT_APPROVED_EVENT: &str = "server_enrollment_approved";
+pub const SERVER_ENROLLMENT_DENIED_EVENT: &str = "server_enrollment_denied";
+pub const SERVER_ENROLLMENT_REMOVED_EVENT: &str = "server_enrollment_removed";
+
+/// Audit Log event types written outside `types::EVENT_TYPES` log-channel routes.
+pub const AUDIT_EXTRA_EVENT_TYPES: [&str; 9] = [
+    BAN_REASON_EDIT_EVENT,
+    COMMAND_ENABLED_EVENT,
+    SERVER_ADMIN_REQUESTED_EVENT,
+    SERVER_ADMIN_APPROVED_EVENT,
+    SERVER_ADMIN_DENIED_EVENT,
+    SERVER_ENROLLMENT_REQUESTED_EVENT,
+    SERVER_ENROLLMENT_APPROVED_EVENT,
+    SERVER_ENROLLMENT_DENIED_EVENT,
+    SERVER_ENROLLMENT_REMOVED_EVENT,
+];
 
 /// Latest reason edit per ban row in one page, from the guild's edit events: one
 /// row per edited ban, however many times it was edited.

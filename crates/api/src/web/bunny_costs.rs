@@ -480,43 +480,51 @@ impl Default for Provider {
 
 #[derive(Serialize)]
 pub(super) struct Report {
-    month: String,
-    magic_containers: Current,
-    magic_breakdown: Option<MagicBreakdown>,
-    magic_cpu_hourly_averages: Option<BunnyCpuAverages>,
-    database: Current,
-    storage: Current,
-    cdn: Current,
+    pub(super) month: String,
+    pub(super) magic_containers: Current,
+    pub(super) magic_breakdown: Option<MagicBreakdown>,
+    pub(super) magic_cpu_hourly_averages: Option<BunnyCpuAverages>,
+    pub(super) database: Current,
+    pub(super) storage: Current,
+    pub(super) cdn: Current,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cdn_usage: Option<BunnyCdnUsage>,
-    history: Vec<HistoryMonth>,
+    pub(super) cdn_usage: Option<BunnyCdnUsage>,
+    pub(super) history: Vec<HistoryMonth>,
 }
 
 #[derive(Serialize)]
-struct MagicBreakdown {
-    cpu: Option<f64>,
-    ram: Option<f64>,
-    egress: Option<f64>,
-    egress_rate_unknown: bool,
-    volume: Option<f64>,
+pub(super) struct MagicBreakdown {
+    pub(super) cpu: Option<f64>,
+    pub(super) ram: Option<f64>,
+    pub(super) egress: Option<f64>,
+    pub(super) egress_rate_unknown: bool,
+    pub(super) volume: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CurrentStatus {
+    Available,
+    Partial,
+    Unavailable,
 }
 
 #[derive(Serialize)]
-struct Current {
-    status: &'static str,
-    configured_resources: usize,
-    month_to_date_usd: Option<f64>,
-    projected_usd: Option<f64>,
+pub(super) struct Current {
+    pub(super) status: CurrentStatus,
+    pub(super) configured_resources: usize,
+    pub(super) month_to_date_usd: Option<f64>,
+    pub(super) projected_usd: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    projection_partial: bool,
-    last_updated_secs: Option<i64>,
-    partial: bool,
+    pub(super) projection_partial: bool,
+    pub(super) last_updated_secs: Option<i64>,
+    pub(super) partial: bool,
 }
 
 impl Default for Current {
     fn default() -> Self {
         Self {
-            status: "unavailable",
+            status: CurrentStatus::Unavailable,
             configured_resources: 0,
             month_to_date_usd: None,
             projected_usd: None,
@@ -572,31 +580,31 @@ fn current(feeds: &[&Feed], month: NaiveDate) -> Current {
     view.partial = rows.iter().any(|row| row.data.partial) || (has_values && missing_feed_amounts);
     if has_values && !feeds.iter().any(|feed| feed.failed) {
         view.status = if missing_feed_amounts {
-            "partial"
+            CurrentStatus::Partial
         } else {
-            "available"
+            CurrentStatus::Available
         };
     }
     view
 }
 
 #[derive(Serialize)]
-struct HistoricalCost {
-    usd: Option<f64>,
-    partial: bool,
-    egress_rate_unknown: bool,
+pub(super) struct HistoricalCost {
+    pub(super) usd: Option<f64>,
+    pub(super) partial: bool,
+    pub(super) egress_rate_unknown: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    resource_changed: bool,
+    pub(super) resource_changed: bool,
 }
 
 #[derive(Serialize)]
-struct HistoryMonth {
-    month: String,
-    magic_containers: Option<HistoricalCost>,
-    database: Option<HistoricalCost>,
-    storage: Option<HistoricalCost>,
+pub(super) struct HistoryMonth {
+    pub(super) month: String,
+    pub(super) magic_containers: Option<HistoricalCost>,
+    pub(super) database: Option<HistoricalCost>,
+    pub(super) storage: Option<HistoricalCost>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cdn: Option<HistoricalCost>,
+    pub(super) cdn: Option<HistoricalCost>,
 }
 
 fn reported(row: &BunnyCostSnapshot) -> bool {

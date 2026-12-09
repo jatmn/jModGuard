@@ -171,7 +171,7 @@ pub(super) async fn grant_server_admin_request(
                 application.origin_guild_id,
                 user,
                 actor,
-                "server_admin_approved",
+                super::moderation::SERVER_ADMIN_APPROVED_EVENT,
                 Utc::now(),
             )?;
         }
@@ -621,7 +621,14 @@ pub(super) async fn submit_server_enrollment(
                 params![user, grant_id.as_str(), guild],
                 1,
             )?;
-            audit_enrollment(&tx, guild, user, Some(user), "server_admin_requested", now)?;
+            audit_enrollment(
+                &tx,
+                guild,
+                user,
+                Some(user),
+                super::moderation::SERVER_ADMIN_REQUESTED_EVENT,
+                now,
+            )?;
         }
         tx.execute_rows(
             "INSERT INTO server_admin_guilds (guild_id,user_id,grant_id,request_id,guild_name)
@@ -637,7 +644,14 @@ pub(super) async fn submit_server_enrollment(
             params![user, guild],
             1,
         )?;
-        audit_enrollment(&tx, guild, user, Some(user), "server_enrollment_requested", now)?;
+        audit_enrollment(
+            &tx,
+            guild,
+            user,
+            Some(user),
+            super::moderation::SERVER_ENROLLMENT_REQUESTED_EVENT,
+            now,
+        )?;
         tx.execute_rows(
             "INSERT INTO server_enrollment_rate_windows (user_id,submission_times)
              VALUES (?1,?2) ON CONFLICT(user_id) DO UPDATE SET submission_times=excluded.submission_times",
@@ -698,7 +712,7 @@ pub(super) async fn approve_server_enrollment_as(
             guild,
             user,
             actor,
-            "server_enrollment_approved",
+            super::moderation::SERVER_ENROLLMENT_APPROVED_EVENT,
             Utc::now(),
         )?;
         tx.commit()?;
@@ -731,7 +745,7 @@ fn deny_enrollment_conn(
         guild,
         user,
         actor,
-        "server_enrollment_denied",
+        super::moderation::SERVER_ENROLLMENT_DENIED_EVENT,
         Utc::now(),
     )
 }
@@ -812,7 +826,7 @@ pub(super) async fn deny_server_admin_request(
             request.origin_guild_id,
             user,
             actor,
-            "server_admin_denied",
+            super::moderation::SERVER_ADMIN_DENIED_EVENT,
             Utc::now(),
         )?;
         tx.commit()?;
@@ -944,7 +958,7 @@ pub(super) async fn remove_server_enrollment(
             guild,
             user,
             Some(user),
-            "server_enrollment_removed",
+            super::moderation::SERVER_ENROLLMENT_REMOVED_EVENT,
             Utc::now(),
         )?;
         tx.commit()

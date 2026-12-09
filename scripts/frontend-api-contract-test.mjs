@@ -17,6 +17,11 @@ import {
 } from "../frontend/administration-model.js";
 import { botActionPhase, saveFailureState } from "../frontend/api-client.js";
 import {
+  AUDIT_EVENT_SUMMARIES,
+  AUDIT_EXTRA_EVENT_TYPES,
+  auditEventSummary,
+} from "../frontend/audit-model.js";
+import {
   CASE_ACTIONS,
   CASE_OUTCOMES,
   CASE_SOURCES,
@@ -34,6 +39,15 @@ import {
   planStepPhrase,
   summarizeCommandBehavior,
 } from "../frontend/command-model.js";
+import {
+  BUNNY_COST_SERVICES,
+  bunnyCpuAverageText,
+  bunnyHistoryRows,
+  bunnyRefreshStatus,
+  bunnyUnavailableMessage,
+  bunnyUsd,
+  sumBunnyEstimates,
+} from "../frontend/costs-model.js";
 import {
   DELETION_ATTENTION,
   DELETION_COUNTS,
@@ -161,8 +175,10 @@ void noExtraKeysCheck;
  *   readonly cases: typeof contractFixtures.cases,
  *   readonly config: typeof contractFixtures.config,
  *   readonly administration: typeof contractFixtures.administration,
+ *   readonly audit: typeof contractFixtures.audit,
  *   readonly members: typeof contractFixtures.members,
  *   readonly bans: typeof contractFixtures.bans,
+ *   readonly bunny_costs: typeof contractFixtures.bunny_costs,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -587,6 +603,35 @@ const EVENT_LIST_SORT_UNION = {
   event: true,
   user: true,
   actor: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").AuditExtraEventType, true>} */
+const AUDIT_EXTRA_EVENT_UNION = {
+  ban_reason_edit: true,
+  command_enabled: true,
+  server_admin_requested: true,
+  server_admin_approved: true,
+  server_admin_denied: true,
+  server_enrollment_requested: true,
+  server_enrollment_approved: true,
+  server_enrollment_denied: true,
+  server_enrollment_removed: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BunnyService, true>} */
+const BUNNY_SERVICE_UNION = {
+  magic_containers: true,
+  core_database: true,
+  guild_database: true,
+  storage: true,
+  cdn: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BunnyCurrentStatus, true>} */
+const BUNNY_CURRENT_STATUS_UNION = {
+  available: true,
+  partial: true,
+  unavailable: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -1377,4 +1422,115 @@ test("members and bans wire contracts match frontend members-model and api-types
     banReceiptText({ ...fixtures.bot_actions.sample_action, state: "succeeded", outcome: "banned" }),
     "Banned in Discord.",
   );
+});
+
+test("audit and bunny costs wire contracts match frontend models and api-types.d.ts", () => {
+  const { extra_event_types, sample_event } = fixtures.audit;
+  const {
+    services,
+    current_statuses,
+    sample_not_configured,
+    sample_unavailable,
+    sample_configured,
+  } = fixtures.bunny_costs;
+
+  assertMatchesUnion(
+    extra_event_types,
+    AUDIT_EXTRA_EVENT_UNION,
+    "AuditExtraEventType union must match Rust AUDIT_EXTRA_EVENT_TYPES",
+  );
+  assertMatchesUnion(
+    AUDIT_EXTRA_EVENT_TYPES,
+    AUDIT_EXTRA_EVENT_UNION,
+    "AUDIT_EXTRA_EVENT_TYPES in audit-model.js must match Rust AUDIT_EXTRA_EVENT_TYPES",
+  );
+  assert.deepEqual(
+    Object.keys(AUDIT_EVENT_SUMMARIES).sort(),
+    [...fixtures.config.event_types, ...extra_event_types].sort(),
+    "AUDIT_EVENT_SUMMARIES must cover every core log event plus every Rust AUDIT_EXTRA_EVENT_TYPES entry",
+  );
+
+  // Live Rust EventRow wire payload works directly with audit-model helpers.
+  assert.equal(sample_event.guild_id, "9007199254740993");
+  assert.equal(sample_event.user_id, "123456789012345678");
+  assert.equal(sample_event.actor_id, "234567890123456789");
+  assert.deepEqual(auditEventSummary(sample_event), {
+    text: "Ban reason changed from “Spam links” to “Phishing links in #general”",
+    banId: 42,
+  });
+
+  assertMatchesUnion(
+    services,
+    BUNNY_SERVICE_UNION,
+    "BunnyService union must match Rust BunnyService",
+  );
+  assertMatchesUnion(
+    current_statuses,
+    BUNNY_CURRENT_STATUS_UNION,
+    "BunnyCurrentStatus union must match Rust CurrentStatus",
+  );
+  assert.deepEqual(
+    BUNNY_COST_SERVICES.map(([key]) => key),
+    ["magic_containers", "database", "storage", "cdn"],
+  );
+
+  // Live Rust Bunny Provider variants work directly with costs-model helpers.
+  assert.equal(sample_not_configured.status, "not_configured");
+  if (sample_not_configured.status === "not_configured") {
+    assert.equal(sample_not_configured.reason, "no_scoped_read_only_key");
+  }
+  assert.equal(sample_unavailable.status, "unavailable");
+  if (sample_unavailable.status === "unavailable") {
+    assert.equal(
+      bunnyUnavailableMessage(sample_unavailable.reason),
+      "Check the scoped statistics keys and resource IDs, then restart the API.",
+    );
+  }
+  assert.equal(sample_configured.status, "configured");
+  if (sample_configured.status === "configured") {
+    assert.equal(sample_configured.month, "2026-02");
+    assert.equal(bunnyUsd(sample_configured.magic_containers?.month_to_date_usd), "$8.42");
+    assert.equal(bunnyUsd(sample_configured.storage?.month_to_date_usd), "<$0.01");
+    assert.equal(bunnyCpuAverageText(sample_configured.magic_cpu_hourly_averages), "0.15–0.42");
+    assert.equal(bunnyRefreshStatus(sample_configured.magic_containers), null);
+    assert.equal(
+      bunnyRefreshStatus(sample_configured.database),
+      "Some configured figures are unavailable",
+    );
+    assert.equal("projection_partial" in (sample_configured.magic_containers ?? {}), false);
+    assert.equal(sample_configured.database?.projection_partial, true);
+
+    const totalMtd = sumBunnyEstimates([
+      sample_configured.magic_containers?.month_to_date_usd,
+      sample_configured.database?.month_to_date_usd,
+      sample_configured.storage?.month_to_date_usd,
+      sample_configured.cdn?.month_to_date_usd,
+    ]);
+    assert.ok(totalMtd !== null);
+    assert.equal(Number(totalMtd.toFixed(3)), 11.175);
+
+    const rows = bunnyHistoryRows(
+      sample_configured.history,
+      BUNNY_COST_SERVICES,
+      BUNNY_COST_SERVICES,
+    );
+    assert.equal(rows.length, 2);
+    const jan = rows[0];
+    const dec = rows[1];
+    assert.ok(jan && dec);
+    assert.equal(jan.month, "2026-01");
+    assert.equal(jan.unknown, true);
+    assert.ok(jan.subtotal !== null);
+    assert.equal(Number(jan.subtotal.toFixed(2)), 14.67);
+    assert.equal(jan.parts.find((p) => p.key === "magic_containers")?.partial, true);
+    assert.equal(jan.parts.find((p) => p.key === "database")?.changed, true);
+    assert.equal(
+      jan.parts.find((p) => p.key === "storage")?.display,
+      "$0.02 + unknown egress rate",
+    );
+    assert.equal(dec.month, "2025-12");
+    assert.equal("cdn" in (sample_configured.history[1] ?? {}), false);
+    assert.equal(dec.subtotal, null);
+    assert.equal(dec.unknown, true);
+  }
 });

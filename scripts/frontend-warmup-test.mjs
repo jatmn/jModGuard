@@ -6,8 +6,10 @@ import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import * as apiClient from "../frontend/api-client.js";
+import * as auditModel from "../frontend/audit-model.js";
 import * as caseFormat from "../frontend/case-format.js";
 import * as commandModel from "../frontend/command-model.js";
+import * as costsModel from "../frontend/costs-model.js";
 import * as formatNumbers from "../frontend/format-numbers.js";
 import * as markdownPreview from "../frontend/markdown-preview.js";
 import * as membersModel from "../frontend/members-model.js";
@@ -30,8 +32,10 @@ function loadFrontend(fetchImpl, clock, timers) {
   let view = "startup-view";
   const context = vm.createContext({
     ...apiClient,
+    ...auditModel,
     ...caseFormat,
     ...commandModel,
+    ...costsModel,
     ...formatNumbers,
     ...markdownPreview,
     ...membersModel,
