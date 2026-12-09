@@ -38,13 +38,14 @@ produced by `src/log_embeds.rs` and read `src/types.rs` for command forms and au
 events. Changes to those files select these consumers in addition to their usual
 groups.
 
-Selected groups run in up to eleven jobs: quick contracts/shell checks/formatting,
-frontend, six Rust jobs, Dylint, supply chain and remote databases. Rust work is
+Selected groups run in up to twelve jobs: quick contracts/shell checks/formatting,
+frontend, seven Rust jobs, Dylint, supply chain and remote databases. Rust work is
 balanced by step across Clippy/boundaries (`rust-clippy`), default-feature API
 tests (`rust-api`), `--no-default-features` API tests and binary build
 (`rust-api-no-default`), bot tests (`rust-bot`), integration tests plus
-dual-process smoke or standalone service builds (`rust-integration`), and
-core/updater/runtime (`rust-core`). Each selected group still runs its existing
+dual-process smoke or standalone service builds (`rust-integration`),
+runtime/updater tests (`rust-updater`), and core tests (`rust-core`). Each
+selected group still runs its existing
 independent package commands and feature variants. When `integration` is
 selected, its `dual_process_smoke` build covers both default-feature service
 binaries so standalone `api-build` and `bot-build` are not repeated; when

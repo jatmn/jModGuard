@@ -307,4 +307,135 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn prop_cursor_encoding_isolation_and_query_validation() {
+        let mut state = 0x5151_u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let lists = ["cases", "bans", "members", "events"];
+        let sorts = [TestSort::Date, TestSort::Reason];
+        let dirs = [SortDirection::Asc, SortDirection::Desc];
+
+        for case in 0..256 {
+            let list = lists[(next_u64() as usize) % lists.len()];
+            let sort = sorts[(next_u64() as usize) % sorts.len()];
+            let dir = dirs[(next_u64() as usize) % dirs.len()];
+            let anchor = (
+                format!("anchor-{case}-{}", next_u64() % 10_000),
+                (next_u64() % 1_000_000) as i64,
+            );
+
+            let token = encode_cursor(list, sort, dir, anchor.clone())
+                .unwrap_or_else(|_| panic!("case {case}: encode_cursor failed"));
+            assert!(token.len() <= MAX_CURSOR_BYTES);
+
+            let decoded: (String, i64) = decode_cursor(&token, list, sort, dir)
+                .unwrap_or_else(|_| panic!("case {case}: decode_cursor failed"));
+            assert_eq!(decoded, anchor, "case {case}: roundtrip mismatch");
+
+            // Any single mismatched binding (list, sort, or direction) must fail closed.
+            let other_list = lists[((next_u64() as usize) % (lists.len() - 1)
+                + lists.iter().position(|x| *x == list).unwrap()
+                + 1)
+                % lists.len()];
+            let other_sort = match sort {
+                TestSort::Date => TestSort::Reason,
+                TestSort::Reason => TestSort::Date,
+            };
+            let other_dir = match dir {
+                SortDirection::Asc => SortDirection::Desc,
+                SortDirection::Desc => SortDirection::Asc,
+            };
+            assert!(decode_cursor::<_, (String, i64)>(&token, other_list, sort, dir).is_err());
+            assert!(decode_cursor::<_, (String, i64)>(&token, list, other_sort, dir).is_err());
+            assert!(decode_cursor::<_, (String, i64)>(&token, list, sort, other_dir).is_err());
+
+            // Tampering with cursor version or injecting unknown JSON fields must fail closed.
+            let raw_json = URL_SAFE_NO_PAD.decode(&token).unwrap();
+            let mut val: serde_json::Value = serde_json::from_slice(&raw_json).unwrap();
+            let mut wrong_ver = val.clone();
+            wrong_ver["version"] = serde_json::json!(CURSOR_VERSION + 1);
+            let wrong_ver_tok = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&wrong_ver).unwrap());
+            assert!(decode_cursor::<_, (String, i64)>(&wrong_ver_tok, list, sort, dir).is_err());
+
+            val["extra"] = serde_json::json!(true);
+            let extra_tok = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&val).unwrap());
+            assert!(decode_cursor::<_, (String, i64)>(&extra_tok, list, sort, dir).is_err());
+
+            // Valid date windows produce exact [midnight(from), midnight(to) + 86_400_000) bounds.
+            let day_a = (next_u64() % 28 + 1) as u32;
+            let day_b = (next_u64() % 28 + 1) as u32;
+            let from = format!("2026-05-{day_a:02}");
+            let to = format!("2026-05-{day_b:02}");
+            let res = ListQuery::<TestSort, String> {
+                after: None,
+                subject: Some((next_u64() % 100_000 + 1).to_string()),
+                actor: None,
+                outcome: None,
+                q: Some(format!("  term-{case}  ")),
+                from: Some(from),
+                to: Some(to),
+                sort: None,
+                dir: None,
+            }
+            .validate(TestSort::Date, SortDirection::Desc);
+            if day_a > day_b {
+                assert!(res.is_err(), "case {case}: reversed date window must fail");
+            } else {
+                let controls = res.unwrap_or_else(|_| panic!("case {case}: valid query failed"));
+                let expected_from_ms = NaiveDate::from_ymd_opt(2026, 5, day_a)
+                    .unwrap()
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis();
+                let expected_until_ms = NaiveDate::from_ymd_opt(2026, 5, day_b)
+                    .unwrap()
+                    .and_time(chrono::NaiveTime::MIN)
+                    .and_utc()
+                    .timestamp_millis()
+                    + 86_400_000;
+                assert_eq!(controls.from_ms, Some(expected_from_ms));
+                assert_eq!(controls.until_ms, Some(expected_until_ms));
+                let diff_days = i64::from(day_b - day_a + 1);
+                assert_eq!(
+                    controls.until_ms.unwrap() - controls.from_ms.unwrap(),
+                    diff_days * 86_400_000
+                );
+                assert_eq!(controls.q.as_deref(), Some(format!("term-{case}").as_str()));
+            }
+        }
+
+        // Oversized cursor must be rejected on both encode and decode, even when
+        // the decode input is a syntactically valid Base64-encoded Cursor envelope.
+        let huge = "a".repeat(MAX_CURSOR_BYTES);
+        assert!(
+            encode_cursor("cases", TestSort::Date, SortDirection::Desc, huge.as_str()).is_err()
+        );
+        let oversized_valid_cursor = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&Cursor {
+                version: CURSOR_VERSION,
+                list: "cases".to_owned(),
+                sort: TestSort::Date,
+                dir: SortDirection::Desc,
+                anchor: huge,
+            })
+            .unwrap(),
+        );
+        assert!(oversized_valid_cursor.len() > MAX_CURSOR_BYTES);
+        assert!(
+            decode_cursor::<_, String>(
+                &oversized_valid_cursor,
+                "cases",
+                TestSort::Date,
+                SortDirection::Desc
+            )
+            .is_err()
+        );
+    }
 }

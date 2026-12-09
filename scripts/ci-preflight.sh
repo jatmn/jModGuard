@@ -452,9 +452,9 @@ since the base, including uncommitted and untracked files, and the full suite
 when the change needs it. With neither flag, run the full suite.
 GitHub Actions groups affected checks into jobs. Known groups: contracts,
 frontend, fmt, dylint, api-clippy, api-embed-clippy, api-test, api-no-default,
-api-build, bot-clippy, bot-test, bot-build, runtime, updater, core,
-integration-clippy, integration, boundaries, publish-tests, bootstrap, pullfrog,
-runner-tests, supply-chain.
+api-build, bot-clippy, bot-test, bot-build, runtime-clippy, runtime,
+updater-clippy, updater, core-clippy, core, integration-clippy, integration,
+boundaries, publish-tests, bootstrap, pullfrog, runner-tests, supply-chain.
 By default the whitespace diff base is origin/main. Pass --base origin/<branch>
 for a PR whose base is not main. Scheduled builds set
 JMODGUARD_AUDIT_FAIL_CLOSED=1 so cargo-audit fails the job.
@@ -464,7 +464,7 @@ EOF
 base_ref="${JMODGUARD_PREFLIGHT_BASE:-origin/main}"
 only_names=""
 affected=0
-known_only="contracts frontend fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime updater core integration-clippy integration boundaries publish-tests bootstrap pullfrog runner-tests supply-chain"
+known_only="contracts frontend fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime-clippy runtime updater-clippy updater core-clippy core integration-clippy integration boundaries publish-tests bootstrap pullfrog runner-tests supply-chain"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base)
@@ -983,21 +983,27 @@ else
     echo 'ci-preflight: cargo build --locked -p jmodguard-bot'
     cargo build --locked -p jmodguard-bot
   fi
-  if should_run runtime; then
+  if should_run runtime-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-runtime --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard-runtime --all-targets -- -D warnings
+  fi
+  if should_run runtime; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-runtime'
     run_timed_cargo_test cargo test --locked -p jmodguard-runtime || exit $?
   fi
-  if should_run updater; then
+  if should_run updater-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-updater --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard-updater --all-targets -- -D warnings
+  fi
+  if should_run updater; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-updater'
     run_timed_cargo_test cargo test --locked -p jmodguard-updater || exit $?
   fi
-  if should_run core; then
+  if should_run core-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard --all-targets -- -D warnings'
     cargo clippy --locked -p jmodguard --all-targets -- -D warnings
+  fi
+  if should_run core; then
     echo 'ci-preflight: cargo test --locked -p jmodguard'
     run_timed_cargo_test cargo test --locked -p jmodguard || exit $?
   fi
@@ -1020,6 +1026,9 @@ fi
 if should_run contracts; then
   echo 'ci-preflight: bash scripts/check-pinned-facts.sh'
   bash scripts/check-pinned-facts.sh
+
+  echo 'ci-preflight: bash scripts/check-smt-models.sh'
+  bash scripts/check-smt-models.sh
 
   echo 'ci-preflight: bash scripts/public-install-acceptance-test.sh'
   bash scripts/public-install-acceptance-test.sh
