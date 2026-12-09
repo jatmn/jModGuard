@@ -22,7 +22,8 @@ pub(crate) fn recovery_test_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-pub async fn queue(db: &Db, steps: &[&str]) -> Result<()> {
+#[cfg(test)]
+pub(crate) async fn queue(db: &Db, steps: &[&str]) -> Result<()> {
     let value = steps.join("\n");
     db.with_conn(move |conn| {
         let tx = conn.transaction_immediate()?;
@@ -178,7 +179,8 @@ pub async fn apply_step(db: &Db, step: &str) -> Result<()> {
     .await
 }
 
-pub async fn step_done(db: &Db, step: &str) -> Result<bool> {
+#[cfg(test)]
+pub(crate) async fn step_done(db: &Db, step: &str) -> Result<bool> {
     let key = format!("maintenance_recovery_done_{step}");
     db.with_conn(move |conn| {
         let tx = conn.transaction_primary_snapshot()?;

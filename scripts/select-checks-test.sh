@@ -66,7 +66,7 @@ expect_each "contracts frontend" \
   scripts/frontend-warmup-test.mjs scripts/frontend-sr-only-test.mjs scripts/package-webui.mjs \
   scripts/package-webui-test.mjs scripts/administration-state-test.mjs scripts/require-host-eslint-node.sh \
   tools/eslint/package.json tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json tools/eslint-web-selftest.sh
-expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/lib.rs
+expect_each "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/lib.rs crates/api/clippy.toml
 expect "contracts fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/Cargo.toml
 expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" crates/api/src/web/template_preview_cases.json
 expect_each "contracts fmt dylint $integration_groups boundaries supply-chain" \
@@ -76,7 +76,7 @@ expect_each "contracts fmt dylint remote-database boundaries supply-chain" \
   crates/integration-tests/tests/remote_database_smoke.rs crates/integration-tests/tests/guild_store_smoke.rs
 expect "contracts frontend publish-tests supply-chain" Dockerfile.webui
 expect_each "contracts fmt dylint $bot_groups $api_groups $updater_groups boundaries $integration_groups supply-chain remote-database" \
-  crates/bot/src/main.rs crates/bot/src/action_worker.rs crates/bot/Cargo.toml
+  crates/bot/src/main.rs crates/bot/src/action_worker.rs crates/bot/Cargo.toml crates/bot/clippy.toml
 expect "contracts fmt $bot_groups bot-build updater core bootstrap publish-tests supply-chain" Dockerfile.bot
 expect "contracts fmt $api_groups updater core boundaries $integration_groups bootstrap publish-tests supply-chain" Dockerfile.api
 expect_each "contracts fmt dylint $runtime_groups boundaries $core_groups $integration_groups supply-chain" crates/runtime/src/lib.rs crates/runtime/Cargo.toml
@@ -147,7 +147,7 @@ expect_scan() {
   shift
   [[ "$(bash "$selector" socket --files "$@")" == "$expected" ]] || fail "dependency scan selection for $*"
 }
-for path in docs/INSTALL.md README.md frontend/app.js frontend/types.d.ts tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json crates/api/src/lib.rs crates/bot/src/main.rs src/db.rs tools/webui/build.mjs tools/webui/mantine.d.ts .release-please-manifest.json release-please-config.json; do
+for path in docs/INSTALL.md README.md frontend/app.js frontend/types.d.ts tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json crates/api/src/lib.rs crates/api/clippy.toml crates/bot/src/main.rs crates/bot/clippy.toml src/db.rs tools/webui/build.mjs tools/webui/mantine.d.ts .release-please-manifest.json release-please-config.json; do
   expect_scan false "$path"
 done
 for path in Cargo.lock crates/api/Cargo.toml tools/webui/package-lock.json tools/eslint/package.json docs/example/package.json .github/workflows/socket.yml .gitignore docs/example/.gitignore mystery.bin; do

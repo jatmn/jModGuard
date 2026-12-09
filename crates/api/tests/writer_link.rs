@@ -1616,7 +1616,7 @@ async fn held_moderation_saves_one_badword_when_released_before_expiry() {
     let saved = pending.await.unwrap().unwrap();
     assert!(!saved.0);
     assert_eq!(
-        db::list_badwords(&bot.db, enrollment.guild_id)
+        db::list_enrolled_badwords(&bot.db, db::ConfigurationScope::Guild(enrollment.clone()))
             .await
             .unwrap()
             .len(),
@@ -1644,7 +1644,7 @@ async fn held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_
     let error = pending.await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "request expired");
     assert!(
-        db::list_badwords(&bot.db, enrollment.guild_id)
+        db::list_enrolled_badwords(&bot.db, db::ConfigurationScope::Guild(enrollment.clone()))
             .await
             .unwrap()
             .is_empty()
@@ -1657,7 +1657,7 @@ async fn held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_
         .unwrap();
     assert!(!saved.0);
     assert_eq!(
-        db::list_badwords(&bot.db, enrollment.guild_id)
+        db::list_enrolled_badwords(&bot.db, db::ConfigurationScope::Guild(enrollment.clone()))
             .await
             .unwrap()
             .len(),
