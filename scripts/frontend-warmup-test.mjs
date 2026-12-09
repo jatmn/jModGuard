@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import * as apiClient from "../frontend/api-client.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
@@ -19,6 +20,7 @@ function loadFrontend(fetchImpl, clock, timers) {
   const now = clock || { ms: 0 };
   let view = "startup-view";
   const context = vm.createContext({
+    ...apiClient,
     fetch: fetchImpl, showView(next) { view = next; },
     ui: { getSnapshot: () => ({ view }) },
     setStartupStatus() {}, showPreviewUnavailable() {},
@@ -79,8 +81,10 @@ test("isOriginStarting retries proxy and network failures until axum answers", (
 });
 
 test("waitForApiMe bootstraps with POST /api/me", async () => {
+  let requestedUrl;
   let method;
   const fetchImpl = async (url, opts) => {
+    requestedUrl = url;
     method = opts && opts.method;
     return {
       ok: true,
@@ -91,6 +95,7 @@ test("waitForApiMe bootstraps with POST /api/me", async () => {
   };
   const { waitForApiMe } = loadFrontend(fetchImpl);
   await waitForApiMe();
+  assert.equal(requestedUrl, "/api/me");
   assert.equal(method, "POST");
 });
 

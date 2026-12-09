@@ -11,13 +11,14 @@ import { createRoot as reactRoot } from "../tools/webui/node_modules/react-dom/c
 import { flushSync } from "../tools/webui/node_modules/react-dom/index.js";
 import { afterEach } from "node:test";
 import * as mantine from "../tools/webui/mantine.js";
+import { formatExact } from "../frontend/format-numbers.js";
 
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replaceAll('export function', 'function');
 const chartsSource = fs.readFileSync(new URL("../frontend/charts.js", import.meta.url), "utf8")
-  .replace(/^import .*;$/gm, "").replace(/^const h = React\.createElement;$/m, "")
+  .replace(/^import .*;$/gm, "").replace(/^export \{[^}]*\} from .*;$/gm, "").replace(/^const h = React\.createElement;$/m, "")
   .replaceAll("export const", "const").replaceAll("export function", "function");
 const iconsSource = fs.readFileSync(new URL("../frontend/icons.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export const", "const").replaceAll("export function", "function");
@@ -54,7 +55,7 @@ function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = 
   const timers = new Map();
   let nextTimer = 0;
   const context = vm.createContext({
-    document, window, React, useSyncExternalStore, useEffect, useState, ...mantine,
+    document, window, React, useSyncExternalStore, useEffect, useState, formatExact, ...mantine,
     createRoot(container) {
       globalThis.window = window; globalThis.document = document;
       const root = reactRoot(container); roots.push(root);

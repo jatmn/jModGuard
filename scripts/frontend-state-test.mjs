@@ -23,12 +23,22 @@ const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.
 const { config: transitionConfig } = (await import('../tools/webui/node_modules/react-transition-group/cjs/index.js')).default;
 transitionConfig.disabled = true;
 const mantine = await import('../tools/webui/mantine.js');
+const extractedModules = {
+  ...(await import('../frontend/api-client.js')),
+  ...(await import('../frontend/format-numbers.js')),
+  ...(await import('../frontend/snowflake.js')),
+  ...(await import('../frontend/resource-format.js')),
+  ...(await import('../frontend/deletions-model.js')),
+};
+const extractedEntries = Object.entries(extractedModules);
+const extractedParamNames = extractedEntries.map(([name]) => name);
+const extractedParamValues = extractedEntries.map(([, value]) => value);
 const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
   .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
 const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replaceAll('export function', 'function');
 const chartsSource = fs.readFileSync(new URL('../frontend/charts.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replace(/^const h = React\.createElement;$/m, '')
+  .replace(/^import .*;$/gm, '').replace(/^export \{[^}]*\} from .*;$/gm, '').replace(/^const h = React\.createElement;$/m, '')
   .replaceAll('export const', 'const').replaceAll('export function', 'function');
 const iconsSource = fs.readFileSync(new URL('../frontend/icons.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replaceAll('export const', 'const').replaceAll('export function', 'function');
@@ -46,6 +56,7 @@ const createFrontendApp = new Function(
   'React', 'useSyncExternalStore', 'useState', 'useEffect', 'useLayoutEffect', 'useRef',
   'createContext', 'useContext', 'useId', 'createRoot', 'flushSync',
   ...mantineParamNames,
+  ...extractedParamNames,
   'fetch', 'console', 'AbortController', 'URLSearchParams', 'URL', 'Blob', 'Event', 'Date', 'JSON',
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
   'confirm', 'alert', 'prompt', 'crypto', 'navigator',
@@ -77,7 +88,7 @@ const createFrontendApp = new Function(
   };`,
 );
 const createChartHelpers = new Function(
-  'React', 'useState', 'h',
+  'React', 'useState', 'h', 'formatExact',
   `${chartsSource}\nreturn { formatCount, formatExact, formatDelta, niceTicks, dayTickIndices, heatLevel, layoutTicks, horizontalTicks, KpiTile, RangeSelector };`,
 );
 const pages = [];
@@ -204,6 +215,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef,
     createContext, useContext, useId, createRoot, flushSync,
     ...mantineParamValues,
+    ...extractedParamValues,
     fetchImpl, console, AbortController, URLSearchParams, win.URL, win.Blob, win.Event, TestDate, json,
     timerApi.setTimeout, timerApi.clearTimeout, timerApi.setInterval, timerApi.clearInterval,
     () => { throw new Error('native confirm() must not be called'); },
@@ -1392,7 +1404,7 @@ function analyticsSummary(days = 30, overrides = {}) {
 const kpi = (panel, label) => [...panel.querySelectorAll('.an-kpi')].find((tile) => tile.querySelector('.an-kpi-label').textContent === label);
 const kpiValue = (panel, label) => kpi(panel, label).querySelector('.an-kpi-value').textContent;
 function chartHelpers() {
-  return createChartHelpers(React, useState, React.createElement);
+  return createChartHelpers(React, useState, React.createElement, extractedModules.formatExact);
 }
 
 test('analytics opens with a one-line header, range selector and info tip, then fills every panel progressively', async () => {
