@@ -324,6 +324,8 @@ mod tests {
         // '1' maps to 'i' (ambiguous with 'l'; admins can use regex classes
         // like wor[il]d when both readings matter).
         assert_eq!(n, "hello worid asshole");
+        assert_eq!(normalize_lenient("sc\u{200b}a\u{feff}m"), "scam");
+        assert_eq!(normalize_lenient("caf\u{00e9}"), "cafe");
     }
 
     #[test]

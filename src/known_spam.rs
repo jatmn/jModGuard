@@ -639,7 +639,11 @@ mod tests {
         let compiled = list("url", "spam.example/*");
         let exact = list("url", "spam.example/a(b)");
         let mut missed = Vec::new();
-        for padding in unicode_destination_prefixes() {
+        for padding in ["", " ", "\n ", "\n", "\t", "\r\n", "\r\n \t"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(unicode_destination_prefixes())
+        {
             for text in [
                 format!("[a]({padding}https://spam.example)"),
                 format!("[a]({padding}https://spam.example)[b](https://safe.example)"),
@@ -665,7 +669,11 @@ mod tests {
     #[test]
     fn known_spam_urls_preserve_safe_boundaries_with_unicode_padding() {
         let compiled = list("url", "tinyurl.com/*");
-        for padding in unicode_destination_prefixes() {
+        for padding in [" ", "\n ", "\n", "\t", "\r\n \t"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(unicode_destination_prefixes())
+        {
             for destination in [
                 "https://safe.example/",
                 "https://safe.example/?q=(tinyurl.com/a)",
@@ -730,10 +738,12 @@ mod tests {
                 padding.clone(),
                 format!("\u{200b}\u{2060}{padding}\u{feff}"),
             ] {
-                for before in ["", "word", "("] {
-                    let text = format!("{before}{prefix}https://tinyurl.com/a");
-                    if !compiled.matches(&text) {
-                        missed.push(text);
+                for before in ["", " ", "word", "(", "!", "é🦀:"] {
+                    for url in ["https://tinyurl.com/a", "http://tinyurl.com/a"] {
+                        let text = format!("{before}{prefix}{url}");
+                        if !compiled.matches(&text) {
+                            missed.push(text);
+                        }
                     }
                 }
             }
@@ -1128,6 +1138,12 @@ mod tests {
                     format!("{scheme}://:{invisible}@tinyurl.com/a"),
                     format!("{scheme}:///{invisible}@tinyurl.com/a"),
                     format!("{scheme}://\\{invisible}@tinyurl.com/a"),
+                    format!("{scheme}://user@{invisible}tinyurl.com/a"),
+                    format!("{scheme}://user{invisible}@tinyurl.com/a"),
+                    format!("{scheme}://user:pw{invisible}@tinyurl.com/a"),
+                    format!("{scheme}://safe.example/{invisible}tinyurl.com/a"),
+                    format!("{scheme}://safe.example/?q={invisible}tinyurl.com/a"),
+                    format!("{scheme}://safe.{invisible}tinyurl.com/a"),
                     format!("{scheme}://tinyurl.com:{invisible}443/a"),
                     format!("{scheme}://ti{invisible}nyurl.com:4{invisible}43/a"),
                     format!("h{invisible}{}://tinyurl.com/a", &scheme[1..]),

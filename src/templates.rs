@@ -2182,8 +2182,10 @@ mod presentation_tests {
 
         // A fresh channel result stays visible when the running build cannot
         // be compared with it, and nothing claims that the builds match.
-        let fresh = |observed: Option<crate::db::ComponentObservation>, observed_at| {
-            let row = sample_api_update_row(
+        let fresh = |installed: Option<crate::db::ComponentRelease>,
+                     observed: Option<crate::db::ComponentObservation>,
+                     observed_at| {
+            let mut row = sample_api_update_row(
                 Some(sample_candidate("latest", source, &"b".repeat(64))),
                 Some(9_000),
                 None,
@@ -2191,6 +2193,7 @@ mod presentation_tests {
                 observed_at,
                 "latest",
             );
+            row.installed = installed;
             release_text(&[row], 9_100)
                 .lines()
                 .find(|line| line.starts_with("**api:**"))
@@ -2198,17 +2201,28 @@ mod presentation_tests {
                 .to_owned()
         };
         assert_eq!(
-            fresh(Some(sample_observed(source)), Some(1_000)),
+            fresh(None, Some(sample_observed(source)), Some(1_000)),
             "**api:** observation stale (2h) · latest `abcdef0`"
         );
-        assert_eq!(fresh(None, None), "**api:** unknown · latest `abcdef0`");
+        assert_eq!(
+            fresh(
+                Some(sample_candidate("latest", source, &"b".repeat(64))),
+                Some(sample_observed(source)),
+                Some(1_000),
+            ),
+            "**api:** observation stale (2h) · latest `abcdef0`"
+        );
+        assert_eq!(
+            fresh(None, None, None),
+            "**api:** unknown · latest `abcdef0`"
+        );
         // A managed build at the candidate source without an installed record.
         assert!(
-            fresh(Some(sample_observed(source)), Some(9_000))
+            fresh(None, Some(sample_observed(source)), Some(9_000))
                 .ends_with("latest `abcdef0` · source up to date (image digest unverified) ⚠️")
         );
         assert!(
-            fresh(Some(sample_observed("not-a-source-sha")), Some(9_000))
+            fresh(None, Some(sample_observed("not-a-source-sha")), Some(9_000))
                 .ends_with("latest `abcdef0` · running build unknown ❓")
         );
     }
