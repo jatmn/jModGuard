@@ -109,16 +109,16 @@ const VERIFICATION_METHOD_UNION = {
   other_channel: true,
 };
 
-/** @type {Record<import("../frontend/api-types.d.ts").BotActionState, true>} */
-const BOT_ACTION_STATE_UNION = {
-  pending: true,
-  claimed: true,
-  running: true,
-  succeeded: true,
-  failed: true,
-  uncertain: true,
-  cancelled: true,
-  expired: true,
+/** @type {Record<import("../frontend/api-types.d.ts").BotActionState, import("../frontend/api-client.js").BotActionPhase>} */
+const BOT_ACTION_EXPECTED_PHASE = {
+  pending: "active",
+  claimed: "active",
+  running: "active",
+  succeeded: "succeeded",
+  failed: "terminal",
+  uncertain: "terminal",
+  cancelled: "terminal",
+  expired: "terminal",
 };
 
 /** @type {Record<import("../frontend/api-types.d.ts").MemberSyncOperation, true>} */
@@ -158,7 +158,7 @@ const fixtures = /** @type {import("../frontend/api-types.d.ts").ApiContractFixt
 
 /**
  * @param {readonly string[]} actual
- * @param {Record<string, true>} unionTable
+ * @param {Record<string, unknown>} unionTable
  * @param {string} label
  */
 function assertMatchesUnion(actual, unionTable, label) {
@@ -222,7 +222,7 @@ test("deletions wire contract matches frontend deletions-model and api-types.d.t
 test("bot action states, payloads, and save errors match frontend api-client and api-types.d.ts", () => {
   assertMatchesUnion(
     fixtures.bot_actions.states,
-    BOT_ACTION_STATE_UNION,
+    BOT_ACTION_EXPECTED_PHASE,
     "BotActionState union must match Rust ActionState",
   );
   assertMatchesUnion(
@@ -237,9 +237,13 @@ test("bot action states, payloads, and save errors match frontend api-client and
   );
 
   for (const state of fixtures.bot_actions.states) {
-    const phase = botActionPhase({ state });
-    assert.notEqual(phase, "invalid", `botActionPhase must classify Rust BotAction state "${state}"`);
+    assert.equal(
+      botActionPhase({ state }),
+      BOT_ACTION_EXPECTED_PHASE[state],
+      `botActionPhase must classify Rust BotAction state "${state}" as "${BOT_ACTION_EXPECTED_PHASE[state]}"`,
+    );
   }
+  assert.equal(botActionPhase({ state: "future_unknown_state" }), "invalid");
   assert.equal(fixtures.bot_actions.sample_action.action.kind, "ban");
   assert.equal(botActionPhase(fixtures.bot_actions.sample_action), "active");
   assert.equal(fixtures.bot_actions.sample_action.guild_id, "123456789012345678");

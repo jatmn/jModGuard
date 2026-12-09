@@ -101,7 +101,8 @@ export interface BotActionRecord {
   readonly guild_id: string;
   readonly actor_id: string;
   readonly action: BotActionPayload;
-  readonly state: BotActionState;
+  /** Known `BotActionState` literals plus unrecognized stored strings (`ActionState::Other`). */
+  readonly state: BotActionState | (string & {});
   readonly outcome: string | null;
   readonly enrollment_id: string | null;
   readonly joined_at_ns: string | null;
