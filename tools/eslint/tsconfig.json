@@ -46,6 +46,7 @@
     "../../frontend/rule-model.js",
     "../../frontend/command-model.js",
     "../../frontend/markdown-preview.js",
+    "../../frontend/members-model.js",
     "../webui/mantine.js"
   ]
 }

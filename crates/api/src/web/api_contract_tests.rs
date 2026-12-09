@@ -1,3 +1,4 @@
+use super::api::{BanBody, BanReasonBody, BansQuery, EventsQuery};
 use super::backups::{
     ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
     BackupJobSnapshot, BackupsOverview, CancelRestoreRequest, ExportRequest, UnlockRequest,
@@ -5,6 +6,7 @@ use super::backups::{
 use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
+use super::members::{HistoryQuery, MemberNamesBody, MembersQuery, SyncActionBody};
 use super::updates::{
     AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
     UpdatesSnapshot,
@@ -14,12 +16,15 @@ use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db::guild_data::{
     CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort, CaseSource,
     CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState,
-    DirectoryCoverage, ErasureCounts, ErasurePreview, TextEvidence, VerificationMethod,
+    DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview, MEMBER_SYNC_STATES,
+    MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort, MemberStatusFilter,
+    MemberSyncPhase, MemberSyncStatus, TextEvidence, VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry,
-    BackupAuditOutcome, BootMismatchExpected, BootMismatchRecord, BotAction, CapacityRuntimeStatus,
-    ComponentObservation, ComponentRelease, ComponentUpdate, GuildActivityTotals,
+    BackupAuditOutcome, BanListModerator, BanListSort, BanListStatus, BanReasonEdit, BanRow,
+    BootMismatchExpected, BootMismatchRecord, BotAction, CapacityRuntimeStatus,
+    ComponentObservation, ComponentRelease, ComponentUpdate, EventListSort, GuildActivityTotals,
     LauncherCompatibility, PlatformAnalytics, PreviousTotals, ServiceUpgrade, UPDATE_CADENCES,
     UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility,
     UpgradePhase, UpgradeProof, UpgradeService,
@@ -312,6 +317,61 @@ fn all_backup_audit_outcomes() -> Vec<BackupAuditOutcome> {
         BackupAuditOutcome::Success => Some(BackupAuditOutcome::Failed),
         BackupAuditOutcome::Failed => Some(BackupAuditOutcome::Cancelled),
         BackupAuditOutcome::Cancelled => None,
+    })
+}
+
+fn all_member_status_filters() -> Vec<MemberStatusFilter> {
+    collect_chain(MemberStatusFilter::Current, |filter| match filter {
+        MemberStatusFilter::Current => Some(MemberStatusFilter::Banned),
+        MemberStatusFilter::Banned => Some(MemberStatusFilter::PreviouslyBanned),
+        MemberStatusFilter::PreviouslyBanned => Some(MemberStatusFilter::All),
+        MemberStatusFilter::All => None,
+    })
+}
+
+fn all_member_sorts() -> Vec<MemberSort> {
+    collect_chain(MemberSort::Name, |sort| match sort {
+        MemberSort::Name => Some(MemberSort::UserId),
+        MemberSort::UserId => Some(MemberSort::Joined),
+        MemberSort::Joined => Some(MemberSort::Status),
+        MemberSort::Status => None,
+    })
+}
+
+fn all_member_sync_phases() -> Vec<MemberSyncPhase> {
+    collect_chain(MemberSyncPhase::Members, |phase| match phase {
+        MemberSyncPhase::Members => Some(MemberSyncPhase::Bans),
+        MemberSyncPhase::Bans => Some(MemberSyncPhase::Verify),
+        MemberSyncPhase::Verify => Some(MemberSyncPhase::Audit),
+        MemberSyncPhase::Audit => Some(MemberSyncPhase::Complete),
+        MemberSyncPhase::Complete => None,
+    })
+}
+
+fn all_ban_list_sorts() -> Vec<BanListSort> {
+    collect_chain(BanListSort::Subject, |sort| match sort {
+        BanListSort::Subject => Some(BanListSort::Id),
+        BanListSort::Id => Some(BanListSort::Reason),
+        BanListSort::Reason => Some(BanListSort::Actor),
+        BanListSort::Actor => Some(BanListSort::Date),
+        BanListSort::Date => Some(BanListSort::Status),
+        BanListSort::Status => None,
+    })
+}
+
+fn all_ban_list_statuses() -> Vec<BanListStatus> {
+    collect_chain(BanListStatus::Active, |status| match status {
+        BanListStatus::Active => Some(BanListStatus::Unbanned),
+        BanListStatus::Unbanned => None,
+    })
+}
+
+fn all_event_list_sorts() -> Vec<EventListSort> {
+    collect_chain(EventListSort::Date, |sort| match sort {
+        EventListSort::Date => Some(EventListSort::Event),
+        EventListSort::Event => Some(EventListSort::User),
+        EventListSort::User => Some(EventListSort::Actor),
+        EventListSort::Actor => None,
     })
 }
 
@@ -1112,6 +1172,132 @@ async fn build_live_contract_fixtures() -> Value {
         audit: vec![sample_backup_audit.clone()],
     };
 
+    let sample_member_profile = MemberProfile {
+        user_id: "123456789012345678".to_owned(),
+        display_name: "Alice".to_owned(),
+        username: Some("alice".to_owned()),
+        global_name: Some("Alice".to_owned()),
+        nickname: Some("Mod Alice".to_owned()),
+        is_current: true,
+        is_banned: false,
+        ever_banned: true,
+        current_ban_reason: None,
+        joined_at_ms: Some(1_739_000_000_000),
+        departed_at_ms: None,
+        observed_at_ms: now_ms,
+        revision: 4,
+    };
+    let sample_directory_totals = DirectoryTotals {
+        current: 120,
+        banned: 3,
+        known: 125,
+        coverage: DirectoryCoverage::Uncertain,
+        reconciliation_reason: Some("bot restarted".to_owned()),
+        gap_at: Some(1_739_999_400_000),
+        status_reason: Some("awaiting scheduled reconciliation".to_owned()),
+        next_attempt_at: Some(1_740_000_600_000),
+    };
+    let sample_clean_directory_totals = DirectoryTotals {
+        current: 120,
+        banned: 3,
+        known: 125,
+        coverage: DirectoryCoverage::Complete,
+        reconciliation_reason: None,
+        gap_at: None,
+        status_reason: None,
+        next_attempt_at: None,
+    };
+    let sample_member_history_page = MemberHistoryPage {
+        entries: vec![MemberHistoryEntry {
+            kind: "ban".to_owned(),
+            occurred_at_ms: Some(1_739_900_000_000),
+            observed_at_ms: Some(1_739_900_001_000),
+            stay_id: Some("stay_01".to_owned()),
+            observation_id: Some("obs_01".to_owned()),
+            case_id: Some("case_01".to_owned()),
+            joined_at_ms: Some(1_739_000_000_000),
+            departed_at_ms: Some(1_739_900_000_000),
+            moderator_id: Some("9007199254740993".to_owned()),
+            reason: Some("Repeated spam".to_owned()),
+            outcome: Some("succeeded".to_owned()),
+            source_kind: Some("application".to_owned()),
+        }],
+        next_cursor: Some("cursor_hist_1".to_owned()),
+    };
+    let sample_member_sync_status = MemberSyncStatus {
+        coverage: DirectoryCoverage::Importing,
+        automatic_reconcile_at: None,
+        initial_completed_at: None,
+        reconciliation_needed: false,
+        reconciliation_reason: None,
+        gap_at: None,
+        gap_auto_clear: false,
+        audit_recovery_pending: false,
+        audit_recovery_status: None,
+        audit_recovery_reason: None,
+        audit_recovery_phase: None,
+        audit_recovery_processed: 0,
+        audit_recovery_next_attempt_at: None,
+        audit_recovery_last_progress_at: None,
+        run_id: Some("run_01".to_owned()),
+        run_kind: Some("initial".to_owned()),
+        phase: Some("members".to_owned()),
+        status: "running".to_owned(),
+        status_reason: None,
+        progress_revision: 5,
+        processed: 60,
+        member_processed: Some(60),
+        ban_processed: Some(0),
+        verify_processed: None,
+        audit_processed: Some(0),
+        local_history_complete: false,
+        inserted: 58,
+        updated: 2,
+        unchanged: 0,
+        total_estimate: Some(120),
+        total_is_estimated: false,
+        percent: Some(50.0),
+        started_at: Some(1_739_999_950_000),
+        last_progress_at: Some(1_740_000_005_000),
+        as_of: now_ms,
+        next_attempt_at: None,
+        phase_remaining_seconds: Some(30),
+        phase_finish_at: Some(1_740_000_040_000),
+        overall_remaining_seconds: Some(60),
+        overall_finish_at: Some(1_740_000_070_000),
+        estimate_reason: None,
+        last_success_at: None,
+        last_success_processed: None,
+        last_success_inserted: None,
+        last_success_updated: None,
+        last_success_unchanged: None,
+        unseen_candidate_count: 0,
+    };
+
+    let sample_ban_row = BanRow {
+        id: 42,
+        guild_id: 9_007_199_254_740_993,
+        user_id: 123_456_789_012_345_678,
+        user_name: Some("spammer".to_owned()),
+        user_display_name: Some("Spammer".to_owned()),
+        moderator_id: Some(234_567_890_123_456_789),
+        moderator_name: Some("Moderator".to_owned()),
+        reason: Some("Spam links".to_owned()),
+        created_at: "2026-02-20T00:00:00Z".to_owned(),
+        active: true,
+        edited_reason: Some("Phishing links in #general".to_owned()),
+        reason_edited_by: Some(345_678_901_234_567_890),
+        reason_edited_at: Some("2026-02-20T00:05:00Z".to_owned()),
+    };
+    let sample_ban_moderator = BanListModerator {
+        id: 234_567_890_123_456_789,
+        name: Some("Moderator".to_owned()),
+    };
+    let sample_ban_reason_edit = BanReasonEdit {
+        changed: true,
+        reason: "Phishing links in #general".to_owned(),
+    };
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -1199,6 +1385,26 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_backup_audit": sample_backup_audit,
             "sample_backup_preview": sample_backup_preview,
             "sample_backups_overview": sample_backups_overview,
+        },
+        "members": {
+            "now_ms": now_ms,
+            "status_filters": all_member_status_filters(),
+            "sorts": all_member_sorts(),
+            "sync_phases": all_member_sync_phases(),
+            "sync_states": MEMBER_SYNC_STATES,
+            "sample_profile": sample_member_profile,
+            "sample_directory_totals": sample_directory_totals,
+            "sample_clean_directory_totals": sample_clean_directory_totals,
+            "sample_history_page": sample_member_history_page,
+            "sample_sync_status": sample_member_sync_status,
+        },
+        "bans": {
+            "sorts": all_ban_list_sorts(),
+            "statuses": all_ban_list_statuses(),
+            "event_sorts": all_event_list_sorts(),
+            "sample_ban": sample_ban_row,
+            "sample_moderator": sample_ban_moderator,
+            "sample_reason_edit": sample_ban_reason_edit,
         },
     })
 }
@@ -1608,4 +1814,177 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .get("reason")
             .is_none()
     );
+
+    // Clean DirectoryTotals must omit absent gap/reconciliation fields (skip_serializing_if).
+    for field in [
+        "reconciliation_reason",
+        "gap_at",
+        "status_reason",
+        "next_attempt_at",
+    ] {
+        assert!(
+            actual["members"]["sample_clean_directory_totals"]
+                .get(field)
+                .is_none(),
+            "clean DirectoryTotals must omit {field}"
+        );
+    }
+
+    // Verify Members query & request deserializers across every filter, sort, and direction.
+    for status in expected["members"]["status_filters"]
+        .as_array()
+        .expect("member status_filters array")
+    {
+        let status_str = status.as_str().expect("member status string");
+        for sort in expected["members"]["sorts"]
+            .as_array()
+            .expect("member sorts array")
+        {
+            let sort_str = sort.as_str().expect("member sort string");
+            for dir in expected["list_controls"]["sort_directions"]
+                .as_array()
+                .expect("sort directions array")
+            {
+                let dir_str = dir.as_str().expect("sort dir string");
+                let uri: Uri = format!(
+                    "/api/guilds/1/members?status={status_str}&sort={sort_str}&dir={dir_str}&include_total=true&from=2026-01-01&to=2026-01-31&limit=25"
+                )
+                .parse()
+                .expect("valid members URI");
+                let Query(parsed): Query<MembersQuery> =
+                    Query::try_from_uri(&uri).expect("Query<MembersQuery> accepts contract params");
+                assert!(parsed.status.is_some());
+                assert_eq!(parsed.sort.as_deref(), Some(sort_str));
+                assert!(parsed.dir.is_some());
+                assert!(parsed.include_total);
+                assert_eq!(parsed.joined_from.as_deref(), Some("2026-01-01"));
+                assert_eq!(parsed.joined_to.as_deref(), Some("2026-01-31"));
+                assert_eq!(parsed.limit, Some(25));
+            }
+        }
+    }
+    let hist_uri: Uri = "/api/guilds/1/members/123456789012345678/history?after=cursor_1&limit=20"
+        .parse()
+        .expect("valid history URI");
+    let Query(hist_query): Query<HistoryQuery> =
+        Query::try_from_uri(&hist_uri).expect("Query<HistoryQuery>");
+    assert_eq!(hist_query.after.as_deref(), Some("cursor_1"));
+    assert_eq!(hist_query.limit, Some(20));
+
+    let names_body: MemberNamesBody = serde_json::from_value(json!({
+        "user_ids": ["123456789012345678", "9007199254740993"],
+    }))
+    .expect("MemberNamesBody");
+    assert_eq!(names_body.user_ids.len(), 2);
+
+    let sync_body: SyncActionBody = serde_json::from_value(json!({
+        "request_id": "req_sync_1",
+        "operation": "reconcile",
+    }))
+    .expect("SyncActionBody");
+    assert_eq!(sync_body.request_id, "req_sync_1");
+    assert_eq!(sync_body.operation, MemberSyncOperation::Reconcile);
+
+    // Roundtrip BanRow & BanReasonEdit and verify string snowflakes + query/body deserializers.
+    let parsed_ban: BanRow = serde_json::from_value(expected["bans"]["sample_ban"].clone())
+        .expect("BanRow deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_ban).expect("re-serialize BanRow"),
+        expected["bans"]["sample_ban"]
+    );
+    assert_eq!(
+        actual["bans"]["sample_ban"]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["bans"]["sample_ban"]["user_id"],
+        Value::String("123456789012345678".to_owned())
+    );
+    assert_eq!(
+        actual["bans"]["sample_moderator"]["id"],
+        Value::String("234567890123456789".to_owned())
+    );
+    let parsed_reason_edit: BanReasonEdit =
+        serde_json::from_value(expected["bans"]["sample_reason_edit"].clone())
+            .expect("BanReasonEdit deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_reason_edit).expect("re-serialize BanReasonEdit"),
+        expected["bans"]["sample_reason_edit"]
+    );
+
+    for sort in expected["bans"]["sorts"]
+        .as_array()
+        .expect("ban sorts array")
+    {
+        let sort_str = sort.as_str().expect("ban sort string");
+        for status in expected["bans"]["statuses"]
+            .as_array()
+            .expect("ban statuses array")
+        {
+            let status_str = status.as_str().expect("ban status string");
+            for dir in expected["list_controls"]["sort_directions"]
+                .as_array()
+                .expect("sort directions array")
+            {
+                let dir_str = dir.as_str().expect("sort dir string");
+                let uri: Uri = format!(
+                    "/api/guilds/1/bans?sort={sort_str}&status={status_str}&dir={dir_str}&skip_metadata=true&reason=spam&limit=50"
+                )
+                .parse()
+                .expect("valid bans URI");
+                let Query(parsed): Query<BansQuery> =
+                    Query::try_from_uri(&uri).expect("Query<BansQuery> accepts contract params");
+                assert!(parsed.list.sort.is_some());
+                assert!(parsed.list.outcome.is_some());
+                assert!(parsed.list.dir.is_some());
+                assert!(parsed.skip_metadata);
+                assert_eq!(parsed.reason.as_deref(), Some("spam"));
+                assert_eq!(parsed.limit, Some(50));
+            }
+        }
+    }
+    for sort in expected["bans"]["event_sorts"]
+        .as_array()
+        .expect("event sorts array")
+    {
+        let sort_str = sort.as_str().expect("event sort string");
+        for dir in expected["list_controls"]["sort_directions"]
+            .as_array()
+            .expect("sort directions array")
+        {
+            let dir_str = dir.as_str().expect("sort dir string");
+            let uri: Uri = format!(
+                "/api/guilds/1/events?sort={sort_str}&dir={dir_str}&event=member_ban&user=123456789012345678&limit=25"
+            )
+            .parse()
+            .expect("valid events URI");
+            let Query(parsed): Query<EventsQuery> =
+                Query::try_from_uri(&uri).expect("Query<EventsQuery> accepts contract params");
+            assert!(parsed.list.sort.is_some());
+            assert!(parsed.list.dir.is_some());
+            assert_eq!(parsed.event.as_deref(), Some("member_ban"));
+            assert_eq!(parsed.user, Some(123_456_789_012_345_678));
+            assert_eq!(parsed.limit, Some(25));
+        }
+    }
+
+    let ban_body: BanBody = serde_json::from_value(json!({
+        "request_id": "req_ban_1",
+        "user_id": "123456789012345678",
+        "reason": "Repeated spam",
+        "delete_message_days": 3,
+        "duration_minutes": 1440,
+    }))
+    .expect("BanBody");
+    assert_eq!(ban_body.request_id, "req_ban_1");
+    assert_eq!(ban_body.user_id, 123_456_789_012_345_678);
+    assert_eq!(ban_body.reason.as_deref(), Some("Repeated spam"));
+    assert_eq!(ban_body.delete_message_days, 3);
+    assert_eq!(ban_body.duration_minutes, Some(1440));
+
+    let ban_reason_body: BanReasonBody = serde_json::from_value(json!({
+        "reason": "Updated moderation reason",
+    }))
+    .expect("BanReasonBody");
+    assert_eq!(ban_reason_body.reason, "Updated moderation reason");
 }

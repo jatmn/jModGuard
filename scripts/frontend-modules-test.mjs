@@ -80,6 +80,16 @@ import {
 } from "../frontend/command-model.js";
 import { previewInline, previewMarkdown } from "../frontend/markdown-preview.js";
 import {
+  banReceiptText,
+  botActionOutcomeText,
+  formatMemberDirectoryBadge,
+  memberDuration,
+  memberGapCause,
+  memberInstant,
+  memberPageLabel,
+  memberTime,
+} from "../frontend/members-model.js";
+import {
   CHANNEL_REPLY_DEFAULT,
   MEDIA_RULE_PRESET,
   buildCustomRuleSaveBody,
@@ -668,4 +678,47 @@ test("administration-model classifies pending updates, active upgrade phases, an
   assert.equal(formatAge(1_800_000_000 - 172800, nowMs), "2 days ago");
   assert.equal(formatUptime(null, nowMs), "unknown");
   assert.equal(formatUptime(1_800_000_000 - 94418, nowMs), "1d 2h 13m 38s");
+});
+
+test("members-model formats coverage badges, gap causes, durations, paging, and ban receipts", () => {
+  assert.equal(memberGapCause("bot restarted", " at noon"), "The bot was offline or reconnected at noon (planned bot restart)");
+  assert.equal(memberGapCause("db timeout", ""), "The bot could not save a member or ban change (db timeout)");
+  assert.equal(memberGapCause(null, ""), "The bot recorded a coverage gap");
+
+  assert.equal(memberInstant(""), null);
+  assert.equal(memberInstant("not-a-date"), null);
+  assert.equal(memberInstant("1740000000000")?.getTime(), 1740000000000);
+  assert.equal(memberTime(null), "Unknown");
+
+  assert.equal(memberDuration(10_000), "under 1 min");
+  assert.equal(memberDuration(15 * 60_000), "15 min");
+  assert.equal(memberDuration(90 * 60_000), "1 h 30 min");
+  assert.equal(memberDuration(120 * 60_000), "2 h");
+
+  assert.equal(memberPageLabel(1, 0, 0, 0), "No results");
+  assert.equal(memberPageLabel(2, 50, 0, null), "Page 2 · no results");
+  assert.equal(memberPageLabel(2, 50, 25, 100), "Page 2 · 51–75 of 100");
+
+  const notStarted = formatMemberDirectoryBadge({ coverage: "not_started" }, "123", { canOpenImport: true });
+  assert.deepEqual(notStarted, {
+    label: "not imported",
+    tone: "warn",
+    title: "Open Members to check initial import availability.",
+    importLink: "?list=members&guild=123",
+  });
+  const stalled = formatMemberDirectoryBadge({ coverage: "stalled" }, "123", { canOpenImport: true });
+  assert.ok(stalled);
+  assert.equal(stalled.importLink, null);
+  assert.match(stalled.title, /Next attempt: not scheduled/);
+  assert.equal(formatMemberDirectoryBadge({ coverage: "complete" }, "123"), null);
+
+  assert.equal(botActionOutcomeText({ outcome: "cannot_ban_owner" }), "Refused: the server owner can't be banned.");
+  assert.equal(botActionOutcomeText({ outcome: "custom_code" }), "custom_code");
+  assert.equal(botActionOutcomeText({ outcome: null }), null);
+  assert.equal(banReceiptText({ state: "pending", outcome: null }), "Queued. Waiting for the bot to pick it up…");
+  assert.equal(banReceiptText({ state: "running", outcome: null }), "The bot is banning this user…");
+  assert.equal(banReceiptText({ state: "succeeded", outcome: null }), "Banned in Discord.");
+  assert.equal(banReceiptText({ state: "uncertain", outcome: null }), "The result is unknown. Check Discord.");
+  assert.equal(banReceiptText({ state: "failed", outcome: "unknown_user" }), "Refused: Discord has no user with this ID.");
+  assert.equal(banReceiptText({ state: "expired", outcome: null }), "Ban expired.");
 });

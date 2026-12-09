@@ -129,6 +129,18 @@ import {
 } from "./command-model.js";
 import { previewMarkdown } from "./markdown-preview.js";
 import {
+  MEMBER_SYNC_STATUS_LABELS,
+  banReceiptText,
+  botActionOutcomeText,
+  formatMemberDirectoryBadge,
+  memberDuration,
+  memberGapCause,
+  memberGapWhen,
+  memberInstant,
+  memberPageLabel,
+  memberTime,
+} from "./members-model.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -2048,36 +2060,10 @@ function DatabaseUsage() {
 // current directory coverage stays with the mounted owner page.
 // Pure row projection, share math, and rankings live in ./platform-model.js.
 
-const MEMBER_DIRECTORY_COVERAGE = {
-  not_started: { label: "not imported", tone: "warn", title: "Open Members to check initial import availability." },
-  importing: { label: "importing", tone: "warn", title: "The initial member import has yet to finish." },
-  stalled: { label: "stalled", tone: "warn", title: "The initial member import has stopped progressing." },
-  reconciling: { label: "reconciling", tone: "warn", title: "The bot is scheduled to recover member coverage." },
-  uncertain: { label: "unverified", tone: "warn", title: "The member list may be out of date. Open Members for recovery options." },
-  unavailable: { label: "unavailable", tone: "warn", title: "This server's member directory could not be read." },
-};
-
 function memberDirectoryBadge(directory, guildId, importingLabel = "importing") {
-  const coverage = directory?.coverage;
-  if (!Object.hasOwn(MEMBER_DIRECTORY_COVERAGE, coverage)) return null;
-  const badge = MEMBER_DIRECTORY_COVERAGE[coverage];
-  const details = [badge.title];
-  if (directory.reconciliation_reason || directory.gap_at) {
-    details.push(memberGapCause(directory.reconciliation_reason, memberGapWhen(directory.gap_at)) + ".");
-  }
-  if (directory.status_reason) details.push(directory.status_reason);
-  if (directory.next_attempt_at) details.push(`Next attempt: ${memberTime(directory.next_attempt_at)}`);
-  else if (coverage === "stalled") details.push("Next attempt: not scheduled");
-  const canOpenImport = coverage === "not_started" && !isPreview() &&
+  const canOpenImport = !isPreview() &&
     state.guilds.some((guild) => guild.id === guildId && guildAccessRank[guild.access] >= guildAccessRank.dashboard);
-  return {
-    ...badge,
-    label: coverage === "importing" ? importingLabel : badge.label,
-    title: details.join(" "),
-    importLink: canOpenImport
-      ? `?list=members&guild=${encodeURIComponent(guildId)}`
-      : null,
-  };
+  return formatMemberDirectoryBadge(directory, guildId, { importingLabel, canOpenImport });
 }
 
 function memberImportLink(badge) {
@@ -9337,69 +9323,6 @@ function actionCancelNeedsConfirm(job) {
   return actionIsLogChannel(job) && (job.state === "running" || job.state === "uncertain");
 }
 
-// Gap reasons are stored by the bot. Connection reasons get a label; anything
-// else is a member or ban change the bot could not save.
-const MEMBER_CONNECTION_GAPS = {
-  "bot restarted": "planned bot restart",
-  "bot stopped unexpectedly": "the bot stopped unexpectedly",
-  "gateway continuity interrupted": "Discord connection was interrupted",
-  "guild gateway unavailable": "Discord reported the server as unavailable",
-};
-
-function memberGapCause(reason, when) {
-  const label = Object.hasOwn(MEMBER_CONNECTION_GAPS, reason || "") ? MEMBER_CONNECTION_GAPS[reason] : null;
-  return label
-    ? `The bot was offline or reconnected${when} (${label})`
-    : reason
-      ? `The bot could not save a member or ban change${when} (${reason})`
-      : `The bot recorded a coverage gap${when}`;
-}
-
-function memberGapWhen(gapAt) {
-  return gapAt ? ` at ${memberTime(gapAt)}` : "";
-}
-
-function memberInstant(value) {
-  if (value === null || value === undefined || value === "") return null;
-  const date = new Date(typeof value === "string" && !/^\d+$/.test(value) ? value : Number(value));
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
-// One zone label across the Members view: "PT" rather than PDT beside PST.
-function memberTime(value) {
-  const date = memberInstant(value);
-  if (!date) return "Unknown";
-  const options = { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
-  try {
-    return date.toLocaleString(undefined, { ...options, timeZoneName: "shortGeneric" });
-  } catch {
-    return date.toLocaleString(undefined, options);
-  }
-}
-
-function memberDuration(ms) {
-  const minutes = Math.round(ms / 60000);
-  if (minutes < 1) return "under 1 min";
-  if (minutes < 60) return `${minutes} min`;
-  const rest = minutes % 60;
-  return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ""}`;
-}
-
-function memberPageLabel(number, offset, rows, total) {
-  if (!rows) return number === 1 ? "No results" : `Page ${number} · no results`;
-  const end = (offset + rows).toLocaleString();
-  return `Page ${number} · ${(offset + 1).toLocaleString()}–${end}${Number.isInteger(total) ? ` of ${total.toLocaleString()}` : ""}`;
-}
-
-const memberSyncStatusLabels = {
-  queued: "Queued",
-  running: "Running",
-  waiting: "Waiting",
-  paused: "Paused",
-  needs_attention: "Needs attention",
-  complete: "Complete",
-};
-
 function MemberImportStatus({ store }) {
   const { coverage, summary, notes, details, error } = useStore(store);
   return h(
@@ -9564,7 +9487,7 @@ function tabMembers() {
           ? phases.indexOf("local_history")
           : phases.indexOf(String(sync.phase || ""));
       const stalled = sync.coverage === "stalled";
-      const statusLabel = stalled ? "Stalled" : memberSyncStatusLabels[sync.status || "needs_attention"] || String(sync.status);
+      const statusLabel = stalled ? "Stalled" : MEMBER_SYNC_STATUS_LABELS[sync.status || "needs_attention"] || String(sync.status);
       const statusTone = stalled ? "badge-warning" :
         { complete: "badge-success", needs_attention: "badge-error", paused: "badge-warning", waiting: "badge-warning" }[
           sync.status
@@ -13216,40 +13139,6 @@ function BanReasonCell({ record, names, guildId, editor: reasonEditor, onEdit, o
         })
       : null,
   );
-}
-
-// Readable bot-action results for ban and unban receipts, here and in Bot actions.
-const BAN_ACTION_OUTCOMES = {
-  banned: "Banned in Discord.",
-  unbanned: "Unbanned in Discord.",
-  already_unbanned: "Already unbanned in Discord.",
-  cannot_ban_owner: "Refused: the server owner can't be banned.",
-  cannot_ban_bot: "Refused: jModGuard can't ban itself.",
-  bot_missing_ban_permission: "Refused: jModGuard needs the Ban Members permission.",
-  bot_missing_permissions: "Discord refused: jModGuard lacks Ban Members or its role is too low.",
-  target_role_not_below_bot: "Refused: this member's highest role is not below jModGuard's.",
-  target_role_not_below_moderator: "Refused: this member's highest role is not below yours.",
-  unknown_user: "Refused: Discord has no user with this ID.",
-  ban_in_progress: "Refused: another ban or unban for this user was in progress. Try again.",
-  permission_revoked: "Refused: you no longer have permission for this action.",
-  permission_check_unavailable: "Discord couldn't confirm your permissions. Try again.",
-  ban_check_unavailable: "Discord couldn't be checked before the ban. Try again.",
-  discord_rejected: "Discord rejected the request.",
-  discord_outcome_unknown: "Discord's answer was lost. Check Discord before trying again.",
-  request_timed_out: "Discord didn't answer in time. Check Discord before trying again.",
-  expired_before_execution: "The bot didn't pick this up in time. It may be offline.",
-};
-
-function botActionOutcomeText(job) {
-  return (job.outcome && BAN_ACTION_OUTCOMES[job.outcome]) || job.outcome || null;
-}
-
-function banReceiptText(job) {
-  if (job.state === "succeeded") return botActionOutcomeText(job) || "Banned in Discord.";
-  if (job.state === "pending" || job.state === "claimed") return "Queued. Waiting for the bot to pick it up…";
-  if (job.state === "running") return "The bot is banning this user…";
-  if (job.state === "uncertain") return botActionOutcomeText(job) || "The result is unknown. Check Discord.";
-  return botActionOutcomeText(job) || `Ban ${job.state}.`;
 }
 
 // The dialog follows its own receipt for a bounded time, like a log-channel save.
