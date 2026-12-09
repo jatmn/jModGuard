@@ -370,11 +370,7 @@ classify() {
         api) add fmt; add dylint; add_api; add boundaries; add_integration ;;
         bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
         runtime) add fmt; add dylint; add_runtime; add boundaries; runtime_consumers ;;
-<<<<<<< HEAD
-        updater) add fmt; add dylint; add_updater; add boundaries; updater_consumers ;;
-=======
         updater) add fmt; add dylint; add_updater; updater_consumers ;;
->>>>>>> origin/main
         integration-tests) add fmt; add dylint; add_integration; add boundaries ;;
         *) all_groups "unclassified path: $path" ;;
       esac
