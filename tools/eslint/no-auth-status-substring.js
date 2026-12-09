@@ -338,7 +338,7 @@ export default {
             const writes = writesOf(variable);
             return writes.filter((write) => {
                 if (write.node.range[1] > id.range[0]) return false;
-                if (write.source && contains(write.source, id)) return false;
+                if (write.source && contains(write.source, id) && !inFunctionWithin(write.source, id)) return false;
                 for (const anc of sourceCode.getAncestors(write.node)) {
                     if (isFunction(anc) && !contains(anc, id) && isDeferredCallback(anc)) return false;
                 }
@@ -382,6 +382,12 @@ export default {
                 }
             }
             return false;
+        }
+
+        // True when `id` sits in a function defined inside `outer`; that
+        // function can run after the write that `outer` feeds.
+        function inFunctionWithin(outer, id) {
+            return sourceCode.getAncestors(id).some((anc) => isFunction(anc) && contains(outer, anc));
         }
 
         function kindAt(id) {

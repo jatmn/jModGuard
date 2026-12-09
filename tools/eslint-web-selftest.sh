@@ -415,15 +415,20 @@ branch_message_out="$(printf '%s\n' \
     '  const [detail = err.message] = args;' \
     '  return detail.includes(401);' \
     '}' \
-    'void isUnauthenticated; void caughtMessage; void objectDefault; void arrayDefault;' \
+    'function laterCallback(err) {' \
+    '  const { message, check } = { message: err.message, check: () => message.includes(401) };' \
+    '  void message;' \
+    '  return check();' \
+    '}' \
+    'void isUnauthenticated; void caughtMessage; void objectDefault; void arrayDefault; void laterCallback;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-message.js 2>&1)" || branch_message_status=$?
 branch_message_hits="$(printf '%s\n' "$branch_message_out" | grep -c 'no-auth-status-substring' || true)"
-if [ "$branch_message_status" -ne 1 ] || [ "$branch_message_hits" -ne 4 ]; then
-    echo "FAIL: ESLint reported ${branch_message_hits} message searches after an if-branch assignment, a destructured catch, or a destructured default, expected 4 (exit ${branch_message_status})" >&2
+if [ "$branch_message_status" -ne 1 ] || [ "$branch_message_hits" -ne 5 ]; then
+    echo "FAIL: ESLint reported ${branch_message_hits} message searches after an if-branch assignment, a destructured catch, a destructured default, or a callback defined in a destructuring source, expected 5 (exit ${branch_message_status})" >&2
     printf '%s\n' "$branch_message_out" >&2
     exit 1
 fi
-echo "PASS: ESLint rejects a message search after an if-branch assignment, a destructured catch, or a destructured default"
+echo "PASS: ESLint rejects a message search after an if-branch assignment, a destructured catch, a destructured default, or in a callback defined in the destructuring source"
 
 branch_needle_status=0
 branch_needle_out="$(printf '%s\n' \
