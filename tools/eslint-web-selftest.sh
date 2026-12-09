@@ -407,15 +407,23 @@ branch_message_out="$(printf '%s\n' \
     '  try { run(); } catch ({ message }) { return message.includes(401); }' \
     '  return false;' \
     '}' \
-    'void isUnauthenticated; void caughtMessage;' \
+    'function objectDefault(err) {' \
+    '  const { detail = err.message } = err;' \
+    '  return detail.includes(401);' \
+    '}' \
+    'function arrayDefault(err, args) {' \
+    '  const [detail = err.message] = args;' \
+    '  return detail.includes(401);' \
+    '}' \
+    'void isUnauthenticated; void caughtMessage; void objectDefault; void arrayDefault;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-message.js 2>&1)" || branch_message_status=$?
 branch_message_hits="$(printf '%s\n' "$branch_message_out" | grep -c 'no-auth-status-substring' || true)"
-if [ "$branch_message_status" -ne 1 ] || [ "$branch_message_hits" -ne 2 ]; then
-    echo "FAIL: ESLint reported ${branch_message_hits} message searches after an if-branch assignment or a destructured catch, expected 2 (exit ${branch_message_status})" >&2
+if [ "$branch_message_status" -ne 1 ] || [ "$branch_message_hits" -ne 4 ]; then
+    echo "FAIL: ESLint reported ${branch_message_hits} message searches after an if-branch assignment, a destructured catch, or a destructured default, expected 4 (exit ${branch_message_status})" >&2
     printf '%s\n' "$branch_message_out" >&2
     exit 1
 fi
-echo "PASS: ESLint rejects a message search after an if-branch assignment or a destructured catch"
+echo "PASS: ESLint rejects a message search after an if-branch assignment, a destructured catch, or a destructured default"
 
 branch_needle_status=0
 branch_needle_out="$(printf '%s\n' \
@@ -433,15 +441,24 @@ branch_needle_out="$(printf '%s\n' \
     'function blockLocal(err) {' \
     '  { const shadowed = 401; return err.message.includes(shadowed); }' \
     '}' \
-    'void eitherArm; void oneArm; void shadowed; void blockLocal;' \
+    'function readInCatch(err, parse) {' \
+    '  let needle = 404;' \
+    '  try { needle = 401; return parse(err); } catch { return err.message.includes(needle); }' \
+    '}' \
+    'function breakBeforeReturn(err, items) {' \
+    '  let needle = 404;' \
+    '  for (const item of items) { needle = 401; if (item) break; return false; }' \
+    '  return err.message.includes(needle);' \
+    '}' \
+    'void eitherArm; void oneArm; void shadowed; void blockLocal; void readInCatch; void breakBeforeReturn;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-needle.js 2>&1)" || branch_needle_status=$?
 branch_needle_hits="$(printf '%s\n' "$branch_needle_out" | grep -c 'no-auth-status-substring' || true)"
-if [ "$branch_needle_status" -ne 1 ] || [ "$branch_needle_hits" -ne 3 ]; then
-    echo "FAIL: ESLint reported ${branch_needle_hits} 401 needles after branches or in a shadowing block, expected 3 (exit ${branch_needle_status})" >&2
+if [ "$branch_needle_status" -ne 1 ] || [ "$branch_needle_hits" -ne 5 ]; then
+    echo "FAIL: ESLint reported ${branch_needle_hits} 401 needles after branches, in a shadowing block, in a catch, or after a break, expected 5 (exit ${branch_needle_status})" >&2
     printf '%s\n' "$branch_needle_out" >&2
     exit 1
 fi
-echo "PASS: ESLint rejects a 401 needle that reaches a search from either branch or a shadowing block"
+echo "PASS: ESLint rejects a 401 needle that reaches a search from either branch, a shadowing block, a catch, or a break"
 
 if ! printf '%s\n' \
     'function bothArms(err, useA) {' \
@@ -454,12 +471,18 @@ if ! printf '%s\n' \
     'function blockLocal(err) {' \
     '  { const shadowed = 404; return err.message.includes(shadowed); }' \
     '}' \
-    'void bothArms; void shadowed; void blockLocal;' \
+    'function earlyReturn(err, structured) {' \
+    '  let needle = 404;' \
+    '  let values = [200, 401];' \
+    '  if (structured) { needle = 401; values = err.message; return err.status === needle || values === ""; }' \
+    '  return err.message.includes(needle) || values.includes(401);' \
+    '}' \
+    'void bothArms; void shadowed; void blockLocal; void earlyReturn;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-overwrite.js
 then
-    echo "FAIL: ESLint rejected a search whose 401 needle is overwritten on both arms or shadowed by 404" >&2
+    echo "FAIL: ESLint rejected a search whose 401 value is overwritten on both arms, shadowed by 404, or set only on a branch that returns first" >&2
     exit 1
 fi
-echo "PASS: ESLint accepts a needle overwritten on both arms or shadowed by a block-local 404"
+echo "PASS: ESLint accepts a search whose 401 value is overwritten on both arms, shadowed, or set only on a branch that returns first"
 
 echo "ESLint web self-test: PASS"

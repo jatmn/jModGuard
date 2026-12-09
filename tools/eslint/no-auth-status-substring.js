@@ -209,6 +209,28 @@ function definitelyWrites(stmt, writes) {
     return false;
 }
 
+// True when every path through `stmt` leaves the function by return or throw.
+function definitelyExits(stmt) {
+    if (stmt.type === "ReturnStatement" || stmt.type === "ThrowStatement") return true;
+    if (stmt.type === "IfStatement") {
+        return Boolean(stmt.alternate) && definitelyExits(stmt.consequent) && definitelyExits(stmt.alternate);
+    }
+    if (stmt.type === "BlockStatement") return stmt.body.some(definitelyExits);
+    return false;
+}
+
+// True when `node` holds a break or continue outside nested functions.
+function containsJump(node) {
+    if (!node || typeof node.type !== "string" || isFunction(node)) return false;
+    if (node.type === "BreakStatement" || node.type === "ContinueStatement") return true;
+    for (const key of Object.keys(node)) {
+        if (key === "parent") continue;
+        const value = node[key];
+        if (Array.isArray(value) ? value.some(containsJump) : containsJump(value)) return true;
+    }
+    return false;
+}
+
 function statementList(node) {
     if (node.type === "Program" || node.type === "BlockStatement" || node.type === "StaticBlock") return node.body;
     if (node.type === "SwitchCase") return node.consequent;
@@ -225,11 +247,14 @@ function describeWrite(id) {
     let child = id;
     let patternKind;
     let fallback;
+    let element;
     for (let parent = id.parent; parent; child = parent, parent = parent.parent) {
         if (parent.type === "Property" && parent.parent?.type === "ObjectPattern" && parent.value === child) {
             patternKind ??= propertyKey(parent) === "message" ? YES : NO;
+            element ??= parent;
         } else if (parent.type === "ArrayPattern" || parent.type === "RestElement") {
             patternKind ??= NO;
+            element ??= parent.type === "RestElement" ? parent : child;
         } else if (parent.type === "AssignmentPattern" && parent.left === child) {
             fallback ??= parent.right;
         } else if (parent.type !== "ObjectPattern") {
@@ -238,16 +263,20 @@ function describeWrite(id) {
     }
     const root = child;
     const container = root.parent;
-    const write = { node: root, patternKind, value: fallback };
+    // A destructured binding takes a property of the right-hand side, so only
+    // its default (if any) is a value the rule can see.
+    // Its node is the pattern element, so an earlier element is visible to a later default.
+    const plain = root === id;
+    const write = { node: element ?? root, patternKind, value: fallback };
     if (container?.type === "VariableDeclarator" && container.id === root) {
-        write.node = container;
+        if (plain) write.node = container;
         const loop = container.parent.parent;
         const loopHead = (loop?.type === "ForInStatement" || loop?.type === "ForOfStatement") && loop.left === container.parent;
-        if (!loopHead) write.value = container.init ?? fallback;
+        if (plain && !loopHead) write.value = container.init;
     } else if (container?.type === "AssignmentExpression" && container.left === root) {
-        write.node = container;
-        if (container.operator === "=") write.value = container.right;
-        else write.compound = container;
+        if (plain) write.node = container;
+        if (container.operator !== "=") write.compound = container;
+        else if (plain) write.value = container.right;
     } else if (container?.type === "UpdateExpression") {
         write.node = container;
         write.compound = container;
@@ -292,9 +321,10 @@ export default {
             return writes;
         }
 
-        // Writes whose value can be the one read at `at`: earlier in source,
-        // not inside a deferred callback that `at` is outside of, and not
-        // overwritten on every path between the write and the read.
+        // Writes whose value can be the one read at `id`: earlier in source,
+        // not inside a deferred callback that `id` is outside of, not always
+        // followed by a return or throw before control can reach `id`, and
+        // not overwritten on every path between the write and the read.
         function reachingWrites(id) {
             const variable = resolve(id);
             if (!variable) return [];
@@ -304,6 +334,7 @@ export default {
                 for (const anc of sourceCode.getAncestors(write.node)) {
                     if (isFunction(anc) && !contains(anc, id) && isDeferredCallback(anc)) return false;
                 }
+                if (exitsBefore(write.node, id)) return false;
                 const later = writes.filter(
                     (other) => other.node.range[0] >= write.node.range[1] && other.node.range[1] <= id.range[0],
                 );
@@ -318,6 +349,31 @@ export default {
                 }
                 return true;
             });
+        }
+
+        // True when control always leaves the write's function by return or
+        // throw after `node` and before reaching `id`. A try or catch around
+        // the write, or a break or continue first, keeps the write.
+        function exitsBefore(node, id) {
+            const ownFunction = sourceCode.getAncestors(node).findLast(isFunction);
+            if (ownFunction && !contains(ownFunction, id)) return false;
+            const path = [];
+            for (let child = node; ; child = child.parent) {
+                const parent = child.parent;
+                if (parent.type === "TryStatement" && child !== parent.finalizer) return false;
+                if (contains(parent, id)) break;
+                path.push(child);
+            }
+            for (const child of path) {
+                const list = statementList(child.parent);
+                const at = list ? list.indexOf(child) : -1;
+                if (at < 0) continue;
+                for (const stmt of list.slice(at + 1)) {
+                    if (containsJump(stmt)) return false;
+                    if (definitelyExits(stmt)) return true;
+                }
+            }
+            return false;
         }
 
         function kindAt(id) {
@@ -349,7 +405,7 @@ export default {
             if (node?.type === "LogicalExpression") return [...needlesOf(node.left), ...needlesOf(node.right)];
             if (node?.type !== "Identifier") return [];
             return reachingWrites(node).flatMap((write) => {
-                if (write.compound || write.patternKind !== undefined || !write.value) return [];
+                if (write.compound || !write.value) return [];
                 if (!writeNeedles.has(write)) writeNeedles.set(write, needlesOf(write.value));
                 return writeNeedles.get(write);
             });
