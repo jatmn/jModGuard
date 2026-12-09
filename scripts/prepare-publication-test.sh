@@ -70,7 +70,7 @@ mv "$ARTIFACT_PLAN.saved" "$ARTIFACT_PLAN"
 
 # Release Please can select a commit newer or older than the triggering event.
 # A retry must restore that release even with empty action outputs and a moved tag.
-export GITHUB_EVENT_NAME=push JMODGUARD_PUBLISH_SOURCE= JMODGUARD_RELEASE_TAG=v1.2.3
+export GITHUB_EVENT_NAME=push JMODGUARD_PUBLISH_SOURCE='' JMODGUARD_RELEASE_TAG=v1.2.3
 for sources in "$base:$later" "$later:$base" "$base:$base"; do
   export GITHUB_SHA="${sources%%:*}" JMODGUARD_RELEASE_SHA="${sources#*:}"
   git checkout -q --detach "$GITHUB_SHA"

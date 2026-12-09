@@ -68,8 +68,14 @@ if [[ "${NEED_NEXTEST:-false}" == true ]]; then
   "$RUNNER_TEMP/jmodguard/bin/cargo-nextest" --version
   echo "$RUNNER_TEMP/jmodguard/bin" >>"$GITHUB_PATH"
 fi
-if [[ "${NEED_Z3:-false}" == true ]] && ! command -v z3 >/dev/null 2>&1; then
-  sudo apt-get update -qq
-  sudo apt-get install -y --no-install-recommends z3
+if [[ "${NEED_Z3:-false}" == true ]]; then
+  missing_pkgs=()
+  command -v z3 >/dev/null 2>&1 || missing_pkgs+=(z3)
+  command -v shellcheck >/dev/null 2>&1 || missing_pkgs+=(shellcheck)
+  if (( ${#missing_pkgs[@]} > 0 )); then
+    sudo apt-get update -qq
+    sudo apt-get install -y --no-install-recommends "${missing_pkgs[@]}"
+  fi
   z3 --version
+  shellcheck --version
 fi

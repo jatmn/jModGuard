@@ -187,7 +187,8 @@ git init -q --initial-branch=main "$scratch/repo"
   echo notes >docs/new.md
   git add .
   git commit -qm docs
-  export JMODGUARD_DIFF_BASE="$base" JMODGUARD_DIFF_HEAD="$(git rev-parse HEAD)"
+  docs_head="$(git rev-parse HEAD)"
+  export JMODGUARD_DIFF_BASE="$base" JMODGUARD_DIFF_HEAD="$docs_head"
   for event in pull_request push; do
     GITHUB_EVENT_NAME="$event" GITHUB_REF_TYPE=branch bash "$selector" plan >"$scratch/$event"
   done

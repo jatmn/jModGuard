@@ -17,7 +17,7 @@ run_docker() {
     local deadline="$2"
     shift 2
     timeout --kill-after=5s "$deadline" docker "$@"
-  elif [[ "$1 ${2:-}" == 'buildx build' && "${@: -2:1}" == --metadata-file ]]; then
+  elif [[ "$1 ${2:-}" == 'buildx build' && "${*: -2:1}" == --metadata-file ]]; then
     retry_staging_push "$@"
   else
     docker "$@" || publish_fail "docker failed: $*"
@@ -26,7 +26,7 @@ run_docker() {
 run_cosign() { cosign "$@" || publish_fail "cosign failed: $*"; }
 
 retry_staging_push() {
-  local metadata_file="${@: -1}" attempt delay arg skip_next=0
+  local metadata_file="${*: -1}" attempt delay arg skip_next=0
   local -a build_only=()
   # Build without pushing or exporting remote cache first and never retry that
   # step, so a failed build fails once whatever its message says.
@@ -382,7 +382,7 @@ build_args() {
     --platform linux/amd64 --provenance=false --sbom=false
     --push --progress plain
     "${cache_args[@]}"
-    --secret id=github_token,env=GITHUB_TOKEN
+    --secret "id=github_token,env=GITHUB_TOKEN"
     --label "org.opencontainers.image.source=${REPOSITORY}"
     --label "org.opencontainers.image.revision=${sha}"
     --label "org.opencontainers.image.version=${label:-$sha}"

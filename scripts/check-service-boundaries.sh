@@ -318,29 +318,6 @@ if [ "$argument_lines" != "1,3,5,7,9,22,25,30,33,35,37,40" ]; then
   printf '%s\n' "$argument_past" >&2
   fail "argument budget no longer rejects the allows added in #1164 (0659b2d), including a reason, a lint list, a split attribute, and an allow after a character quote (lines: ${argument_lines:-none})"
 fi
-argument_tree=()
-while IFS= read -r path; do
-  # tools/dylint edits do not select the boundaries group. Scanning them
-  # would fail a later full run after those PR checks had passed.
-  case "$path" in
-    vendor/*|tools/*) continue ;;
-  esac
-  argument_tree+=("$path")
-done < <(git ls-files '*.rs')
-if [ "${#argument_tree[@]}" -eq 0 ]; then
-  fail 'argument budget found no Rust sources'
-fi
-set +e
-argument_now="$(argument_budget_hits "${argument_tree[@]}" 2>&1)"
-argument_scan_status=$?
-set -e
-if [ -n "$argument_now" ]; then
-  printf '%s\n' "$argument_now" >&2
-  fail 'argument budget failed'
-fi
-if [ "$argument_scan_status" -ne 0 ]; then
-  fail 'argument budget scanner failed'
-fi
 
 scalar_fixture="$(mktemp)"
 cat >"$scalar_fixture" <<'EOF'

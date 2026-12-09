@@ -233,7 +233,7 @@ git -C "$frontend_root" -c user.name=Fixture -c user.email=fixture@example.inval
 fixture_base="$(git -C "$frontend_root" rev-parse HEAD)"
 cp "$root/scripts/check-test-flakes.mjs" "$frontend_root/scripts/"
 : >"$frontend_root/tools/test-flake-allowlist.tsv"
-for gate in select-checks-test.sh check-pinned-facts.sh check-smt-models.sh public-install-acceptance-test.sh dependabot-config-test.sh; do
+for gate in select-checks-test.sh check-pinned-facts.sh check-smt-models.sh check-shellcheck.sh public-install-acceptance-test.sh dependabot-config-test.sh; do
   printf 'exit 0\n' >"$frontend_root/scripts/$gate"
 done
 printf '{"type":"module"}\n' >"$frontend_root/tools/eslint/package.json"
