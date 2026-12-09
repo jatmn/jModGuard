@@ -491,7 +491,18 @@ if ! printf '%s\n' \
     '  ({ statuses = err.message } = { statuses: statuses.includes(401) ? [401] : [] });' \
     '  return statuses;' \
     '}' \
+    'function lookupInSourceCall(err) {' \
+    '  let message = [401];' \
+    '  ({ message } = (() => message.includes(401) ? err : {})());' \
+    '  return message;' \
+    '}' \
+    'function lookupInSourceCallback(err, list) {' \
+    '  let message = [401];' \
+    '  ({ message } = { message: list.some(() => message.includes(401)) ? err.message : "" });' \
+    '  return message;' \
+    '}' \
     'void bothArms; void shadowed; void blockLocal; void earlyReturn; void enclosingDefault; void lookupInSource;' \
+    'void lookupInSourceCall; void lookupInSourceCallback;' \
     | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/eslint-auth-401-branch-overwrite.js
 then
     echo "FAIL: ESLint rejected (or crashed on) a search whose 401 value is overwritten, shadowed, set only on a returning branch, or read in a destructuring source" >&2

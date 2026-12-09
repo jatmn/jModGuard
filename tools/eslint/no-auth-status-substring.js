@@ -384,10 +384,19 @@ export default {
             return false;
         }
 
-        // True when `id` sits in a function defined inside `outer`; that
-        // function can run after the write that `outer` feeds.
+        // True when `id` sits in a function defined inside `outer` that can
+        // run after the write `outer` feeds: one stored for later rather than
+        // called or passed to a synchronous call right there.
         function inFunctionWithin(outer, id) {
-            return sourceCode.getAncestors(id).some((anc) => isFunction(anc) && contains(outer, anc));
+            return sourceCode.getAncestors(id).some((anc) => {
+                if (!isFunction(anc) || !contains(outer, anc)) return false;
+                const call = anc.parent;
+                const runsNow =
+                    (call?.type === "CallExpression" || call?.type === "NewExpression") &&
+                    (call.callee === anc || call.arguments.includes(anc)) &&
+                    !isDeferredCallback(anc);
+                return !runsNow;
+            });
         }
 
         function kindAt(id) {
