@@ -870,7 +870,10 @@ pub async fn claim_active_bot(
             let mut expires = now_ms.saturating_add(ACTIVE_BOT_LEASE_TTL_MS);
             if renewal {
                 // The unarmed renewal fallback must also preserve a later expiry.
-                let (_, previous) = current.as_deref().unwrap().rsplit_once(' ').unwrap();
+                let (_, previous) = current
+                    .as_deref()
+                    .and_then(|value| value.rsplit_once(' '))
+                    .context("active bot lease renewal missing expiry")?;
                 expires = expires.max(previous.parse::<i64>()?);
             }
             let previous_stop = if renewal {

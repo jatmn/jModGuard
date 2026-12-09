@@ -240,8 +240,8 @@ fn literal_badword_pattern_raw(word: &str) -> Result<String, String> {
     static WORD_CHARACTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\w").expect("constant word-character regex")
     });
-    let boundary = |c: char| {
-        if WORD_CHARACTER.is_match(&c.to_string()) {
+    let boundary = |c: Option<char>| {
+        if c.is_some_and(|c| WORD_CHARACTER.is_match(&c.to_string())) {
             r"\b"
         } else {
             ""
@@ -250,9 +250,9 @@ fn literal_badword_pattern_raw(word: &str) -> Result<String, String> {
     let bounded = |text: &str, body: String| {
         format!(
             "{}{}{}",
-            boundary(text.chars().next().unwrap()),
+            boundary(text.chars().next()),
             body,
-            boundary(text.chars().last().unwrap())
+            boundary(text.chars().last())
         )
     };
     let raw = bounded(&word, format!("(?P<jmg_word>{})", regex::escape(&word)));

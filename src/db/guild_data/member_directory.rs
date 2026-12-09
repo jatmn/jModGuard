@@ -1896,9 +1896,9 @@ fn status(
                     SyncState::Queued | SyncState::Running
                 ) && recent_progress
                     && let Some(pages) = pages_remaining
+                    && let Some(anchor_progress) = anchor_progress
                 {
                     let anchor = anchor_progress
-                        .unwrap()
                         .max(next.unwrap_or(0))
                         .max(request_after.unwrap_or(0));
                     let finish = anchor.saturating_add(pages.saturating_mul(cycle_ms));
@@ -4287,7 +4287,7 @@ impl GuildDataStore {
             let rows=stmt.query_map(params![scope.guild_id(),scope.enrollment.id.as_str(),user_id,after_time,after_kind,after_id,limit as i64+1],|r|{ let kind:String=r.get(0)?; let id:String=r.get(3)?;let source_kind:Option<String>=r.get(9)?;let is_stay=kind=="join"||kind=="departure";let is_state=kind.ends_with("_state_observation");let is_unresolved=source_kind.as_deref()==Some("discord_audit_unresolved"); Ok(MemberHistoryEntry{case_id:if is_stay||is_state||is_unresolved{None}else{Some(id.clone())},stay_id:if is_stay{Some(id.clone())}else{None},observation_id:if is_state||is_unresolved{Some(id)}else{None},kind,occurred_at_ms:r.get(1)?,observed_at_ms:r.get(2)?,joined_at_ms:r.get(4)?,departed_at_ms:r.get(5)?,moderator_id:r.get(6)?,reason:r.get(7)?,outcome:r.get(8)?,source_kind}) })?;
             let mut entries=Vec::new();for row in rows {entries.push(row?);}drop(stmt);
             let more=entries.len()>limit as usize;if more{entries.pop();}
-            let next_cursor=if more{entries.last().map(|e|format!("{}:{}:{}",e.occurred_at_ms.or(e.observed_at_ms).unwrap_or(0),e.kind,e.case_id.as_ref().or(e.stay_id.as_ref()).or(e.observation_id.as_ref()).unwrap()))}else{None};
+            let next_cursor=if more{entries.last().and_then(|e|e.case_id.as_ref().or(e.stay_id.as_ref()).or(e.observation_id.as_ref()).map(|id|format!("{}:{}:{}",e.occurred_at_ms.or(e.observed_at_ms).unwrap_or(0),e.kind,id)))}else{None};
             tx.finish_read()?;Ok(MemberHistoryPage{entries,next_cursor})
         }).await
     }

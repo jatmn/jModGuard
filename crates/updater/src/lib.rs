@@ -6,7 +6,7 @@
 // only in this library's test target.
 #[cfg(test)]
 macro_rules! library_unit_tests {
-    ($($item:item)*) => { $($item)* };
+    ($($item:item)*) => { $(#[cfg(test)] $item)* };
 }
 
 pub mod oci;

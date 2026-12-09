@@ -687,13 +687,16 @@ pub mod test_support {
     /// Keep the returned socket alive. Binding without listening reserves the
     /// port against parallel tests while incoming connections are refused.
     pub async fn reserve_refused_endpoint() -> (SocketAddr, TcpSocket) {
-        let socket = TcpSocket::new_v4().unwrap();
+        let socket = TcpSocket::new_v4().expect("create IPv4 loopback socket");
         socket
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .unwrap();
-        let addr = socket.local_addr().unwrap();
+            .expect("bind loopback refused endpoint");
+        let addr = socket.local_addr().expect("read bound socket address");
         assert_eq!(
-            TcpListener::bind(addr).await.unwrap_err().kind(),
+            TcpListener::bind(addr)
+                .await
+                .expect_err("bound endpoint must reject listener bind")
+                .kind(),
             ErrorKind::AddrInUse,
             "the refused endpoint must stay reserved until the request completes"
         );

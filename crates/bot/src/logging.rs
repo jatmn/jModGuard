@@ -1155,12 +1155,16 @@ impl SnippetEntries {
 
     fn unlink(&mut self, older: Option<SnippetKey>, newer: Option<SnippetKey>) {
         if let Some(older) = older {
-            self.get_mut(older).unwrap().newer = newer;
+            if let Some(entry) = self.get_mut(older) {
+                entry.newer = newer;
+            }
         } else {
             self.oldest = newer;
         }
         if let Some(newer) = newer {
-            self.get_mut(newer).unwrap().older = older;
+            if let Some(entry) = self.get_mut(newer) {
+                entry.older = older;
+            }
         } else {
             self.newest = older;
         }
@@ -1180,7 +1184,9 @@ impl SnippetEntries {
         // The links follow the observation order under the cache lock. Every
         // live identity owns one place in this list, even across refreshes.
         while let Some(key) = self.oldest
-            && now.duration_since(self.get(key).unwrap().at) >= SNIPPET_KEEP
+            && self
+                .get(key)
+                .is_some_and(|entry| now.duration_since(entry.at) >= SNIPPET_KEEP)
         {
             self.remove(key);
         }
@@ -1211,7 +1217,9 @@ impl SnippetEntries {
 
         let older = self.newest;
         if let Some(older) = older {
-            self.get_mut(older).unwrap().newer = Some(key);
+            if let Some(entry) = self.get_mut(older) {
+                entry.newer = Some(key);
+            }
         } else {
             self.oldest = Some(key);
         }

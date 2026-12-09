@@ -7,7 +7,7 @@ use jmodguard::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement
 use jmodguard::db::{Db, GuildEnrollment};
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     fn p(values: &mut [u128], percentile: usize) -> u128 {
         if values.is_empty() {
             return 0;
@@ -51,9 +51,9 @@ async fn main() {
         cleanup_rows: usize,
         rss_start: Option<u64>,
         cpu_start: Option<u64>,
-    ) {
+    ) -> anyhow::Result<()> {
         let measured_at = std::time::Instant::now();
-        let usage = store.measure_usage(true).await.unwrap();
+        let usage = store.measure_usage(true).await?;
         let overview_ms = measured_at.elapsed().as_millis();
         eprintln!(
             "SNAPSHOT_MEASUREMENT {}",
@@ -82,6 +82,7 @@ async fn main() {
                 "client_process_cpu_ticks": cpu_ticks(), "client_process_cpu_start_ticks": cpu_start,
             })
         );
+        Ok(())
     }
 
     let seconds: usize = std::env::var("JMODGUARD_SNAPSHOT_MEASURE_SECONDS")
@@ -114,7 +115,7 @@ async fn main() {
         "jmodguard_snapshot_{:032x}",
         rand::random::<u128>()
     ));
-    std::fs::create_dir(&directory).unwrap();
+    std::fs::create_dir(&directory)?;
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -122,10 +123,8 @@ async fn main() {
         }
     }
     let scratch = Scratch(directory);
-    let catalog = Db::open(&scratch.0.join("catalog.db"), 2).unwrap();
-    let registration = register_store(&catalog, StoreId::new(), StorePolicy::Shared)
-        .await
-        .unwrap();
+    let catalog = Db::open(&scratch.0.join("catalog.db"), 2)?;
+    let registration = register_store(&catalog, StoreId::new(), StorePolicy::Shared).await?;
     let store = GuildDataStore::initialize(
         GuildStoreOptions {
             path: scratch.0.join("store.db"),
@@ -135,15 +134,9 @@ async fn main() {
             read_only: false,
         },
         registration.clone(),
-    )
-    .unwrap();
-    let placement = assign_initial_placement(&catalog, 10, registration.id().clone())
-        .await
-        .unwrap();
-    store
-        .bind_initial_placement(placement.clone())
-        .await
-        .unwrap();
+    )?;
+    let placement = assign_initial_placement(&catalog, 10, registration.id().clone()).await?;
+    store.bind_initial_placement(placement.clone()).await?;
     let scope = GuildDataScope::new(
         placement,
         GuildEnrollment {
@@ -151,9 +144,8 @@ async fn main() {
             id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             joined_at_ns: 100,
         },
-    )
-    .unwrap();
-    store.bind_initial_membership(scope.clone()).await.unwrap();
+    )?;
+    store.bind_initial_membership(scope.clone()).await?;
 
     let created_at_ms = chrono::Utc::now().timestamp_millis() - 60_000;
     let observation = |message_id, text: &str, edit_at_ms: Option<i64>| SnapshotObservation {
@@ -195,8 +187,7 @@ async fn main() {
             {
                 let taken = store
                     .take_snapshot_at_epoch(scope.clone(), 20, id, event_ms, 1)
-                    .await
-                    .unwrap();
+                    .await?;
                 if let Some(row) = taken {
                     retention_ages_ms.push((event_ms - row.created_at_ms).max(0) as u128);
                     deletes += 1;
@@ -209,14 +200,13 @@ async fn main() {
                 let edit = observation(id, "edited synthetic text", Some(event_ms));
                 match store
                     .apply_snapshot_edit(scope.clone(), edit)
-                    .await
-                    .unwrap()
+                    .await?
                     .outcome
                 {
                     SnapshotOutcome::Stored => edits += 1,
                     SnapshotOutcome::CapacityRefused => {
                         refused += 1;
-                        pressure_evicted += store.evict_snapshots(100, event_ms).await.unwrap();
+                        pressure_evicted += store.evict_snapshots(100, event_ms).await?;
                     }
                     SnapshotOutcome::Missing | SnapshotOutcome::Expired => unavailable += 1,
                     other => panic!("unexpected edit outcome: {other:?}"),
@@ -226,14 +216,14 @@ async fn main() {
                 next_id += 1;
                 let mut item = observation(id, "synthetic text", None);
                 item.observed_at_ms = event_ms;
-                match store.observe_snapshot(scope.clone(), item).await.unwrap() {
+                match store.observe_snapshot(scope.clone(), item).await? {
                     SnapshotOutcome::Stored => {
                         live.push_back(id);
                         creates += 1;
                     }
                     SnapshotOutcome::CapacityRefused => {
                         refused += 1;
-                        pressure_evicted += store.evict_snapshots(100, event_ms).await.unwrap();
+                        pressure_evicted += store.evict_snapshots(100, event_ms).await?;
                     }
                     other => panic!("unexpected create outcome: {other:?}"),
                 }
@@ -259,7 +249,7 @@ async fn main() {
             rss_start,
             cpu_start,
         )
-        .await;
+        .await?;
     }
 
     // Large records use the same 32 KiB text limit and bounded attachment metadata.
@@ -288,14 +278,14 @@ async fn main() {
                 .collect(),
         );
         let op_started = std::time::Instant::now();
-        match store.observe_snapshot(scope.clone(), item).await.unwrap() {
+        match store.observe_snapshot(scope.clone(), item).await? {
             SnapshotOutcome::Stored => {
                 live.push_back(id);
                 burst_accepted += 1;
             }
             SnapshotOutcome::CapacityRefused => {
                 burst_refused += 1;
-                burst_evicted += store.evict_snapshots(100, event_ms).await.unwrap();
+                burst_evicted += store.evict_snapshots(100, event_ms).await?;
             }
             other => panic!("unexpected burst outcome: {other:?}"),
         }
@@ -319,7 +309,7 @@ async fn main() {
         rss_start,
         cpu_start,
     )
-    .await;
+    .await?;
 
     // Repeated oldest-first eviction followed by replacement observes page reuse.
     let reuse_start = std::time::Instant::now();
@@ -330,7 +320,7 @@ async fn main() {
         let op_started = std::time::Instant::now();
         let event_ms = chrono::Utc::now().timestamp_millis().max(last_event_ms + 1);
         last_event_ms = event_ms;
-        let n = store.evict_snapshots(100, event_ms).await.unwrap();
+        let n = store.evict_snapshots(100, event_ms).await?;
         reuse_timings.push(op_started.elapsed().as_micros());
         assert!(n <= 100);
         evicted += n;
@@ -342,11 +332,11 @@ async fn main() {
             let event_ms = chrono::Utc::now().timestamp_millis().max(last_event_ms + 1);
             last_event_ms = event_ms;
             item.observed_at_ms = event_ms;
-            match store.observe_snapshot(scope.clone(), item).await.unwrap() {
+            match store.observe_snapshot(scope.clone(), item).await? {
                 SnapshotOutcome::Stored => reuse_accepted += 1,
                 SnapshotOutcome::CapacityRefused => {
                     reuse_refused += 1;
-                    reuse_pressure_evicted += store.evict_snapshots(100, event_ms).await.unwrap();
+                    reuse_pressure_evicted += store.evict_snapshots(100, event_ms).await?;
                 }
                 other => panic!("unexpected replacement outcome: {other:?}"),
             }
@@ -371,7 +361,7 @@ async fn main() {
         rss_start,
         cpu_start,
     )
-    .await;
+    .await?;
 
     // Fast-forward the cleanup API clock across original-creation + 24 hours.
     // Writes still consult actual wall time; this is cleanup-clock simulation only.
@@ -382,15 +372,14 @@ async fn main() {
         let op_started = std::time::Instant::now();
         let n = store
             .expire_snapshots(100, created_at_ms + 86_400_001)
-            .await
-            .unwrap();
+            .await?;
         expiry_timings.push(op_started.elapsed().as_micros());
         expired += n;
         if n == 0 {
             break;
         }
     }
-    let remaining = store.measure_usage(true).await.unwrap().snapshot_count;
+    let remaining = store.measure_usage(true).await?.snapshot_count;
     assert_eq!(
         remaining,
         Some(0),
@@ -414,5 +403,6 @@ async fn main() {
         rss_start,
         cpu_start,
     )
-    .await;
+    .await?;
+    Ok(())
 }

@@ -153,7 +153,7 @@ pub struct UpdateControl {
     writer: Option<crate::control::WriterLink>,
     /// API launcher only: the bot launcher link for paired-upgrade steps.
     launcher: Option<crate::control::WriterLink>,
-    launcher_authority: Arc<Mutex<LauncherAuthority>>,
+    launcher_authority: Arc<parking_lot::Mutex<LauncherAuthority>>,
     #[cfg(any(test, feature = "test-support"))]
     launcher_fence_clock: fn() -> std::time::Instant,
 }
@@ -679,7 +679,7 @@ impl UpdateControl {
             db,
             writer: None,
             launcher: None,
-            launcher_authority: Arc::new(Mutex::new(LauncherAuthority::Unconfirmed)),
+            launcher_authority: Arc::new(parking_lot::Mutex::new(LauncherAuthority::Unconfirmed)),
             #[cfg(any(test, feature = "test-support"))]
             launcher_fence_clock: std::time::Instant::now,
         }))
@@ -690,7 +690,7 @@ impl UpdateControl {
             db: db.clone(),
             writer: None,
             launcher: None,
-            launcher_authority: Arc::new(Mutex::new(LauncherAuthority::Unconfirmed)),
+            launcher_authority: Arc::new(parking_lot::Mutex::new(LauncherAuthority::Unconfirmed)),
             #[cfg(any(test, feature = "test-support"))]
             launcher_fence_clock: std::time::Instant::now,
         }
@@ -839,12 +839,12 @@ impl UpdateControl {
     /// Bot-launcher fence. The API launcher never calls this and never writes.
     pub fn arm_launcher_fence(&self, instance: &str) {
         self.db.arm_launcher_fence(instance);
-        *self.launcher_authority.lock().unwrap() = LauncherAuthority::Unconfirmed;
+        *self.launcher_authority.lock() = LauncherAuthority::Unconfirmed;
     }
 
     /// Local monotonic horizon from the last successful acquisition or renewal.
     pub fn launcher_fence_deadline(&self) -> Option<std::time::Instant> {
-        self.launcher_authority.lock().unwrap().deadline()
+        self.launcher_authority.lock().deadline()
     }
 
     fn confirm_launcher_fence(&self, requested_at: std::time::Instant) -> Result<()> {
@@ -853,7 +853,7 @@ impl UpdateControl {
             (self.launcher_fence_clock())() < next,
             "launcher fence acquisition completed too late"
         );
-        *self.launcher_authority.lock().unwrap() = LauncherAuthority::ConfirmedUntil(next);
+        *self.launcher_authority.lock() = LauncherAuthority::ConfirmedUntil(next);
         Ok(())
     }
 
@@ -2027,8 +2027,7 @@ mod tests {
         let before_expiry = db.with_conn_sync(expiry).unwrap() - 1;
         rewrite_launcher_expiry(&control, instance, before_expiry).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        *control.launcher_authority.lock().unwrap() =
-            LauncherAuthority::ConfirmedUntil(deadline.into_std());
+        *control.launcher_authority.lock() = LauncherAuthority::ConfirmedUntil(deadline.into_std());
         let error = {
             let mut cas = std::pin::pin!(control.renew_launcher_fence_cas());
             let (wake, ready) = mpsc::channel();
