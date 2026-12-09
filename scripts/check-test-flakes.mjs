@@ -302,18 +302,43 @@ async function rustFindings(input = process.stdin, root = process.cwd()) {
     return findings;
 }
 
-async function runTestFlakeDylint(root, library, args) {
-    if (!library) throw new Error("The Rust baseline check needs the current test_flake library");
+function runLocalDylint(root, library, rustflags, args) {
+    if (!library) throw new Error("The Rust Dylint check needs the current local lint library");
     const env = { ...process.env };
-    env.DYLINT_RUSTFLAGS = [env.RUSTFLAGS, "--force-warn=test_flake"].filter(Boolean).join(" ");
+    env.DYLINT_RUSTFLAGS = [env.RUSTFLAGS, ...rustflags].filter(Boolean).join(" ");
     delete env.RUSTFLAGS;
     delete env.CARGO_ENCODED_RUSTFLAGS;
     if (env.CARGO_TARGET_DIR) env.CARGO_TARGET_DIR = resolve(env.CARGO_TARGET_DIR);
-    const output = execFileSync("cargo", [
+    return execFileSync("cargo", [
         "dylint", "--no-metadata", "--fail-on-no-libraries", "--lib-path", resolve(library),
         "--", "--locked", "--message-format=json", ...args,
     ], { cwd: root, env, encoding: "utf8", maxBuffer, stdio: ["ignore", "pipe", "inherit"] });
+}
+
+async function runTestFlakeDylint(root, library, args) {
+    const output = runLocalDylint(root, library, ["-A scalar_clip", "--force-warn=test_flake"], args);
     return rustFindings(Readable.from([output]), root);
+}
+
+async function runScalarClipFixture(root, library) {
+    const output = runLocalDylint(
+        root,
+        library,
+        ["--force-warn=scalar_clip", "-A test_flake"],
+        ["--test", "scalar_clip"],
+    );
+    const hits = [];
+    for await (const line of createInterface({ input: Readable.from([output]), crlfDelay: Infinity })) {
+        if (!line.startsWith("{")) continue;
+        const data = JSON.parse(line);
+        if (data.reason !== "compiler-message") continue;
+        const { message } = data;
+        if (message.code?.code !== "scalar_clip") continue;
+        const span = message.spans.find((entry) => entry.is_primary);
+        if (!span) throw new Error("Rust scalar_clip diagnostic has no primary span");
+        hits.push(`${relative(root, resolve(root, span.file_name))}:${span.line_start}:${message.message}`);
+    }
+    return hits.sort();
 }
 
 async function rustBaseline(base, library, packages) {
@@ -427,7 +452,22 @@ async function main() {
         if (actual.join("\n") !== expected.join("\n")) {
             throw new Error(`Unexpected test_flake fixture diagnostics:\n${actual.join("\n")}`);
         }
-        console.log("dylint: test_flake fixtures passed");
+        const scalarClipActual = await runScalarClipFixture(root, library);
+        const scalarClipExpected = [
+            "tests/scalar_clip.rs:4:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:8:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:16:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:21:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:25:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:29:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:34:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:38:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+            "tests/scalar_clip.rs:42:clip text with jmodguard::scalars::clip; do not build a prefix with Chars::take",
+        ].sort();
+        if (scalarClipActual.join("\n") !== scalarClipExpected.join("\n")) {
+            throw new Error(`Unexpected scalar_clip fixture diagnostics:\n${scalarClipActual.join("\n")}`);
+        }
+        console.log("dylint: test_flake and scalar_clip fixtures passed");
         return;
     }
     if (!["contracts", "rust", "eslint"].includes(mode)) throw new Error("Select contracts, rust or eslint");

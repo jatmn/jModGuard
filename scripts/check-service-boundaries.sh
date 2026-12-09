@@ -113,10 +113,11 @@ RUST_STRIP_CODE_AWK="$(cat <<'AWK'
 AWK
 )"
 
-# Display clipping goes through jmodguard::scalars::clip. #1226 and #1229 each
-# grew a private prefix instead, and other call sites kept the old iterator.
-# Comments between `.chars()` and `.take(` are still the call. Doc text is not.
-scalar_clip_hits() {
+# Display clipping (`Chars::take`, including prefix-preserving adapters) is
+# enforced with full type resolution by the repo-owned Dylint `scalar_clip` lint
+# (`-F scalar_clip` in `scripts/dylint.sh`). Here we scan Rust sources for inner
+# `#![allow(...)]` attributes skipped by Clippy's `allow_attributes` lint.
+inner_allow_hits() {
   awk "$RUST_STRIP_CODE_AWK"'
     function find_allow_in_attr(start, end,    i, depth, close_idx, seg_start, seg_end, seen_pred, hit, t) {
       if (start > end) return 0
@@ -248,75 +249,20 @@ scalar_clip_hits() {
         i++
       }
     }
-    FNR == 1 { pending_paren = 0; pending_bare = 0; inner_prefix = 0; in_inner_attr = 0; inner_depth = 0; ntok = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
+    FNR == 1 { inner_prefix = 0; in_inner_attr = 0; inner_depth = 0; ntok = 0; block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0 }
     {
       code = strip_code($0)
       if (code ~ /^[[:space:]]*$/) next
       scan_inner_allow(code, FILENAME, FNR)
-      if (pending_paren && code ~ /^[[:space:]]*\.take\(/) {
-        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
-        bad = 1
-      }
-      if (pending_bare && code ~ /^[[:space:]]*\([[:space:]]*\)[[:space:]]*\.take\(/) {
-        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
-        bad = 1
-      }
-      pending_paren = 0
-      pending_bare = 0
-      if (code ~ /\.chars\(\)[[:space:]]*\.take\(/ ||
-          code ~ /\.chars[[:space:]]*\([[:space:]]*\)[[:space:]]*\.take\(/) {
-        printf "%s:%d: clip text with jmodguard::scalars::clip; do not build a prefix with chars().take()\n", FILENAME, FNR
-        bad = 1
-      } else if (code ~ /\.chars[[:space:]]*\([[:space:]]*\)[[:space:]]*$/) {
-        pending_paren = 1
-      } else if (code ~ /\.chars[[:space:]]*$/) {
-        pending_bare = 1
-      }
     }
     END { exit bad ? 1 : 0 }
   ' "$@"
 }
 
-scalar_fixture="$(mktemp)"
-cat >"$scalar_fixture" <<'EOF'
-fn short(name: &str) -> String {
-    name.chars().take(NAME_CHARS).collect()
-}
-fn truncate(s: &str, max: usize) -> String {
-    let t: String = s.chars().take(max).collect();
-    if t.chars().count() >= max {
-        format!("{t}…")
-    } else {
-        t
-    }
-}
-fn commented(label: &str) -> String {
-    label
-        .chars() // prefix
-        .take(3)
-        .collect()
-}
-fn blocked(label: &str) -> String {
-    label.chars() /* mid */ .take(3).collect()
-}
-fn spaced_paren(label: &str) -> String {
-    label.chars /* mid */ ().take(3).collect()
-}
-fn iterator_field(input: &str) -> String {
-    input.chars /* cap the iterator */ .take(3).collect()
-}
-/// Do not use `label.chars().take(limit)`.
-fn documented() {}
-#[doc = "label.chars().take(limit)"]
-fn documented_attr() {}
-fn after_quote(text: &str) -> String {
-    let trimmed = text.trim_matches('"');
-    trimmed.chars().take(3).collect()
-}
-#[doc = r#"Avoid writing "text.chars().take(3)" here."#]
-fn raw_doc() {}
-/** outer /* inner */ text.chars().take(3) still doc */
-fn nested_doc() {}
+inner_allow_fixture="$(mktemp)"
+cat >"$inner_allow_fixture" <<'EOF'
+/// #![allow(unused)] in doc comment
+/** outer /* inner */ #![allow(unused)] still doc */
 #![allow(clippy::too_many_arguments)]
 #![allow // split across lines
     (clippy::too_many_arguments)]
@@ -339,40 +285,36 @@ fn nested_doc() {}
 #![cfg_attr(unix, my_tool::allow(foo))]
 #![doc = r#"#![allow(unused)]"#]
 EOF
-scalar_past="$(scalar_clip_hits "$scalar_fixture" || true)"
-rm -f "$scalar_fixture"
-# 2 and 5 are the #1226 / #1229 prefixes. 15 and 19 hide take() behind a comment.
-# 22 hides () behind a comment between chars and take. 33 is the call after a
-# character quote. iterator_field is std::iter::Chars::take, not chars().take().
-# Doc text, raw docs, and the call after an inner */ inside an outer block comment
-# must not be reported. 39, 40, and 43 are single-line and multiline inner
-# #![allow(...)] attributes; 46 is #![r#allow(...)]; 47, 48, 52, and 54 are
-# single-line, raw-identifier, multiline, and nested #![cfg_attr(..., allow(...))]
-# attributes. 45 and 55-59 are distinct identifiers, predicate-only `allow`,
-# scoped tool paths, or raw-string docs and must not match.
-scalar_lines="$(printf '%s\n' "$scalar_past" | cut -d: -f2 | paste -sd, -)"
-if [ "$scalar_lines" != "2,5,15,19,22,33,39,40,43,46,47,48,52,54" ]; then
-  printf '%s\n' "$scalar_past" >&2
-  fail "scalar clip and inner-allow check no longer rejects expected fixtures (lines: ${scalar_lines:-none})"
+inner_allow_past="$(inner_allow_hits "$inner_allow_fixture" || true)"
+rm -f "$inner_allow_fixture"
+# 3, 4, and 7 are single-line and multiline inner #![allow(...)] attributes;
+# 10 is #![r#allow(...)]; 11, 12, 16, and 18 are single-line, raw-identifier,
+# multiline, and nested #![cfg_attr(..., allow(...))] attributes.
+# 1-2 (comments), 9 and 19-23 (distinct identifiers, predicate-only `allow`,
+# scoped tool paths, and raw-string docs) must not match.
+inner_allow_lines="$(printf '%s\n' "$inner_allow_past" | cut -d: -f2 | paste -sd, -)"
+if [ "$inner_allow_lines" != "3,4,7,10,11,12,16,18" ]; then
+  printf '%s\n' "$inner_allow_past" >&2
+  fail "inner-allow check no longer rejects expected fixtures (lines: ${inner_allow_lines:-none})"
 fi
-scalar_tree=()
+rust_tree=()
 while IFS= read -r path; do
   # tools/dylint edits do not select the boundaries group. Scanning them
   # would fail a later full run after those PR checks had passed.
   case "$path" in
     vendor/*|tools/*) continue ;;
   esac
-  scalar_tree+=("$path")
+  rust_tree+=("$path")
 done < <(git ls-files '*.rs')
-if [ "${#scalar_tree[@]}" -eq 0 ]; then
-  fail 'scalar clip check found no Rust sources'
+if [ "${#rust_tree[@]}" -eq 0 ]; then
+  fail 'inner-allow check found no Rust sources'
 fi
-scalar_now="$(scalar_clip_hits "${scalar_tree[@]}" || true)"
-if [ -n "$scalar_now" ]; then
-  printf '%s\n' "$scalar_now" >&2
-  fail 'scalar clip check failed'
+inner_allow_now="$(inner_allow_hits "${rust_tree[@]}" || true)"
+if [ -n "$inner_allow_now" ]; then
+  printf '%s\n' "$inner_allow_now" >&2
+  fail 'inner-allow check failed'
 fi
-echo 'Scalar prefixes use jmodguard::scalars::clip'
+echo 'No inner #![allow(...)] attributes in workspace Rust sources'
 
 api_paths=()
 while IFS= read -r -d '' path; do
@@ -939,10 +881,17 @@ check_tree() {
     fi
   done
   local output names found
-  output="$(
+  # Prefer --offline when ~/.cargo/registry is already populated, but fall back
+  # to locked online resolution when boundaries runs alone on a cold CI cache.
+  if ! output="$(
     cargo tree --locked --offline -p "$package" "${flags[@]}" \
-      --edges normal,build --prefix none --format '{p}'
-  )"
+      --edges normal,build --prefix none --format '{p}' 2>/dev/null
+  )"; then
+    output="$(
+      cargo tree --locked -p "$package" "${flags[@]}" \
+        --edges normal,build --prefix none --format '{p}'
+    )"
+  fi
   names="$(printf '%s\n' "$output" | awk 'NF { print $1 }' | sort -u)"
   found="$(
     comm -12 <(printf '%s\n' "${forbidden[@]}" | sort -u) <(printf '%s\n' "$names")
