@@ -18,7 +18,7 @@ async fn object(State(objects): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) 
     }
 }
 
-async fn spawn_object_registry(
+async fn serve_objects(
     objects: HashMap<String, Vec<u8>>,
 ) -> (Registry, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36,7 +36,8 @@ async fn spawn_object_registry(
     (registry, server)
 }
 
-async fn occupy_db_pool(
+/// Hold both pooled connections. The next supervisor read parks until `releases` is dropped.
+async fn block_sqlite_pool(
     db: &Db,
 ) -> (
     Vec<std::sync::mpsc::Sender<()>>,
@@ -511,7 +512,7 @@ async fn paired_processes_restore_across_every_phase_and_recover_forward_after_f
         "api",
         &tokio::fs::read(new_api).await.unwrap(),
     );
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let path = root.join("core.db");
     let db = Db::open(&path, 2).unwrap();
     let opts = DbOpenOptions {
@@ -927,7 +928,7 @@ async fn independent_update_requires_launcher_before_spawn_and_retains_app_on_do
     release.max_schema = db::CORE_SCHEMA_VERSION;
     release.result_schema = db::CORE_SCHEMA_VERSION;
     release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", baked, registry.clone(), control.clone(), &root);
@@ -1139,7 +1140,7 @@ async fn independent_spawn_failure_settles_once() {
     candidate.max_schema = db::CORE_SCHEMA_VERSION;
     candidate.result_schema = db::CORE_SCHEMA_VERSION;
     candidate.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", old_bot, registry.clone(), control.clone(), &root);
@@ -2065,7 +2066,7 @@ async fn stored_launcher_with_newer_contract_is_still_selected() {
     let mut release = image(&mut objects, "bot", b"\x7fELFfixture");
     release.launcher.as_mut().unwrap().revision = db::LAUNCHER_REVISION;
     store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let mut bot = controller(
         "bot",
         root.join("baked-bot"),
@@ -2178,7 +2179,7 @@ async fn read_only_failure_receipt_defers_retry_and_required_reexec() {
         revision: db::LAUNCHER_REVISION + 1,
         min_revision: db::LAUNCHER_REVISION + 1,
     });
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let control = UpdateControl::open(&opts).unwrap().unwrap();
     let mut service = controller("api", root.join("baked-api"), registry, control, &root);
     let step = service.required_launcher(&required, None).await.unwrap();
@@ -2204,7 +2205,7 @@ async fn revision_two_controller_keeps_a_revision_three_launcher_selection() {
         min_revision: 3,
     });
     store_desired_launcher(&db, "bot", &serde_json::to_string(&release).unwrap()).await;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let mut bot = controller(
         "bot",
         root.join("baked-bot"),
@@ -3976,7 +3977,7 @@ async fn stale_schema_selections_without_upgrade_are_refused_once_after_migratio
     release.max_schema = db::CORE_SCHEMA_VERSION;
     release.result_schema = db::CORE_SCHEMA_VERSION;
     release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     bot.registry = registry;
     control
         .checked("bot", "latest", Some(release.clone()), None, now())
@@ -4144,7 +4145,7 @@ async fn exited_bot_serves_health_while_tick_database_is_stalled() {
 
     // Occupy both real database connections. The production tick cannot finish
     // its first control read until these channels are released, even on panic.
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let control_read = observe_once(&mut bot.control_read_entered);
     let mut tick = tokio::spawn(async move {
         let result = bot.tick().await;
@@ -4259,7 +4260,7 @@ async fn running_bot_exit_during_stalled_tick_restores_health() {
 
     // On this current-thread runtime the test resumes after the tick reaches
     // its upgrade read and parks on the two occupied pool connections.
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let handoff = observe_once(&mut bot.health_handoff);
     let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
@@ -4348,7 +4349,7 @@ async fn rejected_token_exit_during_stalled_tick_keeps_hold_reason() {
     let (_child, _bound, addr) = start_health_bound_child(&mut bot, &root, "health-token").await;
     bot.idle().await.unwrap();
     assert!(bot.health.is_none());
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let handoff = observe_once(&mut bot.health_handoff);
     let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
@@ -4420,7 +4421,7 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
     bot.before_idle_gate = Some((entered, gate));
     let control = bot.control.clone();
 
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let handoff = observe_once(&mut bot.health_handoff);
     let tick = tokio::spawn(async move {
         let result = bot.tick().await;
@@ -4487,17 +4488,6 @@ async fn token_exit_before_idle_keeps_health_during_stalled_control() {
     bot.end_idle().await.unwrap();
     drop((bot, db));
     tokio::fs::remove_dir_all(root).await.unwrap();
-}
-
-/// Hold both pooled connections. The next supervisor read parks until `releases` is dropped.
-async fn block_sqlite_pool(
-    db: &Db,
-) -> (
-    Vec<std::sync::mpsc::Sender<()>>,
-    Vec<tokio::task::JoinHandle<()>>,
-) {
-    let (releases, blockers) = occupy_db_pool(db).await;
-    (releases, blockers)
 }
 
 /// Move the fixture clock to the last instant before the first retry is due.
@@ -4745,7 +4735,7 @@ async fn unsaved_failure_receipt_restarts_child_while_database_is_stalled() {
     bot.restart.crash_clock = Some(retry_at);
     tokio::fs::remove_file(&exit).await.unwrap();
     tokio::fs::remove_file(&bound).await.unwrap();
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let control_read = observe_once(&mut bot.control_read_entered);
     let mut tick = Box::pin(async move {
         let result = bot.tick().await;
@@ -4903,7 +4893,7 @@ async fn exit_during_invalid_upgrade(
     bot.restart.crash_clock = Some(bot.running.as_ref().unwrap().started);
     bot.idle().await.unwrap();
     assert!(bot.health.is_none(), "live child owns health");
-    let (releases, blockers) = occupy_db_pool(&db).await;
+    let (releases, blockers) = block_sqlite_pool(&db).await;
     let handoff = observe_once(&mut bot.health_handoff);
     let control_read = observe_once(&mut bot.control_read_entered);
     let tick = tokio::spawn(async move {
@@ -7339,7 +7329,7 @@ async fn selected_exiting_bot(
         release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
         releases.push(release);
     }
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", baked, registry, control.clone(), &root);
@@ -7614,7 +7604,7 @@ async fn independent_ready_update_clears_standby_before_later_exit() {
         release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
         releases.push(release);
     }
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", baked, registry, control.clone(), &root);
@@ -7752,7 +7742,7 @@ async fn bookworm_controller_refuses_a_desired_trixie_release() {
     let mut candidate = release_at("bot", 'c', db::CORE_SCHEMA_VERSION);
     candidate.digest = image.digest;
     candidate.base_abi = TRIXIE.into();
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
 
     let (db, control) = open_launcher_db(&root).await;
     let mut bot = controller("bot", baked, registry, control.clone(), &root);
@@ -8004,7 +7994,7 @@ async fn trixie_container_replaces_installed_bookworm_release_with_built_in() {
     release.result_schema = db::CORE_SCHEMA_VERSION;
     release.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
     assert_eq!(release.base_abi, "debian-bookworm-amd64");
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", baked.clone(), registry, control.clone(), &root);
@@ -8693,7 +8683,7 @@ async fn exiting_bot_with_alternate() -> (
     let alternate = releases.pop().unwrap();
     let candidate = releases.pop().unwrap();
     let installed = releases.pop().unwrap();
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let db = Db::open(&root.join("core.db"), 2).unwrap();
     let control = UpdateControl::from_application(&db);
     let mut bot = controller("bot", baked, registry, control.clone(), &root);
@@ -9011,13 +9001,6 @@ fn assert_nothing_staged(root: &std::path::Path, staging: &std::path::Path) {
     }
 }
 
-async fn serve_objects(
-    objects: HashMap<String, Vec<u8>>,
-) -> (Registry, tokio::task::JoinHandle<()>) {
-    let (registry, server) = spawn_object_registry(objects).await;
-    (registry, server)
-}
-
 fn expire_signature(objects: &mut HashMap<String, Vec<u8>>, component: &str, digest: &str) {
     let tag = signature_tag_for_digest(digest).unwrap();
     objects.remove(&tag);
@@ -9156,7 +9139,7 @@ async fn boot_repair_refuses(
     release.min_schema = schema;
     release.max_schema = schema;
     release.result_schema = schema;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let mut service = controller("bot", root.join("baked"), registry, control.clone(), root);
     installed_state(db, release.clone()).await;
     let error = service.normal().await.unwrap_err();
@@ -10237,7 +10220,7 @@ async fn immediate_rollback(fault: Option<&str>, managed: bool) {
     candidate.max_schema = db::CORE_SCHEMA_VERSION;
     candidate.result_schema = db::CORE_SCHEMA_VERSION;
     candidate.upgrade.as_mut().unwrap().guild_schema = db::guild_data::SCHEMA_VERSION;
-    let (registry, server) = spawn_object_registry(objects).await;
+    let (registry, server) = serve_objects(objects).await;
     let (db, control) = open_launcher_db(&root).await;
     let schema = control.schema_version().await.unwrap();
     let release = release_at("bot", 'c', schema);
