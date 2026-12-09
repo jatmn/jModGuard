@@ -995,3 +995,39 @@ fn check_system_log_migration(origin: i64, fresh: &Connection) {
     })
     .unwrap();
 }
+
+#[tokio::test]
+async fn fresh_core_bootstrap_uses_single_transaction_and_offloads_current_thread_work() {
+    let path = tmp_db_path("fresh_single_tx_bootstrap");
+    let probe = Arc::new(crate::db_compat::StartupProbe::default());
+    let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
+
+    let mut conn = Connection::open(&path).unwrap();
+    migrate_conn(&mut conn).unwrap();
+    assert_eq!(
+        probe.immediate(),
+        1,
+        "fresh empty core bootstrap must commit all schema migrations in one immediate transaction"
+    );
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", (), |r| Ok(r.get::<i64>(0)?))
+            .unwrap(),
+        CORE_SCHEMA_VERSION
+    );
+    drop(conn);
+
+    // Calling run_cancellable_db_work from a CurrentThread runtime must offload
+    // onto a MultiThread worker so DbRuntime::block_on avoids per-query OS
+    // thread spawns via std::thread::scope.
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+    let worker_flavor =
+        run_cancellable_db_work(|| Ok(tokio::runtime::Handle::current().runtime_flavor()))
+            .await
+            .unwrap();
+    assert_eq!(worker_flavor, tokio::runtime::RuntimeFlavor::MultiThread);
+
+    cleanup_db(&path);
+}

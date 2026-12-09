@@ -22,7 +22,7 @@ use tokio::time::Instant as AutomodInstant;
 
 use crate::db::guild_data::CaseOutcome;
 use crate::normalize;
-use crate::state::{BotState, CachedGuildConfig};
+use crate::state::{BadwordMatcher, BotState, CachedGuildConfig};
 use crate::types::{ActionDef, RULE_IDS, RuleDef};
 use crate::{db, logging};
 
@@ -45,9 +45,76 @@ struct AuthorState {
     rules: HashMap<(&'static str, bool), RuleState>,
     // Normal traffic keeps the velocity window alive without refreshing strikes.
     velocity_events: VecDeque<AutomodInstant>,
+    // Mention observations are detection history shared across live and dry-run.
+    mention_events: VecDeque<MentionEvent>,
+}
+
+/// Bounded per-author mention history cap. Retaining exact timestamps for up to
+/// 4096 distinct observations inside `STRIKE_RETENTION` (600s) preserves exact
+/// sliding-window cutoffs across every realistic threshold while capping memory
+/// per author (~96 KiB worst case; 0 bytes for normal users).
+const MAX_MENTION_EVENTS: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct MentionEvent {
+    at: AutomodInstant,
+    count: usize,
 }
 
 impl AuthorState {
+    /// Records mention counts from a message containing at least one mention
+    /// and returns whether the author's total mentions in `window` exceed the
+    /// configured limit.
+    fn record_mentions(&mut self, rule: &RuleDef, count: usize, now: AutomodInstant) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let now = self
+            .mention_events
+            .back()
+            .map_or(now, |back| back.at.max(now));
+        while self
+            .mention_events
+            .front()
+            .is_some_and(|e| now.duration_since(e.at) >= STRIKE_RETENTION)
+        {
+            self.mention_events.pop_front();
+        }
+        if let Some(back) = self.mention_events.back_mut()
+            && back.at == now
+        {
+            back.count = back.count.saturating_add(count);
+        } else {
+            if self.mention_events.len() == MAX_MENTION_EVENTS {
+                self.mention_events.pop_front();
+            }
+            self.mention_events
+                .push_back(MentionEvent { at: now, count });
+        }
+        self.mentions_over_limit(rule, 0, now)
+    }
+
+    /// Returns whether `current_mentions` plus recorded in-window mention
+    /// observations exceed `rule`'s limit.
+    fn mentions_over_limit(
+        &self,
+        rule: &RuleDef,
+        current_mentions: usize,
+        now: AutomodInstant,
+    ) -> bool {
+        let window = Duration::from_secs(
+            param_u64(rule, "window_secs", 10).clamp(1, crate::types::AUTOMOD_WINDOW_MAX_SECS),
+        );
+        let max_total = param_u64(rule, "max_mentions_in_window", 5) as usize;
+        let total: usize = self
+            .mention_events
+            .iter()
+            .filter(|e| now.duration_since(e.at) < window)
+            .map(|e| e.count)
+            .fold(current_mentions, usize::saturating_add);
+        total > max_total
+    }
+
     /// Records a message at its arrival time. Evaluations can finish out of
     /// arrival order, so the history stays sorted rather than clamping a late
     /// message forward.
@@ -96,7 +163,6 @@ fn velocity_window(rule: &RuleDef) -> Duration {
 
 #[derive(Default)]
 struct RuleState {
-    events: VecDeque<WindowEvent>,
     strikes: u32,
     fired: ThresholdReservations,
     last_velocity_fallback_delete: Option<AutomodInstant>,
@@ -155,7 +221,7 @@ impl RuleState {
     }
 
     /// Starts a new ladder when the previous one expired.
-    fn record_strike(&mut self, now: AutomodInstant, record_event: bool) -> u32 {
+    fn record_strike(&mut self, now: AutomodInstant) -> u32 {
         // Events never postdate the last strike, so it alone decides expiry.
         if self
             .last_event
@@ -167,29 +233,19 @@ impl RuleState {
         // Concurrent evaluations can record strikes out of clock order; the
         // retention deadline never moves backwards.
         self.last_event = Some(self.last_event.map_or(now, |last| last.max(now)));
-        if record_event {
-            self.events.push_back(WindowEvent { at: now });
-        }
         self.strikes
     }
 
     fn prune(&mut self, now: AutomodInstant, keep: Duration) -> RuleRetention {
-        self.events.retain(|e| now.duration_since(e.at) < keep);
         if self
             .last_event
             .is_some_and(|t| now.duration_since(t) < keep)
-            || !self.events.is_empty()
         {
             RuleRetention::Retained
         } else {
             RuleRetention::Expired
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct WindowEvent {
-    at: AutomodInstant,
 }
 
 /// Everything the engine needs to know about an incoming message.
@@ -235,36 +291,56 @@ impl<'a> MessageText<'a> {
     }
 
     fn normalized(&self) -> &str {
+        // Pure ASCII without uppercase or leetspeak bytes is already normalized.
+        if self.raw.bytes().all(|b| {
+            b.is_ascii()
+                && !matches!(
+                    b,
+                    b'A'..=b'Z' | b'0'..=b'9' | b'!' | b'@' | b'$' | b'+' | b'|'
+                )
+        }) {
+            return self.raw;
+        }
         self.normalized
             .get_or_init(|| normalize::normalize_lenient(self.raw))
     }
 
     fn compact(&self) -> &str {
+        let normalized = self.normalized();
+        if !normalized.chars().any(char::is_whitespace) {
+            return normalized;
+        }
         self.compact
-            .get_or_init(|| normalize::compact_normalized(self.normalized()))
+            .get_or_init(|| normalize::compact_normalized(normalized))
     }
 
     fn matches_pattern(&self, pattern: &Regex) -> bool {
-        pattern.is_match(self.raw)
-            || pattern.is_match(self.normalized())
-            || pattern.is_match(self.compact())
-    }
-
-    fn matches_badword(&self, patterns: &[Regex]) -> bool {
-        if patterns.is_empty() {
-            return false;
-        }
-        // Check raw text across all patterns first so raw matches skip
-        // Unicode normalization and space compaction completely.
-        if patterns.iter().any(|pattern| pattern.is_match(self.raw)) {
+        if pattern.is_match(self.raw) {
             return true;
         }
         let normalized = self.normalized();
-        if patterns.iter().any(|pattern| pattern.is_match(normalized)) {
+        if normalized != self.raw && pattern.is_match(normalized) {
             return true;
         }
         let compact = self.compact();
-        patterns.iter().any(|pattern| pattern.is_match(compact))
+        compact != normalized && pattern.is_match(compact)
+    }
+
+    fn matches_badword(&self, patterns: &BadwordMatcher) -> bool {
+        if patterns.is_empty() {
+            return false;
+        }
+        // Check raw text across all patterns in one pass first so raw matches
+        // skip Unicode normalization and space compaction completely.
+        if patterns.is_match(self.raw) {
+            return true;
+        }
+        let normalized = self.normalized();
+        if normalized != self.raw && patterns.is_match(normalized) {
+            return true;
+        }
+        let compact = self.compact();
+        compact != normalized && patterns.is_match(compact)
     }
 
     fn matches_known_spam(&self, cfg: &CachedGuildConfig) -> bool {
@@ -427,7 +503,19 @@ impl AutomodEngine {
             if bucket.velocity_events.is_empty() {
                 bucket.velocity_events = VecDeque::new();
             }
-            !bucket.rules.is_empty() || !bucket.velocity_events.is_empty()
+            while bucket
+                .mention_events
+                .front()
+                .is_some_and(|e| now.duration_since(e.at) >= keep)
+            {
+                bucket.mention_events.pop_front();
+            }
+            if bucket.mention_events.is_empty() {
+                bucket.mention_events = VecDeque::new();
+            }
+            !bucket.rules.is_empty()
+                || !bucket.velocity_events.is_empty()
+                || !bucket.mention_events.is_empty()
         });
         let joined_now = Instant::now();
         self.member_joins
@@ -467,8 +555,20 @@ impl AutomodEngine {
         let has_url = LazyCell::new(|| URL_RE.is_match(ctx.content));
         let has_invite = LazyCell::new(|| INVITE_RE.is_match(ctx.content));
 
-        let mut best: Option<PendingAction> = None;
-        let mut velocity_fallback = None;
+        enum CandidateReservation {
+            None,
+            BuiltinThreshold {
+                rule_id: &'static str,
+                dry_run: bool,
+                step: ActionDef,
+            },
+            VelocityFallback {
+                dry_run: bool,
+                step: ActionDef,
+            },
+        }
+
+        let mut candidates: Vec<(PendingAction, CandidateReservation)> = Vec::new();
         for rule_id in RULE_IDS {
             let Some(rule) = cfg.rules.get(rule_id) else {
                 continue;
@@ -488,7 +588,9 @@ impl AutomodEngine {
             }
 
             let triggered = match rule_id {
-                "mention_spam" => self.trigger_mention_spam(rule, ctx, now),
+                // Mention spam observes every message with >= 1 mention under
+                // the strike bucket lock so sub-threshold bursts accumulate.
+                "mention_spam" => ctx.everyone_mentions + ctx.here_mentions + ctx.role_mentions > 0,
                 // Exact-image observations have a separate bounded log-only path.
                 "attachment_flood" => false,
                 "repeat_text" => false,
@@ -534,25 +636,34 @@ impl AutomodEngine {
                 }
                 // A dry-run match is only logged, so it must not stop a live
                 // rule from acting on the same message.
-                if is_more_severe(&pending, best.as_ref()) {
-                    best = Some(pending);
-                }
+                candidates.push((pending, CandidateReservation::None));
                 continue;
             }
 
             let mut bucket = self.state.entry((ctx.guild_id, ctx.author_id)).or_default();
+            if rule_id == "mention_spam" {
+                // Capture the mention timestamp inside the per-author bucket
+                // guard so concurrent evaluations record events in strictly
+                // non-decreasing order.
+                let mention_now = AutomodInstant::now();
+                if !bucket.record_mentions(
+                    rule,
+                    ctx.everyone_mentions + ctx.here_mentions + ctx.role_mentions,
+                    mention_now,
+                ) {
+                    continue;
+                }
+            }
             if rule_id == "velocity" && !bucket.record_velocity(rule, arrived) {
                 continue;
             }
             let state = bucket.rules.entry((rule_id, rule.dry_run)).or_default();
-            // Only mention spam reads past strike timestamps.
-            let strikes = state.record_strike(now, rule_id == "mention_spam");
+            let strikes = state.record_strike(now);
             let Some(step) = rule.action_for_strike(strikes) else {
                 continue;
             };
             let mut fallback_step = None;
             let action = if state.fired.state(step.at) == ThresholdState::Available {
-                state.fired.reserve(step);
                 step.clone()
             } else {
                 // Keep deliberate log/warn-only terminal steps and gaps in the ladder.
@@ -591,16 +702,22 @@ impl AutomodEngine {
                 matched_rule: Some(rule.clone()),
                 dry_run: rule.dry_run,
             };
-            if is_more_severe(&pending, best.as_ref()) {
-                if let Some(step) = fallback_step {
-                    // Keep the best alternative in case another message takes the cooldown.
-                    velocity_fallback = Some((pending, step));
-                } else {
-                    best = Some(pending);
+            let reservation = if let Some(step) = fallback_step {
+                CandidateReservation::VelocityFallback {
+                    dry_run: pending.dry_run,
+                    step: step.clone(),
                 }
-            }
+            } else {
+                CandidateReservation::BuiltinThreshold {
+                    rule_id,
+                    dry_run: rule.dry_run,
+                    step: step.clone(),
+                }
+            };
+            candidates.push((pending, reservation));
         }
 
+        let mut best_custom: Option<PendingAction> = None;
         for (rule_id, rule) in &cfg.rules {
             if !jmodguard::custom_rules::is_custom_id(rule_id) || !rule.enabled {
                 continue;
@@ -665,21 +782,67 @@ impl AutomodEngine {
             if matches!(kind, "pattern" | "word") {
                 pending.match_content = Some(ctx.content.to_owned());
             }
-            if is_more_severe(&pending, best.as_ref()) {
-                best = Some(pending);
+            if is_more_severe(&pending, best_custom.as_ref()) {
+                best_custom = Some(pending);
             }
         }
-        // A fallback stored above already beat the earlier rules. It wins ties
-        // with later rules, just as it would in the normal traversal.
-        if let Some((pending, step)) = velocity_fallback
-            && best
-                .as_ref()
-                .is_none_or(|best| !is_more_severe(best, Some(&pending)))
-            && self.reserve_velocity_fallback((ctx.guild_id, ctx.author_id), pending.dry_run, step)
-        {
-            return Some(pending);
+        if let Some(custom) = best_custom {
+            candidates.push((custom, CandidateReservation::None));
         }
-        best
+
+        // Stable descending sort preserves RULE_IDS tie-breaking (including
+        // velocity fallback winning ties with later rules) and built-in
+        // precedence over equal-severity custom rules, while falling back to
+        // the next highest-ranked eligible candidate if a concurrent evaluation
+        // already reserved the top candidate's threshold or cooldown.
+        candidates.sort_by(|(a, _), (b, _)| {
+            (
+                !b.dry_run,
+                jmodguard::custom_rules::action_rank(&b.action.action),
+            )
+                .cmp(&(
+                    !a.dry_run,
+                    jmodguard::custom_rules::action_rank(&a.action.action),
+                ))
+        });
+
+        for (pending, reservation) in candidates {
+            let reserved = match reservation {
+                CandidateReservation::None => true,
+                CandidateReservation::BuiltinThreshold {
+                    rule_id,
+                    dry_run,
+                    step,
+                } => self.reserve_fired((ctx.guild_id, ctx.author_id), rule_id, dry_run, &step),
+                CandidateReservation::VelocityFallback { dry_run, step } => {
+                    self.reserve_velocity_fallback((ctx.guild_id, ctx.author_id), dry_run, &step)
+                }
+            };
+            if reserved {
+                return Some(pending);
+            }
+        }
+        None
+    }
+
+    fn reserve_fired(
+        &self,
+        key: (u64, u64),
+        rule_id: &'static str,
+        dry_run: bool,
+        step: &ActionDef,
+    ) -> bool {
+        let Some(mut bucket) = self.state.get_mut(&key) else {
+            return false;
+        };
+        let Some(state) = bucket.rules.get_mut(&(rule_id, dry_run)) else {
+            return false;
+        };
+        if state.fired.state(step.at) != ThresholdState::Available {
+            return false;
+        }
+        state.fired.reserve(step);
+        true
     }
 
     fn reserve_velocity_fallback(&self, key: (u64, u64), dry_run: bool, step: &ActionDef) -> bool {
@@ -697,29 +860,8 @@ impl AutomodEngine {
         true
     }
 
-    /// Counts this message's mentions plus recent mentions in the window.
-    fn trigger_mention_spam(&self, rule: &RuleDef, ctx: &MsgCtx<'_>, now: AutomodInstant) -> bool {
-        let window = Duration::from_secs(
-            param_u64(rule, "window_secs", 10).clamp(1, crate::types::AUTOMOD_WINDOW_MAX_SECS),
-        );
-        let max_total = param_u64(rule, "max_mentions_in_window", 5) as usize;
-
-        let mut total = ctx.everyone_mentions + ctx.here_mentions + ctx.role_mentions;
-        if let Some(bucket) = self.state.get(&(ctx.guild_id, ctx.author_id)) {
-            // Mention counts are detection history, shared by both modes.
-            for ((rid, _), s) in bucket.rules.iter() {
-                if *rid == "mention_spam" {
-                    total += s
-                        .events
-                        .iter()
-                        .filter(|e| now.duration_since(e.at) < window)
-                        .count();
-                }
-            }
-        }
-        total > max_total
-    }
-
+    /// Returns true only when `content` contains at least one invite link and
+    /// every invite code in `content` is explicitly allowlisted.
     fn invite_allowed(&self, rule: &RuleDef, content: &str) -> bool {
         let Some(allow) = rule
             .params
@@ -731,10 +873,17 @@ impl AutomodEngine {
         if allow.is_empty() || !allow.iter().all(serde_json::Value::is_string) {
             return false;
         }
-        INVITE_RE.captures_iter(content).any(|c| {
-            c.get(1)
-                .is_some_and(|m| allow.iter().any(|a| a.as_str() == Some(m.as_str())))
-        })
+        let mut saw_invite = false;
+        for capture in INVITE_RE.captures_iter(content) {
+            saw_invite = true;
+            let allowed = capture
+                .get(1)
+                .is_some_and(|m| allow.iter().any(|a| a.as_str() == Some(m.as_str())));
+            if !allowed {
+                return false;
+            }
+        }
+        saw_invite
     }
 }
 
@@ -2974,7 +3123,7 @@ mod tests {
     async fn dry_run_velocity_does_not_displace_a_live_action() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("velocity").unwrap().dry_run = true;
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "ordinary message", 0, false, false);
         for id in 1..=9 {
@@ -3024,7 +3173,7 @@ mod tests {
     fn dry_run_known_spam_does_not_displace_a_live_action() {
         let mut cfg = default_automod_config();
         cfg.rules.get_mut("known_spam").unwrap().dry_run = true;
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         cfg.known_spam =
             jmodguard::known_spam::CompiledList::new(&[jmodguard::known_spam::Entry::new(
                 "url",
@@ -3072,7 +3221,7 @@ mod tests {
     #[test]
     fn only_mention_spam_keeps_strike_timestamps() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "scam", 0, false, false);
         for id in 1..=3 {
@@ -3085,7 +3234,7 @@ mod tests {
             .unwrap();
         let badword = &bucket.rules[&("badword", false)];
         assert_eq!(badword.strikes, 3);
-        assert!(badword.events.is_empty());
+        assert!(bucket.mention_events.is_empty());
     }
 
     // The mode can change while the executor awaits enrollment and reloads
@@ -3351,12 +3500,12 @@ mod tests {
         let newer = older + Duration::from_secs(10);
         let mut state = RuleState::default();
         // Concurrent evaluations record the newer strike first.
-        assert_eq!(state.record_strike(newer, false), 1);
-        assert_eq!(state.record_strike(older, false), 2);
+        assert_eq!(state.record_strike(newer), 1);
+        assert_eq!(state.record_strike(older), 2);
         // The older strike has expired, the newer one has not.
         let check = older + STRIKE_RETENTION + Duration::from_secs(5);
         assert!(state.prune(check, STRIKE_RETENTION) == RuleRetention::Retained);
-        assert_eq!(state.record_strike(check, false), 3);
+        assert_eq!(state.record_strike(check), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3396,7 +3545,7 @@ mod tests {
     #[test]
     fn default_badword_ladder_escalates_on_distinct_matches() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let engine = AutomodEngine::new();
         let mut message = msg(1, "scam", 0, false, false);
         for (strike, expected) in [
@@ -3422,7 +3571,7 @@ mod tests {
     #[test]
     fn stronger_live_action_wins_in_either_rule_order() {
         let mut cfg = default_automod_config();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let message = msg(1, "scam https://discord.gg/test", 0, false, false);
 
         // Badword is visited first. Keep both rules live and move the ban
@@ -3455,7 +3604,7 @@ mod tests {
     }
 
     fn assert_legacy_windows(cases: &[(u64, u64, bool)]) {
-        use super::{AuthorState, AutomodInstant, RuleState, WindowEvent};
+        use super::{AuthorState, AutomodInstant, MentionEvent};
         use std::time::Duration;
         for id in ["mention_spam", "velocity"] {
             for &(window, age_ms, expected) in cases {
@@ -3470,24 +3619,19 @@ mod tests {
                 if id == "velocity" {
                     bucket.velocity_events.extend([at, now]);
                 } else {
-                    bucket.rules.insert(
-                        (id, false),
-                        RuleState {
-                            events: std::collections::VecDeque::from([WindowEvent { at }]),
-                            last_event: Some(at),
-                            ..Default::default()
-                        },
-                    );
+                    bucket
+                        .mention_events
+                        .push_back(MentionEvent { at, count: 1 });
                 }
                 engine.state.insert((1, 42), bucket);
-                let mut ctx = msg(1, "", 0, false, false);
-                ctx.role_mentions = 1;
                 let triggered = || {
+                    let Some(bucket) = engine.state.get(&(1, 42)) else {
+                        return false;
+                    };
                     if id == "mention_spam" {
-                        engine.trigger_mention_spam(&rule, &ctx, now)
+                        bucket.mentions_over_limit(&rule, 1, now)
                     } else {
                         // The newest observation is the current message.
-                        let bucket = engine.state.get(&(1, 42)).unwrap();
                         bucket.velocity_over_limit(&rule, bucket.velocity_events.len() - 1)
                     }
                 };
@@ -3560,7 +3704,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -3609,7 +3753,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: CachedGuildConfig::compile_custom_words(rules),
             custom_patterns: patterns.clone(),
         }
@@ -3916,13 +4060,14 @@ mod tests {
         let rule = custom_rule(serde_json::json!({}), "delete");
         let rules = HashMap::from([("badword".to_owned(), rule)]);
         let mut cfg = test_cfg(&rules, &HashMap::new());
-        cfg.regexes = jmodguard::normalize::badword_patterns("scam, pump and dump, c++")
-            .unwrap()
-            .iter()
-            .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
-            .collect();
-        cfg.regexes
-            .push(jmodguard::normalize::compile_user_regex("^LEGACY$").unwrap());
+        let mut regexes: Vec<_> =
+            jmodguard::normalize::badword_patterns("scam, pump and dump, c++")
+                .unwrap()
+                .iter()
+                .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
+                .collect();
+        regexes.push(jmodguard::normalize::compile_user_regex("^LEGACY$").unwrap());
+        cfg.regexes = regexes.into();
         for (content, expected) in [
             ("5c@m", true),
             ("a s c a m here", true),
@@ -4585,7 +4730,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -4850,7 +4995,7 @@ mod tests {
             known_bad_hashes: Default::default(),
             known_spam: Default::default(),
             log_filters: HashMap::new(),
-            regexes: Vec::new(),
+            regexes: crate::state::BadwordMatcher::default(),
             custom_words: Default::default(),
             custom_patterns: HashMap::new(),
         };
@@ -5641,7 +5786,7 @@ mod tests {
             .zip(crate::defaults::default_rules())
             .map(|(id, r)| (id.into(), r))
             .collect();
-        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()];
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
         let mut message = msg(2, "scam", 0, false, false);
         message.account_age_days = Some(30);
         let action = AutomodEngine::new().evaluate(&cfg, &message).unwrap();
@@ -8957,5 +9102,301 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_file(&path);
         crate::tenant::remove_sidecars(&path);
+    }
+
+    #[test]
+    fn invite_allowlist_requires_every_invite_in_message_to_be_allowed() {
+        let engine = AutomodEngine::new();
+        let mut rule = crate::defaults::default_rules()
+            .into_iter()
+            .find(|rule| rule.name == "Invite links")
+            .unwrap();
+        rule.params = serde_json::json!({"allowlist_codes": ["Allowed-Code", "second"]});
+        assert!(engine.invite_allowed(
+            &rule,
+            "https://discord.gg/Allowed-Code https://discord.com/invite/second"
+        ));
+        assert!(
+            !engine.invite_allowed(
+                &rule,
+                "https://discord.gg/Allowed-Code https://discord.gg/evil-scam"
+            ),
+            "a single allowlisted invite must not bypass disallowed invites in the same message"
+        );
+        assert!(
+            !engine.invite_allowed(&rule, "no invite links here"),
+            "messages without invites must not report invite_allowed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_accumulates_sub_threshold_messages_and_ignores_zero_mentions() {
+        use std::time::Duration;
+        let mut cfg = default_automod_config();
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["window_secs"] = serde_json::json!(10);
+        mention.params["max_mentions_in_window"] = serde_json::json!(5);
+        let engine = AutomodEngine::new();
+
+        // Two sub-threshold messages (3 + 3 = 6 > 5) inside the window must trigger.
+        let mut m1 = msg(1, "hi", 0, false, false);
+        m1.role_mentions = 3;
+        assert!(engine.evaluate(&cfg, &m1).is_none());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut m2 = msg(1, "hi again", 0, false, false);
+        m2.message_id = 2;
+        m2.role_mentions = 3;
+        let fired = engine
+            .evaluate(&cfg, &m2)
+            .expect("6 mentions in 2s must trigger mention_spam");
+        assert_eq!(fired.rule_id, "mention_spam");
+
+        // A follow-up message with zero mentions must neither trigger
+        // mention_spam nor increment its strike count.
+        let strikes_before = engine
+            .state
+            .get(&(m2.guild_id, m2.author_id))
+            .unwrap()
+            .rules[&("mention_spam", false)]
+            .strikes;
+        let mut m3 = msg(1, "no mentions here", 0, false, false);
+        m3.message_id = 3;
+        assert!(engine.evaluate(&cfg, &m3).is_none());
+        let strikes_after = engine
+            .state
+            .get(&(m3.guild_id, m3.author_id))
+            .unwrap()
+            .rules[&("mention_spam", false)]
+            .strikes;
+        assert_eq!(
+            strikes_after, strikes_before,
+            "zero-mention follow-up must not increment mention_spam strikes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_preserves_counts_above_exact_history_cap() {
+        use std::time::Duration;
+        let mut cfg = default_automod_config();
+        cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["window_secs"] = serde_json::json!(60);
+        mention.params["max_mentions_in_window"] = serde_json::json!(300);
+        let engine = AutomodEngine::new();
+
+        for i in 1..=300u64 {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            let mut m = msg(1, "ping", 0, false, false);
+            m.message_id = i;
+            m.role_mentions = 1;
+            assert!(
+                engine.evaluate(&cfg, &m).is_none(),
+                "must not fire at {i} <= 300"
+            );
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let mut m301 = msg(1, "ping", 0, false, false);
+        m301.message_id = 301;
+        m301.role_mentions = 1;
+        let fired = engine
+            .evaluate(&cfg, &m301)
+            .expect("301st single-mention message must exceed limit 300");
+        assert_eq!(fired.rule_id, "mention_spam");
+
+        // Exercise > MAX_MENTION_EVENTS distinct timestamps within STRIKE_RETENTION
+        // and verify retained history caps at MAX_MENTION_EVENTS.
+        let mut cap_cfg = default_automod_config();
+        cap_cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let cap_mention = cap_cfg.rules.get_mut("mention_spam").unwrap();
+        cap_mention.params["window_secs"] = serde_json::json!(600);
+        cap_mention.params["max_mentions_in_window"] = serde_json::json!(5000);
+        for i in 1..=(super::MAX_MENTION_EVENTS as u64 + 16) {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut m = msg(1, "cap", 0, false, false);
+            m.author_id = 43;
+            m.message_id = 10_000 + i;
+            m.role_mentions = 1;
+            let _ = engine.evaluate(&cap_cfg, &m);
+        }
+        let cap_bucket = engine.state.get(&(1, 43)).unwrap();
+        assert_eq!(
+            cap_bucket.mention_events.len(),
+            super::MAX_MENTION_EVENTS,
+            "mention history must remain strictly bounded at MAX_MENTION_EVENTS"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mention_spam_preserves_exact_cutoff_after_heavy_burst() {
+        use std::time::Duration;
+        let mut cfg = default_automod_config();
+        cfg.rules.get_mut("velocity").unwrap().enabled = false;
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["window_secs"] = serde_json::json!(10);
+        mention.params["max_mentions_in_window"] = serde_json::json!(5);
+        let engine = AutomodEngine::new();
+
+        // Populate >256 earlier expired observations before the active 10s window.
+        for i in 1..=260u64 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let mut m = msg(1, "old", 0, false, false);
+            m.message_id = i;
+            m.role_mentions = 1;
+            let _ = engine.evaluate(&cfg, &m);
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        // Release any strike reserved during warmup.
+        engine.release_fired(1, 42, "mention_spam", false, 1);
+
+        // 2 mentions at t=0, 3 mentions at t+500ms (total 5 <= 5).
+        let mut t0 = msg(1, "t0", 0, false, false);
+        t0.message_id = 500;
+        t0.role_mentions = 2;
+        assert!(engine.evaluate(&cfg, &t0).is_none());
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let mut t500 = msg(1, "t500", 0, false, false);
+        t500.message_id = 501;
+        t500.role_mentions = 3;
+        assert!(engine.evaluate(&cfg, &t500).is_none());
+
+        // At t+10.25s, t=0 has expired (>= 10s) while t+500ms (9.75s) is still
+        // in-window. Adding 2 mentions must total 3 + 2 = 5 <= 5 (would be 7 > 5
+        // if t=0 were wrongly retained), and adding 1 more must reach 6 > 5
+        // (would be 3 <= 5 if t+500ms were wrongly evicted with t=0).
+        tokio::time::advance(Duration::from_millis(9_750)).await;
+        let mut t10250a = msg(1, "t10250a", 0, false, false);
+        t10250a.message_id = 502;
+        t10250a.role_mentions = 2;
+        assert!(
+            engine.evaluate(&cfg, &t10250a).is_none(),
+            "expired t=0 observation must not push 3 + 2 = 5 over limit 5"
+        );
+
+        let mut t10250b = msg(1, "t10250b", 0, false, false);
+        t10250b.message_id = 503;
+        t10250b.role_mentions = 1;
+        let fired = engine
+            .evaluate(&cfg, &t10250b)
+            .expect("3 mentions at +500ms + 2 + 1 at +10.25s must exceed limit 5");
+        assert_eq!(fired.rule_id, "mention_spam");
+    }
+
+    #[test]
+    fn displaced_builtin_rule_releases_its_threshold_reservation() {
+        let mut cfg = default_automod_config();
+        // mention_spam runs before badword in RULE_IDS; make mention_spam warn
+        // at strike 1 and badword ban at strike 1 so badword displaces mention_spam.
+        cfg.regexes = vec![jmodguard::normalize::compile_user_regex("scam").unwrap()].into();
+        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+        mention.params["max_mentions_in_window"] = serde_json::json!(2);
+        mention.actions = vec![crate::types::ActionDef {
+            at: 1,
+            action: "warn".into(),
+            duration_minutes: 0,
+            delete_days: 0,
+            purge_last_hour: false,
+            reason: "Mentions".into(),
+        }];
+        let badword = cfg.rules.get_mut("badword").unwrap();
+        badword.actions = vec![crate::types::ActionDef {
+            at: 1,
+            action: "ban".into(),
+            duration_minutes: 0,
+            delete_days: 0,
+            purge_last_hour: false,
+            reason: "Badword".into(),
+        }];
+
+        let engine = AutomodEngine::new();
+        let mut combined = msg(1, "scam", 0, false, false);
+        combined.role_mentions = 3;
+        let winner = engine
+            .evaluate(&cfg, &combined)
+            .expect("badword ban should win");
+        assert_eq!(winner.rule_id, "badword");
+
+        // mention_spam was displaced, so its strike-1 reservation must NOT stay locked.
+        let mut mention_only = msg(1, "clean", 0, false, false);
+        mention_only.message_id = 2;
+        mention_only.role_mentions = 3;
+        let follow_up = engine
+            .evaluate(&cfg, &mention_only)
+            .expect("displaced mention_spam threshold must remain available");
+        assert_eq!(follow_up.rule_id, "mention_spam");
+        assert_eq!(follow_up.action.action, "warn");
+
+        // Conversely, the winning badword strike-1 reservation must remain held.
+        let mut badword_again = msg(1, "scam", 0, false, false);
+        badword_again.message_id = 3;
+        assert!(
+            engine.evaluate(&cfg, &badword_again).is_none(),
+            "winning badword strike-1 reservation must remain held"
+        );
+    }
+
+    #[test]
+    fn badword_matcher_matches_sequential_regexes_and_borrows_clean_ascii() {
+        use super::MessageText;
+        let alpha_tag = |i: usize| -> String {
+            let a = (b'a' + (i / 26) as u8) as char;
+            let b = (b'a' + (i % 26) as u8) as char;
+            format!("forbidden{a}{b}")
+        };
+        let mut pattern_strs: Vec<String> =
+            (0..200).map(|i| format!(r"\b{}\b", alpha_tag(i))).collect();
+        pattern_strs.push("^RAWONLY$".to_owned());
+        let patterns: Vec<regex::Regex> = pattern_strs
+            .iter()
+            .map(|p| jmodguard::normalize::compile_user_regex(p).unwrap())
+            .collect();
+        let matcher = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
+        // Identical validated pattern lists reuse the cached compiled matcher.
+        let matcher_reused = crate::state::BadwordMatcher::from_patterns(&pattern_strs);
+        assert!(!matcher_reused.is_empty());
+        assert!(
+            matcher.shares_compiled_state(&matcher_reused),
+            "identical pattern lists must reuse the cached Arc<BadwordMatcherInner>"
+        );
+
+        // Clean lowercase ASCII returns slices borrowing `clean.raw` without
+        // populating the lazy `normalized` or `compact` OnceCell buffers.
+        let clean = MessageText::new("just_a_normal_single_word");
+        assert!(std::ptr::eq(clean.normalized(), clean.raw));
+        assert!(std::ptr::eq(clean.compact(), clean.raw));
+        assert!(!clean.matches_badword(&matcher));
+        assert!(clean.normalized.get().is_none());
+        assert!(clean.compact.get().is_none());
+
+        let cases = [
+            // Misses (ASCII + Unicode with accents/emoji)
+            (
+                "ordinary discord chat message with nothing bad inside",
+                false,
+            ),
+            ("hello world 12345 testing leetspeak", false),
+            ("naïve résumé and café ☕ what a lovely place!", false),
+            // Raw-only match (would miss if lowercased/normalized)
+            ("RAWONLY", true),
+            // Normalized-pass matches (uppercase, leetspeak, combining accents)
+            ("FORBIDDENAA", true),
+            ("check f0rb1dd3nhr please", true),
+            ("café fôrbíddénab ☕", true),
+            // Compact-pass match (spaced out bypass)
+            ("f o r b i d d e n a c", true),
+        ];
+        for (sample, expected) in cases {
+            let text = MessageText::new(sample);
+            let ref_norm = normalize::normalize_lenient(sample);
+            let ref_compact = normalize::compact_normalized(&ref_norm);
+            assert_eq!(text.normalized(), ref_norm, "normalized drift on {sample}");
+            assert_eq!(text.compact(), ref_compact, "compact drift on {sample}");
+            let seq = patterns.iter().any(|r| r.is_match(sample))
+                || patterns.iter().any(|r| r.is_match(&ref_norm))
+                || patterns.iter().any(|r| r.is_match(&ref_compact));
+            assert_eq!(seq, expected, "unexpected baseline expectation on {sample}");
+            assert_eq!(text.matches_badword(&matcher), seq, "mismatch on {sample}");
+        }
     }
 }

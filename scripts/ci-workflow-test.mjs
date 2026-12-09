@@ -454,7 +454,7 @@ for (const [event, ref, expected] of [
   assert.equal(Function("github", `return (${saveIf});`)({ event_name: event, ref }), expected,
     `${event} ${ref} dependency cache save`);
 }
-for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot", "rust-integration", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
+for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot", "rust-integration", "rust-updater", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
   const evaluate = (key, block = jobs.get("checks"), github = {}) => {
     const match = block.match(new RegExp(`${key}: \\$\\{\\{ (.+) \\}\\}`));
     assert.ok(match, `missing ${key} workflow binding`);
@@ -831,7 +831,7 @@ try {
     const directCtx = { ...nonMainCtx, inputs: { source_sha: releaseMeta, validated_sha: head } };
     assert.equal(binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", directCtx), "");
     assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", directCtx), "");
-    assert.equal(matrix(directCtx).include.length, 11, `${event_name} (${ref}) must run all eleven lanes`);
+    assert.equal(matrix(directCtx).include.length, 12, `${event_name} (${ref}) must run all twelve lanes`);
   }
 
   for (const [source, expectedLanes] of [
@@ -856,8 +856,8 @@ try {
       assert.deepEqual(planMatrix.include.map(item => item.lane), expectedLanes,
         "descendant release source must select only affected lanes");
     } else {
-      assert.equal(planMatrix.include.length, 11,
-        "non-descendant or unclassified release source must run all eleven lanes");
+      assert.equal(planMatrix.include.length, 12,
+        "non-descendant or unclassified release source must run all twelve lanes");
     }
     assert.equal(git("rev-parse", "HEAD"), source);
     // The provider gate result is simulated. The staging matrix builds the
@@ -884,7 +884,7 @@ try {
   // Missing or invalid validated_sha with a descendant source must fail closed to all lanes.
   for (const badBase of ["", "not-a-sha", "f".repeat(40)]) {
     const badCtx = { ...context, inputs: { source_sha: releaseMeta, validated_sha: badBase } };
-    assert.equal(matrix(badCtx).include.length, 11, `invalid validated_sha (${badBase}) must run all eleven lanes`);
+    assert.equal(matrix(badCtx).include.length, 12, `invalid validated_sha (${badBase}) must run all twelve lanes`);
   }
 
   // An older pinned release checkout (predating JMODGUARD_REQUIRE_DESCENDANT)
@@ -1679,7 +1679,7 @@ try {
     fs.copyFileSync(path.join(root, "scripts", file), path.join(repo, "scripts", file));
   }
   const record = name => `printf '%s\\n' ${name} >>"$AFFECTED_CALLS"\n`;
-  const contractGates = ["select-checks-test.sh", "check-pinned-facts.sh", "public-install-acceptance-test.sh", "dependabot-config-test.sh"];
+  const contractGates = ["select-checks-test.sh", "check-pinned-facts.sh", "check-smt-models.sh", "public-install-acceptance-test.sh", "dependabot-config-test.sh"];
   for (const gate of contractGates) fs.writeFileSync(path.join(repo, "scripts", gate), record(gate));
   const nodeContractGates = ["ci-workflow-test.mjs", "check-test-flakes.test.mjs", "check-test-flakes.mjs"];
   for (const gate of nodeContractGates) {

@@ -52,7 +52,7 @@ groups=(
   contracts frontend fmt dylint
   api-clippy api-embed-clippy api-test api-no-default api-build
   bot-clippy bot-test bot-build
-  runtime updater core
+  runtime-clippy runtime updater-clippy updater core-clippy core
   integration-clippy integration
   boundaries publish-tests bootstrap pullfrog runner-tests
   supply-chain remote-database
@@ -103,6 +103,21 @@ add_bot() {
   add bot-build
 }
 
+add_runtime() {
+  add runtime-clippy
+  add runtime
+}
+
+add_updater() {
+  add updater-clippy
+  add updater
+}
+
+add_core() {
+  add core-clippy
+  add core
+}
+
 add_integration() {
   add integration-clippy
   add integration
@@ -123,9 +138,12 @@ all_rust() {
   dylint_full=1
   add_api
   add_bot
+  add_runtime
+  add_updater
+  add_core
   add_integration
   local group
-  for group in fmt dylint runtime updater core boundaries supply-chain remote-database publish-tests bootstrap; do
+  for group in fmt dylint boundaries supply-chain remote-database publish-tests bootstrap; do
     add "$group"
   done
 }
@@ -137,9 +155,11 @@ all_rust() {
 core_consumers() {
   add_api
   add_bot
+  add_updater
+  add_core
   add_integration
   local group
-  for group in fmt dylint updater core boundaries remote-database; do
+  for group in fmt dylint boundaries remote-database; do
     add "$group"
   done
 }
@@ -147,7 +167,7 @@ core_consumers() {
 # jmodguard-runtime is a direct dependency of jmodguard (core);
 # bot/API consume it through the root crate. Exercise those groups on runtime edits.
 runtime_consumers() {
-  add core
+  add_core
   add_integration
 }
 
@@ -162,7 +182,7 @@ updater_consumers() {
 # API, updater and remote database tests exercise the bot.
 bot_consumers() {
   add_api
-  add updater
+  add_updater
   add remote-database
 }
 
@@ -251,12 +271,12 @@ classify() {
       return
       ;;
     crates/runtime/Cargo.toml)
-      add fmt; add dylint; add runtime; add boundaries; add supply-chain
+      add fmt; add dylint; add_runtime; add boundaries; add supply-chain
       runtime_consumers
       return
       ;;
     crates/updater/Cargo.toml)
-      add fmt; add dylint; add updater; add supply-chain
+      add fmt; add dylint; add_updater; add supply-chain
       updater_consumers
       return
       ;;
@@ -293,8 +313,14 @@ classify() {
       add boundaries
       return
       ;;
-    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|.githooks/*|scripts/install-git-hooks.sh)
+    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh)
       add contracts
+      return
+      ;;
+    tests/*.rs)
+      add fmt
+      add dylint
+      add_core
       return
       ;;
     scripts/pullfrog-command-check.mjs|scripts/pullfrog-command-check.test.mjs|.github/workflows/*|.github/dependabot.yml)
@@ -341,8 +367,8 @@ classify() {
       case "$crate" in
         api) add fmt; add dylint; add_api; add boundaries; add_integration ;;
         bot) add fmt; add dylint; add_bot; add boundaries; add_integration; bot_consumers ;;
-        runtime) add fmt; add dylint; add runtime; add boundaries; runtime_consumers ;;
-        updater) add fmt; add dylint; add updater; updater_consumers ;;
+        runtime) add fmt; add dylint; add_runtime; add boundaries; runtime_consumers ;;
+        updater) add fmt; add dylint; add_updater; updater_consumers ;;
         integration-tests) add fmt; add dylint; add_integration; add boundaries ;;
         *) all_groups "unclassified path: $path" ;;
       esac
@@ -421,7 +447,7 @@ esac
 # cargo deny / cargo audit stay on every plan that compiles or publishes Rust.
 ensure_supply_chain() {
   local group
-  for group in fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime updater core integration-clippy integration boundaries remote-database publish-tests bootstrap; do
+  for group in fmt dylint api-clippy api-embed-clippy api-test api-no-default api-build bot-clippy bot-test bot-build runtime-clippy runtime updater-clippy updater core-clippy core integration-clippy integration boundaries remote-database publish-tests bootstrap; do
     case " ${selected} " in
       *" ${group} "*) add supply-chain; return ;;
     esac
@@ -485,12 +511,17 @@ const selected = new Set(process.env.SELECTED.trim().split(/\s+/));
 const lanes = {
   quick: ["contracts", "fmt", "publish-tests", "bootstrap", "pullfrog", "runner-tests"],
   frontend: ["frontend"],
-  "rust-clippy": ["api-clippy", "api-embed-clippy", "bot-clippy", "integration-clippy", "boundaries"],
+  "rust-clippy": [
+    "api-clippy", "api-embed-clippy", "bot-clippy",
+    "runtime-clippy", "updater-clippy", "core-clippy",
+    "integration-clippy", "boundaries",
+  ],
   "rust-api": ["api-test"],
   "rust-api-no-default": ["api-no-default"],
   "rust-bot": ["bot-test"],
   "rust-integration": ["integration", "api-build", "bot-build"],
-  "rust-core": ["runtime", "updater", "core"],
+  "rust-updater": ["runtime", "updater"],
+  "rust-core": ["core"],
   dylint: ["dylint"],
   "supply-chain": ["supply-chain"],
   "remote-database": ["remote-database"],
