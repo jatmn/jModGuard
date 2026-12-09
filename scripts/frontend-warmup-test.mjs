@@ -81,8 +81,10 @@ test("isOriginStarting retries proxy and network failures until axum answers", (
 });
 
 test("waitForApiMe bootstraps with POST /api/me", async () => {
+  let requestedUrl;
   let method;
   const fetchImpl = async (url, opts) => {
+    requestedUrl = url;
     method = opts && opts.method;
     return {
       ok: true,
@@ -93,6 +95,7 @@ test("waitForApiMe bootstraps with POST /api/me", async () => {
   };
   const { waitForApiMe } = loadFrontend(fetchImpl);
   await waitForApiMe();
+  assert.equal(requestedUrl, "/api/me");
   assert.equal(method, "POST");
 });
 

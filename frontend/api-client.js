@@ -34,20 +34,29 @@ const ENROLLMENT_SCOPED_GET_SURFACES = new Set([
 const ENROLLMENT_PATH_RE =
   /^\/api\/guilds\/(\d+)\/(settings|rules|badwords|testbadwords|known-spam|known-bad-images|commands|templates|copy|logchannels|logfilters|ban|unban|actions|events|members|member-sync|bans|stats|analytics|cases|case-delete-roles|access-roles|server-names)(?:\/|\?|$)/;
 
-export function apiBase() {
-  return ((typeof window !== "undefined" && window.JMODGUARD_API_BASE) || "").replace(/\/$/, "");
+/** @typedef {{ JMODGUARD_API_BASE?: string, location?: { origin: string } }} ApiWindow */
+
+/** @param {ApiWindow} [win] */
+export function apiBase(win = typeof window !== "undefined" ? window : undefined) {
+  return (win?.JMODGUARD_API_BASE || "").replace(/\/$/, "");
 }
 
-/** @param {string} path */
-export function apiUrl(path) {
-  return apiBase() + path;
+/**
+ * @param {string} path
+ * @param {ApiWindow} [win]
+ */
+export function apiUrl(path, win) {
+  return apiBase(win) + path;
 }
 
-/** @param {string} path */
-export function authUrl(path) {
-  const base = apiBase();
+/**
+ * @param {string} path
+ * @param {ApiWindow} [win]
+ */
+export function authUrl(path, win = typeof window !== "undefined" ? window : undefined) {
+  const base = apiBase(win);
   if (!base) return path;
-  return `${base}${path}?return_to=${encodeURIComponent(window.location.origin)}`;
+  return `${base}${path}?return_to=${encodeURIComponent(win?.location?.origin ?? "")}`;
 }
 
 /**

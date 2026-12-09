@@ -1,6 +1,7 @@
 /**
  * Pure Bot Resources formatting, scaling, freshness, and billing math (#652).
  */
+import { formatExact } from "./format-numbers.js";
 
 export const RESOURCES_HELP = [
   "CPU and memory readings and limits come from the cgroups sampled by the bot and API.",
@@ -29,13 +30,6 @@ const BYTE_UNITS = [
   [1e3, "KB"],
 ];
 
-/** @param {number} value */
-function formatWholeNumber(value) {
-  const n = Math.trunc(Number(value) || 0);
-  const grouped = String(Math.abs(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  return (n < 0 ? "\u2212" : "") + grouped;
-}
-
 /**
  * @param {number | null | undefined} bytes
  * @returns {string | null}
@@ -55,7 +49,7 @@ export function formatBytes(bytes) {
 export function formatRate(value) {
   if (value == null || !Number.isFinite(value)) return null;
   if (value === 0) return "0";
-  return value >= 100 ? formatWholeNumber(Math.round(value)) : value >= 10 ? value.toFixed(1) : value.toFixed(2);
+  return value >= 100 ? formatExact(Math.round(value)) : value >= 10 ? value.toFixed(1) : value.toFixed(2);
 }
 
 /**

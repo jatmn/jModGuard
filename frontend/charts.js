@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 import { Button, Progress } from "../tools/webui/mantine.js";
+import { formatExact } from "./format-numbers.js";
+export { formatExact } from "./format-numbers.js";
 
 const h = React.createElement;
 
@@ -301,18 +303,6 @@ const COMPACT_UNITS = [
   [1e3, "k"],
 ];
 
-/** @param {number} value */
-function groupDigits(value) {
-  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
-
-// Exact integer with thousands separators, independent of the browser locale.
-/** @param {unknown} value */
-export function formatExact(value) {
-  const n = Math.trunc(Number(value) || 0);
-  return (n < 0 ? "\u2212" : "") + groupDigits(Math.abs(n));
-}
-
 // Short integer for tiles and axes: at most five characters plus the sign, so
 // tiles never wrap. Exact values stay in titles and accessible labels.
 /** @param {unknown} value */
@@ -320,7 +310,7 @@ export function formatCount(value) {
   const n = Math.trunc(Number(value) || 0);
   const abs = Math.abs(n);
   const sign = n < 0 ? "\u2212" : "";
-  if (abs < 10000) return sign + groupDigits(abs);
+  if (abs < 10000) return formatExact(n);
   for (const [size, unit] of COMPACT_UNITS) {
     if (abs >= size) {
       const scaled = abs / size;

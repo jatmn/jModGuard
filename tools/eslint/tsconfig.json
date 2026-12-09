@@ -34,6 +34,7 @@
     "../../frontend/charts.js",
     "../../frontend/administration.js",
     "../../frontend/api-client.js",
+    "../../frontend/format-numbers.js",
     "../../frontend/snowflake.js",
     "../../frontend/resource-format.js",
     "../../frontend/deletions-model.js",

@@ -4,7 +4,10 @@
 import assert from "./frontend-test-assert.mjs";
 import test from "node:test";
 import {
+  apiBase,
   apiError,
+  apiUrl,
+  authUrl,
   botActionPhase,
   canonicalSaveBody,
   isApiWarmup,
@@ -36,6 +39,20 @@ import {
   resourceFreshness,
 } from "../frontend/resource-format.js";
 import { parseLogFilterId, parseSnowflake, splitIds } from "../frontend/snowflake.js";
+
+test("api-client builds API and cross-origin auth URLs cleanly", () => {
+  assert.equal(apiBase({ JMODGUARD_API_BASE: "" }), "");
+  assert.equal(apiBase({ JMODGUARD_API_BASE: "https://api.example.test///" }), "https://api.example.test//");
+  assert.equal(apiBase({ JMODGUARD_API_BASE: "https://api.example.test/" }), "https://api.example.test");
+  assert.equal(apiUrl("/api/me", { JMODGUARD_API_BASE: "https://api.example.test/" }), "https://api.example.test/api/me");
+  assert.equal(apiUrl("/api/me", { JMODGUARD_API_BASE: "" }), "/api/me");
+
+  assert.equal(authUrl("/login", { JMODGUARD_API_BASE: "", location: { origin: "https://ui.example.test" } }), "/login");
+  assert.equal(
+    authUrl("/login", { JMODGUARD_API_BASE: "https://api.example.test/", location: { origin: "https://ui.example.test" } }),
+    "https://api.example.test/login?return_to=https%3A%2F%2Fui.example.test",
+  );
+});
 
 test("api-client classifies auth, rate-limit, warmup, and origin failures deterministically", () => {
   assert.equal(isUnauthenticated(apiError("nope", 401)), true);
