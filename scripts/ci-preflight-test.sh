@@ -228,7 +228,9 @@ echo 'ci-preflight test: missing setsid rejected before frontend setup'
 frontend_root="$fixture/frontend"
 mkdir -p "$frontend_root/scripts" "$frontend_root/tools/eslint/node_modules/eslint" "$frontend_root/tools/eslint/node_modules/.bin"
 printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/eslint"
-chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint"
+printf '#!/bin/bash\nexit 0\n' >"$frontend_root/tools/eslint/node_modules/.bin/tsc"
+chmod +x "$frontend_root/tools/eslint/node_modules/.bin/eslint" "$frontend_root/tools/eslint/node_modules/.bin/tsc"
+printf '{}\n' >"$frontend_root/tools/eslint/tsconfig.json"
 git init -q "$frontend_root"
 git -C "$frontend_root" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
   commit --allow-empty -qm 'Fixture base'
@@ -377,6 +379,8 @@ mapfile -t frontend_test_files < <(
 check_node_timeout_flag() {
   local major="$1" expected_timeout="$2" label="frontend Node major '$1'"
   run_fixture_preflight "$major" "$label" --only frontend
+  grep -Fq 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json' "$fixture/preflight.log" \
+    || fail "$label: frontend preflight must run tsc --noEmit"
   check_node_invocations "$label" "$expected_timeout" "${frontend_test_files[@]}" "$spaced_file"
 }
 
