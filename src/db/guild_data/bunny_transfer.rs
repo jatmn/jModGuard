@@ -35,7 +35,7 @@ impl GuildDataStore {
         sha256: String,
     ) -> Result<()> {
         self.check_target(&scope.placement)?;
-        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
+        write_fenced_scope!(self, scope, move |mut tx, scope| {
             let job = record(&tx, &scope, &id)?.ok_or(CaseError::Conflict)?.job;
             anyhow::ensure!(job.case_id == case && job.state == EvidenceState::Capturing && job.cancellation == EvidenceCancellation::NotCancelled, CaseError::Conflict);
             tx.ensure_mutation_receipt()?;

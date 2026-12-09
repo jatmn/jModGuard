@@ -43,6 +43,45 @@ macro_rules! read_active_scope {
     }};
 }
 
+// Start the write transaction at the consumer's call site so primary-statement
+// metrics keep the operation's file and line when the fence and scope checks are shared.
+macro_rules! write_fenced_scope {
+    ($store:expr, $scope:expr, $write:expr) => {{
+        let store = $store;
+        let scope = $scope;
+        async move {
+            store.refuse_fenced_guild_write(scope.guild_id()).await?;
+            let expected = store.expected.clone();
+            store
+                .db
+                .with_conn(move |conn| {
+                    let tx = conn.transaction_primary_write()?;
+                    GuildDataStore::write_verified_scope(tx, &expected, scope, $write)
+                })
+                .await
+        }
+    }};
+}
+
+macro_rules! write_confirmed_scope {
+    ($store:expr, $scope:expr, $write:expr) => {{
+        let store = $store;
+        let scope = $scope;
+        async move {
+            store.refuse_fenced_guild_write(scope.guild_id()).await?;
+            let expected = store.expected.clone();
+            let core = store.core.clone();
+            store
+                .db
+                .with_conn(move |conn| {
+                    let tx = conn.transaction_primary_write()?;
+                    GuildDataStore::write_confirmed_scope(tx, &core, &expected, scope, $write)
+                })
+                .await
+        }
+    }};
+}
+
 mod bunny_transfer;
 #[cfg(any(test, feature = "test-support"))]
 mod historical_schema;
@@ -1089,49 +1128,29 @@ impl GuildDataStore {
         Ok(())
     }
 
-    pub(super) async fn with_fenced_scope_write_tx<T, F>(
-        &self,
+    pub(super) fn write_verified_scope<T>(
+        tx: crate::db_compat::Transaction,
+        expected: &StoreRegistration,
         scope: GuildDataScope,
-        f: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T> + Send + 'static,
-    {
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_write()?;
-                tenant_logs::verify_scope(&tx, &expected, &scope, true)?;
-                f(tx, scope)
-            })
-            .await
+        write: impl FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T>,
+    ) -> Result<T> {
+        tenant_logs::verify_scope(&tx, expected, &scope, true)?;
+        write(tx, scope)
     }
 
-    pub(super) async fn with_confirmed_scope_write_tx<T, F>(
-        &self,
+    pub(super) fn write_confirmed_scope<T>(
+        tx: crate::db_compat::Transaction,
+        core: &Option<Db>,
+        expected: &StoreRegistration,
         scope: GuildDataScope,
-        f: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T> + Send + 'static,
-    {
-        self.refuse_fenced_guild_write(scope.guild_id()).await?;
-        let expected = self.expected.clone();
-        let core = self.core.clone();
-        self.db
-            .with_conn(move |conn| {
-                let tx = conn.transaction_primary_write()?;
-                if let Err(error) = Self::confirm_captured_enrollment(&core, &scope) {
-                    tx.finish_read()?;
-                    return Err(error);
-                }
-                tenant_logs::verify_scope(&tx, &expected, &scope, true)?;
-                f(tx, scope)
-            })
-            .await
+        write: impl FnOnce(crate::db_compat::Transaction, GuildDataScope) -> Result<T>,
+    ) -> Result<T> {
+        if let Err(error) = Self::confirm_captured_enrollment(core, &scope) {
+            tx.finish_read()?;
+            return Err(error);
+        }
+        tenant_logs::verify_scope(&tx, expected, &scope, true)?;
+        write(tx, scope)
     }
 
     fn check_target(&self, placement: &GuildPlacement) -> Result<()> {

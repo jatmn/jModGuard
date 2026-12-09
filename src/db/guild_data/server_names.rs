@@ -165,7 +165,7 @@ impl GuildDataStore {
         // Owned names may retain capacity after truncation. The write only needs JSON.
         drop(names);
         anyhow::ensure!(encoded.len() <= NAMES_MAX_BYTES, TenantDataError::Setting);
-        self.with_fenced_scope_write_tx(scope, move |mut tx, scope| {
+        write_fenced_scope!(self, scope, move |mut tx, scope| {
             let existing = read_names_row(&tx, &scope)?;
             if existing
                 .as_ref()
