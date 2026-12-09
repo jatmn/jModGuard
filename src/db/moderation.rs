@@ -961,7 +961,7 @@ pub enum GatewayBanWrite {
 /// active row with any other id, including none, is ended and kept as history. `Some`
 /// means a row was inserted or filled and the caller may publish. `None` means do not
 /// publish.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_enrolled_ban_if_absent(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
@@ -1032,7 +1032,7 @@ impl BanCaptureMatch {
 /// nothing is written) may take the deadline. A lift, replacement or newly
 /// recorded ban since the capture leaves `expiry_ban` empty: a check made
 /// before this transaction cannot authorize that rebinding.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_ban_if_absent_binding(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
@@ -1159,7 +1159,7 @@ pub async fn record_enrolled_ban(
     .map(|_| ())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_enrolled_ban_with_identity(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
@@ -1207,7 +1207,7 @@ pub async fn record_enrolled_ban_with_identity(
 /// an earlier ban cycle is ended and replaced when `member_was_banned` is false,
 /// an intervening unban was observed, the row is already attributed to a prior
 /// manual ban, or a bot echo belongs to a different attempt.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_gateway_ban(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
@@ -1254,7 +1254,7 @@ impl From<Option<i64>> for GatewayBanAuditEntries {
 }
 
 /// Like [`record_gateway_ban`], but accepts the Discord audit-log entry id for this delivery when known.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn record_gateway_ban_with_audit(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
@@ -2091,7 +2091,7 @@ pub async fn gateway_manual_ban_audit_entry_is_known(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn record_gateway_ban_conn(
     conn: &mut Connection,
     enrollment: &GuildEnrollment,
@@ -2413,7 +2413,6 @@ fn active_ban_conflict(error: &anyhow::Error) -> bool {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn attribute_enrolled_ban(
     db: &Db,
     enrollment: Option<GuildEnrollment>,

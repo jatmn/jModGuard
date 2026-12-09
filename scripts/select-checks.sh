@@ -321,6 +321,7 @@ classify() {
       add fmt
       add dylint
       add_core
+      add boundaries
       return
       ;;
     scripts/pullfrog-command-check.mjs|scripts/pullfrog-command-check.test.mjs|.github/workflows/*|.github/dependabot.yml)
@@ -336,8 +337,9 @@ classify() {
       add fmt
       add dylint
       add remote-database
-      # The scalar-prefix scan reads these files. Skipping boundaries here lets
-      # a private chars().take land, then fail the next full boundaries run.
+      # The argument-count and scalar-prefix scans read these files. Skipping
+      # boundaries here lets a stale allow or chars().take land, then fail the
+      # next full boundaries run.
       add boundaries
       return
       ;;

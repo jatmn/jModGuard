@@ -840,7 +840,7 @@ impl AutomodDeleteMarks {
         Some(GatewayDeleteObservation::PendingAutomod)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn settle_unmarked(
         &mut self,
         guild: u64,
@@ -1174,7 +1174,7 @@ impl AutomodDeleteMarks {
         self.insert_attempt(guild, channel, message, rule_id, rule_name, "", now)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn insert_attempt(
         &mut self,
         guild: u64,
@@ -2012,7 +2012,7 @@ impl AutomodDeleteMarkAccess {
     }
 
     /// Settle a prepared delete after REST success.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// `individual_route` is `automod_delete` or its `message_delete` fallback.
     /// `bulk_route` is `message_bulk_delete`. Stored marks ignore those flags
     /// and use the placement owner recorded earlier.

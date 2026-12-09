@@ -89,7 +89,7 @@ expect "contracts boundaries supply-chain" scripts/check-service-boundaries.sh
 expect_each "contracts pullfrog" \
   scripts/pullfrog-command-check.mjs scripts/pullfrog-command-check.test.mjs .github/workflows/pullfrog.yml .github/dependabot.yml
 expect_each "contracts" scripts/public-install-acceptance-test.sh scripts/dependabot-config-test.sh scripts/check-pinned-facts.sh scripts/check-smt-models.sh tests/models/case-pagination.smt2 tests/models/expected-verdicts.tsv .githooks/pre-push scripts/install-git-hooks.sh
-expect "contracts fmt dylint $core_groups supply-chain" tests/libsql_sqlite3_parser_utf8.rs
+expect "contracts fmt dylint $core_groups boundaries supply-chain" tests/libsql_sqlite3_parser_utf8.rs
 # The runner regression suites follow their own inputs, not application code.
 expect "contracts runner-tests supply-chain" scripts/ci-ensure-cargo-tool.sh
 expect "contracts frontend runner-tests" scripts/ci-frontend-node-timeout.sh

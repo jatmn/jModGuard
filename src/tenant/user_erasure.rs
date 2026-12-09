@@ -56,7 +56,7 @@ impl TenantRuntime {
     /// Apply a handler step. Confirm and Retry also mark the guild for the bot
     /// task, under the same per-guild lock the task holds while it reads queued
     /// requests and clears the marker, so the two cannot interleave.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn step_deletion_request(
         &self,
         enrollment: GuildEnrollment,

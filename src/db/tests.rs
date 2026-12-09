@@ -6275,7 +6275,7 @@ async fn copy_rules_fixture(
 
 // Exercise both public copy APIs and the dashboard's control dispatch, including
 // global sources/targets. Expected text is supplied independently of the guard.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn assert_invite_copy_case(
     template: &MigratedTemplate,
     mode: &str,

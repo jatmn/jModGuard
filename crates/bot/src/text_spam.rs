@@ -401,7 +401,10 @@ impl Detector {
         })
     }
 
-    #[allow(clippy::too_many_arguments)] // Private bounded admission tuple, no external API.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Private bounded admission tuple, no external API."
+    )]
     fn admit(
         &self,
         guild: u64,
@@ -874,7 +877,7 @@ pub(crate) fn observe_update(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn consider(
     app: &Arc<BotState>,
     ctx: &Context,

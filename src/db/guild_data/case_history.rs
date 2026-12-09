@@ -206,7 +206,6 @@ impl GuildDataStore {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn append_history(
         &self,
         scope: GuildDataScope,

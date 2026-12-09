@@ -244,7 +244,7 @@ pub(crate) fn receive_unban(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn receive_audit(
     app: Arc<BotState>,
     guild: u64,

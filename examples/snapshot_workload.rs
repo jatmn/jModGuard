@@ -33,7 +33,7 @@ async fn main() {
         let system: u64 = fields.next()?.parse().ok()?;
         user.checked_add(system)
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn report(
         store: &GuildDataStore,
         scope_label: &str,

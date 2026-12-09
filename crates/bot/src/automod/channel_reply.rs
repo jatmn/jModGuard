@@ -57,7 +57,7 @@ impl Replies {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn send(
         &self,
         activation: &Arc<Activation>,

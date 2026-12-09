@@ -128,7 +128,7 @@ impl RecentMessages {
 
 /// A successful ban supplies Discord's server-side deletion window. Sweep any
 /// remaining tracked messages for the same enrollment without fetching history.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn sweep_after_ban<F: Future<Output = bool> + Send>(
     app: &std::sync::Arc<BotState>,
     http: &Http,
@@ -168,7 +168,7 @@ pub(crate) enum TrackedDelete<'a> {
 
 /// Delete only identities already observed through the Gateway. Admission can
 /// be refreshed before each request, within the same deadline as the sweep.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn sweep_tracked_messages<F: Future<Output = bool> + Send>(
     app: &std::sync::Arc<BotState>,
     http: &Http,

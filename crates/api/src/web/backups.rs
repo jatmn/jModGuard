@@ -2322,7 +2322,7 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn send_req(
         router: &axum::Router,
         method: &str,
