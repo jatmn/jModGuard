@@ -4,6 +4,7 @@
 //! 1. Bot + API open the same SQLite file (migrate true / false).
 //! 2. API-side write bumps `config_version`; bot poll invalidates cache ≤ poll window.
 //! 3. Bot-side write (simulated `!prefix`) is visible via API DB reads.
+#![cfg(test)]
 
 use jmodguard::config::{ApiProcessConfig, BotProcessConfig};
 use jmodguard::db::{self, Db, DbOpenOptions};

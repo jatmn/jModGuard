@@ -78,6 +78,7 @@ allow_attributes = "warn"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "warn"
 
 [lints]
 workspace = true

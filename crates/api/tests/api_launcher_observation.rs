@@ -1,4 +1,5 @@
 //! A read-only API launcher records its own observation through the bot.
+#![cfg(test)]
 use jmodguard::config::{BotProcessConfig, ControlSecret};
 use jmodguard::db::{self, ComponentObservation, ComponentRelease, Db};
 use std::path::{Path, PathBuf};

@@ -1,4 +1,5 @@
 //! Read-only service-upgrade and update routes use the normal router and bot writer.
+#![cfg(test)]
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use jmodguard::config::{ApiProcessConfig, BotProcessConfig, ControlSecret};

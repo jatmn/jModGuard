@@ -1,3 +1,4 @@
+#![cfg(test)]
 use jmodguard::db::Db;
 use jmodguard_updater::http_client_builder;
 use std::path::PathBuf;

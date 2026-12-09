@@ -1,4 +1,5 @@
 //! Private container-use readings on the loopback listener.
+#![cfg(test)]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
