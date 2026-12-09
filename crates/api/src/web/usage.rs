@@ -137,6 +137,13 @@ pub(super) async fn authorize(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub(super) enum DatabaseKind {
+    Core,
+    Guild,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum UsageHealthStatus {
     Normal,
     Pressure,
@@ -156,15 +163,15 @@ pub(super) fn policy(policy: StorePolicy) -> Value {
     }
 }
 
-pub(super) struct UsageTarget<'a> {
+pub(super) struct UsageTarget {
     pub(super) id: String,
-    pub(super) kind: &'a str,
+    pub(super) kind: DatabaseKind,
     pub(super) policy: Value,
 }
 
 fn measured(
     id: String,
-    kind: &str,
+    kind: DatabaseKind,
     policy: Value,
     usage: Option<DatabaseUsage>,
     stale: bool,
@@ -182,7 +189,7 @@ fn measured(
 }
 
 pub(super) fn measured_at(
-    target: UsageTarget<'_>,
+    target: UsageTarget,
     usage: Option<DatabaseUsage>,
     stale: bool,
     error_code: Option<&str>,
@@ -247,7 +254,7 @@ pub(super) fn measured_at(
     // cannot verify across processes. Do not present a derived estimate as a
     // checked write allowance.
     let effective_allowance: Option<u64> = None;
-    let label = if kind == "core" {
+    let label = if kind == DatabaseKind::Core {
         "Core database"
     } else if policy["kind"] == "shared" {
         "Shared guild database"
@@ -318,7 +325,7 @@ async fn probe_core(app: &Arc<ApiState>, details: bool) -> Value {
     };
     measured(
         "core".into(),
-        "core",
+        DatabaseKind::Core,
         Value::Null,
         result.ok().and_then(Result::ok).and_then(Result::ok),
         false,
@@ -360,7 +367,7 @@ async fn probe_guild(app: &Arc<ApiState>, id: &str, details: bool) -> Result<Opt
     let Some(store) = store else { return Ok(None) };
     Ok(Some(measured(
         id.to_owned(),
-        "guild",
+        DatabaseKind::Guild,
         policy(store.0.policy()),
         store.1,
         false,
@@ -404,7 +411,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
             for registration in &catalog[next..] {
                 rows.push(measured(
                     registration.id().as_str().to_owned(),
-                    "guild",
+                    DatabaseKind::Guild,
                     policy(registration.policy()),
                     None,
                     false,
@@ -433,7 +440,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 rows.push(a.ok().flatten().unwrap_or_else(|| {
                     measured(
                         left,
-                        "guild",
+                        DatabaseKind::Guild,
                         policy(catalog[next].policy()),
                         None,
                         false,
@@ -445,7 +452,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                     rows.push(b.ok().flatten().unwrap_or_else(|| {
                         measured(
                             right,
-                            "guild",
+                            DatabaseKind::Guild,
                             policy(catalog[next + 1].policy()),
                             None,
                             false,
@@ -458,7 +465,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
             Err(_) => {
                 rows.push(measured(
                     left,
-                    "guild",
+                    DatabaseKind::Guild,
                     policy(catalog[next].policy()),
                     None,
                     false,
@@ -468,7 +475,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 if let Some(right) = right {
                     rows.push(measured(
                         right,
-                        "guild",
+                        DatabaseKind::Guild,
                         policy(catalog[next + 1].policy()),
                         None,
                         false,

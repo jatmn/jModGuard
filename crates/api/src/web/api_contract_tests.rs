@@ -12,6 +12,8 @@ use crate::db::{
     ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BotAction, CapacityRuntimeStatus,
     GuildActivityTotals, PlatformAnalytics, PreviousTotals,
 };
+use axum::extract::Query;
+use axum::http::Uri;
 use axum::response::IntoResponse;
 use jmodguard::ban_reason::BanAttemptTag;
 use jmodguard::capacity::{GROWTH_STOP_BYTES, PRESSURE_BYTES, SNAPSHOT_PAUSE_BYTES};
@@ -195,6 +197,13 @@ fn all_sample_case_sources() -> Vec<CaseSource> {
             CaseSource::DiscordAudit { .. } => None,
         },
     )
+}
+
+fn all_database_kinds() -> Vec<usage::DatabaseKind> {
+    collect_chain(usage::DatabaseKind::Core, |kind| match kind {
+        usage::DatabaseKind::Core => Some(usage::DatabaseKind::Guild),
+        usage::DatabaseKind::Guild => None,
+    })
 }
 
 fn all_usage_health_statuses() -> Vec<usage::UsageHealthStatus> {
@@ -494,7 +503,7 @@ async fn build_live_contract_fixtures() -> Value {
     let sample_measured_guild = usage::measured_at(
         usage::UsageTarget {
             id: "guild_01".to_owned(),
-            kind: "guild",
+            kind: usage::DatabaseKind::Guild,
             policy: usage::policy(StorePolicy::Dedicated {
                 guild_id: 9007199254740993,
             }),
@@ -512,7 +521,7 @@ async fn build_live_contract_fixtures() -> Value {
     let sample_unavailable_core = usage::measured_at(
         usage::UsageTarget {
             id: "core".to_owned(),
-            kind: "core",
+            kind: usage::DatabaseKind::Core,
             policy: Value::Null,
         },
         None,
@@ -637,6 +646,7 @@ async fn build_live_contract_fixtures() -> Value {
         },
         "database_usage": {
             "now_ms": now_ms,
+            "database_kinds": all_database_kinds(),
             "health_statuses": all_usage_health_statuses(),
             "breakdown_qualities": all_breakdown_qualities(),
             "policies": all_store_policies(),
@@ -743,22 +753,40 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         .as_array()
         .expect("case actions array")
     {
-        let _: CasePage = serde_json::from_value(json!({ "action": action }))
-            .expect("CasePage accepts CaseAction");
+        let action_str = action.as_str().expect("case action string");
+        let uri: Uri = format!("/api/guilds/1/cases?action={action_str}")
+            .parse()
+            .expect("valid case action URI");
+        let _: Query<CasePage> =
+            Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseAction");
     }
     for outcome in expected["cases"]["outcomes"]
         .as_array()
         .expect("case outcomes array")
     {
-        let _: CasePage = serde_json::from_value(json!({ "outcome": outcome }))
-            .expect("CasePage accepts CaseOutcome");
+        let outcome_str = outcome.as_str().expect("case outcome string");
+        let uri: Uri = format!("/api/guilds/1/cases?outcome={outcome_str}")
+            .parse()
+            .expect("valid case outcome URI");
+        let _: Query<CasePage> =
+            Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseOutcome");
     }
     for sort in expected["cases"]["sorts"]
         .as_array()
         .expect("case sorts array")
     {
-        let _: CasePage =
-            serde_json::from_value(json!({ "sort": sort })).expect("CasePage accepts CaseSort");
+        let sort_str = sort.as_str().expect("case sort string");
+        for dir in expected["list_controls"]["sort_directions"]
+            .as_array()
+            .expect("sort directions array")
+        {
+            let dir_str = dir.as_str().expect("sort dir string");
+            let uri: Uri = format!("/api/guilds/1/cases?sort={sort_str}&dir={dir_str}")
+                .parse()
+                .expect("valid case sort URI");
+            let _: Query<CasePage> =
+                Query::try_from_uri(&uri).expect("Query<CasePage> accepts CaseSort and dir");
+        }
     }
 
     // Verify usage::measured_at emits every UsageHealthStatus variant under its matching condition.
@@ -790,7 +818,7 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         let value = usage::measured_at(
             usage::UsageTarget {
                 id: "core".to_owned(),
-                kind: "core",
+                kind: usage::DatabaseKind::Core,
                 policy: Value::Null,
             },
             usage_sample,

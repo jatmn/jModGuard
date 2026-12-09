@@ -30,35 +30,29 @@ export const PLATFORM_SERVER_FILTERS = [
 ];
 
 /**
+ * @typedef {import("./api-types.d.ts").DirectoryCoverage} DirectoryCoverage
+ * @typedef {import("./api-types.d.ts").GuildActivityTotals} GuildActivityTotals
+ * @typedef {import("./api-types.d.ts").PlatformAnalytics} PlatformAnalytics
  * @typedef {{
  *   status?: string | null,
  *   guilds_unavailable?: number | null,
  *   guilds_counted?: number | null,
  *   servers?: number | null,
  *   guilds_incomplete?: number | null,
- *   by_guild?: Record<string, { current?: number | null, coverage?: string | null } | undefined> | null,
+ *   by_guild?: Record<string, { current?: number | null, coverage?: DirectoryCoverage | (string & {}) | null } | undefined> | null,
  * }} PlatformMembersSummary
- * @typedef {{
- *   automod?: number | null,
- *   mod_actions?: number | null,
- *   warns?: number | null,
- *   bans?: number | null,
- *   timeouts?: number | null,
- *   joins?: number | null,
- *   leaves?: number | null,
- * }} PlatformMetricTotals
- * @typedef {PlatformMetricTotals & {
- *   guild_id: string,
- *   name?: string | null,
- *   active?: boolean | null,
+ * @typedef {Partial<Record<PlatformMetricKey, number | null>>} PlatformMetricTotals
+ * @typedef {Pick<GuildActivityTotals, "guild_id"> & {
+ *   [K in Exclude<keyof GuildActivityTotals, "guild_id" | "previous">]?: GuildActivityTotals[K] | null
+ * } & {
  *   previous?: PlatformMetricTotals | null,
  * }} PlatformGuildSnapshot
  * @typedef {PlatformGuildSnapshot & {
  *   actions: number,
  *   previousActions: number,
  *   members: number | null,
- *   directory: { current?: number | null, coverage?: string | null } | null,
- *   coverage: string | null,
+ *   directory: { current?: number | null, coverage?: DirectoryCoverage | (string & {}) | null } | null,
+ *   coverage: DirectoryCoverage | "outside_snapshot" | "unavailable" | (string & {}) | null,
  * }} PlatformRow
  * @typedef {{
  *   key: string,
@@ -95,7 +89,7 @@ export function platformServerLabel(row) {
 
 // One server row with its display facts, enforcement actions and directory state.
 /**
- * @param {{ guilds?: readonly PlatformGuildSnapshot[] | null } | null | undefined} snapshot
+ * @param {PlatformAnalytics | { guilds?: readonly PlatformGuildSnapshot[] | null } | null | undefined} snapshot
  * @param {PlatformMembersSummary | null | undefined} members
  * @param {boolean} membersLoading
  * @param {ReadonlySet<string> | null | undefined} snapshotGuildIds
@@ -106,7 +100,7 @@ export function platformRows(snapshot, members, membersLoading, snapshotGuildIds
   return (snapshot?.guilds ?? []).map((guild) => {
     const outsideSnapshot = Boolean(snapshotGuildIds && !snapshotGuildIds.has(guild.guild_id));
     const directory = guild.active && Object.hasOwn(byGuild, guild.guild_id) ? (byGuild[guild.guild_id] ?? null) : null;
-    /** @type {string | null} */
+    /** @type {PlatformRow["coverage"]} */
     let coverage = null;
     if (guild.active && !membersLoading) {
       if (outsideSnapshot) coverage = "outside_snapshot";

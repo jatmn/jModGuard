@@ -177,6 +177,10 @@
       "estimated",
       "unavailable"
     ],
+    "database_kinds": [
+      "core",
+      "guild"
+    ],
     "health_statuses": [
       "normal",
       "pressure",

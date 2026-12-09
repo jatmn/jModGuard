@@ -58,60 +58,31 @@ export const USAGE_CATEGORIES = [
 ];
 
 /**
- * @typedef {{
- *   provider_hard_limit_bytes?: number | null,
- *   pressure_bytes?: number | null,
- *   capture_pause_bytes?: number | null,
- *   growth_stop_bytes?: number | null,
- *   snapshot_budget_bytes?: number | null,
- *   effective_snapshot_allowance_bytes?: number | null,
- * }} UsagePolicyLimits
- * @typedef {{
- *   id?: string | null,
- *   kind?: string | null,
- *   role?: string | null,
- *   availability?: string | null,
- *   status?: string | null,
- *   limit_bytes?: number | null,
- *   headroom_bytes?: number | null,
- *   snapshot_budget_bytes?: number | null,
- *   capture_status?: string | null,
- *   cleanup_status?: string | null,
- *   policy?: { kind?: string | null, guild_id?: string | null } | null,
+ * @template T
+ * @typedef {{ [K in keyof T]?: T[K] | null }} NullablePartial
+ */
+/**
+ * @typedef {import("./api-types.d.ts").DatabaseStorePolicy} DatabaseStorePolicy
+ * @typedef {import("./api-types.d.ts").DatabaseUsageAdmission} DatabaseUsageAdmission
+ * @typedef {import("./api-types.d.ts").DatabaseUsageCaptureSummary} DatabaseUsageCaptureSummary
+ * @typedef {import("./api-types.d.ts").DatabaseUsageCategories} DatabaseUsageCategories
+ * @typedef {import("./api-types.d.ts").DatabaseUsageDetails} DatabaseUsageDetails
+ * @typedef {import("./api-types.d.ts").DatabaseUsageMeasurement} DatabaseUsageMeasurement
+ * @typedef {import("./api-types.d.ts").DatabaseUsagePolicyLimits} DatabaseUsagePolicyLimits
+ * @typedef {import("./api-types.d.ts").DatabaseUsageProviderBytes} DatabaseUsageProviderBytes
+ * @typedef {import("./api-types.d.ts").DatabaseUsageRecordWire} DatabaseUsageRecordWire
+ * @typedef {NullablePartial<DatabaseUsagePolicyLimits>} UsagePolicyLimits
+ * @typedef {NullablePartial<Omit<DatabaseUsageRecordWire, "policy" | "policy_limits" | "provider_usage" | "external_evidence_storage" | "measurement" | "application_admission" | "capture" | "usage">> & {
+ *   policy?: { kind?: DatabaseStorePolicy["kind"] | null, guild_id?: string | null } | null,
  *   policy_limits?: UsagePolicyLimits | null,
- *   provider_usage?: { bytes?: number | null } | null,
- *   external_evidence_storage?: { bytes?: number | null } | null,
- *   measurement?: { source?: string | null, capability?: string | null, error_code?: string | null } | null,
- *   application_admission?: {
- *     api_process_growth_paused?: boolean | null,
- *     api_startup_deferred?: boolean | null,
- *     bot_cross_process_guard?: string | null,
- *   } | null,
- *   capture?: {
- *     reason?: string | null,
- *     heartbeat_age_ms?: number | null,
- *     configured_retention_hours?: number | null,
- *     oldest_available_snapshot_at_ms?: number | null,
- *     epoch?: number | string | null,
- *     counters_reset_at_ms?: number | null,
- *     retained_count?: number | null,
- *     lost_count?: number | null,
- *     expired_count?: number | null,
- *     evicted_count?: number | null,
- *   } | null,
- *   usage?: {
- *     allocated_bytes?: number | null,
- *     page_count?: number | null,
- *     page_size?: number | null,
- *     freelist_count?: number | null,
- *     breakdown_error_code?: string | null,
- *     breakdown_quality?: string | null,
- *     categories?: Partial<Record<UsageCategoryKey, number | null>> | null,
- *     category_sampled_at?: number | null,
- *     snapshot_logical_bytes?: number | null,
- *     reusable_bytes?: number | null,
- *     snapshot_count?: number | null,
- *   } | null,
+ *   provider_usage?: NullablePartial<DatabaseUsageProviderBytes> | null,
+ *   external_evidence_storage?: NullablePartial<DatabaseUsageProviderBytes> | null,
+ *   measurement?: NullablePartial<DatabaseUsageMeasurement> | null,
+ *   application_admission?: NullablePartial<DatabaseUsageAdmission> | null,
+ *   capture?: NullablePartial<DatabaseUsageCaptureSummary> | null,
+ *   usage?: (NullablePartial<Omit<DatabaseUsageDetails, "categories">> & {
+ *     categories?: NullablePartial<DatabaseUsageCategories> | null,
+ *   }) | null,
  * }} UsageDatabaseRecord
  * @typedef {{ key: string, name: string, bytes: number, short: string }} UsageThresholdMark
  * @typedef {{ limit: number, marks: UsageThresholdMark[], snapshots: number }} UsageLimitsSummary

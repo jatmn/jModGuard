@@ -237,6 +237,8 @@ export interface CaseData {
   readonly redacted?: CaseRedaction;
 }
 
+export type DatabaseUsageKind = "core" | "guild";
+
 export type DatabaseUsageStatus =
   | "normal"
   | "pressure"
@@ -347,8 +349,8 @@ export interface DatabaseUsageCaptureSummary {
 
 export interface DatabaseUsageRecordWire {
   readonly id: string;
-  readonly kind: string;
-  readonly role: string;
+  readonly kind: DatabaseUsageKind;
+  readonly role: DatabaseUsageKind;
   readonly label: string;
   readonly policy: DatabaseStorePolicy | null;
   readonly availability: "available" | "unavailable";
@@ -467,6 +469,7 @@ export interface ApiContractFixtures {
   };
   readonly database_usage: {
     readonly now_ms: number;
+    readonly database_kinds: readonly DatabaseUsageKind[];
     readonly health_statuses: readonly DatabaseUsageStatus[];
     readonly breakdown_qualities: readonly BreakdownQuality[];
     readonly policies: readonly DatabaseStorePolicy[];

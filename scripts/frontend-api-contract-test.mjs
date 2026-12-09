@@ -210,6 +210,12 @@ const CASE_SORT_UNION = {
   outcome: true,
 };
 
+/** @type {Record<import("../frontend/api-types.d.ts").DatabaseUsageKind, true>} */
+const DATABASE_USAGE_KIND_UNION = {
+  core: true,
+  guild: true,
+};
+
 /** @type {Record<import("../frontend/api-types.d.ts").DatabaseUsageStatus, true>} */
 const DATABASE_USAGE_STATUS_UNION = {
   normal: true,
@@ -509,12 +515,19 @@ test("cases wire contract matches frontend case-format helpers and api-types.d.t
 test("database usage wire contract matches frontend usage-model helpers and api-types.d.ts", () => {
   const {
     now_ms,
+    database_kinds,
     health_statuses,
     breakdown_qualities,
     policies,
     sample_measured_guild,
     sample_unavailable_core,
   } = fixtures.database_usage;
+
+  assertMatchesUnion(
+    database_kinds,
+    DATABASE_USAGE_KIND_UNION,
+    "DatabaseUsageKind union must match Rust DatabaseKind",
+  );
 
   assertMatchesUnion(
     health_statuses,
@@ -630,6 +643,36 @@ test("platform analytics wire contract matches frontend platform-model helpers a
   assert.equal(rows[0]?.coverage, null);
   assert.equal(rows[1]?.name, null);
   assert.equal(rows[1]?.previous?.joins, null);
+
+  for (const coverage of directory_coverages) {
+    const [activeRow] = platformRows(
+      sample_analytics,
+      {
+        status: coverage === "complete" ? "complete" : "partial",
+        servers: 1,
+        guilds_counted: 1,
+        by_guild: { "9007199254740993": { current: 50, coverage } },
+      },
+      false,
+      new Set(["9007199254740993"]),
+    );
+    assert.equal(
+      activeRow?.coverage,
+      coverage === "complete" ? null : coverage,
+      `platformRows must project Rust DirectoryCoverage "${coverage}" cleanly`,
+    );
+  }
+  const [outsideRow] = platformRows(sample_analytics, { by_guild: {} }, false, new Set(["111"]));
+  assert.equal(outsideRow?.coverage, "outside_snapshot");
+  const [unavailableRow] = platformRows(
+    sample_analytics,
+    { by_guild: {} },
+    false,
+    new Set(["9007199254740993"]),
+  );
+  assert.equal(unavailableRow?.coverage, "unavailable");
+  const [loadingRow] = platformRows(sample_analytics, { by_guild: {} }, true, new Set(["111"]));
+  assert.equal(loadingRow?.coverage, null);
 
   const rankings = platformRankings(rows, { warns: 4, bans: 2, automod: 5, mod_actions: 3, timeouts: 1, joins: 12, leaves: 3 });
   assert.equal(rankings.most[0]?.key, "9007199254740993");
