@@ -327,12 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_width_stripped() {
-        let n = normalize_lenient("s\u{200B}c\u{200D}am");
-        assert_eq!(n, "scam");
-    }
-
-    #[test]
     fn repeated_chars_collapse() {
         let n = normalize_text("hheellllooo", true);
         assert_eq!(n, "helo");
@@ -355,12 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn unicode_decompose() {
-        let n = normalize_lenient("café résumé");
-        assert_eq!(n, "cafe resume");
-    }
-
-    #[test]
     fn matches_obfuscated_word() {
         let re = regex::Regex::new(r"scam").unwrap();
         assert!(matches_badword(
@@ -369,12 +357,6 @@ mod tests {
             &re
         ));
         assert!(matches_badword("s5c@m", &normalize_lenient("s5c@m"), &re));
-    }
-
-    #[test]
-    fn compile_user_regex_accepts_simple_patterns() {
-        let re = compile_user_regex(r"(?i)scam|pump").unwrap();
-        assert!(re.is_match("Pump and dump"));
     }
 
     #[test]

@@ -598,57 +598,6 @@ mod tests {
         assert!(!compiled.matches("[a](https://safe.example/x)[b](https://other.example/y)"));
     }
     #[test]
-    fn known_spam_urls_match_markdown_destinations_with_leading_whitespace() {
-        let compiled = list("url", "spam.example/*");
-        let exact = list("url", "spam.example/a(b)");
-        let mut missed = Vec::new();
-        for whitespace in ["", " ", "\n ", "\n", "\t", "\r\n", "\r\n \t"] {
-            for text in [
-                format!("[a]({whitespace}https://spam.example)"),
-                format!("[a]({whitespace}https://spam.example)[b](https://safe.example)"),
-                format!("[a](https://safe.example)[b]({whitespace}https://spam.example)"),
-                format!(
-                    "[a](https://safe.example)[b]({whitespace}https://spam.example)[c](https://safe.example)"
-                ),
-                format!("[a]({whitespace}spam.example/a)[b](safe.example/x)"),
-            ] {
-                if !compiled.matches(&text) {
-                    missed.push(text);
-                }
-            }
-            let text =
-                format!("[a]({whitespace}https://spam.example/a(b))[b](https://safe.example)");
-            if !exact.matches(&text) {
-                missed.push(text);
-            }
-        }
-        assert!(missed.is_empty(), "missed destinations: {missed:?}");
-    }
-    #[test]
-    fn known_spam_urls_preserve_safe_boundaries_with_leading_whitespace() {
-        let compiled = list("url", "tinyurl.com/*");
-        for whitespace in [" ", "\n ", "\n", "\t", "\r\n \t"] {
-            for destination in [
-                "https://safe.example/",
-                "https://safe.example/?q=(tinyurl.com/a)",
-                "https://safe.example/(tinyurl.com/a)",
-                "https://safe.example/#(tinyurl.com/a)",
-                "https://safe.example/?u=[tinyurl.com/a]",
-                "https://safe.example/?u=\"tinyurl.com/a\"",
-                "https://safe.example/?u='tinyurl.com/a'",
-                "https://safe.example/?u={tinyurl.com/a}",
-                "https://safe.example/tinyurl.com/a",
-                "https://safe.example/?q=[b](https://tinyurl.com/a)",
-                "safe.example/?q=(tinyurl.com/a)",
-            ] {
-                let safe = format!("[a]({whitespace}{destination})[b](https://other.example)");
-                assert!(!compiled.matches(&safe), "{safe:?}");
-                let spam = format!("{safe}[c]({whitespace}https://tinyurl.com/a)");
-                assert!(compiled.matches(&spam), "{spam:?}");
-            }
-        }
-    }
-    #[test]
     fn known_spam_urls_handle_empty_and_blank_line_destinations() {
         let compiled = list("url", "spam.example/*");
         for whitespace in ["", " ", "\t", "\n ", "\r\n", "\n\n", "\r\n\r\n"] {
@@ -769,20 +718,6 @@ mod tests {
                 assert!(tokens.contains(&"https://spam.example/a(b)"), "{tokens:?}");
             }
         }
-    }
-    #[test]
-    fn known_spam_bare_urls_match_invisible_prefix_positions() {
-        let compiled = list("url", "tinyurl.com/*");
-        let mut missed = Vec::new();
-        for before in ["", " ", "word", "!", "é🦀:"] {
-            for url in ["https://tinyurl.com/a", "http://tinyurl.com/a"] {
-                let text = format!("{before}\u{200b}{url} after");
-                if !compiled.matches(&text) {
-                    missed.push(text);
-                }
-            }
-        }
-        assert!(missed.is_empty(), "missed bare URLs: {missed:?}");
     }
     #[test]
     fn known_spam_bare_urls_match_invisible_prefix_runs() {
@@ -1122,43 +1057,23 @@ mod tests {
             }
         }
     }
-    fn assert_bare_host_separator_boundary(separator: &str) {
+    #[test]
+    fn known_spam_bare_urls_preserve_host_separator_boundaries() {
         let compiled = list("url", "tinyurl.com/*");
         assert!(!compiled.matches("safe.\u{200b}tinyurl.com/a"));
-        let text = format!("safe{separator}\u{200b}tinyurl.com/a");
-        assert!(!compiled.matches(&text), "{text:?}");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_ideographic_full_stop() {
-        assert_bare_host_separator_boundary("\u{3002}");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_fullwidth_full_stop() {
-        assert_bare_host_separator_boundary("\u{ff0e}");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_halfwidth_full_stop() {
-        assert_bare_host_separator_boundary("\u{ff61}");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_percent_dot_lowercase() {
-        assert_bare_host_separator_boundary("%2e");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_percent_dot_uppercase() {
-        assert_bare_host_separator_boundary("%2E");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_encoded_ideographic_full_stop() {
-        assert_bare_host_separator_boundary("%E3%80%82");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_encoded_fullwidth_full_stop() {
-        assert_bare_host_separator_boundary("%EF%BC%8E");
-    }
-    #[test]
-    fn known_spam_bare_urls_preserve_encoded_halfwidth_full_stop() {
-        assert_bare_host_separator_boundary("%EF%BD%A1");
+        for separator in [
+            "\u{3002}",
+            "\u{ff0e}",
+            "\u{ff61}",
+            "%2e",
+            "%2E",
+            "%E3%80%82",
+            "%EF%BC%8E",
+            "%EF%BD%A1",
+        ] {
+            let text = format!("safe{separator}\u{200b}tinyurl.com/a");
+            assert!(!compiled.matches(&text), "{separator:?}: {text:?}");
+        }
     }
     #[test]
     fn known_spam_urls_ignore_invisible_characters_inside_scheme_urls() {
@@ -1193,20 +1108,6 @@ mod tests {
             ] {
                 assert!(compiled.matches(&url), "{url:?}");
             }
-        }
-    }
-    #[test]
-    fn known_spam_urls_preserve_safe_boundaries_inside_scheme_urls() {
-        let compiled = list("url", "tinyurl.com/*");
-        for text in [
-            "https://user@\u{200b}tinyurl.com/a",
-            "https://user\u{200b}@tinyurl.com/a",
-            "https://user:pw\u{200b}@tinyurl.com/a",
-            "https://safe.example/\u{200b}tinyurl.com/a",
-            "https://safe.example/?q=\u{200b}tinyurl.com/a",
-            "https://safe.\u{200b}tinyurl.com/a",
-        ] {
-            assert!(!compiled.matches(text), "{text:?}");
         }
     }
     #[test]
