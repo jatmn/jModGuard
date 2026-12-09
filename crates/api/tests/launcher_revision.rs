@@ -1,5 +1,6 @@
 //! A child started by a revision-2 launcher answers health and stays up.
 //! Revision 7 and a standalone start pass the gate.
+#![cfg(test)]
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};

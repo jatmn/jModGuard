@@ -404,10 +404,10 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                         None,
                     )
                 }));
-                if let Some(b) = b {
+                if let (Some(b), Some(right)) = (b, right) {
                     rows.push(b.ok().flatten().unwrap_or_else(|| {
                         measured(
-                            right.unwrap(),
+                            right,
                             "guild",
                             policy(catalog[next + 1].policy()),
                             None,

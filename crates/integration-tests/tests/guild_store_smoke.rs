@@ -1,4 +1,5 @@
 //! Run against a fresh disposable remote database, separate from the core smoke DB.
+#![cfg(test)]
 use jmodguard::db::guild_data::*;
 use jmodguard::db::guild_stores::*;
 use jmodguard::db::{Db, GuildEnrollment, test_drop_next_commit_response};

@@ -913,48 +913,48 @@ async fn require_auth_with(
         Some(refresh) => app.oauth.refresh(user_id, refresh).await,
         None => Err(anyhow::anyhow!("session expired")),
     };
-    if let Err(error) = &refreshed
-        && refresh.is_some()
-        && !error.is::<oauth::DiscordUnauthorized>()
-    {
-        state.hold_refresh(error);
-        return Err(ApiError(refreshed.unwrap_err()));
-    }
-    if let Ok(refreshed) = refreshed {
-        state.release_refresh_hold();
-        state.token = Some(refreshed.access_token.clone());
-        state.guilds = None;
-        state.guild_refresh_retry_at = None;
-        session
-            .insert(SESSION_TOKEN, &refreshed.access_token)
-            .await
-            .map_err(|error| anyhow::Error::new(error).context(SessionStoreUnavailable))?;
-        if let Some(refresh) = refreshed.refresh_token {
-            state.refresh = Some(refresh.clone());
+    match refreshed {
+        Err(error) if refresh.is_some() && !error.is::<oauth::DiscordUnauthorized>() => {
+            state.hold_refresh(&error);
+            return Err(ApiError(error));
+        }
+        Ok(refreshed) => {
+            state.release_refresh_hold();
+            state.token = Some(refreshed.access_token.clone());
+            state.guilds = None;
+            state.guild_refresh_retry_at = None;
             session
-                .insert(SESSION_REFRESH, refresh)
+                .insert(SESSION_TOKEN, &refreshed.access_token)
                 .await
                 .map_err(|error| anyhow::Error::new(error).context(SessionStoreUnavailable))?;
+            if let Some(refresh) = refreshed.refresh_token {
+                state.refresh = Some(refresh.clone());
+                session
+                    .insert(SESSION_REFRESH, refresh)
+                    .await
+                    .map_err(|error| anyhow::Error::new(error).context(SessionStoreUnavailable))?;
+            }
+            session
+                .save()
+                .await
+                .map_err(|error| anyhow::Error::new(error).context(SessionStoreUnavailable))?;
+            let result = load_auth(
+                app,
+                user_id,
+                &refreshed.access_token,
+                guild_mode,
+                &mut state,
+                &shared,
+            )
+            .await;
+            if !result
+                .as_ref()
+                .is_err_and(|error| error.0.is::<oauth::DiscordUnauthorized>())
+            {
+                return result;
+            }
         }
-        session
-            .save()
-            .await
-            .map_err(|error| anyhow::Error::new(error).context(SessionStoreUnavailable))?;
-        let result = load_auth(
-            app,
-            user_id,
-            &refreshed.access_token,
-            guild_mode,
-            &mut state,
-            &shared,
-        )
-        .await;
-        if !result
-            .as_ref()
-            .is_err_and(|error| error.0.is::<oauth::DiscordUnauthorized>())
-        {
-            return result;
-        }
+        Err(_) => {}
     }
     // Fence before clearing payloads/flushing. The short-lived coordinator
     // marker may be swept while an independent response still has a late save.
@@ -1012,13 +1012,16 @@ async fn load_auth(
                 state.guild_refresh_retry_at = None;
                 (snapshot, true)
             }
-            Err(oauth::GuildListError::RateLimited { .. })
-                if state.guilds.as_ref().is_some_and(|snapshot| {
+            Err(error @ oauth::GuildListError::RateLimited { .. }) => {
+                if let Some(snapshot) = state.guilds.as_ref().filter(|snapshot| {
                     GuildSnapshotAge::from_age(snapshot.age_from.elapsed())
                         .permits(RefreshFailure::RateLimited)
-                }) =>
-            {
-                (state.guilds.as_ref().unwrap().clone(), false)
+                }) {
+                    (snapshot.clone(), false)
+                } else {
+                    return finish_guild_list(app, guild_mode, user_id, token, cached_user, error)
+                        .await;
+                }
             }
             Err(error) => {
                 return finish_guild_list(app, guild_mode, user_id, token, cached_user, error)
@@ -3024,7 +3027,10 @@ async fn member_roles(
     let slot = {
         // Serialize admission/eviction, never network I/O. Do not evict slots
         // held by another request, including requests waiting on the same key.
-        let mut cache = app.member_roles.lock().unwrap();
+        let mut cache = app
+            .member_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = cache.get(&(user_id, guild_id)) {
             Arc::clone(slot)
         } else {

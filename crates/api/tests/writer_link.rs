@@ -1,4 +1,5 @@
 //! The production API open is read-only. A settings save reaches a separate writer.
+#![cfg(test)]
 use jmodguard::config::{ApiProcessConfig, BotProcessConfig, ControlSecret};
 use jmodguard::db::{self, Db, SqlExecutor};
 use jmodguard::tenant::TenantRuntime;

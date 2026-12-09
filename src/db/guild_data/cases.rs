@@ -901,8 +901,8 @@ enum TaggedBanMatch {
 #[cfg(any(test, feature = "test-support"))]
 type CaseRecordStall = Box<dyn FnOnce() -> tokio::sync::oneshot::Receiver<()> + Send>;
 #[cfg(any(test, feature = "test-support"))]
-static STALL_CASE_SOURCE: std::sync::Mutex<Option<(String, CaseRecordStall)>> =
-    std::sync::Mutex::new(None);
+static STALL_CASE_SOURCE: parking_lot::Mutex<Option<(String, CaseRecordStall)>> =
+    parking_lot::Mutex::new(None);
 
 /// Hold the next insert for this source inside its blocking database call.
 #[cfg(any(test, feature = "test-support"))]
@@ -911,7 +911,7 @@ pub fn stall_next_case_record(
     stall: impl FnOnce() + Send + 'static,
 ) -> tokio::sync::oneshot::Sender<()> {
     let (finished, lifetime) = tokio::sync::oneshot::channel();
-    *STALL_CASE_SOURCE.lock().unwrap() = Some((
+    *STALL_CASE_SOURCE.lock() = Some((
         source,
         Box::new(move || {
             stall();
@@ -925,7 +925,6 @@ pub fn stall_next_case_record(
 fn take_case_record_stall(source: &str) -> Option<CaseRecordStall> {
     STALL_CASE_SOURCE
         .lock()
-        .unwrap()
         .take_if(|(key, _)| key == source)
         .map(|(_, stall)| stall)
 }

@@ -247,15 +247,13 @@ fn literal_badword_pattern_raw(word: &str) -> Result<String, String> {
             ""
         }
     };
-    let bounded = |text: &str, body: String| {
-        format!(
-            "{}{}{}",
-            boundary(text.chars().next().unwrap()),
-            body,
-            boundary(text.chars().last().unwrap())
-        )
+    let bounded = |text: &str, body: String| -> Result<String, String> {
+        let (Some(first), Some(last)) = (text.chars().next(), text.chars().last()) else {
+            return Err("word or phrase must not be empty".into());
+        };
+        Ok(format!("{}{}{}", boundary(first), body, boundary(last)))
     };
-    let raw = bounded(&word, format!("(?P<jmg_word>{})", regex::escape(&word)));
+    let raw = bounded(&word, format!("(?P<jmg_word>{})", regex::escape(&word)))?;
     // Optional spaces preserve word boundaries even in a spaced-out message
     // surrounded by other words, where compacting the whole message loses them.
     let spaced = normalized
@@ -263,7 +261,7 @@ fn literal_badword_pattern_raw(word: &str) -> Result<String, String> {
         .map(|c| regex::escape(&c.to_string()))
         .collect::<Vec<_>>()
         .join(r"\s*");
-    Ok(format!("(?i:{raw}|{})", bounded(&normalized, spaced)))
+    Ok(format!("(?i:{raw}|{})", bounded(&normalized, spaced)?))
 }
 
 /// Compile ordinary entries into the existing regex store. Named capture preserves
@@ -477,6 +475,27 @@ mod badword_setup_tests {
             assert!(
                 matches_badword(sample, &normalize_lenient(sample), &re),
                 "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_badword_pattern_rejects_empty_and_empty_after_normalization() {
+        for empty in [
+            "",
+            "   ",
+            "\t\r\n",
+            "\u{200b}",
+            "\u{0301}",
+            "\u{feff} \u{200d}",
+        ] {
+            assert!(
+                literal_badword_pattern_raw(empty).is_err(),
+                "raw pattern should reject {empty:?}"
+            );
+            assert!(
+                literal_badword_pattern(empty).is_err(),
+                "pattern should reject {empty:?}"
             );
         }
     }

@@ -1,6 +1,7 @@
 //! Dual-process integration test: read-only API coordinates backup write pause,
 //! chunked restore staging, maintenance restore, and pre-restore download with
 //! a real bot writer listener over `WriterLink`.
+#![cfg(test)]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

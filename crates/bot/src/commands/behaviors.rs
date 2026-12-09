@@ -896,10 +896,10 @@ async fn run_with_clock(
                 crate::cases::application_source(),
             )
             .await;
-            match outcome {
-                crate::db::guild_data::CaseOutcome::Succeeded => {}
-                crate::db::guild_data::CaseOutcome::Failed => {
-                    return Err(warn_result.unwrap_err());
+            match (outcome, warn_result) {
+                (crate::db::guild_data::CaseOutcome::Succeeded, _) => {}
+                (crate::db::guild_data::CaseOutcome::Failed, Err(err)) => {
+                    return Err(err);
                 }
                 _ => {
                     return Err(anyhow!(

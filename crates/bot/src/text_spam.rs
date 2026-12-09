@@ -154,15 +154,11 @@ impl Detector {
         guilds.retain(|guild, g| {
             let ids: Vec<u64> = g.authors.keys().copied().collect();
             for author in ids {
-                if let Some(window) = g.authors.get(&author).map(|b| b.window) {
-                    retire(
-                        g.authors.get_mut(&author).unwrap(),
-                        *guild,
-                        &mut g.bytes,
-                        index,
-                        bytes,
-                        |p| now.duration_since(p.at) >= window,
-                    );
+                if let Some(bucket) = g.authors.get_mut(&author) {
+                    let window = bucket.window;
+                    retire(bucket, *guild, &mut g.bytes, index, bytes, |p| {
+                        now.duration_since(p.at) >= window
+                    });
                 }
                 if g.authors.get(&author).is_some_and(|b| b.posts.is_empty()) {
                     park_author(g, authors, author, now);
@@ -728,13 +724,7 @@ fn drop_author_posts(
             drop_post,
         );
     }
-    if state
-        .guilds
-        .get(&guild)
-        .and_then(|g| g.authors.get(&author))
-        .is_some_and(|b| b.posts.is_empty())
-    {
-        let g = state.guilds.get_mut(&guild).unwrap();
+    if g.authors.get(&author).is_some_and(|b| b.posts.is_empty()) {
         park_author(g, &mut state.authors, author, Instant::now());
     }
 }

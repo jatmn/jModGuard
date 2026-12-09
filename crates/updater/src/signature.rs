@@ -141,14 +141,11 @@ fn docker_reference(component: &str) -> Result<&'static str> {
 }
 
 pub fn signature_tag_for_digest(manifest_digest: &str) -> Result<String> {
-    ensure!(
-        manifest_digest.len() == 71 && manifest_digest.starts_with("sha256:"),
-        "invalid manifest digest"
-    );
-    Ok(format!(
-        "sha256-{}.sig",
-        manifest_digest.strip_prefix("sha256:").unwrap()
-    ))
+    let Some(hex) = manifest_digest.strip_prefix("sha256:") else {
+        bail!("invalid manifest digest");
+    };
+    ensure!(hex.len() == 64, "invalid manifest digest");
+    Ok(format!("sha256-{hex}.sig"))
 }
 
 pub fn envelope_from_cosign_payload(payload: &[u8], signature_b64: &str) -> Result<Vec<u8>> {

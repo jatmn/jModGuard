@@ -1,3 +1,6 @@
 # Workspace Clippy configuration.
+# Note: Clippy's `allow-unwrap-in-tests` checks for `#[test]` / `#[cfg(test)]`
+# ancestry rather than crate-level `--test`, so integration test files with
+# helper functions declare `#![cfg(test)]`.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

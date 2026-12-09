@@ -420,10 +420,9 @@ pub(super) async fn store_bunny_cost_snapshot(
                     && row.month <= cdn.from
                     && cdn.from <= cdn.through
                     && cdn.through <= next.min(observed.date_naive())
-                    && cdn.usage.valid(
-                        cdn.from,
-                        next.pred_opt().unwrap().min(observed.date_naive()),
-                    )
+                    && next.pred_opt().is_some_and(|last| {
+                        cdn.usage.valid(cdn.from, last.min(observed.date_naive()))
+                    })
             })
             && row.data.month_to_date.is_none_or(valid_amount)
             && row.data.projection.is_none_or(valid_amount),

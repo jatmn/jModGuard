@@ -1,3 +1,4 @@
+#![cfg(test)]
 use jmodguard::db::{
     Db, DbOpenOptions, access_epoch, access_mark, add_badword, add_warn, bump_config_version,
     get_config_version, get_settings_primary, insert_event, list_badwords, list_warns,

@@ -106,14 +106,13 @@ pub fn clip(text: &str, limit: usize) -> String {
     for (index, ch) in text.char_indices() {
         used += ch.len_utf16();
         if used >= limit && cut.is_none() {
-            cut = Some(index);
+            cut = Some((index, ch));
         }
         if used > limit {
             if limit == 0 {
                 return String::new();
             }
-            let mut end = cut.expect("the prefix reached the limit");
-            let mut next = text[end..].chars().next().unwrap();
+            let (mut end, mut next) = cut.expect("the prefix reached the limit");
             for (index, previous) in text[..end].char_indices().rev() {
                 if !continues_sequence(next) && previous != '\u{200D}' {
                     break;

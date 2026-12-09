@@ -1343,7 +1343,9 @@ impl Supervisor {
         let Some(index) = index else {
             return Ok(());
         };
-        let pending = self.pending_boot_mismatch.remove(index).unwrap();
+        let Some(pending) = self.pending_boot_mismatch.remove(index) else {
+            return Ok(());
+        };
         match pending {
             PendingBootMismatch::Record {
                 release,
@@ -1871,7 +1873,10 @@ impl Supervisor {
         self.last_observed = None;
         self.arm_child_health_watch();
         if baked_fallback {
-            let installed = self.baked_fallback_installed.clone().unwrap();
+            let installed = self
+                .baked_fallback_installed
+                .clone()
+                .context("baked fallback missing installed release")?;
             self.record_boot_mismatch_for_installed(
                 &installed,
                 REGISTRY_OUTAGE_BOOT_MISMATCH,

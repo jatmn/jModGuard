@@ -1,6 +1,7 @@
 //! Children of unsupported launchers idle with health up and never
 //! take the writer lease. Revision 7 and a standalone start are not gated.
 //! A guild store whose schema this build refuses is held the same way, not exited.
+#![cfg(test)]
 use jmodguard::db::SqlExecutor;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};

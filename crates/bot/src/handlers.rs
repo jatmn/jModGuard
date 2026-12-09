@@ -189,10 +189,9 @@ pub(crate) fn redact_rate_limit_path(path: &str) -> String {
         idx += 1;
     }
 
-    let Some(token_segment_idx) = token_segment_idx else {
+    let (Some(token_segment_idx), Some(token)) = (token_segment_idx, original_token) else {
         return path.to_string();
     };
-    let token = original_token.unwrap();
 
     let mut redacted_segments = segments;
     redacted_segments[token_segment_idx] = "{token}";

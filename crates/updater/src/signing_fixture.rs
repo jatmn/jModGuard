@@ -83,7 +83,7 @@ impl SigningFixture {
         append: bool,
     ) {
         let (manifest, blobs) = signed;
-        let tag = signature_tag_for_digest(manifest_digest).unwrap();
+        let tag = signature_tag_for_digest(manifest_digest).expect("valid fixture manifest digest");
         for (digest, bytes) in blobs {
             objects.insert(digest.clone(), bytes.clone());
         }
@@ -103,7 +103,10 @@ impl SigningFixture {
             )
         {
             old_layers.extend(new_layers.iter().cloned());
-            objects.insert(tag, serde_json::to_vec(&existing_manifest).unwrap());
+            objects.insert(
+                tag,
+                serde_json::to_vec(&existing_manifest).expect("serialize signature manifest"),
+            );
             return;
         }
         objects.insert(tag, manifest.clone());
@@ -147,14 +150,18 @@ impl SigningFixture {
         bad: BadSignature,
     ) {
         let manifest: serde_json::Value =
-            serde_json::from_slice(&objects[manifest_digest]).unwrap();
+            serde_json::from_slice(&objects[manifest_digest]).expect("parse fixture manifest");
         for digest in [
-            manifest["config"]["digest"].as_str().unwrap(),
-            manifest["layers"][0]["digest"].as_str().unwrap(),
+            manifest["config"]["digest"]
+                .as_str()
+                .expect("fixture config digest"),
+            manifest["layers"][0]["digest"]
+                .as_str()
+                .expect("fixture layer digest"),
         ] {
             objects.remove(digest);
         }
-        let tag = signature_tag_for_digest(manifest_digest).unwrap();
+        let tag = signature_tag_for_digest(manifest_digest).expect("valid fixture manifest digest");
         let future = signature_not_after_far_future();
         match bad {
             BadSignature::Unsigned => {

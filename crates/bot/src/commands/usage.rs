@@ -256,7 +256,9 @@ fn prefix_syntax(command: &CommandDef, action: Option<&str>) -> (String, String)
         }
         Behavior::Warn { .. } | Behavior::Slowmode { .. } | Behavior::Testregex => {
             // The prefix forms have defaults, even though slash requires these options.
-            args.last_mut().unwrap().required = false;
+            if let Some(last) = args.last_mut() {
+                last.required = false;
+            }
         }
         Behavior::Say => args.insert(0, PrefixArg::new("#channel", false, "")),
         Behavior::Plan { steps } if super::plans::plan_requires_target(steps) => {
