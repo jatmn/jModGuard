@@ -187,6 +187,7 @@ export interface ApiContractFixtures {
   readonly bot_actions: {
     readonly states: readonly BotActionState[];
     readonly member_sync_operations: readonly MemberSyncOperation[];
+    readonly sample_action_payloads: readonly BotActionPayload[];
     readonly sample_action: BotActionRecord;
   };
   readonly save_errors: {
@@ -198,6 +199,7 @@ export interface ApiContractFixtures {
     readonly now_ms: number;
     readonly cpu_limits: readonly CpuLimit[];
     readonly memory_limits: readonly MemoryLimit[];
+    readonly memory_sources: readonly MemorySource[];
     readonly current_available: ResourceCurrentAvailable;
     readonly current_stale: ResourceCurrentAvailable;
     readonly current_unavailable: ResourceCurrentUnavailable;

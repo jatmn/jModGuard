@@ -47,40 +47,47 @@ impl<'a> ActionState<'a> {
         }
     }
 
+    const fn next_known(self) -> Option<Self> {
+        match self {
+            Self::Pending => Some(Self::Claimed),
+            Self::Claimed => Some(Self::Running),
+            Self::Running => Some(Self::Succeeded),
+            Self::Succeeded => Some(Self::Failed),
+            Self::Failed => Some(Self::Uncertain),
+            Self::Uncertain => Some(Self::Cancelled),
+            Self::Cancelled => Some(Self::Expired),
+            Self::Expired | Self::Other(_) => None,
+        }
+    }
+
     fn is_completion(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Uncertain)
     }
 }
 
-/// Known durable bot-action wire states exposed over the dashboard API.
-pub const BOT_ACTION_STATES: [&str; 8] = [
-    ActionState::Pending.as_str(),
-    ActionState::Claimed.as_str(),
-    ActionState::Running.as_str(),
-    ActionState::Succeeded.as_str(),
-    ActionState::Failed.as_str(),
-    ActionState::Uncertain.as_str(),
-    ActionState::Cancelled.as_str(),
-    ActionState::Expired.as_str(),
-];
-
-#[expect(
-    dead_code,
-    reason = "compile-time exhaustiveness guard keeping BOT_ACTION_STATES in sync with ActionState"
-)]
-const fn assert_action_state_listed(state: ActionState<'_>) {
-    match state {
-        ActionState::Pending
-        | ActionState::Claimed
-        | ActionState::Running
-        | ActionState::Succeeded
-        | ActionState::Failed
-        | ActionState::Uncertain
-        | ActionState::Cancelled
-        | ActionState::Expired
-        | ActionState::Other(_) => {}
+const fn collect_bot_action_states<const N: usize>() -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut current = Some(ActionState::Pending);
+    let mut idx = 0;
+    while let Some(state) = current {
+        assert!(
+            idx < N,
+            "BOT_ACTION_STATES length too small for ActionState"
+        );
+        out[idx] = state.as_str();
+        idx += 1;
+        current = state.next_known();
     }
+    assert!(
+        idx == N,
+        "BOT_ACTION_STATES length does not match ActionState"
+    );
+    out
 }
+
+/// Known durable bot-action wire states exposed over the dashboard API.
+/// Generated directly from an exhaustive traversal of [`ActionState`].
+pub const BOT_ACTION_STATES: [&str; 8] = collect_bot_action_states::<8>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompletionPolicy {

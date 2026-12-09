@@ -24,6 +24,32 @@
       "outcome": null,
       "state": "running"
     },
+    "sample_action_payloads": [
+      {
+        "delete_message_days": 1,
+        "duration_minutes": 60,
+        "kind": "ban",
+        "reason": "spam",
+        "user_id": "234567890123456789"
+      },
+      {
+        "kind": "unban",
+        "reason": "appeal accepted",
+        "user_id": "234567890123456789"
+      },
+      {
+        "channel_id": "345678901234567890",
+        "event": "member_ban",
+        "kind": "set_log_channel"
+      },
+      {
+        "kind": "member_sync",
+        "operation": "reconcile"
+      },
+      {
+        "kind": "leave_guild"
+      }
+    ],
     "states": [
       "pending",
       "claimed",
@@ -211,6 +237,10 @@
         "Bytes": 536870912
       },
       "Unlimited"
+    ],
+    "memory_sources": [
+      "CgroupStat",
+      "CgroupUsage"
     ],
     "now_ms": 1740000010000
   },

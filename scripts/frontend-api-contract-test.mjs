@@ -16,11 +16,9 @@ import {
 } from "../frontend/resource-format.js";
 
 /**
- * Compile-time structural contract check: `tsc --noEmit` verifies that every
- * property name, nesting level, and primitive/null/array shape in the real
- * Rust-serialized `api_contract_fixtures.json` matches `frontend/api-types.d.ts`.
- * (JSON imports widen string literals to `string`; exact enum values and
- * exhaustiveness are verified by the runtime assertions below.)
+ * Compile-time structural contract check (direction 1: every key declared in
+ * `frontend/api-types.d.ts` exists in `api_contract_fixtures.json` with a
+ * compatible primitive/null/array/object shape).
  *
  * @template T
  * @typedef {T extends string
@@ -32,28 +30,166 @@ import {
  *       : T} WidenStrings
  */
 
+/**
+ * Distributive union key collector (handles discriminated/tagged unions such as
+ * `BotActionPayload`, `CpuLimit`, and `MemoryLimit`).
+ *
+ * @template T
+ * @typedef {T extends object ? keyof T : never} KeysOfUnion
+ */
+
+/**
+ * Extract the union member(s) of `Expected` that declare key `K`, to recurse
+ * into their property type during excess-key checking.
+ *
+ * @template Expected
+ * @template {PropertyKey} K
+ * @typedef {Expected extends object ? (K extends keyof Expected ? Expected[K] : never) : never} PropOfUnion
+ */
+
+/**
+ * Compile-time excess-key check (direction 2: rejects any property present in
+ * `api_contract_fixtures.json` that is NOT declared in `frontend/api-types.d.ts`).
+ *
+ * @template Expected
+ * @template Actual
+ * @typedef {Actual extends readonly (infer AU)[]
+ *   ? (Expected extends readonly (infer EU)[] ? AssertNoExtraKeys<EU, AU> : true)
+ *   : Actual extends object
+ *     ? (keyof Actual extends never
+ *         ? true
+ *         : Exclude<keyof Actual, KeysOfUnion<Expected>> extends never
+ *           ? {
+ *               [K in keyof Actual]-?: AssertNoExtraKeys<PropOfUnion<Expected, K>, NonNullable<Actual[K]>>;
+ *             }[keyof Actual]
+ *           : ["unexpected extra key(s) in api_contract_fixtures.json", Exclude<keyof Actual, KeysOfUnion<Expected>>])
+ *     : true} AssertNoExtraKeys
+ */
+
+/**
+ * Non-distributive check: succeeds (`true`) ONLY when every nested object in
+ * `Actual` produces `true`; otherwise surfaces the exact excess-key tuple.
+ *
+ * @template T
+ * @typedef {[T] extends [true] ? true : Exclude<T, true>} RequireAllTrue
+ */
+
 /** @type {WidenStrings<import("../frontend/api-types.d.ts").ApiContractFixtures>} */
 const structuralCheck = contractFixtures;
+
+/** @type {RequireAllTrue<AssertNoExtraKeys<import("../frontend/api-types.d.ts").ApiContractFixtures, typeof contractFixtures>>} */
+const noExtraKeysCheck = true;
+void noExtraKeysCheck;
+
+/**
+ * Exhaustive TypeScript union member tables. Because each table is an object
+ * literal typed `Record<UnionType, true>`, `tsc --noEmit` proves that
+ * `Object.keys(TABLE)` is the exact member set of the corresponding union in
+ * `frontend/api-types.d.ts` (neither missing nor extra literals). Runtime tests
+ * below assert that the live Rust fixture lists match these exact sets.
+ */
+
+/** @type {Record<import("../frontend/api-types.d.ts").DeletionOrigin, true>} */
+const DELETION_ORIGIN_UNION = { guild: true, operator: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").DeletionState, true>} */
+const DELETION_STATE_UNION = {
+  verifying: true,
+  verified: true,
+  queued: true,
+  attention: true,
+  complete: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").VerificationMethod, true>} */
+const VERIFICATION_METHOD_UNION = {
+  discord_dm: true,
+  server_message: true,
+  signed_in_ticket: true,
+  other_channel: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BotActionState, true>} */
+const BOT_ACTION_STATE_UNION = {
+  pending: true,
+  claimed: true,
+  running: true,
+  succeeded: true,
+  failed: true,
+  uncertain: true,
+  cancelled: true,
+  expired: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemberSyncOperation, true>} */
+const MEMBER_SYNC_OPERATION_UNION = {
+  pause: true,
+  resume: true,
+  retry: true,
+  reconcile: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").BotActionPayload["kind"], true>} */
+const BOT_ACTION_KIND_UNION = {
+  ban: true,
+  unban: true,
+  set_log_channel: true,
+  member_sync: true,
+  leave_guild: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").SaveErrorCode, true>} */
+const SAVE_ERROR_CODE_UNION = {
+  save_pending: true,
+  save_unknown: true,
+  save_expired: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MemorySource, true>} */
+const MEMORY_SOURCE_UNION = { CgroupStat: true, CgroupUsage: true };
+
+/** @type {Record<import("../frontend/api-types.d.ts").SortDirection, true>} */
+const SORT_DIRECTION_UNION = { asc: true, desc: true };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
 const fixtures = /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */ (
   /** @type {unknown} */ (structuralCheck)
 );
 
-test("deletions wire contract matches frontend deletions-model", () => {
-  assert.deepEqual(fixtures.deletions.origins, ["guild", "operator"]);
+/**
+ * @param {readonly string[]} actual
+ * @param {Record<string, true>} unionTable
+ * @param {string} label
+ */
+function assertMatchesUnion(actual, unionTable, label) {
+  assert.deepEqual([...actual].sort(), Object.keys(unionTable).sort(), label);
+}
 
-  const frontendStates = Object.keys(DELETION_STATES);
-  assert.deepEqual(
-    [...fixtures.deletions.states].sort(),
-    [...frontendStates].sort(),
-    "DELETION_STATES must cover every Rust DeletionState variant",
+test("deletions wire contract matches frontend deletions-model and api-types.d.ts", () => {
+  assertMatchesUnion(
+    fixtures.deletions.origins,
+    DELETION_ORIGIN_UNION,
+    "DeletionOrigin union must match Rust DeletionOrigin",
+  );
+  assertMatchesUnion(
+    fixtures.deletions.states,
+    DELETION_STATE_UNION,
+    "DeletionState union must match Rust DeletionState",
+  );
+  assertMatchesUnion(
+    fixtures.deletions.verification_methods,
+    VERIFICATION_METHOD_UNION,
+    "VerificationMethod union must match Rust VerificationMethod",
   );
 
-  const frontendMethods = DELETION_METHODS.map(([key]) => key);
+  assert.deepEqual(
+    [...fixtures.deletions.states].sort(),
+    Object.keys(DELETION_STATES).sort(),
+    "DELETION_STATES must cover every Rust DeletionState variant",
+  );
   assert.deepEqual(
     [...fixtures.deletions.verification_methods].sort(),
-    [...frontendMethods].sort(),
+    DELETION_METHODS.map(([key]) => key).sort(),
     "DELETION_METHODS must cover every Rust VerificationMethod variant",
   );
 
@@ -83,13 +219,23 @@ test("deletions wire contract matches frontend deletions-model", () => {
   assert.match(summary, /An active ban keeps only your Discord ID/);
 });
 
-test("bot action states and save error wire contracts match frontend api-client", () => {
-  assert.deepEqual(fixtures.bot_actions.member_sync_operations, [
-    "pause",
-    "resume",
-    "retry",
-    "reconcile",
-  ]);
+test("bot action states, payloads, and save errors match frontend api-client and api-types.d.ts", () => {
+  assertMatchesUnion(
+    fixtures.bot_actions.states,
+    BOT_ACTION_STATE_UNION,
+    "BotActionState union must match Rust ActionState",
+  );
+  assertMatchesUnion(
+    fixtures.bot_actions.member_sync_operations,
+    MEMBER_SYNC_OPERATION_UNION,
+    "MemberSyncOperation union must match Rust MemberSyncOperation",
+  );
+  assertMatchesUnion(
+    fixtures.bot_actions.sample_action_payloads.map((payload) => payload.kind),
+    BOT_ACTION_KIND_UNION,
+    "BotActionPayload['kind'] union must match Rust Action variants",
+  );
+
   for (const state of fixtures.bot_actions.states) {
     const phase = botActionPhase({ state });
     assert.notEqual(phase, "invalid", `botActionPhase must classify Rust BotAction state "${state}"`);
@@ -101,6 +247,12 @@ test("bot action states and save error wire contracts match frontend api-client"
   assert.equal("claim" in fixtures.bot_actions.sample_action, false);
   assert.equal("server_admin_request_id" in fixtures.bot_actions.sample_action, false);
 
+  const saveErrorCodes = Object.values(fixtures.save_errors).map((entry) => entry.body.code);
+  assertMatchesUnion(
+    saveErrorCodes,
+    SAVE_ERROR_CODE_UNION,
+    "SaveErrorCode union must match Rust SaveError wire codes",
+  );
   assert.equal(fixtures.save_errors.pending.status, 202);
   assert.equal(saveFailureState(fixtures.save_errors.pending.body), "pending");
   assert.equal(fixtures.save_errors.unknown.status, 409);
@@ -109,9 +261,22 @@ test("bot action states and save error wire contracts match frontend api-client"
   assert.equal(saveFailureState(fixtures.save_errors.expired.body), "expired");
 });
 
-test("resources wire contract matches frontend resource-format helpers", () => {
-  const { now_ms, current_available, current_stale, current_unavailable, cpu_limits, memory_limits } =
-    fixtures.resources;
+test("resources wire contract matches frontend resource-format helpers and api-types.d.ts", () => {
+  const {
+    now_ms,
+    current_available,
+    current_stale,
+    current_unavailable,
+    cpu_limits,
+    memory_limits,
+    memory_sources,
+  } = fixtures.resources;
+
+  assertMatchesUnion(
+    memory_sources,
+    MEMORY_SOURCE_UNION,
+    "MemorySource union must match Rust MemorySource",
+  );
 
   const millicoresLimit = cpu_limits[0];
   assert.ok(millicoresLimit !== undefined);
@@ -141,6 +306,10 @@ test("resources wire contract matches frontend resource-format helpers", () => {
   assert.equal(memoryLimitBytes(current_stale.memory), null);
 });
 
-test("list controls sort directions wire contract matches frontend ListSortDir", () => {
-  assert.deepEqual(fixtures.list_controls.sort_directions, ["asc", "desc"]);
+test("list controls sort directions wire contract matches frontend ListSortDir and api-types.d.ts", () => {
+  assertMatchesUnion(
+    fixtures.list_controls.sort_directions,
+    SORT_DIRECTION_UNION,
+    "SortDirection union must match Rust SortDirection",
+  );
 });
