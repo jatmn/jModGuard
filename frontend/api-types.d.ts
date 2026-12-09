@@ -946,11 +946,13 @@ export interface ApiContractFixtures {
     readonly sample_component_update: ComponentUpdateWire;
     readonly sample_boot_mismatch: BootMismatchRecordWire;
     readonly sample_service_upgrade: ServiceUpgradeWire;
+    readonly sample_updates_snapshot: UpdatesSnapshotWire;
     readonly backup_audit_actions: readonly BackupAuditAction[];
     readonly backup_audit_outcomes: readonly BackupAuditOutcome[];
     readonly sample_backup_artifact: BackupArtifactRecordWire;
     readonly sample_backup_job: BackupJobSnapshotWire;
     readonly sample_backup_audit: BackupAuditEntryWire;
     readonly sample_backup_preview: BackupPreviewWire;
+    readonly sample_backups_overview: BackupsOverviewWire;
   };
 }

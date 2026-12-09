@@ -1070,12 +1070,14 @@ test("administration updates and backups wire contracts match frontend administr
     sample_component_update,
     sample_boot_mismatch,
     sample_service_upgrade,
+    sample_updates_snapshot,
     backup_audit_actions,
     backup_audit_outcomes,
     sample_backup_artifact,
     sample_backup_job,
     sample_backup_audit,
     sample_backup_preview,
+    sample_backups_overview,
   } = fixtures.administration;
 
   assertMatchesUnion(
@@ -1177,4 +1179,16 @@ test("administration updates and backups wire contracts match frontend administr
   if (sample_backup_preview.guild_stores[0]?.policy.kind === "dedicated") {
     assert.equal(sample_backup_preview.guild_stores[0].policy.guild_id, "9007199254740993");
   }
+
+  // Top-level UpdatesSnapshotWire and BackupsOverviewWire payloads match administration.js expectations.
+  assert.equal(sample_updates_snapshot.components.length, 1);
+  assert.equal(sample_updates_snapshot.compatibility.api?.installable, true);
+  assert.equal("reason" in (sample_updates_snapshot.compatibility.api ?? {}), false);
+  assert.equal(sample_updates_snapshot.compatibility.bot?.installable, false);
+  assert.equal(sample_updates_snapshot.compatibility.bot?.reason, "schema migration required");
+  assert.equal(sample_updates_snapshot.launchers.api?.state, "optional");
+  assert.equal(isActiveUpgradePhase(sample_updates_snapshot.service_upgrade?.phase), true);
+  assert.equal(sample_backups_overview.deployment.configured_stores.length, 2);
+  assert.equal(formatBackupBytes(sample_backups_overview.deployment.size_cap_bytes), "4.00 GiB");
+  assert.equal(sample_backups_overview.audit[0]?.actor_user_id, "9007199254740993");
 });

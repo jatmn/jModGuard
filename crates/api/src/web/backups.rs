@@ -676,6 +676,36 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct BackupConfiguredStore {
+    pub(super) store_id: String,
+    pub(super) policy: jmodguard::backup::StorePolicyWire,
+    pub(super) schema_version: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct BackupDeploymentInfo {
+    pub(super) core_schema_family: &'static str,
+    pub(super) core_schema_version: i64,
+    pub(super) guild_schema_family: &'static str,
+    pub(super) guild_schema_version: i64,
+    pub(super) remote_database: bool,
+    pub(super) evidence_backend: &'static str,
+    pub(super) evidence_enabled: bool,
+    pub(super) configured_stores: Vec<BackupConfiguredStore>,
+    pub(super) size_cap_bytes: u64,
+    pub(super) maintenance_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct BackupsOverview {
+    pub(super) deployment: BackupDeploymentInfo,
+    pub(super) active_job: Option<BackupJobSnapshot>,
+    pub(super) jobs: Vec<BackupJobSnapshot>,
+    pub(super) artifacts: Vec<BackupArtifactRecord>,
+    pub(super) audit: Vec<db::BackupAuditEntry>,
+}
+
 /// `POST /api/owner/backups` — Owner backup overview, active job, downloadable
 /// archives (including automatic pre-restore backups), and durable audit log.
 pub async fn overview(
@@ -712,40 +742,38 @@ pub async fn overview(
             .collect();
         (active, jobs, artifacts)
     };
-    let configured_stores: Vec<Value> = stores
+    let configured_stores: Vec<BackupConfiguredStore> = stores
         .iter()
-        .map(|s| {
-            let policy = match s.policy() {
-                db::guild_stores::StorePolicy::Shared => json!({ "kind": "shared" }),
-                db::guild_stores::StorePolicy::Dedicated { guild_id } => {
-                    json!({ "kind": "dedicated", "guild_id": guild_id.to_string() })
-                }
-            };
-            json!({
-                "store_id": s.id().as_str(),
-                "policy": policy,
-                "schema_version": db::guild_data::SCHEMA_VERSION,
-            })
+        .map(|s| BackupConfiguredStore {
+            store_id: s.id().as_str().to_owned(),
+            policy: s.policy().into(),
+            schema_version: db::guild_data::SCHEMA_VERSION,
         })
         .collect();
-    Ok(Json(json!({
-        "deployment": {
-            "core_schema_family": db::CORE_SCHEMA_FAMILY,
-            "core_schema_version": db::CORE_SCHEMA_VERSION,
-            "guild_schema_family": db::guild_data::GUILD_SCHEMA_FAMILY,
-            "guild_schema_version": db::guild_data::SCHEMA_VERSION,
-            "remote_database": app.db.is_remote(),
-            "evidence_backend": app.tenant.evidence_backend_kind(),
-            "evidence_enabled": app.tenant.evidence_enabled(),
-            "configured_stores": configured_stores,
-            "size_cap_bytes": size_cap,
-            "maintenance_active": app.backups.is_maintenance_active(),
+    let overview = BackupsOverview {
+        deployment: BackupDeploymentInfo {
+            core_schema_family: db::CORE_SCHEMA_FAMILY,
+            core_schema_version: db::CORE_SCHEMA_VERSION,
+            guild_schema_family: db::guild_data::GUILD_SCHEMA_FAMILY,
+            guild_schema_version: db::guild_data::SCHEMA_VERSION,
+            remote_database: app.db.is_remote(),
+            evidence_backend: app.tenant.evidence_backend_kind(),
+            evidence_enabled: app.tenant.evidence_enabled(),
+            configured_stores,
+            size_cap_bytes: size_cap,
+            maintenance_active: app.backups.is_maintenance_active(),
         },
-        "active_job": active_job,
-        "jobs": recent_jobs,
-        "artifacts": artifacts,
-        "audit": audit,
-    })))
+        active_job,
+        jobs: recent_jobs,
+        artifacts,
+        audit,
+    };
+    Ok(Json(serde_json::to_value(overview).map_err(|_| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup overview serialization failed",
+        )
+    })?))
 }
 
 #[derive(Deserialize, Default)]

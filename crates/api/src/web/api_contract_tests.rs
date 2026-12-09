@@ -1,11 +1,14 @@
 use super::backups::{
-    ApplyRestoreRequest, BackupArtifactRecord, BackupJobSnapshot, CancelRestoreRequest,
-    ExportRequest, UnlockRequest,
+    ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
+    BackupJobSnapshot, BackupsOverview, CancelRestoreRequest, ExportRequest, UnlockRequest,
 };
 use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
-use super::updates::{AlertChannelRequest, CheckRequest, InstallRequest, PolicyRequest};
+use super::updates::{
+    AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
+    UpdatesSnapshot,
+};
 use super::{ApiError, resources, save, usage};
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db::guild_data::{
@@ -39,6 +42,7 @@ use jmodguard::types::{
     Behavior, CommandDef, EVENT_TYPES, GuildSettings, GuildSettingsOverride, PlanStep, RULE_IDS,
     RuleDef,
 };
+use jmodguard_updater::LauncherStatusState;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -266,6 +270,16 @@ fn all_directory_coverages() -> Vec<DirectoryCoverage> {
         DirectoryCoverage::Stalled => Some(DirectoryCoverage::Reconciling),
         DirectoryCoverage::Reconciling => Some(DirectoryCoverage::Uncertain),
         DirectoryCoverage::Uncertain => None,
+    })
+}
+
+fn all_launcher_status_states() -> Vec<LauncherStatusState> {
+    collect_chain(LauncherStatusState::Unknown, |state| match state {
+        LauncherStatusState::Unknown => Some(LauncherStatusState::Blocked),
+        LauncherStatusState::Blocked => Some(LauncherStatusState::RequiredFirst),
+        LauncherStatusState::RequiredFirst => Some(LauncherStatusState::Optional),
+        LauncherStatusState::Optional => Some(LauncherStatusState::Satisfied),
+        LauncherStatusState::Satisfied => None,
     })
 }
 
@@ -1037,6 +1051,66 @@ async fn build_live_contract_fixtures() -> Value {
         },
         warnings: vec!["Core database will migrate from v19 to v20.".to_owned()],
     };
+    let sample_updates_snapshot = UpdatesSnapshot {
+        components: vec![sample_component_update.clone()],
+        boot_mismatches: BTreeMap::from([("api".to_owned(), sample_boot_mismatch.clone())]),
+        webui_purge_pending: None,
+        alert_channel: Some("123456789012345678".to_owned()),
+        coordinated_upgrade_path: "/api/service-upgrade/recovery",
+        service_upgrade: Some(sample_service_upgrade.clone()),
+        compatibility: BTreeMap::from([
+            (
+                "api".to_owned(),
+                CompatibilityCheck {
+                    installable: true,
+                    reason: None,
+                },
+            ),
+            (
+                "bot".to_owned(),
+                CompatibilityCheck {
+                    installable: false,
+                    reason: Some("schema migration required".to_owned()),
+                },
+            ),
+        ]),
+        launchers: BTreeMap::from([("api".to_owned(), sample_launcher_statuses[3].clone())]),
+        unattended_enabled: true,
+        apply_enabled: true,
+        webui_storage_configured: true,
+        base_image_sha: "3333333333333333333333333333333333333333".to_owned(),
+    };
+    let sample_backups_overview = BackupsOverview {
+        deployment: BackupDeploymentInfo {
+            core_schema_family: "core",
+            core_schema_version: 20,
+            guild_schema_family: "guild",
+            guild_schema_version: 10,
+            remote_database: false,
+            evidence_backend: "bunny",
+            evidence_enabled: true,
+            configured_stores: vec![
+                BackupConfiguredStore {
+                    store_id: "shared".to_owned(),
+                    policy: StorePolicyWire::Shared,
+                    schema_version: 10,
+                },
+                BackupConfiguredStore {
+                    store_id: "guild_01".to_owned(),
+                    policy: StorePolicyWire::Dedicated {
+                        guild_id: 9_007_199_254_740_993,
+                    },
+                    schema_version: 10,
+                },
+            ],
+            size_cap_bytes: 4_294_967_296,
+            maintenance_active: false,
+        },
+        active_job: None,
+        jobs: vec![sample_backup_job.clone()],
+        artifacts: vec![sample_backup_artifact.clone()],
+        audit: vec![sample_backup_audit.clone()],
+    };
 
     json!({
         "deletions": {
@@ -1112,17 +1186,19 @@ async fn build_live_contract_fixtures() -> Value {
             "update_cadences": UPDATE_CADENCES,
             "upgrade_phases": upgrade_phases,
             "active_upgrade_phases": active_upgrade_phases,
-            "launcher_states": ["unknown", "blocked", "required_first", "optional", "satisfied"],
+            "launcher_states": all_launcher_status_states(),
             "sample_launcher_statuses": sample_launcher_statuses,
             "sample_component_update": sample_component_update,
             "sample_boot_mismatch": sample_boot_mismatch,
             "sample_service_upgrade": sample_service_upgrade,
+            "sample_updates_snapshot": sample_updates_snapshot,
             "backup_audit_actions": all_backup_audit_actions(),
             "backup_audit_outcomes": all_backup_audit_outcomes(),
             "sample_backup_artifact": sample_backup_artifact,
             "sample_backup_job": sample_backup_job,
             "sample_backup_audit": sample_backup_audit,
             "sample_backup_preview": sample_backup_preview,
+            "sample_backups_overview": sample_backups_overview,
         },
     })
 }
@@ -1458,40 +1534,78 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     );
 
     // Verify Administration POST request bodies match frontend/administration.js payloads.
-    let _: CheckRequest =
+    let check_req: CheckRequest =
         serde_json::from_value(json!({ "component": "api" })).expect("CheckRequest");
-    let _: PolicyRequest = serde_json::from_value(json!({
+    assert_eq!(check_req.component, "api");
+
+    let policy_req: PolicyRequest = serde_json::from_value(json!({
         "component": "api",
         "channel": "stable",
         "cadence": "weekly",
     }))
     .expect("PolicyRequest");
-    let _: AlertChannelRequest =
+    assert_eq!(policy_req.component, "api");
+    assert_eq!(policy_req.channel, "stable");
+    assert_eq!(policy_req.cadence, "weekly");
+
+    let alert_req: AlertChannelRequest =
         serde_json::from_value(json!({ "channel_id": "123456789012345678" }))
             .expect("AlertChannelRequest");
-    let _: InstallRequest = serde_json::from_value(json!({
+    assert_eq!(alert_req.channel_id, "123456789012345678");
+
+    let sample_digest = format!("sha256:{}", "a".repeat(64));
+    let install_launcher: InstallRequest = serde_json::from_value(json!({
         "component": "api",
-        "digest": format!("sha256:{}", "a".repeat(64)),
+        "digest": sample_digest,
         "launcher": true,
     }))
-    .expect("InstallRequest");
-    let _: ExportRequest = serde_json::from_value(json!({
-        "include_evidence": true,
+    .expect("InstallRequest with launcher");
+    assert_eq!(install_launcher.component, "api");
+    assert_eq!(install_launcher.digest, sample_digest);
+    assert!(install_launcher.launcher);
+
+    let install_app: InstallRequest = serde_json::from_value(json!({
+        "component": "api",
+        "digest": sample_digest,
+    }))
+    .expect("InstallRequest default launcher");
+    assert!(!install_app.launcher);
+
+    let export_req: ExportRequest = serde_json::from_value(json!({
+        "include_evidence": false,
         "password": "secret",
     }))
     .expect("ExportRequest");
-    let _: UnlockRequest = serde_json::from_value(json!({
+    assert!(!export_req.include_evidence);
+    assert_eq!(export_req.password.as_deref(), Some("secret"));
+
+    let unlock_req: UnlockRequest = serde_json::from_value(json!({
         "preview_id": "prev_01",
         "password": "secret",
     }))
     .expect("UnlockRequest");
-    let _: CancelRestoreRequest = serde_json::from_value(json!({
+    assert_eq!(unlock_req.preview_id, "prev_01");
+    assert_eq!(unlock_req.password, "secret");
+
+    let cancel_req: CancelRestoreRequest = serde_json::from_value(json!({
         "preview_id": "prev_01",
     }))
     .expect("CancelRestoreRequest");
-    let _: ApplyRestoreRequest = serde_json::from_value(json!({
+    assert_eq!(cancel_req.preview_id, "prev_01");
+
+    let phrase = confirmation_phrase_for_checksum(&"e".repeat(64));
+    let apply_req: ApplyRestoreRequest = serde_json::from_value(json!({
         "preview_id": "prev_01",
-        "confirmation": confirmation_phrase_for_checksum(&"e".repeat(64)),
+        "confirmation": phrase,
     }))
     .expect("ApplyRestoreRequest");
+    assert_eq!(apply_req.preview_id, "prev_01");
+    assert_eq!(apply_req.confirmation, phrase);
+
+    // Compatible API compatibility check must omit reason (never emit null).
+    assert!(
+        actual["administration"]["sample_updates_snapshot"]["compatibility"]["api"]
+            .get("reason")
+            .is_none()
+    );
 }

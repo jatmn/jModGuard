@@ -62,7 +62,7 @@
  *   readonly running?: number | null,
  *   readonly minimum?: number | null,
  *   readonly available?: number | null,
- *   readonly reason?: string | null,
+ *   readonly reason?: string,
  * }} ComponentCheckInfo
  * @typedef {{
  *   readonly components: readonly ComponentRecord[],
@@ -86,16 +86,15 @@
  * @typedef {{
  *   readonly id: BackupAuditEntryWire["id"] | string,
  *   readonly created_at: BackupAuditEntryWire["created_at"],
- *   readonly actor_user_id: BackupAuditEntryWire["actor_user_id"] | number,
+ *   readonly actor_user_id: BackupAuditEntryWire["actor_user_id"],
  *   readonly action: BackupAuditAction | (string & {}),
  *   readonly outcome: BackupAuditOutcome | (string & {}),
  *   readonly archive_checksum?: BackupAuditEntryWire["archive_checksum"],
  *   readonly detail?: BackupAuditEntryWire["detail"],
  * }} BackupAuditEntry
  * @typedef {Pick<BackupDeploymentInfoWire,
- *   "remote_database" | "core_schema_family" | "core_schema_version" | "guild_schema_family" | "guild_schema_version" | "evidence_backend" | "size_cap_bytes"
+ *   "remote_database" | "core_schema_family" | "core_schema_version" | "guild_schema_family" | "guild_schema_version" | "evidence_backend" | "size_cap_bytes" | "configured_stores"
  * > & {
- *   readonly configured_stores: readonly unknown[],
  *   readonly maintenance_active?: BackupDeploymentInfoWire["maintenance_active"],
  * }} BackupDeploymentInfo
  * @typedef {{

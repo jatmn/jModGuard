@@ -260,6 +260,29 @@ pub async fn status(State(app): State<Arc<ApiState>>, session: Session) -> Reply
     status_response(&app, None).await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct CompatibilityCheck {
+    pub(super) installable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct UpdatesSnapshot {
+    pub(super) components: Vec<db::ComponentUpdate>,
+    pub(super) boot_mismatches: db::BootMismatchMap,
+    pub(super) webui_purge_pending: Option<String>,
+    pub(super) alert_channel: Option<String>,
+    pub(super) coordinated_upgrade_path: &'static str,
+    pub(super) service_upgrade: Option<db::ServiceUpgrade>,
+    pub(super) compatibility: std::collections::BTreeMap<String, CompatibilityCheck>,
+    pub(super) launchers: std::collections::BTreeMap<String, serde_json::Value>,
+    pub(super) unattended_enabled: bool,
+    pub(super) apply_enabled: bool,
+    pub(super) webui_storage_configured: bool,
+    pub(super) base_image_sha: String,
+}
+
 async fn status_response(app: &Arc<ApiState>, written: Option<db::ComponentUpdate>) -> Reply {
     let mut updates = db::component_updates(&app.db)
         .await
@@ -267,8 +290,8 @@ async fn status_response(app: &Arc<ApiState>, written: Option<db::ComponentUpdat
     if let Some(written) = written.as_ref() {
         updates = overlay_written_component(updates, written);
     }
-    let mut compatibility = serde_json::Map::new();
-    let mut launchers = serde_json::Map::new();
+    let mut compatibility = std::collections::BTreeMap::new();
+    let mut launchers = std::collections::BTreeMap::new();
     let now = chrono::Utc::now().timestamp();
     for row in &updates {
         if row.component != "webui" {
@@ -282,26 +305,59 @@ async fn status_response(app: &Arc<ApiState>, written: Option<db::ComponentUpdat
             compatibility.insert(
                 row.component.clone(),
                 match result {
-                    Ok(()) => json!({"installable":true}),
-                    Err(problem) => json!({"installable":false,"reason":format!("{problem:#}")}),
+                    Ok(()) => CompatibilityCheck {
+                        installable: true,
+                        reason: None,
+                    },
+                    Err(problem) => CompatibilityCheck {
+                        installable: false,
+                        reason: Some(format!("{problem:#}")),
+                    },
                 },
             );
         }
     }
-    Ok(Json(json!({
-        "components":updates,
-        "boot_mismatches":db::read_boot_mismatch_map(&app.db).await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "boot mismatch state unavailable"))?,
-        "webui_purge_pending":db::webui_purge_pending(&app.db).await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "WebUI purge state unavailable"))?,
-        "alert_channel":db::update_alert_channel(&app.db).await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "alert channel unavailable"))?.map(|id| id.to_string()),
-        "coordinated_upgrade_path":"/api/service-upgrade/recovery",
-        "service_upgrade":db::UpdateControl::from_application(&app.db).upgrade().await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "update control unavailable"))?,
-        "compatibility":compatibility,
-        "launchers":launchers,
-        "unattended_enabled":enabled("JMODGUARD_UNATTENDED_UPDATES"),
-        "apply_enabled":enabled("JMODGUARD_UPDATE_APPLY_ENABLED"),
-        "webui_storage_configured":storage().is_ok(),
-        "base_image_sha":std::env::var("JMODGUARD_BASE_SHA").unwrap_or_else(|_| "unknown".into()),
-    })))
+    let snapshot = UpdatesSnapshot {
+        components: updates,
+        boot_mismatches: db::read_boot_mismatch_map(&app.db).await.map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "boot mismatch state unavailable",
+            )
+        })?,
+        webui_purge_pending: db::webui_purge_pending(&app.db).await.map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "WebUI purge state unavailable",
+            )
+        })?,
+        alert_channel: db::update_alert_channel(&app.db)
+            .await
+            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "alert channel unavailable"))?
+            .map(|id| id.to_string()),
+        coordinated_upgrade_path: "/api/service-upgrade/recovery",
+        service_upgrade: db::UpdateControl::from_application(&app.db)
+            .upgrade()
+            .await
+            .map_err(|_| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "update control unavailable",
+                )
+            })?,
+        compatibility,
+        launchers,
+        unattended_enabled: enabled("JMODGUARD_UNATTENDED_UPDATES"),
+        apply_enabled: enabled("JMODGUARD_UPDATE_APPLY_ENABLED"),
+        webui_storage_configured: storage().is_ok(),
+        base_image_sha: std::env::var("JMODGUARD_BASE_SHA").unwrap_or_else(|_| "unknown".into()),
+    };
+    Ok(Json(serde_json::to_value(snapshot).map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "update state serialization failed",
+        )
+    })?))
 }
 
 fn storage() -> anyhow::Result<Storage> {
@@ -518,7 +574,7 @@ async fn retry_pending_purge(
 
 #[derive(Deserialize)]
 pub struct CheckRequest {
-    component: String,
+    pub(super) component: String,
 }
 
 pub async fn check(
@@ -529,7 +585,7 @@ pub async fn check(
 ) -> Reply {
     owner(&app, &session).await?;
     origin(&app, &headers)?;
-    if !matches!(input.component.as_str(), "bot" | "api" | "webui") {
+    if !db::UPDATE_COMPONENTS.contains(&input.component.as_str()) {
         return Err(error(StatusCode::BAD_REQUEST, "invalid component"));
     }
     let written = check_one(&app, &input.component)
@@ -1394,9 +1450,9 @@ async fn automatic_install(app: &Arc<ApiState>, component: &str) -> anyhow::Resu
 
 #[derive(Deserialize)]
 pub struct PolicyRequest {
-    component: String,
-    channel: String,
-    cadence: String,
+    pub(super) component: String,
+    pub(super) channel: String,
+    pub(super) cadence: String,
 }
 
 pub async fn policy(
@@ -1430,7 +1486,7 @@ pub async fn policy(
 #[derive(Deserialize)]
 pub struct AlertChannelRequest {
     /// Decimal Discord channel ID; empty clears the boot repair alert channel.
-    channel_id: String,
+    pub(super) channel_id: String,
 }
 
 pub async fn alert_channel(
@@ -1474,10 +1530,10 @@ pub async fn alert_channel(
 
 #[derive(Deserialize)]
 pub struct InstallRequest {
-    component: String,
-    digest: String,
+    pub(super) component: String,
+    pub(super) digest: String,
     #[serde(default)]
-    launcher: bool,
+    pub(super) launcher: bool,
 }
 
 async fn queue_webui_install(
@@ -1527,7 +1583,7 @@ pub async fn install(
             "on-demand updates are disabled during rollout",
         ));
     }
-    if !matches!(input.component.as_str(), "bot" | "api" | "webui")
+    if !db::UPDATE_COMPONENTS.contains(&input.component.as_str())
         || (input.launcher && input.component == "webui")
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid update target"));
