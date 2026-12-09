@@ -129,7 +129,6 @@ import {
 } from "./command-model.js";
 import { previewMarkdown } from "./markdown-preview.js";
 import {
-  MEMBER_SYNC_STATUS_LABELS,
   banReceiptText,
   botActionOutcomeText,
   formatMemberDirectoryBadge,
@@ -138,6 +137,7 @@ import {
   memberGapWhen,
   memberInstant,
   memberPageLabel,
+  memberSyncStatusLabel,
   memberTime,
 } from "./members-model.js";
 import {
@@ -9487,7 +9487,7 @@ function tabMembers() {
           ? phases.indexOf("local_history")
           : phases.indexOf(String(sync.phase || ""));
       const stalled = sync.coverage === "stalled";
-      const statusLabel = stalled ? "Stalled" : MEMBER_SYNC_STATUS_LABELS[sync.status || "needs_attention"] || String(sync.status);
+      const statusLabel = stalled ? "Stalled" : memberSyncStatusLabel(sync.status);
       const statusTone = stalled ? "badge-warning" :
         { complete: "badge-success", needs_attention: "badge-error", paused: "badge-warning", waiting: "badge-warning" }[
           sync.status

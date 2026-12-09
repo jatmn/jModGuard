@@ -941,8 +941,10 @@ export interface MemberSyncStatusWire {
   readonly audit_recovery_last_progress_at: number | null;
   readonly run_id: string | null;
   readonly run_kind: string | null;
-  readonly phase: MemberSyncPhase | null;
-  readonly status: MemberSyncState;
+  /** Known `MemberSyncPhase` literals plus stored/legacy strings (e.g. `local_history`). */
+  readonly phase: MemberSyncPhase | (string & {}) | null;
+  /** Known `MemberSyncState` literals plus unrecognized stored strings (`SyncState::Other`). */
+  readonly status: MemberSyncState | (string & {});
   readonly status_reason: string | null;
   readonly progress_revision: number;
   readonly processed: number;

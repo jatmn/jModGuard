@@ -53,6 +53,14 @@ export const MEMBER_SYNC_STATUS_LABELS = {
   complete: "Complete",
 };
 
+/** @param {import("./api-types.d.ts").MemberSyncStatusWire["status"] | null | undefined} status */
+export function memberSyncStatusLabel(status) {
+  const key = status || "needs_attention";
+  return Object.hasOwn(MEMBER_SYNC_STATUS_LABELS, key)
+    ? MEMBER_SYNC_STATUS_LABELS[/** @type {MemberSyncState} */ (key)]
+    : String(key);
+}
+
 // Readable bot-action results for ban and unban receipts, in Bans and Bot actions.
 /** @type {Record<string, string>} */
 export const BAN_ACTION_OUTCOMES = {

@@ -87,6 +87,7 @@ import {
   memberGapCause,
   memberInstant,
   memberPageLabel,
+  memberSyncStatusLabel,
   memberTime,
 } from "../frontend/members-model.js";
 import {
@@ -697,7 +698,13 @@ test("members-model formats coverage badges, gap causes, durations, paging, and 
 
   assert.equal(memberPageLabel(1, 0, 0, 0), "No results");
   assert.equal(memberPageLabel(2, 50, 0, null), "Page 2 · no results");
-  assert.equal(memberPageLabel(2, 50, 25, 100), "Page 2 · 51–75 of 100");
+  assert.equal(
+    memberPageLabel(2, 50, 25, 100),
+    `Page 2 · ${(51).toLocaleString()}–${(75).toLocaleString()} of ${(100).toLocaleString()}`,
+  );
+  assert.equal(memberSyncStatusLabel("running"), "Running");
+  assert.equal(memberSyncStatusLabel(null), "Needs attention");
+  assert.equal(memberSyncStatusLabel("legacy_state"), "legacy_state");
 
   const notStarted = formatMemberDirectoryBadge({ coverage: "not_started" }, "123", { canOpenImport: true });
   assert.deepEqual(notStarted, {

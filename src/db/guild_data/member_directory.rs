@@ -842,8 +842,9 @@ const fn collect_member_sync_states<const N: usize>() -> [&'static str; N] {
     out
 }
 
-/// Known durable member-sync wire states exposed over the dashboard API.
-/// Generated directly from an exhaustive traversal of [`SyncState`].
+/// Known durable member-sync state values produced by the sync store and
+/// serialized in [`MemberSyncStatus::status`]. Generated directly from an
+/// exhaustive traversal of [`SyncState`].
 pub const MEMBER_SYNC_STATES: [&str; 6] = collect_member_sync_states::<6>();
 
 #[derive(Clone, Copy, PartialEq, Eq)]

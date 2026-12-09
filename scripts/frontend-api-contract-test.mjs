@@ -50,6 +50,7 @@ import {
   memberDuration,
   memberGapCause,
   memberPageLabel,
+  memberSyncStatusLabel,
 } from "../frontend/members-model.js";
 import {
   PLATFORM_METRICS,
@@ -1349,9 +1350,13 @@ test("members and bans wire contracts match frontend members-model and api-types
   });
   assert.ok(importingBadge);
   assert.equal(importingBadge.label, "partial");
-  assert.equal(MEMBER_SYNC_STATUS_LABELS[sample_sync_status.status], "Running");
+  assert.equal(memberSyncStatusLabel(sample_sync_status.status), "Running");
+  assert.equal(memberSyncStatusLabel("future_sync_state"), "future_sync_state");
   assert.equal(memberDuration((sample_sync_status.overall_remaining_seconds ?? 0) * 1000), "1 min");
-  assert.equal(memberPageLabel(1, 0, 1, sample_directory_totals.current), "Page 1 · 1–1 of 120");
+  assert.equal(
+    memberPageLabel(1, 0, 1, sample_directory_totals.current),
+    `Page 1 · ${(1).toLocaleString()}–${(1).toLocaleString()} of ${sample_directory_totals.current.toLocaleString()}`,
+  );
   assert.equal(sample_profile.user_id, "123456789012345678");
   assert.equal(sample_history_page.entries[0]?.moderator_id, "9007199254740993");
   assert.match(memberGapCause(sample_directory_totals.reconciliation_reason, ""), /planned bot restart/);

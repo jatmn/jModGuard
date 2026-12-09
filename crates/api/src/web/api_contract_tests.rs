@@ -1831,31 +1831,27 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     }
 
     // Verify Members query & request deserializers across every filter, sort, and direction.
-    for status in expected["members"]["status_filters"]
-        .as_array()
-        .expect("member status_filters array")
-    {
-        let status_str = status.as_str().expect("member status string");
-        for sort in expected["members"]["sorts"]
-            .as_array()
-            .expect("member sorts array")
-        {
-            let sort_str = sort.as_str().expect("member sort string");
-            for dir in expected["list_controls"]["sort_directions"]
-                .as_array()
-                .expect("sort directions array")
-            {
-                let dir_str = dir.as_str().expect("sort dir string");
+    for expected_status in all_member_status_filters() {
+        let status_json = serde_json::to_value(expected_status).expect("serialize status filter");
+        let status_str = status_json.as_str().expect("member status string");
+        for expected_sort in all_member_sorts() {
+            let sort_json = serde_json::to_value(expected_sort).expect("serialize member sort");
+            let sort_str = sort_json.as_str().expect("member sort string");
+            for expected_dir in all_sort_directions() {
+                let dir_json = serde_json::to_value(expected_dir).expect("serialize sort dir");
+                let dir_str = dir_json.as_str().expect("sort dir string");
                 let uri: Uri = format!(
-                    "/api/guilds/1/members?status={status_str}&sort={sort_str}&dir={dir_str}&include_total=true&from=2026-01-01&to=2026-01-31&limit=25"
+                    "/api/guilds/1/members?q=alice&after=cursor_m1&status={status_str}&sort={sort_str}&dir={dir_str}&include_total=true&from=2026-01-01&to=2026-01-31&limit=25"
                 )
                 .parse()
                 .expect("valid members URI");
                 let Query(parsed): Query<MembersQuery> =
                     Query::try_from_uri(&uri).expect("Query<MembersQuery> accepts contract params");
-                assert!(parsed.status.is_some());
+                assert_eq!(parsed.q.as_deref(), Some("alice"));
+                assert_eq!(parsed.after.as_deref(), Some("cursor_m1"));
+                assert_eq!(parsed.status, Some(expected_status));
                 assert_eq!(parsed.sort.as_deref(), Some(sort_str));
-                assert!(parsed.dir.is_some());
+                assert_eq!(parsed.dir, Some(expected_dir));
                 assert!(parsed.include_total);
                 assert_eq!(parsed.joined_from.as_deref(), Some("2026-01-01"));
                 assert_eq!(parsed.joined_to.as_deref(), Some("2026-01-31"));
@@ -1875,7 +1871,13 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         "user_ids": ["123456789012345678", "9007199254740993"],
     }))
     .expect("MemberNamesBody");
-    assert_eq!(names_body.user_ids.len(), 2);
+    assert_eq!(
+        names_body.user_ids,
+        vec![
+            "123456789012345678".to_owned(),
+            "9007199254740993".to_owned(),
+        ]
+    );
 
     let sync_body: SyncActionBody = serde_json::from_value(json!({
         "request_id": "req_sync_1",
@@ -1912,21 +1914,15 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         expected["bans"]["sample_reason_edit"]
     );
 
-    for sort in expected["bans"]["sorts"]
-        .as_array()
-        .expect("ban sorts array")
-    {
-        let sort_str = sort.as_str().expect("ban sort string");
-        for status in expected["bans"]["statuses"]
-            .as_array()
-            .expect("ban statuses array")
-        {
-            let status_str = status.as_str().expect("ban status string");
-            for dir in expected["list_controls"]["sort_directions"]
-                .as_array()
-                .expect("sort directions array")
-            {
-                let dir_str = dir.as_str().expect("sort dir string");
+    for expected_sort in all_ban_list_sorts() {
+        let sort_json = serde_json::to_value(expected_sort).expect("serialize ban sort");
+        let sort_str = sort_json.as_str().expect("ban sort string");
+        for expected_status in all_ban_list_statuses() {
+            let status_json = serde_json::to_value(expected_status).expect("serialize ban status");
+            let status_str = status_json.as_str().expect("ban status string");
+            for expected_dir in all_sort_directions() {
+                let dir_json = serde_json::to_value(expected_dir).expect("serialize sort dir");
+                let dir_str = dir_json.as_str().expect("sort dir string");
                 let uri: Uri = format!(
                     "/api/guilds/1/bans?sort={sort_str}&status={status_str}&dir={dir_str}&skip_metadata=true&reason=spam&limit=50"
                 )
@@ -1934,25 +1930,21 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
                 .expect("valid bans URI");
                 let Query(parsed): Query<BansQuery> =
                     Query::try_from_uri(&uri).expect("Query<BansQuery> accepts contract params");
-                assert!(parsed.list.sort.is_some());
-                assert!(parsed.list.outcome.is_some());
-                assert!(parsed.list.dir.is_some());
+                assert_eq!(parsed.list.sort, Some(expected_sort));
+                assert_eq!(parsed.list.outcome, Some(expected_status));
+                assert_eq!(parsed.list.dir, Some(expected_dir));
                 assert!(parsed.skip_metadata);
                 assert_eq!(parsed.reason.as_deref(), Some("spam"));
                 assert_eq!(parsed.limit, Some(50));
             }
         }
     }
-    for sort in expected["bans"]["event_sorts"]
-        .as_array()
-        .expect("event sorts array")
-    {
-        let sort_str = sort.as_str().expect("event sort string");
-        for dir in expected["list_controls"]["sort_directions"]
-            .as_array()
-            .expect("sort directions array")
-        {
-            let dir_str = dir.as_str().expect("sort dir string");
+    for expected_sort in all_event_list_sorts() {
+        let sort_json = serde_json::to_value(expected_sort).expect("serialize event sort");
+        let sort_str = sort_json.as_str().expect("event sort string");
+        for expected_dir in all_sort_directions() {
+            let dir_json = serde_json::to_value(expected_dir).expect("serialize sort dir");
+            let dir_str = dir_json.as_str().expect("sort dir string");
             let uri: Uri = format!(
                 "/api/guilds/1/events?sort={sort_str}&dir={dir_str}&event=member_ban&user=123456789012345678&limit=25"
             )
@@ -1960,8 +1952,8 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .expect("valid events URI");
             let Query(parsed): Query<EventsQuery> =
                 Query::try_from_uri(&uri).expect("Query<EventsQuery> accepts contract params");
-            assert!(parsed.list.sort.is_some());
-            assert!(parsed.list.dir.is_some());
+            assert_eq!(parsed.list.sort, Some(expected_sort));
+            assert_eq!(parsed.list.dir, Some(expected_dir));
             assert_eq!(parsed.event.as_deref(), Some("member_ban"));
             assert_eq!(parsed.user, Some(123_456_789_012_345_678));
             assert_eq!(parsed.limit, Some(25));
