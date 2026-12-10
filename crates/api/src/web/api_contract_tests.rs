@@ -11,12 +11,19 @@ use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
 use super::members::{HistoryQuery, MemberNamesBody, MembersQuery, SyncActionBody};
-use super::preview::PreviewProfile;
+use super::preview::{LaunchBody, PreviewExitResponse, PreviewLaunchResponse, PreviewProfile};
 use super::server_admins::{
-    AdminRequestSummaryWire, AdminReview, EnrollmentCandidateWire, EnrollmentSubmission,
-    EnrollmentsResponse, GrantBody, GrantRevision, ManagedGuildRole, ManagedServerWire,
-    RemoveEnrollmentBody, RequestRevision, RevokeGuildBody, ServerAdminsListResponse, SetLimitBody,
+    AdminRequestSummaryWire, AdminReview, ChangedResponse, EnrollmentCandidateWire,
+    EnrollmentSubmission, EnrollmentsResponse, GrantBody, GrantRevision, InstallUrlResponse,
+    ManagedGuildRole, ManagedServerWire, RemoveEnrollmentBody, RequestRevision, RevokeGuildBody,
+    ServerAdminsListResponse, SetLimitBody,
 };
+use super::server_names::ServerNamesResponse;
+use super::system_admins::{
+    GrantBody as SystemAdminGrantBody, RevokeBody as SystemAdminRevokeBody,
+    SystemAdminsListResponse,
+};
+use super::system_log_channels::{Destinations, SaveDestination, parse_channel_id};
 use super::updates::{
     AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
     UpdatesSnapshot,
@@ -31,19 +38,21 @@ use crate::db::guild_data::{
     CaseSource, CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId,
     DeletionState, DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview,
     MEMBER_SYNC_STATES, MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort,
-    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, TextEvidence, VerificationMethod,
+    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, OnboardingTrapSetup,
+    SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames, ServerRoleName, TextEvidence,
+    VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
     BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BanListModerator,
     BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
     BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
-    EventListSort, EventRow, GuildActivityTotals, LauncherCompatibility, ManagedServerAdmin,
-    ManagedServerStatus, PlatformAnalytics, PreviousTotals, ServerAdminError, ServerAdminGrant,
-    ServerAdminRequest, ServerEnrollmentRemoval, ServerEnrollmentRequest,
-    ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade, UPDATE_CADENCES,
-    UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility,
-    UpgradePhase, UpgradeProof, UpgradeService,
+    EventListSort, EventRow, GuildActivityTotals, GuildEnrollment, LauncherCompatibility,
+    ManagedServerAdmin, ManagedServerStatus, PlatformAnalytics, PreviousTotals, ServerAdminError,
+    ServerAdminGrant, ServerAdminRequest, ServerEnrollmentRemoval, ServerEnrollmentRequest,
+    ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade, SystemAdminGrant,
+    SystemLogDestinationRow, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
+    UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
@@ -56,6 +65,7 @@ use jmodguard::backup::format::{
 use jmodguard::ban_reason::BanAttemptTag;
 use jmodguard::capacity::{GROWTH_STOP_BYTES, PRESSURE_BYTES, SNAPSHOT_PAUSE_BYTES};
 use jmodguard::cgroup::{CgroupScopes, CpuLimit, MemoryLimit, MemorySource, MemoryUse};
+use jmodguard::custom_rules::MEDIA_PRESET_CHANNEL_KINDS;
 use jmodguard::db::bunny_costs::{BunnyCdnUsage, BunnyCpuAverages, BunnyService};
 use jmodguard::db::guild_stores::StorePolicy;
 use jmodguard::db::usage::{BreakdownQuality, DatabaseUsage, SnapshotHealth, UsageCategories};
@@ -1894,6 +1904,103 @@ async fn build_live_contract_fixtures() -> Value {
                 },
             },
         },
+        "system_ops": {
+            "sample_changed": ChangedResponse { changed: true },
+            "sample_install_url": InstallUrlResponse {
+                install_url: "https://discord.com/oauth2/authorize?client_id=1234567890&guild_id=123456789012345678&disable_guild_select=true".to_owned(),
+            },
+            "sample_system_admins": SystemAdminsListResponse {
+                admins: vec![SystemAdminGrant {
+                    user_id: 9_007_199_254_740_993,
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                }],
+            },
+            "sample_system_admin_bodies": {
+                "grant": SystemAdminGrantBody {
+                    user_id: "9007199254740993".to_owned(),
+                },
+                "revoke": SystemAdminRevokeBody {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                },
+            },
+            "sample_system_log_destinations": Destinations {
+                destinations: vec![
+                    SystemLogDestinationRow {
+                        guild_id: 9_007_199_254_740_993,
+                        guild_name: Some("Example Server".to_owned()),
+                        enrollment: Some(GuildEnrollment {
+                            guild_id: 9_007_199_254_740_993,
+                            id: "enr_01".to_owned(),
+                            joined_at_ns: 1_740_000_000_000_000_000,
+                        }),
+                        channel_id: Some("345678901234567890".to_owned()),
+                        approved: true,
+                    },
+                    SystemLogDestinationRow {
+                        guild_id: 234_567_890_123_456_789,
+                        guild_name: None,
+                        enrollment: None,
+                        channel_id: None,
+                        approved: false,
+                    },
+                ],
+            },
+            "sample_system_log_bodies": {
+                "set": SaveDestination {
+                    enrollment_id: "enr_01".to_owned(),
+                    channel_id: Value::String("345678901234567890".to_owned()),
+                },
+                "clear": SaveDestination {
+                    enrollment_id: "enr_01".to_owned(),
+                    channel_id: Value::Null,
+                },
+            },
+            "sample_preview_launch_body": LaunchBody {
+                guild_id: "123456789012345678".to_owned(),
+                profile: Some("moderator".to_owned()),
+            },
+            "sample_preview_launch": PreviewLaunchResponse {
+                token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+                guild_id: "123456789012345678".to_owned(),
+                profile: PreviewProfile::Moderator,
+                expires_in: 3600,
+            },
+            "sample_preview_exit": PreviewExitResponse { ok: true },
+        },
+        "server_names": {
+            "channel_kinds": SERVER_CHANNEL_KINDS,
+            "media_preset_channel_kinds": MEDIA_PRESET_CHANNEL_KINDS,
+            "sample_names": ServerNamesResponse {
+                names: ServerNames {
+                    roles: vec![ServerRoleName {
+                        id: "345678901234567890".to_owned(),
+                        name: "Moderators".to_owned(),
+                        color: 0x3B82F6,
+                        position: 10,
+                        managed: false,
+                    }],
+                    channels: vec![ServerChannelName {
+                        id: "456789012345678901".to_owned(),
+                        name: "general".to_owned(),
+                        kind: "text".to_owned(),
+                        parent_id: Some("567890123456789012".to_owned()),
+                        position: 1,
+                    }],
+                    onboarding_trap: Some(OnboardingTrapSetup {
+                        bot_can_kick: Some(true),
+                        roles_at_or_above_bot: vec!["678901234567890123".to_owned()],
+                        roles_with_grants: vec!["789012345678901234".to_owned()],
+                        roles_with_member_grants: vec!["890123456789012345".to_owned()],
+                    }),
+                    observed_at_ms: Some(now_ms),
+                },
+                media_preset_channel_kinds: MEDIA_PRESET_CHANNEL_KINDS,
+            },
+            "sample_empty_names": ServerNamesResponse {
+                names: ServerNames::default(),
+                media_preset_channel_kinds: MEDIA_PRESET_CHANNEL_KINDS,
+            },
+        },
     })
 }
 
@@ -2644,4 +2751,111 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         actual["enrollments"]["sample_review_queue"]["admin_requests"][0]["origin_guild_id"],
         Value::String("123456789012345678".to_owned())
     );
+
+    // System ops request-body deserializers, string snowflakes, and server_names omissions/roundtrips.
+    let sys_bodies = &expected["system_ops"]["sample_system_admin_bodies"];
+    let sys_grant: SystemAdminGrantBody =
+        serde_json::from_value(sys_bodies["grant"].clone()).expect("SystemAdminGrantBody");
+    assert_eq!(sys_grant.user_id, "9007199254740993");
+    let sys_revoke: SystemAdminRevokeBody =
+        serde_json::from_value(sys_bodies["revoke"].clone()).expect("SystemAdminRevokeBody");
+    assert_eq!(sys_revoke.grant_id, "0123456789abcdef0123456789abcdef");
+
+    let log_bodies = &expected["system_ops"]["sample_system_log_bodies"];
+    let log_set: SaveDestination =
+        serde_json::from_value(log_bodies["set"].clone()).expect("SaveDestination set");
+    assert_eq!(log_set.enrollment_id, "enr_01");
+    assert_eq!(
+        parse_channel_id(log_set.channel_id)
+            .map_err(|e| e.0)
+            .expect("valid string channel_id"),
+        Some(345_678_901_234_567_890)
+    );
+    let log_clear: SaveDestination =
+        serde_json::from_value(log_bodies["clear"].clone()).expect("SaveDestination clear");
+    assert_eq!(log_clear.enrollment_id, "enr_01");
+    assert_eq!(
+        parse_channel_id(log_clear.channel_id)
+            .map_err(|e| e.0)
+            .expect("null channel_id clears destination"),
+        None
+    );
+    assert!(
+        parse_channel_id(json!(345_678_901_234_567_890_i64)).is_err(),
+        "SaveDestination handler must reject non-string channel_id"
+    );
+    assert!(
+        parse_channel_id(json!(true)).is_err(),
+        "SaveDestination handler must reject boolean channel_id"
+    );
+    assert!(
+        serde_json::from_value::<SaveDestination>(json!({ "enrollment_id": "enr_01" })).is_err(),
+        "SaveDestination must require an explicit channel_id"
+    );
+
+    let launch_body: LaunchBody =
+        serde_json::from_value(expected["system_ops"]["sample_preview_launch_body"].clone())
+            .expect("LaunchBody");
+    assert_eq!(launch_body.guild_id, "123456789012345678");
+    assert_eq!(launch_body.profile.as_deref(), Some("moderator"));
+    for expected_profile in all_preview_profiles() {
+        let profile_json =
+            serde_json::to_value(expected_profile).expect("serialize PreviewProfile");
+        let profile_str = profile_json.as_str().expect("PreviewProfile string");
+        assert_eq!(
+            PreviewProfile::parse(profile_str)
+                .map(|p| serde_json::to_value(p).expect("re-serialize PreviewProfile")),
+            Some(profile_json)
+        );
+    }
+    assert!(
+        PreviewProfile::parse("unknown_profile").is_none(),
+        "PreviewProfile::parse must reject unsupported profiles"
+    );
+
+    assert_eq!(
+        actual["system_ops"]["sample_system_admins"]["admins"][0]["user_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_system_log_destinations"]["destinations"][0]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_system_log_destinations"]["destinations"][0]["enrollment"]["joined_at_ns"],
+        Value::String("1740000000000000000".to_owned())
+    );
+
+    assert!(
+        actual["server_names"]["sample_empty_names"]
+            .get("onboarding_trap")
+            .is_none(),
+        "None onboarding_trap must stay omitted"
+    );
+    assert!(
+        actual["server_names"]["sample_empty_names"]
+            .get("observed_at_ms")
+            .is_none(),
+        "None observed_at_ms must stay omitted"
+    );
+    let empty_trap_json = serde_json::to_value(OnboardingTrapSetup {
+        bot_can_kick: None,
+        roles_at_or_above_bot: Vec::new(),
+        roles_with_grants: Vec::new(),
+        roles_with_member_grants: Vec::new(),
+    })
+    .expect("serialize empty OnboardingTrapSetup");
+    assert!(
+        empty_trap_json.get("roles_with_member_grants").is_none(),
+        "empty roles_with_member_grants must stay omitted"
+    );
+    let mut sample_names_obj = expected["server_names"]["sample_names"]
+        .as_object()
+        .expect("sample_names object")
+        .clone();
+    sample_names_obj.remove("media_preset_channel_kinds");
+    let roundtripped_names: ServerNames =
+        serde_json::from_value(Value::Object(sample_names_obj)).expect("ServerNames roundtrip");
+    assert_eq!(roundtripped_names.roles.len(), 1);
+    assert_eq!(roundtripped_names.channels.len(), 1);
 }

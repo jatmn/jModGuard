@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Destinations {
-    destinations: Vec<SystemLogDestinationRow>,
+    pub(super) destinations: Vec<SystemLogDestinationRow>,
 }
 
 pub async fn list(
@@ -26,36 +26,40 @@ pub async fn list(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveDestination {
-    enrollment_id: String,
+    pub(super) enrollment_id: String,
     // Required field. An explicit null revokes the destination.
-    channel_id: serde_json::Value,
+    pub(super) channel_id: serde_json::Value,
 }
 
-pub async fn save(
+pub(super) fn parse_channel_id(value: serde_json::Value) -> ApiResult<Option<i64>> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(id) => {
+            Ok(Some(server_admins::id(id.parse().map_err(|_| {
+                anyhow::anyhow!("Invalid Discord channel ID.")
+            })?)?))
+        }
+        _ => Err(anyhow::anyhow!("Invalid Discord channel ID.").into()),
+    }
+}
+
+pub(super) async fn save(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<SaveDestination>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<server_admins::ChangedResponse>> {
     let actor = server_admins::enrollment_approver(&app, &session, &headers).await?;
     let guild_id = server_admins::id(guild_id)?;
     let enrollment = db::guild_enrollment(&app.db, guild_id)
         .await?
         .filter(|enrollment| enrollment.id == body.enrollment_id)
         .ok_or(db::EnrollmentChanged)?;
-    let channel_id = match body.channel_id {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(id) => {
-            Some(server_admins::id(id.parse().map_err(|_| {
-                anyhow::anyhow!("Invalid Discord channel ID.")
-            })?)?)
-        }
-        _ => return Err(anyhow::anyhow!("Invalid Discord channel ID.").into()),
-    };
+    let channel_id = parse_channel_id(body.channel_id)?;
     server_admins::commit(
         &app,
         actor,

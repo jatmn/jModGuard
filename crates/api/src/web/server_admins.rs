@@ -9,7 +9,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -85,9 +84,25 @@ pub(super) fn revision(raw: String) -> ApiResult<String> {
     }
 }
 
-pub(super) async fn commit(app: &ApiState, actor: i64, op: ControlOp) -> ApiResult<Json<Value>> {
+#[derive(Debug, Serialize)]
+pub(super) struct ChangedResponse {
+    pub(super) changed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct InstallUrlResponse {
+    pub(super) install_url: String,
+}
+
+pub(super) async fn commit(
+    app: &ApiState,
+    actor: i64,
+    op: ControlOp,
+) -> ApiResult<Json<ChangedResponse>> {
     let (unchanged, _) = app.commit_json_actor(actor, op).await?;
-    Ok(Json(json!({"changed": !unchanged})))
+    Ok(Json(ChangedResponse {
+        changed: !unchanged,
+    }))
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +139,12 @@ pub(super) async fn grants(
     }))
 }
 
-pub async fn grant(
+pub(super) async fn grant(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Json(body): Json<GrantBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = enrollment_approver(&app, &session, &headers).await?;
     let user_id = id(body
         .user_id
@@ -141,13 +156,13 @@ pub async fn grant(
     commit(&app, actor, ControlOp::GrantServerAdmin { user_id }).await
 }
 
-pub async fn revoke(
+pub(super) async fn revoke(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(user_id): Path<u64>,
     Json(body): Json<GrantRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = owner_manage_grants(&app, &session, &headers).await?;
     commit(
         &app,
@@ -169,13 +184,13 @@ pub async fn pending(
     Ok(Json(db::server_enrollment_review_queue(&app.db).await?))
 }
 
-pub async fn approve(
+pub(super) async fn approve(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<RequestRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = enrollment_approver(&app, &session, &headers).await?;
     commit(
         &app,
@@ -188,13 +203,13 @@ pub async fn approve(
     .await
 }
 
-pub async fn deny(
+pub(super) async fn deny(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<RequestRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = enrollment_approver(&app, &session, &headers).await?;
     commit(
         &app,
@@ -214,13 +229,13 @@ pub enum AdminReview {
     Deny,
 }
 
-pub async fn review_admin_request(
+pub(super) async fn review_admin_request(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path((user, decision)): Path<(u64, AdminReview)>,
     Json(body): Json<RequestRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = enrollment_approver(&app, &session, &headers).await?;
     let user_id = id(user)?;
     let request_id = revision(body.request_id)?;
@@ -414,13 +429,13 @@ pub struct EnrollmentSubmission {
     pub(super) grant_id: Option<String>,
 }
 
-pub async fn request(
+pub(super) async fn request(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<EnrollmentSubmission>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let (user_id, guild_name) = guild_actor(&app, &session, &headers, guild_id).await?;
     let guild_id = id(guild_id)?;
     let op = match body.grant_id {
@@ -439,29 +454,29 @@ pub async fn request(
     commit(&app, user_id, op).await
 }
 
-pub async fn install(
+pub(super) async fn install(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<RequestRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<InstallUrlResponse>> {
     let (user, _) = guild_actor(&app, &session, &headers, guild_id).await?;
     let guild_id = id(guild_id)?;
     db::verify_server_install_request(&app.db, guild_id, user, revision(body.request_id)?).await?;
     let install_url = super::oauth::guild_install_url(&app.cfg.web.oauth_client_id)
         .ok_or_else(|| anyhow::anyhow!("Discord application client ID is not configured."))?;
     let install_url = format!("{install_url}&guild_id={guild_id}&disable_guild_select=true");
-    Ok(Json(json!({"install_url": install_url})))
+    Ok(Json(InstallUrlResponse { install_url }))
 }
 
-pub async fn finish(
+pub(super) async fn finish(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<RequestRevision>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let (user_id, _) = guild_actor(&app, &session, &headers, guild_id).await?;
     commit(
         &app,
@@ -493,13 +508,13 @@ pub struct RemoveEnrollmentBody {
     pub(super) request_id: Option<String>,
 }
 
-pub async fn remove(
+pub(super) async fn remove(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<RemoveEnrollmentBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let (user_id, _) = guild_actor(&app, &session, &headers, guild_id).await?;
     if !app.server_enrollment_removal_supported().await {
         return Err(RemovalUnavailable.into());
@@ -530,7 +545,7 @@ pub(super) async fn set_limit(
     headers: HeaderMap,
     Path(user_id): Path<u64>,
     Json(body): Json<SetLimitBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = owner_manage_grants(&app, &session, &headers).await?;
     commit(
         &app,
@@ -557,7 +572,7 @@ pub(super) async fn revoke_guild(
     headers: HeaderMap,
     Path((user_id, guild_id)): Path<(u64, u64)>,
     Json(body): Json<RevokeGuildBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = owner_manage_grants(&app, &session, &headers).await?;
     commit(
         &app,

@@ -27,6 +27,17 @@ pub struct ServerRoleName {
     pub managed: bool,
 }
 
+pub const SERVER_CHANNEL_KINDS: [&str; 8] = [
+    "text",
+    "voice",
+    "category",
+    "announcement",
+    "stage",
+    "forum",
+    "media",
+    "other",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerChannelName {
@@ -103,10 +114,7 @@ impl ServerNames {
         }
         for channel in &mut self.channels {
             shorten(&mut channel.name);
-            if !matches!(
-                channel.kind.as_str(),
-                "text" | "voice" | "category" | "announcement" | "stage" | "forum" | "media"
-            ) {
+            if !SERVER_CHANNEL_KINDS.contains(&channel.kind.as_str()) {
                 channel.kind = "other".into();
             }
         }

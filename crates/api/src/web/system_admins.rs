@@ -1,13 +1,12 @@
 //! Owner controls for the two delegated enrollment approval powers.
-use super::server_admins::{commit, id, owner_manage_grants, revision};
+use super::server_admins::{ChangedResponse, commit, id, owner_manage_grants, revision};
 use super::{ApiResult, GuildAccessError};
 use crate::db::{self, ControlOp};
 use crate::web::state::ApiState;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -20,35 +19,40 @@ pub(super) async fn has_access(app: &ApiState, actor: i64) -> ApiResult<bool> {
         })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantBody {
-    user_id: String,
+    pub(super) user_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeBody {
-    grant_id: String,
+    pub(super) grant_id: String,
 }
 
-pub async fn grants(
+#[derive(Debug, Serialize)]
+pub(super) struct SystemAdminsListResponse {
+    pub(super) admins: Vec<db::SystemAdminGrant>,
+}
+
+pub(super) async fn grants(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<SystemAdminsListResponse>> {
     owner_manage_grants(&app, &session, &headers).await?;
-    Ok(Json(
-        json!({"admins": db::list_system_admins(&app.db).await?}),
-    ))
+    Ok(Json(SystemAdminsListResponse {
+        admins: db::list_system_admins(&app.db).await?,
+    }))
 }
 
-pub async fn grant(
+pub(super) async fn grant(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Json(body): Json<GrantBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = owner_manage_grants(&app, &session, &headers).await?;
     let user_id = id(body
         .user_id
@@ -60,13 +64,13 @@ pub async fn grant(
     commit(&app, actor, ControlOp::GrantSystemAdmin { user_id }).await
 }
 
-pub async fn revoke(
+pub(super) async fn revoke(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(user_id): Path<u64>,
     Json(body): Json<RevokeBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ChangedResponse>> {
     let actor = owner_manage_grants(&app, &session, &headers).await?;
     commit(
         &app,

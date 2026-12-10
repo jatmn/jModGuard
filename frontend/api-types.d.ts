@@ -1307,6 +1307,113 @@ export interface EnrollmentsResponseWire {
   readonly managed_servers: readonly ManagedServerWire[];
 }
 
+export interface ChangedResponseWire {
+  readonly changed: boolean;
+}
+
+export interface InstallUrlResponseWire {
+  readonly install_url: string;
+}
+
+export interface SystemAdminGrantWire {
+  readonly user_id: string;
+  readonly grant_id: string;
+}
+
+export interface SystemAdminsListResponseWire {
+  readonly admins: readonly SystemAdminGrantWire[];
+}
+
+export interface SystemAdminGrantBodyWire {
+  readonly user_id: string;
+}
+
+export interface SystemAdminRevokeBodyWire {
+  readonly grant_id: string;
+}
+
+export interface GuildEnrollmentWire {
+  readonly guild_id: string;
+  readonly id: string;
+  readonly joined_at_ns: string;
+}
+
+export interface SystemLogDestinationRowWire {
+  readonly guild_id: string;
+  readonly guild_name: string | null;
+  readonly enrollment: GuildEnrollmentWire | null;
+  readonly channel_id: string | null;
+  readonly approved: boolean;
+}
+
+export interface SystemLogDestinationsResponseWire {
+  readonly destinations: readonly SystemLogDestinationRowWire[];
+}
+
+export interface SaveSystemLogDestinationBodyWire {
+  readonly enrollment_id: string;
+  readonly channel_id: string | null;
+}
+
+export interface PreviewLaunchBodyWire {
+  readonly guild_id: string;
+  readonly profile?: PreviewProfile | null;
+}
+
+export interface PreviewLaunchResponseWire {
+  readonly token: string;
+  readonly guild_id: string;
+  readonly profile: PreviewProfile;
+  readonly expires_in: number;
+}
+
+export interface PreviewExitResponseWire {
+  readonly ok: boolean;
+}
+
+export type MediaPresetChannelKind = "text" | "announcement" | "voice" | "stage";
+
+export type ServerChannelKind =
+  | "text"
+  | "voice"
+  | "category"
+  | "announcement"
+  | "stage"
+  | "forum"
+  | "media"
+  | "other";
+
+export interface ServerRoleNameWire {
+  readonly id: string;
+  readonly name: string;
+  readonly color: number;
+  readonly position: number;
+  readonly managed: boolean;
+}
+
+export interface ServerChannelNameWire {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: ServerChannelKind;
+  readonly parent_id: string | null;
+  readonly position: number;
+}
+
+export interface OnboardingTrapSetupWire {
+  readonly bot_can_kick: boolean | null;
+  readonly roles_at_or_above_bot: readonly string[];
+  readonly roles_with_grants: readonly string[];
+  readonly roles_with_member_grants?: readonly string[];
+}
+
+export interface ServerNamesResponseWire {
+  readonly roles: readonly ServerRoleNameWire[];
+  readonly channels: readonly ServerChannelNameWire[];
+  readonly onboarding_trap?: OnboardingTrapSetupWire;
+  readonly observed_at_ms?: number;
+  readonly media_preset_channel_kinds: readonly MediaPresetChannelKind[];
+}
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -1458,5 +1565,28 @@ export interface ApiContractFixtures {
       readonly set_limit: SetLimitBodyWire;
       readonly revoke_guild: RevokeGuildBodyWire;
     };
+  };
+  readonly system_ops: {
+    readonly sample_changed: ChangedResponseWire;
+    readonly sample_install_url: InstallUrlResponseWire;
+    readonly sample_system_admins: SystemAdminsListResponseWire;
+    readonly sample_system_admin_bodies: {
+      readonly grant: SystemAdminGrantBodyWire;
+      readonly revoke: SystemAdminRevokeBodyWire;
+    };
+    readonly sample_system_log_destinations: SystemLogDestinationsResponseWire;
+    readonly sample_system_log_bodies: {
+      readonly set: SaveSystemLogDestinationBodyWire;
+      readonly clear: SaveSystemLogDestinationBodyWire;
+    };
+    readonly sample_preview_launch_body: PreviewLaunchBodyWire;
+    readonly sample_preview_launch: PreviewLaunchResponseWire;
+    readonly sample_preview_exit: PreviewExitResponseWire;
+  };
+  readonly server_names: {
+    readonly channel_kinds: readonly ServerChannelKind[];
+    readonly media_preset_channel_kinds: readonly MediaPresetChannelKind[];
+    readonly sample_names: ServerNamesResponseWire;
+    readonly sample_empty_names: ServerNamesResponseWire;
   };
 }
