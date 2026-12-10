@@ -9,7 +9,8 @@ use super::{ApiError, ApiResult, AuthCtx, GuildAccess, authorize_guild};
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db;
 use crate::db::guild_data::{
-    MemberListAnchor, MemberQuery, MemberSort, MemberStatusFilter, MemberSyncStatus,
+    MemberHistoryPage, MemberListAnchor, MemberProfile, MemberQuery, MemberSort,
+    MemberStatusFilter, MemberSyncStatus,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State, rejection::QueryRejection};
@@ -56,6 +57,13 @@ const MEMBER_NAME_LOOKUP_LIMIT: usize = 25;
 #[serde(deny_unknown_fields)]
 pub struct MemberNamesBody {
     pub(super) user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemberListResponse {
+    pub members: Vec<MemberProfile>,
+    pub next_cursor: Option<String>,
+    pub total: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +147,7 @@ pub async fn list_members(
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     query: Result<Query<MembersQuery>, QueryRejection>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MemberListResponse>> {
     let Query(query) = query.map_err(|err| ApiError(anyhow::Error::msg(err.body_text())))?;
     within_list_deadline(
         "Members",
@@ -154,7 +162,7 @@ async fn list_members_inner(
     headers: &HeaderMap,
     guild_id: u64,
     query: MembersQuery,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MemberListResponse>> {
     let (_, enrollment) = scoped(app, session, headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = app.tenant.live(enrollment).await?;
     let q = bounded_list_text(query.q.as_deref())?;
@@ -213,11 +221,11 @@ async fn list_members_inner(
         .next_anchor
         .map(|anchor| encode_cursor("members", sort, dir, MembersCursor { context, anchor }))
         .transpose()?;
-    Ok(Json(serde_json::json!({
-        "members": page.members,
-        "next_cursor": next_cursor,
-        "total": page.total,
-    })))
+    Ok(Json(MemberListResponse {
+        members: page.members,
+        next_cursor,
+        total: page.total,
+    }))
 }
 
 pub async fn get_member(
@@ -225,7 +233,7 @@ pub async fn get_member(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, user_id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MemberProfile>> {
     let (_, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = app.tenant.live(enrollment).await?;
@@ -233,7 +241,7 @@ pub async fn get_member(
         .get_member(scope, parse_user_id(&user_id)?)
         .await?
         .ok_or_else(|| ApiError(anyhow::anyhow!("member not found")))?;
-    Ok(Json(serde_json::to_value(member)?))
+    Ok(Json(member))
 }
 
 pub async fn member_names(
@@ -273,7 +281,7 @@ pub async fn member_history(
     headers: HeaderMap,
     Path((guild_id, user_id)): Path<(u64, String)>,
     Query(query): Query<HistoryQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MemberHistoryPage>> {
     let (_, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     if query.after.as_ref().is_some_and(|value| value.len() > 128) {
@@ -288,7 +296,7 @@ pub async fn member_history(
             query.limit.unwrap_or(50).clamp(1, 100),
         )
         .await?;
-    Ok(Json(serde_json::to_value(page)?))
+    Ok(Json(page))
 }
 
 pub async fn sync_status(
@@ -296,14 +304,14 @@ pub async fn sync_status(
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MemberSyncStatus>> {
     let (_, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = app.tenant.live(enrollment).await?;
     let status = store
         .member_sync_dashboard_status(scope, Utc::now().timestamp_millis())
         .await?;
-    Ok(Json(serde_json::to_value(status)?))
+    Ok(Json(status))
 }
 
 pub async fn sync_action(
