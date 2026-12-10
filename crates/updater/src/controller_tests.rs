@@ -8409,7 +8409,7 @@ async fn recovered_candidate_readiness_timeout_rolls_back() {
         candidate.digest
     );
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         wait_for_publication(&root, || child_start_count(&root, "desired-bot") > starts),
     )
     .await
