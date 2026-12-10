@@ -88,7 +88,7 @@ const createFrontendApp = new Function(
         ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
       });
     },
-    instrumentManagedServerSorts: (observe) => {
+    instrumentManagedServerRankings: (observe) => {
       const rank = rankedManagedServerPage;
       rankedManagedServerPage = (...args) => { observe(); return rank(...args); };
     },
@@ -299,9 +299,9 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
     instance.instrumentMemberRowRenders(() => { ++renders; });
     return () => renders;
   }
-  function measureManagedServerSorts() {
+  function measureManagedServerRankings() {
     let count = 0;
-    instance.instrumentManagedServerSorts(() => { count++; });
+    instance.instrumentManagedServerRankings(() => { count++; });
     return () => count;
   }
   function measureResourceChartRenders() {
@@ -327,7 +327,7 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   }
   renderRoot();
   pages.push({dom, roots});
-  return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureManagedServerSorts, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
+  return { app, mount, elements, nodes, toast: toastNode, storage, session, location, opened, historyUrls, window: win, timers, document, documentListeners, measureDraftRenders, measureMemberRowRenders, measureManagedServerRankings, measureResourceChartRenders, measureJsonPrettyPrints, failJsonStringify, advanceTime(ms) { clockOffsetMs += ms; } };
 }
 
 const response = (data) => ({ ok: true, text: async () => JSON.stringify(data) });
@@ -16250,7 +16250,7 @@ test('Your servers search preserves the selected order across locale and rank ti
     if (url === '/api/server-enrollments') return response({ managed_servers: servers, requests: [] });
     assert.fail(url);
   });
-  const sorts = h.measureManagedServerSorts();
+  const rankings = h.measureManagedServerRankings();
   await h.app.init();
   await settle();
   const page = h.nodes.get('#content');
@@ -16259,8 +16259,8 @@ test('Your servers search preserves the selected order across locale and rank ti
   for (const mode of ['name', 'actionable', 'status', 'members']) {
     select.value = mode;
     await fire(select, 'change');
-    const sortsBeforeTyping = sorts();
-    assert.ok(sortsBeforeTyping > 0);
+    const rankingsBeforeTyping = rankings();
+    assert.ok(rankingsBeforeTyping > 0);
     for (const text of ['nord', ' ÉCOLE ', '東京', 'absent', '']) {
       search.value = text;
       await fire(search, 'input');
@@ -16276,7 +16276,7 @@ test('Your servers search preserves the selected order across locale and rank ti
         || a.id.localeCompare(b.id));
       const names = [...page.querySelectorAll('.sf-enrollment-name')].map(node => node.textContent);
       assert.deepEqual(names, expected.map(row => row.name), mode + ' ' + text);
-      assert.equal(sorts(), sortsBeforeTyping, 'typing only filters the current ranking');
+      assert.equal(rankings(), rankingsBeforeTyping, 'typing only filters the current ranking');
     }
   }
 });

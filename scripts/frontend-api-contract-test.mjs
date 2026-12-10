@@ -1621,6 +1621,7 @@ test("session, access roles, and server enrollments wire contracts match fronten
     sample_access_roles,
     sample_access_roles_without_delete,
     sample_access_roles_save,
+    sample_access_roles_body,
   } = fixtures.session;
   const {
     enrollment_statuses,
@@ -1631,6 +1632,7 @@ test("session, access roles, and server enrollments wire contracts match fronten
     sample_enrollments,
     sample_review_queue,
     sample_admins_list,
+    sample_request_bodies,
   } = fixtures.enrollments;
 
   assertMatchesUnion(
@@ -1753,4 +1755,18 @@ test("session, access roles, and server enrollments wire contracts match fronten
   assert.equal(sample_admins_list.admins[0]?.user_id, "9007199254740993");
   assert.equal(sample_admins_list.admins[0]?.server_limit, 5);
   assert.equal(sample_admins_list.admins[0]?.guilds[0]?.status, "approved");
+
+  // Request-body wire contracts preserve string snowflakes and exact field names.
+  assert.equal(sample_access_roles_body.revision, "rev_access_01");
+  assert.deepEqual(sample_access_roles_body.roles, [
+    { role_id: "345678901234567890", level: "settings" },
+  ]);
+  assert.equal(sample_request_bodies.grant.user_id, "9007199254740993");
+  assert.equal(sample_request_bodies.grant_revision.grant_id, "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_request_bodies.request_revision.request_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(sample_request_bodies.submission.grant_id, "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_request_bodies.remove.enrollment_id, "cccccccccccccccccccccccccccccccc");
+  assert.equal(sample_request_bodies.remove.request_id, "dddddddddddddddddddddddddddddddd");
+  assert.equal(sample_request_bodies.set_limit.server_limit, 5);
+  assert.equal(sample_request_bodies.revoke_guild.request_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 });

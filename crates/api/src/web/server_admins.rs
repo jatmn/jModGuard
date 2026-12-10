@@ -90,19 +90,19 @@ pub(super) async fn commit(app: &ApiState, actor: i64, op: ControlOp) -> ApiResu
     Ok(Json(json!({"changed": !unchanged})))
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantBody {
     pub(super) user_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantRevision {
     pub(super) grant_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestRevision {
     pub(super) request_id: String,
@@ -408,7 +408,7 @@ async fn guild_actor(
     Ok((id(auth.discord_user_id())?, selected.name.clone()))
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentSubmission {
     pub(super) grant_id: Option<String>,
@@ -486,7 +486,7 @@ impl std::fmt::Display for RemovalUnavailable {
 
 impl std::error::Error for RemovalUnavailable {}
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveEnrollmentBody {
     pub(super) enrollment_id: String,
@@ -517,7 +517,7 @@ pub async fn remove(
     .await
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetLimitBody {
     pub(super) grant_id: String,
@@ -544,7 +544,7 @@ pub(super) async fn set_limit(
     .await
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeGuildBody {
     pub(super) grant_id: String,

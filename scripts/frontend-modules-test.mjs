@@ -1022,8 +1022,12 @@ test("enrollment-model normalizes legacy rows, ranks managed servers, and advanc
   assert.equal(rankedNoCounts.entries[1]?.detail, "Awaiting server admin approval");
   assert.equal(rankedNoCounts.entries[2]?.canRequest, false);
 
-  // Errors disable all interactive action flags.
+  // Errors preserve all server rows while disabling every interactive action flag.
   const errored = rankedManagedServerPage(noCountsProfile, true, "status");
+  assert.deepEqual(
+    errored.entries.map((entry) => entry.guild.id),
+    ["20", "30", "10"],
+  );
   assert.equal(errored.entries.every((e) => !e.canRequest && !e.canInstall && !e.canFinish && !e.canRemove), true);
 
   // advanceRoleRevision carries forward sibling only when its baseline matched previous.

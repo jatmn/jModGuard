@@ -1201,6 +1201,42 @@ export interface AccessRolesSaveResponseWire {
   readonly roles: readonly AccessRoleWire[];
 }
 
+export interface AccessRolesBodyWire {
+  readonly roles: readonly AccessRoleWire[];
+  readonly revision: string;
+}
+
+export interface GrantBodyWire {
+  readonly user_id: string;
+}
+
+export interface GrantRevisionWire {
+  readonly grant_id: string;
+}
+
+export interface RequestRevisionWire {
+  readonly request_id: string;
+}
+
+export interface EnrollmentSubmissionWire {
+  readonly grant_id?: string | null;
+}
+
+export interface RemoveEnrollmentBodyWire {
+  readonly enrollment_id: string;
+  readonly request_id?: string | null;
+}
+
+export interface SetLimitBodyWire {
+  readonly grant_id: string;
+  readonly server_limit: number;
+}
+
+export interface RevokeGuildBodyWire {
+  readonly grant_id: string;
+  readonly request_id: string;
+}
+
 export interface ServerAdminGrantWire {
   readonly user_id: string;
   readonly grant_id: string;
@@ -1254,12 +1290,12 @@ export interface EnrollmentCandidateWire {
 export interface ManagedServerWire {
   readonly id: string;
   readonly name: string;
-  readonly icon?: string | null;
+  readonly icon: string | null;
   readonly status: ManagedServerStatus;
-  readonly role?: ManagedGuildRole;
-  readonly member_count?: number | null;
+  readonly role: ManagedGuildRole;
+  readonly member_count: number | null;
   readonly can_request: boolean;
-  readonly removal?: ServerEnrollmentRemovalWire | null;
+  readonly removal: ServerEnrollmentRemovalWire | null;
 }
 
 export interface EnrollmentsResponseWire {
@@ -1268,7 +1304,7 @@ export interface EnrollmentsResponseWire {
   readonly requests: readonly ServerEnrollmentRequestWire[];
   readonly unavailable_reservations: number;
   readonly guilds: readonly EnrollmentCandidateWire[];
-  readonly managed_servers?: readonly ManagedServerWire[];
+  readonly managed_servers: readonly ManagedServerWire[];
 }
 
 export interface ApiContractFixtures {
@@ -1402,6 +1438,7 @@ export interface ApiContractFixtures {
     readonly sample_access_roles: AccessRolesResponseWire;
     readonly sample_access_roles_without_delete: AccessRolesResponseWire;
     readonly sample_access_roles_save: AccessRolesSaveResponseWire;
+    readonly sample_access_roles_body: AccessRolesBodyWire;
   };
   readonly enrollments: {
     readonly enrollment_statuses: readonly ServerEnrollmentStatus[];
@@ -1412,5 +1449,14 @@ export interface ApiContractFixtures {
     readonly sample_enrollments: EnrollmentsResponseWire;
     readonly sample_review_queue: ServerEnrollmentReviewQueueWire;
     readonly sample_admins_list: ServerAdminsListResponseWire;
+    readonly sample_request_bodies: {
+      readonly grant: GrantBodyWire;
+      readonly grant_revision: GrantRevisionWire;
+      readonly request_revision: RequestRevisionWire;
+      readonly submission: EnrollmentSubmissionWire;
+      readonly remove: RemoveEnrollmentBodyWire;
+      readonly set_limit: SetLimitBodyWire;
+      readonly revoke_guild: RevokeGuildBodyWire;
+    };
   };
 }

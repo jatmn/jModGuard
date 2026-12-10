@@ -18,7 +18,7 @@ pub struct AccessRoleWire {
     pub(super) level: AccessLevel,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRolesBody {
     pub(super) roles: Vec<AccessRoleWire>,

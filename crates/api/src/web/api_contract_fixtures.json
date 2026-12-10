@@ -1816,6 +1816,32 @@
       ],
       "unavailable_reservations": 1
     },
+    "sample_request_bodies": {
+      "grant": {
+        "user_id": "9007199254740993"
+      },
+      "grant_revision": {
+        "grant_id": "0123456789abcdef0123456789abcdef"
+      },
+      "remove": {
+        "enrollment_id": "cccccccccccccccccccccccccccccccc",
+        "request_id": "dddddddddddddddddddddddddddddddd"
+      },
+      "request_revision": {
+        "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "revoke_guild": {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "set_limit": {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "server_limit": 5
+      },
+      "submission": {
+        "grant_id": "0123456789abcdef0123456789abcdef"
+      }
+    },
     "sample_review_queue": {
       "admin_requests": [
         {
@@ -2209,6 +2235,15 @@
         }
       ],
       "ttl_secs": 240
+    },
+    "sample_access_roles_body": {
+      "revision": "rev_access_01",
+      "roles": [
+        {
+          "level": "settings",
+          "role_id": "345678901234567890"
+        }
+      ]
     },
     "sample_access_roles_save": {
       "revision": "rev_access_03",

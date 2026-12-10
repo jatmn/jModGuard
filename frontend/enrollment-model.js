@@ -9,9 +9,11 @@
  * @typedef {import("./api-types.d.ts").ManagedServerWire} ManagedServerWire
  * @typedef {import("./api-types.d.ts").MeGuildAccess} MeGuildAccess
  * @typedef {import("./api-types.d.ts").ServerEnrollmentRequestWire} ServerEnrollmentRequestWire
+ * @typedef {Pick<ManagedServerWire, "id" | "name" | "status" | "can_request"> & Partial<Pick<ManagedServerWire, "icon" | "role" | "member_count" | "removal">>} ManagedServerRowInput
+ * @typedef {Partial<Omit<EnrollmentsResponseWire, "managed_servers">> & { readonly managed_servers?: readonly ManagedServerRowInput[] }} EnrollmentsProfileInput
  * @typedef {"actionable" | "name" | "status" | "members"} ManagedServerSort
  * @typedef {{
- *   guild: ManagedServerWire,
+ *   guild: ManagedServerRowInput,
  *   searchName: string,
  *   request: ServerEnrollmentRequestWire | undefined,
  *   approved: boolean,
@@ -125,15 +127,15 @@ export function sortManagedServerEntries(entries, sort) {
 }
 
 /**
- * @param {Partial<EnrollmentsResponseWire> | null | undefined} profile
+ * @param {EnrollmentsProfileInput | null | undefined} profile
  * @param {readonly ServerEnrollmentRequestWire[]} requests
- * @returns {readonly ManagedServerWire[]}
+ * @returns {readonly ManagedServerRowInput[]}
  */
 export function managedServerRows(profile, requests) {
   if (Array.isArray(profile?.managed_servers)) return profile.managed_servers;
   // An older API returns eligible candidates and the user's own requests
   // separately. Keep those actions available during an independent UI update.
-  /** @type {Map<string, ManagedServerWire>} */
+  /** @type {Map<string, ManagedServerRowInput>} */
   const rows = new Map(
     (profile?.guilds || []).map((guild) => [
       guild.id,
@@ -160,7 +162,7 @@ export function managedServerRows(profile, requests) {
 }
 
 /**
- * @param {Partial<EnrollmentsResponseWire> | null | undefined} profile
+ * @param {EnrollmentsProfileInput | null | undefined} profile
  * @param {boolean} hasError
  * @param {ManagedServerSort | string} sort
  */

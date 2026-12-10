@@ -1850,6 +1850,13 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_access_roles": sample_access_roles,
             "sample_access_roles_without_delete": sample_access_roles_without_delete,
             "sample_access_roles_save": sample_access_roles_save,
+            "sample_access_roles_body": AccessRolesBody {
+                roles: vec![AccessRoleWire {
+                    role_id: "345678901234567890".to_owned(),
+                    level: AccessLevel::Settings,
+                }],
+                revision: "rev_access_01".to_owned(),
+            },
         },
         "enrollments": {
             "enrollment_statuses": all_server_enrollment_statuses(),
@@ -1860,6 +1867,32 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_enrollments": sample_enrollments,
             "sample_review_queue": sample_review_queue,
             "sample_admins_list": sample_admins_list,
+            "sample_request_bodies": {
+                "grant": GrantBody {
+                    user_id: "9007199254740993".to_owned(),
+                },
+                "grant_revision": GrantRevision {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                },
+                "request_revision": RequestRevision {
+                    request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                },
+                "submission": EnrollmentSubmission {
+                    grant_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                },
+                "remove": RemoveEnrollmentBody {
+                    enrollment_id: "cccccccccccccccccccccccccccccccc".to_owned(),
+                    request_id: Some("dddddddddddddddddddddddddddddddd".to_owned()),
+                },
+                "set_limit": SetLimitBody {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    server_limit: 5,
+                },
+                "revoke_guild": RevokeGuildBody {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                },
+            },
         },
     })
 }
@@ -2506,6 +2539,17 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .is_none(),
         "None case_delete_roles must stay omitted"
     );
+    let fixture_access_body: AccessRolesBody =
+        serde_json::from_value(expected["session"]["sample_access_roles_body"].clone())
+            .expect("fixture AccessRolesBody");
+    assert_eq!(fixture_access_body.revision, "rev_access_01");
+    assert_eq!(
+        fixture_access_body.roles,
+        vec![AccessRoleWire {
+            role_id: "345678901234567890".to_owned(),
+            level: AccessLevel::Settings,
+        }]
+    );
     for expected_level in all_access_levels() {
         let level_json = serde_json::to_value(expected_level).expect("serialize AccessLevel");
         let parsed_body: AccessRolesBody = serde_json::from_value(json!({
@@ -2545,23 +2589,18 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     for error in all_server_admin_errors() {
         assert_eq!(ServerAdminError::from_code(error.code()), Some(error));
     }
+    let req_bodies = &expected["enrollments"]["sample_request_bodies"];
     let grant_body: GrantBody =
-        serde_json::from_value(json!({ "user_id": "9007199254740993" })).expect("GrantBody");
+        serde_json::from_value(req_bodies["grant"].clone()).expect("GrantBody");
     assert_eq!(grant_body.user_id, "9007199254740993");
-    let grant_rev: GrantRevision = serde_json::from_value(json!({
-        "grant_id": "0123456789abcdef0123456789abcdef",
-    }))
-    .expect("GrantRevision");
+    let grant_rev: GrantRevision =
+        serde_json::from_value(req_bodies["grant_revision"].clone()).expect("GrantRevision");
     assert_eq!(grant_rev.grant_id, "0123456789abcdef0123456789abcdef");
-    let req_rev: RequestRevision = serde_json::from_value(json!({
-        "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    }))
-    .expect("RequestRevision");
+    let req_rev: RequestRevision =
+        serde_json::from_value(req_bodies["request_revision"].clone()).expect("RequestRevision");
     assert_eq!(req_rev.request_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    let submission: EnrollmentSubmission = serde_json::from_value(json!({
-        "grant_id": "0123456789abcdef0123456789abcdef",
-    }))
-    .expect("EnrollmentSubmission");
+    let submission: EnrollmentSubmission =
+        serde_json::from_value(req_bodies["submission"].clone()).expect("EnrollmentSubmission");
     assert_eq!(
         submission.grant_id.as_deref(),
         Some("0123456789abcdef0123456789abcdef")
@@ -2569,11 +2608,8 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     let empty_submission: EnrollmentSubmission =
         serde_json::from_value(json!({})).expect("empty EnrollmentSubmission");
     assert_eq!(empty_submission.grant_id, None);
-    let remove_body: RemoveEnrollmentBody = serde_json::from_value(json!({
-        "enrollment_id": "cccccccccccccccccccccccccccccccc",
-        "request_id": "dddddddddddddddddddddddddddddddd",
-    }))
-    .expect("RemoveEnrollmentBody");
+    let remove_body: RemoveEnrollmentBody =
+        serde_json::from_value(req_bodies["remove"].clone()).expect("RemoveEnrollmentBody");
     assert_eq!(
         remove_body.enrollment_id,
         "cccccccccccccccccccccccccccccccc"
@@ -2582,18 +2618,12 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         remove_body.request_id.as_deref(),
         Some("dddddddddddddddddddddddddddddddd")
     );
-    let limit_body: SetLimitBody = serde_json::from_value(json!({
-        "grant_id": "0123456789abcdef0123456789abcdef",
-        "server_limit": 5,
-    }))
-    .expect("SetLimitBody");
+    let limit_body: SetLimitBody =
+        serde_json::from_value(req_bodies["set_limit"].clone()).expect("SetLimitBody");
     assert_eq!(limit_body.grant_id, "0123456789abcdef0123456789abcdef");
     assert_eq!(limit_body.server_limit, 5);
-    let revoke_guild_body: RevokeGuildBody = serde_json::from_value(json!({
-        "grant_id": "0123456789abcdef0123456789abcdef",
-        "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    }))
-    .expect("RevokeGuildBody");
+    let revoke_guild_body: RevokeGuildBody =
+        serde_json::from_value(req_bodies["revoke_guild"].clone()).expect("RevokeGuildBody");
     assert_eq!(
         revoke_guild_body.grant_id,
         "0123456789abcdef0123456789abcdef"
