@@ -8,14 +8,13 @@ use super::{
 };
 use crate::db::guild_data::{
     COMPLETED_RETENTION_MS, DeletionError, DeletionOrigin, DeletionRequest, DeletionRequestId,
-    DeletionState, DeletionStep, UNCONFIRMED_RETENTION_MS, VerificationMethod,
+    DeletionState, DeletionStep, ErasurePreview, UNCONFIRMED_RETENTION_MS, VerificationMethod,
 };
-use crate::db::{self, ConfigurationScope, GuildEnrollment};
+use crate::db::{self, ConfigurationScope, CoreErasurePreview, GuildEnrollment};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -42,15 +41,120 @@ pub struct OwnerConfirmBody {
     subject_id: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionRetention {
+    pub unconfirmed_days: i64,
+    pub completed_days: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildDeletionListResponse {
+    pub enrollment_id: String,
+    pub requests: Vec<DeletionRequest>,
+    pub retention: DeletionRetention,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionRequestResponse {
+    pub request: DeletionRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionStepResponse {
+    pub request: Option<DeletionRequest>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletionPreviewResponse {
+    pub subject_id: String,
+    pub guild: ErasurePreview,
+    pub core: CoreErasurePreview,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostedGuildInfo {
+    pub guild_id: String,
+    pub joined_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerGuildDeletionRequest {
+    pub guild_id: String,
+    pub request: DeletionRequest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerGroupedDeletionRequest {
+    pub request_id: String,
+    pub guilds: Vec<OwnerGuildDeletionRequest>,
+    pub recovery_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerDeletionListResponse {
+    pub requests: Vec<OwnerGroupedDeletionRequest>,
+    pub hosted_guilds: Vec<HostedGuildInfo>,
+    pub unavailable_guilds: Vec<String>,
+    pub retention: DeletionRetention,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum OwnerGuildOutcome<T> {
+    Ok {
+        guild_id: String,
+        ok: Box<T>,
+    },
+    Err {
+        guild_id: String,
+        error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+}
+
+impl<T> OwnerGuildOutcome<T> {
+    fn guild_id(&self) -> &str {
+        match self {
+            Self::Ok { guild_id, .. } | Self::Err { guild_id, .. } => guild_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum OwnerCreateResponse {
+    Created {
+        request_id: String,
+        guilds: Vec<OwnerGuildOutcome<DeletionRequest>>,
+    },
+    Unreadable {
+        error: String,
+        code: &'static str,
+        request_id: String,
+        written: bool,
+        existing_guilds: Vec<String>,
+        guilds: Vec<OwnerGuildOutcome<DeletionRequest>>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerGuildsResponse<T> {
+    pub request_id: String,
+    pub guilds: Vec<OwnerGuildOutcome<T>>,
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis().max(1)
 }
 
-fn retention() -> Value {
-    json!({
-        "unconfirmed_days": UNCONFIRMED_RETENTION_MS / DAY_MS,
-        "completed_days": COMPLETED_RETENTION_MS / DAY_MS,
-    })
+fn retention() -> DeletionRetention {
+    DeletionRetention {
+        unconfirmed_days: UNCONFIRMED_RETENTION_MS / DAY_MS,
+        completed_days: COMPLETED_RETENTION_MS / DAY_MS,
+    }
 }
 
 fn parse_subject(raw: &str) -> ApiResult<i64> {
@@ -112,7 +216,7 @@ async fn create_in(
     subject: i64,
     actor: i64,
     recorded_at: Option<i64>,
-) -> ApiResult<Value> {
+) -> ApiResult<DeletionRequest> {
     let (_, body) = app
         .commit_json_actor(
             actor,
@@ -128,7 +232,7 @@ async fn create_in(
         )
         .await
         .map_err(writer_error)?;
-    Ok(body)
+    Ok(serde_json::from_value(body)?)
 }
 
 async fn step_in(
@@ -139,7 +243,7 @@ async fn step_in(
     step: DeletionStep,
     actor: i64,
     expect_subject: Option<i64>,
-) -> ApiResult<Value> {
+) -> ApiResult<Option<DeletionRequest>> {
     let (_, body) = app
         .commit_json_actor(
             actor,
@@ -155,7 +259,7 @@ async fn step_in(
         )
         .await
         .map_err(writer_error)?;
-    Ok(body)
+    Ok(serde_json::from_value(body)?)
 }
 
 async fn read_request(
@@ -175,7 +279,7 @@ async fn preview_in(
     enrollment: GuildEnrollment,
     origin: DeletionOrigin,
     id: DeletionRequestId,
-) -> ApiResult<Value> {
+) -> ApiResult<DeletionPreviewResponse> {
     let request = read_request(app, enrollment.clone(), origin, id)
         .await?
         .ok_or(DeletionError::NotFound)?;
@@ -188,7 +292,11 @@ async fn preview_in(
     let (store, scope) = app.tenant.live(enrollment.clone()).await?;
     let guild = store.deletion_preview(scope, subject).await?;
     let core = db::user_erasure_core_preview(&app.db, enrollment, subject).await?;
-    Ok(json!({ "subject_id": subject.to_string(), "guild": guild, "core": core }))
+    Ok(DeletionPreviewResponse {
+        subject_id: subject.to_string(),
+        guild,
+        core,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -203,18 +311,18 @@ pub async fn list(
     State(app): State<Arc<ApiState>>,
     session: Session,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<GuildDeletionListResponse>> {
     let auth = authorize_moderator(&app, &session, guild_id).await?;
     let enrollment = authorized_enrollment(&auth, guild_id)?;
     let (store, scope) = app.tenant.live(enrollment.clone()).await?;
     let requests = store
         .deletion_requests(scope, DeletionOrigin::Guild, now_ms())
         .await?;
-    Ok(Json(json!({
-        "enrollment_id": enrollment.id,
-        "requests": requests,
-        "retention": retention(),
-    })))
+    Ok(Json(GuildDeletionListResponse {
+        enrollment_id: enrollment.id,
+        requests,
+        retention: retention(),
+    }))
 }
 
 pub async fn get(
@@ -222,7 +330,7 @@ pub async fn get(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionRequestResponse>> {
     let (enrollment, _) = moderator(&app, &session, &headers, guild_id).await?;
     let request = read_request(
         &app,
@@ -232,7 +340,7 @@ pub async fn get(
     )
     .await?
     .ok_or(DeletionError::NotFound)?;
-    Ok(Json(json!({ "request": request })))
+    Ok(Json(DeletionRequestResponse { request }))
 }
 
 /// Record a request. The browser chooses the request ID so a retry after a lost
@@ -243,7 +351,7 @@ pub async fn create(
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
     Json(body): Json<CreateBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionRequestResponse>> {
     let (enrollment, actor) = moderator(&app, &session, &headers, guild_id).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
@@ -257,7 +365,7 @@ pub async fn create(
         None,
     )
     .await?;
-    Ok(Json(json!({ "request": request })))
+    Ok(Json(DeletionRequestResponse { request }))
 }
 
 pub async fn verify(
@@ -266,7 +374,7 @@ pub async fn verify(
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
     Json(body): Json<VerifyBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionStepResponse>> {
     guild_step(
         &app,
         &session,
@@ -283,7 +391,7 @@ pub async fn confirm(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionStepResponse>> {
     guild_step(
         &app,
         &session,
@@ -300,7 +408,7 @@ pub async fn retry(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionStepResponse>> {
     guild_step(&app, &session, &headers, guild_id, id, DeletionStep::Retry).await
 }
 
@@ -309,7 +417,7 @@ pub async fn cancel(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionStepResponse>> {
     guild_step(&app, &session, &headers, guild_id, id, DeletionStep::Cancel).await
 }
 
@@ -320,7 +428,7 @@ async fn guild_step(
     guild_id: u64,
     id: String,
     step: DeletionStep,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionStepResponse>> {
     let (enrollment, actor) = moderator(app, session, headers, guild_id).await?;
     let id = parse_request_id(id)?;
     let request = step_in(
@@ -333,7 +441,7 @@ async fn guild_step(
         None,
     )
     .await?;
-    Ok(Json(json!({ "request": request })))
+    Ok(Json(DeletionStepResponse { request }))
 }
 
 pub async fn preview(
@@ -341,7 +449,7 @@ pub async fn preview(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, id)): Path<(u64, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<DeletionPreviewResponse>> {
     let (enrollment, _) = moderator(&app, &session, &headers, guild_id).await?;
     Ok(Json(
         preview_in(
@@ -478,14 +586,18 @@ async fn check_one_account(
 }
 
 /// The outcome for one hosted server. Errors name the step, never the requester.
-fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
+fn per_guild<T>(enrollment: &GuildEnrollment, outcome: ApiResult<T>) -> OwnerGuildOutcome<T> {
     let guild_id = enrollment.guild_id.to_string();
     match outcome {
-        Ok(value) => json!({ "guild_id": guild_id, "ok": value }),
+        Ok(value) => OwnerGuildOutcome::Ok {
+            guild_id,
+            ok: Box::new(value),
+        },
         Err(error) => {
-            let mut body = json!({ "guild_id": guild_id, "error": format!("{:#}", error.0) });
+            let mut code = None;
+            let mut request_id = None;
             if let Some(deletion) = error.0.downcast_ref::<DeletionError>() {
-                body["code"] = json!(match deletion {
+                code = Some(match deletion {
                     DeletionError::Invalid => "deletion_invalid",
                     DeletionError::NotFound => "deletion_not_found",
                     DeletionError::State => "deletion_state",
@@ -493,7 +605,7 @@ fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
                     DeletionError::Duplicate(_) => "deletion_duplicate",
                 });
                 if let DeletionError::Duplicate(existing) = deletion {
-                    body["request_id"] = json!(existing.as_str());
+                    request_id = Some(existing.as_str().to_owned());
                 }
             }
             // A server without a guild store holds no request; the coded error
@@ -502,9 +614,14 @@ fn per_guild(enrollment: &GuildEnrollment, outcome: ApiResult<Value>) -> Value {
                 error.0.downcast_ref::<crate::tenant::TenantError>(),
                 Some(crate::tenant::TenantError::Unplaced)
             ) {
-                body["code"] = json!("guild_store_unplaced");
+                code = Some("guild_store_unplaced");
             }
-            body
+            OwnerGuildOutcome::Err {
+                guild_id,
+                error: format!("{:#}", error.0),
+                code,
+                request_id,
+            }
         }
     }
 }
@@ -514,21 +631,20 @@ pub async fn owner_list(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerDeletionListResponse>> {
     owner(&app, &session, &headers).await?;
     let now = now_ms();
-    let mut grouped: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+    let mut grouped: std::collections::BTreeMap<String, Vec<OwnerGuildDeletionRequest>> =
+        Default::default();
     let mut unavailable = Vec::new();
     let hosted = hosted(&app).await?;
     // When each server joined, so a request is not reported as missing from a
     // server that joined after it was recorded.
-    let hosted_guilds: Vec<Value> = hosted
+    let hosted_guilds = hosted
         .iter()
-        .map(|e| {
-            json!({
-                "guild_id": e.guild_id.to_string(),
-                "joined_at_ms": joined_at_ms(e),
-            })
+        .map(|e| HostedGuildInfo {
+            guild_id: e.guild_id.to_string(),
+            joined_at_ms: joined_at_ms(e),
         })
         .collect();
     for enrollment in hosted {
@@ -546,9 +662,10 @@ pub async fn owner_list(
                     grouped
                         .entry(row.request_id.as_str().to_owned())
                         .or_default()
-                        .push(
-                            json!({ "guild_id": enrollment.guild_id.to_string(), "request": row }),
-                        );
+                        .push(OwnerGuildDeletionRequest {
+                            guild_id: enrollment.guild_id.to_string(),
+                            request: row,
+                        });
                 }
             }
             Err(error) => {
@@ -560,29 +677,30 @@ pub async fn owner_list(
             }
         }
     }
-    let requests: Vec<Value> = grouped
+    let requests = grouped
         .into_iter()
-        .map(|(id, guilds)| {
+        .map(|(request_id, guilds)| {
             // Whether recording the request again can still fill a server it
             // missed, decided by the server clock the store's write check uses.
             let unfinished = guilds
                 .iter()
-                .all(|guild| guild["request"]["state"] != json!(DeletionState::Complete));
-            let recorded_at = guilds
-                .iter()
-                .filter_map(|guild| guild["request"]["created_at_ms"].as_i64())
-                .min();
+                .all(|guild| guild.request.state != DeletionState::Complete);
+            let recorded_at = guilds.iter().map(|guild| guild.request.created_at_ms).min();
             let recovery_open = unfinished
                 && recorded_at.is_some_and(|at| crate::db::guild_data::recovery_open(at, now));
-            json!({ "request_id": id, "guilds": guilds, "recovery_open": recovery_open })
+            OwnerGroupedDeletionRequest {
+                request_id,
+                guilds,
+                recovery_open,
+            }
         })
         .collect();
-    Ok(Json(json!({
-        "requests": requests,
-        "hosted_guilds": hosted_guilds,
-        "unavailable_guilds": unavailable,
-        "retention": retention(),
-    })))
+    Ok(Json(OwnerDeletionListResponse {
+        requests,
+        hosted_guilds,
+        unavailable_guilds: unavailable,
+        retention: retention(),
+    }))
 }
 
 /// Record one operator request in every hosted server.
@@ -592,7 +710,7 @@ pub async fn owner_create(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<CreateBody>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<OwnerCreateResponse>)> {
     let actor = owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
     let subject = parse_subject(&body.subject_id)?;
@@ -641,12 +759,17 @@ pub async fn owner_create(
                     error.0.downcast_ref::<crate::tenant::TenantError>(),
                     Some(crate::tenant::TenantError::Unplaced)
                 ) => {}
-            Err(error) => unreadable.push((enrollment.guild_id, per_guild(enrollment, Err(error)))),
+            Err(error) => {
+                unreadable.push((
+                    enrollment.guild_id,
+                    per_guild::<DeletionRequest>(enrollment, Err(error)),
+                ));
+            }
         }
     }
     // A server that joined after the request began can never hold it, so its
     // outage does not block filling the servers that take part.
-    let unreadable: Vec<Value> = unreadable
+    let unreadable: Vec<OwnerGuildOutcome<DeletionRequest>> = unreadable
         .into_iter()
         .filter(|(guild, _)| {
             hosted
@@ -660,10 +783,7 @@ pub async fn owner_create(
         // This attempt wrote nothing. The response names each unreadable
         // server, whose earlier writes are unknown, and each readable server
         // that already holds the request from an earlier attempt.
-        let names: Vec<&str> = unreadable
-            .iter()
-            .filter_map(|guild| guild["guild_id"].as_str())
-            .collect();
+        let names: Vec<&str> = unreadable.iter().map(OwnerGuildOutcome::guild_id).collect();
         let error = if existing_in.is_empty() {
             format!(
                 "this attempt recorded nothing; these servers could not be read, so whether they already hold the request is unknown: {}",
@@ -678,14 +798,14 @@ pub async fn owner_create(
         };
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": error,
-                "code": "deletion_unreadable",
-                "request_id": id.as_str(),
-                "written": false,
-                "existing_guilds": existing_in,
-                "guilds": unreadable,
-            })),
+            Json(OwnerCreateResponse::Unreadable {
+                error,
+                code: "deletion_unreadable",
+                request_id: id.as_str().to_owned(),
+                written: false,
+                existing_guilds: existing_in,
+                guilds: unreadable,
+            }),
         ));
     }
     // One start time for the whole request: a fresh request starts now, after
@@ -710,7 +830,10 @@ pub async fn owner_create(
     }
     Ok((
         StatusCode::OK,
-        Json(json!({ "request_id": id.as_str(), "guilds": results })),
+        Json(OwnerCreateResponse::Created {
+            request_id: id.as_str().to_owned(),
+            guilds: results,
+        }),
     ))
 }
 
@@ -720,7 +843,7 @@ pub async fn owner_verify(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<VerifyBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<Option<DeletionRequest>>>> {
     owner_step(
         &app,
         &session,
@@ -738,7 +861,7 @@ pub async fn owner_confirm(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<OwnerConfirmBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<Option<DeletionRequest>>>> {
     owner_step(
         &app,
         &session,
@@ -755,7 +878,7 @@ pub async fn owner_retry(
     session: Session,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<Option<DeletionRequest>>>> {
     owner_step(&app, &session, &headers, id, DeletionStep::Retry, None).await
 }
 
@@ -764,7 +887,7 @@ pub async fn owner_cancel(
     session: Session,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<Option<DeletionRequest>>>> {
     owner_step(&app, &session, &headers, id, DeletionStep::Cancel, None).await
 }
 
@@ -775,7 +898,7 @@ async fn owner_step(
     id: String,
     step: DeletionStep,
     scope: Option<OwnerConfirmBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<Option<DeletionRequest>>>> {
     let actor = owner(app, session, headers).await?;
     let id = parse_request_id(id)?;
     // Confirmation names the previewed servers, so a server that became ready
@@ -817,10 +940,12 @@ async fn owner_step(
             .iter()
             .any(|enrollment| enrollment.guild_id == *guild)
         {
-            results.push(json!({
-                "guild_id": guild.to_string(),
-                "error": "the bot no longer hosts this server",
-            }));
+            results.push(OwnerGuildOutcome::Err {
+                guild_id: guild.to_string(),
+                error: "the bot no longer hosts this server".to_owned(),
+                code: None,
+                request_id: None,
+            });
         }
     }
     for enrollment in hosted {
@@ -872,9 +997,10 @@ async fn owner_step(
         .await;
         results.push(per_guild(&enrollment, outcome));
     }
-    Ok(Json(
-        json!({ "request_id": id.as_str(), "guilds": results }),
-    ))
+    Ok(Json(OwnerGuildsResponse {
+        request_id: id.as_str().to_owned(),
+        guilds: results,
+    }))
 }
 
 pub async fn owner_preview(
@@ -882,7 +1008,7 @@ pub async fn owner_preview(
     session: Session,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<OwnerGuildsResponse<DeletionPreviewResponse>>> {
     owner(&app, &session, &headers).await?;
     let id = parse_request_id(id)?;
     let _serial = OWNER_DELETIONS.lock().await;
@@ -913,7 +1039,8 @@ pub async fn owner_preview(
         .await;
         results.push(per_guild(&enrollment, outcome));
     }
-    Ok(Json(
-        json!({ "request_id": id.as_str(), "guilds": results }),
-    ))
+    Ok(Json(OwnerGuildsResponse {
+        request_id: id.as_str().to_owned(),
+        guilds: results,
+    }))
 }

@@ -146,22 +146,34 @@ impl ErasureCounts {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletionRequest {
     pub request_id: DeletionRequestId,
     pub origin: DeletionOrigin,
     pub state: DeletionState,
     /// Present until the request completes or expires.
-    #[serde(serialize_with = "crate::ids::ser_opt_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_opt_i64_str",
+        deserialize_with = "crate::ids::de_opt_i64"
+    )]
     pub subject_id: Option<i64>,
-    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_i64_str",
+        deserialize_with = "crate::ids::de_i64"
+    )]
     pub created_by: i64,
     pub created_at_ms: i64,
-    #[serde(serialize_with = "crate::ids::ser_opt_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_opt_i64_str",
+        deserialize_with = "crate::ids::de_opt_i64"
+    )]
     pub verified_by: Option<i64>,
     pub verified_at_ms: Option<i64>,
     pub verification: Option<VerificationMethod>,
-    #[serde(serialize_with = "crate::ids::ser_opt_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_opt_i64_str",
+        deserialize_with = "crate::ids::de_opt_i64"
+    )]
     pub confirmed_by: Option<i64>,
     pub confirmed_at_ms: Option<i64>,
     pub attempts: i64,
