@@ -3048,7 +3048,7 @@ function Workspace({ appearance }) {
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const beforeUnload = (event) => {
       if ((ui.getSnapshot().edits === "dirty") || (ui.getSnapshot().activity === "busy")) {
         event.preventDefault();
