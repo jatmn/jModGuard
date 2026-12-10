@@ -42,7 +42,7 @@ pub fn release_check_is_stale(checked_at: Option<i64>, now: i64) -> bool {
     db::release_check_is_stale(checked_at, now)
 }
 
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Reply<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 
 macro_rules! via_bot {
     ($app:expr, $direct:expr, $op:expr) => {{
@@ -255,35 +255,45 @@ pub(crate) fn overlay_written_component(
     rows
 }
 
-pub async fn status(State(app): State<Arc<ApiState>>, session: Session) -> Reply {
+pub async fn status(State(app): State<Arc<ApiState>>, session: Session) -> Reply<UpdatesSnapshot> {
     owner(&app, &session).await?;
     status_response(&app, None).await
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(super) struct CompatibilityCheck {
-    pub(super) installable: bool,
+pub struct CompatibilityCheck {
+    pub installable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) reason: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(super) struct UpdatesSnapshot {
-    pub(super) components: Vec<db::ComponentUpdate>,
-    pub(super) boot_mismatches: db::BootMismatchMap,
-    pub(super) webui_purge_pending: Option<String>,
-    pub(super) alert_channel: Option<String>,
-    pub(super) coordinated_upgrade_path: &'static str,
-    pub(super) service_upgrade: Option<db::ServiceUpgrade>,
-    pub(super) compatibility: std::collections::BTreeMap<String, CompatibilityCheck>,
-    pub(super) launchers: std::collections::BTreeMap<String, serde_json::Value>,
-    pub(super) unattended_enabled: bool,
-    pub(super) apply_enabled: bool,
-    pub(super) webui_storage_configured: bool,
-    pub(super) base_image_sha: String,
+pub struct UpdatesSnapshot {
+    pub components: Vec<db::ComponentUpdate>,
+    pub boot_mismatches: db::BootMismatchMap,
+    pub webui_purge_pending: Option<String>,
+    pub alert_channel: Option<String>,
+    pub coordinated_upgrade_path: &'static str,
+    pub service_upgrade: Option<db::ServiceUpgrade>,
+    pub compatibility: std::collections::BTreeMap<String, CompatibilityCheck>,
+    pub launchers: std::collections::BTreeMap<String, serde_json::Value>,
+    pub unattended_enabled: bool,
+    pub apply_enabled: bool,
+    pub webui_storage_configured: bool,
+    pub base_image_sha: String,
 }
 
-async fn status_response(app: &Arc<ApiState>, written: Option<db::ComponentUpdate>) -> Reply {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateInstallQueuedResponse {
+    pub queued: bool,
+    pub component: String,
+    pub digest: String,
+}
+
+async fn status_response(
+    app: &Arc<ApiState>,
+    written: Option<db::ComponentUpdate>,
+) -> Reply<UpdatesSnapshot> {
     let mut updates = db::component_updates(&app.db)
         .await
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "update state unavailable"))?;
@@ -352,12 +362,7 @@ async fn status_response(app: &Arc<ApiState>, written: Option<db::ComponentUpdat
         webui_storage_configured: storage().is_ok(),
         base_image_sha: std::env::var("JMODGUARD_BASE_SHA").unwrap_or_else(|_| "unknown".into()),
     };
-    Ok(Json(serde_json::to_value(snapshot).map_err(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "update state serialization failed",
-        )
-    })?))
+    Ok(Json(snapshot))
 }
 
 fn storage() -> anyhow::Result<Storage> {
@@ -582,7 +587,7 @@ pub async fn check(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<CheckRequest>,
-) -> Reply {
+) -> Reply<UpdatesSnapshot> {
     owner(&app, &session).await?;
     origin(&app, &headers)?;
     if !db::UPDATE_COMPONENTS.contains(&input.component.as_str()) {
@@ -1460,7 +1465,7 @@ pub async fn policy(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<PolicyRequest>,
-) -> Reply {
+) -> Reply<UpdatesSnapshot> {
     owner(&app, &session).await?;
     origin(&app, &headers)?;
     let written = via_bot!(
@@ -1494,7 +1499,7 @@ pub async fn alert_channel(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<AlertChannelRequest>,
-) -> Reply {
+) -> Reply<UpdatesSnapshot> {
     owner(&app, &session).await?;
     origin(&app, &headers)?;
     let trimmed = input.channel_id.trim();
@@ -1524,7 +1529,7 @@ pub async fn alert_channel(
     .map_err(|problem| error(StatusCode::BAD_REQUEST, &format!("{problem:#}")))?;
     // A replica read can trail the write just committed through the bot.
     let Json(mut body) = status_response(&app, None).await?;
-    body["alert_channel"] = json!(channel.map(|id| id.to_string()));
+    body.alert_channel = channel.map(|id| id.to_string());
     Ok(Json(body))
 }
 
@@ -1574,7 +1579,7 @@ pub async fn install(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<InstallRequest>,
-) -> Reply {
+) -> Reply<UpdateInstallQueuedResponse> {
     owner(&app, &session).await?;
     origin(&app, &headers)?;
     if !enabled("JMODGUARD_UPDATE_APPLY_ENABLED") {
@@ -1732,9 +1737,11 @@ pub async fn install(
             }
         });
     }
-    Ok(Json(
-        json!({"queued":true,"component":input.component,"digest":input.digest}),
-    ))
+    Ok(Json(UpdateInstallQueuedResponse {
+        queued: true,
+        component: input.component,
+        digest: input.digest,
+    }))
 }
 
 async fn run_webui_install(
@@ -2967,7 +2974,10 @@ mod tests {
             }
             assert!(!pending.contains("purge-only-secret"));
             let status = status_response(&app, None).await.unwrap().0;
-            assert_eq!(status["webui_purge_pending"], pending.as_str());
+            assert_eq!(
+                status.webui_purge_pending.as_deref(),
+                Some(pending.as_str())
+            );
             // A failed readback proves nothing about Storage and keeps the
             // verified observation. A definite mismatch invalidates it.
             let failed = Box::pin(record_release_checks_with(
@@ -3133,7 +3143,7 @@ mod tests {
             assert!(db::webui_purge_pending(&app.db).await.unwrap().is_none());
             assert_eq!(state.lock().await.requests.len(), attempts + 1);
             let status = status_response(&app, None).await.unwrap().0;
-            assert!(status["webui_purge_pending"].is_null());
+            assert!(status.webui_purge_pending.is_none());
             server.abort();
             remove_test_db(app, path);
         }

@@ -26,7 +26,7 @@ use jmodguard::db::{
     DEFAULT_BACKUP_AUDIT_LIMIT, UpdateControl,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -377,7 +377,7 @@ impl IntoResponse for BackupErrorResponse {
     }
 }
 
-type JsonReply = Result<Json<Value>, BackupErrorResponse>;
+type JsonReply<T> = Result<Json<T>, BackupErrorResponse>;
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> BackupErrorResponse {
     BackupErrorResponse(Box::new(
@@ -677,33 +677,69 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct BackupConfiguredStore {
-    pub(super) store_id: String,
-    pub(super) policy: jmodguard::backup::StorePolicyWire,
-    pub(super) schema_version: i64,
+pub struct BackupConfiguredStore {
+    pub store_id: String,
+    pub policy: jmodguard::backup::StorePolicyWire,
+    pub schema_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct BackupDeploymentInfo {
-    pub(super) core_schema_family: &'static str,
-    pub(super) core_schema_version: i64,
-    pub(super) guild_schema_family: &'static str,
-    pub(super) guild_schema_version: i64,
-    pub(super) remote_database: bool,
-    pub(super) evidence_backend: &'static str,
-    pub(super) evidence_enabled: bool,
-    pub(super) configured_stores: Vec<BackupConfiguredStore>,
-    pub(super) size_cap_bytes: u64,
-    pub(super) maintenance_active: bool,
+pub struct BackupDeploymentInfo {
+    pub core_schema_family: &'static str,
+    pub core_schema_version: i64,
+    pub guild_schema_family: &'static str,
+    pub guild_schema_version: i64,
+    pub remote_database: bool,
+    pub evidence_backend: &'static str,
+    pub evidence_enabled: bool,
+    pub configured_stores: Vec<BackupConfiguredStore>,
+    pub size_cap_bytes: u64,
+    pub maintenance_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct BackupsOverview {
-    pub(super) deployment: BackupDeploymentInfo,
-    pub(super) active_job: Option<BackupJobSnapshot>,
-    pub(super) jobs: Vec<BackupJobSnapshot>,
-    pub(super) artifacts: Vec<BackupArtifactRecord>,
-    pub(super) audit: Vec<db::BackupAuditEntry>,
+pub struct BackupsOverview {
+    pub deployment: BackupDeploymentInfo,
+    pub active_job: Option<BackupJobSnapshot>,
+    pub jobs: Vec<BackupJobSnapshot>,
+    pub artifacts: Vec<BackupArtifactRecord>,
+    pub audit: Vec<db::BackupAuditEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupJobResponse {
+    pub job: BackupJobSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum BackupRestorePreviewResponse {
+    Encrypted {
+        preview_id: String,
+        encrypted: bool,
+        needs_password: bool,
+        archive_sha256: String,
+        archive_bytes: u64,
+    },
+    Plain {
+        preview_id: String,
+        encrypted: bool,
+        needs_password: bool,
+        preview: Box<BackupPreview>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRestoreUnlockResponse {
+    pub preview_id: String,
+    pub encrypted: bool,
+    pub needs_password: bool,
+    pub preview: BackupPreview,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRestoreCancelResponse {
+    pub cancelled: bool,
 }
 
 /// `POST /api/owner/backups` — Owner backup overview, active job, downloadable
@@ -712,7 +748,7 @@ pub async fn overview(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> JsonReply {
+) -> JsonReply<BackupsOverview> {
     let _actor = authorize(&app, &session, &headers).await?;
     reconcile_pending_bot_restore(&app).await;
     let stores = app.tenant.configured_stores();
@@ -768,12 +804,7 @@ pub async fn overview(
         artifacts,
         audit,
     };
-    Ok(Json(serde_json::to_value(overview).map_err(|_| {
-        json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "backup overview serialization failed",
-        )
-    })?))
+    Ok(Json(overview))
 }
 
 #[derive(Deserialize, Default)]
@@ -795,7 +826,7 @@ pub async fn start_export(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<ExportRequest>,
-) -> JsonReply {
+) -> JsonReply<BackupJobResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     if let Err(retry) = app
         .backups
@@ -858,7 +889,7 @@ pub async fn start_export(
         run_export_job(app_bg, job_id_bg, actor, include_evidence, password).await;
     });
 
-    Ok(Json(json!({ "job": initial })))
+    Ok(Json(BackupJobResponse { job: initial }))
 }
 
 struct ActiveJobGuard {
@@ -1102,7 +1133,7 @@ pub async fn poll_job(
     Path(id): Path<String>,
     session: Session,
     headers: HeaderMap,
-) -> JsonReply {
+) -> JsonReply<BackupJobResponse> {
     let _actor = authorize(&app, &session, &headers).await?;
     reconcile_pending_bot_restore(&app).await;
     let job = app
@@ -1114,7 +1145,7 @@ pub async fn poll_job(
         .get(&id)
         .cloned()
         .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "backup job not found"))?;
-    Ok(Json(json!({ "job": job })))
+    Ok(Json(BackupJobResponse { job }))
 }
 
 struct ChannelStreamBody {
@@ -1317,7 +1348,7 @@ pub async fn restore_preview(
     session: Session,
     headers: HeaderMap,
     mut body: Body,
-) -> JsonReply {
+) -> JsonReply<BackupRestorePreviewResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     if let Err(retry) = app
         .backups
@@ -1487,21 +1518,21 @@ pub async fn restore_preview(
         );
     }
 
-    if encrypted {
-        Ok(Json(json!({
-            "preview_id": preview_id,
-            "encrypted": true,
-            "needs_password": true,
-            "archive_sha256": archive_sha256,
-            "archive_bytes": archive_bytes,
-        })))
+    if let Some(preview) = preview {
+        Ok(Json(BackupRestorePreviewResponse::Plain {
+            preview_id,
+            encrypted: false,
+            needs_password: false,
+            preview: Box::new(preview),
+        }))
     } else {
-        Ok(Json(json!({
-            "preview_id": preview_id,
-            "encrypted": false,
-            "needs_password": false,
-            "preview": preview,
-        })))
+        Ok(Json(BackupRestorePreviewResponse::Encrypted {
+            preview_id,
+            encrypted: true,
+            needs_password: true,
+            archive_sha256,
+            archive_bytes,
+        }))
     }
 }
 
@@ -1518,7 +1549,7 @@ pub async fn restore_unlock(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<UnlockRequest>,
-) -> JsonReply {
+) -> JsonReply<BackupRestoreUnlockResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     if let Err(retry) = app
         .backups
@@ -1618,12 +1649,12 @@ pub async fn restore_unlock(
         }
     }
 
-    Ok(Json(json!({
-        "preview_id": input.preview_id,
-        "encrypted": true,
-        "needs_password": false,
-        "preview": preview,
-    })))
+    Ok(Json(BackupRestoreUnlockResponse {
+        preview_id: input.preview_id,
+        encrypted: true,
+        needs_password: false,
+        preview,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1638,7 +1669,7 @@ pub async fn restore_cancel(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<CancelRestoreRequest>,
-) -> JsonReply {
+) -> JsonReply<BackupRestoreCancelResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     let removed = {
         let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1683,7 +1714,7 @@ pub async fn restore_cancel(
         },
     )
     .await;
-    Ok(Json(json!({ "cancelled": true })))
+    Ok(Json(BackupRestoreCancelResponse { cancelled: true }))
 }
 
 #[derive(Deserialize)]
@@ -1700,7 +1731,7 @@ pub async fn restore_apply(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<ApplyRestoreRequest>,
-) -> JsonReply {
+) -> JsonReply<BackupJobResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     if let Err(retry) = app
         .backups
@@ -1798,7 +1829,7 @@ pub async fn restore_apply(
         run_restore_job(app_bg, job_id_bg, actor, staged).await;
     });
 
-    Ok(Json(json!({ "job": initial })))
+    Ok(Json(BackupJobResponse { job: initial }))
 }
 
 enum RestoreJobOutcome {
@@ -2278,6 +2309,7 @@ mod tests {
     use crate::web::{SESSION_REFRESH, SESSION_TOKEN, SESSION_USER};
     use axum::http::Request;
     use jmodguard::db::SqlExecutor;
+    use serde_json::Value;
     use tower::ServiceExt;
     use tower_sessions::{MemoryStore, Session};
 
