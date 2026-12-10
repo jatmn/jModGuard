@@ -590,18 +590,18 @@ run_node_test() {
   fi
   if (( shards > 1 )); then
     local shard_dir shard rc=0 shard_rc
-    local -a pids=() logs=() shard_args=()
+    local -a pids=() logs=()
     shard_dir="$(mktemp -d)"
     for (( shard = 1; shard <= shards; shard++ )); do
-      shard_args=("${test_args[@]}" "--test-shard=${shard}/${shards}")
-      printf 'ci-preflight: node'
-      printf ' %q' "${shard_args[@]}" "$file"
+      printf 'ci-preflight: JMODGUARD_TEST_SHARD=%s/%s node' "$shard" "$shards"
+      printf ' %q' "${test_args[@]}" "$file"
       printf '\n'
       logs+=("$shard_dir/shard-${shard}.log")
       (
         JMODGUARD_TEST_TIMEOUT_SEC=600 run_with_test_timeout "${file} [${shard}/${shards}]" \
-          env NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=2048" \
-          node "${shard_args[@]}" "$file"
+          env JMODGUARD_TEST_SHARD="${shard}/${shards}" \
+          NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=2048" \
+          node "${test_args[@]}" "$file"
       ) >"$shard_dir/shard-${shard}.log" 2>&1 &
       pids+=("$!")
     done
@@ -957,7 +957,8 @@ if should_run api-clippy || should_run api-embed-clippy || should_run api-test |
   need_webui_build=1
 elif should_run dylint; then
   if [ -z "${only_names}" ] || [ -z "${JMODGUARD_DYLINT_PACKAGES:-}" ] \
-    || [[ " ${JMODGUARD_DYLINT_PACKAGES} " == *" jmodguard-api "* ]]; then
+    || [[ " ${JMODGUARD_DYLINT_PACKAGES} " == *" jmodguard-api "* ]] \
+    || [[ " ${JMODGUARD_DYLINT_PACKAGES} " == *" jmodguard-integration-tests "* ]]; then
     need_webui_build=1
   fi
 fi
@@ -1053,36 +1054,15 @@ if [ -z "${only_names}" ]; then
   echo 'ci-preflight: cargo test --locked -p jmodguard-api --no-default-features --lib'
   run_timed_cargo_test cargo test --locked -p jmodguard-api --no-default-features --lib || exit $?
 else
-  # Coalesce all selected default-feature Clippy packages into one Cargo pass so
-  # shared workspace dependencies and metadata are resolved once instead of per crate.
   # api-embed-clippy is the default-feature half of api-clippy: browser files
   # reach Rust only through embed-ui, so the API built without it cannot observe them.
-  clippy_pkgs=()
   if should_run api-clippy || should_run api-embed-clippy; then
-    clippy_pkgs+=(-p jmodguard-api)
-  fi
-  if should_run bot-clippy; then
-    clippy_pkgs+=(-p jmodguard-bot)
-  fi
-  if should_run runtime-clippy; then
-    clippy_pkgs+=(-p jmodguard-runtime)
-  fi
-  if should_run updater-clippy; then
-    clippy_pkgs+=(-p jmodguard-updater)
-  fi
-  if should_run core-clippy; then
-    clippy_pkgs+=(-p jmodguard)
-  fi
-  if should_run integration-clippy; then
-    clippy_pkgs+=(-p jmodguard-integration-tests)
-  fi
-  if [ "${#clippy_pkgs[@]}" -gt 0 ]; then
-    echo "ci-preflight: cargo clippy --locked ${clippy_pkgs[*]} --all-targets -- -D warnings"
-    cargo clippy --locked "${clippy_pkgs[@]}" --all-targets -- -D warnings
-  fi
-  if should_run api-clippy; then
-    echo 'ci-preflight: cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings'
-    cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard-api --all-targets -- -D warnings
+    if should_run api-clippy; then
+      echo 'ci-preflight: cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings'
+      cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings
+    fi
   fi
   if should_run api-test; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-api'
@@ -1098,6 +1078,10 @@ else
     echo 'ci-preflight: cargo build --locked -p jmodguard-api'
     cargo build --locked -p jmodguard-api
   fi
+  if should_run bot-clippy; then
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard-bot --all-targets -- -D warnings
+  fi
   if should_run bot-test; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-bot'
     run_timed_cargo_test cargo test --locked -p jmodguard-bot || exit $?
@@ -1106,17 +1090,33 @@ else
     echo 'ci-preflight: cargo build --locked -p jmodguard-bot'
     cargo build --locked -p jmodguard-bot
   fi
+  if should_run runtime-clippy; then
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard-runtime --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard-runtime --all-targets -- -D warnings
+  fi
   if should_run runtime; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-runtime'
     run_timed_cargo_test cargo test --locked -p jmodguard-runtime || exit $?
+  fi
+  if should_run updater-clippy; then
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard-updater --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard-updater --all-targets -- -D warnings
   fi
   if should_run updater; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-updater'
     run_timed_cargo_test cargo test --locked -p jmodguard-updater || exit $?
   fi
+  if should_run core-clippy; then
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard --all-targets -- -D warnings
+  fi
   if should_run core; then
     echo 'ci-preflight: cargo test --locked -p jmodguard'
     run_timed_cargo_test cargo test --locked -p jmodguard || exit $?
+  fi
+  if should_run integration-clippy; then
+    echo 'ci-preflight: cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings'
+    cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings
   fi
   if should_run integration; then
     echo 'ci-preflight: cargo test --locked -p jmodguard-integration-tests'

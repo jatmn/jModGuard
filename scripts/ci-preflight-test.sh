@@ -219,9 +219,10 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v curl >/
   tar -czf "$prebuilt_tar" -C "$prebuilt_stage" cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny
   prebuilt_sha="$(sha256sum "$prebuilt_tar" | awk '{print $1}')"
   prebuilt_root="$fixture/prebuilt-tool-root"
+  prebuilt_path="${cargo_only_bin}:$(dirname "$(command -v curl)"):$(dirname "$(command -v tar)"):$(dirname "$(command -v sha256sum)"):/usr/bin:/bin"
   rm -f "$install_log"
   (
-    PATH="$cargo_only_bin:/usr/bin:/bin"
+    PATH="$prebuilt_path"
     export PATH
     # shellcheck source=scripts/ci-ensure-cargo-tool.sh
     source "$root/scripts/ci-ensure-cargo-tool.sh"
@@ -229,7 +230,6 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v curl >/
       cargo-deny cargo-deny 0.22.0 "$prebuilt_root" \
       "file://${prebuilt_tar}" "$prebuilt_sha" \
       cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny
-    "$prebuilt_root/bin/cargo-deny" --version
   ) >"$fixture/prebuilt.out" 2>"$fixture/prebuilt.err" || {
     cat "$fixture/prebuilt.out" "$fixture/prebuilt.err" >&2
     fail 'prebuilt cargo-deny download with valid sha256 must succeed'
@@ -237,13 +237,14 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v curl >/
   [ ! -f "$install_log" ] || fail 'prebuilt cargo-deny must not fall back to cargo install'
   grep -Fq 'downloading prebuilt cargo-deny 0.22.0' "$fixture/prebuilt.out" \
     || fail 'prebuilt cargo-deny must log prebuilt download'
-  grep -Fq 'cargo-deny 0.22.0' "$fixture/prebuilt.out" \
-    || fail 'prebuilt cargo-deny binary must run and report 0.22.0'
+  prebuilt_ver="$("$prebuilt_root/bin/cargo-deny" --version)"
+  [ "$prebuilt_ver" = "cargo-deny 0.22.0" ] \
+    || fail "prebuilt cargo-deny --version must be 'cargo-deny 0.22.0', got '${prebuilt_ver}'"
 
   bad_root="$fixture/prebuilt-bad-root"
   bad_rc=0
   (
-    PATH="$cargo_only_bin:/usr/bin:/bin"
+    PATH="$prebuilt_path"
     export PATH
     # shellcheck source=scripts/ci-ensure-cargo-tool.sh
     source "$root/scripts/ci-ensure-cargo-tool.sh"
@@ -460,11 +461,12 @@ check_node_timeout_flag '24junk' ''
 check_node_timeout_flag '' ''
 echo 'ci-preflight test: Node timeout flag, session and heap gating verified'
 
-# Sharded frontend-state-test execution must invoke every shard with --test-shard=k/N.
+# Sharded frontend-state-test execution must pass JMODGUARD_TEST_SHARD=k/N per shard
+# and propagate non-zero exit codes from any failing shard.
 JMODGUARD_FRONTEND_STATE_SHARDS=3 run_fixture_preflight 26 'frontend sharded 3-way' --only frontend
 for shard_idx in 1 2 3; do
-  grep -Fxq "ci-preflight: node --test --test-timeout=60000 --test-shard=${shard_idx}/3 scripts/frontend-state-test.mjs" "$fixture/node-argv" \
-    || fail "frontend sharded: missing shard ${shard_idx}/3 invocation"
+  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/3 node --test --test-timeout=60000 scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
+    || fail "frontend sharded: missing JMODGUARD_TEST_SHARD=${shard_idx}/3 invocation"
 done
 echo 'ci-preflight test: sharded frontend-state-test invocation verified'
 
@@ -581,20 +583,34 @@ CI_PREFLIGHT_TEST_UPDATE_RC=73 run_fixture_cargo_preflight 0 --only supply-chain
 grep -Fxq 'cargo update --workspace --locked' "$cargo_log" \
   || fail 'supply-chain must run cargo update --workspace --locked'
 
-# Multi-crate Clippy groups coalesce into one default-feature cargo clippy pass
-# plus the separate --no-default-features pass for jmodguard-api.
-if ! run_fixture_cargo_preflight 0 --only api-clippy --only bot-clippy --only core-clippy; then
-  cat "$fixture/cargo-preflight.log" >&2
-  fail 'coalesced clippy preflight must pass with successful tools'
+# Dylint runs skip tools/webui build for bot-only scopes, but must still build
+# tools/webui when jmodguard-integration-tests is in scope (it depends on jmodguard-api embed-ui).
+for dylint_stub in dylint-test.sh dylint.sh ci-dylint-libs.sh; do
+  printf '#!/bin/bash\nexit 0\n' >"$frontend_root/scripts/$dylint_stub"
+  chmod +x "$frontend_root/scripts/$dylint_stub"
+done
+if ! (
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-bot \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only dylint
+) >"$fixture/dylint-bot.log" 2>&1; then
+  cat "$fixture/dylint-bot.log" >&2
+  fail 'bot-only dylint scope must not require tools/webui npm build'
 fi
-grep -Fxq 'cargo clippy --locked -p jmodguard-api -p jmodguard-bot -p jmodguard --all-targets -- -D warnings' "$cargo_log" \
-  || fail 'clippy groups must coalesce default-feature packages into one cargo clippy invocation'
-grep -Fxq 'cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings' "$cargo_log" \
-  || fail 'api-clippy must still run the --no-default-features clippy pass'
+int_dylint_rc=0
+(
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" JMODGUARD_DYLINT_PACKAGES=jmodguard-integration-tests \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only dylint
+) >"$fixture/dylint-int.log" 2>&1 || int_dylint_rc=$?
+[ "$int_dylint_rc" -eq 9 ] \
+  || fail "integration-tests dylint scope must invoke tools/webui npm build (expected stub exit 9, got $int_dylint_rc)"
 
 preflight_rc=0
 run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
 [ "$preflight_rc" -eq 101 ] || fail "nextest exit 101 must reach the caller, got $preflight_rc"
-echo 'ci-preflight test: nextest argv, coalesced clippy, ignored-test fallback and failure propagation verified'
+echo 'ci-preflight test: nextest argv, dylint webui gating, ignored-test fallback and failure propagation verified'
 
 bash "$root/scripts/ci-preflight.sh" --audit-expiry-self-check

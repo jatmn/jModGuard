@@ -1,8 +1,32 @@
 #!/usr/bin/env node
 import assert from './frontend-test-assert.mjs';
 import fs from 'node:fs';
-import test, { afterEach, after } from 'node:test';
+import { test as nodeTest, afterEach, after } from 'node:test';
 import vm from 'node:vm';
+
+const shardSpec = process.env.JMODGUARD_TEST_SHARD ?? '';
+let shardIndex = 1;
+let shardTotal = 1;
+if (shardSpec !== '') {
+  const shardMatch = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shardSpec);
+  if (!shardMatch) {
+    throw new Error(`invalid JMODGUARD_TEST_SHARD=${shardSpec}`);
+  }
+  shardIndex = Number(shardMatch[1]);
+  shardTotal = Number(shardMatch[2]);
+  if (shardIndex > shardTotal) {
+    throw new Error(`invalid JMODGUARD_TEST_SHARD=${shardSpec}`);
+  }
+}
+let registeredTestIndex = 0;
+function test(name, ...rest) {
+  const idx = registeredTestIndex++;
+  if (shardTotal > 1 && idx % shardTotal !== shardIndex - 1) return;
+  return nodeTest(name, ...rest);
+}
+test.skip = nodeTest.skip;
+test.only = nodeTest.only;
+test.todo = nodeTest.todo;
 import { performance } from 'node:perf_hooks';
 import { renderToStaticMarkup } from '../tools/webui/node_modules/react-dom/server.node.js';
 import { spawn } from 'node:child_process';
@@ -5116,19 +5140,16 @@ async function serveBuiltApp(previewMode, guilds = [{ id: '200000000000000002', 
 }
 
 // Reuse one headless Firefox process for default-font layout tests (the common
-// case) plus at most one active custom-font-size Firefox process, giving every
-// test its own isolated WebDriver BiDi userContext + tab so localStorage,
-// sessionStorage, cookies, and history never leak while avoiding repeated cold
-// browser launches across font-size sweeps.
+// case) and give every test its own isolated WebDriver BiDi userContext + tab
+// so localStorage, sessionStorage, cookies, and history never leak. Custom
+// font-size profiles launch and tear down their own dedicated Firefox process
+// so concurrent default + enlarged-font sessions never interfere and at most
+// one idle browser process stays resident.
 let defaultFirefoxSession = null;
-let customFirefoxSession = null;
 after(async () => {
   const active = defaultFirefoxSession;
   defaultFirefoxSession = null;
-  const custom = customFirefoxSession;
-  customFirefoxSession = null;
   if (active) await active.shutdown().catch(() => {});
-  if (custom) await custom.session.shutdown().catch(() => {});
 });
 
 async function startFirefoxSession(defaultFontSize, firstLaunchError) {
@@ -5211,6 +5232,30 @@ async function startFirefoxSession(defaultFontSize, firstLaunchError) {
 }
 
 async function launchFirefox(defaultFontSize) {
+  if (defaultFontSize != null) {
+    const session = await startFirefoxSession(defaultFontSize);
+    try {
+      const { context } = await session.send('browsingContext.create', { type: 'tab' });
+      return {
+        send: session.send,
+        context,
+        async close() {
+          await session.shutdown();
+        },
+      };
+    } catch (error) {
+      await session.shutdown();
+      throw error;
+    }
+  }
+  if (defaultFirefoxSession && defaultFirefoxSession.socket.readyState !== NodeWebSocket.OPEN) {
+    const stale = defaultFirefoxSession;
+    defaultFirefoxSession = null;
+    await stale.shutdown().catch(() => {});
+  }
+  if (!defaultFirefoxSession) {
+    defaultFirefoxSession = await startFirefoxSession(undefined);
+  }
   const openIsolatedTab = async (activeSession) => {
     const { userContext } = await activeSession.send('browser.createUserContext', {});
     try {
@@ -5240,44 +5285,6 @@ async function launchFirefox(defaultFontSize) {
       throw error;
     }
   };
-  if (defaultFontSize != null) {
-    if (
-      customFirefoxSession &&
-      (customFirefoxSession.fontSize !== defaultFontSize ||
-        customFirefoxSession.session.socket.readyState !== NodeWebSocket.OPEN)
-    ) {
-      const stale = customFirefoxSession;
-      customFirefoxSession = null;
-      await stale.session.shutdown().catch(() => {});
-    }
-    if (!customFirefoxSession) {
-      customFirefoxSession = {
-        fontSize: defaultFontSize,
-        session: await startFirefoxSession(defaultFontSize),
-      };
-    }
-    const entry = customFirefoxSession;
-    try {
-      return await openIsolatedTab(entry.session);
-    } catch {
-      if (customFirefoxSession === entry) customFirefoxSession = null;
-      await entry.session.shutdown().catch(() => {});
-      const fresh = {
-        fontSize: defaultFontSize,
-        session: await startFirefoxSession(defaultFontSize),
-      };
-      customFirefoxSession = fresh;
-      return openIsolatedTab(fresh.session);
-    }
-  }
-  if (defaultFirefoxSession && defaultFirefoxSession.socket.readyState !== NodeWebSocket.OPEN) {
-    const stale = defaultFirefoxSession;
-    defaultFirefoxSession = null;
-    await stale.shutdown().catch(() => {});
-  }
-  if (!defaultFirefoxSession) {
-    defaultFirefoxSession = await startFirefoxSession(undefined);
-  }
   const session = defaultFirefoxSession;
   try {
     return await openIsolatedTab(session);
