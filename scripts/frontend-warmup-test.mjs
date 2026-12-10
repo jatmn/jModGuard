@@ -20,6 +20,9 @@ import * as templatePreview from "../frontend/template-preview.js";
 import * as templateVariables from "../frontend/template-variables.js";
 import * as usageModel from "../frontend/usage-model.js";
 import * as workspaceModel from "../frontend/workspace-model.js";
+import * as configPatch from "../frontend/config-patch.js";
+import * as readCache from "../frontend/read-cache.js";
+import * as workspaceLists from "../frontend/workspace-lists.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
@@ -49,6 +52,9 @@ function loadFrontend(fetchImpl, clock, timers) {
     ...templateVariables,
     ...usageModel,
     ...workspaceModel,
+    ...configPatch,
+    ...readCache,
+    ...workspaceLists,
     fetch: fetchImpl, showView(next) { view = next; },
     ui: { getSnapshot: () => ({ view }) },
     setStartupStatus() {}, showPreviewUnavailable() {},

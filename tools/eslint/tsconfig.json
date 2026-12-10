@@ -52,6 +52,9 @@
     "../../frontend/enrollment-model.js",
     "../../frontend/template-variables.js",
     "../../frontend/workspace-model.js",
+    "../../frontend/config-patch.js",
+    "../../frontend/read-cache.js",
+    "../../frontend/workspace-lists.js",
     "../webui/mantine.js"
   ]
 }
