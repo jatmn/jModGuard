@@ -215,7 +215,7 @@ grep -Fv 'allow_attributes' "$project/Cargo.toml" >"$project/Cargo.toml.tmp"
 mv "$project/Cargo.toml.tmp" "$project/Cargo.toml"
 expect_reject 'missing workspace allow_attributes' 'Cargo.toml: missing allow_attributes in [workspace.lints.clippy]'
 
-# 17. Adding an untyped Json<Value> handler to a 0-cap typed web module must fail.
+# 17. Adding an untyped Json<Value> handler to a typed web module must fail.
 seed_project
 cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
 
@@ -223,7 +223,7 @@ pub async fn untyped_regression() -> ApiResult<Json<serde_json::Value>> {
     todo!()
 }
 RS
-expect_reject 'untyped handler in clean web module' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+expect_reject 'untyped handler in clean web module' 'Untyped Json<Value> response forbidden in crates/api/src/web/server_names.rs (1 hit(s))'
 
 # 18. Adding a new web module with aliased Value/Reply returning Json<Value> must fail.
 seed_project
@@ -234,9 +234,9 @@ pub async fn new_untyped() -> LocalReply<ApiError> {
     todo!()
 }
 RS
-expect_reject 'new web module with aliased untyped Reply' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/new_route.rs (1 > cap 0)'
+expect_reject 'new web module with aliased untyped Reply' 'Untyped Json<Value> response forbidden in crates/api/src/web/new_route.rs (1 hit(s))'
 
-# 19. Exceeding a legacy web module's untyped Json<Value> cap must fail.
+# 19. Adding an untyped Json<Value> handler to core api.rs must fail now that all web modules are 0.
 seed_project
 cat >>"$project/crates/api/src/web/api.rs" <<'RS'
 
@@ -244,21 +244,9 @@ pub async fn extra_untyped() -> ApiResult<Json<serde_json::Value>> {
     todo!()
 }
 RS
-expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/api.rs (36 > cap 35)'
+expect_reject 'untyped handler in api.rs' 'Untyped Json<Value> response forbidden in crates/api/src/web/api.rs (1 hit(s))'
 
-# 20. Lowering a legacy web module's untyped count without tightening its cap must fail.
-seed_project
-awk '{ if (!done && sub(/ApiResult<Json<serde_json::Value>>/, "ApiResult<Json<TypedApi>>")) done = 1; print }' \
-  "$project/crates/api/src/web/api.rs" >"$project/crates/api/src/web/api.rs.tmp"
-mv "$project/crates/api/src/web/api.rs.tmp" "$project/crates/api/src/web/api.rs"
-expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/api.rs (34 < cap 35)'
-
-# 21. Deleting a legacy web module without removing its cap entry must fail.
-seed_project
-rm -f "$project/crates/api/src/web/api.rs"
-expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/api.rs'
-
-# 22. Constructing Json(json!(...)) inside an impl IntoResponse / Response body must fail.
+# 20. Constructing Json(json!(...)) inside an impl IntoResponse / Response body must fail.
 seed_project
 cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
 
@@ -266,9 +254,9 @@ pub async fn sneaky_body() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 RS
-expect_reject 'untyped Json body in impl IntoResponse handler' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+expect_reject 'untyped Json body in impl IntoResponse handler' 'Untyped Json<Value> response forbidden in crates/api/src/web/server_names.rs (1 hit(s))'
 
-# 23. Passing Value to a generic Result<Json<T>, E> wrapper alias must fail.
+# 21. Passing Value to a generic Result<Json<T>, E> wrapper alias must fail.
 seed_project
 cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
 
@@ -277,9 +265,9 @@ pub async fn sneaky_generic() -> JsonResult<serde_json::Value> {
     todo!()
 }
 RS
-expect_reject 'generic Result<Json<T>, E> alias instantiated with Value' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+expect_reject 'generic Result<Json<T>, E> alias instantiated with Value' 'Untyped Json<Value> response forbidden in crates/api/src/web/server_names.rs (1 hit(s))'
 
-# 24. Importing an untyped response alias from another web module must fail.
+# 22. Importing an untyped response alias from another web module must fail.
 seed_project
 cat >>"$project/crates/api/src/web/directory.rs" <<'RS'
 
@@ -292,9 +280,9 @@ pub async fn via_cross_file_alias() -> SharedUntyped {
     todo!()
 }
 RS
-expect_reject 'cross-file imported untyped response alias' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+expect_reject 'cross-file imported untyped response alias' 'Untyped Json<Value> response forbidden in crates/api/src/web/server_names.rs (1 hit(s))'
 
-# 25. A production module named *_tests.rs (without #[cfg(test)]) must not bypass scanning.
+# 23. A production module named *_tests.rs (without #[cfg(test)]) must not bypass scanning.
 seed_project
 printf '\nmod fake_tests;\n' >>"$project/crates/api/src/web/mod.rs"
 cat >"$project/crates/api/src/web/fake_tests.rs" <<'RS'
@@ -302,9 +290,9 @@ pub async fn sneaky_prod() -> ApiResult<Json<serde_json::Value>> {
     todo!()
 }
 RS
-expect_reject 'production *_tests.rs module without #[cfg(test)]' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/fake_tests.rs (1 > cap 0)'
+expect_reject 'production *_tests.rs module without #[cfg(test)]' 'Untyped Json<Value> response forbidden in crates/api/src/web/fake_tests.rs (1 hit(s))'
 
-# 26. A private synchronous route handler returning (StatusCode, Json<Value>) must fail.
+# 24. A private synchronous route handler returning (StatusCode, Json<Value>) must fail.
 seed_project
 cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
 
@@ -312,6 +300,6 @@ fn sync_handler() -> (StatusCode, Json<serde_json::Value>) {
     todo!()
 }
 RS
-expect_reject 'private sync handler returning (StatusCode, Json<Value>)' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+expect_reject 'private sync handler returning (StatusCode, Json<Value>)' 'Untyped Json<Value> response forbidden in crates/api/src/web/server_names.rs (1 hit(s))'
 
-echo 'check-service-boundaries-test: 26 negative canaries and clean baseline verified'
+echo 'check-service-boundaries-test: 24 negative canaries and clean baseline verified'

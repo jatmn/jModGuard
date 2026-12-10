@@ -114,7 +114,7 @@ pub struct BanListRequest {
     pub skip_metadata: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BanListModerator {
     #[serde(serialize_with = "crate::ids::ser_i64_str")]
     pub id: i64,

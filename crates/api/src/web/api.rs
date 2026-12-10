@@ -15,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
+use super::cases::DirectoryNameEntry;
 use super::state::ApiState;
 use super::{
     ApiError, ApiResult, AuthCtx, GuildAccess, guild_scope_at, is_bot_owner, require_bot_owner,
 };
 use crate::bot_actions::Action;
 use crate::db;
-use crate::types::{CommandDef, GLOBAL_SCOPE, RuleDef};
+use crate::types::{CommandDef, GLOBAL_SCOPE, GuildSettings, GuildSettingsOverride, RuleDef};
+use std::collections::BTreeMap;
 
 fn dashboard_actor(auth: &AuthCtx) -> i64 {
     i64::try_from(auth.discord_user_id()).unwrap_or(0)
@@ -48,14 +50,107 @@ async fn real_guild_scope(
 // config bundle
 // ---------------------------------------------------------------------------
 
-// The old internal schema still has this field during the staged overhaul.
+// The old internal schema still has `retention_days` during the staged overhaul.
 // It is not a supported chat-history control or part of the API contract.
-fn settings_wire(settings: &impl serde::Serialize) -> serde_json::Value {
-    let mut value = serde_json::json!(settings);
-    if let Some(object) = value.as_object_mut() {
-        object.remove("retention_days");
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsWire {
+    pub prefix: String,
+    pub bot_name: String,
+}
+
+impl From<&GuildSettings> for SettingsWire {
+    fn from(settings: &GuildSettings) -> Self {
+        Self {
+            prefix: settings.prefix.clone(),
+            bot_name: settings.bot_name.clone(),
+        }
     }
-    value
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsOverrideWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+}
+
+impl From<&GuildSettingsOverride> for SettingsOverrideWire {
+    fn from(settings: &GuildSettingsOverride) -> Self {
+        Self {
+            prefix: settings.prefix.clone(),
+            bot_name: settings.bot_name.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleConfigRow {
+    pub rule_id: String,
+    pub name: String,
+    pub description: String,
+    pub effective: RuleDef,
+    pub guild_override: Option<RuleDef>,
+    pub global: Option<RuleDef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandConfigRow {
+    pub name: String,
+    pub scope: &'static str,
+    pub effective: CommandDef,
+    pub guild_override: Option<CommandDef>,
+    pub global: Option<CommandDef>,
+    pub default: Option<CommandDef>,
+    pub builtin: bool,
+    pub system_admin_only: bool,
+    pub min_permission: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateConfigRow {
+    pub event: String,
+    pub shipped: String,
+    pub embed_style: jmodguard::log_embeds::Style,
+    pub effective: String,
+    pub guild_override: Option<String>,
+    pub global: String,
+    pub preview_emoji: jmodguard::emoji::PreviewEmoji,
+    pub cleanup_variables: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogChannelConfigRow {
+    pub event: &'static str,
+    pub effective: String,
+    pub guild_override: Option<String>,
+    pub global: Option<String>,
+    pub ignore: db::LogFilter,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildConfigResponse {
+    pub enrollment_id: Option<String>,
+    pub config_revision: String,
+    pub settings: SettingsWire,
+    pub settings_override: Option<SettingsOverrideWire>,
+    pub global_settings: SettingsWire,
+    pub global_settings_override: Option<SettingsOverrideWire>,
+    pub nickname_reconcile: Option<db::NicknameReconcileStatus>,
+    pub rules: Vec<RuleConfigRow>,
+    pub badwords: Vec<db::BadwordView>,
+    pub known_bad_images: Vec<db::KnownBadImage>,
+    pub known_spam: Vec<jmodguard::known_spam::Entry>,
+    pub commands: Vec<CommandConfigRow>,
+    pub templates: Vec<TemplateConfigRow>,
+    pub log_channels: Vec<LogChannelConfigRow>,
+    pub event_types: &'static [&'static str],
+    pub rule_ids: &'static [&'static str],
 }
 
 /// One Templates-page row. Editor text and labels stay emoji-free; `preview_emoji`
@@ -65,28 +160,29 @@ fn template_wire(
     def: &str,
     guild_row: Option<String>,
     global_row: Option<String>,
-) -> serde_json::Value {
-    serde_json::json!({
-        "event": event,
-        "shipped": def,
-        "embed_style": jmodguard::log_embeds::style(event),
-        "effective": db::resolve(&guild_row, &global_row, &def.to_string()),
-        "guild_override": guild_row,
-        "global": global_row.unwrap_or_else(|| def.to_string()),
-        "preview_emoji": jmodguard::emoji::preview(event, def),
-        "cleanup_variables": if event == "automod_delete" {
+) -> TemplateConfigRow {
+    let shipped = def.to_string();
+    TemplateConfigRow {
+        event: event.to_owned(),
+        effective: db::resolve(&guild_row, &global_row, &shipped),
+        embed_style: jmodguard::log_embeds::style(event),
+        guild_override: guild_row,
+        global: global_row.unwrap_or_else(|| shipped.clone()),
+        preview_emoji: jmodguard::emoji::preview(event, def),
+        cleanup_variables: if event == "automod_delete" {
             jmodguard::templates::AUTOMOD_CLEANUP_VARIABLES
         } else {
             &[]
         },
-    })
+        shipped,
+    }
 }
 
 pub async fn guild_config(
     State(app): State<Arc<ApiState>>,
     session: Session,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<GuildConfigResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     let snapshot = db::load_enrolled_web_config_snapshot(
         &app.db,
@@ -102,14 +198,14 @@ pub async fn guild_config(
         let guild_row = snapshot.guild_rules.get(*rid).cloned();
         let global_row = snapshot.global_rules.get(*rid).cloned();
         let effective = db::resolve(&guild_row, &global_row, &def);
-        rules.push(serde_json::json!({
-            "rule_id": rid,
-            "name": def.name,
-            "description": def.description,
-            "effective": effective,
-            "guild_override": guild_row,
-            "global": global_row.unwrap_or(def),
-        }));
+        rules.push(RuleConfigRow {
+            rule_id: (*rid).to_owned(),
+            name: def.name.clone(),
+            description: def.description.clone(),
+            effective,
+            guild_override: guild_row,
+            global: Some(global_row.unwrap_or(def)),
+        });
     }
     for (id, row) in &snapshot.guild_rules {
         if !jmodguard::custom_rules::is_custom_id(id) {
@@ -118,14 +214,14 @@ pub async fn guild_config(
         if jmodguard::custom_rules::validate_custom_rule_shape(guild_id as i64, id, row).is_err() {
             continue;
         }
-        rules.push(serde_json::json!({
-            "rule_id": id,
-            "name": row.name,
-            "description": row.description,
-            "effective": row,
-            "guild_override": row,
-            "global": serde_json::Value::Null,
-        }));
+        rules.push(RuleConfigRow {
+            rule_id: id.clone(),
+            name: row.name.clone(),
+            description: row.description.clone(),
+            effective: row.clone(),
+            guild_override: Some(row.clone()),
+            global: None,
+        });
     }
 
     // Runtime enforcement combines global and guild badwords. Return that
@@ -157,38 +253,84 @@ pub async fn guild_config(
         let guild_row = snapshot.guild_log_channels.get(event).copied();
         let effective = guild_row.unwrap_or(0);
         // Strings so JS never coerces snowflakes through IEEE-754 Number.
-        log_channels.push(serde_json::json!({
-            "event": event,
-            "effective": effective.to_string(),
-            "guild_override": guild_row.map(|c| c.to_string()),
-            "global": null,
-            "ignore": snapshot.guild_log_filters.get(event).cloned().unwrap_or_default(),
-        }));
+        log_channels.push(LogChannelConfigRow {
+            event,
+            effective: effective.to_string(),
+            guild_override: guild_row.map(|c| c.to_string()),
+            global: None,
+            ignore: snapshot
+                .guild_log_filters
+                .get(event)
+                .cloned()
+                .unwrap_or_default(),
+        });
     }
 
-    Ok(Json(serde_json::json!({
-        "enrollment_id": auth.enrollment.as_ref().map(|e| e.id.as_str()),
-        "config_revision": snapshot.revision,
-        "settings": settings_wire(&snapshot.settings.settings),
-        "settings_override": settings_wire(&snapshot.settings.settings_override),
-        "global_settings": settings_wire(&snapshot.settings.global_settings),
-        "global_settings_override": settings_wire(&snapshot.settings.global_settings_override),
-        "nickname_reconcile": snapshot.nickname_reconcile,
-        "rules": rules,
-        "badwords": badwords,
-        "known_bad_images": snapshot.known_bad_images,
-        "known_spam": snapshot.known_spam,
-        "commands": commands,
-        "templates": templates,
-        "log_channels": log_channels,
-        "event_types": crate::types::EVENT_TYPES,
-        "rule_ids": crate::types::RULE_IDS,
-    })))
+    Ok(Json(GuildConfigResponse {
+        enrollment_id: auth.enrollment.as_ref().map(|e| e.id.clone()),
+        config_revision: snapshot.revision,
+        settings: SettingsWire::from(&snapshot.settings.settings),
+        settings_override: snapshot
+            .settings
+            .settings_override
+            .as_ref()
+            .map(SettingsOverrideWire::from),
+        global_settings: SettingsWire::from(&snapshot.settings.global_settings),
+        global_settings_override: snapshot
+            .settings
+            .global_settings_override
+            .as_ref()
+            .map(SettingsOverrideWire::from),
+        nickname_reconcile: snapshot.nickname_reconcile,
+        rules,
+        badwords,
+        known_bad_images: snapshot.known_bad_images,
+        known_spam: snapshot.known_spam,
+        commands,
+        templates,
+        log_channels,
+        event_types: &crate::types::EVENT_TYPES,
+        rule_ids: &crate::types::RULE_IDS,
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // settings
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NicknameReconcilePatch {
+    pub state: &'static str,
+    pub attempt_count: u32,
+    pub next_attempt_at: i64,
+    pub last_error_code: Option<String>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsConfigPatch {
+    pub kind: &'static str,
+    pub scope: &'static str,
+    pub settings: SettingsWire,
+    pub prefix_present: bool,
+    pub prefix: crate::types::SettingsPatchField<String>,
+    pub bot_name_present: bool,
+    pub bot_name: crate::types::SettingsPatchField<String>,
+    pub sync_nickname: bool,
+    pub nickname_reconcile: Option<NicknameReconcilePatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateSettingsResponse {
+    pub ok: bool,
+    pub unchanged: bool,
+    pub settings: SettingsWire,
+    pub nickname_applied: Option<bool>,
+    pub nickname_queued: bool,
+    pub nickname_error: Option<String>,
+    pub config_patch: SettingsConfigPatch,
+}
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -209,7 +351,7 @@ pub async fn update_settings(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<SettingsBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<UpdateSettingsResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     if guild_id == 0 && body.bot_name.is_some() {
@@ -222,15 +364,13 @@ pub async fn update_settings(
     // override. Values equal to the parent layer are stripped so global
     // inheritance keeps working.
     let nickname_queued = (body.bot_name.is_some() || body.sync_nickname) && guild_id != 0;
-    let nickname_reconcile_patch = nickname_queued.then(|| {
-        serde_json::json!({
-            "state": "pending",
-            "attempt_count": 0,
-            "next_attempt_at": 0,
-            "last_error_code": null,
-            "last_error": null,
-            "last_error_at": null,
-        })
+    let nickname_reconcile_patch = nickname_queued.then_some(NicknameReconcilePatch {
+        state: "pending",
+        attempt_count: 0,
+        next_attempt_at: 0,
+        last_error_code: None,
+        last_error: None,
+        last_error_at: None,
     });
     let prefix_present = body.prefix.is_some();
     let bot_name_present = body.bot_name.is_some();
@@ -247,32 +387,57 @@ pub async fn update_settings(
             },
         )
         .await?;
-    let settings: crate::types::GuildSettings = serde_json::from_value(settings_body)?;
+    let settings: GuildSettings = serde_json::from_value(settings_body)?;
+    let settings_wire = SettingsWire::from(&settings);
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "unchanged": unchanged,
-        "settings": settings_wire(&settings),
-        "nickname_applied": null,
-        "nickname_queued": nickname_queued,
-        "nickname_error": null,
-        "config_patch": {
-            "kind": "settings",
-            "scope": if guild_id == 0 { "global" } else { "guild" },
-            "settings": settings_wire(&settings),
-            "prefix_present": prefix_present,
-            "prefix": prefix_patch,
-            "bot_name_present": bot_name_present,
-            "bot_name": bot_name_patch,
-            "sync_nickname": body.sync_nickname,
-            "nickname_reconcile": nickname_reconcile_patch,
-        }
-    })))
+    Ok(Json(UpdateSettingsResponse {
+        ok: true,
+        unchanged,
+        settings: settings_wire.clone(),
+        nickname_applied: None,
+        nickname_queued,
+        nickname_error: None,
+        config_patch: SettingsConfigPatch {
+            kind: "settings",
+            scope: if guild_id == 0 { "global" } else { "guild" },
+            settings: settings_wire,
+            prefix_present,
+            prefix: prefix_patch,
+            bot_name_present,
+            bot_name: bot_name_patch,
+            sync_nickname: body.sync_nickname,
+            nickname_reconcile: nickname_reconcile_patch,
+        },
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // rules
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleDetailResponse {
+    pub effective: RuleDef,
+    pub guild_override: Option<RuleDef>,
+    pub global: Option<RuleDef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleConfigPatch {
+    pub kind: &'static str,
+    pub id: String,
+    pub scope: &'static str,
+    pub value: Option<RuleDef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_guild_override: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleMutationResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<RuleConfigPatch>,
+}
 
 #[derive(Deserialize)]
 pub struct RuleBody {
@@ -290,7 +455,7 @@ pub async fn get_rule(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, rule_id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<RuleDetailResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
@@ -302,22 +467,22 @@ pub async fn get_rule(
         let Some(effective) = layers.guild else {
             return Err(ApiError(anyhow::anyhow!("unknown rule `{rule_id}`")));
         };
-        return Ok(Json(serde_json::json!({
-            "effective": effective,
-            "guild_override": effective,
-            "global": null,
-        })));
+        return Ok(Json(RuleDetailResponse {
+            guild_override: Some(effective.clone()),
+            effective,
+            global: None,
+        }));
     }
     // Validated above as a built-in; a missing global row resolves to this
     // install's default.
     let (layers, def) = db::get_enrolled_builtin_rule(&app.db, scope, &rule_id).await?;
     let (guild_override, global) = (layers.guild, layers.global);
     let effective = db::resolve(&guild_override, &global, &def);
-    Ok(Json(serde_json::json!({
-        "effective": effective,
-        "guild_override": guild_override,
-        "global": global,
-    })))
+    Ok(Json(RuleDetailResponse {
+        effective,
+        guild_override,
+        global,
+    }))
 }
 
 pub async fn put_rule(
@@ -326,7 +491,7 @@ pub async fn put_rule(
     headers: axum::http::HeaderMap,
     Path((guild_id, rule_id)): Path<(u64, String)>,
     Json(body): Json<RuleBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<RuleMutationResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     if !jmodguard::custom_rules::known_rule_id(&rule_id) {
@@ -389,18 +554,26 @@ pub async fn put_rule(
     // Legacy bots acknowledge saves without a rule body. Let the dashboard
     // reload authoritative configuration instead of applying a reset/delete.
     if saved.is_null() {
-        return Ok(Json(serde_json::json!({ "ok": true })));
+        return Ok(Json(RuleMutationResponse {
+            ok: true,
+            config_patch: None,
+        }));
     }
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "config_patch": {
-            "kind": "rule",
-            "id": rule_id,
-            "scope": if scope == GLOBAL_SCOPE { "global" } else { "guild" },
-            "value": saved,
-            "cleared_guild_override": body.clear_guild_override,
-        }
-    })))
+    let saved: RuleDef = serde_json::from_value(saved)?;
+    Ok(Json(RuleMutationResponse {
+        ok: true,
+        config_patch: Some(RuleConfigPatch {
+            kind: "rule",
+            id: rule_id,
+            scope: if scope == GLOBAL_SCOPE {
+                "global"
+            } else {
+                "guild"
+            },
+            value: Some(saved),
+            cleared_guild_override: Some(body.clear_guild_override),
+        }),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -414,7 +587,7 @@ pub async fn delete_rule(
     headers: axum::http::HeaderMap,
     Path((guild_id, rule_id)): Path<(u64, String)>,
     Json(body): Json<ScopeBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<RuleMutationResponse>> {
     let need = if rule_id == jmodguard::onboarding_trap::RULE_ID {
         GuildAccess::Manage
     } else {
@@ -442,15 +615,20 @@ pub async fn delete_rule(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "config_patch": {
-            "kind": "rule",
-            "id": rule_id,
-            "scope": if scope == GLOBAL_SCOPE { "global" } else { "guild" },
-            "value": null,
-        }
-    })))
+    Ok(Json(RuleMutationResponse {
+        ok: true,
+        config_patch: Some(RuleConfigPatch {
+            kind: "rule",
+            id: rule_id,
+            scope: if scope == GLOBAL_SCOPE {
+                "global"
+            } else {
+                "guild"
+            },
+            value: None,
+            cleared_guild_override: None,
+        }),
+    }))
 }
 
 pub(crate) fn scope_from(
@@ -473,6 +651,47 @@ pub(crate) fn scope_from(
 // badwords
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BadwordAddConfigPatch {
+    pub kind: &'static str,
+    pub operation: &'static str,
+    pub value: db::BadwordView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BadwordAddManyConfigPatch {
+    pub kind: &'static str,
+    pub operation: &'static str,
+    pub ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum AddBadwordResponse {
+    Single {
+        ok: bool,
+        id: i64,
+        config_patch: BadwordAddConfigPatch,
+    },
+    Many {
+        ok: bool,
+        config_patch: BadwordAddManyConfigPatch,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BadwordDeleteConfigPatch {
+    pub kind: &'static str,
+    pub operation: &'static str,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteBadwordResponse {
+    pub ok: bool,
+    pub config_patch: BadwordDeleteConfigPatch,
+}
+
 #[derive(Deserialize)]
 pub struct BadwordBody {
     scope: Option<String>,
@@ -486,13 +705,13 @@ pub async fn list_badwords(
     session: Session,
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<Vec<db::BadwordView>>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let words = db::list_enrolled_badwords(&app.db, scope).await?;
     let words: Vec<_> = words.iter().map(|w| w.with_status()).collect();
-    Ok(Json(serde_json::json!(words)))
+    Ok(Json(words))
 }
 
 pub async fn add_badword(
@@ -501,7 +720,7 @@ pub async fn add_badword(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<BadwordBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<AddBadwordResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
@@ -527,10 +746,15 @@ pub async fn add_badword(
                 pattern,
                 note: body.note,
             };
-            Ok(Json(serde_json::json!({
-                "ok": true, "id": id,
-                "config_patch": { "kind": "badword", "operation": "add", "value": word.with_status() }
-            })))
+            Ok(Json(AddBadwordResponse::Single {
+                ok: true,
+                id,
+                config_patch: BadwordAddConfigPatch {
+                    kind: "badword",
+                    operation: "add",
+                    value: word.with_status(),
+                },
+            }))
         }
         (None, Some(words)) => {
             crate::normalize::badword_patterns(&words).map_err(|e| ApiError(anyhow::anyhow!(e)))?;
@@ -546,10 +770,14 @@ pub async fn add_badword(
                 )
                 .await?;
             let ids: Vec<i64> = serde_json::from_value(ids)?;
-            Ok(Json(serde_json::json!({
-                "ok": true,
-                "config_patch": { "kind": "badword", "operation": "add_many", "ids": ids }
-            })))
+            Ok(Json(AddBadwordResponse::Many {
+                ok: true,
+                config_patch: BadwordAddManyConfigPatch {
+                    kind: "badword",
+                    operation: "add_many",
+                    ids,
+                },
+            }))
         }
         _ => Err(ApiError(anyhow::anyhow!(
             "provide either words or one advanced regex pattern"
@@ -562,7 +790,7 @@ pub async fn delete_badword(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, word_id)): Path<(u64, i64)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<DeleteBadwordResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     // Uniform "not found" for missing / wrong-guild / non-owner global — never
@@ -594,14 +822,14 @@ pub async fn delete_badword(
         )
         .await
     {
-        Ok((_, _)) => Ok(Json(serde_json::json!({
-            "ok": true,
-            "config_patch": {
-                "kind": "badword",
-                "operation": "delete",
-                "id": word_id,
-            }
-        }))),
+        Ok((_, _)) => Ok(Json(DeleteBadwordResponse {
+            ok: true,
+            config_patch: BadwordDeleteConfigPatch {
+                kind: "badword",
+                operation: "delete",
+                id: word_id,
+            },
+        })),
         Err(e) if e.to_string().contains("badword not found") => Err(not_found()),
         Err(e) => Err(ApiError(e)),
     }
@@ -610,6 +838,26 @@ pub async fn delete_badword(
 // ---------------------------------------------------------------------------
 // commands
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandListResponse {
+    pub guild: Vec<(String, CommandDef)>,
+    pub global: Vec<(String, CommandDef)>,
+    pub commands: Vec<CommandConfigRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandDetailResponse {
+    pub effective: Option<CommandDef>,
+    pub guild_override: Option<CommandDef>,
+    pub global: Option<CommandDef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateCommandResponse {
+    pub ok: bool,
+    pub name: String,
+}
 
 #[derive(Deserialize)]
 pub struct CommandBody {
@@ -636,16 +884,18 @@ pub async fn list_commands(
     session: Session,
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CommandListResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let layers = db::list_enrolled_commands(&app.db, scope).await?;
     let (g, gl) = (layers.guild, layers.global);
     let commands = command_config_rows(guild_id, &pairs_to_map(&gl), &pairs_to_map(&g));
-    Ok(Json(
-        serde_json::json!({ "guild": g, "global": gl, "commands": commands }),
-    ))
+    Ok(Json(CommandListResponse {
+        guild: g,
+        global: gl,
+        commands,
+    }))
 }
 
 fn pairs_to_map(rows: &[(String, CommandDef)]) -> std::collections::HashMap<String, CommandDef> {
@@ -681,7 +931,7 @@ fn command_config_rows(
     guild_id: u64,
     global_commands: &std::collections::HashMap<String, CommandDef>,
     guild_commands: &std::collections::HashMap<String, CommandDef>,
-) -> Vec<serde_json::Value> {
+) -> Vec<CommandConfigRow> {
     // Built-in overrides are per server; in the global scope the "guild" rows are global.
     let none = std::collections::HashMap::new();
     let overrides = if guild_id == 0 { &none } else { guild_commands };
@@ -707,17 +957,17 @@ fn command_config_rows(
             } else {
                 "default"
             };
-            serde_json::json!({
-                "name": name,
-                "scope": scope,
-                "effective": def,
-                "guild_override": guild_row,
-                "global": global_row,
-                "default": baseline.get(&name),
-                "builtin": shipped.is_some(),
-                "system_admin_only": def.behavior.is_system_admin_only(),
-                "min_permission": shipped.map(|cmd| cmd.permission),
-            })
+            CommandConfigRow {
+                default: baseline.get(&name).cloned(),
+                name,
+                scope,
+                effective: def.clone(),
+                guild_override: guild_row,
+                global: global_row,
+                builtin: shipped.is_some(),
+                system_admin_only: def.behavior.is_system_admin_only(),
+                min_permission: shipped.map(|cmd| cmd.permission),
+            }
         })
         .collect()
 }
@@ -727,7 +977,7 @@ pub async fn get_command(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, name)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CommandDetailResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
@@ -749,11 +999,11 @@ pub async fn get_command(
     let overrides = if guild_id == 0 { &none } else { &guild_map };
     let registry = crate::defaults::effective_command_registry(&global_map, overrides);
     let effective = registry.get(canonical).cloned();
-    Ok(Json(serde_json::json!({
-        "effective": effective,
-        "guild_override": guild_override,
-        "global": global,
-    })))
+    Ok(Json(CommandDetailResponse {
+        effective,
+        guild_override,
+        global,
+    }))
 }
 
 fn validate_command_descriptor(storage_name: &str, cmd: &CommandDef, scope: i64) -> ApiResult<()> {
@@ -786,7 +1036,7 @@ pub async fn put_command(
     headers: axum::http::HeaderMap,
     Path((guild_id, name)): Path<(u64, String)>,
     Json(body): Json<CommandUpdate>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<OkResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Manage).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let name = name.to_lowercase();
@@ -823,7 +1073,7 @@ pub async fn put_command(
     // No config_patch: the stored row is not the effective command. Overrides
     // are normalized and aliases resolve across commands (#623), so one save
     // can change other commands too. The dashboard reloads the configuration.
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(OkResponse { ok: true }))
 }
 
 pub async fn create_command(
@@ -832,7 +1082,7 @@ pub async fn create_command(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<CommandBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CreateCommandResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Manage).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
@@ -854,7 +1104,7 @@ pub async fn create_command(
     )
     .await?;
     // No config_patch, as in `put_command`.
-    Ok(Json(serde_json::json!({ "ok": true, "name": name })))
+    Ok(Json(CreateCommandResponse { ok: true, name }))
 }
 
 pub async fn delete_command(
@@ -863,7 +1113,7 @@ pub async fn delete_command(
     headers: axum::http::HeaderMap,
     Path((guild_id, name)): Path<(u64, String)>,
     Json(body): Json<ScopeBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<OkResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Manage).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
@@ -878,12 +1128,39 @@ pub async fn delete_command(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(OkResponse { ok: true }))
 }
 
 // ---------------------------------------------------------------------------
 // templates
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateListResponse {
+    pub guild: Vec<(String, String)>,
+    pub global: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateDetailResponse {
+    pub effective: Option<String>,
+    pub guild_override: Option<String>,
+    pub global: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateConfigPatch {
+    pub kind: &'static str,
+    pub event: String,
+    pub scope: &'static str,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateMutationResponse {
+    pub ok: bool,
+    pub config_patch: TemplateConfigPatch,
+}
 
 #[derive(Deserialize)]
 pub struct TemplateBody {
@@ -896,13 +1173,15 @@ pub async fn list_templates(
     session: Session,
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TemplateListResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let layers = db::list_enrolled_templates(&app.db, scope).await?;
-    let (g, gl) = (layers.guild, layers.global);
-    Ok(Json(serde_json::json!({ "guild": g, "global": gl })))
+    Ok(Json(TemplateListResponse {
+        guild: layers.guild,
+        global: layers.global,
+    }))
 }
 
 pub async fn get_template(
@@ -910,7 +1189,7 @@ pub async fn get_template(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, event)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TemplateDetailResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
@@ -918,11 +1197,11 @@ pub async fn get_template(
     let (guild_override, global) = (layers.guild, layers.global);
     let def = crate::defaults::rendered_log_template(&event).map(str::to_string);
     let effective = guild_override.clone().or_else(|| global.clone()).or(def);
-    Ok(Json(serde_json::json!({
-        "effective": effective,
-        "guild_override": guild_override,
-        "global": global,
-    })))
+    Ok(Json(TemplateDetailResponse {
+        effective,
+        guild_override,
+        global,
+    }))
 }
 
 pub async fn put_template(
@@ -931,7 +1210,7 @@ pub async fn put_template(
     headers: axum::http::HeaderMap,
     Path((guild_id, event)): Path<(u64, String)>,
     Json(body): Json<TemplateBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TemplateMutationResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
@@ -952,15 +1231,19 @@ pub async fn put_template(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "config_patch": {
-            "kind": "template",
-            "event": event,
-            "scope": if scope == GLOBAL_SCOPE { "global" } else { "guild" },
-            "value": body.template,
-        }
-    })))
+    Ok(Json(TemplateMutationResponse {
+        ok: true,
+        config_patch: TemplateConfigPatch {
+            kind: "template",
+            event,
+            scope: if scope == GLOBAL_SCOPE {
+                "global"
+            } else {
+                "guild"
+            },
+            value: Some(body.template),
+        },
+    }))
 }
 
 pub async fn delete_template(
@@ -969,7 +1252,7 @@ pub async fn delete_template(
     headers: axum::http::HeaderMap,
     Path((guild_id, event)): Path<(u64, String)>,
     Json(body): Json<ScopeBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TemplateMutationResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = scope_from(&app, &auth, &body.scope, guild_id)?;
@@ -984,20 +1267,48 @@ pub async fn delete_template(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "config_patch": {
-            "kind": "template",
-            "event": event,
-            "scope": if scope == GLOBAL_SCOPE { "global" } else { "guild" },
-            "value": null,
-        }
-    })))
+    Ok(Json(TemplateMutationResponse {
+        ok: true,
+        config_patch: TemplateConfigPatch {
+            kind: "template",
+            event,
+            scope: if scope == GLOBAL_SCOPE {
+                "global"
+            } else {
+                "guild"
+            },
+            value: None,
+        },
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // log channels
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogFilterResponse {
+    pub ignore: db::LogFilter,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogChannelEntry {
+    pub event: String,
+    pub channel_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogChannelListResponse {
+    pub guild: Vec<LogChannelEntry>,
+    pub global: Vec<LogChannelEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogChannelDetailResponse {
+    pub effective: Option<String>,
+    pub guild_override: Option<String>,
+    pub global: Option<String>,
+}
 
 fn require_guild_log_channel(event: &str) -> ApiResult<()> {
     if event == crate::types::SYSTEM_LOG_EVENT {
@@ -1015,7 +1326,7 @@ pub async fn put_log_filter(
     headers: axum::http::HeaderMap,
     Path((guild_id, event)): Path<(u64, String)>,
     Json(filter): Json<db::LogFilter>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<LogFilterResponse>> {
     let auth = real_guild_scope(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     require_guild_log_channel(&event)?;
@@ -1033,7 +1344,7 @@ pub async fn put_log_filter(
         )
         .await?;
     let filter: db::LogFilter = serde_json::from_value(body)?;
-    Ok(Json(serde_json::json!({ "ignore": filter })))
+    Ok(Json(LogFilterResponse { ignore: filter }))
 }
 
 #[derive(Deserialize)]
@@ -1046,13 +1357,11 @@ pub struct LogChannelBody {
 }
 
 /// Wire-format log channel map: channel snowflakes as decimal strings.
-fn log_channels_wire(rows: Vec<(String, i64)>) -> Vec<serde_json::Value> {
+fn log_channels_wire(rows: Vec<(String, i64)>) -> Vec<LogChannelEntry> {
     rows.into_iter()
-        .map(|(event, channel_id)| {
-            serde_json::json!({
-                "event": event,
-                "channel_id": channel_id.to_string(),
-            })
+        .map(|(event, channel_id)| LogChannelEntry {
+            event,
+            channel_id: channel_id.to_string(),
         })
         .collect()
 }
@@ -1062,15 +1371,15 @@ pub async fn list_logchannels(
     session: Session,
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<LogChannelListResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let g = db::list_enrolled_log_channels(&app.db, scope).await?;
-    Ok(Json(serde_json::json!({
-        "guild": log_channels_wire(g),
-        "global": [],
-    })))
+    Ok(Json(LogChannelListResponse {
+        guild: log_channels_wire(g),
+        global: Vec::new(),
+    }))
 }
 
 pub async fn get_logchannel(
@@ -1078,7 +1387,7 @@ pub async fn get_logchannel(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, event)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<LogChannelDetailResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     require_guild_log_channel(&event)?;
@@ -1090,11 +1399,11 @@ pub async fn get_logchannel(
         .map(|(_, c)| c);
     let effective = guild_override;
     // Match guild_config: snowflakes as strings (never JS Number).
-    Ok(Json(serde_json::json!({
-        "effective": effective.map(|c| c.to_string()),
-        "guild_override": guild_override.map(|c| c.to_string()),
-        "global": null,
-    })))
+    Ok(Json(LogChannelDetailResponse {
+        effective: effective.map(|c| c.to_string()),
+        guild_override: guild_override.map(|c| c.to_string()),
+        global: None,
+    }))
 }
 
 pub async fn put_logchannel(
@@ -1169,6 +1478,17 @@ pub async fn delete_logchannel(
 // copy from another server
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CopyConfigResponse {
+    pub ok: bool,
+    pub copied: Vec<String>,
+    pub skipped_badwords: usize,
+    pub skipped_logchannels: bool,
+    pub nickname_applied: Option<bool>,
+    pub nickname_queued: bool,
+    pub nickname_error: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct CopyBody {
     #[serde(deserialize_with = "crate::ids::de_u64")]
@@ -1183,7 +1503,7 @@ pub async fn copy_config(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<CopyBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CopyConfigResponse>> {
     // One permission snapshot checks both servers; global destinations still
     // require the independent session-owner gate.
     let auth =
@@ -1226,20 +1546,89 @@ pub async fn copy_config(
         .await?;
     let result: db::CopyAck = serde_json::from_value(copied)?;
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "copied": result.copied,
-        "skipped_badwords": result.skipped_badwords,
-        "skipped_logchannels": result.skipped_logchannels,
-        "nickname_applied": null,
-        "nickname_queued": nickname_queued,
-        "nickname_error": null,
-    })))
+    Ok(Json(CopyConfigResponse {
+        ok: true,
+        copied: result.copied,
+        skipped_badwords: result.skipped_badwords,
+        skipped_logchannels: result.skipped_logchannels,
+        nickname_applied: None,
+        nickname_queued,
+        nickname_error: None,
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // tools / lookups
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BadwordMatchItem {
+    pub label: String,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestBadwordsResponse {
+    pub matched: bool,
+    pub matches: Vec<BadwordMatchItem>,
+    pub invalid_patterns: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestRegexResponse {
+    pub raw_match: bool,
+    pub normalized_match: bool,
+    pub normalized_sample: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum EventsResponse {
+    Legacy(Vec<db::EventRow>),
+    Paged {
+        events: Vec<db::EventRow>,
+        names: BTreeMap<String, DirectoryNameEntry>,
+        next_cursor: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BansResponse {
+    pub bans: Vec<db::BanRow>,
+    pub names: BTreeMap<String, DirectoryNameEntry>,
+    pub total: Option<i64>,
+    pub next_cursor: Option<String>,
+    pub moderators: Vec<db::BanListModerator>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GuildStatsResponse {
+    #[serde(flatten)]
+    pub stats: db::Stats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cases: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GuildAnalyticsModerator {
+    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    moderator_id: i64,
+    count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GuildAnalyticsResponse {
+    window_days: i64,
+    series: Vec<db::AnalyticsPoint>,
+    previous: db::PreviousTotals,
+    top_rules: Vec<db::RankedCount>,
+    mod_action_kinds: Vec<db::RankedCount>,
+    moderators: Vec<GuildAnalyticsModerator>,
+    heatmap: Vec<[i64; 3]>,
+    members: Option<db::guild_data::DirectoryTotals>,
+}
 
 #[derive(Deserialize)]
 pub struct TestBadwordsBody {
@@ -1256,7 +1645,7 @@ pub async fn test_badwords(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<TestBadwordsBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TestBadwordsResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
@@ -1293,18 +1682,21 @@ pub async fn test_badwords(
         match crate::normalize::compile_user_regex(pattern) {
             Ok(re) => {
                 if crate::normalize::matches_badword(&body.sample, &normalized, &re) {
-                    matches.push(serde_json::json!({
-                        "label": crate::normalize::badword_literal(pattern).unwrap_or_else(|| format!("Regex · {pattern}")),
-                        "source": source,
-                    }));
+                    matches.push(BadwordMatchItem {
+                        label: crate::normalize::badword_literal(pattern)
+                            .unwrap_or_else(|| format!("Regex · {pattern}")),
+                        source,
+                    });
                 }
             }
             Err(_) => invalid_patterns += 1,
         }
     }
-    Ok(Json(
-        serde_json::json!({ "matched": !matches.is_empty(), "matches": matches, "invalid_patterns": invalid_patterns }),
-    ))
+    Ok(Json(TestBadwordsResponse {
+        matched: !matches.is_empty(),
+        matches,
+        invalid_patterns,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1318,7 +1710,7 @@ pub async fn test_regex(
     session: Session,
     Path(guild_id): Path<u64>,
     Json(body): Json<TestRegexBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<TestRegexResponse>> {
     let _auth = real_guild_scope(&app, &session, guild_id, GuildAccess::Settings).await?;
     if body.sample.len() > crate::normalize::USER_REGEX_MAX_SAMPLE_BYTES {
         return Err(ApiError(anyhow::anyhow!(
@@ -1329,11 +1721,11 @@ pub async fn test_regex(
     let re = crate::normalize::compile_user_regex(&body.pattern)
         .map_err(|e| ApiError(anyhow::anyhow!(e)))?;
     let normalized = crate::normalize::normalize_lenient(&body.sample);
-    Ok(Json(serde_json::json!({
-        "raw_match": re.is_match(&body.sample),
-        "normalized_match": re.is_match(&normalized),
-        "normalized_sample": normalized,
-    })))
+    Ok(Json(TestRegexResponse {
+        raw_match: re.is_match(&body.sample),
+        normalized_match: re.is_match(&normalized),
+        normalized_sample: normalized,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1442,7 +1834,7 @@ pub async fn events(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Query(query): Query<EventsQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<EventsResponse>> {
     super::list_controls::within_list_deadline(
         "Audit Log",
         events_inner(&app, &session, &headers, guild_id, query),
@@ -1456,7 +1848,7 @@ async fn events_inner(
     headers: &axum::http::HeaderMap,
     guild_id: u64,
     query: EventsQuery,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<EventsResponse>> {
     use super::list_controls::{
         SortDirection, check_cursor_context, cursor_context, decode_cursor, encode_cursor,
     };
@@ -1486,7 +1878,7 @@ async fn events_inner(
     if raw.sort.is_none() && raw.dir.is_none() && shared.iter().all(|value| value.is_none()) {
         let rows = db::query_enrolled_events(&app.db, enrollment, event.as_deref(), user_id, limit)
             .await?;
-        return Ok(Json(serde_json::json!(rows)));
+        return Ok(Json(EventsResponse::Legacy(rows)));
     }
     // Both people accept a user ID or a directory name.
     let actor = ban_list_subject(raw.actor.take().as_deref())?;
@@ -1581,11 +1973,11 @@ async fn events_inner(
         .flatten()
         .collect::<Vec<_>>();
     let names = super::cases::live_directory_names(app, enrollment, people).await;
-    Ok(Json(serde_json::json!({
-        "events": page.rows,
-        "names": names,
-        "next_cursor": next,
-    })))
+    Ok(Json(EventsResponse::Paged {
+        events: page.rows,
+        names,
+        next_cursor: next,
+    }))
 }
 
 pub async fn bans(
@@ -1594,7 +1986,7 @@ pub async fn bans(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Query(query): Query<BansQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<BansResponse>> {
     super::list_controls::within_list_deadline(
         "Bans",
         bans_inner(&app, &session, &headers, guild_id, query),
@@ -1608,7 +2000,7 @@ async fn bans_inner(
     headers: &axum::http::HeaderMap,
     guild_id: u64,
     query: BansQuery,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<BansResponse>> {
     let auth = real_guild_scope(app, session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, headers)?;
     let enrollment = super::authorized_enrollment(&auth, guild_id)?;
@@ -1682,13 +2074,13 @@ async fn bans_inner(
         .flatten()
         .collect::<Vec<_>>();
     let names = super::cases::live_directory_names(app, enrollment, people).await;
-    Ok(Json(serde_json::json!({
-        "bans": page.rows,
-        "names": names,
-        "total": page.total,
-        "next_cursor": next,
-        "moderators": page.moderators,
-    })))
+    Ok(Json(BansResponse {
+        bans: page.rows,
+        names,
+        total: page.total,
+        next_cursor: next,
+        moderators: page.moderators,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1783,7 +2175,7 @@ pub async fn edit_ban_reason(
     headers: axum::http::HeaderMap,
     Path((guild_id, ban_id)): Path<(u64, i64)>,
     Json(body): Json<BanReasonBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<db::BanReasonEdit>> {
     let auth = super::authorize_ban_members(&app, &session, guild_id).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let enrollment = super::authorized_enrollment(&auth, guild_id)?;
@@ -1801,6 +2193,7 @@ pub async fn edit_ban_reason(
             },
         )
         .await?;
+    let edit: db::BanReasonEdit = serde_json::from_value(edit)?;
     Ok(Json(edit))
 }
 
@@ -1809,17 +2202,14 @@ pub async fn stats(
     session: Session,
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<GuildStatsResponse>> {
     let auth = real_guild_scope(&app, &session, guild_id, GuildAccess::Dashboard).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let enrollment = super::authorized_enrollment(&auth, guild_id)?;
     // Guild-scoped only — never expose cross-guild aggregates to a guild admin.
-    let s = db::enrolled_guild_stats(&app.db, enrollment.clone()).await?;
-    let mut value = serde_json::json!(s);
-    if let Some(cases) = super::cases::case_count(&app, enrollment).await? {
-        value["cases"] = serde_json::json!(cases);
-    }
-    Ok(Json(value))
+    let stats = db::enrolled_guild_stats(&app.db, enrollment.clone()).await?;
+    let cases = super::cases::case_count(&app, enrollment).await?;
+    Ok(Json(GuildStatsResponse { stats, cases }))
 }
 
 #[derive(Deserialize)]
@@ -1913,23 +2303,36 @@ pub async fn analytics(
             .ok(),
         Err(_) => None,
     };
-    let mut value = serde_json::json!(result);
-    if let Some((_, names)) = &directory {
-        let names: std::collections::HashMap<String, &str> = names
-            .iter()
-            .map(|(id, name)| (id.to_string(), name.as_str()))
-            .collect();
-        if let Some(rows) = value["moderators"].as_array_mut() {
-            for row in rows {
-                if let Some(name) = row["moderator_id"].as_str().and_then(|id| names.get(id)) {
-                    row["name"] = serde_json::json!(name);
-                }
-            }
-        }
-    }
     let complete = directory.is_some();
-    value["members"] = serde_json::json!(directory.map(|(totals, _)| totals));
-    let body = match serde_json::to_vec(&value) {
+    let (members, names) = match directory {
+        Some((totals, names)) => (
+            Some(totals),
+            names
+                .into_iter()
+                .collect::<std::collections::HashMap<i64, String>>(),
+        ),
+        None => (None, std::collections::HashMap::new()),
+    };
+    let moderators = result
+        .moderators
+        .into_iter()
+        .map(|row| GuildAnalyticsModerator {
+            name: names.get(&row.moderator_id).cloned(),
+            moderator_id: row.moderator_id,
+            count: row.count,
+        })
+        .collect();
+    let payload = GuildAnalyticsResponse {
+        window_days: result.window_days,
+        series: result.series,
+        previous: result.previous,
+        top_rules: result.top_rules,
+        mod_action_kinds: result.mod_action_kinds,
+        moderators,
+        heatmap: result.heatmap,
+        members,
+    };
+    let body = match serde_json::to_vec(&payload) {
         Ok(encoded) => Bytes::from(encoded.into_boxed_slice()),
         Err(error) => {
             if let Some(leader) = leader {
@@ -2027,7 +2430,7 @@ pub async fn cancel_action(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild, id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<OkResponse>> {
     let auth = super::authorize_actions(&app, &session, guild, "action not available").await?;
     let enrollment = super::authorized_enrollment(&auth, guild)?;
     super::check_page_enrollment(&auth, guild, &headers)?;
@@ -2053,21 +2456,22 @@ pub async fn cancel_action(
             "only unstarted work can be cancelled; log-channel work can also be cleared while running or unknown"
         )));
     }
-    Ok(Json(serde_json::json!({"ok":true})))
+    Ok(Json(OkResponse { ok: true }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsBody, log_channels_wire};
+    use super::{SettingsBody, SettingsOverrideWire, SettingsWire, log_channels_wire};
 
     #[test]
     fn log_channels_wire_stringifies_snowflake_channel_ids() {
         let snow = 9_007_199_254_740_993i64;
         let out = log_channels_wire(vec![("message_delete".into(), snow)]);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0]["event"], "message_delete");
-        assert_eq!(out[0]["channel_id"], "9007199254740993");
-        assert!(out[0]["channel_id"].is_string());
+        assert_eq!(out[0].event, "message_delete");
+        assert_eq!(out[0].channel_id, "9007199254740993");
+        let wire = serde_json::to_value(&out[0]).unwrap();
+        assert!(wire["channel_id"].is_string());
     }
 
     #[test]
@@ -2082,10 +2486,16 @@ mod tests {
                     .is_err()
             );
         }
-        let value = super::settings_wire(&crate::types::GuildSettings::default());
+        let value =
+            serde_json::to_value(SettingsWire::from(&crate::types::GuildSettings::default()))
+                .unwrap();
         assert!(value.get("retention_days").is_none());
         assert!(value.get("prefix").is_some());
-        assert!(super::settings_wire(&None::<crate::types::GuildSettingsOverride>).is_null());
+        assert!(
+            serde_json::to_value(None::<SettingsOverrideWire>)
+                .unwrap()
+                .is_null()
+        );
     }
 
     #[test]
@@ -2112,7 +2522,8 @@ mod tests {
         let find = |text: &str| jmodguard::emoji::all().find(|emoji| text.contains(emoji));
         let mut events = 0;
         for (event, def) in crate::defaults::rendered_log_templates() {
-            let mut row = super::template_wire(event, def, None, None);
+            let mut row =
+                serde_json::to_value(super::template_wire(event, def, None, None)).unwrap();
             let preview = row
                 .as_object_mut()
                 .unwrap()
@@ -2244,9 +2655,9 @@ mod tests {
             let case = serde_json::json!({
                 "name": name,
                 "record": {
-                    "shipped": row["shipped"],
-                    "embed_style": row["embed_style"],
-                    "preview_emoji": row["preview_emoji"],
+                    "shipped": row.shipped,
+                    "embed_style": row.embed_style,
+                    "preview_emoji": row.preview_emoji,
                 },
                 "template": template,
                 "action": action,
@@ -2281,17 +2692,49 @@ mod tests {
     }
 }
 
-fn spam_list_ack(
-    mut response: serde_json::Value,
-    mut result: serde_json::Value,
-) -> Json<serde_json::Value> {
-    if let Some(patch) = result
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpamListConfigPatch<T> {
+    pub kind: String,
+    pub operation: String,
+    pub value: T,
+    pub previous_revision: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KnownBadImageAckResponse<T> {
+    pub ok: bool,
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<SpamListConfigPatch<T>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AddKnownSpamResponse {
+    pub ok: bool,
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<SpamListConfigPatch<jmodguard::known_spam::Entry>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteKnownSpamResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<SpamListConfigPatch<String>>,
+}
+
+fn take_config_patch<T: serde::de::DeserializeOwned>(
+    result: &mut serde_json::Value,
+) -> ApiResult<Option<SpamListConfigPatch<T>>> {
+    match result
         .get_mut("config_patch")
         .filter(|patch| !patch.is_null())
+        .map(serde_json::Value::take)
     {
-        response["config_patch"] = patch.take();
+        Some(patch) => Ok(Some(serde_json::from_value(patch)?)),
+        None => Ok(None),
     }
-    Json(response)
 }
 
 #[derive(Deserialize)]
@@ -2307,13 +2750,13 @@ pub async fn add_known_bad_image(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<KnownBadImageBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<KnownBadImageAckResponse<db::KnownBadImage>>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let hash = db::canonical_image_hash(&body.hash)?;
     let note = db::safe_image_note(body.note)?;
-    let (_, result) = app
+    let (_, mut result) = app
         .commit_json_actor(
             dashboard_actor(&auth),
             db::ControlOp::AddKnownBadImage {
@@ -2323,10 +2766,15 @@ pub async fn add_known_bad_image(
             },
         )
         .await?;
-    Ok(spam_list_ack(
-        serde_json::json!({"ok": true, "changed": result["changed"]}),
-        result,
-    ))
+    let changed = result["changed"]
+        .as_bool()
+        .context("known bad image acknowledgement is missing changed flag")?;
+    let config_patch = take_config_patch(&mut result)?;
+    Ok(Json(KnownBadImageAckResponse {
+        ok: true,
+        changed,
+        config_patch,
+    }))
 }
 
 pub async fn remove_known_bad_image(
@@ -2334,12 +2782,12 @@ pub async fn remove_known_bad_image(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, hash)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<KnownBadImageAckResponse<String>>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let scope = super::configuration_scope(&app, &auth, guild_id)?;
     let hash = db::canonical_image_hash(&hash)?;
-    let (_, result) = app
+    let (_, mut result) = app
         .commit_json_actor(
             dashboard_actor(&auth),
             db::ControlOp::RemoveKnownBadImage {
@@ -2348,10 +2796,15 @@ pub async fn remove_known_bad_image(
             },
         )
         .await?;
-    Ok(spam_list_ack(
-        serde_json::json!({"ok": true, "changed": result["changed"]}),
-        result,
-    ))
+    let changed = result["changed"]
+        .as_bool()
+        .context("known bad image acknowledgement is missing changed flag")?;
+    let config_patch = take_config_patch(&mut result)?;
+    Ok(Json(KnownBadImageAckResponse {
+        ok: true,
+        changed,
+        config_patch,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2369,14 +2822,14 @@ pub async fn add_known_spam(
     headers: axum::http::HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<KnownSpamBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<AddKnownSpamResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let target = scope_from(&app, &auth, &body.scope, guild_id)?;
     let write = super::configuration_write_scope(&app, &auth, guild_id, target)?;
     let entry = jmodguard::known_spam::Entry::new(&body.kind, &body.value, body.note.as_deref())?;
     let (request, target) = write.to_wires();
-    let (_, result) = app
+    let (_, mut result) = app
         .commit_json_actor(
             dashboard_actor(&auth),
             db::ControlOp::AddKnownSpam {
@@ -2394,10 +2847,12 @@ pub async fn add_known_spam(
         .as_i64()
         .or_else(|| result["id"].as_i64())
         .context("known spam acknowledgement is missing the saved ID")?;
-    Ok(spam_list_ack(
-        serde_json::json!({"ok": true, "id": id}),
-        result,
-    ))
+    let config_patch = take_config_patch(&mut result)?;
+    Ok(Json(AddKnownSpamResponse {
+        ok: true,
+        id,
+        config_patch,
+    }))
 }
 
 pub async fn delete_known_spam(
@@ -2405,7 +2860,7 @@ pub async fn delete_known_spam(
     session: Session,
     headers: axum::http::HeaderMap,
     Path((guild_id, id)): Path<(u64, i64)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<DeleteKnownSpamResponse>> {
     let auth = guild_scope_at(&app, &session, guild_id, GuildAccess::Settings).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let not_found = || ApiError(anyhow::anyhow!("known spam entry not found"));
@@ -2419,7 +2874,7 @@ pub async fn delete_known_spam(
     }
     let write = super::configuration_write_scope(&app, &auth, guild_id, entry.guild_id)?;
     let (request, target) = write.to_wires();
-    let (_, result) = app
+    let (_, mut result) = app
         .commit_json_actor(
             dashboard_actor(&auth),
             db::ControlOp::DeleteKnownSpam {
@@ -2429,5 +2884,9 @@ pub async fn delete_known_spam(
             },
         )
         .await?;
-    Ok(spam_list_ack(serde_json::json!({"ok": true}), result))
+    let config_patch = take_config_patch(&mut result)?;
+    Ok(Json(DeleteKnownSpamResponse {
+        ok: true,
+        config_patch,
+    }))
 }
