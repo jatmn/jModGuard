@@ -373,6 +373,8 @@ const toolKeyFiles = [...(toolCache.match(/hashFiles\(([^)]*)\)/)?.[1] ?? "").ma
 for (const file of ["rust-toolchain.toml", "dylint.toml", "scripts/dylint.sh", "scripts/ci-dylint-libs.sh", "scripts/ci-ensure-cargo-tool.sh"]) {
   assert.ok(toolKeyFiles.includes(file), `pinned tool cache key must hash ${file}`);
 }
+assert.match(toolCache, /restore-keys:\s*\|\n\s+ci-tools-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ matrix\.lane \}\}-/,
+  "pinned tool cache must fall back to prior lane caches on script edits");
 const ensureHelper = fs.readFileSync(path.join(root, "scripts/ci-ensure-cargo-tool.sh"), "utf8");
 const toolVersions = [...fs.readFileSync(path.join(root, "scripts/ci-preflight.sh"), "utf8")
   .matchAll(/^\s*ensure_cargo_tool \S+ \S+ (\S+)$/gm)].map(match => match[1]);
@@ -461,12 +463,13 @@ for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot"
     return Function("matrix", "startsWith", "github", `return (${match[1]});`)({ lane }, (value, prefix) => value.startsWith(prefix), github);
   };
   const rustLane = lane.startsWith("rust-");
+  const parallelCargoLane = rustLane || ["dylint", "supply-chain", "remote-database"].includes(lane);
   const rustTests = rustLane && lane !== "rust-clippy";
   assert.equal(Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane }, (value, prefix) => value.startsWith(prefix)), rustLane);
   assert.equal(evaluate("RUSTC_WRAPPER", selectedChecks), rustLane ? "sccache" : "");
   for (const isPrivate of [false, true]) {
     assert.equal(evaluate("CARGO_BUILD_JOBS", selectedChecks, { event: { repository: { private: isPrivate } } }),
-      rustLane && !isPrivate ? "4" : "2", `${lane} Cargo build jobs (private: ${isPrivate})`);
+      parallelCargoLane && !isPrivate ? "4" : "2", `${lane} Cargo build jobs (private: ${isPrivate})`);
   }
   assert.equal(evaluate("NEED_NEXTEST", configureEnv), rustTests);
   assert.equal(evaluate("shared-key"), rustLane ? "rust" : lane, "retain the existing dependency cache");

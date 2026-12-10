@@ -17,6 +17,83 @@ cargo_deny_version=0.22.0
 # shellcheck disable=SC2034
 cargo_audit_version=0.23.0
 
+# Checksum-pinned official Linux x86_64 musl release tarballs avoid compiling
+# cargo-deny and cargo-audit from source on cold CI caches (~6m -> ~2s).
+download_and_extract_prebuilt_cargo_tool() {
+  local bin="$1"
+  local crate="$2"
+  local version="$3"
+  local tool_root="$4"
+  local url="$5"
+  local sha256="$6"
+  local member="$7"
+  local tmp_dir archive rc
+
+  mkdir -p "$tool_root/bin"
+  tmp_dir="$(mktemp -d "$tool_root/prebuilt-${crate}.XXXXXX")"
+  archive="$tmp_dir/archive.tgz"
+  echo "ci-preflight: downloading prebuilt $crate $version"
+  if ! curl --fail --silent --show-error --location --retry 3 \
+    --connect-timeout 10 --max-time 60 --retry-max-time 120 \
+    "$url" --output "$archive"; then
+    rm -rf "$tmp_dir"
+    echo "ci-preflight: prebuilt $crate $version download failed; falling back to cargo install" >&2
+    return 2
+  fi
+  if ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check >/dev/null 2>&1; then
+    rm -rf "$tmp_dir"
+    echo "ci-preflight: prebuilt $crate $version checksum mismatch (expected $sha256)" >&2
+    return 1
+  fi
+  rc=0
+  tar -xzf "$archive" -C "$tmp_dir" "$member" || rc=$?
+  if [ "$rc" -ne 0 ] || [ ! -f "$tmp_dir/$member" ]; then
+    rm -rf "$tmp_dir"
+    echo "ci-preflight: failed to extract $member from prebuilt $crate $version archive" >&2
+    return 1
+  fi
+  mv -f "$tmp_dir/$member" "$tool_root/bin/$bin"
+  chmod +x "$tool_root/bin/$bin"
+  rm -rf "$tmp_dir"
+  return 0
+}
+
+install_prebuilt_cargo_tool() {
+  local bin="$1"
+  local crate="$2"
+  local version="$3"
+  local tool_root="$4"
+  local url="" sha256="" member=""
+
+  if [ "${JMODGUARD_DISABLE_PREBUILT_CARGO_TOOLS:-0}" = 1 ]; then
+    return 2
+  fi
+  if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+    return 2
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    return 2
+  fi
+
+  case "${crate}:${version}" in
+    cargo-deny:0.22.0)
+      url="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.0/cargo-deny-0.22.0-x86_64-unknown-linux-musl.tar.gz"
+      sha256="98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786"
+      member="cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny"
+      ;;
+    cargo-audit:0.23.0)
+      url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+      sha256="4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+      member="cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit"
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+
+  download_and_extract_prebuilt_cargo_tool "$bin" "$crate" "$version" "$tool_root" "$url" "$sha256" "$member"
+}
+
 cargo_tool_version_last_field() {
   local tool="$1"
   local vout
@@ -101,14 +178,21 @@ ensure_cargo_tool() {
     echo "ci-preflight: installing $crate $version"
   fi
 
-  install_target_dir="$tool_root/cargo-install-target"
-  mkdir -p "$install_target_dir"
-  if ! cargo install --locked --root "$tool_root" --target-dir "$install_target_dir" --version "$version" "$crate"; then
-    rm -rf "$install_target_dir"
-    echo "ci-preflight: failed to install $crate $version into $tool_root" >&2
+  local prebuilt_rc=0
+  install_prebuilt_cargo_tool "$bin" "$crate" "$version" "$tool_root" || prebuilt_rc=$?
+  if [ "$prebuilt_rc" -eq 1 ]; then
     return 1
   fi
-  rm -rf "$install_target_dir"
+  if [ "$prebuilt_rc" -ne 0 ]; then
+    install_target_dir="$tool_root/cargo-install-target"
+    mkdir -p "$install_target_dir"
+    if ! cargo install --locked --root "$tool_root" --target-dir "$install_target_dir" --version "$version" "$crate"; then
+      rm -rf "$install_target_dir"
+      echo "ci-preflight: failed to install $crate $version into $tool_root" >&2
+      return 1
+    fi
+    rm -rf "$install_target_dir"
+  fi
 
   PATH="$tool_root/bin:$PATH"
   export PATH

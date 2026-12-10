@@ -564,11 +564,58 @@ fi
 source "$root/scripts/ci-frontend-node-timeout.sh"
 run_node_test() {
   local file=$1
-  local node_major
+  local node_major shards=1
   local -a test_args=(--test)
   if node_major="$(env NODE_OPTIONS= node -p 'process.versions.node.split(".")[0]' 2>/dev/null)" \
     && [[ "$node_major" =~ ^[1-9][0-9]*$ ]] && (( node_major >= frontend_node_test_timeout_min_major )); then
     test_args+=(--test-timeout=60000)
+  fi
+  if [ "$file" = scripts/frontend-state-test.mjs ]; then
+    if [ -n "${JMODGUARD_FRONTEND_STATE_SHARDS:-}" ]; then
+      if [[ "${JMODGUARD_FRONTEND_STATE_SHARDS}" =~ ^[1-9][0-9]*$ ]]; then
+        shards="${JMODGUARD_FRONTEND_STATE_SHARDS}"
+      else
+        echo "ci-preflight: invalid JMODGUARD_FRONTEND_STATE_SHARDS=${JMODGUARD_FRONTEND_STATE_SHARDS}" >&2
+        return 2
+      fi
+    elif [ "${GITHUB_ACTIONS:-}" = true ] && [[ "${node_major:-}" =~ ^[1-9][0-9]*$ ]] && (( node_major >= 20 )); then
+      local cpus
+      cpus="$(nproc 2>/dev/null || echo 1)"
+      if [[ "$cpus" =~ ^[1-9][0-9]*$ ]] && (( cpus >= 4 )); then
+        shards=4
+      elif [[ "$cpus" =~ ^[1-9][0-9]*$ ]] && (( cpus >= 2 )); then
+        shards="$cpus"
+      fi
+    fi
+  fi
+  if (( shards > 1 )); then
+    local shard_dir shard rc=0 shard_rc
+    local -a pids=() logs=()
+    shard_dir="$(mktemp -d)"
+    for (( shard = 1; shard <= shards; shard++ )); do
+      printf 'ci-preflight: JMODGUARD_TEST_SHARD=%s/%s node' "$shard" "$shards"
+      printf ' %q' "${test_args[@]}" "$file"
+      printf '\n'
+      logs+=("$shard_dir/shard-${shard}.log")
+      (
+        JMODGUARD_TEST_TIMEOUT_SEC=600 run_with_test_timeout "${file} [${shard}/${shards}]" \
+          env JMODGUARD_TEST_SHARD="${shard}/${shards}" \
+          NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=2048" \
+          node "${test_args[@]}" "$file"
+      ) >"$shard_dir/shard-${shard}.log" 2>&1 &
+      pids+=("$!")
+    done
+    for (( shard = 1; shard <= shards; shard++ )); do
+      shard_rc=0
+      wait "${pids[$((shard - 1))]}" || shard_rc=$?
+      echo "ci-preflight: --- ${file} shard ${shard}/${shards} (exit ${shard_rc}) ---"
+      cat "${logs[$((shard - 1))]}"
+      if [ "$shard_rc" -ne 0 ]; then
+        rc="$shard_rc"
+      fi
+    done
+    rm -rf "$shard_dir"
+    return "$rc"
   fi
   printf 'ci-preflight: node'
   printf ' %q' "${test_args[@]}" "$file"
@@ -903,9 +950,19 @@ ensure_npm_prefix() {
 }
 
 # Rust's default embed-ui and the publication tests consume the same built assets.
+need_webui_build=0
 if should_run api-clippy || should_run api-embed-clippy || should_run api-test || should_run api-build \
-  || should_run integration-clippy || should_run integration || should_run dylint \
+  || should_run integration-clippy || should_run integration \
   || should_run frontend || should_run publish-tests; then
+  need_webui_build=1
+elif should_run dylint; then
+  if [ -z "${only_names}" ] || [ -z "${JMODGUARD_DYLINT_PACKAGES:-}" ] \
+    || [[ " ${JMODGUARD_DYLINT_PACKAGES} " == *" jmodguard-api "* ]] \
+    || [[ " ${JMODGUARD_DYLINT_PACKAGES} " == *" jmodguard-integration-tests "* ]]; then
+    need_webui_build=1
+  fi
+fi
+if [ "$need_webui_build" -eq 1 ]; then
   bash scripts/require-host-eslint-node.sh
   ensure_npm_prefix tools/webui
   npm run build --prefix tools/webui

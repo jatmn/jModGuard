@@ -1,8 +1,32 @@
 #!/usr/bin/env node
 import assert from './frontend-test-assert.mjs';
 import fs from 'node:fs';
-import test, { afterEach, after } from 'node:test';
+import { test as nodeTest, afterEach, after } from 'node:test';
 import vm from 'node:vm';
+
+const shardSpec = process.env.JMODGUARD_TEST_SHARD ?? '';
+let shardIndex = 1;
+let shardTotal = 1;
+if (shardSpec !== '') {
+  const shardMatch = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shardSpec);
+  if (!shardMatch) {
+    throw new Error(`invalid JMODGUARD_TEST_SHARD=${shardSpec}`);
+  }
+  shardIndex = Number(shardMatch[1]);
+  shardTotal = Number(shardMatch[2]);
+  if (shardIndex > shardTotal) {
+    throw new Error(`invalid JMODGUARD_TEST_SHARD=${shardSpec}`);
+  }
+}
+let registeredTestIndex = 0;
+function test(name, ...rest) {
+  const idx = registeredTestIndex++;
+  if (shardTotal > 1 && idx % shardTotal !== shardIndex - 1) return;
+  return nodeTest(name, ...rest);
+}
+test.skip = nodeTest.skip;
+test.only = nodeTest.only;
+test.todo = nodeTest.todo;
 import { performance } from 'node:perf_hooks';
 import { renderToStaticMarkup } from '../tools/webui/node_modules/react-dom/server.node.js';
 import { spawn } from 'node:child_process';
