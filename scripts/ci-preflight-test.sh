@@ -209,6 +209,57 @@ grep -Fq "$tool_root" "$install_log" || fail 'cached wrong: expected job-local r
 
 echo 'ci-preflight test: ensure_cargo_tool selection verified'
 
+# Verify checksum-pinned prebuilt download succeeds with matching SHA-256 and
+# fails closed without invoking cargo install on checksum mismatch.
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && command -v curl >/dev/null 2>&1; then
+  prebuilt_stage="$fixture/prebuilt-stage"
+  mkdir -p "$prebuilt_stage/cargo-deny-0.22.0-x86_64-unknown-linux-musl"
+  write_cargo_deny "$prebuilt_stage/cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny" 0.22.0 prebuilt-fixture
+  prebuilt_tar="$fixture/cargo-deny-prebuilt.tar.gz"
+  tar -czf "$prebuilt_tar" -C "$prebuilt_stage" cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny
+  prebuilt_sha="$(sha256sum "$prebuilt_tar" | awk '{print $1}')"
+  prebuilt_root="$fixture/prebuilt-tool-root"
+  rm -f "$install_log"
+  (
+    PATH="$cargo_only_bin:/usr/bin:/bin"
+    export PATH
+    # shellcheck source=scripts/ci-ensure-cargo-tool.sh
+    source "$root/scripts/ci-ensure-cargo-tool.sh"
+    download_and_extract_prebuilt_cargo_tool \
+      cargo-deny cargo-deny 0.22.0 "$prebuilt_root" \
+      "file://${prebuilt_tar}" "$prebuilt_sha" \
+      cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny
+    "$prebuilt_root/bin/cargo-deny" --version
+  ) >"$fixture/prebuilt.out" 2>"$fixture/prebuilt.err" || {
+    cat "$fixture/prebuilt.out" "$fixture/prebuilt.err" >&2
+    fail 'prebuilt cargo-deny download with valid sha256 must succeed'
+  }
+  [ ! -f "$install_log" ] || fail 'prebuilt cargo-deny must not fall back to cargo install'
+  grep -Fq 'downloading prebuilt cargo-deny 0.22.0' "$fixture/prebuilt.out" \
+    || fail 'prebuilt cargo-deny must log prebuilt download'
+  grep -Fq 'cargo-deny 0.22.0' "$fixture/prebuilt.out" \
+    || fail 'prebuilt cargo-deny binary must run and report 0.22.0'
+
+  bad_root="$fixture/prebuilt-bad-root"
+  bad_rc=0
+  (
+    PATH="$cargo_only_bin:/usr/bin:/bin"
+    export PATH
+    # shellcheck source=scripts/ci-ensure-cargo-tool.sh
+    source "$root/scripts/ci-ensure-cargo-tool.sh"
+    download_and_extract_prebuilt_cargo_tool \
+      cargo-deny cargo-deny 0.22.0 "$bad_root" \
+      "file://${prebuilt_tar}" \
+      0000000000000000000000000000000000000000000000000000000000000000 \
+      cargo-deny-0.22.0-x86_64-unknown-linux-musl/cargo-deny
+  ) >"$fixture/prebuilt-bad.out" 2>"$fixture/prebuilt-bad.err" || bad_rc=$?
+  [ "$bad_rc" -eq 1 ] || fail "prebuilt checksum mismatch must fail closed with exit 1, got $bad_rc"
+  [ ! -f "$install_log" ] || fail 'prebuilt checksum mismatch must not fall back to cargo install'
+  grep -Fq 'checksum mismatch' "$fixture/prebuilt-bad.err" \
+    || fail 'prebuilt checksum mismatch must report checksum mismatch'
+  echo 'ci-preflight test: prebuilt cargo tool checksum verification verified'
+fi
+
 # Expose only the tools preflight needs to locate the checkout and load its helpers.
 no_setsid_bin="$fixture/no-setsid-bin"
 mkdir -p "$no_setsid_bin"
@@ -339,6 +390,7 @@ run_fixture_preflight() {
     # The hosted event's revisions are for the checkout, not this repository.
     PATH="$fixture/bin:$PATH" CI_PREFLIGHT_TEST_NODE_MAJOR="$major" CI_PREFLIGHT_TEST_NODE_LOG="$node_log" \
       CI_PREFLIGHT_TEST_TSC_LOG="$tsc_log" \
+      JMODGUARD_FRONTEND_STATE_SHARDS="${JMODGUARD_FRONTEND_STATE_SHARDS:-1}" \
       NODE_OPTIONS="--require=\"$fixture/node-noisy-preload.cjs\" --require=\"$CI_PREFLIGHT_TEST_NODE_PROBE\"" \
       JMODGUARD_DIFF_BASE="$fixture_base" JMODGUARD_DIFF_HEAD="$fixture_base" JMODGUARD_REQUIRE_DESCENDANT=0 \
       CI_PREFLIGHT_TEST_SPACED_FILE="$spaced_file" /bin/bash scripts/ci-preflight.sh "$@"
@@ -407,6 +459,14 @@ check_node_timeout_flag 26 --test-timeout=60000
 check_node_timeout_flag '24junk' ''
 check_node_timeout_flag '' ''
 echo 'ci-preflight test: Node timeout flag, session and heap gating verified'
+
+# Sharded frontend-state-test execution must invoke every shard with --test-shard=k/N.
+JMODGUARD_FRONTEND_STATE_SHARDS=3 run_fixture_preflight 26 'frontend sharded 3-way' --only frontend
+for shard_idx in 1 2 3; do
+  grep -Fxq "ci-preflight: node --test --test-timeout=60000 --test-shard=${shard_idx}/3 scripts/frontend-state-test.mjs" "$fixture/node-argv" \
+    || fail "frontend sharded: missing shard ${shard_idx}/3 invocation"
+done
+echo 'ci-preflight test: sharded frontend-state-test invocation verified'
 
 # Drive the real API and integration lanes with tool stubs in the fixture repo.
 # Keep the Cargo stub separate from the tool-installation cases above.
@@ -521,9 +581,20 @@ CI_PREFLIGHT_TEST_UPDATE_RC=73 run_fixture_cargo_preflight 0 --only supply-chain
 grep -Fxq 'cargo update --workspace --locked' "$cargo_log" \
   || fail 'supply-chain must run cargo update --workspace --locked'
 
+# Multi-crate Clippy groups coalesce into one default-feature cargo clippy pass
+# plus the separate --no-default-features pass for jmodguard-api.
+if ! run_fixture_cargo_preflight 0 --only api-clippy --only bot-clippy --only core-clippy; then
+  cat "$fixture/cargo-preflight.log" >&2
+  fail 'coalesced clippy preflight must pass with successful tools'
+fi
+grep -Fxq 'cargo clippy --locked -p jmodguard-api -p jmodguard-bot -p jmodguard --all-targets -- -D warnings' "$cargo_log" \
+  || fail 'clippy groups must coalesce default-feature packages into one cargo clippy invocation'
+grep -Fxq 'cargo clippy --locked -p jmodguard-api --no-default-features --all-targets -- -D warnings' "$cargo_log" \
+  || fail 'api-clippy must still run the --no-default-features clippy pass'
+
 preflight_rc=0
 run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
 [ "$preflight_rc" -eq 101 ] || fail "nextest exit 101 must reach the caller, got $preflight_rc"
-echo 'ci-preflight test: nextest argv, ignored-test fallback and failure propagation verified'
+echo 'ci-preflight test: nextest argv, coalesced clippy, ignored-test fallback and failure propagation verified'
 
 bash "$root/scripts/ci-preflight.sh" --audit-expiry-self-check
