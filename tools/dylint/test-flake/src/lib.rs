@@ -62,6 +62,9 @@ pub struct TestFlake {
 #[derive(Default)]
 pub struct UntypedWebJson {
     flagged_fns: HashSet<LocalDefId>,
+    generic_json_params: HashMap<LocalDefId, HashSet<u32>>,
+    status_error_builders: HashMap<LocalDefId, bool>,
+    into_response_adts: Option<HashSet<DefId>>,
 }
 
 impl<'tcx> LateLintPass<'tcx> for ScalarClip {
@@ -452,14 +455,18 @@ impl<'tcx> LateLintPass<'tcx> for UntypedWebJson {
         {
             return;
         }
-        let raw_output = cx
+        let sig = cx
             .tcx
             .fn_sig(local_def_id)
             .instantiate_identity()
-            .skip_binder()
-            .output();
-        let (is_async, ret_ty) = resolve_fn_return_ty(cx, local_def_id, raw_output);
-        if is_forbidden_return_ty(cx, is_async, ret_ty) {
+            .skip_binder();
+        let (is_async, ret_ty) = resolve_fn_return_ty(cx, local_def_id, sig.output());
+        let has_untyped_param = sig
+            .inputs()
+            .iter()
+            .any(|&input| is_untyped_json_payload(cx, input));
+        let is_public = cx.tcx.visibility(local_def_id).is_public();
+        if is_forbidden_return_ty(cx, is_async, is_public, has_untyped_param, ret_ty) {
             self.flagged_fns.insert(local_def_id);
             cx.emit_span_lint(
                 UNTYPED_WEB_JSON,
@@ -473,21 +480,259 @@ impl<'tcx> LateLintPass<'tcx> for UntypedWebJson {
         if cx.sess().opts.test || expr.span.in_external_macro(cx.tcx.sess.source_map()) {
             return;
         }
-        if !is_untyped_json_construction(cx, expr) {
-            return;
-        }
         let owner_def_id = expr.hir_id.owner.def_id;
         if self.flagged_fns.contains(&owner_def_id) {
             return;
         }
-        if is_allowed_error_json_expr(cx, expr) {
+
+        // 1. Direct untyped Json<...> construction, conversion, or ctor reference.
+        if is_untyped_json_construction(cx, expr) {
+            if !self.is_allowed_error_json_expr(cx, expr) {
+                self.emit_untyped(cx, expr.span);
+            }
             return;
         }
+
+        // 2. Converting an existing untyped Json<...> or (StatusCode, Json<...>) via into_response().
+        if let Some(receiver) = into_response_receiver(cx, expr) {
+            let recv_ty = cx.typeck_results().expr_ty_adjusted(receiver);
+            if contains_axum_json_value(cx, recv_ty)
+                && !self.is_allowed_into_response_receiver(cx, receiver)
+            {
+                self.emit_untyped(cx, expr.span);
+                return;
+            }
+        }
+
+        // 3. Calls to local helpers:
+        //    (a) generic helpers that instantiate Json<T> with an untyped JSON payload;
+        //    (b) dynamic-status error builders called with a non-4xx/5xx status.
+        if let Some((callee_did, generic_args, call_args)) = local_call_target(cx, expr) {
+            if self.generic_call_hides_untyped_json(cx, callee_did, generic_args)
+                && !self.is_allowed_error_json_expr(cx, expr)
+            {
+                self.emit_untyped(cx, expr.span);
+                return;
+            }
+            if self.is_local_status_error_builder(cx, callee_did) {
+                for arg in call_args {
+                    if is_http_status_code(cx, cx.typeck_results().expr_ty(arg))
+                        && !matches!(classify_status_code_expr(cx, arg), StatusClass::ErrorConst)
+                    {
+                        self.emit_untyped(cx, expr.span);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl UntypedWebJson {
+    fn emit_untyped(&self, cx: &LateContext<'_>, span: Span) {
         cx.emit_span_lint(
             UNTYPED_WEB_JSON,
-            expr.span.source_callsite(),
+            span.source_callsite(),
             FlakeDiagnostic(UNTYPED_WEB_JSON_MSG.to_owned()),
         );
+    }
+
+    fn into_response_adts(&mut self, cx: &LateContext<'_>) -> &HashSet<DefId> {
+        self.into_response_adts.get_or_insert_with(|| {
+            let mut adts = HashSet::new();
+            for item_id in cx.tcx.hir_free_items() {
+                let item = cx.tcx.hir_item(item_id);
+                if !matches!(item.kind, ItemKind::Impl(..)) {
+                    continue;
+                }
+                let impl_did = item.owner_id.def_id;
+                let Some(trait_did) = cx.tcx.impl_opt_trait_id(impl_did) else {
+                    continue;
+                };
+                if !is_into_response_trait(cx, trait_did) {
+                    continue;
+                }
+                let self_ty = normalize_ty(
+                    cx,
+                    cx.tcx
+                        .type_of(impl_did)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                );
+                if let ty::Adt(adt_def, _) = *self_ty.kind() {
+                    adts.insert(adt_def.did());
+                }
+            }
+            adts
+        })
+    }
+
+    fn generic_call_hides_untyped_json<'tcx>(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        callee_did: LocalDefId,
+        generic_args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        let untyped_arg_indices: Vec<u32> = generic_args
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, arg)| {
+                let ty = arg.as_type()?;
+                is_untyped_json_payload(cx, ty).then_some(idx as u32)
+            })
+            .collect();
+        if untyped_arg_indices.is_empty() {
+            return false;
+        }
+        let tainted_params = self
+            .generic_json_params
+            .entry(callee_did)
+            .or_insert_with(|| collect_json_param_indices(cx, callee_did));
+        untyped_arg_indices
+            .iter()
+            .any(|idx| tainted_params.contains(idx))
+    }
+
+    fn is_local_status_error_builder<'tcx>(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        callee_did: LocalDefId,
+    ) -> bool {
+        if let Some(&cached) = self.status_error_builders.get(&callee_did) {
+            return cached;
+        }
+        let result = compute_is_local_status_error_builder(cx, callee_did);
+        self.status_error_builders.insert(callee_did, result);
+        result
+    }
+
+    fn is_enclosing_error_builder<'tcx>(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+        status_expr: &'tcx Expr<'tcx>,
+    ) -> bool {
+        let owner_def_id = expr.hir_id.owner.def_id;
+        let owner_node = cx.tcx.hir_owner_node(expr.hir_id.owner);
+        match owner_node {
+            rustc_hir::OwnerNode::Item(item) if matches!(item.kind, ItemKind::Fn { .. }) => {
+                if cx.tcx.visibility(owner_def_id).is_public() {
+                    return false;
+                }
+                let sig = cx
+                    .tcx
+                    .fn_sig(owner_def_id)
+                    .instantiate_identity()
+                    .skip_binder();
+                let (is_async, ret_ty) = resolve_fn_return_ty(cx, owner_def_id, sig.output());
+                if is_async {
+                    return false;
+                }
+                if sig
+                    .inputs()
+                    .iter()
+                    .any(|&input| is_untyped_json_payload(cx, input))
+                {
+                    return false;
+                }
+                let ItemKind::Fn { body, .. } = item.kind else {
+                    return false;
+                };
+                if !is_fn_status_param_expr(cx, body, status_expr) {
+                    return false;
+                }
+                if is_status_json_value_tuple(cx, ret_ty) {
+                    return true;
+                }
+                let ty::Adt(adt_def, args) = *ret_ty.kind() else {
+                    return false;
+                };
+                let did = adt_def.did();
+                did.is_local()
+                    && self.into_response_adts(cx).contains(&did)
+                    && !adt_holds_status_or_untyped_json(cx, adt_def, args)
+            }
+            rustc_hir::OwnerNode::ImplItem(impl_item)
+                if matches!(impl_item.kind, rustc_hir::ImplItemKind::Fn(..)) =>
+            {
+                if cx.tcx.asyncness(owner_def_id).is_async()
+                    || impl_item.ident.name.as_str() != "into_response"
+                {
+                    return false;
+                }
+                let parent_impl = cx.tcx.local_parent(owner_def_id);
+                let Some(trait_did) = cx.tcx.impl_opt_trait_id(parent_impl) else {
+                    return false;
+                };
+                if !is_into_response_trait(cx, trait_did) {
+                    return false;
+                }
+                let self_ty = normalize_ty(
+                    cx,
+                    cx.tcx
+                        .type_of(parent_impl)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                );
+                let ty::Adt(adt_def, args) = *self_ty.kind() else {
+                    return false;
+                };
+                adt_def.did().is_local() && !adt_holds_status_or_untyped_json(cx, adt_def, args)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_allowed_error_json_expr<'tcx>(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> bool {
+        let Node::Expr(parent_tuple) = cx.tcx.parent_hir_node(expr.hir_id) else {
+            return false;
+        };
+        let ExprKind::Tup([status_expr, json_expr]) = parent_tuple.kind else {
+            return false;
+        };
+        if json_expr.hir_id != expr.hir_id {
+            return false;
+        }
+        if !is_http_status_code(cx, cx.typeck_results().expr_ty(status_expr)) {
+            return false;
+        }
+        match classify_status_code_expr(cx, status_expr) {
+            StatusClass::ErrorConst => true,
+            StatusClass::NonErrorConst => false,
+            StatusClass::Dynamic => self.is_enclosing_error_builder(cx, expr, status_expr),
+        }
+    }
+
+    fn is_allowed_into_response_receiver<'tcx>(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> bool {
+        // Avoid double-reporting when the receiver itself is an inline Json<...>
+        // construction that check_expr already evaluates directly.
+        if is_untyped_json_construction(cx, receiver) {
+            return true;
+        }
+        let ExprKind::Tup([status_expr, json_expr]) = receiver.kind else {
+            return false;
+        };
+        // Avoid double-reporting when the second element is an inline Json<...>
+        // construction already checked directly by check_expr.
+        if is_untyped_json_construction(cx, json_expr) {
+            return true;
+        }
+        if !is_http_status_code(cx, cx.typeck_results().expr_ty(status_expr)) {
+            return false;
+        }
+        match classify_status_code_expr(cx, status_expr) {
+            StatusClass::ErrorConst => true,
+            StatusClass::NonErrorConst => false,
+            StatusClass::Dynamic => self.is_enclosing_error_builder(cx, receiver, status_expr),
+        }
     }
 }
 
@@ -522,7 +767,8 @@ fn future_output_ty<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> Option<ty
 }
 
 fn peel_local_opaque<'tcx>(cx: &LateContext<'tcx>, mut ty: ty::Ty<'tcx>) -> ty::Ty<'tcx> {
-    for _ in 0..8 {
+    let mut visited = HashSet::new();
+    loop {
         ty = normalize_ty(cx, ty);
         let ty::Alias(_, alias_ty) = *ty.kind() else {
             break;
@@ -530,7 +776,7 @@ fn peel_local_opaque<'tcx>(cx: &LateContext<'tcx>, mut ty: ty::Ty<'tcx>) -> ty::
         let Some(def_id) = alias_ty.kind.try_to_opaque() else {
             break;
         };
-        if !def_id.is_local() {
+        if !def_id.is_local() || !visited.insert(def_id) {
             break;
         }
         let hidden = cx
@@ -558,22 +804,56 @@ fn resolve_fn_return_ty<'tcx>(
     (is_async, peel_local_opaque(cx, raw_output))
 }
 
-fn is_untyped_json_payload<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>, depth: usize) -> bool {
-    if depth > 8 {
+fn is_standard_container_adt(cx: &LateContext<'_>, did: DefId) -> bool {
+    if cx.tcx.is_diagnostic_item(sym::Option, did)
+        || cx.tcx.is_diagnostic_item(sym::Vec, did)
+        || cx.tcx.is_diagnostic_item(sym::HashMap, did)
+        || cx.tcx.is_diagnostic_item(sym::BTreeMap, did)
+        || cx.tcx.is_diagnostic_item(sym::Cow, did)
+    {
+        return true;
+    }
+    matches!(
+        cx.tcx.crate_name(did.krate).as_str(),
+        "std" | "alloc" | "core" | "hashbrown" | "indexmap"
+    ) && matches!(
+        cx.tcx.item_name(did).as_str(),
+        "HashMap" | "BTreeMap" | "IndexMap" | "VecDeque" | "LinkedList" | "Cow"
+    )
+}
+
+fn is_untyped_json_payload<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    let mut visited = HashSet::new();
+    is_untyped_json_payload_inner(cx, ty, &mut visited)
+}
+
+fn is_untyped_json_payload_inner<'tcx>(
+    cx: &LateContext<'tcx>,
+    ty: ty::Ty<'tcx>,
+    visited: &mut HashSet<ty::Ty<'tcx>>,
+) -> bool {
+    let ty = normalize_ty(cx, ty).peel_refs();
+    if !visited.insert(ty) {
         return false;
     }
-    let ty = normalize_ty(cx, ty).peel_refs();
     if let Some(boxed) = ty.boxed_ty() {
-        return is_untyped_json_payload(cx, boxed, depth + 1);
+        return is_untyped_json_payload_inner(cx, boxed, visited);
     }
     match *ty.kind() {
-        ty::Slice(elem) | ty::Array(elem, _) => is_untyped_json_payload(cx, elem, depth + 1),
+        ty::Slice(elem) | ty::Array(elem, _) => is_untyped_json_payload_inner(cx, elem, visited),
         ty::Tuple(elems) => elems
             .iter()
-            .any(|elem| is_untyped_json_payload(cx, elem, depth + 1)),
+            .any(|elem| is_untyped_json_payload_inner(cx, elem, visited)),
         ty::Adt(adt_def, args) => {
             let did = adt_def.did();
             if did.is_local() {
+                if adt_def.is_struct() {
+                    let fields = &adt_def.non_enum_variant().fields;
+                    if fields.len() == 1 {
+                        let field_ty = fields.raw[0].ty(cx.tcx, args).skip_normalization();
+                        return is_untyped_json_payload_inner(cx, field_ty, visited);
+                    }
+                }
                 return false;
             }
             if cx.tcx.crate_name(did.krate).as_str() == "serde_json"
@@ -581,13 +861,10 @@ fn is_untyped_json_payload<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>, depth
             {
                 return true;
             }
-            if cx.tcx.is_diagnostic_item(sym::Option, did)
-                || cx.tcx.is_diagnostic_item(sym::Vec, did)
-            {
+            if is_standard_container_adt(cx, did) {
                 return args
                     .types()
-                    .next()
-                    .is_some_and(|inner| is_untyped_json_payload(cx, inner, depth + 1));
+                    .any(|inner| is_untyped_json_payload_inner(cx, inner, visited));
             }
             false
         }
@@ -601,6 +878,12 @@ fn is_axum_json_adt(cx: &LateContext<'_>, did: DefId) -> bool {
         && cx.tcx.item_name(did).as_str() == "Json"
 }
 
+fn is_into_response_trait(cx: &LateContext<'_>, did: DefId) -> bool {
+    !did.is_local()
+        && matches!(cx.tcx.crate_name(did.krate).as_str(), "axum" | "axum_core")
+        && cx.tcx.item_name(did).as_str() == "IntoResponse"
+}
+
 fn is_axum_json_value<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
     let ty = normalize_ty(cx, ty).peel_refs();
     let ty::Adt(adt_def, args) = *ty.kind() else {
@@ -610,7 +893,7 @@ fn is_axum_json_value<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
         && args
             .types()
             .next()
-            .is_some_and(|inner| is_untyped_json_payload(cx, inner, 0))
+            .is_some_and(|inner| is_untyped_json_payload(cx, inner))
 }
 
 fn is_http_status_code<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
@@ -624,13 +907,19 @@ fn is_http_status_code<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
         && cx.tcx.item_name(did).as_str() == "StatusCode"
 }
 
-fn result_ok_ty<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+fn result_ok_err_tys<'tcx>(
+    cx: &LateContext<'tcx>,
+    ty: ty::Ty<'tcx>,
+) -> Option<(ty::Ty<'tcx>, ty::Ty<'tcx>)> {
     let ty = normalize_ty(cx, ty);
     let ty::Adt(adt_def, args) = *ty.kind() else {
         return None;
     };
     if cx.tcx.is_diagnostic_item(sym::Result, adt_def.did()) {
-        return args.types().next().map(|ok| peel_local_opaque(cx, ok));
+        let mut types = args.types();
+        let ok = peel_local_opaque(cx, types.next()?);
+        let err = peel_local_opaque(cx, types.next()?);
+        return Some((ok, err));
     }
     None
 }
@@ -643,28 +932,39 @@ fn is_status_json_value_tuple<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) ->
     elems.len() == 2 && is_http_status_code(cx, elems[0]) && is_axum_json_value(cx, elems[1])
 }
 
-fn contains_axum_json_value<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>, depth: usize) -> bool {
-    if depth > 8 {
+fn contains_axum_json_value<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    let mut visited = HashSet::new();
+    contains_axum_json_value_inner(cx, ty, &mut visited)
+}
+
+fn contains_axum_json_value_inner<'tcx>(
+    cx: &LateContext<'tcx>,
+    ty: ty::Ty<'tcx>,
+    visited: &mut HashSet<ty::Ty<'tcx>>,
+) -> bool {
+    let ty = peel_local_opaque(cx, ty);
+    if !visited.insert(ty) {
         return false;
     }
-    let ty = peel_local_opaque(cx, ty);
     if is_axum_json_value(cx, ty) {
         return true;
     }
     if let Some(boxed) = ty.boxed_ty() {
-        return contains_axum_json_value(cx, boxed, depth + 1);
+        return contains_axum_json_value_inner(cx, boxed, visited);
     }
     match *ty.kind() {
         ty::Tuple(elems) => elems
             .iter()
-            .any(|elem| contains_axum_json_value(cx, elem, depth + 1)),
+            .any(|elem| contains_axum_json_value_inner(cx, elem, visited)),
         ty::Adt(adt_def, args) => {
             if cx.tcx.is_diagnostic_item(sym::Option, adt_def.did()) {
                 args.types()
                     .next()
-                    .is_some_and(|inner| contains_axum_json_value(cx, inner, depth + 1))
-            } else if let Some(ok_ty) = result_ok_ty(cx, ty) {
-                contains_axum_json_value(cx, ok_ty, depth + 1)
+                    .is_some_and(|inner| contains_axum_json_value_inner(cx, inner, visited))
+            } else if let Some((ok_ty, err_ty)) = result_ok_err_tys(cx, ty) {
+                contains_axum_json_value_inner(cx, ok_ty, visited)
+                    || (contains_axum_json_value_inner(cx, err_ty, visited)
+                        && !is_status_json_value_tuple(cx, err_ty))
             } else {
                 false
             }
@@ -676,20 +976,26 @@ fn contains_axum_json_value<'tcx>(cx: &LateContext<'tcx>, ty: ty::Ty<'tcx>, dept
 fn is_forbidden_return_ty<'tcx>(
     cx: &LateContext<'tcx>,
     is_async: bool,
+    is_public: bool,
+    has_untyped_param: bool,
     ret_ty: ty::Ty<'tcx>,
 ) -> bool {
-    if let Some(ok_ty) = result_ok_ty(cx, ret_ty) {
-        return contains_axum_json_value(cx, ok_ty, 0);
+    if let Some((ok_ty, err_ty)) = result_ok_err_tys(cx, ret_ty) {
+        if contains_axum_json_value(cx, ok_ty) {
+            return true;
+        }
+        return contains_axum_json_value(cx, err_ty) && !is_status_json_value_tuple(cx, err_ty);
     }
     if is_axum_json_value(cx, ret_ty) {
         return true;
     }
-    if !contains_axum_json_value(cx, ret_ty, 0) {
+    if !contains_axum_json_value(cx, ret_ty) {
         return false;
     }
-    // Synchronous error-tuple builders `fn error(...) -> (StatusCode, Json<Value>)`
-    // are permitted at the signature level; their body expressions are still checked.
-    is_async || !is_status_json_value_tuple(cx, ret_ty)
+    // Only private synchronous error-tuple helpers that take no untyped JSON
+    // payload parameter (`fn error(status: StatusCode, msg: &str) -> (StatusCode, Json<Value>)`)
+    // are permitted at the signature level; their body and call sites are still checked.
+    is_async || is_public || has_untyped_param || !is_status_json_value_tuple(cx, ret_ty)
 }
 
 fn is_json_ctor_or_from(cx: &LateContext<'_>, def_id: DefId) -> bool {
@@ -715,26 +1021,7 @@ fn is_untyped_json_construction<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'
     let expr_ty = cx.typeck_results().expr_ty(expr);
     match expr.kind {
         ExprKind::Struct(..) => is_axum_json_value(cx, expr_ty),
-        ExprKind::Call(callee, _) => {
-            is_axum_json_value(cx, expr_ty)
-                && function(cx, callee).is_some_and(|id| is_json_ctor_or_from(cx, id))
-        }
-        ExprKind::MethodCall(..) => {
-            if !is_axum_json_value(cx, expr_ty) {
-                return false;
-            }
-            let Some(def_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id) else {
-                return false;
-            };
-            if def_id.is_local() {
-                return false;
-            }
-            let path = ty::print::with_no_trimmed_paths!(cx.tcx.def_path_str(def_id));
-            matches!(
-                path.as_str(),
-                "core::convert::Into::into" | "std::convert::Into::into"
-            )
-        }
+        ExprKind::Call(..) | ExprKind::MethodCall(..) => is_axum_json_value(cx, expr_ty),
         ExprKind::Path(_) => {
             if let Node::Expr(Expr {
                 kind: ExprKind::Call(callee, _),
@@ -762,25 +1049,268 @@ fn is_untyped_json_construction<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'
     }
 }
 
+fn into_response_receiver<'tcx>(
+    cx: &LateContext<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    match expr.kind {
+        ExprKind::MethodCall(segment, receiver, [], _)
+            if segment.ident.name.as_str() == "into_response" =>
+        {
+            let def_id = cx.typeck_results().type_dependent_def_id(expr.hir_id)?;
+            let trait_did = cx.tcx.opt_parent(def_id)?;
+            is_into_response_trait(cx, trait_did).then_some(receiver)
+        }
+        ExprKind::Call(callee, [arg]) => {
+            let def_id = function(cx, callee)?;
+            if cx.tcx.item_name(def_id).as_str() != "into_response" {
+                return None;
+            }
+            let trait_did = cx.tcx.opt_parent(def_id)?;
+            is_into_response_trait(cx, trait_did).then_some(arg)
+        }
+        _ => None,
+    }
+}
+
+fn local_call_target<'tcx>(
+    cx: &LateContext<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<(LocalDefId, ty::GenericArgsRef<'tcx>, &'tcx [Expr<'tcx>])> {
+    match expr.kind {
+        ExprKind::Call(callee, args) => {
+            let ty::FnDef(def_id, generic_args) = *cx.typeck_results().expr_ty(callee).kind()
+            else {
+                return None;
+            };
+            let local_did = def_id.as_local()?;
+            matches!(
+                cx.tcx.def_kind(def_id),
+                rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+            )
+            .then_some((local_did, generic_args.skip_binder(), args))
+        }
+        ExprKind::MethodCall(_, _, args, _) => {
+            let def_id = cx.typeck_results().type_dependent_def_id(expr.hir_id)?;
+            let local_did = def_id.as_local()?;
+            let generic_args = cx.typeck_results().node_args(expr.hir_id);
+            matches!(
+                cx.tcx.def_kind(def_id),
+                rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+            )
+            .then_some((local_did, generic_args, args))
+        }
+        _ => None,
+    }
+}
+
+fn collect_json_param_indices<'tcx>(
+    cx: &LateContext<'tcx>,
+    callee_did: LocalDefId,
+) -> HashSet<u32> {
+    let mut params = HashSet::new();
+    let typeck = cx.tcx.typeck(callee_did);
+    for (_, &node_ty) in typeck.node_types().items_in_stable_order() {
+        let node_ty = node_ty.peel_refs();
+        if let ty::Adt(adt_def, args) = *node_ty.kind()
+            && is_axum_json_adt(cx, adt_def.did())
+            && let Some(inner) = args.types().next()
+        {
+            for arg in inner.walk() {
+                if let Some(t) = arg.as_type()
+                    && let ty::Param(param) = *t.kind()
+                {
+                    params.insert(param.index);
+                }
+            }
+        }
+    }
+    params
+}
+
+fn compute_is_local_status_error_builder<'tcx>(
+    cx: &LateContext<'tcx>,
+    callee_did: LocalDefId,
+) -> bool {
+    let sig = cx
+        .tcx
+        .fn_sig(callee_did)
+        .instantiate_identity()
+        .skip_binder();
+    if !sig
+        .inputs()
+        .iter()
+        .any(|&input| is_http_status_code(cx, input))
+    {
+        return false;
+    }
+    let (_, ret_ty) = resolve_fn_return_ty(cx, callee_did, sig.output());
+    if is_status_json_value_tuple(cx, ret_ty) {
+        return true;
+    }
+    cx.tcx
+        .typeck(callee_did)
+        .node_types()
+        .items_in_stable_order()
+        .into_iter()
+        .any(|(_, &node_ty)| is_axum_json_value(cx, node_ty))
+}
+
+fn adt_holds_status_or_untyped_json<'tcx>(
+    cx: &LateContext<'tcx>,
+    adt_def: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+) -> bool {
+    adt_def.all_fields().any(|field| {
+        let field_ty = field.ty(cx.tcx, args).skip_normalization();
+        is_http_status_code(cx, field_ty)
+            || is_untyped_json_payload(cx, field_ty)
+            || contains_axum_json_value(cx, field_ty)
+    })
+}
+
+fn is_fn_status_param_expr(
+    cx: &LateContext<'_>,
+    body_id: rustc_hir::BodyId,
+    status_expr: &Expr<'_>,
+) -> bool {
+    let ExprKind::Path(qpath) = status_expr.kind else {
+        return false;
+    };
+    let Res::Local(local_hir_id) = cx.qpath_res(&qpath, status_expr.hir_id) else {
+        return false;
+    };
+    let body = cx.tcx.hir_body(body_id);
+    body.params.iter().any(|param| {
+        matches!(
+            param.pat.kind,
+            PatKind::Binding(rustc_hir::BindingMode::NONE, hir_id, _, None)
+                if hir_id == local_hir_id
+        )
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusClass {
     ErrorConst,
     NonErrorConst,
     Dynamic,
 }
 
-fn classify_status_code_expr<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> StatusClass {
-    let ExprKind::Path(qpath) = expr.kind else {
+fn combine_status_classes(mut iter: impl Iterator<Item = StatusClass>) -> StatusClass {
+    let Some(first) = iter.next() else {
         return StatusClass::Dynamic;
     };
-    let res = cx.qpath_res(&qpath, expr.hir_id);
-    let Res::Def(_, def_id) = res else {
-        return StatusClass::Dynamic;
-    };
-    if def_id.is_local() || cx.tcx.crate_name(def_id.krate).as_str() != "http" {
+    if first == StatusClass::Dynamic {
         return StatusClass::Dynamic;
     }
-    let const_name = cx.tcx.item_name(def_id);
-    match const_name.as_str() {
+    for next in iter {
+        if next != first {
+            return StatusClass::Dynamic;
+        }
+    }
+    first
+}
+
+fn classify_status_code_expr<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> StatusClass {
+    let mut visited = HashSet::new();
+    classify_status_code_expr_inner(cx, expr, None, &mut visited)
+}
+
+fn classify_status_code_expr_inner<'tcx>(
+    cx: &LateContext<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+    tuple_index: Option<usize>,
+    visited: &mut HashSet<rustc_hir::HirId>,
+) -> StatusClass {
+    if !visited.insert(expr.hir_id) {
+        return StatusClass::Dynamic;
+    }
+    match expr.kind {
+        ExprKind::Block(block, _) => block.expr.map_or(StatusClass::Dynamic, |tail| {
+            classify_status_code_expr_inner(cx, tail, tuple_index, visited)
+        }),
+        ExprKind::DropTemps(inner) => {
+            classify_status_code_expr_inner(cx, inner, tuple_index, visited)
+        }
+        ExprKind::Tup(elems) => {
+            let Some(idx) = tuple_index else {
+                return StatusClass::Dynamic;
+            };
+            elems.get(idx).map_or(StatusClass::Dynamic, |elem| {
+                classify_status_code_expr_inner(cx, elem, None, visited)
+            })
+        }
+        ExprKind::If(_, then_expr, Some(else_expr)) => combine_status_classes(
+            [
+                classify_status_code_expr_inner(cx, then_expr, tuple_index, visited),
+                classify_status_code_expr_inner(cx, else_expr, tuple_index, visited),
+            ]
+            .into_iter(),
+        ),
+        ExprKind::Match(_, arms, _) => combine_status_classes(
+            arms.iter()
+                .map(|arm| classify_status_code_expr_inner(cx, arm.body, tuple_index, visited)),
+        ),
+        ExprKind::Path(qpath) if tuple_index.is_none() => match cx.qpath_res(&qpath, expr.hir_id) {
+            Res::Def(rustc_hir::def::DefKind::Const { .. }, def_id) if def_id.is_local() => {
+                let local_did = def_id.expect_local();
+                let body = cx.tcx.hir_body_owned_by(local_did);
+                classify_status_code_expr_inner(cx, body.value, None, visited)
+            }
+            Res::Def(_, def_id)
+                if !def_id.is_local() && cx.tcx.crate_name(def_id.krate).as_str() == "http" =>
+            {
+                classify_http_status_const(cx.tcx.item_name(def_id).as_str())
+            }
+            Res::Local(binding_hir_id) => {
+                classify_local_status_binding(cx, binding_hir_id, visited)
+            }
+            _ => StatusClass::Dynamic,
+        },
+        _ => StatusClass::Dynamic,
+    }
+}
+
+fn classify_local_status_binding<'tcx>(
+    cx: &LateContext<'tcx>,
+    binding_hir_id: rustc_hir::HirId,
+    visited: &mut HashSet<rustc_hir::HirId>,
+) -> StatusClass {
+    let Node::Pat(pat) = cx.tcx.hir_node(binding_hir_id) else {
+        return StatusClass::Dynamic;
+    };
+    // Mutable bindings can be reassigned after initialization.
+    let PatKind::Binding(rustc_hir::BindingMode::NONE, _, _, None) = pat.kind else {
+        return StatusClass::Dynamic;
+    };
+    match cx.tcx.parent_hir_node(binding_hir_id) {
+        Node::LetStmt(local) => local.init.map_or(StatusClass::Dynamic, |init| {
+            classify_status_code_expr_inner(cx, init, None, visited)
+        }),
+        Node::Pat(parent_pat) => {
+            let PatKind::Tuple(subpats, ddpos) = parent_pat.kind else {
+                return StatusClass::Dynamic;
+            };
+            if ddpos.as_opt_usize().is_some() {
+                return StatusClass::Dynamic;
+            }
+            let Some(idx) = subpats.iter().position(|sub| sub.hir_id == binding_hir_id) else {
+                return StatusClass::Dynamic;
+            };
+            let Node::LetStmt(local) = cx.tcx.parent_hir_node(parent_pat.hir_id) else {
+                return StatusClass::Dynamic;
+            };
+            local.init.map_or(StatusClass::Dynamic, |init| {
+                classify_status_code_expr_inner(cx, init, Some(idx), visited)
+            })
+        }
+        _ => StatusClass::Dynamic,
+    }
+}
+
+fn classify_http_status_const(const_name: &str) -> StatusClass {
+    match const_name {
         "BAD_REQUEST"
         | "UNAUTHORIZED"
         | "PAYMENT_REQUIRED"
@@ -822,143 +1352,5 @@ fn classify_status_code_expr<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx
         | "NOT_EXTENDED"
         | "NETWORK_AUTHENTICATION_REQUIRED" => StatusClass::ErrorConst,
         _ => StatusClass::NonErrorConst,
-    }
-}
-
-fn is_direct_result_err_arg<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
-    let Node::Expr(parent) = cx.tcx.parent_hir_node(expr.hir_id) else {
-        return false;
-    };
-    let ExprKind::Call(callee, [arg]) = parent.kind else {
-        return false;
-    };
-    if arg.hir_id != expr.hir_id {
-        return false;
-    }
-    let Some(callee_did) = function(cx, callee) else {
-        return false;
-    };
-    let variant_did = match cx.tcx.def_kind(callee_did) {
-        rustc_hir::def::DefKind::Ctor(..) => match cx.tcx.opt_parent(callee_did) {
-            Some(parent) => parent,
-            None => return false,
-        },
-        _ => callee_did,
-    };
-    let Some(enum_did) = cx.tcx.opt_parent(variant_did) else {
-        return false;
-    };
-    cx.tcx.is_diagnostic_item(sym::Result, enum_did)
-        && cx.tcx.item_name(variant_did).as_str() == "Err"
-}
-
-fn is_error_type_name(name: &str) -> bool {
-    name.ends_with("Error") || name.ends_with("ErrorResponse")
-}
-
-fn is_enclosing_error_builder<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
-    let owner_def_id = expr.hir_id.owner.def_id;
-    let owner_node = cx.tcx.hir_owner_node(expr.hir_id.owner);
-    match owner_node {
-        rustc_hir::OwnerNode::Item(item) if matches!(item.kind, ItemKind::Fn { .. }) => {
-            let raw_output = cx
-                .tcx
-                .fn_sig(owner_def_id)
-                .instantiate_identity()
-                .skip_binder()
-                .output();
-            let (is_async, ret_ty) = resolve_fn_return_ty(cx, owner_def_id, raw_output);
-            if is_async {
-                return false;
-            }
-            if is_status_json_value_tuple(cx, ret_ty) {
-                return true;
-            }
-            let ty::Adt(adt_def, _) = *ret_ty.kind() else {
-                return false;
-            };
-            is_error_type_name(cx.tcx.item_name(adt_def.did()).as_str())
-        }
-        rustc_hir::OwnerNode::ImplItem(impl_item)
-            if matches!(impl_item.kind, rustc_hir::ImplItemKind::Fn(..)) =>
-        {
-            if cx.tcx.asyncness(owner_def_id).is_async() {
-                return false;
-            }
-            let parent_impl = cx.tcx.local_parent(owner_def_id);
-            let self_ty = normalize_ty(
-                cx,
-                cx.tcx
-                    .type_of(parent_impl)
-                    .instantiate_identity()
-                    .skip_normalization(),
-            );
-            let ty::Adt(adt_def, _) = *self_ty.kind() else {
-                return false;
-            };
-            is_error_type_name(cx.tcx.item_name(adt_def.did()).as_str())
-        }
-        _ => false,
-    }
-}
-
-fn is_inside_err_mapping_closure<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
-    for (_, node) in cx.tcx.hir_parent_iter(expr.hir_id) {
-        let Node::Expr(closure) = node else {
-            continue;
-        };
-        if !matches!(closure.kind, ExprKind::Closure(..)) {
-            continue;
-        }
-        let Node::Expr(parent) = cx.tcx.parent_hir_node(closure.hir_id) else {
-            return false;
-        };
-        let ExprKind::MethodCall(_, receiver, [arg], _) = parent.kind else {
-            return false;
-        };
-        if arg.hir_id != closure.hir_id {
-            return false;
-        }
-        let Some(def_id) = cx.typeck_results().type_dependent_def_id(parent.hir_id) else {
-            return false;
-        };
-        if def_id.is_local() || cx.tcx.crate_name(def_id.krate).as_str() != "core" {
-            return false;
-        }
-        let receiver_ty =
-            normalize_ty(cx, cx.typeck_results().expr_ty_adjusted(receiver)).peel_refs();
-        let ty::Adt(adt_def, _) = *receiver_ty.kind() else {
-            return false;
-        };
-        return match cx.tcx.item_name(def_id).as_str() {
-            "map_err" => cx.tcx.is_diagnostic_item(sym::Result, adt_def.did()),
-            "ok_or_else" => cx.tcx.is_diagnostic_item(sym::Option, adt_def.did()),
-            _ => false,
-        };
-    }
-    false
-}
-
-fn is_allowed_error_json_expr<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
-    let Node::Expr(parent_tuple) = cx.tcx.parent_hir_node(expr.hir_id) else {
-        return false;
-    };
-    let ExprKind::Tup([status_expr, json_expr]) = parent_tuple.kind else {
-        return false;
-    };
-    if json_expr.hir_id != expr.hir_id {
-        return false;
-    }
-    if !is_http_status_code(cx, cx.typeck_results().expr_ty(status_expr)) {
-        return false;
-    }
-    match classify_status_code_expr(cx, status_expr) {
-        StatusClass::ErrorConst => true,
-        StatusClass::NonErrorConst => false,
-        StatusClass::Dynamic => {
-            is_direct_result_err_arg(cx, parent_tuple)
-                || is_inside_err_mapping_closure(cx, expr)
-                || is_enclosing_error_builder(cx, expr)
-        }
     }
 }
