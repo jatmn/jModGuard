@@ -652,35 +652,46 @@ impl UntypedWebJson {
                     && self.into_response_adts(cx).contains(&did)
                     && !adt_holds_status_or_untyped_json(cx, adt_def, args)
             }
-            rustc_hir::OwnerNode::ImplItem(impl_item)
-                if matches!(impl_item.kind, rustc_hir::ImplItemKind::Fn(..)) =>
-            {
-                if cx.tcx.asyncness(owner_def_id).is_async()
-                    || impl_item.ident.name.as_str() != "into_response"
-                {
-                    return false;
-                }
-                let parent_impl = cx.tcx.local_parent(owner_def_id);
-                let Some(trait_did) = cx.tcx.impl_opt_trait_id(parent_impl) else {
-                    return false;
-                };
-                if !is_into_response_trait(cx, trait_did) {
-                    return false;
-                }
-                let self_ty = normalize_ty(
-                    cx,
-                    cx.tcx
-                        .type_of(parent_impl)
-                        .instantiate_identity()
-                        .skip_normalization(),
-                );
-                let ty::Adt(adt_def, args) = *self_ty.kind() else {
-                    return false;
-                };
-                adt_def.did().is_local() && !adt_holds_status_or_untyped_json(cx, adt_def, args)
-            }
             _ => false,
         }
+    }
+
+    fn is_enclosing_into_response_error_impl<'tcx>(
+        &self,
+        cx: &LateContext<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> bool {
+        let owner_def_id = expr.hir_id.owner.def_id;
+        let rustc_hir::OwnerNode::ImplItem(impl_item) = cx.tcx.hir_owner_node(expr.hir_id.owner)
+        else {
+            return false;
+        };
+        if !matches!(impl_item.kind, rustc_hir::ImplItemKind::Fn(..))
+            || cx.tcx.asyncness(owner_def_id).is_async()
+            || impl_item.ident.name.as_str() != "into_response"
+        {
+            return false;
+        }
+        let parent_impl = cx.tcx.local_parent(owner_def_id);
+        let Some(trait_did) = cx.tcx.impl_opt_trait_id(parent_impl) else {
+            return false;
+        };
+        if !is_into_response_trait(cx, trait_did) {
+            return false;
+        }
+        let self_ty = normalize_ty(
+            cx,
+            cx.tcx
+                .type_of(parent_impl)
+                .instantiate_identity()
+                .skip_normalization(),
+        );
+        let ty::Adt(adt_def, args) = *self_ty.kind() else {
+            return false;
+        };
+        adt_def.did().is_local()
+            && adt_def.all_fields().next().is_some()
+            && !adt_holds_status_or_untyped_json(cx, adt_def, args)
     }
 
     fn is_allowed_error_json_expr<'tcx>(
@@ -703,6 +714,7 @@ impl UntypedWebJson {
         match classify_status_code_expr(cx, status_expr) {
             StatusClass::ErrorConst => true,
             StatusClass::NonErrorConst => false,
+            StatusClass::MixedConst => self.is_enclosing_into_response_error_impl(cx, expr),
             StatusClass::Dynamic => self.is_enclosing_error_builder(cx, expr, status_expr),
         }
     }
@@ -715,6 +727,13 @@ impl UntypedWebJson {
         // Avoid double-reporting when the receiver itself is an inline Json<...>
         // construction that check_expr already evaluates directly.
         if is_untyped_json_construction(cx, receiver) {
+            return true;
+        }
+        // A call to a local status error builder (`error_helper(StatusCode::NOT_FOUND, ...).into_response()`)
+        // is already vetted at the call expression itself.
+        if let Some((callee_did, _, _)) = local_call_target(cx, receiver)
+            && self.is_local_status_error_builder(cx, callee_did)
+        {
             return true;
         }
         let ExprKind::Tup([status_expr, json_expr]) = receiver.kind else {
@@ -731,6 +750,7 @@ impl UntypedWebJson {
         match classify_status_code_expr(cx, status_expr) {
             StatusClass::ErrorConst => true,
             StatusClass::NonErrorConst => false,
+            StatusClass::MixedConst => self.is_enclosing_into_response_error_impl(cx, receiver),
             StatusClass::Dynamic => self.is_enclosing_error_builder(cx, receiver, status_expr),
         }
     }
@@ -1194,6 +1214,7 @@ fn is_fn_status_param_expr(
 enum StatusClass {
     ErrorConst,
     NonErrorConst,
+    MixedConst,
     Dynamic,
 }
 
@@ -1204,12 +1225,25 @@ fn combine_status_classes(mut iter: impl Iterator<Item = StatusClass>) -> Status
     if first == StatusClass::Dynamic {
         return StatusClass::Dynamic;
     }
+    let mut saw_error = matches!(first, StatusClass::ErrorConst | StatusClass::MixedConst);
+    let mut saw_non_error = matches!(first, StatusClass::NonErrorConst | StatusClass::MixedConst);
     for next in iter {
-        if next != first {
-            return StatusClass::Dynamic;
+        match next {
+            StatusClass::Dynamic => return StatusClass::Dynamic,
+            StatusClass::ErrorConst => saw_error = true,
+            StatusClass::NonErrorConst => saw_non_error = true,
+            StatusClass::MixedConst => {
+                saw_error = true;
+                saw_non_error = true;
+            }
         }
     }
-    first
+    match (saw_error, saw_non_error) {
+        (true, false) => StatusClass::ErrorConst,
+        (false, true) => StatusClass::NonErrorConst,
+        (true, true) => StatusClass::MixedConst,
+        (false, false) => StatusClass::Dynamic,
+    }
 }
 
 fn classify_status_code_expr<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> StatusClass {

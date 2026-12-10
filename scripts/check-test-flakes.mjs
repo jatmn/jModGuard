@@ -496,9 +496,9 @@ async function main() {
         const untypedWebJsonMessage =
             "do not return untyped axum::Json<serde_json::Value>; return a typed Serialize response struct instead";
         const untypedWebJsonExpected = [
-            42, 48, 75, 79, 83, 87, 91, 95, 99, 103, 108, 112, 116, 123, 127, 131, 135, 139, 143,
-            150, 154, 159, 166, 170, 174, 178, 183, 187, 192, 196, 200, 204, 205, 210, 216, 220,
-            224, 230, 237, 239, 246, 250,
+            41, 53, 59, 86, 90, 94, 98, 102, 106, 110, 114, 119, 123, 127, 134, 138, 142, 146, 150,
+            154, 161, 165, 170, 177, 181, 185, 189, 194, 198, 203, 207, 211, 215, 216, 221, 227,
+            231, 235, 241, 248, 250, 254, 261, 265,
         ]
             .map((line) => `tests/untyped_web_json.rs:${line}:${untypedWebJsonMessage}`)
             .sort();

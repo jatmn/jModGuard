@@ -19,15 +19,26 @@ struct LocalNewtype<T>(T);
 #[derive(Serialize)]
 struct RawWrapper(serde_json::Value);
 
-struct ApiError;
+struct ApiError(String);
 struct BackupErrorResponse(Box<Response>);
 struct FakeError;
 struct StatusHolderError(StatusCode);
+struct Greeting;
+
+fn status_for_request() -> StatusCode {
+    StatusCode::OK
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::CONFLICT;
         (status, axum::Json(json!({ "error": "conflict" }))).into_response()
+    }
+}
+
+impl IntoResponse for Greeting {
+    fn into_response(self) -> Response {
+        (status_for_request(), axum::Json(json!({ "ok": true }))).into_response()
     }
 }
 
@@ -239,6 +250,10 @@ async fn call_error_helper_with_ok(
     Err(error_helper(dynamic_status, "unproven status"))
 }
 
+async fn call_error_helper_ok_into_response() -> Response {
+    error_helper(StatusCode::OK, "not an error").into_response()
+}
+
 async fn map_ok_closure_dynamic_status(
     input: Result<(), ()>,
     status: StatusCode,
@@ -298,6 +313,7 @@ fn backup_json_error(status: StatusCode, msg: &str) -> BackupErrorResponse {
 }
 
 async fn response_with_4xx_error() -> Response {
+    let _ = error_helper(StatusCode::NOT_FOUND, "missing").into_response();
     (
         StatusCode::CONFLICT,
         axum::Json(json!({ "error": "conflict" })),
