@@ -1,3 +1,6 @@
+use super::access_roles::{
+    AccessRoleWire, AccessRolesBody, AccessRolesRead, AccessRolesResponse, AccessRolesSaveResponse,
+};
 use super::api::{BanBody, BanReasonBody, BansQuery, EventsQuery};
 use super::backups::{
     ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
@@ -8,27 +11,39 @@ use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
 use super::members::{HistoryQuery, MemberNamesBody, MembersQuery, SyncActionBody};
+use super::preview::PreviewProfile;
+use super::server_admins::{
+    AdminRequestSummaryWire, AdminReview, EnrollmentCandidateWire, EnrollmentSubmission,
+    EnrollmentsResponse, GrantBody, GrantRevision, ManagedGuildRole, ManagedServerWire,
+    RemoveEnrollmentBody, RequestRevision, RevokeGuildBody, ServerAdminsListResponse, SetLimitBody,
+};
 use super::updates::{
     AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
     UpdatesSnapshot,
 };
-use super::{ApiError, resources, save, usage};
+use super::{
+    ApiError, MeEnrollmentGuildWire, MeGuildAccess, MeGuildWire, MePreviewWire, MeResponse,
+    MeUserWire, resources, save, usage,
+};
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::db::guild_data::{
-    CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort, CaseSource,
-    CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState,
-    DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview, MEMBER_SYNC_STATES,
-    MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort, MemberStatusFilter,
-    MemberSyncPhase, MemberSyncStatus, TextEvidence, VerificationMethod,
+    AccessLevel, CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort,
+    CaseSource, CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId,
+    DeletionState, DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview,
+    MEMBER_SYNC_STATES, MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort,
+    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, TextEvidence, VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
     BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BanListModerator,
     BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
     BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
-    EventListSort, EventRow, GuildActivityTotals, LauncherCompatibility, PlatformAnalytics,
-    PreviousTotals, ServiceUpgrade, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
-    UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
+    EventListSort, EventRow, GuildActivityTotals, LauncherCompatibility, ManagedServerAdmin,
+    ManagedServerStatus, PlatformAnalytics, PreviousTotals, ServerAdminError, ServerAdminGrant,
+    ServerAdminRequest, ServerEnrollmentRemoval, ServerEnrollmentRequest,
+    ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade, UPDATE_CADENCES,
+    UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility,
+    UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
@@ -397,6 +412,79 @@ fn all_bunny_current_statuses() -> Vec<bunny_costs::CurrentStatus> {
             bunny_costs::CurrentStatus::Unavailable => None,
         },
     )
+}
+
+fn all_me_guild_access() -> Vec<MeGuildAccess> {
+    collect_chain(MeGuildAccess::None, |access| match access {
+        MeGuildAccess::None => Some(MeGuildAccess::Dashboard),
+        MeGuildAccess::Dashboard => Some(MeGuildAccess::Moderator),
+        MeGuildAccess::Moderator => Some(MeGuildAccess::Settings),
+        MeGuildAccess::Settings => Some(MeGuildAccess::Manage),
+        MeGuildAccess::Manage => None,
+    })
+}
+
+fn all_access_levels() -> Vec<AccessLevel> {
+    collect_chain(AccessLevel::Dashboard, |level| match level {
+        AccessLevel::Dashboard => Some(AccessLevel::Moderator),
+        AccessLevel::Moderator => Some(AccessLevel::Settings),
+        AccessLevel::Settings => None,
+    })
+}
+
+fn all_preview_profiles() -> Vec<PreviewProfile> {
+    collect_chain(PreviewProfile::Administrator, |profile| match profile {
+        PreviewProfile::Administrator => Some(PreviewProfile::Moderator),
+        PreviewProfile::Moderator => Some(PreviewProfile::Settings),
+        PreviewProfile::Settings => Some(PreviewProfile::Member),
+        PreviewProfile::Member => None,
+    })
+}
+
+fn all_server_enrollment_statuses() -> Vec<ServerEnrollmentStatus> {
+    collect_chain(ServerEnrollmentStatus::Pending, |status| match status {
+        ServerEnrollmentStatus::Pending => Some(ServerEnrollmentStatus::Approved),
+        ServerEnrollmentStatus::Approved => Some(ServerEnrollmentStatus::Active),
+        ServerEnrollmentStatus::Active => Some(ServerEnrollmentStatus::Ended),
+        ServerEnrollmentStatus::Ended => Some(ServerEnrollmentStatus::Denied),
+        ServerEnrollmentStatus::Denied => None,
+    })
+}
+
+fn all_managed_server_statuses() -> Vec<ManagedServerStatus> {
+    collect_chain(ManagedServerStatus::SetUp, |status| match status {
+        ManagedServerStatus::SetUp => Some(ManagedServerStatus::Pending),
+        ManagedServerStatus::Pending => Some(ManagedServerStatus::BotNotInvited),
+        ManagedServerStatus::BotNotInvited => Some(ManagedServerStatus::NotEnrolled),
+        ManagedServerStatus::NotEnrolled => None,
+    })
+}
+
+fn all_managed_guild_roles() -> Vec<ManagedGuildRole> {
+    collect_chain(ManagedGuildRole::Owner, |role| match role {
+        ManagedGuildRole::Owner => Some(ManagedGuildRole::Administrator),
+        ManagedGuildRole::Administrator => Some(ManagedGuildRole::ManageServer),
+        ManagedGuildRole::ManageServer => None,
+    })
+}
+
+fn all_admin_reviews() -> Vec<AdminReview> {
+    collect_chain(AdminReview::Approve, |decision| match decision {
+        AdminReview::Approve => Some(AdminReview::Deny),
+        AdminReview::Deny => None,
+    })
+}
+
+fn all_server_admin_errors() -> Vec<ServerAdminError> {
+    collect_chain(ServerAdminError::GrantRequired, |error| match error {
+        ServerAdminError::GrantRequired => Some(ServerAdminError::Changed),
+        ServerAdminError::Changed => Some(ServerAdminError::GuildInUse),
+        ServerAdminError::GuildInUse => Some(ServerAdminError::Limit),
+        ServerAdminError::Limit => Some(ServerAdminError::AwaitingMembership),
+        ServerAdminError::AwaitingMembership => Some(ServerAdminError::ApprovalRequired),
+        ServerAdminError::ApprovalRequired => Some(ServerAdminError::RateLimited),
+        ServerAdminError::RateLimited => None,
+    })
 }
 
 fn all_sample_plan_steps() -> Vec<PlanStep> {
@@ -1450,6 +1538,189 @@ async fn build_live_contract_fixtures() -> Value {
             ],
         }));
 
+    let sample_me = MeResponse {
+        user: MeUserWire {
+            id: "9007199254740993".to_owned(),
+            username: "admin_user".to_owned(),
+            global_name: Some("Admin User".to_owned()),
+            avatar_url: "https://cdn.discordapp.com/avatars/9007199254740993/abcdef0123456789.png"
+                .to_owned(),
+        },
+        guilds: vec![MeGuildWire {
+            id: "123456789012345678".to_owned(),
+            name: "Example Server".to_owned(),
+            icon: Some("icon_hash_1".to_owned()),
+            manage: true,
+            access: MeGuildAccess::Manage,
+            can_ban_members: true,
+            can_delete_cases: true,
+            can_handle_deletions: true,
+            enrolled: true,
+        }],
+        enrollment_guilds: vec![MeEnrollmentGuildWire {
+            id: "234567890123456789".to_owned(),
+            name: "Pending Server".to_owned(),
+            icon: None,
+            enrolled: false,
+            enrollment_status: ManagedServerStatus::Pending,
+        }],
+        enrollment_statuses: BTreeMap::from([(
+            "123456789012345678".to_owned(),
+            ManagedServerStatus::SetUp,
+        )]),
+        role_scope_missing: false,
+        role_discovery_incomplete: false,
+        is_bot_owner: false,
+        is_system_admin: true,
+        install_url: Some("https://discord.com/oauth2/authorize?client_id=1234567890".to_owned()),
+        can_enroll_server: true,
+        can_request_server_enrollment: true,
+        needs_server_approval: false,
+        preview: Some(MePreviewWire {
+            guild_id: "123456789012345678".to_owned(),
+            profile: PreviewProfile::Moderator,
+        }),
+    };
+    let sample_access_roles = AccessRolesResponse {
+        roles: vec![
+            AccessRoleWire {
+                role_id: "345678901234567890".to_owned(),
+                level: AccessLevel::Moderator,
+            },
+            AccessRoleWire {
+                role_id: "456789012345678901".to_owned(),
+                level: AccessLevel::Settings,
+            },
+        ],
+        revision: "rev_access_01".to_owned(),
+        ttl_secs: super::MEMBER_ROLES_TTL.as_secs(),
+        case_delete_roles: Some(vec!["567890123456789012".to_owned()]),
+    };
+    let sample_access_roles_without_delete = AccessRolesResponse {
+        roles: vec![AccessRoleWire {
+            role_id: "345678901234567890".to_owned(),
+            level: AccessLevel::Dashboard,
+        }],
+        revision: "rev_access_02".to_owned(),
+        ttl_secs: super::MEMBER_ROLES_TTL.as_secs(),
+        case_delete_roles: None,
+    };
+    let sample_access_roles_save = AccessRolesSaveResponse {
+        revision: "rev_access_03".to_owned(),
+        roles: vec![AccessRoleWire {
+            role_id: "345678901234567890".to_owned(),
+            level: AccessLevel::Settings,
+        }],
+    };
+
+    let sample_grant = ServerAdminGrant {
+        user_id: 9_007_199_254_740_993,
+        grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        server_limit: 5,
+    };
+    let sample_admin_request = ServerAdminRequest {
+        user_id: 234_567_890_123_456_789,
+        request_id: "fedcba9876543210fedcba9876543210".to_owned(),
+        origin_guild_id: 123_456_789_012_345_678,
+        denied: false,
+    };
+    let sample_pending_request = ServerEnrollmentRequest {
+        guild_id: 234_567_890_123_456_789,
+        user_id: 9_007_199_254_740_993,
+        request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        guild_name: "Pending Server".to_owned(),
+        status: ServerEnrollmentStatus::Pending,
+        needs_install: false,
+        needs_admin_approval: false,
+    };
+    let sample_approved_request = ServerEnrollmentRequest {
+        guild_id: 345_678_901_234_567_890,
+        user_id: 9_007_199_254_740_993,
+        request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        guild_name: "Approved Server".to_owned(),
+        status: ServerEnrollmentStatus::Approved,
+        needs_install: true,
+        needs_admin_approval: false,
+    };
+    let sample_enrollments = EnrollmentsResponse {
+        grant: Some(sample_grant.clone()),
+        admin_request: Some(AdminRequestSummaryWire { denied: false }),
+        requests: vec![
+            ServerEnrollmentRequest {
+                guild_id: sample_pending_request.guild_id,
+                user_id: sample_pending_request.user_id,
+                request_id: sample_pending_request.request_id.clone(),
+                guild_name: sample_pending_request.guild_name.clone(),
+                status: sample_pending_request.status,
+                needs_install: sample_pending_request.needs_install,
+                needs_admin_approval: sample_pending_request.needs_admin_approval,
+            },
+            ServerEnrollmentRequest {
+                guild_id: sample_approved_request.guild_id,
+                user_id: sample_approved_request.user_id,
+                request_id: sample_approved_request.request_id.clone(),
+                guild_name: sample_approved_request.guild_name.clone(),
+                status: sample_approved_request.status,
+                needs_install: sample_approved_request.needs_install,
+                needs_admin_approval: sample_approved_request.needs_admin_approval,
+            },
+        ],
+        unavailable_reservations: 1,
+        guilds: vec![EnrollmentCandidateWire {
+            id: "456789012345678901".to_owned(),
+            name: "Candidate Server".to_owned(),
+        }],
+        managed_servers: vec![
+            ManagedServerWire {
+                id: "123456789012345678".to_owned(),
+                name: "Example Server".to_owned(),
+                icon: Some("icon_hash_1".to_owned()),
+                status: ManagedServerStatus::SetUp,
+                role: ManagedGuildRole::Owner,
+                member_count: Some(1420),
+                can_request: false,
+                removal: Some(ServerEnrollmentRemoval {
+                    enrollment_id: "cccccccccccccccccccccccccccccccc".to_owned(),
+                    request_id: Some("dddddddddddddddddddddddddddddddd".to_owned()),
+                }),
+            },
+            ManagedServerWire {
+                id: "345678901234567890".to_owned(),
+                name: "Approved Server".to_owned(),
+                icon: None,
+                status: ManagedServerStatus::Pending,
+                role: ManagedGuildRole::Administrator,
+                member_count: None,
+                can_request: false,
+                removal: None,
+            },
+            ManagedServerWire {
+                id: "456789012345678901".to_owned(),
+                name: "Candidate Server".to_owned(),
+                icon: None,
+                status: ManagedServerStatus::NotEnrolled,
+                role: ManagedGuildRole::ManageServer,
+                member_count: Some(250),
+                can_request: true,
+                removal: None,
+            },
+        ],
+    };
+    let sample_review_queue = ServerEnrollmentReviewQueue {
+        admin_requests: vec![sample_admin_request],
+        requests: vec![sample_pending_request],
+    };
+    let sample_admins_list = ServerAdminsListResponse {
+        admins: vec![ManagedServerAdmin {
+            grant: sample_grant,
+            guilds: vec![sample_approved_request],
+        }],
+    };
+    let error_codes: Vec<&'static str> = all_server_admin_errors()
+        .into_iter()
+        .map(|error| error.code())
+        .collect();
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -1570,6 +1841,58 @@ async fn build_live_contract_fixtures() -> Value {
                 reason: "invalid_collector_configuration",
             },
             "sample_configured": sample_bunny_configured,
+        },
+        "session": {
+            "guild_access_levels": all_me_guild_access(),
+            "access_levels": all_access_levels(),
+            "preview_profiles": all_preview_profiles(),
+            "sample_me": sample_me,
+            "sample_access_roles": sample_access_roles,
+            "sample_access_roles_without_delete": sample_access_roles_without_delete,
+            "sample_access_roles_save": sample_access_roles_save,
+            "sample_access_roles_body": AccessRolesBody {
+                roles: vec![AccessRoleWire {
+                    role_id: "345678901234567890".to_owned(),
+                    level: AccessLevel::Settings,
+                }],
+                revision: "rev_access_01".to_owned(),
+            },
+        },
+        "enrollments": {
+            "enrollment_statuses": all_server_enrollment_statuses(),
+            "managed_server_statuses": all_managed_server_statuses(),
+            "managed_guild_roles": all_managed_guild_roles(),
+            "admin_reviews": all_admin_reviews(),
+            "error_codes": error_codes,
+            "sample_enrollments": sample_enrollments,
+            "sample_review_queue": sample_review_queue,
+            "sample_admins_list": sample_admins_list,
+            "sample_request_bodies": {
+                "grant": GrantBody {
+                    user_id: "9007199254740993".to_owned(),
+                },
+                "grant_revision": GrantRevision {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                },
+                "request_revision": RequestRevision {
+                    request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                },
+                "submission": EnrollmentSubmission {
+                    grant_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                },
+                "remove": RemoveEnrollmentBody {
+                    enrollment_id: "cccccccccccccccccccccccccccccccc".to_owned(),
+                    request_id: Some("dddddddddddddddddddddddddddddddd".to_owned()),
+                },
+                "set_limit": SetLimitBody {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    server_limit: 5,
+                },
+                "revoke_guild": RevokeGuildBody {
+                    grant_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                    request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                },
+            },
         },
     })
 }
@@ -2202,5 +2525,123 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .get("cdn")
             .is_none(),
         "None historical cdn must stay omitted"
+    );
+
+    // Session & access-role request/query deserialization and omission checks.
+    assert!(
+        actual["session"]["sample_access_roles"]
+            .get("case_delete_roles")
+            .is_some()
+    );
+    assert!(
+        actual["session"]["sample_access_roles_without_delete"]
+            .get("case_delete_roles")
+            .is_none(),
+        "None case_delete_roles must stay omitted"
+    );
+    let fixture_access_body: AccessRolesBody =
+        serde_json::from_value(expected["session"]["sample_access_roles_body"].clone())
+            .expect("fixture AccessRolesBody");
+    assert_eq!(fixture_access_body.revision, "rev_access_01");
+    assert_eq!(
+        fixture_access_body.roles,
+        vec![AccessRoleWire {
+            role_id: "345678901234567890".to_owned(),
+            level: AccessLevel::Settings,
+        }]
+    );
+    for expected_level in all_access_levels() {
+        let level_json = serde_json::to_value(expected_level).expect("serialize AccessLevel");
+        let parsed_body: AccessRolesBody = serde_json::from_value(json!({
+            "roles": [{ "role_id": "345678901234567890", "level": level_json }],
+            "revision": "rev_access_01",
+        }))
+        .expect("AccessRolesBody accepts every AccessLevel");
+        assert_eq!(parsed_body.revision, "rev_access_01");
+        assert_eq!(
+            parsed_body.roles,
+            vec![AccessRoleWire {
+                role_id: "345678901234567890".to_owned(),
+                level: expected_level,
+            }]
+        );
+    }
+    let access_uri: Uri = "/api/guilds/1/access-roles?include_case_delete_roles=true"
+        .parse()
+        .expect("valid access-roles URI");
+    let Query(parsed_access_read): Query<AccessRolesRead> =
+        Query::try_from_uri(&access_uri).expect("AccessRolesRead");
+    assert!(parsed_access_read.include_case_delete_roles);
+    let default_access_uri: Uri = "/api/guilds/1/access-roles"
+        .parse()
+        .expect("valid default access-roles URI");
+    let Query(default_access_read): Query<AccessRolesRead> =
+        Query::try_from_uri(&default_access_uri).expect("default AccessRolesRead");
+    assert!(!default_access_read.include_case_delete_roles);
+
+    // Enrollment & server-admin request deserializers, error-code roundtrips, and string snowflakes.
+    for expected_decision in all_admin_reviews() {
+        let decision_json = serde_json::to_value(expected_decision).expect("serialize AdminReview");
+        let parsed: AdminReview =
+            serde_json::from_value(decision_json).expect("AdminReview deserializes");
+        assert_eq!(parsed, expected_decision);
+    }
+    for error in all_server_admin_errors() {
+        assert_eq!(ServerAdminError::from_code(error.code()), Some(error));
+    }
+    let req_bodies = &expected["enrollments"]["sample_request_bodies"];
+    let grant_body: GrantBody =
+        serde_json::from_value(req_bodies["grant"].clone()).expect("GrantBody");
+    assert_eq!(grant_body.user_id, "9007199254740993");
+    let grant_rev: GrantRevision =
+        serde_json::from_value(req_bodies["grant_revision"].clone()).expect("GrantRevision");
+    assert_eq!(grant_rev.grant_id, "0123456789abcdef0123456789abcdef");
+    let req_rev: RequestRevision =
+        serde_json::from_value(req_bodies["request_revision"].clone()).expect("RequestRevision");
+    assert_eq!(req_rev.request_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let submission: EnrollmentSubmission =
+        serde_json::from_value(req_bodies["submission"].clone()).expect("EnrollmentSubmission");
+    assert_eq!(
+        submission.grant_id.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+    let empty_submission: EnrollmentSubmission =
+        serde_json::from_value(json!({})).expect("empty EnrollmentSubmission");
+    assert_eq!(empty_submission.grant_id, None);
+    let remove_body: RemoveEnrollmentBody =
+        serde_json::from_value(req_bodies["remove"].clone()).expect("RemoveEnrollmentBody");
+    assert_eq!(
+        remove_body.enrollment_id,
+        "cccccccccccccccccccccccccccccccc"
+    );
+    assert_eq!(
+        remove_body.request_id.as_deref(),
+        Some("dddddddddddddddddddddddddddddddd")
+    );
+    let limit_body: SetLimitBody =
+        serde_json::from_value(req_bodies["set_limit"].clone()).expect("SetLimitBody");
+    assert_eq!(limit_body.grant_id, "0123456789abcdef0123456789abcdef");
+    assert_eq!(limit_body.server_limit, 5);
+    let revoke_guild_body: RevokeGuildBody =
+        serde_json::from_value(req_bodies["revoke_guild"].clone()).expect("RevokeGuildBody");
+    assert_eq!(
+        revoke_guild_body.grant_id,
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(
+        revoke_guild_body.request_id,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+    assert_eq!(
+        actual["enrollments"]["sample_admins_list"]["admins"][0]["user_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["enrollments"]["sample_admins_list"]["admins"][0]["grant_id"],
+        Value::String("0123456789abcdef0123456789abcdef".to_owned())
+    );
+    assert_eq!(
+        actual["enrollments"]["sample_review_queue"]["admin_requests"][0]["origin_guild_id"],
+        Value::String("123456789012345678".to_owned())
     );
 }

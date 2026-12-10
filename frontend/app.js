@@ -154,6 +154,14 @@ import {
   sumBunnyEstimates,
 } from "./costs-model.js";
 import {
+  ACCESS_LEVELS,
+  GUILD_ACCESS_RANK,
+  MANAGED_SERVER_STATUS,
+  MANAGED_SERVER_STATUS_TONE,
+  advanceRoleRevision,
+  rankedManagedServerPage,
+} from "./enrollment-model.js";
+import {
   ActivityHeatmap,
   CapacityGauge,
   ENFORCEMENT_METRICS,
@@ -1291,125 +1299,7 @@ function canRequestServerEnrollment() {
     (state.me?.can_request_server_enrollment === true || state.me?.can_enroll_server === true);
 }
 
-const MANAGED_SERVER_STATUS = {
-  set_up: "Set up",
-  pending: "Enrollment pending",
-  bot_not_invited: "Bot not invited",
-  not_enrolled: "Not enrolled",
-};
-
-const MANAGED_SERVER_STATUS_TONE = {
-  set_up: "badge-success",
-  pending: "badge-warning",
-  bot_not_invited: "badge-info",
-  not_enrolled: "",
-};
-
-const MANAGED_SERVER_ROLES = {
-  owner: "Owner",
-  administrator: "Administrator",
-  manage_server: "Manage Server",
-};
-
-const MANAGED_SERVER_STATUS_RANK = {
-  set_up: 0,
-  pending: 1,
-  not_enrolled: 2,
-  bot_not_invited: 3,
-};
-
-function managedServerRank(entry, sort) {
-  if (sort === "name") return 0;
-  if (sort === "status") return MANAGED_SERVER_STATUS_RANK[entry.status] ?? 99;
-  if (sort === "members") return -(entry.memberCount ?? -1);
-  if (entry.canInstall || entry.canFinish) return 0;
-  if (entry.canRequest) return entry.status === "not_enrolled" ? 1 : 2;
-  if (entry.canRemove) return 3;
-  if (entry.status === "pending") return 4;
-  if (entry.status === "not_enrolled") return 5;
-  if (entry.status === "bot_not_invited") return 6;
-  return 7;
-}
-
-function managedServerRoleLabel(role) {
-  return role && Object.hasOwn(MANAGED_SERVER_ROLES, role) ? MANAGED_SERVER_ROLES[role] : null;
-}
-
-function managedServerMemberCount(count) {
-  return typeof count === "number" && Number.isFinite(count) && count >= 0 ? count : null;
-}
-
-function sortManagedServerEntries(entries, sort) {
-  const ranked = [...entries];
-  if (ranked.length < 2) return ranked;
-  const compare = new Intl.Collator(undefined, { sensitivity: "base" }).compare;
-  ranked.sort((a, b) => managedServerRank(a, sort) - managedServerRank(b, sort)
-    || compare(String(a.guild.name || ""), String(b.guild.name || ""))
-    || String(a.guild.id || "").localeCompare(String(b.guild.id || "")));
-  return ranked;
-}
-
-function managedServerRows(profile, requests) {
-  if (Array.isArray(profile?.managed_servers)) return profile.managed_servers;
-  // An older API returns eligible candidates and the user's own requests
-  // separately. Keep those actions available during an independent UI update.
-  const rows = new Map((profile?.guilds || []).map((guild) =>
-    [guild.id, { ...guild, status: "not_enrolled", can_request: true }]));
-  for (const request of requests) {
-    const guild = rows.get(request.guild_id);
-    const status = request.status === "active" ? "set_up"
-      : ["pending", "approved"].includes(request.status) ? "pending" : "not_enrolled";
-    rows.set(request.guild_id, {
-      id: request.guild_id,
-      name: guild?.name || request.guild_name,
-      status,
-      can_request: status === "not_enrolled" && guild?.can_request === true,
-    });
-  }
-  return [...rows.values()];
-}
-
-function rankedManagedServerPage(profile, hasError, sort) {
-  const requests = profile?.requests || [];
-  const reserved = requests.some((request) => request.status !== "ended" && request.status !== "denied");
-  const maySubmit = Boolean(profile?.grant) || (!reserved && !profile?.unavailable_reservations);
-  const guilds = managedServerRows(profile, requests);
-  const requestsByGuild = new Map(requests.map((request) => [request.guild_id, request]));
-  const entries = guilds.map((guild) => {
-    const request = requestsByGuild.get(guild.id);
-    const approved = guild.status === "pending" && request?.status === "approved";
-    const status = approved
-      ? request.needs_install ? "bot_not_invited" : "not_enrolled"
-      : guild.status;
-    const detail = {
-      pending: request?.needs_admin_approval ? "Awaiting server admin approval" : "Awaiting approval",
-      approved: "Enrollment approved",
-      ended: "Membership changed. Request approval again.",
-      denied: "Enrollment denied",
-    }[request?.status];
-    const canRequest = !hasError && maySubmit && Boolean(guild.can_request);
-    const canInstall = !hasError && approved && Boolean(request.needs_install);
-    const canFinish = !hasError && approved && !request.needs_install;
-    const canRemove = !hasError && Boolean(guild.removal);
-    return {
-      guild,
-      searchName: String(guild.name || "").toLowerCase(),
-      request,
-      approved,
-      status,
-      detail,
-      role: managedServerRoleLabel(guild.role),
-      memberCount: managedServerMemberCount(guild.member_count),
-      canRequest,
-      canInstall,
-      canFinish,
-      canRemove,
-    };
-  });
-  const hasMemberCounts = entries.some((entry) => entry.memberCount !== null);
-  const effectiveSort = sort === "members" && !hasMemberCounts ? "actionable" : sort;
-  return { entries: sortManagedServerEntries(entries, effectiveSort), hasMemberCounts, effectiveSort };
-}
+// Pure managed-server ranking, role labels, and enrollment projection live in ./enrollment-model.js.
 
 function TabServerEnrollment() {
   const result = useCachedApiRead("/api/server-enrollments", "requests", { cache: false });
@@ -2075,7 +1965,7 @@ function DatabaseUsage() {
 
 function memberDirectoryBadge(directory, guildId, importingLabel = "importing") {
   const canOpenImport = !isPreview() &&
-    state.guilds.some((guild) => guild.id === guildId && guildAccessRank[guild.access] >= guildAccessRank.dashboard);
+    state.guilds.some((guild) => guild.id === guildId && GUILD_ACCESS_RANK[guild.access] >= GUILD_ACCESS_RANK.dashboard);
   return formatMemberDirectoryBadge(directory, guildId, { importingLabel, canOpenImport });
 }
 
@@ -3886,7 +3776,6 @@ const workspaceNavigation = [
   ]],
 ];
 const tabAccess = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, , access]) => [tab, access])));
-const guildAccessRank = { none: 0, dashboard: 1, moderator: 2, settings: 3, manage: 4 };
 
 let pendingCase = null;
 
@@ -4160,11 +4049,11 @@ function isSystemAdmin() {
 // enforces every level; hiding controls here is only presentation.
 function guildAccess() {
   const access = selectedGuild()?.access;
-  return typeof access === "string" && Object.hasOwn(guildAccessRank, access) ? access : "none";
+  return typeof access === "string" && Object.hasOwn(GUILD_ACCESS_RANK, access) ? access : "none";
 }
 
 function canEditSettings() {
-  return !isPreview() && guildAccessRank[guildAccess()] >= guildAccessRank.settings;
+  return !isPreview() && GUILD_ACCESS_RANK[guildAccess()] >= GUILD_ACCESS_RANK.settings;
 }
 
 function canManageServer() {
@@ -4192,7 +4081,7 @@ function canHandleDeletions() {
 
 function isGuildTab(tab) {
   const access = tabAccess.get(tab);
-  return access === "deletions" || Object.hasOwn(guildAccessRank, access);
+  return access === "deletions" || Object.hasOwn(GUILD_ACCESS_RANK, access);
 }
 
 function enrollmentUnavailable() {
@@ -4209,7 +4098,7 @@ function tabAllowed(tab) {
   if (access === "deletions") return canHandleDeletions();
   if (access === "approver") return isSystemAdmin();
   if (access === "system-logs") return isBotOwner() || isSystemAdmin();
-  return guildAccessRank[guildAccess()] >= guildAccessRank[access];
+  return GUILD_ACCESS_RANK[guildAccess()] >= GUILD_ACCESS_RANK[access];
 }
 
 function workspaceTab(tab) {
@@ -4223,7 +4112,7 @@ function workspaceTab(tab) {
 
 // Deletions loads its own membership token; a moderator may have no dashboard access.
 function tabNeedsGuildConfig() {
-  return Object.hasOwn(guildAccessRank, tabAccess.get(state.tab));
+  return Object.hasOwn(GUILD_ACCESS_RANK, tabAccess.get(state.tab));
 }
 
 async function loadWorkspaceConfig() {
@@ -11589,22 +11478,8 @@ function tabSettings() {
   return h("div", {}, pageHeader("Settings", "Server prefix, bot nickname, access roles, and configuration copy."), ...cards);
 }
 
-const ACCESS_LEVELS = [
-  ["dashboard", "Dashboard"],
-  ["moderator", "Dashboard and deletion requests"],
-  ["settings", "Dashboard, deletion requests and settings"],
-];
-
 function accessRoleRows(roles) {
   return roles.map((role) => ({ ...role, key: crypto.randomUUID() }));
-}
-
-function advanceRoleRevision(revisions, card, previous, next) {
-  const sibling = card === "access" ? "caseRemoval" : "access";
-  // A fresh save can carry forward a sibling baseline from the same snapshot.
-  // A recovered receipt only establishes the baseline read for its own card.
-  if (previous && revisions[sibling] === previous) revisions[sibling] = next;
-  revisions[card] = next;
 }
 
 // Role -> access mappings for this server. Only Manage Server sees this card;

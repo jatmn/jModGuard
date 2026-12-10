@@ -56,6 +56,16 @@ import {
   deletionResultText,
 } from "../frontend/deletions-model.js";
 import {
+  ACCESS_LEVELS,
+  GUILD_ACCESS_RANK,
+  MANAGED_SERVER_ROLES,
+  MANAGED_SERVER_STATUS,
+  MANAGED_SERVER_STATUS_RANK,
+  MANAGED_SERVER_STATUS_TONE,
+  managedServerRoleLabel,
+  rankedManagedServerPage,
+} from "../frontend/enrollment-model.js";
+import {
   MEMBER_DIRECTORY_COVERAGE,
   MEMBER_SYNC_STATUS_LABELS,
   banReceiptText,
@@ -179,6 +189,8 @@ void noExtraKeysCheck;
  *   readonly members: typeof contractFixtures.members,
  *   readonly bans: typeof contractFixtures.bans,
  *   readonly bunny_costs: typeof contractFixtures.bunny_costs,
+ *   readonly session: typeof contractFixtures.session,
+ *   readonly enrollments: typeof contractFixtures.enrollments,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -632,6 +644,71 @@ const BUNNY_CURRENT_STATUS_UNION = {
   available: true,
   partial: true,
   unavailable: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MeGuildAccess, true>} */
+const ME_GUILD_ACCESS_UNION = {
+  none: true,
+  dashboard: true,
+  moderator: true,
+  settings: true,
+  manage: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").AccessLevel, true>} */
+const ACCESS_LEVEL_UNION = {
+  dashboard: true,
+  moderator: true,
+  settings: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").PreviewProfile, true>} */
+const PREVIEW_PROFILE_UNION = {
+  administrator: true,
+  moderator: true,
+  settings: true,
+  member: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").ServerEnrollmentStatus, true>} */
+const SERVER_ENROLLMENT_STATUS_UNION = {
+  pending: true,
+  approved: true,
+  active: true,
+  ended: true,
+  denied: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").ManagedServerStatus, true>} */
+const MANAGED_SERVER_STATUS_UNION = {
+  set_up: true,
+  pending: true,
+  bot_not_invited: true,
+  not_enrolled: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").ManagedGuildRole, true>} */
+const MANAGED_GUILD_ROLE_UNION = {
+  owner: true,
+  administrator: true,
+  manage_server: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").AdminReviewDecision, true>} */
+const ADMIN_REVIEW_UNION = {
+  approve: true,
+  deny: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").ServerAdminErrorCode, true>} */
+const SERVER_ADMIN_ERROR_CODE_UNION = {
+  server_admin_grant_required: true,
+  server_admin_changed: true,
+  server_admin_guild_in_use: true,
+  server_admin_limit: true,
+  server_admin_awaiting_membership: true,
+  server_admin_approval_required: true,
+  server_enrollment_rate_limited: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -1533,4 +1610,163 @@ test("audit and bunny costs wire contracts match frontend models and api-types.d
     assert.equal(dec.subtotal, null);
     assert.equal(dec.unknown, true);
   }
+});
+
+test("session, access roles, and server enrollments wire contracts match frontend enrollment-model and api-types.d.ts", () => {
+  const {
+    guild_access_levels,
+    access_levels,
+    preview_profiles,
+    sample_me,
+    sample_access_roles,
+    sample_access_roles_without_delete,
+    sample_access_roles_save,
+    sample_access_roles_body,
+  } = fixtures.session;
+  const {
+    enrollment_statuses,
+    managed_server_statuses,
+    managed_guild_roles,
+    admin_reviews,
+    error_codes,
+    sample_enrollments,
+    sample_review_queue,
+    sample_admins_list,
+    sample_request_bodies,
+  } = fixtures.enrollments;
+
+  assertMatchesUnion(
+    guild_access_levels,
+    ME_GUILD_ACCESS_UNION,
+    "MeGuildAccess union must match Rust MeGuildAccess",
+  );
+  assertMatchesUnion(
+    Object.keys(GUILD_ACCESS_RANK),
+    ME_GUILD_ACCESS_UNION,
+    "GUILD_ACCESS_RANK must cover every Rust MeGuildAccess variant",
+  );
+  assert.ok(
+    GUILD_ACCESS_RANK.none < GUILD_ACCESS_RANK.dashboard &&
+      GUILD_ACCESS_RANK.dashboard < GUILD_ACCESS_RANK.moderator &&
+      GUILD_ACCESS_RANK.moderator < GUILD_ACCESS_RANK.settings &&
+      GUILD_ACCESS_RANK.settings < GUILD_ACCESS_RANK.manage,
+  );
+  assertMatchesUnion(
+    access_levels,
+    ACCESS_LEVEL_UNION,
+    "AccessLevel union must match Rust AccessLevel",
+  );
+  assertMatchesUnion(
+    ACCESS_LEVELS.map(([level]) => level),
+    ACCESS_LEVEL_UNION,
+    "ACCESS_LEVELS must cover every Rust AccessLevel variant",
+  );
+  assertMatchesUnion(
+    preview_profiles,
+    PREVIEW_PROFILE_UNION,
+    "PreviewProfile union must match Rust PreviewProfile",
+  );
+
+  assertMatchesUnion(
+    enrollment_statuses,
+    SERVER_ENROLLMENT_STATUS_UNION,
+    "ServerEnrollmentStatus union must match Rust ServerEnrollmentStatus",
+  );
+  assertMatchesUnion(
+    managed_server_statuses,
+    MANAGED_SERVER_STATUS_UNION,
+    "ManagedServerStatus union must match Rust ManagedServerStatus",
+  );
+  assertMatchesUnion(
+    Object.keys(MANAGED_SERVER_STATUS),
+    MANAGED_SERVER_STATUS_UNION,
+    "MANAGED_SERVER_STATUS must cover every Rust ManagedServerStatus variant",
+  );
+  assertMatchesUnion(
+    Object.keys(MANAGED_SERVER_STATUS_TONE),
+    MANAGED_SERVER_STATUS_UNION,
+    "MANAGED_SERVER_STATUS_TONE must cover every Rust ManagedServerStatus variant",
+  );
+  assertMatchesUnion(
+    Object.keys(MANAGED_SERVER_STATUS_RANK),
+    MANAGED_SERVER_STATUS_UNION,
+    "MANAGED_SERVER_STATUS_RANK must cover every Rust ManagedServerStatus variant",
+  );
+  assertMatchesUnion(
+    managed_guild_roles,
+    MANAGED_GUILD_ROLE_UNION,
+    "ManagedGuildRole union must match Rust ManagedGuildRole",
+  );
+  assertMatchesUnion(
+    Object.keys(MANAGED_SERVER_ROLES),
+    MANAGED_GUILD_ROLE_UNION,
+    "MANAGED_SERVER_ROLES must cover every Rust ManagedGuildRole variant",
+  );
+  assertMatchesUnion(
+    admin_reviews,
+    ADMIN_REVIEW_UNION,
+    "AdminReviewDecision union must match Rust AdminReview",
+  );
+  assertMatchesUnion(
+    error_codes,
+    SERVER_ADMIN_ERROR_CODE_UNION,
+    "ServerAdminErrorCode union must match Rust ServerAdminError::code",
+  );
+
+  // Live Rust MeResponse and AccessRoles wire payloads.
+  assert.equal(sample_me.user.id, "9007199254740993");
+  assert.equal(sample_me.guilds[0]?.access, "manage");
+  assert.equal(sample_me.enrollment_guilds[0]?.enrollment_status, "pending");
+  assert.equal(sample_me.enrollment_statuses["123456789012345678"], "set_up");
+  assert.equal(sample_me.preview?.profile, "moderator");
+  assert.deepEqual(sample_access_roles.case_delete_roles, ["567890123456789012"]);
+  assert.equal("case_delete_roles" in sample_access_roles_without_delete, false);
+  assert.equal(sample_access_roles_save.roles[0]?.level, "settings");
+
+  // Live Rust EnrollmentsResponse works directly with enrollment-model helpers.
+  const ranked = rankedManagedServerPage(sample_enrollments, false, "actionable");
+  assert.equal(ranked.hasMemberCounts, true);
+  assert.equal(ranked.effectiveSort, "actionable");
+  assert.deepEqual(
+    ranked.entries.map((entry) => entry.guild.id),
+    ["345678901234567890", "456789012345678901", "123456789012345678"],
+  );
+  const [approved, candidate, setup] = ranked.entries;
+  assert.ok(approved && candidate && setup);
+  assert.equal(approved.approved, true);
+  assert.equal(approved.status, "bot_not_invited");
+  assert.equal(approved.detail, "Enrollment approved");
+  assert.equal(approved.canInstall, true);
+  assert.equal(approved.canFinish, false);
+  assert.equal(approved.role, "Administrator");
+  assert.equal(candidate.status, "not_enrolled");
+  assert.equal(candidate.canRequest, true);
+  assert.equal(candidate.role, "Manage Server");
+  assert.equal(candidate.memberCount, 250);
+  assert.equal(setup.status, "set_up");
+  assert.equal(setup.canRemove, true);
+  assert.equal(setup.role, "Owner");
+  assert.equal(setup.memberCount, 1420);
+
+  for (const role of managed_guild_roles) {
+    assert.ok(managedServerRoleLabel(role) !== null);
+  }
+  assert.equal(sample_review_queue.admin_requests[0]?.origin_guild_id, "123456789012345678");
+  assert.equal(sample_admins_list.admins[0]?.user_id, "9007199254740993");
+  assert.equal(sample_admins_list.admins[0]?.server_limit, 5);
+  assert.equal(sample_admins_list.admins[0]?.guilds[0]?.status, "approved");
+
+  // Request-body wire contracts preserve string snowflakes and exact field names.
+  assert.equal(sample_access_roles_body.revision, "rev_access_01");
+  assert.deepEqual(sample_access_roles_body.roles, [
+    { role_id: "345678901234567890", level: "settings" },
+  ]);
+  assert.equal(sample_request_bodies.grant.user_id, "9007199254740993");
+  assert.equal(sample_request_bodies.grant_revision.grant_id, "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_request_bodies.request_revision.request_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  assert.equal(sample_request_bodies.submission.grant_id, "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_request_bodies.remove.enrollment_id, "cccccccccccccccccccccccccccccccc");
+  assert.equal(sample_request_bodies.remove.request_id, "dddddddddddddddddddddddddddddddd");
+  assert.equal(sample_request_bodies.set_limit.server_limit, 5);
+  assert.equal(sample_request_bodies.revoke_guild.request_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 });

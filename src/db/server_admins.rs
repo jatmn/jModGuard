@@ -1053,7 +1053,7 @@ pub enum ManagedServerStatus {
     NotEnrolled,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServerEnrollmentRemoval {
     pub enrollment_id: String,
     pub request_id: Option<String>,

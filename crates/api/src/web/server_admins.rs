@@ -8,7 +8,7 @@ use crate::web::state::ApiState;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower_sessions::Session;
@@ -90,33 +90,38 @@ pub(super) async fn commit(app: &ApiState, actor: i64, op: ControlOp) -> ApiResu
     Ok(Json(json!({"changed": !unchanged})))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantBody {
-    user_id: String,
+    pub(super) user_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantRevision {
-    grant_id: String,
+    pub(super) grant_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestRevision {
-    request_id: String,
+    pub(super) request_id: String,
 }
 
-pub async fn grants(
+#[derive(Debug, Serialize)]
+pub(super) struct ServerAdminsListResponse {
+    pub(super) admins: Vec<db::ManagedServerAdmin>,
+}
+
+pub(super) async fn grants(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<ServerAdminsListResponse>> {
     owner_manage_grants(&app, &session, &headers).await?;
-    Ok(Json(
-        json!({"admins": db::list_server_admins(&app.db).await?}),
-    ))
+    Ok(Json(ServerAdminsListResponse {
+        admins: db::list_server_admins(&app.db).await?,
+    }))
 }
 
 pub async fn grant(
@@ -202,7 +207,7 @@ pub async fn deny(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdminReview {
     Approve,
@@ -232,21 +237,62 @@ pub async fn review_admin_request(
     commit(&app, actor, op).await
 }
 
-fn managed_guild_role(guild: &super::oauth::DiscordGuild) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ManagedGuildRole {
+    Owner,
+    Administrator,
+    ManageServer,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct AdminRequestSummaryWire {
+    pub(super) denied: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct EnrollmentCandidateWire {
+    pub(super) id: String,
+    pub(super) name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ManagedServerWire {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) icon: Option<String>,
+    pub(super) status: db::ManagedServerStatus,
+    pub(super) role: ManagedGuildRole,
+    pub(super) member_count: Option<i64>,
+    pub(super) can_request: bool,
+    pub(super) removal: Option<db::ServerEnrollmentRemoval>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct EnrollmentsResponse {
+    pub(super) grant: Option<db::ServerAdminGrant>,
+    pub(super) admin_request: Option<AdminRequestSummaryWire>,
+    pub(super) requests: Vec<db::ServerEnrollmentRequest>,
+    pub(super) unavailable_reservations: usize,
+    pub(super) guilds: Vec<EnrollmentCandidateWire>,
+    pub(super) managed_servers: Vec<ManagedServerWire>,
+}
+
+fn managed_guild_role(guild: &super::oauth::DiscordGuild) -> ManagedGuildRole {
     if guild.owner {
-        "owner"
+        ManagedGuildRole::Owner
     } else if guild.administrator_permission() {
-        "administrator"
+        ManagedGuildRole::Administrator
     } else {
-        "manage_server"
+        ManagedGuildRole::ManageServer
     }
 }
 
-pub async fn enrollments(
+pub(super) async fn enrollments(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<EnrollmentsResponse>> {
     check_origin(&app, &headers)?;
     let display = require_auth(&app, &session).await?;
     let candidates: Vec<u64> = display
@@ -313,27 +359,36 @@ pub async fn enrollments(
             continue;
         };
         if enrollment.is_candidate {
-            guilds.push(json!({"id": guild.id, "name": guild.name}));
+            guilds.push(EnrollmentCandidateWire {
+                id: guild.id.clone(),
+                name: guild.name.clone(),
+            });
         }
-        managed_servers.push(json!({
-            "id": guild.id,
-            "name": guild.name,
-            "icon": guild.icon,
-            "status": enrollment.status,
-            "role": managed_guild_role(guild),
-            "member_count": enrollment.member_count,
-            "can_request": enrollment.can_request,
-            "removal": enrollment.removal.as_ref().filter(|_| removal_supported),
-        }));
+        managed_servers.push(ManagedServerWire {
+            id: guild.id.clone(),
+            name: guild.name.clone(),
+            icon: guild.icon.clone(),
+            status: enrollment.status,
+            role: managed_guild_role(guild),
+            member_count: enrollment.member_count,
+            can_request: enrollment.can_request,
+            removal: enrollment
+                .removal
+                .as_ref()
+                .filter(|_| removal_supported)
+                .cloned(),
+        });
     }
-    Ok(Json(json!({
-        "grant": grant,
-        "admin_request": admin_request.map(|request| json!({"denied": request.denied})),
-        "requests": requests,
-        "unavailable_reservations": unavailable_reservations,
-        "guilds": guilds,
-        "managed_servers": managed_servers,
-    })))
+    Ok(Json(EnrollmentsResponse {
+        grant,
+        admin_request: admin_request.map(|request| AdminRequestSummaryWire {
+            denied: request.denied,
+        }),
+        requests,
+        unavailable_reservations,
+        guilds,
+        managed_servers,
+    }))
 }
 
 async fn guild_actor(
@@ -353,10 +408,10 @@ async fn guild_actor(
     Ok((id(auth.discord_user_id())?, selected.name.clone()))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentSubmission {
-    grant_id: Option<String>,
+    pub(super) grant_id: Option<String>,
 }
 
 pub async fn request(
@@ -431,11 +486,11 @@ impl std::fmt::Display for RemovalUnavailable {
 
 impl std::error::Error for RemovalUnavailable {}
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveEnrollmentBody {
-    enrollment_id: String,
-    request_id: Option<String>,
+    pub(super) enrollment_id: String,
+    pub(super) request_id: Option<String>,
 }
 
 pub async fn remove(
@@ -462,11 +517,11 @@ pub async fn remove(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetLimitBody {
-    grant_id: String,
-    server_limit: u32,
+    pub(super) grant_id: String,
+    pub(super) server_limit: u32,
 }
 
 pub(super) async fn set_limit(
@@ -489,11 +544,11 @@ pub(super) async fn set_limit(
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevokeGuildBody {
-    grant_id: String,
-    request_id: String,
+    pub(super) grant_id: String,
+    pub(super) request_id: String,
 }
 
 pub(super) async fn revoke_guild(

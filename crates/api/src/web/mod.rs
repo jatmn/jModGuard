@@ -1745,10 +1745,86 @@ fn error_page(msg: &str) -> Response {
 // api/me + static
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MeGuildAccess {
+    None,
+    Dashboard,
+    Moderator,
+    Settings,
+    Manage,
+}
+
+impl From<Option<GuildAccess>> for MeGuildAccess {
+    fn from(value: Option<GuildAccess>) -> Self {
+        match value {
+            None => Self::None,
+            Some(GuildAccess::Dashboard) => Self::Dashboard,
+            Some(GuildAccess::Moderator) => Self::Moderator,
+            Some(GuildAccess::Settings) => Self::Settings,
+            Some(GuildAccess::Manage) => Self::Manage,
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct MeUserWire {
+    pub(super) id: String,
+    pub(super) username: String,
+    pub(super) global_name: Option<String>,
+    pub(super) avatar_url: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct MeGuildWire {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) icon: Option<String>,
+    pub(super) manage: bool,
+    pub(super) access: MeGuildAccess,
+    pub(super) can_ban_members: bool,
+    pub(super) can_delete_cases: bool,
+    pub(super) can_handle_deletions: bool,
+    pub(super) enrolled: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct MeEnrollmentGuildWire {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) icon: Option<String>,
+    pub(super) enrolled: bool,
+    pub(super) enrollment_status: crate::db::ManagedServerStatus,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct MePreviewWire {
+    pub(super) guild_id: String,
+    pub(super) profile: preview::PreviewProfile,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct MeResponse {
+    pub(super) user: MeUserWire,
+    pub(super) guilds: Vec<MeGuildWire>,
+    pub(super) enrollment_guilds: Vec<MeEnrollmentGuildWire>,
+    pub(super) enrollment_statuses:
+        std::collections::BTreeMap<String, crate::db::ManagedServerStatus>,
+    pub(super) role_scope_missing: bool,
+    pub(super) role_discovery_incomplete: bool,
+    pub(super) is_bot_owner: bool,
+    pub(super) is_system_admin: bool,
+    pub(super) install_url: Option<String>,
+    pub(super) can_enroll_server: bool,
+    pub(super) can_request_server_enrollment: bool,
+    pub(super) needs_server_approval: bool,
+    pub(super) preview: Option<MePreviewWire>,
+}
+
 async fn api_me(
     state: axum::extract::State<Arc<ApiState>>,
     session: Session,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<MeResponse>> {
     let mut auth = require_auth(&state, &session).await?;
     let owner = is_bot_owner(&state, &auth);
     let profile_access = if preview::current().is_some() {
@@ -1789,13 +1865,13 @@ async fn api_me(
                     .filter_map(|guild| {
                         let id = guild.id.parse().ok()?;
                         let status = profile.managed_enrollments.get(&id)?.status;
-                        Some(serde_json::json!({
-                            "id": guild.id,
-                            "name": guild.name,
-                            "icon": guild.icon,
-                            "enrolled": false,
-                            "enrollment_status": status,
-                        }))
+                        Some(MeEnrollmentGuildWire {
+                            id: guild.id.clone(),
+                            name: guild.name.clone(),
+                            icon: guild.icon.clone(),
+                            enrolled: false,
+                            enrollment_status: status,
+                        })
                     })
                     .collect();
                 if !profile.blocked_guilds.is_empty() {
@@ -1822,8 +1898,8 @@ async fn api_me(
     };
     let (role_guilds, role_scope_missing, role_discovery_incomplete, enrolled) =
         role_access_guilds(&state, &session, &auth).await;
-    let mut enrollment_statuses = std::collections::HashMap::new();
-    let guilds: Vec<serde_json::Value> = auth
+    let mut enrollment_statuses = std::collections::BTreeMap::new();
+    let guilds: Vec<MeGuildWire> = auth
         .guilds
         .iter()
         .filter_map(|g| {
@@ -1847,46 +1923,45 @@ async fn api_me(
                 let id = g.id.parse().ok()?;
                 profile.managed_enrollments.get(&id)
             }) {
-                enrollment_statuses.insert(g.id.as_str(), server.status);
+                enrollment_statuses.insert(g.id.clone(), server.status);
             }
-            Some(serde_json::json!({
-                "id": g.id,
-                "name": g.name,
-                "icon": g.icon,
-                "manage": g.manage_permission(),
-                "access": access.map_or("none", GuildAccess::as_str),
-                "can_ban_members": g.ban_members_permission(),
-                "can_delete_cases": g.administrator_permission(),
-                "can_handle_deletions": moderator,
-                "enrolled": enrolled_guilds.is_none_or(|guilds| {
-                    g.id.parse::<i64>().is_ok_and(|id| guilds.contains(&id))
-                }),
-            }))
+            Some(MeGuildWire {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                icon: g.icon.clone(),
+                manage: g.manage_permission(),
+                access: MeGuildAccess::from(access),
+                can_ban_members: g.ban_members_permission(),
+                can_delete_cases: g.administrator_permission(),
+                can_handle_deletions: moderator,
+                enrolled: enrolled_guilds
+                    .is_none_or(|guilds| g.id.parse::<i64>().is_ok_and(|id| guilds.contains(&id))),
+            })
         })
         .collect();
-    Ok(Json(serde_json::json!({
-        "user": {
-            "id": auth.user.id,
-            "username": auth.user.username,
-            "global_name": auth.user.global_name,
-            "avatar_url": auth.user.avatar_url(),
+    Ok(Json(MeResponse {
+        user: MeUserWire {
+            id: auth.user.id.clone(),
+            username: auth.user.username.clone(),
+            global_name: auth.user.global_name.clone(),
+            avatar_url: auth.user.avatar_url(),
         },
-        "guilds": guilds,
-        "enrollment_guilds": enrollment_guilds,
-        "enrollment_statuses": enrollment_statuses,
-        "role_scope_missing": role_scope_missing,
-        "role_discovery_incomplete": auth.guild_discovery_incomplete || role_discovery_incomplete,
-        "is_bot_owner": owner,
-        "is_system_admin": is_system_admin,
-        "install_url": install_url,
-        "can_enroll_server": can_enroll_server,
-        "can_request_server_enrollment": preview::current().is_none(),
-        "needs_server_approval": needs_server_approval,
-        "preview": preview::current().map(|preview| serde_json::json!({
-            "guild_id": preview.guild_id.to_string(),
-            "profile": preview.profile,
-        })),
-    })))
+        guilds,
+        enrollment_guilds,
+        enrollment_statuses,
+        role_scope_missing,
+        role_discovery_incomplete: auth.guild_discovery_incomplete || role_discovery_incomplete,
+        is_bot_owner: owner,
+        is_system_admin,
+        install_url,
+        can_enroll_server,
+        can_request_server_enrollment: preview::current().is_none(),
+        needs_server_approval,
+        preview: preview::current().map(|preview| MePreviewWire {
+            guild_id: preview.guild_id.to_string(),
+            profile: preview.profile,
+        }),
+    }))
 }
 
 #[cfg(feature = "embed-ui")]

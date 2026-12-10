@@ -10,6 +10,7 @@ import * as auditModel from "../frontend/audit-model.js";
 import * as caseFormat from "../frontend/case-format.js";
 import * as commandModel from "../frontend/command-model.js";
 import * as costsModel from "../frontend/costs-model.js";
+import * as enrollmentModel from "../frontend/enrollment-model.js";
 import * as formatNumbers from "../frontend/format-numbers.js";
 import * as markdownPreview from "../frontend/markdown-preview.js";
 import * as membersModel from "../frontend/members-model.js";
@@ -36,6 +37,7 @@ function loadFrontend(fetchImpl, clock, timers) {
     ...caseFormat,
     ...commandModel,
     ...costsModel,
+    ...enrollmentModel,
     ...formatNumbers,
     ...markdownPreview,
     ...membersModel,

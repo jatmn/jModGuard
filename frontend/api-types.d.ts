@@ -1113,6 +1113,200 @@ export type BunnyCostProviderWire =
   | { readonly status: "unavailable"; readonly reason: string }
   | ({ readonly status: "configured" } & BunnyCostReportWire);
 
+export type MeGuildAccess = "none" | "dashboard" | "moderator" | "settings" | "manage";
+
+export type AccessLevel = "dashboard" | "moderator" | "settings";
+
+export type PreviewProfile = "administrator" | "moderator" | "settings" | "member";
+
+export type ServerEnrollmentStatus = "pending" | "approved" | "active" | "ended" | "denied";
+
+export type ManagedServerStatus = "set_up" | "pending" | "bot_not_invited" | "not_enrolled";
+
+export type ManagedGuildRole = "owner" | "administrator" | "manage_server";
+
+export type AdminReviewDecision = "approve" | "deny";
+
+export type ServerAdminErrorCode =
+  | "server_admin_grant_required"
+  | "server_admin_changed"
+  | "server_admin_guild_in_use"
+  | "server_admin_limit"
+  | "server_admin_awaiting_membership"
+  | "server_admin_approval_required"
+  | "server_enrollment_rate_limited";
+
+export interface MeUserWire {
+  readonly id: string;
+  readonly username: string;
+  readonly global_name: string | null;
+  readonly avatar_url: string;
+}
+
+export interface MeGuildWire {
+  readonly id: string;
+  readonly name: string;
+  readonly icon: string | null;
+  readonly manage: boolean;
+  readonly access: MeGuildAccess;
+  readonly can_ban_members: boolean;
+  readonly can_delete_cases: boolean;
+  readonly can_handle_deletions: boolean;
+  readonly enrolled: boolean;
+}
+
+export interface MeEnrollmentGuildWire {
+  readonly id: string;
+  readonly name: string;
+  readonly icon: string | null;
+  readonly enrolled: boolean;
+  readonly enrollment_status: ManagedServerStatus;
+}
+
+export interface MePreviewWire {
+  readonly guild_id: string;
+  readonly profile: PreviewProfile;
+}
+
+export interface MeResponseWire {
+  readonly user: MeUserWire;
+  readonly guilds: readonly MeGuildWire[];
+  readonly enrollment_guilds: readonly MeEnrollmentGuildWire[];
+  readonly enrollment_statuses: Readonly<Partial<Record<string, ManagedServerStatus>>>;
+  readonly role_scope_missing: boolean;
+  readonly role_discovery_incomplete: boolean;
+  readonly is_bot_owner: boolean;
+  readonly is_system_admin: boolean;
+  readonly install_url: string | null;
+  readonly can_enroll_server: boolean;
+  readonly can_request_server_enrollment: boolean;
+  readonly needs_server_approval: boolean;
+  readonly preview: MePreviewWire | null;
+}
+
+export interface AccessRoleWire {
+  readonly role_id: string;
+  readonly level: AccessLevel;
+}
+
+export interface AccessRolesResponseWire {
+  readonly roles: readonly AccessRoleWire[];
+  readonly revision: string;
+  readonly ttl_secs: number;
+  readonly case_delete_roles?: readonly string[];
+}
+
+export interface AccessRolesSaveResponseWire {
+  readonly revision: string;
+  readonly roles: readonly AccessRoleWire[];
+}
+
+export interface AccessRolesBodyWire {
+  readonly roles: readonly AccessRoleWire[];
+  readonly revision: string;
+}
+
+export interface GrantBodyWire {
+  readonly user_id: string;
+}
+
+export interface GrantRevisionWire {
+  readonly grant_id: string;
+}
+
+export interface RequestRevisionWire {
+  readonly request_id: string;
+}
+
+export interface EnrollmentSubmissionWire {
+  readonly grant_id?: string | null;
+}
+
+export interface RemoveEnrollmentBodyWire {
+  readonly enrollment_id: string;
+  readonly request_id?: string | null;
+}
+
+export interface SetLimitBodyWire {
+  readonly grant_id: string;
+  readonly server_limit: number;
+}
+
+export interface RevokeGuildBodyWire {
+  readonly grant_id: string;
+  readonly request_id: string;
+}
+
+export interface ServerAdminGrantWire {
+  readonly user_id: string;
+  readonly grant_id: string;
+  readonly server_limit: number;
+}
+
+export interface ServerAdminRequestWire {
+  readonly user_id: string;
+  readonly request_id: string;
+  readonly origin_guild_id: string;
+  readonly denied: boolean;
+}
+
+export interface ServerEnrollmentRequestWire {
+  readonly guild_id: string;
+  readonly user_id: string;
+  readonly request_id: string;
+  readonly guild_name: string;
+  readonly status: ServerEnrollmentStatus;
+  readonly needs_install: boolean;
+  readonly needs_admin_approval: boolean;
+}
+
+export interface ServerEnrollmentRemovalWire {
+  readonly enrollment_id: string;
+  readonly request_id: string | null;
+}
+
+export interface ManagedServerAdminWire extends ServerAdminGrantWire {
+  readonly guilds: readonly ServerEnrollmentRequestWire[];
+}
+
+export interface ServerAdminsListResponseWire {
+  readonly admins: readonly ManagedServerAdminWire[];
+}
+
+export interface ServerEnrollmentReviewQueueWire {
+  readonly admin_requests: readonly ServerAdminRequestWire[];
+  readonly requests: readonly ServerEnrollmentRequestWire[];
+}
+
+export interface AdminRequestSummaryWire {
+  readonly denied: boolean;
+}
+
+export interface EnrollmentCandidateWire {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface ManagedServerWire {
+  readonly id: string;
+  readonly name: string;
+  readonly icon: string | null;
+  readonly status: ManagedServerStatus;
+  readonly role: ManagedGuildRole;
+  readonly member_count: number | null;
+  readonly can_request: boolean;
+  readonly removal: ServerEnrollmentRemovalWire | null;
+}
+
+export interface EnrollmentsResponseWire {
+  readonly grant: ServerAdminGrantWire | null;
+  readonly admin_request: AdminRequestSummaryWire | null;
+  readonly requests: readonly ServerEnrollmentRequestWire[];
+  readonly unavailable_reservations: number;
+  readonly guilds: readonly EnrollmentCandidateWire[];
+  readonly managed_servers: readonly ManagedServerWire[];
+}
+
 export interface ApiContractFixtures {
   readonly deletions: {
     readonly origins: readonly DeletionOrigin[];
@@ -1235,5 +1429,34 @@ export interface ApiContractFixtures {
     readonly sample_not_configured: Extract<BunnyCostProviderWire, { readonly status: "not_configured" }>;
     readonly sample_unavailable: Extract<BunnyCostProviderWire, { readonly status: "unavailable" }>;
     readonly sample_configured: Extract<BunnyCostProviderWire, { readonly status: "configured" }>;
+  };
+  readonly session: {
+    readonly guild_access_levels: readonly MeGuildAccess[];
+    readonly access_levels: readonly AccessLevel[];
+    readonly preview_profiles: readonly PreviewProfile[];
+    readonly sample_me: MeResponseWire;
+    readonly sample_access_roles: AccessRolesResponseWire;
+    readonly sample_access_roles_without_delete: AccessRolesResponseWire;
+    readonly sample_access_roles_save: AccessRolesSaveResponseWire;
+    readonly sample_access_roles_body: AccessRolesBodyWire;
+  };
+  readonly enrollments: {
+    readonly enrollment_statuses: readonly ServerEnrollmentStatus[];
+    readonly managed_server_statuses: readonly ManagedServerStatus[];
+    readonly managed_guild_roles: readonly ManagedGuildRole[];
+    readonly admin_reviews: readonly AdminReviewDecision[];
+    readonly error_codes: readonly ServerAdminErrorCode[];
+    readonly sample_enrollments: EnrollmentsResponseWire;
+    readonly sample_review_queue: ServerEnrollmentReviewQueueWire;
+    readonly sample_admins_list: ServerAdminsListResponseWire;
+    readonly sample_request_bodies: {
+      readonly grant: GrantBodyWire;
+      readonly grant_revision: GrantRevisionWire;
+      readonly request_revision: RequestRevisionWire;
+      readonly submission: EnrollmentSubmissionWire;
+      readonly remove: RemoveEnrollmentBodyWire;
+      readonly set_limit: SetLimitBodyWire;
+      readonly revoke_guild: RevokeGuildBodyWire;
+    };
   };
 }

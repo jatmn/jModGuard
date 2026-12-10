@@ -7,71 +7,86 @@ use crate::db::guild_data::{AccessLevel, AccessRole};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRoleWire {
-    role_id: String,
-    level: AccessLevel,
+    pub(super) role_id: String,
+    pub(super) level: AccessLevel,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRolesBody {
-    roles: Vec<AccessRoleWire>,
-    revision: String,
+    pub(super) roles: Vec<AccessRoleWire>,
+    pub(super) revision: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct AccessRolesRead {
     #[serde(default)]
-    include_case_delete_roles: bool,
+    pub(super) include_case_delete_roles: bool,
 }
 
-fn roles_wire(roles: Vec<AccessRole>) -> Vec<serde_json::Value> {
+#[derive(Debug, Serialize)]
+pub(super) struct AccessRolesResponse {
+    pub(super) roles: Vec<AccessRoleWire>,
+    pub(super) revision: String,
+    pub(super) ttl_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) case_delete_roles: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct AccessRolesSaveResponse {
+    pub(super) revision: String,
+    pub(super) roles: Vec<AccessRoleWire>,
+}
+
+fn roles_wire(roles: Vec<AccessRole>) -> Vec<AccessRoleWire> {
     roles
         .into_iter()
-        .map(|role| serde_json::json!({ "role_id": role.role_id.to_string(), "level": role.level }))
+        .map(|role| AccessRoleWire {
+            role_id: role.role_id.to_string(),
+            level: role.level,
+        })
         .collect()
 }
 
-pub async fn get_access_roles(
+pub(super) async fn get_access_roles(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Query(query): Query<AccessRolesRead>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<AccessRolesResponse>> {
     let auth = authorize_manage_guild(&app, &session, guild_id).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let enrollment = super::authorized_enrollment(&auth, guild_id)?;
     let (store, scope) = app.tenant.live(enrollment).await?;
     let settings = store.tenant_settings(scope).await?;
-    let mut response = serde_json::json!({
-        "roles": roles_wire(settings.access_roles),
-        "revision": settings.revision,
-        "ttl_secs": super::MEMBER_ROLES_TTL.as_secs(),
-    });
-    if query.include_case_delete_roles {
+    let case_delete_roles = query.include_case_delete_roles.then(|| {
         let can_delete = super::cases::can_delete_cases(&auth, guild_id);
-        response["case_delete_roles"] = serde_json::json!(super::cases::case_delete_roles_wire(
-            settings.case_delete_roles,
-            can_delete
-        ));
-    }
-    Ok(Json(response))
+        super::cases::case_delete_roles_wire(settings.case_delete_roles, can_delete)
+    });
+    Ok(Json(AccessRolesResponse {
+        roles: roles_wire(settings.access_roles),
+        revision: settings.revision,
+        ttl_secs: super::MEMBER_ROLES_TTL.as_secs(),
+        case_delete_roles,
+    }))
 }
 
-pub async fn put_access_roles(
+pub(super) async fn put_access_roles(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<AccessRolesBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<AccessRolesSaveResponse>> {
     let auth = authorize_manage_guild(&app, &session, guild_id).await?;
     super::check_page_enrollment(&auth, guild_id, &headers)?;
     let enrollment = super::authorized_enrollment(&auth, guild_id)?;
@@ -117,7 +132,5 @@ pub async fn put_access_roles(
             "web ui access roles changed"
         );
     }
-    Ok(Json(
-        serde_json::json!({ "revision": revision, "roles": roles }),
-    ))
+    Ok(Json(AccessRolesSaveResponse { revision, roles }))
 }

@@ -1692,6 +1692,178 @@
       "other_channel"
     ]
   },
+  "enrollments": {
+    "admin_reviews": [
+      "approve",
+      "deny"
+    ],
+    "enrollment_statuses": [
+      "pending",
+      "approved",
+      "active",
+      "ended",
+      "denied"
+    ],
+    "error_codes": [
+      "server_admin_grant_required",
+      "server_admin_changed",
+      "server_admin_guild_in_use",
+      "server_admin_limit",
+      "server_admin_awaiting_membership",
+      "server_admin_approval_required",
+      "server_enrollment_rate_limited"
+    ],
+    "managed_guild_roles": [
+      "owner",
+      "administrator",
+      "manage_server"
+    ],
+    "managed_server_statuses": [
+      "set_up",
+      "pending",
+      "bot_not_invited",
+      "not_enrolled"
+    ],
+    "sample_admins_list": {
+      "admins": [
+        {
+          "grant_id": "0123456789abcdef0123456789abcdef",
+          "guilds": [
+            {
+              "guild_id": "345678901234567890",
+              "guild_name": "Approved Server",
+              "needs_admin_approval": false,
+              "needs_install": true,
+              "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "status": "approved",
+              "user_id": "9007199254740993"
+            }
+          ],
+          "server_limit": 5,
+          "user_id": "9007199254740993"
+        }
+      ]
+    },
+    "sample_enrollments": {
+      "admin_request": {
+        "denied": false
+      },
+      "grant": {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "server_limit": 5,
+        "user_id": "9007199254740993"
+      },
+      "guilds": [
+        {
+          "id": "456789012345678901",
+          "name": "Candidate Server"
+        }
+      ],
+      "managed_servers": [
+        {
+          "can_request": false,
+          "icon": "icon_hash_1",
+          "id": "123456789012345678",
+          "member_count": 1420,
+          "name": "Example Server",
+          "removal": {
+            "enrollment_id": "cccccccccccccccccccccccccccccccc",
+            "request_id": "dddddddddddddddddddddddddddddddd"
+          },
+          "role": "owner",
+          "status": "set_up"
+        },
+        {
+          "can_request": false,
+          "icon": null,
+          "id": "345678901234567890",
+          "member_count": null,
+          "name": "Approved Server",
+          "removal": null,
+          "role": "administrator",
+          "status": "pending"
+        },
+        {
+          "can_request": true,
+          "icon": null,
+          "id": "456789012345678901",
+          "member_count": 250,
+          "name": "Candidate Server",
+          "removal": null,
+          "role": "manage_server",
+          "status": "not_enrolled"
+        }
+      ],
+      "requests": [
+        {
+          "guild_id": "234567890123456789",
+          "guild_name": "Pending Server",
+          "needs_admin_approval": false,
+          "needs_install": false,
+          "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "status": "pending",
+          "user_id": "9007199254740993"
+        },
+        {
+          "guild_id": "345678901234567890",
+          "guild_name": "Approved Server",
+          "needs_admin_approval": false,
+          "needs_install": true,
+          "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "status": "approved",
+          "user_id": "9007199254740993"
+        }
+      ],
+      "unavailable_reservations": 1
+    },
+    "sample_request_bodies": {
+      "grant": {
+        "user_id": "9007199254740993"
+      },
+      "grant_revision": {
+        "grant_id": "0123456789abcdef0123456789abcdef"
+      },
+      "remove": {
+        "enrollment_id": "cccccccccccccccccccccccccccccccc",
+        "request_id": "dddddddddddddddddddddddddddddddd"
+      },
+      "request_revision": {
+        "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "revoke_guild": {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "set_limit": {
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "server_limit": 5
+      },
+      "submission": {
+        "grant_id": "0123456789abcdef0123456789abcdef"
+      }
+    },
+    "sample_review_queue": {
+      "admin_requests": [
+        {
+          "denied": false,
+          "origin_guild_id": "123456789012345678",
+          "request_id": "fedcba9876543210fedcba9876543210",
+          "user_id": "234567890123456789"
+        }
+      ],
+      "requests": [
+        {
+          "guild_id": "234567890123456789",
+          "guild_name": "Pending Server",
+          "needs_admin_approval": false,
+          "needs_install": false,
+          "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "status": "pending",
+          "user_id": "9007199254740993"
+        }
+      ]
+    }
+  },
   "list_controls": {
     "sort_directions": [
       "asc",
@@ -2026,6 +2198,116 @@
         "error": "Save outcome unavailable. Check the current configuration before saving again."
       },
       "status": 409
+    }
+  },
+  "session": {
+    "access_levels": [
+      "dashboard",
+      "moderator",
+      "settings"
+    ],
+    "guild_access_levels": [
+      "none",
+      "dashboard",
+      "moderator",
+      "settings",
+      "manage"
+    ],
+    "preview_profiles": [
+      "administrator",
+      "moderator",
+      "settings",
+      "member"
+    ],
+    "sample_access_roles": {
+      "case_delete_roles": [
+        "567890123456789012"
+      ],
+      "revision": "rev_access_01",
+      "roles": [
+        {
+          "level": "moderator",
+          "role_id": "345678901234567890"
+        },
+        {
+          "level": "settings",
+          "role_id": "456789012345678901"
+        }
+      ],
+      "ttl_secs": 240
+    },
+    "sample_access_roles_body": {
+      "revision": "rev_access_01",
+      "roles": [
+        {
+          "level": "settings",
+          "role_id": "345678901234567890"
+        }
+      ]
+    },
+    "sample_access_roles_save": {
+      "revision": "rev_access_03",
+      "roles": [
+        {
+          "level": "settings",
+          "role_id": "345678901234567890"
+        }
+      ]
+    },
+    "sample_access_roles_without_delete": {
+      "revision": "rev_access_02",
+      "roles": [
+        {
+          "level": "dashboard",
+          "role_id": "345678901234567890"
+        }
+      ],
+      "ttl_secs": 240
+    },
+    "sample_me": {
+      "can_enroll_server": true,
+      "can_request_server_enrollment": true,
+      "enrollment_guilds": [
+        {
+          "enrolled": false,
+          "enrollment_status": "pending",
+          "icon": null,
+          "id": "234567890123456789",
+          "name": "Pending Server"
+        }
+      ],
+      "enrollment_statuses": {
+        "123456789012345678": "set_up"
+      },
+      "guilds": [
+        {
+          "access": "manage",
+          "can_ban_members": true,
+          "can_delete_cases": true,
+          "can_handle_deletions": true,
+          "enrolled": true,
+          "icon": "icon_hash_1",
+          "id": "123456789012345678",
+          "manage": true,
+          "name": "Example Server"
+        }
+      ],
+      "install_url": "https://discord.com/oauth2/authorize?client_id=1234567890",
+      "is_bot_owner": false,
+      "is_system_admin": true,
+      "needs_server_approval": false,
+      "preview": {
+        "guild_id": "123456789012345678",
+        "profile": "moderator"
+      },
+      "role_discovery_incomplete": false,
+      "role_scope_missing": false,
+      "user": {
+        "avatar_url": "https://cdn.discordapp.com/avatars/9007199254740993/abcdef0123456789.png",
+        "global_name": "Admin User",
+        "id": "9007199254740993",
+        "username": "admin_user"
+      }
     }
   }
 }
