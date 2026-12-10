@@ -11,9 +11,15 @@ pub const MAX_NOTE_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
-    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_i64_str",
+        deserialize_with = "crate::ids::de_i64"
+    )]
     pub id: i64,
-    #[serde(serialize_with = "crate::ids::ser_i64_str")]
+    #[serde(
+        serialize_with = "crate::ids::ser_i64_str",
+        deserialize_with = "crate::ids::de_i64"
+    )]
     pub guild_id: i64,
     pub kind: String,
     pub value: String,

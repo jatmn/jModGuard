@@ -1886,10 +1886,6 @@ if [[ "$untyped_json_self" != "15:sync_handler,19:direct_untyped,20:multi_line_u
   fail "untyped web JSON ratchet scanner self-test failed (hits: ${untyped_json_self:-none})"
 fi
 
-declare -A web_untyped_json_caps=(
-  ["crates/api/src/web/api.rs"]=35
-)
-
 web_all_rs=()
 while IFS= read -r -d '' path; do
   web_all_rs+=("$path")
@@ -1910,14 +1906,8 @@ for path in "${web_all_rs[@]}"; do
 done
 
 if [ "${#web_prod_rs[@]}" -eq 0 ]; then
-  fail 'untyped web JSON ratchet found no crates/api/src/web production Rust files'
+  fail 'untyped web JSON check found no crates/api/src/web production Rust files'
 fi
-
-for cap_rel in "${!web_untyped_json_caps[@]}"; do
-  if [[ ! -f "$root/$cap_rel" ]]; then
-    fail "Stale untyped Json<Value> cap entry for missing file: $cap_rel (remove it from scripts/check-service-boundaries.sh)"
-  fi
-done
 
 declare -A web_untyped_json_counts=()
 while IFS= read -r hit; do
@@ -1927,20 +1917,14 @@ while IFS= read -r hit; do
   web_untyped_json_counts["$rel"]=$(( ${web_untyped_json_counts["$rel"]:-0} + 1 ))
 done < <(untyped_web_json_hits "${web_prod_rs[@]}")
 
-web_untyped_total=0
 for path in "${web_prod_rs[@]}"; do
   rel="${path#"$root"/}"
   count="${web_untyped_json_counts["$rel"]:-0}"
-  cap="${web_untyped_json_caps["$rel"]:-0}"
-  web_untyped_total=$((web_untyped_total + count))
-  if (( count > cap )); then
-    fail "Untyped Json<Value> response ratchet exceeded in ${rel} (${count} > cap ${cap}); return a typed Serialize struct with a wire contract instead"
-  fi
-  if (( count < cap )); then
-    fail "Untyped Json<Value> response count dropped in ${rel} (${count} < cap ${cap}); lower its cap in scripts/check-service-boundaries.sh to lock in progress"
+  if (( count > 0 )); then
+    fail "Untyped Json<Value> response forbidden in ${rel} (${count} hit(s)); return a typed Serialize struct with a wire contract instead"
   fi
 done
-echo "Web API untyped Json<Value> ratchet passes (${web_untyped_total} legacy handlers across ${#web_untyped_json_caps[@]} files; all other modules locked at 0)"
+echo "Web API untyped Json<Value> check passes (0 untyped handlers across ${#web_prod_rs[@]} production web modules)"
 
 check_tree() {
   local package="$1"
