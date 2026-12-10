@@ -238,25 +238,25 @@ expect_reject 'new web module with aliased untyped Reply' 'Untyped Json<Value> r
 
 # 19. Exceeding a legacy web module's untyped Json<Value> cap must fail.
 seed_project
-cat >>"$project/crates/api/src/web/directory.rs" <<'RS'
+cat >>"$project/crates/api/src/web/members.rs" <<'RS'
 
-pub async fn extra_untyped() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn extra_untyped() -> ApiResult<Json<serde_json::Value>> {
     todo!()
 }
 RS
-expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/directory.rs (2 > cap 1)'
+expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/members.rs (6 > cap 5)'
 
 # 20. Lowering a legacy web module's untyped count without tightening its cap must fail.
 seed_project
-awk '{ gsub(/Result<Json<Value>, \(StatusCode, Json<Value>\)>/, "Result<Json<DirectoryResponse>, (StatusCode, Json<Value>)>"); print }' \
-  "$project/crates/api/src/web/directory.rs" >"$project/crates/api/src/web/directory.rs.tmp"
-mv "$project/crates/api/src/web/directory.rs.tmp" "$project/crates/api/src/web/directory.rs"
-expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/directory.rs (0 < cap 1)'
+awk '{ if (!done && sub(/ApiResult<Json<serde_json::Value>>/, "ApiResult<Json<TypedMembers>>")) done = 1; print }' \
+  "$project/crates/api/src/web/members.rs" >"$project/crates/api/src/web/members.rs.tmp"
+mv "$project/crates/api/src/web/members.rs.tmp" "$project/crates/api/src/web/members.rs"
+expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/members.rs (4 < cap 5)'
 
 # 21. Deleting a legacy web module without removing its cap entry must fail.
 seed_project
-rm -f "$project/crates/api/src/web/directory.rs"
-expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/directory.rs'
+rm -f "$project/crates/api/src/web/members.rs"
+expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/members.rs'
 
 # 22. Constructing Json(json!(...)) inside an impl IntoResponse / Response body must fail.
 seed_project

@@ -55,23 +55,23 @@ impl UsageCache {
 
 #[derive(Default)]
 pub struct CacheState {
-    overview: Option<UsageSnapshot>,
-    detail: HashMap<String, UsageSnapshot>,
+    overview: Option<UsageSnapshot<UsageOverviewResponse>>,
+    detail: HashMap<String, UsageSnapshot<UsageRecord>>,
 }
 
-struct UsageSnapshot {
+struct UsageSnapshot<T> {
     cached_at: Option<Instant>,
-    value: Value,
+    value: T,
 }
 
-enum CachedUsage<'a> {
+enum CachedUsage<'a, T> {
     Missing,
-    Fresh(&'a Value),
+    Fresh(&'a T),
     Expired,
 }
 
-impl UsageSnapshot {
-    fn new(value: Value) -> Self {
+impl<T> UsageSnapshot<T> {
+    fn new(value: T) -> Self {
         Self {
             cached_at: Some(Instant::now()),
             value,
@@ -79,7 +79,7 @@ impl UsageSnapshot {
     }
 
     #[cfg(test)]
-    fn expired(value: Value) -> Self {
+    fn expired(value: T) -> Self {
         Self {
             cached_at: None,
             value,
@@ -88,7 +88,7 @@ impl UsageSnapshot {
 
     // Cache age is separate from measurement quality: a newly cached fallback
     // still contains stale/unavailable measurements and never grants capacity.
-    fn lookup(sample: Option<&Self>, ttl: Duration) -> CachedUsage<'_> {
+    fn lookup(sample: Option<&Self>, ttl: Duration) -> CachedUsage<'_, T> {
         match sample {
             None => CachedUsage::Missing,
             Some(sample) if sample.cached_at.is_some_and(|at| at.elapsed() < ttl) => {
@@ -103,7 +103,7 @@ fn error(status: StatusCode, message: &'static str) -> (StatusCode, Json<Value>)
     (status, Json(json!({"error":message})))
 }
 
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Reply<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 
 pub(super) async fn authorize(
     app: &Arc<ApiState>,
@@ -137,14 +137,14 @@ pub(super) async fn authorize(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum DatabaseKind {
+pub enum DatabaseKind {
     Core,
     Guild,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum UsageHealthStatus {
+pub enum UsageHealthStatus {
     Normal,
     Pressure,
     CapturePaused,
@@ -154,30 +154,124 @@ pub(super) enum UsageHealthStatus {
     Unavailable,
 }
 
-pub(super) fn policy(policy: StorePolicy) -> Value {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StorePolicyWire {
+    Shared,
+    Dedicated { guild_id: String },
+}
+
+pub(super) fn policy(policy: StorePolicy) -> StorePolicyWire {
     match policy {
-        StorePolicy::Shared => json!({"kind":"shared"}),
-        StorePolicy::Dedicated { guild_id } => {
-            json!({"kind":"dedicated","guild_id":guild_id.to_string()})
-        }
+        StorePolicy::Shared => StorePolicyWire::Shared,
+        StorePolicy::Dedicated { guild_id } => StorePolicyWire::Dedicated {
+            guild_id: guild_id.to_string(),
+        },
     }
 }
 
 pub(super) struct UsageTarget {
     pub(super) id: String,
     pub(super) kind: DatabaseKind,
-    pub(super) policy: Value,
+    pub(super) policy: Option<StorePolicyWire>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageMeasurementWire {
+    pub source: &'static str,
+    pub sampled_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub stale: bool,
+    pub capability: &'static str,
+    pub error_code: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageExternalStorageWire {
+    pub bytes: Option<u64>,
+    pub sampled_at: Option<i64>,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsagePolicyLimitsWire {
+    pub provider_hard_limit_bytes: u64,
+    pub pressure_bytes: u64,
+    pub capture_pause_bytes: u64,
+    pub growth_stop_bytes: u64,
+    pub snapshot_budget_bytes: u64,
+    pub effective_snapshot_allowance_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageApplicationAdmissionWire {
+    pub api_process_growth_paused: Option<bool>,
+    pub api_startup_deferred: Option<bool>,
+    pub api_reason: Option<&'static str>,
+    pub bot_cross_process_guard: &'static str,
+    pub last_successful_check_at: Option<i64>,
+    pub last_primary_sample_at: Option<i64>,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageCaptureWire {
+    pub status: String,
+    pub reason: Option<String>,
+    pub heartbeat_age_ms: Option<i64>,
+    pub configured_retention_hours: u64,
+    pub oldest_available_snapshot_at_ms: Option<i64>,
+    pub cleanup_status: &'static str,
+    pub epoch: Option<u64>,
+    pub counters_reset_at_ms: Option<i64>,
+    pub retained_count: Option<u64>,
+    pub lost_count: Option<u64>,
+    pub expired_count: Option<u64>,
+    pub evicted_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageRecord {
+    pub id: String,
+    pub kind: DatabaseKind,
+    pub role: DatabaseKind,
+    pub label: &'static str,
+    pub policy: Option<StorePolicyWire>,
+    pub availability: &'static str,
+    pub status: UsageHealthStatus,
+    pub stale: bool,
+    pub measurement: UsageMeasurementWire,
+    pub provider_usage: UsageExternalStorageWire,
+    pub limit_bytes: u64,
+    pub policy_limits: UsagePolicyLimitsWire,
+    pub application_admission: UsageApplicationAdmissionWire,
+    pub snapshot_budget_bytes: u64,
+    pub snapshot_usage_estimate_bytes: Option<u64>,
+    pub headroom_bytes: Option<u64>,
+    pub percent_of_limit: Option<f64>,
+    pub usage: Option<DatabaseUsage>,
+    pub capture_status: String,
+    pub cleanup_status: &'static str,
+    pub capture: UsageCaptureWire,
+    pub external_evidence_storage: UsageExternalStorageWire,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageOverviewResponse {
+    pub databases: Vec<UsageRecord>,
+    pub catalog_status: &'static str,
+    pub generated_at: i64,
 }
 
 fn measured(
     id: String,
     kind: DatabaseKind,
-    policy: Value,
+    policy: Option<StorePolicyWire>,
     usage: Option<DatabaseUsage>,
     stale: bool,
-    error_code: Option<&str>,
+    error_code: Option<&'static str>,
     runtime: Option<jmodguard::db::CapacityRuntimeStatus>,
-) -> Value {
+) -> UsageRecord {
     measured_at(
         UsageTarget { id, kind, policy },
         usage,
@@ -192,10 +286,10 @@ pub(super) fn measured_at(
     target: UsageTarget,
     usage: Option<DatabaseUsage>,
     stale: bool,
-    error_code: Option<&str>,
+    error_code: Option<&'static str>,
     runtime: Option<jmodguard::db::CapacityRuntimeStatus>,
     now_ms: i64,
-) -> Value {
+) -> UsageRecord {
     let UsageTarget { id, kind, policy } = target;
     let allocated = usage.as_ref().map(|u| u.allocated_bytes);
     let status = match allocated {
@@ -222,13 +316,13 @@ pub(super) fn measured_at(
                 .is_some_and(|at| at <= now_ms && now_ms - at <= 300_000) =>
         {
             if h.capacity_paused {
-                "paused"
+                "paused".to_owned()
             } else {
-                h.state.as_str()
+                h.state.clone()
             }
         }
-        Some(_) => "stale",
-        None => "unavailable",
+        Some(_) => "stale".to_owned(),
+        None => "unavailable".to_owned(),
     };
     let cleanup_status = match health {
         Some(h)
@@ -256,54 +350,91 @@ pub(super) fn measured_at(
     let effective_allowance: Option<u64> = None;
     let label = if kind == DatabaseKind::Core {
         "Core database"
-    } else if policy["kind"] == "shared" {
+    } else if matches!(policy, Some(StorePolicyWire::Shared)) {
         "Shared guild database"
     } else {
         "Dedicated guild database"
     };
-    json!({
-        "id":id,"kind":kind,"role":kind,"label":label,"policy":policy,
-        "availability":if usage.is_some() {"available"} else {"unavailable"},
-        "status":status,"stale":stale,
-        "measurement":{"source":"sqlite_primary_pragma","sampled_at":last_success_at,
-            "last_success_at":last_success_at,"stale":stale,
-            "capability":if usage.is_some() {"available"} else {"unavailable"},
-            "error_code":error_code},
-        "provider_usage":{"bytes":null,"sampled_at":null,"source":"unavailable"},
-        "limit_bytes":DATABASE_LIMIT_BYTES,
-        "policy_limits":{"provider_hard_limit_bytes":DATABASE_LIMIT_BYTES,
-            "pressure_bytes":PRESSURE_BYTES,"capture_pause_bytes":SNAPSHOT_PAUSE_BYTES,
-            "growth_stop_bytes":GROWTH_STOP_BYTES,"snapshot_budget_bytes":SNAPSHOT_BUDGET_BYTES,
-            "effective_snapshot_allowance_bytes":effective_allowance},
-        "application_admission":{"api_process_growth_paused":runtime.as_ref().map(|r|r.growth_paused),
-            "api_startup_deferred":runtime.as_ref().map(|r|r.startup_deferred),
-            "api_reason":runtime.as_ref().and_then(|r|r.reason),
-            "bot_cross_process_guard":"unknown","last_successful_check_at":null,
-            "last_primary_sample_at":last_success_at,
-            "source":"api_process_runtime_state"},
-        "snapshot_budget_bytes":SNAPSHOT_BUDGET_BYTES,
-        "snapshot_usage_estimate_bytes":health.map(|h| h.estimated_snapshot_bytes),
-        "headroom_bytes":allocated.map(|n| DATABASE_LIMIT_BYTES.saturating_sub(n)),
-        "percent_of_limit":allocated_percent,
-        "usage":usage,
-        "capture_status":capture_status,
-        "cleanup_status":cleanup_status,
-        "capture":{"status":capture_status,"reason":health.and_then(|h|h.reason.as_deref()),
-            "heartbeat_age_ms":heartbeat_age_ms,"configured_retention_hours":24,
-            "oldest_available_snapshot_at_ms":usage.as_ref().and_then(|u|u.oldest_snapshot_at_ms),
-            "cleanup_status":cleanup_status,"epoch":health.map(|h|h.epoch),
-            "counters_reset_at_ms":health.and_then(|h|h.counters_reset_at_ms),
-            "retained_count":usage.as_ref().and_then(|u|u.snapshot_count),
-            "lost_count":health.map(|h|h.lost_count),"expired_count":health.map(|h|h.expired_count),
-            "evicted_count":health.map(|h|h.evicted_count)},
-        "external_evidence_storage":{"bytes":null,"sampled_at":null,"source":"unavailable"}
-    })
+    let availability = if usage.is_some() {
+        "available"
+    } else {
+        "unavailable"
+    };
+    let snapshot_usage_estimate_bytes = health.map(|h| h.estimated_snapshot_bytes);
+    let capture = UsageCaptureWire {
+        status: capture_status.clone(),
+        reason: health.and_then(|h| h.reason.clone()),
+        heartbeat_age_ms,
+        configured_retention_hours: 24,
+        oldest_available_snapshot_at_ms: usage.as_ref().and_then(|u| u.oldest_snapshot_at_ms),
+        cleanup_status,
+        epoch: health.map(|h| h.epoch),
+        counters_reset_at_ms: health.and_then(|h| h.counters_reset_at_ms),
+        retained_count: usage.as_ref().and_then(|u| u.snapshot_count),
+        lost_count: health.map(|h| h.lost_count),
+        expired_count: health.map(|h| h.expired_count),
+        evicted_count: health.map(|h| h.evicted_count),
+    };
+    UsageRecord {
+        id,
+        kind,
+        role: kind,
+        label,
+        policy,
+        availability,
+        status,
+        stale,
+        measurement: UsageMeasurementWire {
+            source: "sqlite_primary_pragma",
+            sampled_at: last_success_at,
+            last_success_at,
+            stale,
+            capability: availability,
+            error_code,
+        },
+        provider_usage: UsageExternalStorageWire {
+            bytes: None,
+            sampled_at: None,
+            source: "unavailable",
+        },
+        limit_bytes: DATABASE_LIMIT_BYTES,
+        policy_limits: UsagePolicyLimitsWire {
+            provider_hard_limit_bytes: DATABASE_LIMIT_BYTES,
+            pressure_bytes: PRESSURE_BYTES,
+            capture_pause_bytes: SNAPSHOT_PAUSE_BYTES,
+            growth_stop_bytes: GROWTH_STOP_BYTES,
+            snapshot_budget_bytes: SNAPSHOT_BUDGET_BYTES,
+            effective_snapshot_allowance_bytes: effective_allowance,
+        },
+        application_admission: UsageApplicationAdmissionWire {
+            api_process_growth_paused: runtime.as_ref().map(|r| r.growth_paused),
+            api_startup_deferred: runtime.as_ref().map(|r| r.startup_deferred),
+            api_reason: runtime.as_ref().and_then(|r| r.reason),
+            bot_cross_process_guard: "unknown",
+            last_successful_check_at: None,
+            last_primary_sample_at: last_success_at,
+            source: "api_process_runtime_state",
+        },
+        snapshot_budget_bytes: SNAPSHOT_BUDGET_BYTES,
+        snapshot_usage_estimate_bytes,
+        headroom_bytes: allocated.map(|n| DATABASE_LIMIT_BYTES.saturating_sub(n)),
+        percent_of_limit: allocated_percent,
+        usage,
+        capture_status,
+        cleanup_status,
+        capture,
+        external_evidence_storage: UsageExternalStorageWire {
+            bytes: None,
+            sampled_at: None,
+            source: "unavailable",
+        },
+    }
 }
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(8);
 const FLEET_DEADLINE: Duration = Duration::from_secs(25);
 
-async fn probe_core(app: &Arc<ApiState>, details: bool) -> Value {
+async fn probe_core(app: &Arc<ApiState>, details: bool) -> UsageRecord {
     let db = app.db.clone();
     let runtime = db.capacity_runtime_status();
     let slots = app.usage_cache.probes.clone();
@@ -326,7 +457,7 @@ async fn probe_core(app: &Arc<ApiState>, details: bool) -> Value {
     measured(
         "core".into(),
         DatabaseKind::Core,
-        Value::Null,
+        None,
         result.ok().and_then(Result::ok).and_then(Result::ok),
         false,
         code,
@@ -334,7 +465,11 @@ async fn probe_core(app: &Arc<ApiState>, details: bool) -> Value {
     )
 }
 
-async fn probe_guild(app: &Arc<ApiState>, id: &str, details: bool) -> Result<Option<Value>, ()> {
+async fn probe_guild(
+    app: &Arc<ApiState>,
+    id: &str,
+    details: bool,
+) -> Result<Option<UsageRecord>, ()> {
     // The selected ID is validated in the primary catalog before any handle opens.
     let tenant = app.tenant.clone();
     let slots = app.usage_cache.probes.clone();
@@ -368,7 +503,7 @@ async fn probe_guild(app: &Arc<ApiState>, id: &str, details: bool) -> Result<Opt
     Ok(Some(measured(
         id.to_owned(),
         DatabaseKind::Guild,
-        policy(store.0.policy()),
+        Some(policy(store.0.policy())),
         store.1,
         false,
         store.3,
@@ -393,7 +528,11 @@ async fn catalog(app: &Arc<ApiState>) -> Result<Vec<StoreRegistration>, ()> {
         .map_err(|_| ())
 }
 
-async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Result<Vec<Value>, ()> {
+async fn records(
+    app: &Arc<ApiState>,
+    details: bool,
+    only: Option<&str>,
+) -> Result<Vec<UsageRecord>, ()> {
     let began = Instant::now();
     if only == Some("core") {
         return Ok(vec![probe_core(app, details).await]);
@@ -412,7 +551,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 rows.push(measured(
                     registration.id().as_str().to_owned(),
                     DatabaseKind::Guild,
-                    policy(registration.policy()),
+                    Some(policy(registration.policy())),
                     None,
                     false,
                     Some("fleet_deadline"),
@@ -441,7 +580,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                     measured(
                         left,
                         DatabaseKind::Guild,
-                        policy(catalog[next].policy()),
+                        Some(policy(catalog[next].policy())),
                         None,
                         false,
                         Some("catalog_or_probe_failed"),
@@ -453,7 +592,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                         measured(
                             right,
                             DatabaseKind::Guild,
-                            policy(catalog[next + 1].policy()),
+                            Some(policy(catalog[next + 1].policy())),
                             None,
                             false,
                             Some("catalog_or_probe_failed"),
@@ -466,7 +605,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                 rows.push(measured(
                     left,
                     DatabaseKind::Guild,
-                    policy(catalog[next].policy()),
+                    Some(policy(catalog[next].policy())),
                     None,
                     false,
                     Some("fleet_deadline"),
@@ -476,7 +615,7 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
                     rows.push(measured(
                         right,
                         DatabaseKind::Guild,
-                        policy(catalog[next + 1].policy()),
+                        Some(policy(catalog[next + 1].policy())),
                         None,
                         false,
                         Some("fleet_deadline"),
@@ -490,37 +629,34 @@ async fn records(app: &Arc<ApiState>, details: bool, only: Option<&str>) -> Resu
     Ok(rows)
 }
 
-fn stale(mut prior: Value) -> Value {
-    prior["stale"] = json!(true);
-    prior["status"] = json!("stale");
-    prior["capture_status"] = json!("stale");
-    prior["cleanup_status"] = json!("stale");
-    prior["availability"] = json!("unavailable");
-    prior["measurement"]["stale"] = json!(true);
-    prior["measurement"]["error_code"] = json!("latest_probe_failed");
-    prior["capture"]["status"] = json!("unknown");
-    prior["capture"]["cleanup_status"] = json!("unknown");
-    prior["capture"]["heartbeat_age_ms"] = prior["usage"]["snapshot_health"]["updated_at_ms"]
-        .as_i64()
-        .and_then(|at| {
-            (at <= chrono::Utc::now().timestamp_millis())
-                .then_some(chrono::Utc::now().timestamp_millis() - at)
-        })
-        .map_or(Value::Null, |age| json!(age));
-    prior["application_admission"]["bot_cross_process_guard"] = json!("unknown");
-    prior["application_admission"]["api_process_growth_paused"] = Value::Null;
-    prior["application_admission"]["api_startup_deferred"] = Value::Null;
+fn stale(mut prior: UsageRecord) -> UsageRecord {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    prior.stale = true;
+    prior.status = UsageHealthStatus::Stale;
+    prior.capture_status = "stale".to_owned();
+    prior.cleanup_status = "stale";
+    prior.availability = "unavailable";
+    prior.measurement.stale = true;
+    prior.measurement.error_code = Some("latest_probe_failed");
+    prior.capture.status = "unknown".to_owned();
+    prior.capture.cleanup_status = "unknown";
+    prior.capture.heartbeat_age_ms = prior
+        .usage
+        .as_ref()
+        .and_then(|u| u.snapshot_health.as_ref())
+        .and_then(|h| h.updated_at_ms)
+        .and_then(|at| (at <= now_ms).then_some(now_ms - at));
+    prior.application_admission.bot_cross_process_guard = "unknown";
+    prior.application_admission.api_process_growth_paused = None;
+    prior.application_admission.api_startup_deferred = None;
     prior
 }
 
-fn preserve_failed_samples(current: &mut [Value], prior: &Value) {
-    let Some(old) = prior.get("databases").and_then(Value::as_array) else {
-        return;
-    };
+fn preserve_failed_samples(current: &mut [UsageRecord], prior: &UsageOverviewResponse) {
     for record in current {
-        if record.get("usage").is_some_and(Value::is_null)
-            && let Some(previous) = old.iter().find(|row| row.get("id") == record.get("id"))
-            && previous.get("usage").is_some_and(|usage| !usage.is_null())
+        if record.usage.is_none()
+            && let Some(previous) = prior.databases.iter().find(|row| row.id == record.id)
+            && previous.usage.is_some()
         {
             *record = stale(previous.clone());
         }
@@ -533,7 +669,7 @@ pub async fn overview(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> Reply {
+) -> Reply<UsageOverviewResponse> {
     authorize(&app, &session, &headers).await?;
     {
         let cache = app.usage_cache.state.lock().await;
@@ -563,12 +699,8 @@ pub async fn overview(
             let mut cache = app.usage_cache.state.lock().await;
             let fallback = cache.overview.as_ref().map(|sample| {
                 let mut value = sample.value.clone();
-                if let Some(rows) = value["databases"].as_array_mut() {
-                    for row in rows {
-                        *row = stale(row.clone());
-                    }
-                }
-                value["catalog_status"] = json!("unavailable");
+                value.databases = value.databases.into_iter().map(stale).collect();
+                value.catalog_status = "unavailable";
                 value
             });
             if let Some(value) = fallback {
@@ -577,18 +709,22 @@ pub async fn overview(
             }
             drop(cache);
             let core = probe_core(&app, false).await;
-            return Ok(Json(
-                json!({"databases":[core],"catalog_status":"unavailable",
-                "generated_at":chrono::Utc::now().timestamp()}),
-            ));
+            return Ok(Json(UsageOverviewResponse {
+                databases: vec![core],
+                catalog_status: "unavailable",
+                generated_at: chrono::Utc::now().timestamp(),
+            }));
         }
     };
     let mut cache = app.usage_cache.state.lock().await;
     if let Some(previous) = &cache.overview {
         preserve_failed_samples(&mut databases, &previous.value);
     }
-    let response = json!({"databases":databases,"catalog_status":"available",
-        "generated_at":chrono::Utc::now().timestamp()});
+    let response = UsageOverviewResponse {
+        databases,
+        catalog_status: "available",
+        generated_at: chrono::Utc::now().timestamp(),
+    };
     cache.overview = Some(UsageSnapshot::new(response.clone()));
     Ok(Json(response))
 }
@@ -598,7 +734,7 @@ pub async fn detail(
     Path(id): Path<String>,
     session: Session,
     headers: HeaderMap,
-) -> Reply {
+) -> Reply<UsageRecord> {
     authorize(&app, &session, &headers).await?;
     if id != "core"
         && (id.len() != 32
@@ -655,7 +791,7 @@ pub async fn detail(
         return Err(error(StatusCode::NOT_FOUND, "database not found"));
     };
     let mut cache = app.usage_cache.state.lock().await;
-    let response = if response.get("usage").is_some_and(Value::is_null) {
+    let response = if response.usage.is_none() {
         cache
             .detail
             .get(&id)
@@ -681,26 +817,78 @@ mod tests {
     use jmodguard::db::Db;
     use tower_sessions::MemoryStore;
 
+    fn sample_database_usage(allocated_bytes: u64) -> DatabaseUsage {
+        DatabaseUsage {
+            sampled_at: 1,
+            allocated_bytes,
+            page_count: allocated_bytes / 4096,
+            page_size: 4096,
+            freelist_count: 0,
+            reusable_bytes: 0,
+            snapshot_count: None,
+            snapshot_logical_bytes: None,
+            snapshot_health: None,
+            oldest_snapshot_at_ms: None,
+            breakdown_quality: jmodguard::db::usage::BreakdownQuality::Unavailable,
+            breakdown_error_code: None,
+            category_sampled_at: None,
+            categories: jmodguard::db::usage::UsageCategories {
+                snapshot_data_bytes: None,
+                moderation_evidence_data_bytes: None,
+                configuration_data_bytes: None,
+                operational_data_bytes: None,
+                index_bytes: None,
+                reusable_bytes: 0,
+                system_unattributed_bytes: None,
+            },
+        }
+    }
+
+    fn sample_record(id: &str, allocated_bytes: Option<u64>) -> UsageRecord {
+        let kind = if id == "core" {
+            DatabaseKind::Core
+        } else {
+            DatabaseKind::Guild
+        };
+        let policy = (kind == DatabaseKind::Guild).then_some(StorePolicyWire::Shared);
+        measured_at(
+            UsageTarget {
+                id: id.to_owned(),
+                kind,
+                policy,
+            },
+            allocated_bytes.map(sample_database_usage),
+            false,
+            None,
+            None,
+            1_000,
+        )
+    }
+
     #[test]
     fn failed_probe_keeps_previous_measurement_but_marks_it_stale() {
-        let old = json!({"databases":[
-            {"id":"core","usage":{"allocated_bytes":8192},"status":"normal","capture_status":"active","cleanup_status":"recent","stale":false},
-            {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","usage":{"allocated_bytes":4096},"status":"normal","stale":false}
-        ]});
+        let old = UsageOverviewResponse {
+            databases: vec![
+                sample_record("core", Some(8192)),
+                sample_record("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(4096)),
+            ],
+            catalog_status: "available",
+            generated_at: 1,
+        };
         let mut current = vec![
-            json!({"id":"core","usage":null,"status":"unavailable"}),
-            json!({"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","usage":null,"status":"unavailable"}),
+            sample_record("core", None),
+            sample_record("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", None),
         ];
         preserve_failed_samples(&mut current, &old);
-        assert_eq!(current[0]["usage"]["allocated_bytes"], 8192);
-        assert_eq!(current[0]["status"], "stale");
-        assert_eq!(current[0]["capture_status"], "stale");
-        assert_eq!(current[0]["measurement"]["stale"], true);
+        assert_eq!(current[0].usage.as_ref().unwrap().allocated_bytes, 8192);
+        assert_eq!(current[0].status, UsageHealthStatus::Stale);
+        assert_eq!(current[0].capture_status, "stale");
+        assert!(current[0].measurement.stale);
         assert_eq!(
-            current[0]["measurement"]["error_code"],
-            "latest_probe_failed"
+            current[0].measurement.error_code,
+            Some("latest_probe_failed")
         );
-        assert_eq!(current[1]["status"], "unavailable");
+        assert_eq!(current[1].status, UsageHealthStatus::Unavailable);
     }
 
     fn fixture() -> (Arc<ApiState>, std::path::PathBuf) {
@@ -781,7 +969,11 @@ mod tests {
     async fn authorization_runs_before_cached_owner_data() {
         let (app, path) = fixture();
         app.usage_cache.state.lock().await.overview =
-            Some(UsageSnapshot::new(json!({"secret":"owner-data"})));
+            Some(UsageSnapshot::new(UsageOverviewResponse {
+                databases: vec![sample_record("core", Some(4096))],
+                catalog_status: "available",
+                generated_at: 1,
+            }));
         let session = signed_in(&app, 42).await;
         let mut headers = HeaderMap::new();
         let origin = reqwest::Url::parse(&app.cfg.web.base_url)
@@ -815,8 +1007,8 @@ mod tests {
             .unwrap();
         let core = records(&app, true, Some("core")).await.unwrap();
         assert_eq!(core.len(), 1);
-        assert_eq!(core[0]["id"], "core");
-        assert_eq!(core[0]["availability"], "available");
+        assert_eq!(core[0].id, "core");
+        assert_eq!(core[0].availability, "available");
         assert!(records(&app, false, None).await.is_err());
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
@@ -847,11 +1039,11 @@ mod tests {
         .unwrap();
         let rows = records(&app, true, Some(selected)).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], selected);
-        assert_eq!(rows[0]["availability"], "unavailable");
+        assert_eq!(rows[0].id, selected);
+        assert_eq!(rows[0].availability, "unavailable");
         assert_eq!(
-            rows[0]["measurement"]["error_code"],
-            "store_unconfigured_or_unavailable"
+            rows[0].measurement.error_code,
+            Some("store_unconfigured_or_unavailable")
         );
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
@@ -878,7 +1070,11 @@ mod tests {
             .await
             .unwrap();
         app.usage_cache.state.lock().await.overview =
-            Some(UsageSnapshot::new(json!({"databases":[{"id":"core"}]})));
+            Some(UsageSnapshot::new(UsageOverviewResponse {
+                databases: vec![sample_record("core", Some(4096))],
+                catalog_status: "available",
+                generated_at: 1,
+            }));
         let session = signed_in(&app, 99).await;
         let mut headers = HeaderMap::new();
         let origin = reqwest::Url::parse(&app.cfg.web.base_url)
@@ -893,7 +1089,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(response.0["databases"][0]["id"], "core");
+        assert_eq!(response.0.databases[0].id, "core");
         drop(app);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -907,24 +1103,14 @@ mod tests {
         let store_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         {
             let mut cache = app.usage_cache.state.lock().await;
-            cache.overview = Some(UsageSnapshot::expired(json!({
-                "databases": [{
-                    "id": "core",
-                    "usage": {"allocated_bytes": 16384},
-                    "status": "normal",
-                    "stale": false
-                }],
-                "catalog_status": "available",
-                "generated_at": 1
-            })));
+            cache.overview = Some(UsageSnapshot::expired(UsageOverviewResponse {
+                databases: vec![sample_record("core", Some(16384))],
+                catalog_status: "available",
+                generated_at: 1,
+            }));
             cache.detail.insert(
                 store_id.to_owned(),
-                UsageSnapshot::expired(json!({
-                    "id": store_id,
-                    "usage": {"allocated_bytes": 8192},
-                    "status": "normal",
-                    "stale": false
-                })),
+                UsageSnapshot::expired(sample_record(store_id, Some(8192))),
             );
         }
         app.usage_cache
@@ -957,16 +1143,20 @@ mod tests {
         let overview_reply = overview(State(app.clone()), session.clone(), headers.clone())
             .await
             .expect("overview must fall back to stale measurements after sweep");
-        assert_eq!(overview_reply.0["catalog_status"], "unavailable");
+        assert_eq!(overview_reply.0.catalog_status, "unavailable");
         assert_eq!(
-            overview_reply.0["databases"][0]["usage"]["allocated_bytes"],
+            overview_reply.0.databases[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .allocated_bytes,
             16384
         );
-        assert_eq!(overview_reply.0["databases"][0]["status"], "stale");
         assert_eq!(
-            overview_reply.0["databases"][0]["measurement"]["stale"],
-            true
+            overview_reply.0.databases[0].status,
+            UsageHealthStatus::Stale
         );
+        assert!(overview_reply.0.databases[0].measurement.stale);
 
         let detail_reply = detail(
             State(app.clone()),
@@ -976,9 +1166,9 @@ mod tests {
         )
         .await
         .expect("detail must fall back to stale measurements after sweep");
-        assert_eq!(detail_reply.0["usage"]["allocated_bytes"], 8192);
-        assert_eq!(detail_reply.0["status"], "stale");
-        assert_eq!(detail_reply.0["measurement"]["stale"], true);
+        assert_eq!(detail_reply.0.usage.as_ref().unwrap().allocated_bytes, 8192);
+        assert_eq!(detail_reply.0.status, UsageHealthStatus::Stale);
+        assert!(detail_reply.0.measurement.stale);
 
         drop(app);
         for suffix in ["", "-wal", "-shm"] {

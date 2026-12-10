@@ -291,7 +291,7 @@ fn all_store_policies() -> Vec<Value> {
         StorePolicy::Dedicated { .. } => None,
     })
     .into_iter()
-    .map(usage::policy)
+    .map(|p| serde_json::to_value(usage::policy(p)).expect("serialize StorePolicyWire"))
     .collect()
 }
 
@@ -837,9 +837,9 @@ async fn build_live_contract_fixtures() -> Value {
         usage::UsageTarget {
             id: "guild_01".to_owned(),
             kind: usage::DatabaseKind::Guild,
-            policy: usage::policy(StorePolicy::Dedicated {
+            policy: Some(usage::policy(StorePolicy::Dedicated {
                 guild_id: 9007199254740993,
-            }),
+            })),
         },
         Some(sample_guild_usage),
         false,
@@ -855,7 +855,7 @@ async fn build_live_contract_fixtures() -> Value {
         usage::UsageTarget {
             id: "core".to_owned(),
             kind: usage::DatabaseKind::Core,
-            policy: Value::Null,
+            policy: None,
         },
         None,
         false,
@@ -2158,11 +2158,11 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         },
     };
     let status_for = |usage_sample: Option<DatabaseUsage>, stale: bool, growth_paused: bool| {
-        let value = usage::measured_at(
+        let record = usage::measured_at(
             usage::UsageTarget {
                 id: "core".to_owned(),
                 kind: usage::DatabaseKind::Core,
-                policy: Value::Null,
+                policy: None,
             },
             usage_sample,
             stale,
@@ -2174,7 +2174,11 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             }),
             1_740_000_010_000,
         );
-        value["status"].as_str().expect("status string").to_owned()
+        serde_json::to_value(record.status)
+            .expect("serialize UsageHealthStatus")
+            .as_str()
+            .expect("status string")
+            .to_owned()
     };
     let observed_statuses: Vec<Value> = vec![
         Value::String(status_for(
