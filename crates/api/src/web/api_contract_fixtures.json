@@ -2201,6 +2201,16 @@
     }
   },
   "server_names": {
+    "channel_kinds": [
+      "text",
+      "voice",
+      "category",
+      "announcement",
+      "stage",
+      "forum",
+      "media",
+      "other"
+    ],
     "media_preset_channel_kinds": [
       "text",
       "announcement",

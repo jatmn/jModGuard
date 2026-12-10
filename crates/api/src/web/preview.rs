@@ -31,7 +31,7 @@ pub enum PreviewProfile {
 }
 
 impl PreviewProfile {
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         match value {
             "administrator" => Some(Self::Administrator),
             "moderator" => Some(Self::Moderator),

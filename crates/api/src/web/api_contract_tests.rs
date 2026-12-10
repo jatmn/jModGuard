@@ -23,7 +23,7 @@ use super::system_admins::{
     GrantBody as SystemAdminGrantBody, RevokeBody as SystemAdminRevokeBody,
     SystemAdminsListResponse,
 };
-use super::system_log_channels::{Destinations, SaveDestination};
+use super::system_log_channels::{Destinations, SaveDestination, parse_channel_id};
 use super::updates::{
     AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
     UpdatesSnapshot,
@@ -38,8 +38,9 @@ use crate::db::guild_data::{
     CaseSource, CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId,
     DeletionState, DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview,
     MEMBER_SYNC_STATES, MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort,
-    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, OnboardingTrapSetup, ServerChannelName,
-    ServerNames, ServerRoleName, TextEvidence, VerificationMethod,
+    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, OnboardingTrapSetup,
+    SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames, ServerRoleName, TextEvidence,
+    VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
@@ -1967,6 +1968,7 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_preview_exit": PreviewExitResponse { ok: true },
         },
         "server_names": {
+            "channel_kinds": SERVER_CHANNEL_KINDS,
             "media_preset_channel_kinds": MEDIA_PRESET_CHANNEL_KINDS,
             "sample_names": ServerNamesResponse {
                 names: ServerNames {
@@ -2764,13 +2766,28 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         serde_json::from_value(log_bodies["set"].clone()).expect("SaveDestination set");
     assert_eq!(log_set.enrollment_id, "enr_01");
     assert_eq!(
-        log_set.channel_id,
-        Value::String("345678901234567890".to_owned())
+        parse_channel_id(log_set.channel_id)
+            .map_err(|e| e.0)
+            .expect("valid string channel_id"),
+        Some(345_678_901_234_567_890)
     );
     let log_clear: SaveDestination =
         serde_json::from_value(log_bodies["clear"].clone()).expect("SaveDestination clear");
     assert_eq!(log_clear.enrollment_id, "enr_01");
-    assert_eq!(log_clear.channel_id, Value::Null);
+    assert_eq!(
+        parse_channel_id(log_clear.channel_id)
+            .map_err(|e| e.0)
+            .expect("null channel_id clears destination"),
+        None
+    );
+    assert!(
+        parse_channel_id(json!(345_678_901_234_567_890_i64)).is_err(),
+        "SaveDestination handler must reject non-string channel_id"
+    );
+    assert!(
+        parse_channel_id(json!(true)).is_err(),
+        "SaveDestination handler must reject boolean channel_id"
+    );
     assert!(
         serde_json::from_value::<SaveDestination>(json!({ "enrollment_id": "enr_01" })).is_err(),
         "SaveDestination must require an explicit channel_id"
@@ -2781,6 +2798,20 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .expect("LaunchBody");
     assert_eq!(launch_body.guild_id, "123456789012345678");
     assert_eq!(launch_body.profile.as_deref(), Some("moderator"));
+    for expected_profile in all_preview_profiles() {
+        let profile_json =
+            serde_json::to_value(expected_profile).expect("serialize PreviewProfile");
+        let profile_str = profile_json.as_str().expect("PreviewProfile string");
+        assert_eq!(
+            PreviewProfile::parse(profile_str)
+                .map(|p| serde_json::to_value(p).expect("re-serialize PreviewProfile")),
+            Some(profile_json)
+        );
+    }
+    assert!(
+        PreviewProfile::parse("unknown_profile").is_none(),
+        "PreviewProfile::parse must reject unsupported profiles"
+    );
 
     assert_eq!(
         actual["system_ops"]["sample_system_admins"]["admins"][0]["user_id"],

@@ -107,7 +107,9 @@ pub use member_directory::*;
 mod tenant_logs;
 pub use tenant_logs::{GuildDataScope, LogChannelSnapshot, TenantDataError};
 mod server_names;
-pub use server_names::{OnboardingTrapSetup, ServerChannelName, ServerNames, ServerRoleName};
+pub use server_names::{
+    OnboardingTrapSetup, SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames, ServerRoleName,
+};
 mod tenant_settings;
 pub use tenant_settings::{AccessLevel, AccessRole, TenantSettings, access_level_for_roles};
 

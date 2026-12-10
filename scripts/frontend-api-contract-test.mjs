@@ -721,6 +721,18 @@ const MEDIA_PRESET_CHANNEL_KIND_UNION = {
   stage: true,
 };
 
+/** @type {Record<import("../frontend/api-types.d.ts").ServerChannelKind, true>} */
+const SERVER_CHANNEL_KIND_UNION = {
+  text: true,
+  voice: true,
+  category: true,
+  announcement: true,
+  stage: true,
+  forum: true,
+  media: true,
+  other: true,
+};
+
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
 const fixtures = /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */ (
   /** @type {unknown} */ (structuralCheck)
@@ -1793,8 +1805,14 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
     sample_preview_launch,
     sample_preview_exit,
   } = fixtures.system_ops;
-  const { media_preset_channel_kinds, sample_names, sample_empty_names } = fixtures.server_names;
+  const { channel_kinds, media_preset_channel_kinds, sample_names, sample_empty_names } =
+    fixtures.server_names;
 
+  assertMatchesUnion(
+    channel_kinds,
+    SERVER_CHANNEL_KIND_UNION,
+    "ServerChannelKind union must match Rust SERVER_CHANNEL_KINDS",
+  );
   assertMatchesUnion(
     media_preset_channel_kinds,
     MEDIA_PRESET_CHANNEL_KIND_UNION,
@@ -1802,7 +1820,12 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
   );
 
   assert.equal(sample_changed.changed, true);
-  assert.match(sample_install_url.install_url, /guild_id=123456789012345678/);
+  const installUrl = new URL(sample_install_url.install_url);
+  assert.equal(installUrl.protocol, "https:");
+  assert.equal(installUrl.hostname, "discord.com");
+  assert.equal(installUrl.pathname, "/oauth2/authorize");
+  assert.equal(installUrl.searchParams.get("guild_id"), "123456789012345678");
+  assert.equal(installUrl.searchParams.get("disable_guild_select"), "true");
   assert.equal(sample_system_admins.admins[0]?.user_id, "9007199254740993");
   assert.equal(sample_system_admin_bodies.grant.user_id, "9007199254740993");
   assert.equal(sample_system_admin_bodies.revoke.grant_id, "0123456789abcdef0123456789abcdef");

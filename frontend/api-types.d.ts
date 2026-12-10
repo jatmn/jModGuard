@@ -1373,6 +1373,16 @@ export interface PreviewExitResponseWire {
 
 export type MediaPresetChannelKind = "text" | "announcement" | "voice" | "stage";
 
+export type ServerChannelKind =
+  | "text"
+  | "voice"
+  | "category"
+  | "announcement"
+  | "stage"
+  | "forum"
+  | "media"
+  | "other";
+
 export interface ServerRoleNameWire {
   readonly id: string;
   readonly name: string;
@@ -1384,16 +1394,7 @@ export interface ServerRoleNameWire {
 export interface ServerChannelNameWire {
   readonly id: string;
   readonly name: string;
-  readonly kind:
-    | "text"
-    | "voice"
-    | "category"
-    | "announcement"
-    | "stage"
-    | "forum"
-    | "media"
-    | "other"
-    | (string & {});
+  readonly kind: ServerChannelKind;
   readonly parent_id: string | null;
   readonly position: number;
 }
@@ -1583,6 +1584,7 @@ export interface ApiContractFixtures {
     readonly sample_preview_exit: PreviewExitResponseWire;
   };
   readonly server_names: {
+    readonly channel_kinds: readonly ServerChannelKind[];
     readonly media_preset_channel_kinds: readonly MediaPresetChannelKind[];
     readonly sample_names: ServerNamesResponseWire;
     readonly sample_empty_names: ServerNamesResponseWire;
