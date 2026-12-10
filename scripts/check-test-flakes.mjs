@@ -316,16 +316,21 @@ function runLocalDylint(root, library, rustflags, args) {
 }
 
 async function runTestFlakeDylint(root, library, args) {
-    const output = runLocalDylint(root, library, ["-A scalar_clip", "--force-warn=test_flake"], args);
-    return rustFindings(Readable.from([output]), root);
-}
-
-async function runScalarClipFixture(root, library) {
     const output = runLocalDylint(
         root,
         library,
-        ["--force-warn=scalar_clip", "-A test_flake"],
-        ["--test", "scalar_clip"],
+        ["-A scalar_clip", "-A untyped_web_json", "--force-warn=test_flake"],
+        args,
+    );
+    return rustFindings(Readable.from([output]), root);
+}
+
+async function runSimpleLintFixture(root, library, lintName, allowLints, testTargets) {
+    const output = runLocalDylint(
+        root,
+        library,
+        [`--force-warn=${lintName}`, ...allowLints.map((name) => `-A ${name}`)],
+        testTargets.flatMap((target) => ["--test", target]),
     );
     const hits = [];
     for await (const line of createInterface({ input: Readable.from([output]), crlfDelay: Infinity })) {
@@ -333,12 +338,32 @@ async function runScalarClipFixture(root, library) {
         const data = JSON.parse(line);
         if (data.reason !== "compiler-message") continue;
         const { message } = data;
-        if (message.code?.code !== "scalar_clip") continue;
+        if (message.code?.code !== lintName) continue;
         const span = message.spans.find((entry) => entry.is_primary);
-        if (!span) throw new Error("Rust scalar_clip diagnostic has no primary span");
+        if (!span) throw new Error(`Rust ${lintName} diagnostic has no primary span`);
         hits.push(`${relative(root, resolve(root, span.file_name))}:${span.line_start}:${message.message}`);
     }
     return hits.sort();
+}
+
+async function runScalarClipFixture(root, library) {
+    return runSimpleLintFixture(
+        root,
+        library,
+        "scalar_clip",
+        ["test_flake", "untyped_web_json"],
+        ["scalar_clip"],
+    );
+}
+
+async function runUntypedWebJsonFixture(root, library) {
+    return runSimpleLintFixture(
+        root,
+        library,
+        "untyped_web_json",
+        ["test_flake", "scalar_clip"],
+        ["untyped_web_json", "untyped_web_json_in_tests"],
+    );
 }
 
 async function rustBaseline(base, library, packages) {
@@ -467,7 +492,20 @@ async function main() {
         if (scalarClipActual.join("\n") !== scalarClipExpected.join("\n")) {
             throw new Error(`Unexpected scalar_clip fixture diagnostics:\n${scalarClipActual.join("\n")}`);
         }
-        console.log("dylint: test_flake and scalar_clip fixtures passed");
+        const untypedWebJsonActual = await runUntypedWebJsonFixture(root, library);
+        const untypedWebJsonMessage =
+            "do not return untyped axum::Json<serde_json::Value>; return a typed Serialize response struct instead";
+        const untypedWebJsonExpected = [
+            41, 53, 59, 86, 90, 94, 98, 102, 106, 110, 114, 119, 123, 127, 134, 138, 142, 146, 150,
+            154, 161, 165, 170, 177, 181, 185, 189, 194, 198, 203, 207, 211, 215, 216, 221, 227,
+            231, 235, 241, 248, 250, 254, 261, 265,
+        ]
+            .map((line) => `tests/untyped_web_json.rs:${line}:${untypedWebJsonMessage}`)
+            .sort();
+        if (untypedWebJsonActual.join("\n") !== untypedWebJsonExpected.join("\n")) {
+            throw new Error(`Unexpected untyped_web_json fixture diagnostics:\n${untypedWebJsonActual.join("\n")}`);
+        }
+        console.log("dylint: test_flake, scalar_clip, and untyped_web_json fixtures passed");
         return;
     }
     if (!["contracts", "rust", "eslint"].includes(mode)) throw new Error("Select contracts, rust or eslint");

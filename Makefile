@@ -12,7 +12,7 @@ help:
 	  '  make check-frontend    ESLint + TypeScript check + frontend test suites' \
 	  '  make check-contracts   contracts lane (workflow, flakes, select-checks, facts, smt, shellcheck)' \
 	  '  make check-boundaries  service/dependency boundary checks' \
-	  '  make check-dylint      repo-owned + upstream Dylint lints (includes scalar_clip)' \
+	  '  make check-dylint      repo-owned + upstream Dylint lints (includes scalar_clip, untyped_web_json)' \
 	  '  make check-smt         Z3 SMT-LIB2 formal model verification' \
 	  '  make check-supply-chain cargo-deny (--workspace) + cargo-audit' \
 	  '  make check-affected    run all CI-selected groups for current checkout'

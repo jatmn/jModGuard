@@ -291,10 +291,12 @@ fi
 
 # DYLINT_RUSTFLAGS reaches rustc only for workspace packages through
 # RUSTC_WORKSPACE_WRAPPER. Set the warning level after any caller flags.
-# Forbid `scalar_clip` so `Chars::take` (including prefix-preserving adapters)
-# cannot be bypassed with `#[allow]` or `#[expect]`. Keep `test_flake` visible even
-# with an inline allow so the policy gate below enforces allowlist shrinkage.
-dylint_rustflags="${RUSTFLAGS:+$RUSTFLAGS }-D warnings -F scalar_clip --force-warn=test_flake"
+# Forbid `scalar_clip` (so `Chars::take` cannot be bypassed) and
+# `untyped_web_json` (so production web handlers cannot return untyped
+# `axum::Json<serde_json::Value>`) with `#[allow]` or `#[expect]`. Keep
+# `test_flake` visible even with an inline allow so the policy gate below
+# enforces allowlist shrinkage.
+dylint_rustflags="${RUSTFLAGS:+$RUSTFLAGS }-D warnings -F scalar_clip -F untyped_web_json --force-warn=test_flake"
 
 ensure_dylint_toolchain
 
