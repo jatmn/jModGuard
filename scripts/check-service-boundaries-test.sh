@@ -258,4 +258,60 @@ seed_project
 rm -f "$project/crates/api/src/web/directory.rs"
 expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/directory.rs'
 
-echo 'check-service-boundaries-test: 21 negative canaries and clean baseline verified'
+# 22. Constructing Json(json!(...)) inside an impl IntoResponse / Response body must fail.
+seed_project
+cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
+
+pub async fn sneaky_body() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+RS
+expect_reject 'untyped Json body in impl IntoResponse handler' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+
+# 23. Passing Value to a generic Result<Json<T>, E> wrapper alias must fail.
+seed_project
+cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
+
+type JsonResult<T> = Result<Json<T>, ApiError>;
+pub async fn sneaky_generic() -> JsonResult<serde_json::Value> {
+    todo!()
+}
+RS
+expect_reject 'generic Result<Json<T>, E> alias instantiated with Value' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+
+# 24. Importing an untyped response alias from another web module must fail.
+seed_project
+cat >>"$project/crates/api/src/web/directory.rs" <<'RS'
+
+pub(super) type SharedUntyped = Result<Json<Value>, ApiError>;
+RS
+cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
+
+use super::directory::SharedUntyped;
+pub async fn via_cross_file_alias() -> SharedUntyped {
+    todo!()
+}
+RS
+expect_reject 'cross-file imported untyped response alias' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+
+# 25. A production module named *_tests.rs (without #[cfg(test)]) must not bypass scanning.
+seed_project
+printf '\nmod fake_tests;\n' >>"$project/crates/api/src/web/mod.rs"
+cat >"$project/crates/api/src/web/fake_tests.rs" <<'RS'
+pub async fn sneaky_prod() -> ApiResult<Json<serde_json::Value>> {
+    todo!()
+}
+RS
+expect_reject 'production *_tests.rs module without #[cfg(test)]' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/fake_tests.rs (1 > cap 0)'
+
+# 26. A private synchronous route handler returning (StatusCode, Json<Value>) must fail.
+seed_project
+cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
+
+fn sync_handler() -> (StatusCode, Json<serde_json::Value>) {
+    todo!()
+}
+RS
+expect_reject 'private sync handler returning (StatusCode, Json<Value>)' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+
+echo 'check-service-boundaries-test: 26 negative canaries and clean baseline verified'
