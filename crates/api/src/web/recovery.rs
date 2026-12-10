@@ -86,7 +86,22 @@ fn reply_value<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_value(body)?)
 }
 
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Reply<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct RecoveryStatusResponse {
+    pub(super) operation: Option<crate::db::ServiceUpgrade>,
+    pub(super) boot_mismatches: crate::db::BootMismatchMap,
+    pub(super) launchers: std::collections::BTreeMap<String, Value>,
+    pub(super) components: Vec<crate::db::ComponentUpdate>,
+    pub(super) core_schema: i64,
+    pub(super) apply_enabled: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct RecoveryOperationResponse {
+    pub(super) operation: crate::db::ServiceUpgrade,
+}
 fn problem(status: StatusCode, message: impl ToString) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"error":message.to_string()})))
 }
@@ -169,20 +184,45 @@ pub fn routes<S: Clone + Send + Sync + 'static>(state: Arc<RecoveryState>) -> Ro
     routes_builder(state).into_router()
 }
 
-async fn status(State(state): State<Arc<RecoveryState>>, session: Session) -> Reply {
+async fn status(
+    State(state): State<Arc<RecoveryState>>,
+    session: Session,
+) -> Reply<RecoveryStatusResponse> {
     owner(&state, &session).await?;
     let control = &state.control;
     let now = (state.now)();
     let result = async {
-        Ok::<_, anyhow::Error>(json!({
-            "operation":control.upgrade().await?,
-            "boot_mismatches":control.boot_mismatches().await?,
-            "launchers":control.components().await?.into_iter().filter(|row| row.component != "webui").map(|row| (row.component.clone(), jmodguard_updater::launcher_status(&row, now))).collect::<serde_json::Map<String, Value>>(),
-            "components":control.components().await?.into_iter().filter(|row| row.component != "webui").collect::<Vec<_>>(),
-            "core_schema":control.schema_version().await?,
-            "apply_enabled":state.apply_enabled,
-        }))
-    }.await.map_err(|_| problem(StatusCode::SERVICE_UNAVAILABLE, "update control unavailable"))?;
+        let components: Vec<_> = control
+            .components()
+            .await?
+            .into_iter()
+            .filter(|row| row.component != "webui")
+            .collect();
+        let launchers = components
+            .iter()
+            .map(|row| {
+                (
+                    row.component.clone(),
+                    jmodguard_updater::launcher_status(row, now),
+                )
+            })
+            .collect();
+        Ok::<_, anyhow::Error>(RecoveryStatusResponse {
+            operation: control.upgrade().await?,
+            boot_mismatches: control.boot_mismatches().await?,
+            launchers,
+            components,
+            core_schema: control.schema_version().await?,
+            apply_enabled: state.apply_enabled,
+        })
+    }
+    .await
+    .map_err(|_| {
+        problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "update control unavailable",
+        )
+    })?;
     Ok(Json(result))
 }
 
@@ -195,7 +235,7 @@ async fn check(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<Check>,
-) -> Reply {
+) -> Reply<RecoveryStatusResponse> {
     mutation(&state, &session, &headers).await?;
     if !matches!(input.channel.as_str(), "latest" | "stable" | "nightly") {
         return Err(problem(StatusCode::BAD_REQUEST, "invalid channel"));
@@ -274,7 +314,7 @@ async fn apply(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<Apply>,
-) -> Reply {
+) -> Reply<RecoveryOperationResponse> {
     mutation(&state, &session, &headers).await?;
     if !input.confirmed || !state.apply_enabled {
         return Err(problem(
@@ -297,7 +337,7 @@ async fn apply(
     )
     .await
     .map_err(|e| problem(StatusCode::CONFLICT, format!("{e:#}")))?;
-    Ok(Json(json!({"operation":operation})))
+    Ok(Json(RecoveryOperationResponse { operation }))
 }
 
 #[derive(Deserialize)]
@@ -309,7 +349,7 @@ async fn cancel(
     session: Session,
     headers: HeaderMap,
     Json(input): Json<Cancel>,
-) -> Reply {
+) -> Reply<RecoveryStatusResponse> {
     mutation(&state, &session, &headers).await?;
     upgrade_value(
         &state,

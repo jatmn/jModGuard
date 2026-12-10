@@ -6,8 +6,9 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower_sessions::Session;
@@ -16,7 +17,7 @@ use super::state::ApiState;
 use super::usage::authorize;
 use crate::db;
 
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+type Reply<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 
 /// One guild store probe may wait this long before it counts as unavailable.
 const STORE_PROBE: Duration = Duration::from_secs(4);
@@ -34,12 +35,59 @@ pub struct PlatformQuery {
     include_members: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformGuildMembers {
+    pub current: i64,
+    pub coverage: db::guild_data::DirectoryCoverage,
+    pub reconciliation_reason: Option<String>,
+    pub gap_at: Option<i64>,
+    pub status_reason: Option<String>,
+    pub next_attempt_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformMembersCounted {
+    pub servers: i64,
+    pub current: i64,
+    pub banned: i64,
+    pub known: i64,
+    pub guilds_counted: i64,
+    pub guilds_unavailable: i64,
+    pub guilds_incomplete: i64,
+    pub by_guild: BTreeMap<String, PlatformGuildMembers>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_guild_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlatformMembersResponse {
+    Unavailable {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        servers: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        guilds_unavailable: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_guild_ids: Option<Vec<String>>,
+    },
+    Complete(PlatformMembersCounted),
+    Partial(PlatformMembersCounted),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformAnalyticsResponse {
+    #[serde(flatten)]
+    pub core: db::PlatformAnalytics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<PlatformMembersResponse>,
+}
+
 pub async fn analytics(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Query(query): Query<PlatformQuery>,
-) -> Reply {
+) -> Reply<PlatformAnalyticsResponse> {
     authorize(&app, &session, &headers).await?;
     let days = query.days.unwrap_or(db::ANALYTICS_DEFAULT_WINDOW_DAYS);
     if !db::ANALYTICS_RANGES.contains(&days) {
@@ -54,18 +102,19 @@ pub async fn analytics(
             "platform analytics unavailable",
         )
     })?;
-    let mut value = json!(core);
-    if query.include_members.unwrap_or(true) {
-        value["members"] = member_totals(&app, false).await;
-    }
-    Ok(Json(value))
+    let members = if query.include_members.unwrap_or(true) {
+        Some(member_totals(&app, false).await)
+    } else {
+        None
+    };
+    Ok(Json(PlatformAnalyticsResponse { core, members }))
 }
 
 pub async fn members(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> Reply {
+) -> Reply<PlatformMembersResponse> {
     authorize(&app, &session, &headers).await?;
     Ok(Json(member_totals(&app, true).await))
 }
@@ -73,11 +122,20 @@ pub async fn members(
 /// Sums the member directory across active guilds. `by_guild` maps each
 /// counted guild's decimal-string ID to its current count and directory
 /// coverage. The split route also identifies every guild in its snapshot.
-async fn member_totals(app: &Arc<ApiState>, include_snapshot_guild_ids: bool) -> Value {
+async fn member_totals(
+    app: &Arc<ApiState>,
+    include_snapshot_guild_ids: bool,
+) -> PlatformMembersResponse {
     let began = Instant::now();
     let enrollments = match db::list_active_guild_enrollments(&app.db).await {
         Ok(rows) => rows,
-        Err(_) => return json!({"status": "unavailable"}),
+        Err(_) => {
+            return PlatformMembersResponse::Unavailable {
+                servers: None,
+                guilds_unavailable: None,
+                snapshot_guild_ids: None,
+            };
+        }
     };
     let servers = enrollments.len() as i64;
     let mut current = 0i64;
@@ -86,7 +144,7 @@ async fn member_totals(app: &Arc<ApiState>, include_snapshot_guild_ids: bool) ->
     let mut counted = 0i64;
     let mut unavailable = 0i64;
     let mut incomplete = 0i64;
-    let mut by_guild = Map::new();
+    let mut by_guild = BTreeMap::new();
     let snapshot_guild_ids = include_snapshot_guild_ids.then(|| {
         enrollments
             .iter()
@@ -120,40 +178,41 @@ async fn member_totals(app: &Arc<ApiState>, include_snapshot_guild_ids: bool) ->
                 }
                 by_guild.insert(
                     guild_id,
-                    json!({
-                        "current": totals.current,
-                        "coverage": totals.coverage,
-                        "reconciliation_reason": totals.reconciliation_reason,
-                        "gap_at": totals.gap_at,
-                        "status_reason": totals.status_reason,
-                        "next_attempt_at": totals.next_attempt_at,
-                    }),
+                    PlatformGuildMembers {
+                        current: totals.current,
+                        coverage: totals.coverage,
+                        reconciliation_reason: totals.reconciliation_reason,
+                        gap_at: totals.gap_at,
+                        status_reason: totals.status_reason,
+                        next_attempt_at: totals.next_attempt_at,
+                    },
                 );
             }
             _ => unavailable += 1,
         }
     }
-    let mut result = if counted == 0 && unavailable > 0 {
-        json!({
-            "status": "unavailable",
-            "servers": servers,
-            "guilds_unavailable": unavailable,
-        })
+    if counted == 0 && unavailable > 0 {
+        PlatformMembersResponse::Unavailable {
+            servers: Some(servers),
+            guilds_unavailable: Some(unavailable),
+            snapshot_guild_ids,
+        }
     } else {
-        json!({
-            "status": if unavailable == 0 && incomplete == 0 { "complete" } else { "partial" },
-            "servers": servers,
-            "current": current,
-            "banned": banned,
-            "known": known,
-            "guilds_counted": counted,
-            "guilds_unavailable": unavailable,
-            "guilds_incomplete": incomplete,
-            "by_guild": by_guild,
-        })
-    };
-    if let Some(ids) = snapshot_guild_ids {
-        result["snapshot_guild_ids"] = json!(ids);
+        let payload = PlatformMembersCounted {
+            servers,
+            current,
+            banned,
+            known,
+            guilds_counted: counted,
+            guilds_unavailable: unavailable,
+            guilds_incomplete: incomplete,
+            by_guild,
+            snapshot_guild_ids,
+        };
+        if unavailable == 0 && incomplete == 0 {
+            PlatformMembersResponse::Complete(payload)
+        } else {
+            PlatformMembersResponse::Partial(payload)
+        }
     }
-    result
 }

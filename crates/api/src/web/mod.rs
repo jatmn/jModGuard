@@ -1395,6 +1395,11 @@ fn login_response(
     )
 }
 
+#[derive(serde::Serialize)]
+struct LogoutResponse {
+    return_to: String,
+}
+
 async fn logout(
     session: Session,
     state: axum::extract::State<Arc<ApiState>>,
@@ -1409,7 +1414,7 @@ async fn logout(
         return ApiError(error).into_response();
     }
     let _ = session.flush().await;
-    Json(serde_json::json!({ "return_to": return_to })).into_response()
+    Json(LogoutResponse { return_to }).into_response()
 }
 
 /// CORS only governs whether a browser may read a response. It does not stop a

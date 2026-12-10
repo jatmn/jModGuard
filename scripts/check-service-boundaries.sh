@@ -1893,11 +1893,6 @@ declare -A web_untyped_json_caps=(
   ["crates/api/src/web/backups.rs"]=7
   ["crates/api/src/web/updates.rs"]=6
   ["crates/api/src/web/members.rs"]=5
-  ["crates/api/src/web/recovery.rs"]=4
-  ["crates/api/src/web/platform.rs"]=2
-  ["crates/api/src/web/usage.rs"]=2
-  ["crates/api/src/web/directory.rs"]=1
-  ["crates/api/src/web/mod.rs"]=1
 )
 
 web_all_rs=()

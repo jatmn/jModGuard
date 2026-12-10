@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use jmodguard::bot_actions::Action;
 use jmodguard::db::{self, GuildEnrollment};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower_sessions::Session;
@@ -71,13 +71,18 @@ fn guild_id(raw: u64) -> Result<i64, (StatusCode, Json<Value>)> {
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid guild id"))
 }
 
+#[derive(Debug, Serialize)]
+pub struct DirectoryOverviewResponse {
+    pub servers: Vec<db::OwnerServerRow>,
+}
+
 /// Directory of every server the bot is or was connected to.
 /// POST read: a cached GET must never retain a directory snapshot.
 pub async fn overview(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<DirectoryOverviewResponse>, (StatusCode, Json<Value>)> {
     server_admins::enrollment_approver(&app, &session, &headers)
         .await
         .map_err(|failure| auth_error(failure, "bot owner or system admin required"))?;
@@ -87,7 +92,7 @@ pub async fn overview(
             tracing::warn!("server directory read failed: {failure:#}");
             error(StatusCode::SERVICE_UNAVAILABLE, "directory unavailable")
         })?;
-    Ok(Json(json!({ "servers": servers })))
+    Ok(Json(DirectoryOverviewResponse { servers }))
 }
 
 #[derive(Deserialize)]
@@ -281,7 +286,7 @@ mod tests {
         headers: &HeaderMap,
     ) -> Result<serde_json::Value, (StatusCode, Json<Value>)> {
         let response = overview(State(Arc::clone(app)), session.clone(), headers.clone()).await;
-        response.map(|Json(value)| value)
+        response.map(|Json(value)| serde_json::to_value(value).unwrap())
     }
 
     #[tokio::test]
