@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import contractFixtures from "../crates/api/src/web/api_contract_fixtures.json" with { type: "json" };
 import {
   ACTIVE_UPGRADE_PHASES,
@@ -1879,4 +1882,543 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
       assert.ok(supplied.has(gapVar), `TEMPLATE_VARIABLE_GAPS.${event} references unsupplied variable ${gapVar}`);
     }
   }
+});
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TSCONFIG_DIR = path.join(REPO_ROOT, "tools", "eslint");
+const REQUIRED_STRICT_TS_OPTIONS = /** @type {const} */ ([
+  "allowJs",
+  "checkJs",
+  "noEmit",
+  "strict",
+  "noUncheckedIndexedAccess",
+  "noFallthroughCasesInSwitch",
+]);
+const ALLOWED_UNCHECKED_FRONTEND_JS = /** @type {const} */ (["frontend/app.js"]);
+const TS_SUPPRESSION_RE = /@ts-(?:ignore|nocheck|expect-error)\b/i;
+
+/**
+ * Recursively list repository-relative POSIX paths matching `extFilter`.
+ * @param {string} absDir
+ * @param {(relPath: string) => boolean} filter
+ * @param {string} [rootDir]
+ * @returns {string[]}
+ */
+function walkRepoFiles(absDir, filter, rootDir = REPO_ROOT) {
+  /** @type {string[]} */
+  const out = [];
+  for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+    const absPath = path.join(absDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkRepoFiles(absPath, filter, rootDir));
+    } else if (entry.isFile()) {
+      const relPath = path.relative(rootDir, absPath).split(path.sep).join("/");
+      if (filter(relPath)) out.push(relPath);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * Convert a tsconfig glob pattern (relative to repo root) to a RegExp.
+ * @param {string} pattern
+ * @returns {RegExp}
+ */
+function tsconfigGlobToRegExp(pattern) {
+  let re = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*" && pattern[i + 1] === "*") {
+      if (pattern[i + 2] === "/") {
+        re += "(?:.*/)?";
+        i += 2;
+      } else {
+        re += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") {
+      re += "[^/]*";
+    } else if (ch === "?") {
+      re += "[^/]";
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  re += "$";
+  return new RegExp(re);
+}
+
+/**
+ * Normalize a `tsconfig.json` relative entry to a repo-relative POSIX path.
+ * @param {string} entry
+ * @returns {string}
+ */
+function normalizeTsconfigPath(entry) {
+  return path.relative(REPO_ROOT, path.resolve(TSCONFIG_DIR, entry)).split(path.sep).join("/");
+}
+
+/**
+ * @typedef {{
+ *   compilerOptions?: Record<string, unknown>,
+ *   include?: readonly string[],
+ *   exclude?: readonly string[],
+ * }} TsConfigShape
+ */
+
+/**
+ * Audit that every `frontend/**\/*.js` file (except `allowedUnchecked`) is
+ * covered by strict `tools/eslint/tsconfig.json` checking with no stale entries.
+ * @param {{
+ *   frontendJsFiles: readonly string[],
+ *   tsconfig: TsConfigShape,
+ *   existingRepoFiles: ReadonlySet<string>,
+ *   allowedUnchecked: readonly string[],
+ * }} params
+ */
+function auditFrontendTypeScriptCoverage({
+  frontendJsFiles,
+  tsconfig,
+  existingRepoFiles,
+  allowedUnchecked,
+}) {
+  const compilerOptions = tsconfig.compilerOptions ?? {};
+  /** @type {string[]} */
+  const weakCompilerOptions = [];
+  for (const key of REQUIRED_STRICT_TS_OPTIONS) {
+    if (compilerOptions[key] !== true) {
+      weakCompilerOptions.push(`${key}=${String(compilerOptions[key])}`);
+    }
+  }
+
+  const includeEntries = Array.isArray(tsconfig.include) ? tsconfig.include : [];
+  const excludeEntries = Array.isArray(tsconfig.exclude) ? tsconfig.exclude : [];
+  /** @type {string[]} */
+  const staleIncludes = [];
+  /** @type {Set<string>} */
+  const explicitIncludes = new Set();
+  /** @type {RegExp[]} */
+  const globIncludes = [];
+  for (const raw of includeEntries) {
+    const rel = normalizeTsconfigPath(raw);
+    if (/[*?[]/.test(rel)) {
+      globIncludes.push(tsconfigGlobToRegExp(rel));
+    } else {
+      explicitIncludes.add(rel);
+      if (!existingRepoFiles.has(rel)) {
+        staleIncludes.push(rel);
+      }
+    }
+  }
+
+  /** @type {Set<string>} */
+  const explicitExcludes = new Set();
+  /** @type {RegExp[]} */
+  const globExcludes = [];
+  for (const raw of excludeEntries) {
+    const rel = normalizeTsconfigPath(raw);
+    if (/[*?[]/.test(rel)) {
+      globExcludes.push(tsconfigGlobToRegExp(rel));
+    } else {
+      explicitExcludes.add(rel);
+    }
+  }
+
+  /** @param {string} rel */
+  const isCovered = (rel) => {
+    const included = explicitIncludes.has(rel) || globIncludes.some((re) => re.test(rel));
+    if (!included) return false;
+    const excluded = explicitExcludes.has(rel) || globExcludes.some((re) => re.test(rel));
+    return !excluded;
+  };
+
+  const allowedSet = new Set(allowedUnchecked);
+  const frontendSet = new Set(frontendJsFiles);
+  const missingFromTsconfig = frontendJsFiles.filter(
+    (rel) => !isCovered(rel) && !allowedSet.has(rel),
+  );
+  const staleAllowedUnchecked = allowedUnchecked.filter(
+    (rel) => !frontendSet.has(rel) || isCovered(rel),
+  );
+
+  return {
+    weakCompilerOptions,
+    staleIncludes,
+    missingFromTsconfig,
+    staleAllowedUnchecked,
+  };
+}
+
+/**
+ * Scan JS/TS source comments for `@ts-ignore`, `@ts-nocheck`, or `@ts-expect-error`
+ * while ignoring string literals, template text, and regex literals.
+ * @param {string} source
+ * @returns {Array<{ line: number, directive: string }>}
+ */
+function findTsSuppressionDirectives(source) {
+  /** @type {Array<{ line: number, directive: string }>} */
+  const hits = [];
+  /** @type {number[]} */
+  const templateBraceStack = [];
+  let line = 1;
+  let braceDepth = 0;
+  /** @type {"expr" | "value"} */
+  let slashMode = "expr";
+
+  /**
+   * @param {string} commentText
+   * @param {number} startLine
+   */
+  const recordComment = (commentText, startLine) => {
+    const commentLines = commentText.split("\n");
+    for (let idx = 0; idx < commentLines.length; idx++) {
+      const m = TS_SUPPRESSION_RE.exec(commentLines[idx] ?? "");
+      if (m) {
+        hits.push({ line: startLine + idx, directive: m[0] });
+      }
+    }
+  };
+
+  const n = source.length;
+  for (let i = 0; i < n; i++) {
+    const ch = source[i] ?? "";
+    const next = source[i + 1] ?? "";
+    if (ch === "\n") {
+      line++;
+      continue;
+    }
+    if (/\s/.test(ch)) continue;
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      const start = i + 2;
+      const nl = source.indexOf("\n", start);
+      const end = nl === -1 ? n : nl;
+      recordComment(source.slice(start, end), line);
+      i = end - 1;
+      continue;
+    }
+
+    // Block comment
+    if (ch === "/" && next === "*") {
+      const startLine = line;
+      const start = i + 2;
+      const close = source.indexOf("*/", start);
+      const end = close === -1 ? n : close;
+      const text = source.slice(start, end);
+      recordComment(text, startLine);
+      for (let k = 0; k < text.length; k++) {
+        if (text[k] === "\n") line++;
+      }
+      i = close === -1 ? n - 1 : close + 1;
+      continue;
+    }
+
+    // Quoted string literal
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      while (i < n) {
+        const sc = source[i] ?? "";
+        if (sc === "\\") {
+          if (source[i + 1] === "\n") line++;
+          i += 2;
+          continue;
+        }
+        if (sc === "\n") line++;
+        if (sc === quote) break;
+        i++;
+      }
+      slashMode = "value";
+      continue;
+    }
+
+    // Template literal (or resuming one after closing `${...}`)
+    if (ch === "`") {
+      i++;
+      while (i < n) {
+        const tc = source[i] ?? "";
+        if (tc === "\\") {
+          if (source[i + 1] === "\n") line++;
+          i += 2;
+          continue;
+        }
+        if (tc === "\n") line++;
+        if (tc === "`") {
+          slashMode = "value";
+          break;
+        }
+        if (tc === "$" && source[i + 1] === "{") {
+          braceDepth++;
+          templateBraceStack.push(braceDepth);
+          slashMode = "expr";
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    // Regex literal when `/` appears in expression position
+    if (ch === "/" && slashMode === "expr") {
+      let inClass = false;
+      i++;
+      while (i < n) {
+        const rc = source[i] ?? "";
+        if (rc === "\\") {
+          i += 2;
+          continue;
+        }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) break;
+        else if (rc === "\n") {
+          line++;
+          break;
+        }
+        i++;
+      }
+      slashMode = "value";
+      continue;
+    }
+
+    if (ch === "{") {
+      braceDepth++;
+      slashMode = "expr";
+      continue;
+    }
+
+    if (ch === "}") {
+      const topTemplateDepth = templateBraceStack[templateBraceStack.length - 1];
+      if (topTemplateDepth !== undefined && braceDepth === topTemplateDepth) {
+        templateBraceStack.pop();
+        braceDepth--;
+        // Resume template literal scanning right after `}`
+        i++;
+        while (i < n) {
+          const tc = source[i] ?? "";
+          if (tc === "\\") {
+            if (source[i + 1] === "\n") line++;
+            i += 2;
+            continue;
+          }
+          if (tc === "\n") line++;
+          if (tc === "`") {
+            slashMode = "value";
+            break;
+          }
+          if (tc === "$" && source[i + 1] === "{") {
+            braceDepth++;
+            templateBraceStack.push(braceDepth);
+            slashMode = "expr";
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (braceDepth > 0) braceDepth--;
+      slashMode = "expr";
+      continue;
+    }
+
+    if (/[A-Za-z_$0-9]/.test(ch)) {
+      const start = i;
+      while (i + 1 < n && /[A-Za-z_$0-9]/.test(source[i + 1] ?? "")) i++;
+      const word = source.slice(start, i + 1);
+      slashMode = /^(?:return|case|throw|in|instanceof|typeof|void|delete|new|of|yield|await|else|do)$/.test(word)
+        ? "expr"
+        : "value";
+      continue;
+    }
+
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+      i++;
+      continue;
+    }
+
+    if (ch === ")" || ch === "]") {
+      slashMode = "value";
+    } else {
+      slashMode = "expr";
+    }
+  }
+  return hits;
+}
+
+test("frontend TypeScript coverage and suppression ratchets", () => {
+  const frontendJsFiles = walkRepoFiles(
+    path.join(REPO_ROOT, "frontend"),
+    (rel) => /\.[cm]?js$/.test(rel),
+  );
+  const frontendTypedFiles = walkRepoFiles(
+    path.join(REPO_ROOT, "frontend"),
+    (rel) => /\.(?:[cm]?[jt]s|[jt]sx)$/.test(rel),
+  );
+  const tsconfig = /** @type {TsConfigShape} */ (
+    JSON.parse(fs.readFileSync(path.join(TSCONFIG_DIR, "tsconfig.json"), "utf8"))
+  );
+  const tsconfigNode = /** @type {TsConfigShape & { extends?: string }} */ (
+    JSON.parse(fs.readFileSync(path.join(TSCONFIG_DIR, "tsconfig.node.json"), "utf8"))
+  );
+
+  const existingRepoFiles = new Set([
+    ...frontendTypedFiles,
+    ...(tsconfig.include ?? [])
+      .map(normalizeTsconfigPath)
+      .filter((rel) => !/[*?[]/.test(rel) && fs.existsSync(path.join(REPO_ROOT, rel))),
+  ]);
+
+  const audit = auditFrontendTypeScriptCoverage({
+    frontendJsFiles,
+    tsconfig,
+    existingRepoFiles,
+    allowedUnchecked: ALLOWED_UNCHECKED_FRONTEND_JS,
+  });
+
+  assert.deepEqual(
+    audit.weakCompilerOptions,
+    [],
+    "tools/eslint/tsconfig.json must keep strict checkJs compiler options enabled",
+  );
+  assert.deepEqual(
+    audit.staleIncludes,
+    [],
+    "tools/eslint/tsconfig.json include entries must all exist on disk",
+  );
+  assert.deepEqual(
+    audit.missingFromTsconfig,
+    [],
+    "every extracted frontend/**/*.js module must be listed in tools/eslint/tsconfig.json",
+  );
+  assert.deepEqual(
+    audit.staleAllowedUnchecked,
+    [],
+    "remove files from ALLOWED_UNCHECKED_FRONTEND_JS once they are covered by tsconfig.json",
+  );
+
+  assert.equal(tsconfigNode.extends, "./tsconfig.json");
+  const nodeCompilerOptions = tsconfigNode.compilerOptions ?? {};
+  for (const key of REQUIRED_STRICT_TS_OPTIONS) {
+    if (key in nodeCompilerOptions) {
+      assert.equal(
+        nodeCompilerOptions[key],
+        true,
+        `tools/eslint/tsconfig.node.json must not disable ${key}`,
+      );
+    }
+  }
+  const normalizedNodeIncludes = (tsconfigNode.include ?? []).map(normalizeTsconfigPath);
+  const normalizedNodeExcludes = (tsconfigNode.exclude ?? []).map(normalizeTsconfigPath);
+  for (const requiredNodeFile of [
+    "scripts/frontend-api-contract-test.mjs",
+    "tools/webui/build.mjs",
+  ]) {
+    assert.ok(
+      normalizedNodeIncludes.includes(requiredNodeFile),
+      `tools/eslint/tsconfig.node.json must check ${requiredNodeFile}`,
+    );
+    assert.ok(
+      !normalizedNodeExcludes.some((ex) =>
+        /[*?[]/.test(ex) ? tsconfigGlobToRegExp(ex).test(requiredNodeFile) : ex === requiredNodeFile,
+      ),
+      `tools/eslint/tsconfig.node.json must not exclude ${requiredNodeFile}`,
+    );
+  }
+
+  /** @type {string[]} */
+  const suppressionHits = [];
+  for (const rel of frontendTypedFiles) {
+    const source = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    for (const hit of findTsSuppressionDirectives(source)) {
+      suppressionHits.push(`${rel}:${hit.line}: ${hit.directive}`);
+    }
+  }
+  assert.deepEqual(
+    suppressionHits,
+    [],
+    "frontend TypeScript/JavaScript sources must not use @ts-ignore, @ts-nocheck, or @ts-expect-error",
+  );
+});
+
+test("frontend TypeScript ratchet negative canaries reject regressions", () => {
+  const baseTsconfig = {
+    compilerOptions: {
+      allowJs: true,
+      checkJs: true,
+      noEmit: true,
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      noFallthroughCasesInSwitch: true,
+    },
+    include: [
+      "../../frontend/**/*.d.ts",
+      "../../frontend/state.js",
+    ],
+  };
+
+  // 1. New frontend JS module omitted from tsconfig.json is caught.
+  const unregistered = auditFrontendTypeScriptCoverage({
+    frontendJsFiles: ["frontend/app.js", "frontend/state.js", "frontend/new-helper.js"],
+    tsconfig: baseTsconfig,
+    existingRepoFiles: new Set(["frontend/app.js", "frontend/state.js", "frontend/new-helper.js"]),
+    allowedUnchecked: ["frontend/app.js"],
+  });
+  assert.deepEqual(unregistered.missingFromTsconfig, ["frontend/new-helper.js"]);
+
+  // 2. Stale include entry pointing to a deleted file is caught.
+  const stale = auditFrontendTypeScriptCoverage({
+    frontendJsFiles: ["frontend/app.js", "frontend/state.js"],
+    tsconfig: { ...baseTsconfig, include: [...baseTsconfig.include, "../../frontend/deleted.js"] },
+    existingRepoFiles: new Set(["frontend/app.js", "frontend/state.js"]),
+    allowedUnchecked: ["frontend/app.js"],
+  });
+  assert.deepEqual(stale.staleIncludes, ["frontend/deleted.js"]);
+
+  // 3. Weakening a required compiler option is caught.
+  const weakened = auditFrontendTypeScriptCoverage({
+    frontendJsFiles: ["frontend/app.js", "frontend/state.js"],
+    tsconfig: {
+      ...baseTsconfig,
+      compilerOptions: { ...baseTsconfig.compilerOptions, strict: false, checkJs: false },
+    },
+    existingRepoFiles: new Set(["frontend/app.js", "frontend/state.js"]),
+    allowedUnchecked: ["frontend/app.js"],
+  });
+  assert.deepEqual(weakened.weakCompilerOptions, ["checkJs=false", "strict=false"]);
+
+  // 4. Tightening reminder fires once frontend/app.js is added to tsconfig.json.
+  const tightened = auditFrontendTypeScriptCoverage({
+    frontendJsFiles: ["frontend/app.js", "frontend/state.js"],
+    tsconfig: { ...baseTsconfig, include: [...baseTsconfig.include, "../../frontend/app.js"] },
+    existingRepoFiles: new Set(["frontend/app.js", "frontend/state.js"]),
+    allowedUnchecked: ["frontend/app.js"],
+  });
+  assert.deepEqual(tightened.staleAllowedUnchecked, ["frontend/app.js"]);
+
+  // 5. Explicitly excluding a covered file catches the coverage gap.
+  const excluded = auditFrontendTypeScriptCoverage({
+    frontendJsFiles: ["frontend/app.js", "frontend/state.js"],
+    tsconfig: { ...baseTsconfig, exclude: ["../../frontend/state.js"] },
+    existingRepoFiles: new Set(["frontend/app.js", "frontend/state.js"]),
+    allowedUnchecked: ["frontend/app.js"],
+  });
+  assert.deepEqual(excluded.missingFromTsconfig, ["frontend/state.js"]);
+
+  // 6. Comment suppression scanner catches real directives and ignores strings/regexes.
+  const sample = [
+    'const s = "// @ts-ignore";',
+    "const r = /\\/\\/ @ts-nocheck/;",
+    "const tpl = `/* @ts-expect-error */ ${/* @ts-ignore */ 1}`;",
+    "const div = a++ / b; // @ts-expect-error real suppression",
+    "/* multi-line",
+    " * @ts-nocheck",
+    " */",
+  ].join("\n");
+  assert.deepEqual(findTsSuppressionDirectives(sample), [
+    { line: 3, directive: "@ts-ignore" },
+    { line: 4, directive: "@ts-expect-error" },
+    { line: 6, directive: "@ts-nocheck" },
+  ]);
 });

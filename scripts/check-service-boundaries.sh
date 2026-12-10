@@ -862,6 +862,443 @@ extract_persistence receive_ban | awk '
   END { exit !(last_initial_await && resolved && payload && external_case && saved && last_initial_await < resolved && resolved < payload && payload < external_case && external_case < saved && !intervening_await) }
 ' || fail 'Retained ban owner must resolve ownership after initial waits and save its immutable external case'
 
+# Ratchet untyped `Json<Value>` / `Json<serde_json::Value>` success responses in
+# `crates/api/src/web/`. Every newly added or already-typed web module is capped
+# at 0; legacy files are capped at their current count and must be lowered as
+# handlers are migrated to typed `Serialize` structs with wire contracts.
+untyped_web_json_hits() {
+  awk "$RUST_STRIP_CODE_AWK"'
+    function is_ident(t) {
+      return (t ~ /^[[:alpha:]_][[:alnum:]_]*$/)
+    }
+    function match_delim(start, limit, open_ch, close_ch,    i, d) {
+      d = 0
+      for (i = start; i <= limit; i++) {
+        if (tok[i] == open_ch) d++
+        else if (tok[i] == close_ch) {
+          d--
+          if (d == 0) return i
+        }
+      }
+      return 0
+    }
+    function find_top_comma(s, e,    i, ad, pd, bd) {
+      ad = 0; pd = 0; bd = 0
+      for (i = s; i <= e; i++) {
+        if (tok[i] == "<") ad++
+        else if (tok[i] == ">") { if (ad > 0) ad-- }
+        else if (tok[i] == "(") pd++
+        else if (tok[i] == ")") { if (pd > 0) pd-- }
+        else if (tok[i] == "[") bd++
+        else if (tok[i] == "]") { if (bd > 0) bd-- }
+        else if (tok[i] == "," && ad == 0 && pd == 0 && bd == 0) return i
+      }
+      return 0
+    }
+    function path_tail_idx(s, e,    i) {
+      i = s
+      if (i <= e && tok[i] == "::") i++
+      if (i > e || !is_ident(tok[i])) return 0
+      while (i + 2 <= e && tok[i + 1] == "::" && is_ident(tok[i + 2])) {
+        i += 2
+      }
+      return i
+    }
+    function is_exact_path_in(s, e, set_arr,    tail) {
+      tail = path_tail_idx(s, e)
+      return (tail == e && (tok[tail] in set_arr))
+    }
+    function is_generic_path_in(s, e, set_arr,    tail, close_gt) {
+      tail = path_tail_idx(s, e)
+      if (!tail || !(tok[tail] in set_arr)) return 0
+      if (tail == e) return 1
+      if (tok[tail + 1] == "<") {
+        close_gt = match_delim(tail + 1, e, "<", ">")
+        return (close_gt == e)
+      }
+      return 0
+    }
+    function contains_val_name(s, e,    i) {
+      for (i = s; i <= e; i++) {
+        if ((tok[i] in val_names) && (i == e || tok[i + 1] != "::")) return 1
+      }
+      return 0
+    }
+    function is_json_value_expr(s, e,    tail, close_gt) {
+      tail = path_tail_idx(s, e)
+      if (!tail || !(tok[tail] in json_names)) return 0
+      if (tail + 1 > e || tok[tail + 1] != "<") return 0
+      close_gt = match_delim(tail + 1, e, "<", ">")
+      if (close_gt != e) return 0
+      return contains_val_name(tail + 2, close_gt - 1)
+    }
+    function is_bare_status_json_value_tuple(s, e,    comma, st_tail) {
+      if (e - s < 4 || tok[s] != "(" || tok[e] != ")") return 0
+      if (match_delim(s, e, "(", ")") != e) return 0
+      comma = find_top_comma(s + 1, e - 1)
+      if (!comma) return 0
+      if (find_top_comma(comma + 1, e - 1)) return 0
+      st_tail = path_tail_idx(s + 1, comma - 1)
+      if (st_tail != comma - 1 || tok[st_tail] != "StatusCode") return 0
+      return is_json_value_expr(comma + 1, e - 1)
+    }
+    function is_untyped_json_success(s, e, allow_err_tuple,    tail, close_gt, comma, i) {
+      while (s <= e && tok[s] == "(" && tok[e] == ")" && match_delim(s, e, "(", ")") == e && !find_top_comma(s + 1, e - 1)) {
+        s++; e--
+      }
+      if (s > e) return 0
+      tail = path_tail_idx(s, e)
+      if (tail && (tok[tail] in result_aliases) && tail + 1 <= e && tok[tail + 1] == "<") {
+        close_gt = match_delim(tail + 1, e, "<", ">")
+        if (close_gt == e) {
+          comma = find_top_comma(tail + 2, close_gt - 1)
+          if (comma) {
+            return is_untyped_json_success(tail + 2, comma - 1, 0)
+          }
+          return is_untyped_json_success(tail + 2, close_gt - 1, 0)
+        }
+      }
+      if (allow_err_tuple) {
+        if (is_bare_status_json_value_tuple(s, e)) return 0
+        if (is_exact_path_in(s, e, error_tuple_aliases)) return 0
+      }
+      for (i = s; i <= e; i++) {
+        if ((tok[i] in result_aliases) && i + 1 <= e && tok[i + 1] == "<") {
+          close_gt = match_delim(i + 1, e, "<", ">")
+          if (close_gt) {
+            comma = find_top_comma(i + 2, close_gt - 1)
+            if (comma) {
+              if (is_untyped_json_success(i + 2, comma - 1, 0)) return 1
+              i = close_gt
+              continue
+            }
+          }
+        }
+        if ((tok[i] in untyped_aliases) && (i == e || tok[i + 1] != "::")) return 1
+        if (!allow_err_tuple && (tok[i] in error_tuple_aliases) && (i == e || tok[i + 1] != "::")) return 1
+        if ((tok[i] in json_names) && i + 1 <= e && tok[i + 1] == "<") {
+          close_gt = match_delim(i + 1, e, "<", ">")
+          if (close_gt && contains_val_name(i + 2, close_gt - 1)) return 1
+        }
+      }
+      return 0
+    }
+    function tokenize_line(code, lineno,    i, n, c, start, word) {
+      n = length(code)
+      i = 1
+      while (i <= n) {
+        c = substr(code, i, 1)
+        if (c ~ /[[:space:]]/) { i++; continue }
+        if (substr(code, i, 2) == "->") {
+          tok[++ntok] = "->"; tline[ntok] = lineno; i += 2; continue
+        }
+        if (substr(code, i, 2) == "::") {
+          tok[++ntok] = "::"; tline[ntok] = lineno; i += 2; continue
+        }
+        if (substr(code, i, 2) == "r#" && i + 2 <= n && substr(code, i + 2, 1) ~ /[[:alpha:]_]/) {
+          i += 2
+          start = i
+          while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
+          word = substr(code, start, i - start)
+          tok[++ntok] = word; tline[ntok] = lineno; continue
+        }
+        if (c ~ /[[:alpha:]_]/) {
+          start = i
+          while (i <= n && substr(code, i, 1) ~ /[[:alnum:]_]/) i++
+          word = substr(code, start, i - start)
+          tok[++ntok] = word; tline[ntok] = lineno; continue
+        }
+        tok[++ntok] = c; tline[ntok] = lineno; i++
+      }
+    }
+    function analyze_file(fname,    k, j, brace_depth, skip_depth, pending_cfg_test, pending_base, attr_end,
+                          semi, ta_count, ta_idx, changed, name, rhs_s, rhs_e, q, ad, pd, bd,
+                          is_pub, is_async, p, ret_s, ret_e, allow_err) {
+      if (fname == "" || ntok == 0) return
+      split("", skip_tok)
+      brace_depth = 0; skip_depth = 0; pending_cfg_test = 0; pending_base = 0
+      for (k = 1; k <= ntok; k++) {
+        if (skip_depth > 0) {
+          skip_tok[k] = 1
+          if (tok[k] == "{") brace_depth++
+          else if (tok[k] == "}") {
+            brace_depth--
+            if (brace_depth < skip_depth) skip_depth = 0
+          }
+          continue
+        }
+        if (tok[k] == "#" && k + 1 <= ntok && tok[k + 1] == "[") {
+          attr_end = match_delim(k + 1, ntok, "[", "]")
+          if (attr_end) {
+            if (pending_cfg_test) {
+              for (j = k; j <= attr_end; j++) skip_tok[j] = 1
+            } else if (attr_end == k + 6 && tok[k + 2] == "cfg" && tok[k + 3] == "(" && tok[k + 4] == "test" && tok[k + 5] == ")") {
+              pending_cfg_test = 1
+              pending_base = brace_depth
+              for (j = k; j <= attr_end; j++) skip_tok[j] = 1
+            }
+            k = attr_end
+            continue
+          }
+        }
+        if (pending_cfg_test) {
+          skip_tok[k] = 1
+          if (tok[k] == "{") {
+            brace_depth++
+            if (brace_depth == pending_base + 1) {
+              skip_depth = brace_depth
+              pending_cfg_test = 0
+            }
+          } else if (tok[k] == "}") {
+            brace_depth--
+            if (brace_depth < pending_base) pending_cfg_test = 0
+          } else if (tok[k] == ";" && brace_depth == pending_base) {
+            pending_cfg_test = 0
+          }
+          continue
+        }
+        if (tok[k] == "{") brace_depth++
+        else if (tok[k] == "}") { if (brace_depth > 0) brace_depth-- }
+      }
+
+      split("", val_names); val_names["Value"] = 1
+      split("", json_names); json_names["Json"] = 1
+      split("", result_aliases); result_aliases["Result"] = 1
+      split("", untyped_aliases)
+      split("", error_tuple_aliases)
+
+      # Pass 1A: collect `use ... as ...` aliases.
+      for (k = 1; k <= ntok; k++) {
+        if (skip_tok[k] || tok[k] != "use") continue
+        semi = k + 1
+        while (semi <= ntok && tok[semi] != ";") semi++
+        for (j = k + 2; j < semi; j++) {
+          if (tok[j] == "as" && j + 1 < semi && is_ident(tok[j - 1]) && is_ident(tok[j + 1])) {
+            if (tok[j - 1] in val_names) val_names[tok[j + 1]] = 1
+            if (tok[j - 1] in json_names) json_names[tok[j + 1]] = 1
+            if (tok[j - 1] in result_aliases) result_aliases[tok[j + 1]] = 1
+          }
+        }
+        k = semi
+      }
+
+      # Pass 1B: collect `type Alias = ...;` declarations and resolve to fixed point.
+      ta_count = 0
+      split("", ta_name); split("", ta_s); split("", ta_e); split("", ta_gen)
+      for (k = 1; k <= ntok; k++) {
+        if (skip_tok[k] || tok[k] != "type" || k + 1 > ntok || !is_ident(tok[k + 1])) continue
+        name = tok[k + 1]
+        q = k + 2
+        ta_gen[ta_count + 1] = 0
+        if (q <= ntok && tok[q] == "<") {
+          q = match_delim(q, ntok, "<", ">")
+          if (!q) continue
+          ta_gen[ta_count + 1] = 1
+          q++
+        }
+        if (q > ntok || tok[q] != "=") continue
+        rhs_s = q + 1
+        ad = 0; pd = 0; bd = 0
+        q = rhs_s
+        while (q <= ntok) {
+          if (tok[q] == "<") ad++
+          else if (tok[q] == ">") { if (ad > 0) ad-- }
+          else if (tok[q] == "(") pd++
+          else if (tok[q] == ")") { if (pd > 0) pd-- }
+          else if (tok[q] == "[") bd++
+          else if (tok[q] == "]") { if (bd > 0) bd-- }
+          else if (tok[q] == ";" && ad == 0 && pd == 0 && bd == 0) break
+          q++
+        }
+        rhs_e = q - 1
+        if (rhs_s <= rhs_e) {
+          ta_count++
+          ta_name[ta_count] = name
+          ta_s[ta_count] = rhs_s
+          ta_e[ta_count] = rhs_e
+        }
+        k = q
+      }
+      do {
+        changed = 0
+        for (ta_idx = 1; ta_idx <= ta_count; ta_idx++) {
+          name = ta_name[ta_idx]
+          rhs_s = ta_s[ta_idx]
+          rhs_e = ta_e[ta_idx]
+          if (!ta_gen[ta_idx] && !(name in val_names) && is_exact_path_in(rhs_s, rhs_e, val_names)) {
+            val_names[name] = 1; changed = 1
+          }
+          if (ta_gen[ta_idx] && !(name in json_names) && is_generic_path_in(rhs_s, rhs_e, json_names)) {
+            json_names[name] = 1; changed = 1
+          }
+          if (!(name in error_tuple_aliases) && is_bare_status_json_value_tuple(rhs_s, rhs_e)) {
+            error_tuple_aliases[name] = 1; changed = 1
+          } else if (!(name in error_tuple_aliases) && !(name in untyped_aliases) && is_untyped_json_success(rhs_s, rhs_e, 0)) {
+            untyped_aliases[name] = 1; changed = 1
+          } else if (ta_gen[ta_idx] && !(name in untyped_aliases) && !(name in result_aliases) && is_generic_path_in(rhs_s, rhs_e, result_aliases)) {
+            result_aliases[name] = 1; changed = 1
+          }
+        }
+      } while (changed)
+
+      # Pass 2: inspect `fn <ident>(...) -> <Ret>` signatures.
+      for (k = 1; k <= ntok; k++) {
+        if (skip_tok[k] || tok[k] != "fn" || k + 1 > ntok || !is_ident(tok[k + 1])) continue
+        is_pub = 0; is_async = 0
+        p = k - 1
+        while (p >= 1) {
+          if (tok[p] == "async") { is_async = 1; p-- }
+          else if (tok[p] == "unsafe" || tok[p] == "const" || tok[p] == "extern") { p-- }
+          else if (tok[p] == "pub") { is_pub = 1; p-- }
+          else if (tok[p] == ")") {
+            j = p - 1; pd = 1
+            while (j >= 1 && pd > 0) {
+              if (tok[j] == ")") pd++
+              else if (tok[j] == "(") pd--
+              j--
+            }
+            if (j >= 1 && tok[j] == "pub") { is_pub = 1; p = j - 1 }
+            else break
+          } else break
+        }
+        q = k + 2
+        if (q <= ntok && tok[q] == "<") {
+          q = match_delim(q, ntok, "<", ">")
+          if (!q) continue
+          q++
+        }
+        if (q > ntok || tok[q] != "(") continue
+        q = match_delim(q, ntok, "(", ")")
+        if (!q) continue
+        q++
+        if (q > ntok || tok[q] != "->") continue
+        ret_s = q + 1
+        ad = 0; pd = 0; bd = 0
+        q = ret_s
+        while (q <= ntok) {
+          if (tok[q] == "<") ad++
+          else if (tok[q] == ">") { if (ad > 0) ad-- }
+          else if (tok[q] == "(") pd++
+          else if (tok[q] == ")") { if (pd > 0) pd-- }
+          else if (tok[q] == "[") bd++
+          else if (tok[q] == "]") { if (bd > 0) bd-- }
+          else if (ad == 0 && pd == 0 && bd == 0 && (tok[q] == "{" || tok[q] == ";" || tok[q] == "where")) break
+          q++
+        }
+        ret_e = q - 1
+        allow_err = (!is_pub && !is_async) ? 1 : 0
+        if (ret_s <= ret_e && is_untyped_json_success(ret_s, ret_e, allow_err)) {
+          printf "%s:%d:%s\n", fname, tline[k], tok[k + 1]
+        }
+      }
+    }
+    FNR == 1 {
+      if (prev_file != "") analyze_file(prev_file)
+      prev_file = FILENAME
+      ntok = 0
+      block_depth = 0; in_string = 0; in_raw = 0; raw_need = 0
+    }
+    {
+      code = strip_code($0)
+      if (code ~ /^[[:space:]]*$/) next
+      tokenize_line(code, FNR)
+    }
+    END {
+      if (prev_file != "") analyze_file(prev_file)
+    }
+  ' "$@"
+}
+
+untyped_json_fixture="$(mktemp)"
+cat >"$untyped_json_fixture" <<'EOF'
+use serde_json::{Value as DynVal};
+use axum::Json as AxumJson;
+type LocalReply = Result<Json<Value>, ApiError>;
+type SneakyReply<E> = Result<Json<Value>, E>;
+type TypedReply = Result<Response, (StatusCode, Json<Value>)>;
+type ErrTuple = (StatusCode, Json<Value>);
+/// async fn in_doc() -> ApiResult<Json<Value>> {}
+const TEXT: &str = "fn in_str() -> ApiResult<Json<Value>> {}";
+fn error() -> (StatusCode, Json<Value>) { todo!() }
+fn err_alias() -> ErrTuple { todo!() }
+async fn typed_ok() -> Result<Json<Typed>, (StatusCode, Json<Value>)> { todo!() }
+async fn typed_reply_ok() -> TypedReply { todo!() }
+async fn direct_untyped() -> ApiResult<Json<Value>> { todo!() }
+pub async fn multi_line_untyped() -> ApiResult<
+    (StatusCode, axum::Json<serde_json::Value>),
+> { todo!() }
+async fn aliased_untyped() -> ApiResult<AxumJson<DynVal>> { todo!() }
+async fn via_reply_alias() -> LocalReply { todo!() }
+async fn via_generic_untyped_alias() -> SneakyReply<ApiError> { todo!() }
+async fn async_tuple_untyped() -> (StatusCode, Json<Value>) { todo!() }
+fn bare_json_untyped() -> Json<serde_json::Value> { todo!() }
+#[cfg(test)]
+mod tests {
+    async fn test_only() -> ApiResult<Json<Value>> { todo!() }
+}
+pub async fn after_cfg_test() -> ApiResult<Json<serde_json::Value>> { todo!() }
+EOF
+untyped_json_self="$(untyped_web_json_hits "$untyped_json_fixture" | awk -F: '{ print $2 ":" $3 }' | paste -sd, -)"
+rm -f "$untyped_json_fixture"
+if [[ "$untyped_json_self" != "13:direct_untyped,14:multi_line_untyped,17:aliased_untyped,18:via_reply_alias,19:via_generic_untyped_alias,20:async_tuple_untyped,21:bare_json_untyped,26:after_cfg_test" ]]; then
+  fail "untyped web JSON ratchet scanner self-test failed (hits: ${untyped_json_self:-none})"
+fi
+
+declare -A web_untyped_json_caps=(
+  ["crates/api/src/web/api.rs"]=35
+  ["crates/api/src/web/deletions.rs"]=17
+  ["crates/api/src/web/cases.rs"]=9
+  ["crates/api/src/web/backups.rs"]=7
+  ["crates/api/src/web/members.rs"]=5
+  ["crates/api/src/web/updates.rs"]=6
+  ["crates/api/src/web/recovery.rs"]=4
+  ["crates/api/src/web/platform.rs"]=2
+  ["crates/api/src/web/usage.rs"]=2
+  ["crates/api/src/web/directory.rs"]=1
+)
+
+web_prod_rs=()
+while IFS= read -r -d '' path; do
+  base="$(basename "$path")"
+  case "$base" in
+    *_tests.rs|tests.rs) continue ;;
+  esac
+  web_prod_rs+=("$path")
+done < <(find "$root/crates/api/src/web" -name '*.rs' -print0 | sort -z)
+
+if [ "${#web_prod_rs[@]}" -eq 0 ]; then
+  fail 'untyped web JSON ratchet found no crates/api/src/web production Rust files'
+fi
+
+for cap_rel in "${!web_untyped_json_caps[@]}"; do
+  if [[ ! -f "$root/$cap_rel" ]]; then
+    fail "Stale untyped Json<Value> cap entry for missing file: $cap_rel (remove it from scripts/check-service-boundaries.sh)"
+  fi
+done
+
+declare -A web_untyped_json_counts=()
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  hit_file="${hit%%:*}"
+  rel="${hit_file#"$root"/}"
+  web_untyped_json_counts["$rel"]=$(( ${web_untyped_json_counts["$rel"]:-0} + 1 ))
+done < <(untyped_web_json_hits "${web_prod_rs[@]}")
+
+web_untyped_total=0
+for path in "${web_prod_rs[@]}"; do
+  rel="${path#"$root"/}"
+  count="${web_untyped_json_counts["$rel"]:-0}"
+  cap="${web_untyped_json_caps["$rel"]:-0}"
+  web_untyped_total=$((web_untyped_total + count))
+  if (( count > cap )); then
+    fail "Untyped Json<Value> response ratchet exceeded in ${rel} (${count} > cap ${cap}); return a typed Serialize struct with a wire contract instead"
+  fi
+  if (( count < cap )); then
+    fail "Untyped Json<Value> response count dropped in ${rel} (${count} < cap ${cap}); lower its cap in scripts/check-service-boundaries.sh to lock in progress"
+  fi
+done
+echo "Web API untyped Json<Value> ratchet passes (${web_untyped_total} legacy handlers across ${#web_untyped_json_caps[@]} files; all other modules locked at 0)"
+
 check_tree() {
   local package="$1"
   shift

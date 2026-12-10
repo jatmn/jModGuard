@@ -57,7 +57,6 @@ for rel in \
   crates/bot/Cargo.toml \
   crates/api/clippy.toml \
   crates/bot/clippy.toml \
-  crates/api/src/web/mod.rs \
   crates/bot/src/handlers.rs \
   crates/bot/src/gateway_ban_persistence.rs \
   crates/bot/src/state.rs \
@@ -65,6 +64,15 @@ for rel in \
 do
   cp "$root/$rel" "$template/$rel"
 done
+while IFS= read -r -d '' web_file; do
+  base="$(basename "$web_file")"
+  case "$base" in
+    *_tests.rs|tests.rs) continue ;;
+  esac
+  rel="${web_file#"$root"/}"
+  mkdir -p "$(dirname "$template/$rel")"
+  cp "$web_file" "$template/$rel"
+done < <(find "$root/crates/api/src/web" -name '*.rs' -print0 | sort -z)
 printf 'pub fn ok() {}\n' >"$template/src/lib.rs"
 git -C "$template" init -q
 git -C "$template" add -A
@@ -207,4 +215,47 @@ grep -Fv 'allow_attributes' "$project/Cargo.toml" >"$project/Cargo.toml.tmp"
 mv "$project/Cargo.toml.tmp" "$project/Cargo.toml"
 expect_reject 'missing workspace allow_attributes' 'Cargo.toml: missing allow_attributes in [workspace.lints.clippy]'
 
-echo 'check-service-boundaries-test: 16 negative canaries and clean baseline verified'
+# 17. Adding an untyped Json<Value> handler to a 0-cap typed web module must fail.
+seed_project
+cat >>"$project/crates/api/src/web/server_names.rs" <<'RS'
+
+pub async fn untyped_regression() -> ApiResult<Json<serde_json::Value>> {
+    todo!()
+}
+RS
+expect_reject 'untyped handler in clean web module' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/server_names.rs (1 > cap 0)'
+
+# 18. Adding a new web module with aliased Value/Reply returning Json<Value> must fail.
+seed_project
+cat >"$project/crates/api/src/web/new_route.rs" <<'RS'
+use serde_json::Value as DynVal;
+type LocalReply<E> = Result<Json<DynVal>, E>;
+pub async fn new_untyped() -> LocalReply<ApiError> {
+    todo!()
+}
+RS
+expect_reject 'new web module with aliased untyped Reply' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/new_route.rs (1 > cap 0)'
+
+# 19. Exceeding a legacy web module's untyped Json<Value> cap must fail.
+seed_project
+cat >>"$project/crates/api/src/web/directory.rs" <<'RS'
+
+pub async fn extra_untyped() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    todo!()
+}
+RS
+expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/directory.rs (2 > cap 1)'
+
+# 20. Lowering a legacy web module's untyped count without tightening its cap must fail.
+seed_project
+awk '{ gsub(/Result<Json<Value>, \(StatusCode, Json<Value>\)>/, "Result<Json<DirectoryResponse>, (StatusCode, Json<Value>)>"); print }' \
+  "$project/crates/api/src/web/directory.rs" >"$project/crates/api/src/web/directory.rs.tmp"
+mv "$project/crates/api/src/web/directory.rs.tmp" "$project/crates/api/src/web/directory.rs"
+expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/directory.rs (0 < cap 1)'
+
+# 21. Deleting a legacy web module without removing its cap entry must fail.
+seed_project
+rm -f "$project/crates/api/src/web/directory.rs"
+expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/directory.rs'
+
+echo 'check-service-boundaries-test: 21 negative canaries and clean baseline verified'
