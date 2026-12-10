@@ -663,6 +663,28 @@
       "aborted"
     ]
   },
+  "audit": {
+    "extra_event_types": [
+      "ban_reason_edit",
+      "command_enabled",
+      "server_admin_requested",
+      "server_admin_approved",
+      "server_admin_denied",
+      "server_enrollment_requested",
+      "server_enrollment_approved",
+      "server_enrollment_denied",
+      "server_enrollment_removed"
+    ],
+    "sample_event": {
+      "actor_id": "234567890123456789",
+      "created_at": "2026-02-20T00:05:00Z",
+      "data": "{\"ban_id\":42,\"previous_reason\":\"Spam links\",\"reason\":\"Phishing links in #general\"}",
+      "event_type": "ban_reason_edit",
+      "guild_id": "9007199254740993",
+      "id": 101,
+      "user_id": "123456789012345678"
+    }
+  },
   "bans": {
     "event_sorts": [
       "date",
@@ -766,6 +788,155 @@
       "uncertain",
       "cancelled",
       "expired"
+    ]
+  },
+  "bunny_costs": {
+    "current_statuses": [
+      "available",
+      "partial",
+      "unavailable"
+    ],
+    "sample_configured": {
+      "cdn": {
+        "configured_resources": 1,
+        "last_updated_secs": 1739999410,
+        "month_to_date_usd": 0.25,
+        "partial": false,
+        "projected_usd": 0.4,
+        "status": "available"
+      },
+      "cdn_usage": {
+        "bandwidth": {
+          "2026-02-19": 1048576.0
+        },
+        "bandwidth_bytes": 1048576,
+        "cache_hit": {
+          "2026-02-19": 94.5
+        },
+        "cache_hit_rate": 94.5,
+        "error_charts": [
+          {
+            "2026-02-19": 12.0
+          },
+          {
+            "2026-02-19": 3.0
+          },
+          {}
+        ],
+        "errors": [
+          12.0,
+          3.0,
+          null
+        ],
+        "origin_bytes": 65536,
+        "origin_response": {
+          "2026-02-19": 48.0
+        },
+        "origin_response_ms": 48,
+        "origin_traffic": {
+          "2026-02-19": 65536.0
+        },
+        "requests": 4200,
+        "requests_served": {
+          "2026-02-19": 4200.0
+        },
+        "top_countries": [
+          [
+            "US",
+            700000
+          ],
+          [
+            "DE",
+            348576
+          ]
+        ]
+      },
+      "database": {
+        "configured_resources": 2,
+        "last_updated_secs": 1739999410,
+        "month_to_date_usd": 2.5,
+        "partial": true,
+        "projected_usd": 3.8,
+        "projection_partial": true,
+        "status": "partial"
+      },
+      "history": [
+        {
+          "cdn": {
+            "egress_rate_unknown": false,
+            "partial": false,
+            "usd": 0.35
+          },
+          "database": {
+            "egress_rate_unknown": false,
+            "partial": false,
+            "resource_changed": true,
+            "usd": 3.1
+          },
+          "magic_containers": {
+            "egress_rate_unknown": false,
+            "partial": true,
+            "usd": 11.2
+          },
+          "month": "2026-01",
+          "storage": {
+            "egress_rate_unknown": true,
+            "partial": false,
+            "usd": 0.02
+          }
+        },
+        {
+          "database": null,
+          "magic_containers": null,
+          "month": "2025-12",
+          "storage": null
+        }
+      ],
+      "magic_breakdown": {
+        "cpu": 4.1,
+        "egress": 0.12,
+        "egress_rate_unknown": false,
+        "ram": 3.2,
+        "volume": 1.0
+      },
+      "magic_containers": {
+        "configured_resources": 1,
+        "last_updated_secs": 1739999410,
+        "month_to_date_usd": 8.42,
+        "partial": true,
+        "projected_usd": 12.5,
+        "status": "available"
+      },
+      "magic_cpu_hourly_averages": {
+        "max": 0.42,
+        "min": 0.15,
+        "sampled_at": "2025-02-19T21:10:10Z"
+      },
+      "month": "2026-02",
+      "status": "configured",
+      "storage": {
+        "configured_resources": 1,
+        "last_updated_secs": 1739999410,
+        "month_to_date_usd": 0.005,
+        "partial": false,
+        "projected_usd": 0.02,
+        "status": "available"
+      }
+    },
+    "sample_not_configured": {
+      "reason": "no_scoped_read_only_key",
+      "status": "not_configured"
+    },
+    "sample_unavailable": {
+      "reason": "invalid_collector_configuration",
+      "status": "unavailable"
+    },
+    "services": [
+      "magic_containers",
+      "core_database",
+      "guild_database",
+      "storage",
+      "cdn"
     ]
   },
   "cases": {

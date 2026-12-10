@@ -3,6 +3,7 @@ use super::backups::{
     ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
     BackupJobSnapshot, BackupsOverview, CancelRestoreRequest, ExportRequest, UnlockRequest,
 };
+use super::bunny_costs;
 use super::cases::CasePage;
 use super::deletions::VerifyBody;
 use super::list_controls::{ListQuery, SortDirection};
@@ -21,17 +22,18 @@ use crate::db::guild_data::{
     MemberSyncPhase, MemberSyncStatus, TextEvidence, VerificationMethod,
 };
 use crate::db::{
-    ANALYTICS_RANGES, AnalyticsPoint, BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry,
-    BackupAuditOutcome, BanListModerator, BanListSort, BanListStatus, BanReasonEdit, BanRow,
-    BootMismatchExpected, BootMismatchRecord, BotAction, CapacityRuntimeStatus,
-    ComponentObservation, ComponentRelease, ComponentUpdate, EventListSort, GuildActivityTotals,
-    LauncherCompatibility, PlatformAnalytics, PreviousTotals, ServiceUpgrade, UPDATE_CADENCES,
-    UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility,
-    UpgradePhase, UpgradeProof, UpgradeService,
+    ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
+    BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BanListModerator,
+    BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
+    BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
+    EventListSort, EventRow, GuildActivityTotals, LauncherCompatibility, PlatformAnalytics,
+    PreviousTotals, ServiceUpgrade, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
+    UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
 use axum::response::IntoResponse;
+use chrono::{DateTime, NaiveDate, Utc};
 use jmodguard::backup::confirmation_phrase_for_checksum;
 use jmodguard::backup::format::{
     BackupPreview, PreviewDbSummary, PreviewEvidenceSummary, PreviewStoreSummary, StorePolicyWire,
@@ -39,6 +41,7 @@ use jmodguard::backup::format::{
 use jmodguard::ban_reason::BanAttemptTag;
 use jmodguard::capacity::{GROWTH_STOP_BYTES, PRESSURE_BYTES, SNAPSHOT_PAUSE_BYTES};
 use jmodguard::cgroup::{CgroupScopes, CpuLimit, MemoryLimit, MemorySource, MemoryUse};
+use jmodguard::db::bunny_costs::{BunnyCdnUsage, BunnyCpuAverages, BunnyService};
 use jmodguard::db::guild_stores::StorePolicy;
 use jmodguard::db::usage::{BreakdownQuality, DatabaseUsage, SnapshotHealth, UsageCategories};
 use jmodguard::resources::{DiskUse, ProcessInfo, ProcessStatus};
@@ -373,6 +376,27 @@ fn all_event_list_sorts() -> Vec<EventListSort> {
         EventListSort::User => Some(EventListSort::Actor),
         EventListSort::Actor => None,
     })
+}
+
+fn all_bunny_services() -> Vec<BunnyService> {
+    collect_chain(BunnyService::MagicContainers, |service| match service {
+        BunnyService::MagicContainers => Some(BunnyService::CoreDatabase),
+        BunnyService::CoreDatabase => Some(BunnyService::GuildDatabase),
+        BunnyService::GuildDatabase => Some(BunnyService::Storage),
+        BunnyService::Storage => Some(BunnyService::Cdn),
+        BunnyService::Cdn => None,
+    })
+}
+
+fn all_bunny_current_statuses() -> Vec<bunny_costs::CurrentStatus> {
+    collect_chain(
+        bunny_costs::CurrentStatus::Available,
+        |status| match status {
+            bunny_costs::CurrentStatus::Available => Some(bunny_costs::CurrentStatus::Partial),
+            bunny_costs::CurrentStatus::Partial => Some(bunny_costs::CurrentStatus::Unavailable),
+            bunny_costs::CurrentStatus::Unavailable => None,
+        },
+    )
 }
 
 fn all_sample_plan_steps() -> Vec<PlanStep> {
@@ -1298,6 +1322,134 @@ async fn build_live_contract_fixtures() -> Value {
         reason: "Phishing links in #general".to_owned(),
     };
 
+    let sample_audit_event = EventRow {
+        id: 101,
+        guild_id: 9_007_199_254_740_993,
+        event_type: BAN_REASON_EDIT_EVENT.to_owned(),
+        user_id: Some(123_456_789_012_345_678),
+        actor_id: Some(234_567_890_123_456_789),
+        data: Some(
+            json!({
+                "ban_id": 42,
+                "previous_reason": "Spam links",
+                "reason": "Phishing links in #general",
+            })
+            .to_string(),
+        ),
+        created_at: "2026-02-20T00:05:00Z".to_owned(),
+    };
+
+    let day_2026_02_19 = NaiveDate::from_ymd_opt(2026, 2, 19).expect("valid date");
+    let sampled_at = DateTime::<Utc>::from_timestamp(sample_now_secs - 600, 0).expect("valid ts");
+    let sample_bunny_cdn_usage = BunnyCdnUsage {
+        bandwidth_bytes: 1_048_576,
+        requests: 4_200,
+        cache_hit_rate: 94.5,
+        origin_bytes: 65_536,
+        origin_response_ms: 48,
+        errors: [Some(12.0), Some(3.0), None],
+        top_countries: vec![("US".to_owned(), 700_000), ("DE".to_owned(), 348_576)],
+        bandwidth: BTreeMap::from([(day_2026_02_19, 1_048_576.0)]),
+        requests_served: BTreeMap::from([(day_2026_02_19, 4_200.0)]),
+        cache_hit: BTreeMap::from([(day_2026_02_19, 94.5)]),
+        origin_traffic: BTreeMap::from([(day_2026_02_19, 65_536.0)]),
+        origin_response: BTreeMap::from([(day_2026_02_19, 48.0)]),
+        error_charts: [
+            BTreeMap::from([(day_2026_02_19, 12.0)]),
+            BTreeMap::from([(day_2026_02_19, 3.0)]),
+            BTreeMap::new(),
+        ],
+    };
+    let sample_bunny_configured =
+        bunny_costs::Provider::Configured(Box::new(bunny_costs::Report {
+            month: "2026-02".to_owned(),
+            magic_containers: bunny_costs::Current {
+                status: bunny_costs::CurrentStatus::Available,
+                configured_resources: 1,
+                month_to_date_usd: Some(8.42),
+                projected_usd: Some(12.5),
+                projection_partial: false,
+                last_updated_secs: Some(sample_now_secs - 600),
+                partial: true,
+            },
+            magic_breakdown: Some(bunny_costs::MagicBreakdown {
+                cpu: Some(4.1),
+                ram: Some(3.2),
+                egress: Some(0.12),
+                egress_rate_unknown: false,
+                volume: Some(1.0),
+            }),
+            magic_cpu_hourly_averages: Some(BunnyCpuAverages {
+                sampled_at,
+                min: 0.15,
+                max: 0.42,
+            }),
+            database: bunny_costs::Current {
+                status: bunny_costs::CurrentStatus::Partial,
+                configured_resources: 2,
+                month_to_date_usd: Some(2.5),
+                projected_usd: Some(3.8),
+                projection_partial: true,
+                last_updated_secs: Some(sample_now_secs - 600),
+                partial: true,
+            },
+            storage: bunny_costs::Current {
+                status: bunny_costs::CurrentStatus::Available,
+                configured_resources: 1,
+                month_to_date_usd: Some(0.005),
+                projected_usd: Some(0.02),
+                projection_partial: false,
+                last_updated_secs: Some(sample_now_secs - 600),
+                partial: false,
+            },
+            cdn: bunny_costs::Current {
+                status: bunny_costs::CurrentStatus::Available,
+                configured_resources: 1,
+                month_to_date_usd: Some(0.25),
+                projected_usd: Some(0.4),
+                projection_partial: false,
+                last_updated_secs: Some(sample_now_secs - 600),
+                partial: false,
+            },
+            cdn_usage: Some(sample_bunny_cdn_usage),
+            history: vec![
+                bunny_costs::HistoryMonth {
+                    month: "2026-01".to_owned(),
+                    magic_containers: Some(bunny_costs::HistoricalCost {
+                        usd: Some(11.2),
+                        partial: true,
+                        egress_rate_unknown: false,
+                        resource_changed: false,
+                    }),
+                    database: Some(bunny_costs::HistoricalCost {
+                        usd: Some(3.1),
+                        partial: false,
+                        egress_rate_unknown: false,
+                        resource_changed: true,
+                    }),
+                    storage: Some(bunny_costs::HistoricalCost {
+                        usd: Some(0.02),
+                        partial: false,
+                        egress_rate_unknown: true,
+                        resource_changed: false,
+                    }),
+                    cdn: Some(bunny_costs::HistoricalCost {
+                        usd: Some(0.35),
+                        partial: false,
+                        egress_rate_unknown: false,
+                        resource_changed: false,
+                    }),
+                },
+                bunny_costs::HistoryMonth {
+                    month: "2025-12".to_owned(),
+                    magic_containers: None,
+                    database: None,
+                    storage: None,
+                    cdn: None,
+                },
+            ],
+        }));
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -1405,6 +1557,19 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_ban": sample_ban_row,
             "sample_moderator": sample_ban_moderator,
             "sample_reason_edit": sample_ban_reason_edit,
+        },
+        "audit": {
+            "extra_event_types": AUDIT_EXTRA_EVENT_TYPES,
+            "sample_event": sample_audit_event,
+        },
+        "bunny_costs": {
+            "services": all_bunny_services(),
+            "current_statuses": all_bunny_current_statuses(),
+            "sample_not_configured": bunny_costs::Provider::default(),
+            "sample_unavailable": bunny_costs::Provider::Unavailable {
+                reason: "invalid_collector_configuration",
+            },
+            "sample_configured": sample_bunny_configured,
         },
     })
 }
@@ -1979,4 +2144,63 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     }))
     .expect("BanReasonBody");
     assert_eq!(ban_reason_body.reason, "Updated moderation reason");
+
+    // Roundtrip EventRow and verify string snowflakes.
+    let parsed_event: EventRow = serde_json::from_value(expected["audit"]["sample_event"].clone())
+        .expect("EventRow deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_event).expect("re-serialize EventRow"),
+        expected["audit"]["sample_event"]
+    );
+    assert_eq!(
+        actual["audit"]["sample_event"]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["audit"]["sample_event"]["user_id"],
+        Value::String("123456789012345678".to_owned())
+    );
+    assert_eq!(
+        actual["audit"]["sample_event"]["actor_id"],
+        Value::String("234567890123456789".to_owned())
+    );
+
+    // Roundtrip BunnyCdnUsage & BunnyCpuAverages and verify skip_serializing_if omissions.
+    let parsed_cdn_usage: BunnyCdnUsage =
+        serde_json::from_value(expected["bunny_costs"]["sample_configured"]["cdn_usage"].clone())
+            .expect("BunnyCdnUsage deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_cdn_usage).expect("re-serialize BunnyCdnUsage"),
+        expected["bunny_costs"]["sample_configured"]["cdn_usage"]
+    );
+    let parsed_cpu_avg: BunnyCpuAverages = serde_json::from_value(
+        expected["bunny_costs"]["sample_configured"]["magic_cpu_hourly_averages"].clone(),
+    )
+    .expect("BunnyCpuAverages deserializes");
+    assert_eq!(
+        serde_json::to_value(parsed_cpu_avg).expect("re-serialize BunnyCpuAverages"),
+        expected["bunny_costs"]["sample_configured"]["magic_cpu_hourly_averages"]
+    );
+    assert!(
+        actual["bunny_costs"]["sample_configured"]["magic_containers"]
+            .get("projection_partial")
+            .is_none(),
+        "false projection_partial must stay omitted"
+    );
+    assert_eq!(
+        actual["bunny_costs"]["sample_configured"]["database"]["projection_partial"],
+        Value::Bool(true)
+    );
+    assert!(
+        actual["bunny_costs"]["sample_configured"]["history"][0]["magic_containers"]
+            .get("resource_changed")
+            .is_none(),
+        "false resource_changed must stay omitted"
+    );
+    assert!(
+        actual["bunny_costs"]["sample_configured"]["history"][1]
+            .get("cdn")
+            .is_none(),
+        "None historical cdn must stay omitted"
+    );
 }

@@ -30,6 +30,22 @@ import {
   saveFailureState,
 } from "../frontend/api-client.js";
 import {
+  auditEventSummary,
+  auditReason,
+  auditSource,
+  auditText,
+  auditTime,
+} from "../frontend/audit-model.js";
+import {
+  BUNNY_COST_SERVICES,
+  bunnyCpuAverageText,
+  bunnyHistoryRows,
+  bunnyRefreshStatus,
+  bunnyUnavailableMessage,
+  bunnyUsd,
+  sumBunnyEstimates,
+} from "../frontend/costs-model.js";
+import {
   deletionDate,
   deletionReference,
   deletionResultText,
@@ -728,4 +744,167 @@ test("members-model formats coverage badges, gap causes, durations, paging, and 
   assert.equal(banReceiptText({ state: "uncertain", outcome: null }), "The result is unknown. Check Discord.");
   assert.equal(banReceiptText({ state: "failed", outcome: "unknown_user" }), "Refused: Discord has no user with this ID.");
   assert.equal(banReceiptText({ state: "expired", outcome: null }), "Ban expired.");
+});
+
+test("audit-model formats audit text, sources, timestamps, and event summaries", () => {
+  assert.equal(auditText("  spam  "), "spam");
+  assert.equal(auditText("   "), null);
+  assert.equal(auditText(42), "42");
+  assert.equal(auditText(null), null);
+
+  assert.equal(auditReason("Kicked", { reason: "flooding" }), "Kicked: flooding");
+  assert.equal(auditReason("Kicked", {}), "Kicked: No reason given");
+  assert.equal(auditReason("Banned", {}, "Reason unavailable"), "Banned: Reason unavailable");
+
+  assert.equal(auditSource({ source: "discord" }), "via Discord");
+  assert.equal(auditSource({ source: "webui" }), "via the Web UI");
+  assert.equal(auditSource({ source: "api" }), null);
+
+  assert.equal(auditTime("not-a-date"), null);
+  const sampleIso = "2026-02-20T00:05:00Z";
+  assert.equal(
+    auditTime(sampleIso),
+    new Date(sampleIso).toLocaleString(undefined, { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }),
+  );
+
+  assert.equal(auditEventSummary({ event_type: "unknown_event", data: "{}" }), null);
+  assert.equal(auditEventSummary({ event_type: "member_join", data: "{invalid" }), null);
+  assert.equal(auditEventSummary({ event_type: "member_join", data: "[1,2,3]" }), null);
+
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "mod_action",
+      data: JSON.stringify({ action: "timeout", reason: "cooling off", ban_id: 7 }),
+    }),
+    { text: "Timeout changed: cooling off · via command", banId: 7 },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "mod_action",
+      data: JSON.stringify({ action: "toString", reason: "proto guard" }),
+    }),
+    { text: "Moderation command: proto guard · via command", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "command_enabled",
+      data: JSON.stringify({ command: "ban", enabled: false, scope: "global" }),
+    }),
+    { text: "Command ban turned off · for every server", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "command_enabled",
+      data: JSON.stringify({ command: "warn", enabled: true, scope: "guild" }),
+    }),
+    { text: "Command warn turned on · for this server", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "plan_executed",
+      data: JSON.stringify({ command: "raid", steps: 1 }),
+    }),
+    { text: "Ran command raid · 1 step", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "plan_executed",
+      data: JSON.stringify({ command: "raid", steps: 3 }),
+    }),
+    { text: "Ran command raid · 3 steps", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "member_unban",
+      data: JSON.stringify({ source: "webui", outcome: "already_unbanned" }),
+    }),
+    { text: "Unbanned · via the Web UI · Already unbanned", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "automod",
+      data: JSON.stringify({ action: "warn", reason: "links", rule: "anti_invite" }),
+    }),
+    { text: "Automod warn action: links · Rule: anti_invite", banId: null },
+  );
+  assert.deepEqual(
+    auditEventSummary({
+      event_type: "timeout_add",
+      data: JSON.stringify({ until: "invalid" }),
+    }),
+    { text: "Timed out", banId: null },
+  );
+});
+
+test("costs-model formats USD estimates, CPU ranges, refresh states, and history rows", () => {
+  assert.equal(bunnyUsd(null), "Not available");
+  assert.equal(bunnyUsd(undefined), "Not available");
+  assert.equal(bunnyUsd(Number.NaN), "Not available");
+  assert.equal(bunnyUsd(-0.01), "Not available");
+  assert.equal(bunnyUsd(0), "$0.00");
+  assert.equal(bunnyUsd(0.004), "<$0.01");
+  assert.equal(bunnyUsd(12.5), "$12.50");
+  assert.equal(bunnyUsd(1234.567), "$1,234.57");
+
+  assert.equal(bunnyCpuAverageText(null), "Not available");
+  assert.equal(bunnyCpuAverageText({ min: 0.25, max: 0.25, sampled_at: "2026-02-20T00:00:00Z" }), "0.25");
+  assert.equal(bunnyCpuAverageText({ min: 0.1, max: 1.5, sampled_at: "2026-02-20T00:00:00Z" }), "0.1–1.5");
+
+  assert.equal(sumBunnyEstimates([]), null);
+  assert.equal(sumBunnyEstimates([null, undefined, Number.NaN]), null);
+  assert.equal(sumBunnyEstimates([1.25, null, 2.5, undefined]), 3.75);
+
+  assert.equal(bunnyRefreshStatus({ status: "available", last_updated_secs: 100 }), null);
+  assert.equal(
+    bunnyRefreshStatus({ status: "partial", last_updated_secs: 100 }),
+    "Some configured figures are unavailable",
+  );
+  assert.equal(
+    bunnyRefreshStatus({ status: "unavailable", last_updated_secs: 100 }),
+    "Not available · last successful figures shown",
+  );
+  assert.equal(bunnyRefreshStatus({ status: "unavailable", last_updated_secs: null }), "Not available");
+  assert.equal(bunnyRefreshStatus(null), "Not available");
+
+  assert.equal(
+    bunnyUnavailableMessage("invalid_collector_configuration"),
+    "Check the scoped statistics keys and resource IDs, then restart the API.",
+  );
+  assert.equal(
+    bunnyUnavailableMessage("collector_start_failed"),
+    "The Bunny statistics collector could not start. Check the API logs.",
+  );
+  assert.equal(
+    bunnyUnavailableMessage("toString"),
+    "Bunny statistics could not be read. Check the API logs.",
+  );
+  assert.equal(
+    bunnyUnavailableMessage(null),
+    "Bunny statistics could not be read. Check the API logs.",
+  );
+
+  const storageSpec = BUNNY_COST_SERVICES.filter(([key]) => key === "storage");
+  const rows = bunnyHistoryRows(
+    [
+      {
+        month: "2026-01",
+        magic_containers: { usd: 4.5, partial: false, egress_rate_unknown: false },
+        database: { usd: 1.25, partial: false, egress_rate_unknown: false, resource_changed: true },
+        storage: { usd: null, partial: false, egress_rate_unknown: true },
+        cdn: { usd: 0.003, partial: false, egress_rate_unknown: false },
+      },
+    ],
+    BUNNY_COST_SERVICES,
+    storageSpec,
+  );
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.ok(row);
+  assert.equal(row.month, "2026-01");
+  assert.equal(Number((row.subtotal ?? 0).toFixed(3)), 5.753);
+  assert.equal(row.unknown, true);
+  assert.equal(row.parts.find((p) => p.key === "magic_containers")?.partial, true);
+  assert.equal(row.parts.find((p) => p.key === "database")?.changed, true);
+  assert.equal(row.parts.find((p) => p.key === "storage")?.display, "Unknown egress rate");
+  assert.equal(row.parts.find((p) => p.key === "cdn")?.display, "<$0.01");
 });
