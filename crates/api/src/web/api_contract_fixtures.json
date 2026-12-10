@@ -2200,6 +2200,63 @@
       "status": 409
     }
   },
+  "server_names": {
+    "media_preset_channel_kinds": [
+      "text",
+      "announcement",
+      "voice",
+      "stage"
+    ],
+    "sample_empty_names": {
+      "channels": [],
+      "media_preset_channel_kinds": [
+        "text",
+        "announcement",
+        "voice",
+        "stage"
+      ],
+      "roles": []
+    },
+    "sample_names": {
+      "channels": [
+        {
+          "id": "456789012345678901",
+          "kind": "text",
+          "name": "general",
+          "parent_id": "567890123456789012",
+          "position": 1
+        }
+      ],
+      "media_preset_channel_kinds": [
+        "text",
+        "announcement",
+        "voice",
+        "stage"
+      ],
+      "observed_at_ms": 1740000010000,
+      "onboarding_trap": {
+        "bot_can_kick": true,
+        "roles_at_or_above_bot": [
+          "678901234567890123"
+        ],
+        "roles_with_grants": [
+          "789012345678901234"
+        ],
+        "roles_with_member_grants": [
+          "890123456789012345"
+        ]
+      },
+      "roles": [
+        {
+          "color": 3900150,
+          "id": "345678901234567890",
+          "managed": false,
+          "name": "Moderators",
+          "position": 10
+        }
+      ]
+    }
+  },
   "session": {
     "access_levels": [
       "dashboard",
@@ -2308,6 +2365,75 @@
         "id": "9007199254740993",
         "username": "admin_user"
       }
+    }
+  },
+  "system_ops": {
+    "sample_changed": {
+      "changed": true
+    },
+    "sample_install_url": {
+      "install_url": "https://discord.com/oauth2/authorize?client_id=1234567890&guild_id=123456789012345678&disable_guild_select=true"
+    },
+    "sample_preview_exit": {
+      "ok": true
+    },
+    "sample_preview_launch": {
+      "expires_in": 3600,
+      "guild_id": "123456789012345678",
+      "profile": "moderator",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "sample_preview_launch_body": {
+      "guild_id": "123456789012345678",
+      "profile": "moderator"
+    },
+    "sample_system_admin_bodies": {
+      "grant": {
+        "user_id": "9007199254740993"
+      },
+      "revoke": {
+        "grant_id": "0123456789abcdef0123456789abcdef"
+      }
+    },
+    "sample_system_admins": {
+      "admins": [
+        {
+          "grant_id": "0123456789abcdef0123456789abcdef",
+          "user_id": "9007199254740993"
+        }
+      ]
+    },
+    "sample_system_log_bodies": {
+      "clear": {
+        "channel_id": null,
+        "enrollment_id": "enr_01"
+      },
+      "set": {
+        "channel_id": "345678901234567890",
+        "enrollment_id": "enr_01"
+      }
+    },
+    "sample_system_log_destinations": {
+      "destinations": [
+        {
+          "approved": true,
+          "channel_id": "345678901234567890",
+          "enrollment": {
+            "guild_id": "9007199254740993",
+            "id": "enr_01",
+            "joined_at_ns": "1740000000000000000"
+          },
+          "guild_id": "9007199254740993",
+          "guild_name": "Example Server"
+        },
+        {
+          "approved": false,
+          "channel_id": null,
+          "enrollment": null,
+          "guild_id": "234567890123456789",
+          "guild_name": null
+        }
+      ]
     }
   }
 }

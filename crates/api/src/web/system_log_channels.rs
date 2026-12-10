@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tower_sessions::Session;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Destinations {
-    destinations: Vec<SystemLogDestinationRow>,
+    pub(super) destinations: Vec<SystemLogDestinationRow>,
 }
 
 pub async fn list(
@@ -26,21 +26,21 @@ pub async fn list(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveDestination {
-    enrollment_id: String,
+    pub(super) enrollment_id: String,
     // Required field. An explicit null revokes the destination.
-    channel_id: serde_json::Value,
+    pub(super) channel_id: serde_json::Value,
 }
 
-pub async fn save(
+pub(super) async fn save(
     State(app): State<Arc<ApiState>>,
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<SaveDestination>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<server_admins::ChangedResponse>> {
     let actor = server_admins::enrollment_approver(&app, &session, &headers).await?;
     let guild_id = server_admins::id(guild_id)?;
     let enrollment = db::guild_enrollment(&app.db, guild_id)

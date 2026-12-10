@@ -191,6 +191,8 @@ void noExtraKeysCheck;
  *   readonly bunny_costs: typeof contractFixtures.bunny_costs,
  *   readonly session: typeof contractFixtures.session,
  *   readonly enrollments: typeof contractFixtures.enrollments,
+ *   readonly system_ops: typeof contractFixtures.system_ops,
+ *   readonly server_names: typeof contractFixtures.server_names,
  *   readonly database_usage: typeof contractFixtures.database_usage,
  *   readonly platform_analytics: typeof contractFixtures.platform_analytics,
  *   readonly unexpected_top_level_key: number,
@@ -709,6 +711,14 @@ const SERVER_ADMIN_ERROR_CODE_UNION = {
   server_admin_awaiting_membership: true,
   server_admin_approval_required: true,
   server_enrollment_rate_limited: true,
+};
+
+/** @type {Record<import("../frontend/api-types.d.ts").MediaPresetChannelKind, true>} */
+const MEDIA_PRESET_CHANNEL_KIND_UNION = {
+  text: true,
+  announcement: true,
+  voice: true,
+  stage: true,
 };
 
 /** @type {import("../frontend/api-types.d.ts").ApiContractFixtures} */
@@ -1769,4 +1779,54 @@ test("session, access roles, and server enrollments wire contracts match fronten
   assert.equal(sample_request_bodies.remove.request_id, "dddddddddddddddddddddddddddddddd");
   assert.equal(sample_request_bodies.set_limit.server_limit, 5);
   assert.equal(sample_request_bodies.revoke_guild.request_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+});
+
+test("system ops, preview, and server names wire contracts match api-types.d.ts", () => {
+  const {
+    sample_changed,
+    sample_install_url,
+    sample_system_admins,
+    sample_system_admin_bodies,
+    sample_system_log_destinations,
+    sample_system_log_bodies,
+    sample_preview_launch_body,
+    sample_preview_launch,
+    sample_preview_exit,
+  } = fixtures.system_ops;
+  const { media_preset_channel_kinds, sample_names, sample_empty_names } = fixtures.server_names;
+
+  assertMatchesUnion(
+    media_preset_channel_kinds,
+    MEDIA_PRESET_CHANNEL_KIND_UNION,
+    "MediaPresetChannelKind union must match Rust MEDIA_PRESET_CHANNEL_KINDS",
+  );
+
+  assert.equal(sample_changed.changed, true);
+  assert.match(sample_install_url.install_url, /guild_id=123456789012345678/);
+  assert.equal(sample_system_admins.admins[0]?.user_id, "9007199254740993");
+  assert.equal(sample_system_admin_bodies.grant.user_id, "9007199254740993");
+  assert.equal(sample_system_admin_bodies.revoke.grant_id, "0123456789abcdef0123456789abcdef");
+
+  assert.equal(sample_system_log_destinations.destinations.length, 2);
+  assert.equal(sample_system_log_destinations.destinations[0]?.guild_id, "9007199254740993");
+  assert.equal(
+    sample_system_log_destinations.destinations[0]?.enrollment?.joined_at_ns,
+    "1740000000000000000",
+  );
+  assert.equal(sample_system_log_destinations.destinations[1]?.enrollment, null);
+  assert.equal(sample_system_log_bodies.set.channel_id, "345678901234567890");
+  assert.equal(sample_system_log_bodies.clear.channel_id, null);
+
+  assert.equal(sample_preview_launch_body.guild_id, "123456789012345678");
+  assert.equal(sample_preview_launch_body.profile, "moderator");
+  assert.equal(sample_preview_launch.profile, "moderator");
+  assert.equal(sample_preview_launch.expires_in, 3600);
+  assert.equal(sample_preview_exit.ok, true);
+
+  assert.equal(sample_names.roles[0]?.id, "345678901234567890");
+  assert.equal(sample_names.channels[0]?.kind, "text");
+  assert.deepEqual(sample_names.onboarding_trap?.roles_with_member_grants, ["890123456789012345"]);
+  assert.deepEqual(sample_names.media_preset_channel_kinds, media_preset_channel_kinds);
+  assert.equal("onboarding_trap" in sample_empty_names, false);
+  assert.equal("observed_at_ms" in sample_empty_names, false);
 });

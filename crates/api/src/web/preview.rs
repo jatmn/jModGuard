@@ -117,17 +117,30 @@ pub fn current() -> Option<PreviewGrant> {
     PREVIEW.try_with(|preview| preview.clone()).ok().flatten()
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchBody {
     pub guild_id: String,
     pub profile: Option<String>,
 }
 
-pub async fn launch(
+#[derive(Debug, Serialize)]
+pub(super) struct PreviewLaunchResponse {
+    pub(super) token: String,
+    pub(super) guild_id: String,
+    pub(super) profile: PreviewProfile,
+    pub(super) expires_in: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PreviewExitResponse {
+    pub(super) ok: bool,
+}
+
+pub(super) async fn launch(
     State(app): State<Arc<ApiState>>,
     session: Session,
     Json(body): Json<LaunchBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<PreviewLaunchResponse>> {
     if current().is_some() {
         return Err(ApiError(PreviewDenied.into()));
     }
@@ -161,19 +174,19 @@ pub async fn launch(
         },
     );
     schedule_expiration(&app, token.clone());
-    Ok(Json(serde_json::json!({
-        "token": token,
-        "guild_id": guild_id.to_string(),
-        "profile": profile,
-        "expires_in": PREVIEW_TTL.as_secs(),
-    })))
+    Ok(Json(PreviewLaunchResponse {
+        token,
+        guild_id: guild_id.to_string(),
+        profile,
+        expires_in: PREVIEW_TTL.as_secs(),
+    }))
 }
 
-pub async fn exit(State(app): State<Arc<ApiState>>) -> ApiResult<Json<serde_json::Value>> {
+pub(super) async fn exit(State(app): State<Arc<ApiState>>) -> ApiResult<Json<PreviewExitResponse>> {
     if let Some(preview) = current() {
         app.preview.remove(&preview.token);
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(PreviewExitResponse { ok: true }))
 }
 
 pub async fn middleware(
