@@ -26,11 +26,14 @@ export const TEMPLATE_VARIABLE_GROUPS = [
   ["member", "Member details"],
 ];
 
+const EXAMPLE_USER_SNOWFLAKE = "123456789012345678";
+const EXAMPLE_ACTOR_SNOWFLAKE = "123456789012345682";
+
 /** @type {readonly (readonly [string, TemplateVariableGroup, string, string])[]} */
 const RAW_TEMPLATE_VARIABLES = [
   ["user", "common", "The member's display name", "Alice"],
   ["mention", "common", "The member as an @mention (log posts never ping anyone)", "@alice"],
-  ["user_id", "common", "The member's Discord ID", "123456789012345678"],
+  ["user_id", "common", "The member's Discord ID", EXAMPLE_USER_SNOWFLAKE],
   ["username", "common", "The member's username", "alice"],
   ["guild", "common", "This server's ID", "987654321098765432"],
   ["channel", "common", "The channel it happened in", "#general"],
@@ -51,7 +54,7 @@ const RAW_TEMPLATE_VARIABLES = [
   ["omitted", "message", "How many were left out of the attached transcript", "0"],
   ["details", "message", "Where to find the full list of deleted messages", "transcript attached"],
   ["actor", "moderation", "The moderator or member who did it", "Bob (mod)"],
-  ["actor_id", "moderation", "That moderator's Discord ID", "123456789012345682"],
+  ["actor_id", "moderation", "That moderator's Discord ID", EXAMPLE_ACTOR_SNOWFLAKE],
   ["reason", "moderation", "The reason given", "spam"],
   ["action", "moderation", "What was done", "ban"],
   ["rule", "moderation", "The automod rule that acted", "mention_spam"],

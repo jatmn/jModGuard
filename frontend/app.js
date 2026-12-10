@@ -3754,8 +3754,6 @@ function patchWorkbenchView(guildId, enrollmentId, section, patch) {
   return workbenchView[section];
 }
 
-// Workspace navigation, tab access, and reconcile schedules live in ./workspace-model.js.
-
 let pendingCase = null;
 
 function workspaceKey() {
@@ -5021,7 +5019,6 @@ function GoodToKnow({ items, summary = "Good to know" }) {
 }
 
 // Getting started is complete when the loaded configuration already has at least
-// Setup completion, quick-switch guards, and analytics helpers live in ./workspace-model.js.
 const MODERATION_COUNTS_HELP =
   "Moderation records exclude routine history and older plan summaries whose action type was not recorded. Those summaries remain in the Audit Log.";
 
@@ -8358,8 +8355,6 @@ function CommandEditor({ record: c }) {
     ),
   );
 }
-
-// Template variable catalog, event mappings, and gap notes live in ./template-variables.js.
 
 function tabTemplates() {
   return h(

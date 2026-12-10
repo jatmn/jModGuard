@@ -199,8 +199,11 @@ export function canQuickSwitchRuleFor(record, targetMode, { canEditSettings, isP
     const rule = record.effective;
     if (!rule) return false;
     if (targetMode !== "off" && !rule.params?.role_id) return false;
-    const removeRoleIds = Array.isArray(rule.params?.remove_role_ids) ? rule.params.remove_role_ids : [];
-    if (targetMode === "on" && !canManageServer && removeRoleIds.length > 0 && (!rule.enabled || rule.dry_run)) {
+    const rawRemoveRoleIds = rule.params?.remove_role_ids;
+    const hasRoleRemovals = Array.isArray(rawRemoveRoleIds)
+      ? rawRemoveRoleIds.length > 0
+      : rawRemoveRoleIds !== undefined && rawRemoveRoleIds !== null;
+    if (targetMode === "on" && !canManageServer && hasRoleRemovals && (!rule.enabled || rule.dry_run)) {
       return false;
     }
     return true;

@@ -1165,6 +1165,14 @@ test("workspace-model covers navigation hubs, setup state, rule quick-switch, an
   );
   assert.equal(
     canQuickSwitchRuleFor(
+      { rule_id: ONBOARDING_TRAP_RULE, effective: { enabled: false, dry_run: true, params: { role_id: "1", remove_role_ids: "2" } } },
+      "on",
+      editCtx,
+    ),
+    false,
+  );
+  assert.equal(
+    canQuickSwitchRuleFor(
       { rule_id: ONBOARDING_TRAP_RULE, effective: { enabled: false, dry_run: true, params: { role_id: "1", remove_role_ids: ["2"] } } },
       "on",
       { ...editCtx, canManageServer: true },
@@ -1211,11 +1219,50 @@ test("workspace-model covers navigation hubs, setup state, rule quick-switch, an
     }),
     state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("pending"),
   };
+  const syncJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "member_sync",
+      operation: "reconcile",
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("pending"),
+  };
+  const banJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "ban",
+      user_id: "123",
+      reason: "spam",
+      delete_message_days: 1,
+      duration_minutes: null,
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("claimed"),
+  };
+  const unbanJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "unban",
+      user_id: "123",
+      reason: "appeal",
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("running"),
+  };
+  const leaveJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "leave_guild",
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("pending"),
+  };
   const cancelCtx = { isPreview: false, canEditSettings: true, canManageServer: false, canBanMembers: true };
   assert.equal(actionIsLogChannel(logJob), true);
   assert.equal(actionIsLogChannel(sysLogJob), false);
   assert.equal(actionCanCancelFor(logJob, cancelCtx), true);
+  assert.equal(actionCanCancelFor(logJob, { ...cancelCtx, isPreview: true }), false);
   assert.equal(actionCanCancelFor(sysLogJob, cancelCtx), false);
+  assert.equal(actionCanCancelFor(syncJob, cancelCtx), false);
+  assert.equal(actionCanCancelFor(syncJob, { ...cancelCtx, canManageServer: true }), true);
+  assert.equal(actionCanCancelFor(banJob, cancelCtx), true);
+  assert.equal(actionCanCancelFor(banJob, { ...cancelCtx, canBanMembers: false }), false);
+  assert.equal(actionCanCancelFor(unbanJob, cancelCtx), false);
+  assert.equal(actionCanCancelFor({ ...unbanJob, state: "pending" }, cancelCtx), true);
+  assert.equal(actionCanCancelFor(leaveJob, { ...cancelCtx, canManageServer: true }), false);
   assert.equal(actionCancelLabel(logJob), "Force cancel");
   assert.equal(actionCancelNeedsConfirm(logJob), true);
   assert.equal(actionCancelLabel(sysLogJob), "Cancel");
