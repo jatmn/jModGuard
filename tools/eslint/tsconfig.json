@@ -50,6 +50,8 @@
     "../../frontend/audit-model.js",
     "../../frontend/costs-model.js",
     "../../frontend/enrollment-model.js",
+    "../../frontend/template-variables.js",
+    "../../frontend/workspace-model.js",
     "../webui/mantine.js"
   ]
 }
