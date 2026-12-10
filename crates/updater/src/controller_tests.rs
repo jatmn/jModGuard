@@ -8396,6 +8396,7 @@ async fn recovered_candidate_readiness_timeout_rolls_back() {
     tokio::fs::write(root.join("hold-desired-bot-ready"), "")
         .await
         .unwrap();
+    let starts = child_start_count(&root, "desired-bot");
     bot.tick().await.unwrap();
     assert_eq!(
         bot.running
@@ -8407,6 +8408,12 @@ async fn recovered_candidate_readiness_timeout_rolls_back() {
             .digest,
         candidate.digest
     );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_publication(&root, || child_start_count(&root, "desired-bot") > starts),
+    )
+    .await
+    .expect("recovered candidate did not record its start");
     let elapsed = READY_TIMEOUT + Duration::from_secs(1);
     let child = bot.running.as_mut().unwrap();
     child.started_at -= elapsed.as_secs() as i64;

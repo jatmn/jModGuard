@@ -5351,8 +5351,10 @@ test('browser Back and Forward restore workspace pages, servers and case links',
 
   await open(`${origin}/before-workspace`);
   await open(`${origin}/`);
+  await wait(`${page('command')} && Boolean(${node('#content')})`, 'workspace mounts before skip link focus');
   await click('.skip-link');
   assert.equal(await read('document.activeElement.id'), 'content', 'the skip link focuses the workspace');
+  assert.equal(await read('location.hash'), '', 'the skip link does not push a fragment-only history entry');
   await click('[data-hub="analytics"]');
   await browser.send('browsingContext.traverseHistory', { context: browser.context, delta: -1 });
   await wait(`${page('command')} && location.pathname === '/'`, 'Back after changing pages must return to the first workspace page');
