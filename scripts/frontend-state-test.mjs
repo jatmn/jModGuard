@@ -40,6 +40,8 @@ const extractedModules = {
   ...(await import('../frontend/audit-model.js')),
   ...(await import('../frontend/costs-model.js')),
   ...(await import('../frontend/enrollment-model.js')),
+  ...(await import('../frontend/template-variables.js')),
+  ...(await import('../frontend/workspace-model.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);

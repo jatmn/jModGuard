@@ -82,6 +82,31 @@ import {
   templateEmbedPreview,
 } from "../frontend/template-preview.js";
 import {
+  CLEANUP_VARIABLE_NAMES,
+  TEMPLATE_RENDERING_NOTES,
+  TEMPLATE_VARIABLES,
+  templateEventVariables,
+} from "../frontend/template-variables.js";
+import {
+  WORKSPACE_HUBS,
+  actionCanCancelFor,
+  actionCancelLabel,
+  actionCancelNeedsConfirm,
+  actionIsLogChannel,
+  actionReconcileDelays,
+  canQuickSwitchRuleFor,
+  hubForTab,
+  isGuildTab,
+  quickRuleState,
+  runningNetShape,
+  setupComplete,
+  tabAccess,
+  toTrendPoints,
+  workspaceNavigation,
+  workspaceRoleBadgeFor,
+  workspaceStatusFor,
+} from "../frontend/workspace-model.js";
+import {
   CASE_ACTIONS,
   banPerson,
   banPersonText,
@@ -116,6 +141,7 @@ import {
 import {
   CHANNEL_REPLY_DEFAULT,
   MEDIA_RULE_PRESET,
+  ONBOARDING_TRAP_RULE,
   buildCustomRuleSaveBody,
   canonicalEqual,
   canonicalRuleExemptions,
@@ -1042,4 +1068,156 @@ test("enrollment-model normalizes legacy rows, ranks managed servers, and advanc
   const revRecovered = { access: "rev1", caseRemoval: "rev1" };
   advanceRoleRevision(revRecovered, "caseRemoval", null, "rev2");
   assert.deepEqual(revRecovered, { access: "rev1", caseRemoval: "rev2" });
+});
+
+test("template-variables lists event variables, gap notes, and guards unknown/prototype keys", () => {
+  assert.ok(TEMPLATE_VARIABLES.length >= 50);
+  assert.ok(CLEANUP_VARIABLE_NAMES.includes("cleanup_action"));
+  assert.ok(TEMPLATE_RENDERING_NOTES.length >= 5);
+
+  const banVars = templateEventVariables("member_ban");
+  assert.ok(banVars.some((v) => v.name === "guild" && v.gap === null));
+  assert.ok(banVars.some((v) => v.name === "actor" && v.gap !== null && v.gap.includes("View Audit Log")));
+  assert.ok(banVars.some((v) => v.name === "reason" && v.gap !== null && v.gap.includes("No reason provided")));
+
+  const unknownVars = templateEventVariables("toString");
+  assert.deepEqual(
+    unknownVars.map((v) => v.name),
+    ["guild", "time", "emoji"],
+  );
+  assert.equal(unknownVars.every((v) => v.gap === null), true);
+});
+
+test("workspace-model covers navigation hubs, setup state, rule quick-switch, analytics, and bot-action cancels", () => {
+  const navTabs = workspaceNavigation.flatMap(([, items]) => items.map(([tab]) => tab));
+  const hubTabs = WORKSPACE_HUBS.flatMap((hub) => hub.tabs);
+  assert.deepEqual([...navTabs].sort(), [...hubTabs].sort());
+  assert.equal(tabAccess.size, navTabs.length);
+  assert.equal(hubForTab("cases"), "records");
+  assert.equal(hubForTab("unknown-tab"), "command");
+  assert.equal(isGuildTab("rules"), true);
+  assert.equal(isGuildTab("deletions"), true);
+  assert.equal(isGuildTab("resources"), false);
+  assert.equal(isGuildTab(null), false);
+  assert.ok(actionReconcileDelays.length >= 10);
+
+  assert.equal(workspaceRoleBadgeFor({ preview: true, botOwner: true, access: "manage", systemAdmin: true }), "Preview");
+  assert.equal(workspaceRoleBadgeFor({ preview: false, botOwner: true, access: "none", systemAdmin: false }), "Owner");
+  assert.equal(workspaceRoleBadgeFor({ preview: false, botOwner: false, access: "settings", systemAdmin: false }), "Settings");
+  assert.equal(workspaceRoleBadgeFor({ preview: false, botOwner: false, access: "none", systemAdmin: true }), "System admin");
+  assert.equal(workspaceRoleBadgeFor({ preview: false, botOwner: false, access: "none", systemAdmin: false }), null);
+
+  assert.equal(
+    workspaceStatusFor({ activity: "idle", edits: "clean" }, { preview: true, access: "manage", canEditSettings: true, canBanMembers: true }),
+    "Preview — changes disabled",
+  );
+  assert.equal(
+    workspaceStatusFor({ activity: "idle", edits: "clean" }, { preview: false, access: "none", canEditSettings: false, canBanMembers: false }),
+    "",
+  );
+  assert.equal(
+    workspaceStatusFor({ activity: "idle", edits: "clean" }, { preview: false, access: "dashboard", canEditSettings: false, canBanMembers: true }),
+    "Dashboard access",
+  );
+  assert.equal(
+    workspaceStatusFor({ activity: "idle", edits: "clean" }, { preview: false, access: "dashboard", canEditSettings: false, canBanMembers: false }),
+    "Read-only access",
+  );
+  assert.equal(
+    workspaceStatusFor({ activity: "busy", edits: "dirty" }, { preview: false, access: "settings", canEditSettings: true, canBanMembers: false }),
+    "Working…",
+  );
+  assert.equal(
+    workspaceStatusFor({ activity: "idle", edits: "dirty" }, { preview: false, access: "settings", canEditSettings: true, canBanMembers: false }),
+    "Unsaved changes",
+  );
+
+  assert.equal(setupComplete(null), false);
+  assert.equal(
+    setupComplete({
+      rules: [{ effective: { enabled: true } }],
+      commands: [{ effective: { enabled: true } }],
+      log_channels: [{ effective: "0" }],
+    }),
+    false,
+  );
+  assert.equal(
+    setupComplete({
+      rules: [{ effective: { enabled: true } }],
+      commands: [{ effective: { enabled: true } }],
+      log_channels: [{ effective: "123456789012345678" }],
+    }),
+    true,
+  );
+
+  assert.equal(quickRuleState({ rule_id: "badwords", effective: { enabled: false, dry_run: false } }), "off");
+  assert.equal(quickRuleState({ rule_id: "badwords", effective: { enabled: true, dry_run: true } }), "dry");
+  assert.equal(quickRuleState({ rule_id: "badwords", effective: { enabled: true, dry_run: false } }), "on");
+
+  const editCtx = { canEditSettings: true, isPreview: false, canManageServer: false };
+  assert.equal(
+    canQuickSwitchRuleFor(
+      { rule_id: ONBOARDING_TRAP_RULE, effective: { enabled: false, dry_run: true, params: { role_id: "1", remove_role_ids: ["2"] } } },
+      "on",
+      editCtx,
+    ),
+    false,
+  );
+  assert.equal(
+    canQuickSwitchRuleFor(
+      { rule_id: ONBOARDING_TRAP_RULE, effective: { enabled: false, dry_run: true, params: { role_id: "1", remove_role_ids: ["2"] } } },
+      "on",
+      { ...editCtx, canManageServer: true },
+    ),
+    true,
+  );
+  assert.equal(
+    canQuickSwitchRuleFor(
+      { rule_id: "custom:12345678", effective: { enabled: false, params: { preset: MEDIA_RULE_PRESET }, include_channels: [] } },
+      "dry",
+      editCtx,
+    ),
+    false,
+  );
+
+  assert.deepEqual(
+    toTrendPoints([
+      { day: "2026-02-20", warns: 1, bans: 2, automod: 3, mod_actions: 4, timeouts: 5, joins: 6, leaves: 1 },
+    ]),
+    [{ day: "2026-02-20", warns: 1, bans: 2, automod: 3, modActions: 4, timeouts: 5, joins: 6, leaves: 1 }],
+  );
+  assert.deepEqual(
+    runningNetShape([
+      { joins: 1, leaves: 4 },
+      { joins: 2, leaves: 0 },
+      { joins: 5, leaves: 1 },
+    ]),
+    [0, 2, 6],
+  );
+
+  const logJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "set_log_channel",
+      event: "member_ban",
+      channel_id: "123",
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("running"),
+  };
+  const sysLogJob = {
+    action: /** @type {import("../frontend/api-types.d.ts").BotActionPayload} */ ({
+      kind: "set_log_channel",
+      event: "system",
+      channel_id: "123",
+    }),
+    state: /** @type {import("../frontend/api-types.d.ts").BotActionState} */ ("pending"),
+  };
+  const cancelCtx = { isPreview: false, canEditSettings: true, canManageServer: false, canBanMembers: true };
+  assert.equal(actionIsLogChannel(logJob), true);
+  assert.equal(actionIsLogChannel(sysLogJob), false);
+  assert.equal(actionCanCancelFor(logJob, cancelCtx), true);
+  assert.equal(actionCanCancelFor(sysLogJob, cancelCtx), false);
+  assert.equal(actionCancelLabel(logJob), "Force cancel");
+  assert.equal(actionCancelNeedsConfirm(logJob), true);
+  assert.equal(actionCancelLabel(sysLogJob), "Cancel");
+  assert.equal(actionCancelNeedsConfirm(sysLogJob), false);
 });

@@ -98,6 +98,12 @@ import {
   summarizeRuleExemptions,
 } from "../frontend/rule-model.js";
 import {
+  TEMPLATE_EVENT_VARIABLES,
+  TEMPLATE_VARIABLE_GAPS,
+  TEMPLATE_VARIABLES,
+  templateEventVariables,
+} from "../frontend/template-variables.js";
+import {
   USAGE_CATEGORIES,
   USAGE_DEFAULT_LIMITS,
   USAGE_HEALTH,
@@ -1852,4 +1858,25 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
   assert.deepEqual(sample_names.media_preset_channel_kinds, media_preset_channel_kinds);
   assert.equal("onboarding_trap" in sample_empty_names, false);
   assert.equal("observed_at_ms" in sample_empty_names, false);
+
+  // Template variable catalog covers every Rust core + activity log event with known variable names.
+  const allLogEvents = [...fixtures.config.event_types, ...fixtures.config.activity_log_events];
+  assert.deepEqual(
+    Object.keys(TEMPLATE_EVENT_VARIABLES).sort(),
+    [...allLogEvents].sort(),
+    "TEMPLATE_EVENT_VARIABLES must cover every Rust EVENT_TYPES and ACTIVITY_LOG_EVENTS entry",
+  );
+  const knownVarNames = new Set(TEMPLATE_VARIABLES.map((v) => v.name));
+  for (const [event, names] of Object.entries(TEMPLATE_EVENT_VARIABLES)) {
+    for (const name of names.split(" ").filter(Boolean)) {
+      assert.ok(knownVarNames.has(name), `TEMPLATE_EVENT_VARIABLES.${event} references unknown variable ${name}`);
+    }
+  }
+  for (const [event, gaps] of Object.entries(TEMPLATE_VARIABLE_GAPS)) {
+    assert.ok(allLogEvents.includes(/** @type {typeof allLogEvents[number]} */ (event)), `unknown event ${event} in TEMPLATE_VARIABLE_GAPS`);
+    const supplied = new Set(templateEventVariables(event).map((v) => v.name));
+    for (const gapVar of Object.keys(gaps ?? {})) {
+      assert.ok(supplied.has(gapVar), `TEMPLATE_VARIABLE_GAPS.${event} references unsupplied variable ${gapVar}`);
+    }
+  }
 });

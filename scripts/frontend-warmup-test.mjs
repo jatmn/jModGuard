@@ -17,7 +17,9 @@ import * as membersModel from "../frontend/members-model.js";
 import * as platformModel from "../frontend/platform-model.js";
 import * as ruleModel from "../frontend/rule-model.js";
 import * as templatePreview from "../frontend/template-preview.js";
+import * as templateVariables from "../frontend/template-variables.js";
 import * as usageModel from "../frontend/usage-model.js";
+import * as workspaceModel from "../frontend/workspace-model.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Exercise the production API controller without mounting the UI. Component
@@ -44,7 +46,9 @@ function loadFrontend(fetchImpl, clock, timers) {
     ...platformModel,
     ...ruleModel,
     ...templatePreview,
+    ...templateVariables,
     ...usageModel,
+    ...workspaceModel,
     fetch: fetchImpl, showView(next) { view = next; },
     ui: { getSnapshot: () => ({ view }) },
     setStartupStatus() {}, showPreviewUnavailable() {},
