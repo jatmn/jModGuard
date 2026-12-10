@@ -39,6 +39,7 @@ const extractedModules = {
   ...(await import('../frontend/members-model.js')),
   ...(await import('../frontend/audit-model.js')),
   ...(await import('../frontend/costs-model.js')),
+  ...(await import('../frontend/enrollment-model.js')),
 };
 const extractedEntries = Object.entries(extractedModules);
 const extractedParamNames = extractedEntries.map(([name]) => name);
@@ -88,8 +89,8 @@ const createFrontendApp = new Function(
       });
     },
     instrumentManagedServerSorts: (observe) => {
-      const sort = sortManagedServerEntries;
-      sortManagedServerEntries = (...args) => { observe(); return sort(...args); };
+      const rank = rankedManagedServerPage;
+      rankedManagedServerPage = (...args) => { observe(); return rank(...args); };
     },
     instrumentResourceChartRenders: (count) => {
       const original = ResourceChart;

@@ -49,6 +49,7 @@
     "../../frontend/members-model.js",
     "../../frontend/audit-model.js",
     "../../frontend/costs-model.js",
+    "../../frontend/enrollment-model.js",
     "../webui/mantine.js"
   ]
 }

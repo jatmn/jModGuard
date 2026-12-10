@@ -51,6 +51,13 @@ import {
   deletionResultText,
   newDeletionRequestId,
 } from "../frontend/deletions-model.js";
+import {
+  advanceRoleRevision,
+  managedServerMemberCount,
+  managedServerRoleLabel,
+  managedServerRows,
+  rankedManagedServerPage,
+} from "../frontend/enrollment-model.js";
 import { formatCount, formatDelta, formatExact } from "../frontend/format-numbers.js";
 import {
   USAGE_HEALTH,
@@ -907,4 +914,128 @@ test("costs-model formats USD estimates, CPU ranges, refresh states, and history
   assert.equal(row.parts.find((p) => p.key === "database")?.changed, true);
   assert.equal(row.parts.find((p) => p.key === "storage")?.display, "Unknown egress rate");
   assert.equal(row.parts.find((p) => p.key === "cdn")?.display, "<$0.01");
+});
+
+test("enrollment-model normalizes legacy rows, ranks managed servers, and advances role revisions", () => {
+  assert.equal(managedServerRoleLabel("owner"), "Owner");
+  assert.equal(managedServerRoleLabel("administrator"), "Administrator");
+  assert.equal(managedServerRoleLabel("manage_server"), "Manage Server");
+  assert.equal(managedServerRoleLabel("toString"), null);
+  assert.equal(managedServerRoleLabel(null), null);
+
+  assert.equal(managedServerMemberCount(0), 0);
+  assert.equal(managedServerMemberCount(42), 42);
+  assert.equal(managedServerMemberCount(-1), null);
+  assert.equal(managedServerMemberCount(Number.NaN), null);
+  assert.equal(managedServerMemberCount(null), null);
+
+  // Legacy API fallback (no managed_servers array) derives rows from guilds + requests.
+  const legacyRows = managedServerRows(
+    {
+      guilds: [
+        { id: "1", name: "Alpha" },
+        { id: "2", name: "Beta" },
+        { id: "3", name: "Gamma" },
+      ],
+    },
+    [
+      {
+        guild_id: "1",
+        user_id: "9",
+        request_id: "r1",
+        guild_name: "Alpha",
+        status: "active",
+        needs_install: false,
+        needs_admin_approval: false,
+      },
+      {
+        guild_id: "2",
+        user_id: "9",
+        request_id: "r2",
+        guild_name: "Beta",
+        status: "pending",
+        needs_install: false,
+        needs_admin_approval: true,
+      },
+      {
+        guild_id: "3",
+        user_id: "9",
+        request_id: "r3",
+        guild_name: "Gamma",
+        status: "denied",
+        needs_install: false,
+        needs_admin_approval: false,
+      },
+    ],
+  );
+  assert.deepEqual(
+    legacyRows.map((row) => [row.id, row.status, row.can_request]),
+    [
+      ["1", "set_up", false],
+      ["2", "pending", false],
+      ["3", "not_enrolled", true],
+    ],
+  );
+
+  // Ranking falls back from members -> actionable when no member counts are present,
+  // and blocks new requests when unavailable_reservations > 0 without a grant.
+  const noCountsProfile = {
+    grant: null,
+    admin_request: null,
+    unavailable_reservations: 1,
+    guilds: [],
+    requests: [
+      {
+        guild_id: "10",
+        user_id: "9",
+        request_id: "r10",
+        guild_name: "Zeta",
+        status: "approved",
+        needs_install: false,
+        needs_admin_approval: false,
+      },
+      {
+        guild_id: "20",
+        user_id: "9",
+        request_id: "r20",
+        guild_name: "Alpha",
+        status: "pending",
+        needs_install: false,
+        needs_admin_approval: true,
+      },
+    ],
+    managed_servers: [
+      { id: "30", name: "Candidate", status: "not_enrolled", can_request: true },
+      { id: "20", name: "Alpha", status: "pending", can_request: false },
+      { id: "10", name: "Zeta", status: "pending", can_request: false },
+    ],
+  };
+  const rankedNoCounts = rankedManagedServerPage(noCountsProfile, false, "members");
+  assert.equal(rankedNoCounts.hasMemberCounts, false);
+  assert.equal(rankedNoCounts.effectiveSort, "actionable");
+  assert.deepEqual(
+    rankedNoCounts.entries.map((entry) => entry.guild.id),
+    ["10", "20", "30"],
+  );
+  assert.equal(rankedNoCounts.entries[0]?.canFinish, true);
+  assert.equal(rankedNoCounts.entries[0]?.status, "not_enrolled");
+  assert.equal(rankedNoCounts.entries[1]?.detail, "Awaiting server admin approval");
+  assert.equal(rankedNoCounts.entries[2]?.canRequest, false);
+
+  // Errors disable all interactive action flags.
+  const errored = rankedManagedServerPage(noCountsProfile, true, "status");
+  assert.equal(errored.entries.every((e) => !e.canRequest && !e.canInstall && !e.canFinish && !e.canRemove), true);
+
+  // advanceRoleRevision carries forward sibling only when its baseline matched previous.
+  const revMatched = { access: "rev1", caseRemoval: "rev1" };
+  advanceRoleRevision(revMatched, "access", "rev1", "rev2");
+  assert.deepEqual(revMatched, { access: "rev2", caseRemoval: "rev2" });
+
+  const revDiverged = { access: "rev1", caseRemoval: "rev0" };
+  advanceRoleRevision(revDiverged, "caseRemoval", "rev0", "rev2");
+  assert.deepEqual(revDiverged, { access: "rev1", caseRemoval: "rev2" });
+
+  const revRecovered = { access: "rev1", caseRemoval: "rev1" };
+  advanceRoleRevision(revRecovered, "caseRemoval", null, "rev2");
+  assert.deepEqual(revRecovered, { access: "rev1", caseRemoval: "rev2" });
 });
