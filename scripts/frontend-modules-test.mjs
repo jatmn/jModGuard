@@ -106,6 +106,27 @@ import {
   workspaceRoleBadgeFor,
   workspaceStatusFor,
 } from "../frontend/workspace-model.js";
+import { applyConfigMutationPatch, applySpamListPatch } from "../frontend/config-patch.js";
+import {
+  READ_CACHE_ENTRIES,
+  READ_CACHE_PREFIX,
+  READ_CACHE_STORAGE_LIMIT,
+  createReadCache,
+  isReadObject,
+  readAccessFailed,
+  setSessionItemWithReadCacheFallback,
+  storedReadKeys,
+  validDisplayRead,
+  waitForReadVisibility,
+} from "../frontend/read-cache.js";
+import {
+  BANS_LIST,
+  CASE_LIST,
+  EVENTS_LIST,
+  MEMBERS_LIST,
+  WORKSPACE_LISTS,
+  caseTimeline,
+} from "../frontend/workspace-lists.js";
 import {
   CASE_ACTIONS,
   banPerson,
@@ -1267,4 +1288,373 @@ test("workspace-model covers navigation hubs, setup state, rule quick-switch, an
   assert.equal(actionCancelNeedsConfirm(logJob), true);
   assert.equal(actionCancelLabel(sysLogJob), "Cancel");
   assert.equal(actionCancelNeedsConfirm(sysLogJob), false);
+});
+
+test("config-patch applies spam list, rule, badword, template, and settings deltas safely", () => {
+  const rev0 = "0123456789abcdef0123456789abcdef";
+  const rev1 = "fedcba9876543210fedcba9876543210";
+  const rev2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  /** @type {import("../frontend/config-patch.js").MutableGuildConfig} */
+  const config = {
+    config_revision: rev0,
+    known_spam: [{ id: "10", guild_id: "100", kind: "text", value: "ten", note: null }],
+    known_bad_images: [{ hash: "bbbb", added_at: "2026-01-01", added_via: "webui", actor: "1", note: null }],
+    rules: [
+      {
+        rule_id: "badwords",
+        name: "Badwords",
+        description: "desc",
+        effective: { name: "Badwords", description: "desc", enabled: false, dry_run: false, params: {} },
+        guild_override: null,
+        global: { name: "Badwords", description: "desc", enabled: false, dry_run: false, params: {} },
+      },
+    ],
+    badwords: [{ id: 1, guild_id: 100, pattern: "bad", note: null, status: "ok" }],
+    templates: [
+      {
+        event: "member_ban",
+        shipped: "default",
+        effective: "default",
+        guild_override: null,
+        global: "default",
+        embed_style: { title: "Ban", color: 1 },
+        preview_emoji: { title: "", labels: {} },
+        cleanup_variables: [],
+      },
+    ],
+    settings: { prefix: "!", bot_name: "" },
+    settings_override: {},
+    global_settings: { prefix: "!", bot_name: "" },
+    global_settings_override: {},
+  };
+
+  // Reject wrong previous_revision or invalid hex revision.
+  assert.equal(
+    applySpamListPatch(
+      config,
+      { kind: "known_spam", operation: "delete", value: "10", previous_revision: rev1, revision: rev2 },
+      "100",
+    ),
+    false,
+  );
+  assert.equal(
+    applySpamListPatch(
+      config,
+      { kind: "known_spam", operation: "delete", value: "10", previous_revision: rev0, revision: "not-hex" },
+      "100",
+    ),
+    false,
+  );
+  // Reject non-numeric known_spam ID and cross-guild entry.
+  assert.equal(
+    applySpamListPatch(
+      config,
+      {
+        kind: "known_spam",
+        operation: "add",
+        value: { id: "abc", guild_id: "100", kind: "text", value: "bad", note: null },
+        previous_revision: rev0,
+        revision: rev1,
+      },
+      "100",
+    ),
+    false,
+  );
+  assert.equal(
+    applySpamListPatch(
+      config,
+      {
+        kind: "known_spam",
+        operation: "add",
+        value: { id: "2", guild_id: "999", kind: "text", value: "other", note: null },
+        previous_revision: rev0,
+        revision: rev1,
+      },
+      "100",
+    ),
+    false,
+  );
+  // Valid BigInt-ordered known_spam add and delete advance revision.
+  assert.equal(
+    applySpamListPatch(
+      config,
+      {
+        kind: "known_spam",
+        operation: "add",
+        value: { id: "2", guild_id: "0", kind: "text", value: "two", note: null },
+        previous_revision: rev0,
+        revision: rev1,
+      },
+      "100",
+    ),
+    true,
+  );
+  assert.deepEqual(
+    config.known_spam?.map((entry) => entry.id),
+    ["2", "10"],
+  );
+  assert.equal(config.config_revision, rev1);
+  assert.equal(
+    applySpamListPatch(
+      config,
+      { kind: "known_bad_images", operation: "add", value: { hash: "aaaa", added_at: "2026-01-01", added_via: "webui", actor: "1", note: null }, previous_revision: rev1, revision: rev2 },
+      "100",
+    ),
+    true,
+  );
+  assert.deepEqual(
+    config.known_bad_images?.map((entry) => entry.hash),
+    ["aaaa", "bbbb"],
+  );
+
+  // Rule patch: custom create, global save with override clear, custom delete.
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "rule",
+      id: "custom:12345678",
+      scope: "guild",
+      value: { name: "Custom", description: "d", enabled: true, dry_run: false, params: {} },
+    }),
+    true,
+  );
+  assert.equal(config.rules?.some((r) => r.rule_id === "custom:12345678"), true);
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "rule",
+      id: "badwords",
+      scope: "guild",
+      value: { name: "Badwords", description: "desc", enabled: true, dry_run: false, params: {} },
+    }),
+    true,
+  );
+  assert.equal(config.rules?.[0]?.effective.enabled, true);
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "rule",
+      id: "badwords",
+      scope: "global",
+      value: { name: "Badwords", description: "desc", enabled: false, dry_run: true, params: {} },
+      cleared_guild_override: true,
+    }),
+    true,
+  );
+  assert.equal(config.rules?.[0]?.guild_override, null);
+  assert.equal(config.rules?.[0]?.effective.dry_run, true);
+  assert.equal(
+    applyConfigMutationPatch(config, { kind: "rule", id: "custom:12345678", scope: "guild", value: null }),
+    true,
+  );
+  assert.equal(config.rules?.some((r) => r.rule_id === "custom:12345678"), false);
+
+  // Badword patch: add, add_many falls back to reload, delete.
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "badword",
+      operation: "add",
+      value: { id: 2, guild_id: 100, pattern: "worse", note: null, status: "ok" },
+    }),
+    true,
+  );
+  assert.equal(applyConfigMutationPatch(config, { kind: "badword", operation: "add_many", ids: [3, 4] }), false);
+  assert.equal(applyConfigMutationPatch(config, { kind: "badword", operation: "delete", id: 1 }), true);
+  assert.deepEqual(config.badwords?.map((w) => w.id), [2]);
+
+  // Template patch: guild override + reset to global.
+  assert.equal(
+    applyConfigMutationPatch(config, { kind: "template", event: "member_ban", scope: "guild", value: "custom" }),
+    true,
+  );
+  assert.equal(config.templates?.[0]?.effective, "custom");
+  assert.equal(
+    applyConfigMutationPatch(config, { kind: "template", event: "member_ban", scope: "guild", value: null }),
+    true,
+  );
+  assert.equal(config.templates?.[0]?.effective, "default");
+
+  // Settings patch: bot_name without nickname_reconcile fails closed; valid guild & global saves apply.
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "settings",
+      scope: "guild",
+      settings: { prefix: "?", bot_name: "Guard" },
+      bot_name_present: true,
+      bot_name: "Guard",
+    }),
+    false,
+  );
+  assert.equal(
+    applyConfigMutationPatch(config, {
+      kind: "settings",
+      scope: "guild",
+      settings: { prefix: "?", bot_name: "Guard" },
+      prefix_present: true,
+      prefix: "?",
+      bot_name_present: true,
+      bot_name: "Guard",
+      nickname_reconcile: { state: "pending" },
+    }),
+    true,
+  );
+  assert.equal(config.settings?.prefix, "?");
+  assert.equal(config.settings_override?.prefix, "?");
+  assert.deepEqual(config.nickname_reconcile, { state: "pending" });
+});
+
+test("read-cache validates display shapes, enforces bounds, evicts on quota, and handles visibility", async () => {
+  assert.equal(isReadObject({}), true);
+  assert.equal(isReadObject([]), false);
+  assert.equal(isReadObject(null), false);
+
+  assert.equal(validDisplayRead({ events: 1, warns: 2, bans: 0 }, "stats"), true);
+  assert.equal(validDisplayRead({ events: 1, warns: 2, bans: 0, cases: 5 }, "stats"), true);
+  assert.equal(validDisplayRead({ events: -1, warns: 0, bans: 0 }, "stats"), false);
+  assert.equal(validDisplayRead({ cases: [{ id: "1" }], next_cursor: null, names: {} }, "cases"), true);
+  assert.equal(validDisplayRead({ cases: ["bad"] }, "cases"), false);
+
+  assert.equal(readAccessFailed({ status: 401 }, null), true);
+  assert.equal(readAccessFailed({ status: 403 }, null), true);
+  assert.equal(readAccessFailed({ code: "discord_rate_limited" }, "enr1"), true);
+  assert.equal(readAccessFailed({ code: "discord_rate_limited" }, null), false);
+  assert.equal(readAccessFailed({ status: 500 }, "enr1"), false);
+
+  /** @type {Map<string, string>} */
+  const backing = new Map();
+  let quotaOnce = false;
+  /** @type {import("../frontend/read-cache.js").StorageLike} */
+  const storage = {
+    get length() {
+      return backing.size;
+    },
+    key(index) {
+      return [...backing.keys()][index] ?? null;
+    },
+    getItem(key) {
+      return backing.get(key) ?? null;
+    },
+    setItem(key, value) {
+      if (quotaOnce) {
+        quotaOnce = false;
+        const err = new Error("quota");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      backing.set(key, value);
+    },
+    removeItem(key) {
+      backing.delete(key);
+    },
+  };
+
+  let preview = false;
+  let ending = false;
+  const rc = createReadCache({
+    getStorage: () => storage,
+    getApiBase: () => "https://api.example",
+    getUserId: () => "42",
+    isPreview: () => preview,
+    isSessionEnding: () => ending,
+  });
+
+  assert.equal(rc.readCacheKey("/api/guilds/1/cases", 50, null), null);
+  const key = rc.readCacheKey("/api/guilds/1/cases", 50, "enr-1");
+  assert.ok(key && key.startsWith(READ_CACHE_PREFIX));
+  preview = true;
+  assert.equal(rc.readCacheKey("/api/guilds/1/cases", 50, "enr-1"), null);
+  preview = false;
+  ending = true;
+  assert.equal(rc.readCacheKey("/api/guilds/1/cases", 50, "enr-1"), null);
+  ending = false;
+
+  rc.storeRead(key, { cases: [{ id: "c1" }] }, 1000);
+  assert.deepEqual(rc.cachedRead(key, "cases"), { at: 1000, data: { cases: [{ id: "c1" }] } });
+  assert.equal(storedReadKeys(storage).length, 1);
+
+  // Evict display-read keys on QuotaExceededError while keeping non-cache keys.
+  backing.set("request.id", "keep-me");
+  quotaOnce = true;
+  setSessionItemWithReadCacheFallback(storage, "request.id2", "saved");
+  assert.equal(storedReadKeys(storage).length, 0);
+  assert.equal(backing.get("request.id"), "keep-me");
+  assert.equal(backing.get("request.id2"), "saved");
+
+  // Entry count limit respected.
+  for (let i = 0; i < READ_CACHE_ENTRIES + 5; i += 1) {
+    const k = rc.readCacheKey(`/api/guilds/1/cases?p=${i}`, 50, "enr-1");
+    assert.ok(k);
+    rc.storeRead(k, { cases: [] }, i);
+  }
+  assert.equal(storedReadKeys(storage).length, READ_CACHE_ENTRIES);
+  assert.ok(READ_CACHE_STORAGE_LIMIT === 1024 * 1024);
+
+  rc.clearReadCache();
+  assert.equal(storedReadKeys(storage).length, 0);
+
+  // waitForReadVisibility resolves immediately when visible and waits when hidden.
+  const ac = new AbortController();
+  assert.equal(waitForReadVisibility(ac.signal, { visibilityState: "visible", addEventListener() {}, removeEventListener() {} }), undefined);
+  /** @type {Set<() => void>} */
+  const listeners = new Set();
+  const fakeDoc = {
+    visibilityState: "hidden",
+    /** @param {string} _type @param {EventListenerOrEventListenerObject} fn */
+    addEventListener(_type, fn) {
+      if (typeof fn === "function") listeners.add(() => fn(/** @type {Event} */ ({})));
+    },
+    /** @param {string} _type @param {EventListenerOrEventListenerObject} fn */
+    removeEventListener(_type, fn) {
+      if (typeof fn === "function") listeners.clear();
+    },
+  };
+  const waiting = waitForReadVisibility(ac.signal, fakeDoc);
+  assert.ok(waiting);
+  fakeDoc.visibilityState = "visible";
+  for (const fire of listeners) fire();
+  await waiting;
+});
+
+test("workspace-lists defines list configs and formats case timelines across all entry types", () => {
+  assert.deepEqual([...WORKSPACE_LISTS.keys()], ["cases", "bans", "members", "events"]);
+  assert.equal(WORKSPACE_LISTS.get("cases"), CASE_LIST);
+  assert.equal(WORKSPACE_LISTS.get("bans"), BANS_LIST);
+  assert.equal(WORKSPACE_LISTS.get("members"), MEMBERS_LIST);
+  assert.equal(WORKSPACE_LISTS.get("events"), EVENTS_LIST);
+
+  const names = { "10": { display_name: "Alice" } };
+  const timeline = caseTimeline(
+    {
+      action: "ban",
+      outcome: "succeeded",
+      source: { application: {} },
+      actor_id: null,
+      occurred_at_ms: 1000,
+    },
+    [
+      { id: "h1", entry: { actor_id: "10", recorded_at_ms: 2000, body: { note: { text: "verified" } } } },
+      {
+        id: "h2",
+        entry: {
+          actor_id: "10",
+          recorded_at_ms: 3000,
+          body: { correction: { outcome: "failed", reason: { set: "typo" }, explanation: "fixed" } },
+        },
+      },
+      { id: "h3", entry: { recorded_at_ms: 4000, body: { removed: true } } },
+      {
+        id: "h4",
+        entry: { recorded_at_ms: 5000, body: { policy: { description: "Spam rule", rule_id: "spam", revision: 3 } } },
+      },
+      { sequence: "5", entry: { recorded_at_ms: 6000, body: {} } },
+    ],
+    names,
+  );
+  assert.equal(timeline.length, 7);
+  assert.equal(timeline[0]?.title, "Ban recorded");
+  assert.equal(timeline[0]?.detail, "By jModGuard automod");
+  assert.equal(timeline[1]?.title, "Discord action succeeded");
+  assert.equal(timeline[2]?.title, "Note added by Alice");
+  assert.equal(timeline[2]?.note, "verified");
+  assert.equal(timeline[3]?.detail, "Outcome set to Failed. Reason changed to: typo");
+  assert.equal(timeline[4]?.title, "Entry removed on request");
+  assert.equal(timeline[5]?.meta, "Rule spam · revision 3");
+  assert.equal(timeline[6]?.title, "History entry");
 });

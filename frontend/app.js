@@ -71,7 +71,6 @@ import { templateEmbedPreview } from "./template-preview.js";
 import {
   CASE_ACTIONS,
   CASE_OUTCOMES,
-  CASE_SOURCES,
   EVIDENCE_PREVIEW_BYTES,
   banPerson,
   banPersonText,
@@ -80,7 +79,6 @@ import {
   caseCleanupState,
   caseEntry,
   casePerson,
-  casePersonText,
   caseSourceKind,
   evidenceSize,
   sniffImageType,
@@ -190,6 +188,23 @@ import {
   workspaceRoleBadgeFor,
   workspaceStatusFor,
 } from "./workspace-model.js";
+import { applyConfigMutationPatch, applySpamListPatch } from "./config-patch.js";
+import {
+  READ_REFRESH_MS,
+  createReadCache,
+  readAccessFailed,
+  setSessionItemWithReadCacheFallback,
+  validDisplayRead,
+  waitForReadVisibility,
+} from "./read-cache.js";
+import {
+  BANS_LIST,
+  CASE_LIST,
+  EVENTS_LIST,
+  MEMBERS_LIST,
+  WORKSPACE_LISTS,
+  caseTimeline,
+} from "./workspace-lists.js";
 import {
   ActivityHeatmap,
   CapacityGauge,
@@ -4811,127 +4826,18 @@ function selectedGuild() {
   return state.guilds.find((g) => g.id === state.guildId);
 }
 
-function applySpamListPatch(config, patch) {
-  const rows = config[patch.kind];
-  if (!Array.isArray(rows) || patch.previous_revision !== config.config_revision ||
-    !/^[a-f0-9]{32}$/.test(patch.previous_revision) || !/^[a-f0-9]{32}$/.test(patch.revision)) return false;
-  const knownSpam = patch.kind === "known_spam";
-  const key = knownSpam ? "id" : "hash";
-  if (patch.operation === "add" && typeof patch.value?.[key] === "string") {
-    const row = patch.value;
-    if (knownSpam && row.guild_id !== "0" && row.guild_id !== state.guildId) return false;
-    // An unchanged row absent from this snapshot may be outside its bounded list.
-    if (patch.previous_revision === patch.revision && !rows.some((entry) => entry[key] === row[key])) return false;
-    const orderedKey = (entry) => knownSpam ? BigInt(entry.id) : entry.hash;
-    const updated = [...rows.filter((entry) => entry[key] !== row[key]), row];
-    updated.sort((a, b) => {
-      const left = orderedKey(a), right = orderedKey(b);
-      return left < right ? -1 : left > right ? 1 : 0;
-    });
-    config[patch.kind] = updated;
-  } else if (patch.operation === "delete" && typeof patch.value === "string") {
-    config[patch.kind] = rows.filter((entry) => entry[key] !== patch.value);
-  } else {
-    return false;
-  }
-  config.config_revision = patch.revision;
-  return true;
-}
-
 function applyConfigPatch(res) {
   const patch = res?.config_patch;
   const config = state.config;
   if (!patch || !config) return false;
   const spamList = patch.kind === "known_spam" || patch.kind === "known_bad_images";
-  if (spamList && !applySpamListPatch(config, patch)) return false;
+  if (spamList && !applySpamListPatch(config, patch, state.guildId)) return false;
   // Any snapshot requested before this acknowledged commit is now stale.
   ++configRequest;
   state.configRead.activity = "idle";
   state.configRead.error = null;
   if (spamList) return true;
-  if (patch.kind === "rule") {
-    const custom = isCustomRuleId(patch.id);
-    if (custom && patch.value == null) {
-      config.rules = (config.rules || []).filter((rule) => rule.rule_id !== patch.id);
-      return true;
-    }
-    const row = config.rules?.find((rule) => rule.rule_id === patch.id);
-    if (!row && custom && patch.value) {
-      config.rules ||= [];
-      config.rules.push({
-        rule_id: patch.id,
-        name: patch.value.name,
-        description: patch.value.description || "",
-        effective: patch.value,
-        guild_override: patch.value,
-        global: null,
-      });
-      return true;
-    }
-    if (!row || (patch.value == null && (patch.scope === "global" || row.global == null))) return false;
-    if (patch.scope === "global") {
-      row.global = patch.value;
-      if (patch.cleared_guild_override) row.guild_override = null;
-      if (!row.guild_override) row.effective = patch.value;
-    } else {
-      row.guild_override = patch.value;
-      row.effective = patch.value ?? row.global;
-    }
-    if (custom) row.name = row.effective.name;
-    return true;
-  }
-  if (patch.kind === "badword") {
-    if (!Array.isArray(config.badwords)) return false;
-    if (patch.operation === "add" && patch.value) config.badwords.push(patch.value);
-    // Batch acknowledgements contain only IDs. Reload authoritative rows/notes.
-    else if (patch.operation === "add_many") return false;
-    else if (patch.operation === "delete")
-      config.badwords = config.badwords.filter((word) => word.id !== patch.id);
-    else return false;
-    return true;
-  }
-  // A command save reloads instead (#623): built-in overrides are normalized
-  // and aliases resolve across commands, so one saved row can change others.
-  if (patch.kind === "template") {
-    const row = config.templates?.find((template) => template.event === patch.event);
-    if (!row || (patch.value == null && (patch.scope === "global" || row.global == null))) return false;
-    if (patch.scope === "global") {
-      row.global = patch.value;
-      if (row.guild_override == null) row.effective = patch.value;
-    } else {
-      row.guild_override = patch.value;
-      row.effective = patch.value ?? row.global;
-    }
-    return true;
-  }
-  if (patch.kind === "settings" && !patch.sync_nickname && patch.settings) {
-    if (patch.bot_name_present && !patch.nickname_reconcile) return false;
-    const fields = [
-      ["prefix", patch.prefix_present],
-      ["bot_name", patch.bot_name_present],
-    ];
-    if (patch.scope === "global") {
-      config.global_settings = patch.settings;
-      config.global_settings_override ||= {};
-      for (const [field, present] of fields) {
-        if (!present) continue;
-        config.global_settings_override[field] = patch[field] ?? null;
-        if (config.settings_override?.[field] == null) config.settings[field] = patch.settings[field];
-      }
-    } else {
-      config.settings = patch.settings;
-      config.settings_override ||= {};
-      for (const [field, present] of fields) {
-        if (!present) continue;
-        const parent = config.global_settings?.[field];
-        config.settings_override[field] =
-          patch[field] == null || patch.settings[field] === parent ? null : patch.settings[field];
-      }
-      if (patch.bot_name_present) config.nickname_reconcile = patch.nickname_reconcile;
-    }
-    return true;
-  }
-  return false;
+  return applyConfigMutationPatch(config, patch);
 }
 
 async function reloadAfter(work, onSuccess, capturedGuild) {
@@ -10011,56 +9917,6 @@ function CasePersonCard({ role, id, names, automatic, guildId, onFilter, filterK
   );
 }
 
-// Readable timeline entries; never the stored JSON.
-function caseTimeline(c, history, names) {
-  const action = caseEntry(CASE_ACTIONS, c.action);
-  const outcome = caseEntry(CASE_OUTCOMES, c.outcome);
-  const source = caseSourceKind(c.source);
-  const items = [
-    {
-      key: "created",
-      icon: action?.icon || "briefcase",
-      intent: "info",
-      title: `${action?.label || "Action"} recorded`,
-      detail: c.actor_id
-        ? `By ${casePersonText(c.actor_id, names)}`
-        : c.redacted?.actor
-          ? "Moderator removed on request"
-          : caseAutomatic(c.actor_id, source) ? "By jModGuard automod" : "Moderator not recorded",
-      meta: CASE_SOURCES[source] || null,
-      at: c.occurred_at_ms,
-    },
-    {
-      key: "result",
-      icon: outcome?.icon || "alert-circle",
-      intent: outcome?.intent || "neutral",
-      title: outcome?.result || `Outcome: ${c.outcome || "unknown"}`,
-    },
-  ];
-  for (const item of history) {
-    const entry = item.entry || {};
-    const body = entry.body || {};
-    const who = casePersonText(entry.actor_id, names);
-    const by = who ? ` by ${who}` : "";
-    const base = { key: item.id || item.sequence, at: entry.recorded_at_ms };
-    if (body.note) {
-      items.push({ ...base, icon: "message-square", intent: "info", title: `Note added${by}`, note: body.note.text });
-    } else if (body.correction) {
-      const fix = body.correction;
-      const reason = fix.reason === "clear" ? "Reason cleared." : fix.reason?.set != null ? `Reason changed to: ${fix.reason.set}` : null;
-      const changed = fix.outcome ? `Outcome set to ${caseEntry(CASE_OUTCOMES, fix.outcome)?.label || fix.outcome}.` : null;
-      items.push({ ...base, icon: "pencil", intent: "warning", title: `Record corrected${by}`, detail: [changed, reason].filter(Boolean).join(" ") || null, note: fix.explanation || null });
-    } else if (body.removed) {
-      items.push({ ...base, icon: "trash", intent: "neutral", title: "Entry removed on request", detail: "A deletion request removed this entry's text." });
-    } else if (body.policy) {
-      items.push({ ...base, icon: "shield", intent: "success", title: "Rule matched", detail: body.policy.description || null, meta: `Rule ${body.policy.rule_id} · revision ${body.policy.revision}` });
-    } else {
-      items.push({ ...base, icon: "file-text", intent: "neutral", title: "History entry", detail: "This kind of entry can't be shown here yet." });
-    }
-  }
-  return items;
-}
-
 function CaseTimeline({ items }) {
   return h(
     "ol",
@@ -10392,97 +10248,6 @@ function CaseView({ guildId, caseId, onRemoved, onFilter }) {
     ),
   );
 }
-
-const CASE_LIST = {
-  list: "cases",
-  filterLabel: "Filter cases",
-  searchPlaceholder: "Reason, case or user ID, action, outcome",
-  defaultSort: "date",
-  defaultDir: "desc",
-  filters: [
-    { key: "action", label: "Action", options: CASE_ACTIONS },
-    { key: "outcome", label: "Outcome", options: CASE_OUTCOMES },
-    { key: "subject", label: "Subject", kind: "user", idLabel: "Subject user ID" },
-    { key: "actor", label: "Moderator", kind: "user", idLabel: "Moderator user ID" },
-  ],
-  columns: [
-    { key: "case", label: "Case" },
-    { key: "action", label: "Action" },
-    { key: "outcome", label: "Outcome" },
-    { key: "subject", label: "Subject", title: "Sort by subject ID" },
-    { key: "actor", label: "Moderator", title: "Sort by moderator ID" },
-    { key: "date", label: "When", initialDir: "desc", orderLabels: { desc: "Newest first", asc: "Oldest first" } },
-  ],
-};
-const BANS_LIST = {
-  list: "bans",
-  filterLabel: "Filter bans",
-  defaultSort: "date",
-  defaultDir: "desc",
-  searchPlaceholder: "User, ID, reason or moderator",
-  columns: [
-    { key: "subject", label: "Banned user" },
-    { key: "id", label: "ID" },
-    { key: "status", label: "Status" },
-    { key: "actor", label: "Moderator" },
-    { key: "reason", label: "Reason" },
-    { key: "date", label: "Time", initialDir: "desc", orderLabels: { desc: "Newest first", asc: "Oldest first" } },
-  ],
-  filters: [
-    { key: "subject", label: "User", kind: "text", placeholder: "Name or ID" },
-    { key: "actor", label: "Moderator" },
-    { key: "reason", label: "Reason contains", kind: "text" },
-    { key: "status", label: "Status", options: { active: { label: "Active" }, unbanned: { label: "Unbanned" } } },
-  ],
-};
-
-const MEMBERS_LIST = {
-  list: "members",
-  filterLabel: "Filter members",
-  searchPlaceholder: "User ID, mention, display name or username",
-  defaultSort: "joined",
-  defaultDir: "desc",
-  dateLabels: { from: "Joined from", to: "Joined to" },
-  filters: [
-    {
-      key: "status",
-      label: "Status",
-      emptyLabel: "Current members",
-      options: {
-        banned: { label: "Currently banned" },
-        previously_banned: { label: "Previously banned" },
-        all: { label: "All retained" },
-      },
-    },
-  ],
-  columns: [
-    { key: "name", label: "Member" },
-    { key: "user_id", label: "User ID" },
-    { key: "joined", label: "Joined", initialDir: "desc", orderLabels: { desc: "Newest first", asc: "Oldest first" } },
-    { key: "status", label: "Status" },
-  ],
-};
-const EVENTS_LIST = {
-  list: "events",
-  filterLabel: "Filter the audit log",
-  searchPlaceholder: "Reason, name, ID or event",
-  defaultSort: "date",
-  defaultDir: "desc",
-  filters: [
-    { key: "event", label: "Event", emptyLabel: "All events" },
-    { key: "subject", label: "User", kind: "text", placeholder: "Name or ID" },
-    { key: "actor", label: "Actor", kind: "text", placeholder: "Name or ID" },
-  ],
-  // Older Audit Log links name the user ID filter `user`.
-  legacyFilters: { user: "subject" },
-  columns: [
-    { key: "date", label: "Time", initialDir: "desc", orderLabels: { desc: "Newest first", asc: "Oldest first" } },
-    { key: "event", label: "Event" },
-    { key: "user", label: "User", title: "Sort by user ID" },
-    { key: "actor", label: "Actor", title: "Sort by actor ID" },
-  ],
-};
-const WORKSPACE_LISTS = new Map([CASE_LIST, BANS_LIST, MEMBERS_LIST, EVENTS_LIST].map((config) => [config.list, config]));
 
 function tabCases() {
   const guildId = state.guildId;
@@ -11590,171 +11355,23 @@ function CommandStep({ step, index, names, pending, onChange, remove }) {
   );
 }
 
-// Display reads opted into `cache` are kept per signed-in user in memory and in
-// this tab's sessionStorage. A cached copy renders at once on navigation or
-// reload while the same read revalidates it, and visible pages revalidate every
-// few minutes. The server still decides freshness: a refresh always asks the API,
-// whose Discord data has its own refresh interval. Sign-out and auth loss clear it.
-const READ_CACHE_PREFIX = "jmodguard.read:";
-const READ_CACHE_ENTRIES = 32;
-// Bound the combined length of keys and serialized values, both in storage (leaving
-// room for request identities) and for the copies kept in memory. That length is an
-// admission proxy, not JS heap bytes. A visible view keeps its own data either way.
-const READ_CACHE_STORAGE_LIMIT = 1024 * 1024;
-const READ_REFRESH_MS = 3 * 60 * 1000;
-const readCache = new Map();
-let readCacheWeight = 0;
 let readSessionEnding = false;
-
-function readCacheKey(path, listSize, enrollment) {
-  const user = state.me?.user?.id;
-  if (!user || isPreview() || readSessionEnding || (path.startsWith("/api/guilds/") && !enrollment)) return null;
-  return READ_CACHE_PREFIX + JSON.stringify([apiBase(), user, path, listSize, enrollment]);
-}
-
-function forgetRead(key) {
-  const old = readCache.get(key);
-  if (!old) return;
-  readCache.delete(key);
-  readCacheWeight -= old.weight;
-}
-
-function rememberRead(key, entry, weight) {
-  const old = readCache.get(key);
-  weight ??= old?.entry === entry ? old.weight : key.length + JSON.stringify(entry).length;
-  forgetRead(key);
-  if (weight > READ_CACHE_STORAGE_LIMIT) return;
-  readCache.set(key, { entry, weight });
-  readCacheWeight += weight;
-  for (const oldKey of readCache.keys()) {
-    if (readCache.size <= READ_CACHE_ENTRIES && readCacheWeight <= READ_CACHE_STORAGE_LIMIT) break;
-    forgetRead(oldKey);
-  }
-}
-
-function cachedRead(key, shape) {
-  if (readCache.has(key)) return readCache.get(key).entry;
-  try {
-    const saved = JSON.parse(window.sessionStorage.getItem(key));
-    if (saved && Number.isSafeInteger(saved.at) && saved.at >= 0 && saved.at <= 8.64e15 && validDisplayRead(saved.data, shape)) {
-      return saved;
-    }
-  } catch (_) { /* An unreadable copy is only a cache miss. */ }
-  return null;
-}
-
-function storedReadKeys(storage) {
-  const keys = [];
-  for (let i = 0; i < storage.length; i += 1) {
-    const key = storage.key(i);
-    if (key?.startsWith(READ_CACHE_PREFIX)) keys.push(key);
-  }
-  return keys;
-}
-
-function setSessionItemWithReadCacheFallback(storage, key, value) {
-  try {
-    storage.setItem(key, value);
-  } catch (error) {
-    // Request identities must be persisted before dispatch. Display copies can be fetched again.
-    if (error.name !== "QuotaExceededError") throw error;
-    for (const oldKey of storedReadKeys(storage)) storage.removeItem(oldKey);
-    storage.setItem(key, value);
-  }
-}
-
-function storeRead(key, data, at) {
-  const entry = { at, data };
-  let value;
-  try {
-    value = JSON.stringify(entry);
-  } catch (_) {
-    // A response too large to serialize is too large to cache.
-    discardRead(key);
-    return;
-  }
-  const size = key.length + value.length;
-  rememberRead(key, entry, size);
-  try {
-    const storage = window.sessionStorage;
-    if (size > READ_CACHE_STORAGE_LIMIT) {
-      storage.removeItem(key);
-      return;
-    }
-    const others = storedReadKeys(storage).filter((oldKey) => oldKey !== key).map((oldKey) => ({
-      key: oldKey, size: oldKey.length + storage.getItem(oldKey).length,
-    }));
-    let used = others.reduce((total, item) => total + item.size, size);
-    for (const [index, old] of others.entries()) {
-      if (others.length - index < READ_CACHE_ENTRIES && used <= READ_CACHE_STORAGE_LIMIT) break;
-      storage.removeItem(old.key);
-      used -= old.size;
-    }
-    setSessionItemWithReadCacheFallback(storage, key, value);
-  } catch (_) { /* Memory still holds this tab's copy. */ }
-}
-
-function discardRead(key) {
-  forgetRead(key);
-  try {
-    window.sessionStorage.removeItem(key);
-  } catch (_) { /* Optional storage can be unavailable. */ }
-}
-
-function readAccessFailed(error, enrollment) {
-  return isUnauthenticated(error) || error.status === 403 || error.status === 409 ||
-    error.code === "guild_access_denied" || error.code === "guild_access_unverified" ||
-    (enrollment && error.code === "discord_rate_limited");
-}
-
-function clearReadCache() {
-  readCache.clear();
-  readCacheWeight = 0;
-  try {
-    const storage = window.sessionStorage;
-    for (const key of storedReadKeys(storage)) storage.removeItem(key);
-  } catch (_) { /* Nothing readable is left to clear. */ }
-}
-
-function isReadObject(data) {
-  return data != null && typeof data === "object" && !Array.isArray(data);
-}
-
-function validDisplayRead(data, shape) {
-  if (!isReadObject(data)) return false;
-  if (shape === "stats") {
-    return ["events", "warns", "bans"].every((key) => Number.isSafeInteger(data[key]) && data[key] >= 0) &&
-      (data.cases == null || (Number.isSafeInteger(data.cases) && data.cases >= 0));
-  }
-  return Array.isArray(data[shape]) && data[shape].every(isReadObject) &&
-    (data.next_cursor == null || typeof data.next_cursor === "string") &&
-    (data.names == null || isReadObject(data.names)) &&
-    (data.moderators == null || (Array.isArray(data.moderators) && data.moderators.every(isReadObject)));
-}
-
-// Running chunks can finish while hidden. A background read waits here before
-// dispatching another chunk, outside that chunk's network deadline.
-function waitForReadVisibility(signal) {
-  signal.throwIfAborted();
-  if (document.visibilityState === "visible") return;
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      document.removeEventListener("visibilitychange", visible);
-      signal.removeEventListener("abort", abort);
-    };
-    const visible = () => {
-      if (document.visibilityState !== "visible") return;
-      cleanup();
-      resolve();
-    };
-    const abort = () => {
-      cleanup();
-      reject(signal.reason);
-    };
-    document.addEventListener("visibilitychange", visible);
-    signal.addEventListener("abort", abort, { once: true });
-  });
-}
+const {
+  readCacheKey,
+  rememberRead,
+  cachedRead,
+  storeRead,
+  discardRead,
+  clearReadCache,
+} = createReadCache({
+  getStorage: () => window.sessionStorage,
+  getApiBase: () => apiBase(),
+  getUserId: () => state.me?.user?.id,
+  isPreview,
+  isSessionEnding: () => readSessionEnding,
+  stringify: (value) => JSON.stringify(value),
+  parse: (text) => JSON.parse(text),
+});
 
 function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false, cache = true } = {}) {
   const enrollment = pageEnrollment(path, "POST");
