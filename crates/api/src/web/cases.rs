@@ -6,8 +6,8 @@ use super::list_controls::{
 use super::state::ApiState;
 use super::{ApiError, ApiResult, AuthCtx, GuildAccess, authorize_guild};
 use crate::db::guild_data::{
-    CaseAction, CaseEvidence, CaseFilter, CaseId, CaseListPosition, CaseListQuery, CaseOutcome,
-    CaseSort,
+    CaseAction, CaseData, CaseEvidence, CaseFilter, CaseHistoryData, CaseId, CaseListPosition,
+    CaseListQuery, CaseOutcome, CaseSort, CaseSummary,
 };
 use crate::tenant::{self, TenantError};
 use axum::Json;
@@ -16,6 +16,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tower_sessions::Session;
 
@@ -51,6 +52,83 @@ pub struct CaseDetailPage {
 pub struct NoteBody {
     entry_id: String,
     text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryNameEntry {
+    pub display_name: String,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseListResponse {
+    pub cases: Vec<String>,
+    pub summaries: BTreeMap<String, CaseSummary>,
+    pub names: BTreeMap<String, DirectoryNameEntry>,
+    pub can_delete: bool,
+    pub next_cursor: Option<String>,
+    pub total: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseDetailResponse {
+    pub id: String,
+    pub case: CaseData,
+    pub names: BTreeMap<String, DirectoryNameEntry>,
+    pub can_delete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseHistoryItem {
+    pub id: String,
+    pub sequence: String,
+    pub entry: CaseHistoryData,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseHistoryResponse {
+    pub history: Vec<CaseHistoryItem>,
+    pub names: BTreeMap<String, DirectoryNameEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseNoteResponse {
+    pub result: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveCaseResponse {
+    pub removed: bool,
+    pub cleanup_pending: bool,
+    pub discord_action_reversed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseEvidenceItem {
+    pub id: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub attachment_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseEvidenceListResponse {
+    pub evidence: Vec<CaseEvidenceItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseDeleteRolesResponse {
+    pub roles: Vec<String>,
+    pub revision: String,
+    pub can_delete: bool,
+    pub delegated_roles_require_member_scope: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CaseDeleteRolesRevisionResponse {
+    pub revision: String,
 }
 
 #[derive(Deserialize)]
@@ -112,14 +190,14 @@ pub(super) async fn live_directory_names(
     app: &ApiState,
     enrollment: crate::db::GuildEnrollment,
     ids: impl IntoIterator<Item = i64>,
-) -> serde_json::Map<String, serde_json::Value> {
+) -> BTreeMap<String, DirectoryNameEntry> {
     let ids = directory_name_ids(ids);
     if ids.is_empty() {
-        return serde_json::Map::new();
+        return BTreeMap::new();
     }
     match app.tenant.live(enrollment).await {
         Ok((store, scope)) => directory_names(&store, scope, ids).await,
-        Err(_) => serde_json::Map::new(),
+        Err(_) => BTreeMap::new(),
     }
 }
 
@@ -130,10 +208,10 @@ pub(super) async fn directory_names(
     store: &crate::db::guild_data::GuildDataStore,
     scope: crate::db::guild_data::GuildDataScope,
     ids: impl IntoIterator<Item = i64>,
-) -> serde_json::Map<String, serde_json::Value> {
+) -> BTreeMap<String, DirectoryNameEntry> {
     let ids = directory_name_ids(ids);
     if ids.is_empty() {
-        return serde_json::Map::new();
+        return BTreeMap::new();
     }
     let names = store
         .member_display_names(scope, ids)
@@ -142,10 +220,10 @@ pub(super) async fn directory_names(
     names
         .into_iter()
         .map(|name| {
-            let entry = serde_json::json!({
-                "display_name": name.display_name,
-                "username": name.username,
-            });
+            let entry = DirectoryNameEntry {
+                display_name: name.display_name,
+                username: name.username,
+            };
             (name.user_id, entry)
         })
         .collect()
@@ -161,7 +239,7 @@ pub async fn list_cases(
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Query(page): Query<CasePage>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseListResponse>> {
     within_list_deadline(
         "Cases",
         list_cases_inner(&app, &session, &headers, guild_id, page),
@@ -175,7 +253,7 @@ async fn list_cases_inner(
     headers: &HeaderMap,
     guild_id: u64,
     page: CasePage,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseListResponse>> {
     let (auth, enrollment) =
         scoped(app, session, headers, guild_id, GuildAccess::Dashboard).await?;
     let mut limits = tenant::case_limits();
@@ -299,14 +377,14 @@ async fn list_cases_inner(
         .flatten()
         .collect::<Vec<_>>();
     let names = directory_names(&store, scope, people).await;
-    Ok(Json(serde_json::json!({
-        "cases": ids.into_iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>(),
-        "summaries": summaries,
-        "names": names,
-        "can_delete": can_delete,
-        "next_cursor": next_cursor,
-        "total": total,
-    })))
+    Ok(Json(CaseListResponse {
+        cases: ids.into_iter().map(|id| id.as_str().to_owned()).collect(),
+        summaries,
+        names,
+        can_delete,
+        next_cursor,
+        total,
+    }))
 }
 
 pub async fn get_case(
@@ -314,7 +392,7 @@ pub async fn get_case(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, case_id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseDetailResponse>> {
     let (auth, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = live(&app, enrollment).await?;
@@ -334,12 +412,12 @@ pub async fn get_case(
         .flatten()
         .chain(authors);
     let names = directory_names(&store, scope, people).await;
-    Ok(Json(serde_json::json!({
-        "id": case_id,
-        "case": data,
-        "names": names,
-        "can_delete": can_delete_cases(&auth, guild_id),
-    })))
+    Ok(Json(CaseDetailResponse {
+        id: case_id,
+        case: data,
+        names,
+        can_delete: can_delete_cases(&auth, guild_id),
+    }))
 }
 
 pub async fn list_history(
@@ -348,7 +426,7 @@ pub async fn list_history(
     headers: HeaderMap,
     Path((guild_id, case_id)): Path<(u64, String)>,
     Query(page): Query<CaseDetailPage>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseHistoryResponse>> {
     let (_, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = live(&app, enrollment).await?;
@@ -363,19 +441,15 @@ pub async fn list_history(
         .await?;
     let actors = page.iter().filter_map(|(_, data)| data.actor_id);
     let names = directory_names(&store, scope, actors).await;
-    let entries: Vec<_> = page
+    let history = page
         .into_iter()
-        .map(|(item, data)| {
-            serde_json::json!({
-                "id": item.id.as_str(),
-                "sequence": item.sequence.to_string(),
-                "entry": data,
-            })
+        .map(|(item, entry)| CaseHistoryItem {
+            id: item.id.as_str().to_owned(),
+            sequence: item.sequence.to_string(),
+            entry,
         })
         .collect();
-    Ok(Json(
-        serde_json::json!({ "history": entries, "names": names }),
-    ))
+    Ok(Json(CaseHistoryResponse { history, names }))
 }
 
 pub async fn add_note(
@@ -384,7 +458,7 @@ pub async fn add_note(
     headers: HeaderMap,
     Path((guild_id, case_id)): Path<(u64, String)>,
     Json(body): Json<NoteBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseNoteResponse>> {
     let (auth, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Manage).await?;
     let scope = crate::db::ConfigurationScope::Guild(enrollment.clone()).to_wire();
@@ -406,8 +480,8 @@ pub async fn add_note(
             },
         )
         .await?;
-    let recorded: String = serde_json::from_value(recorded_body)?;
-    Ok(Json(serde_json::json!({ "result": recorded })))
+    let result: String = serde_json::from_value(recorded_body)?;
+    Ok(Json(CaseNoteResponse { result }))
 }
 
 pub async fn delete_case(
@@ -415,7 +489,7 @@ pub async fn delete_case(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, case_id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<RemoveCaseResponse>> {
     let (auth, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Manage).await?;
     if !can_delete_cases(&auth, guild_id) {
@@ -429,7 +503,8 @@ pub async fn delete_case(
     let (_, body) = app
         .commit_json_actor(actor, crate::db::ControlOp::RemoveCase { scope, case_id })
         .await?;
-    Ok(Json(body))
+    let response: RemoveCaseResponse = serde_json::from_value(body)?;
+    Ok(Json(response))
 }
 
 pub async fn list_evidence(
@@ -437,23 +512,26 @@ pub async fn list_evidence(
     session: Session,
     headers: HeaderMap,
     Path((guild_id, case_id)): Path<(u64, String)>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseEvidenceListResponse>> {
     let (_, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = live(&app, enrollment).await?;
     let items = store
         .case_evidence_index(scope, parse_case_id(&case_id)?, tenant::evidence_limits())
         .await?;
-    Ok(Json(serde_json::json!({
-        "evidence": items.into_iter().map(|item| serde_json::json!({
-            "id": item.job.id.as_str(),
-            "bytes": item.job.reserved_bytes,
-            "sha256": item.sha256,
-            "channel_id": item.origin.channel_id.to_string(),
-            "message_id": item.origin.message_id.to_string(),
-            "attachment_id": item.origin.attachment_id.to_string(),
-        })).collect::<Vec<_>>(),
-    })))
+    Ok(Json(CaseEvidenceListResponse {
+        evidence: items
+            .into_iter()
+            .map(|item| CaseEvidenceItem {
+                id: item.job.id.as_str().to_owned(),
+                bytes: item.job.reserved_bytes,
+                sha256: item.sha256,
+                channel_id: item.origin.channel_id.to_string(),
+                message_id: item.origin.message_id.to_string(),
+                attachment_id: item.origin.attachment_id.to_string(),
+            })
+            .collect(),
+    }))
 }
 
 pub async fn get_evidence(
@@ -488,18 +566,18 @@ pub async fn get_case_delete_roles(
     session: Session,
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseDeleteRolesResponse>> {
     let (auth, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Dashboard).await?;
     let (store, scope) = live(&app, enrollment).await?;
     let settings = store.tenant_settings(scope).await?;
     let can_delete = can_delete_cases(&auth, guild_id);
-    Ok(Json(serde_json::json!({
-        "roles": case_delete_roles_wire(settings.case_delete_roles, can_delete),
-        "revision": settings.revision,
-        "can_delete": can_delete,
-        "delegated_roles_require_member_scope": true,
-    })))
+    Ok(Json(CaseDeleteRolesResponse {
+        roles: case_delete_roles_wire(settings.case_delete_roles, can_delete),
+        revision: settings.revision,
+        can_delete,
+        delegated_roles_require_member_scope: true,
+    }))
 }
 
 pub async fn put_case_delete_roles(
@@ -508,7 +586,7 @@ pub async fn put_case_delete_roles(
     headers: HeaderMap,
     Path(guild_id): Path<u64>,
     Json(body): Json<CaseDeleteRolesBody>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<CaseDeleteRolesRevisionResponse>> {
     let (auth, enrollment) =
         scoped(&app, &session, &headers, guild_id, GuildAccess::Manage).await?;
     if !can_delete_cases(&auth, guild_id) {
@@ -538,7 +616,7 @@ pub async fn put_case_delete_roles(
         .await
         .map_err(ApiError::from)?;
     let revision: String = serde_json::from_value(revision_body).map_err(ApiError::from)?;
-    Ok(Json(serde_json::json!({ "revision": revision })))
+    Ok(Json(CaseDeleteRolesRevisionResponse { revision }))
 }
 
 pub async fn case_count(

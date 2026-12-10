@@ -238,25 +238,25 @@ expect_reject 'new web module with aliased untyped Reply' 'Untyped Json<Value> r
 
 # 19. Exceeding a legacy web module's untyped Json<Value> cap must fail.
 seed_project
-cat >>"$project/crates/api/src/web/cases.rs" <<'RS'
+cat >>"$project/crates/api/src/web/api.rs" <<'RS'
 
 pub async fn extra_untyped() -> ApiResult<Json<serde_json::Value>> {
     todo!()
 }
 RS
-expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/cases.rs (10 > cap 9)'
+expect_reject 'legacy web module exceeding cap' 'Untyped Json<Value> response ratchet exceeded in crates/api/src/web/api.rs (36 > cap 35)'
 
 # 20. Lowering a legacy web module's untyped count without tightening its cap must fail.
 seed_project
-awk '{ if (!done && sub(/ApiResult<Json<serde_json::Value>>/, "ApiResult<Json<TypedCases>>")) done = 1; print }' \
-  "$project/crates/api/src/web/cases.rs" >"$project/crates/api/src/web/cases.rs.tmp"
-mv "$project/crates/api/src/web/cases.rs.tmp" "$project/crates/api/src/web/cases.rs"
-expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/cases.rs (8 < cap 9)'
+awk '{ if (!done && sub(/ApiResult<Json<serde_json::Value>>/, "ApiResult<Json<TypedApi>>")) done = 1; print }' \
+  "$project/crates/api/src/web/api.rs" >"$project/crates/api/src/web/api.rs.tmp"
+mv "$project/crates/api/src/web/api.rs.tmp" "$project/crates/api/src/web/api.rs"
+expect_reject 'loose cap after migrating legacy handler' 'Untyped Json<Value> response count dropped in crates/api/src/web/api.rs (34 < cap 35)'
 
 # 21. Deleting a legacy web module without removing its cap entry must fail.
 seed_project
-rm -f "$project/crates/api/src/web/cases.rs"
-expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/cases.rs'
+rm -f "$project/crates/api/src/web/api.rs"
+expect_reject 'stale cap entry for missing web file' 'Stale untyped Json<Value> cap entry for missing file: crates/api/src/web/api.rs'
 
 # 22. Constructing Json(json!(...)) inside an impl IntoResponse / Response body must fail.
 seed_project
