@@ -434,3 +434,123 @@ async fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix()
         }
     }
 }
+
+/// Self-governing manifest guard: every `.smt2` model under `tests/models/`
+/// must appear in `tests/models/expected-verdicts.tsv` AND map to at least one
+/// live executable Rust conformance test function present in the repository.
+#[test]
+fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let models_dir = root.join("tests/models");
+    let mut disk_models: Vec<String> = std::fs::read_dir(&models_dir)
+        .expect("read tests/models")
+        .filter_map(|entry| {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.ends_with(".smt2")
+                .then(|| format!("tests/models/{name}"))
+        })
+        .collect();
+    disk_models.sort();
+    assert!(!disk_models.is_empty(), "expected at least one .smt2 model");
+
+    let manifest = std::fs::read_to_string(models_dir.join("expected-verdicts.tsv"))
+        .expect("read expected-verdicts.tsv");
+    let mut manifest_models: Vec<String> = manifest
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.split('\t')
+                .next()
+                .expect("manifest path column")
+                .to_owned()
+        })
+        .collect();
+    manifest_models.sort();
+    assert_eq!(
+        disk_models, manifest_models,
+        "tests/models/*.smt2 must match tests/models/expected-verdicts.tsv"
+    );
+
+    let anchors: &[(&str, &[(&str, &str)])] = &[
+        (
+            "tests/models/automod-evaluation.smt2",
+            &[(
+                "crates/bot/src/automod.rs",
+                "fn smt_automod_evaluation_invite_mentions_and_reservation_conservation(",
+            )],
+        ),
+        (
+            "tests/models/case-pagination.smt2",
+            &[(
+                "tests/smt_conformance.rs",
+                "fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix(",
+            )],
+        ),
+        (
+            "tests/models/db-capacity-reservation.smt2",
+            &[(
+                "src/db_compat.rs",
+                "fn smt_db_capacity_reservation_reclaim_monotonicity_both_regimes(",
+            )],
+        ),
+        (
+            "tests/models/db-remote-commit.smt2",
+            &[(
+                "src/db_compat.rs",
+                "fn smt_db_remote_commit_stream_state_and_cleanup_partition(",
+            )],
+        ),
+        (
+            "tests/models/erasure-and-updater-fences.smt2",
+            &[
+                (
+                    "crates/updater/src/signature.rs",
+                    "fn smt_erasure_and_updater_fences_signature_expiry_and_base_checks(",
+                ),
+                (
+                    "src/db/tenant_lifecycle.rs",
+                    "fn smt_erasure_directory_and_placement_fences_conformance(",
+                ),
+            ],
+        ),
+        (
+            "tests/models/member-directory-cleanup.smt2",
+            &[(
+                "src/db/guild_data/member_directory.rs",
+                "fn smt_member_directory_cleanup_sql_and_rust_next_step_conformance(",
+            )],
+        ),
+        (
+            "tests/models/read-templates-and-deadlines.smt2",
+            &[(
+                "src/db_compat.rs",
+                "fn smt_read_templates_and_deadlines_cache_and_budget_conservation(",
+            )],
+        ),
+    ];
+
+    let mut anchored_models: Vec<String> = anchors.iter().map(|(m, _)| (*m).to_owned()).collect();
+    anchored_models.sort();
+    assert_eq!(
+        anchored_models, disk_models,
+        "every tests/models/*.smt2 model must register an executable Rust conformance test anchor"
+    );
+
+    for (model, tests) in anchors {
+        assert!(
+            !tests.is_empty(),
+            "{model} must have at least one test anchor"
+        );
+        for (rel_path, fn_sig) in *tests {
+            let source = std::fs::read_to_string(root.join(rel_path)).unwrap_or_else(|e| {
+                panic!("missing conformance test file {rel_path} for {model}: {e}")
+            });
+            assert!(
+                source.contains(fn_sig),
+                "missing conformance test `{fn_sig}` in {rel_path} for {model}"
+            );
+        }
+    }
+}

@@ -9049,4 +9049,242 @@ mod tests {
             assert_eq!(text.matches_badword(&matcher), seq, "mismatch on {sample}");
         }
     }
+
+    #[test]
+    fn smt_automod_evaluation_invite_mentions_and_reservation_conservation() {
+        // Conformance with tests/models/automod-evaluation.smt2:
+        // 1. Invite allowlist 2x2 truth table through live evaluate():
+        //    a message with two invites (inv1, inv2) is allowed iff BOTH are allowlisted.
+        {
+            let mut cfg = default_automod_config();
+            for (id, rule) in &mut cfg.rules {
+                rule.enabled = id == "invite";
+            }
+            let invite = cfg.rules.get_mut("invite").unwrap();
+            invite.params["allowlist_codes"] = serde_json::json!(["good1", "good2"]);
+            invite.actions = vec![crate::types::ActionDef {
+                at: 1,
+                action: "warn".into(),
+                duration_minutes: 0,
+                delete_days: 0,
+                purge_last_hour: false,
+                reason: "Invite".into(),
+            }];
+            let cases = [
+                (
+                    true,
+                    true,
+                    "https://discord.gg/good1 https://discord.gg/good2",
+                ),
+                (
+                    true,
+                    false,
+                    "https://discord.gg/good1 https://discord.gg/bad2",
+                ),
+                (
+                    false,
+                    true,
+                    "https://discord.gg/bad1 https://discord.gg/good2",
+                ),
+                (
+                    false,
+                    false,
+                    "https://discord.gg/bad1 https://discord.gg/bad2",
+                ),
+            ];
+            for (idx, (inv1_allowed, inv2_allowed, content)) in cases.into_iter().enumerate() {
+                let engine = AutomodEngine::new();
+                let mut m = msg(100 + idx as u64, content, 0, false, false);
+                m.message_id = idx as u64 + 1;
+                let verdict = engine.evaluate(&cfg, &m);
+                let should_allow = inv1_allowed && inv2_allowed;
+                assert_eq!(
+                    verdict.is_none(),
+                    should_allow,
+                    "invite truth table mismatch for ({inv1_allowed}, {inv2_allowed})"
+                );
+                if !should_allow {
+                    assert_eq!(verdict.unwrap().rule_id, "invite");
+                }
+            }
+        }
+
+        // 2. Mention-spam sliding window boundary matrix through live evaluate():
+        //    triggers iff curr > 0 && prior + curr > max_total.
+        {
+            let max_total = 3_usize;
+            let cases = [
+                // (prior_mentions, curr_mentions, expected_trigger)
+                (0_usize, 3_usize, false), // exact limit does not trigger
+                (1, 2, false),             // accumulated exact limit does not trigger
+                (2, 2, true),              // sub-threshold burst (curr <= max_total) crosses limit
+                (3, 1, true),              // single mention after at-limit prior crosses limit
+                (5, 0, false), // zero-mention message never triggers even when prior > max_total
+            ];
+            for (idx, (prior, curr, expected_trigger)) in cases.into_iter().enumerate() {
+                let mut cfg = default_automod_config();
+                for (id, rule) in &mut cfg.rules {
+                    rule.enabled = id == "mention_spam";
+                }
+                let mention = cfg.rules.get_mut("mention_spam").unwrap();
+                mention.params["max_mentions_in_window"] = serde_json::json!(max_total);
+                mention.params["window_secs"] = serde_json::json!(60);
+                mention.actions = vec![crate::types::ActionDef {
+                    at: 1,
+                    action: "warn".into(),
+                    duration_minutes: 0,
+                    delete_days: 0,
+                    purge_last_hour: false,
+                    reason: "Mentions".into(),
+                }];
+                let engine = AutomodEngine::new();
+                let user_id = 200 + idx as u64;
+                if prior > 0 {
+                    // Seed prior mentions in sub-threshold chunks of 1 so each prior
+                    // message stays <= max_total (unless prior > max_total, where we
+                    // release any strike-1 reservation before testing the zero-mention message).
+                    for step in 0..prior {
+                        let mut seed = msg(user_id, "seed", 0, false, false);
+                        seed.message_id = (step + 1) as u64;
+                        seed.role_mentions = 1;
+                        let _ = engine.evaluate(&cfg, &seed);
+                    }
+                    engine.release_fired(1, user_id, "mention_spam", false, 1);
+                }
+                let mut probe = msg(user_id, "probe", 0, false, false);
+                probe.message_id = 1_000;
+                probe.role_mentions = curr;
+                let verdict = engine.evaluate(&cfg, &probe);
+                assert_eq!(
+                    verdict.is_some(),
+                    expected_trigger,
+                    "mention_spam mismatch for max_total={max_total}, prior={prior}, curr={curr}"
+                );
+                if expected_trigger {
+                    assert_eq!(verdict.unwrap().rule_id, "mention_spam");
+                }
+            }
+        }
+
+        // 3. Threshold reservation conservation across all combinations of
+        //    (r1_matches, r2_matches, r2_beats_r1, external_wins):
+        //    - At most 1 built-in reservation is retained after evaluate().
+        //    - Strictly the winning built-in rule's reservation is retained.
+        //    - When an external rule (live known_spam) wins, 0 built-in reservations remain.
+        for r1_matches in [false, true] {
+            for r2_matches in [false, true] {
+                for r2_beats_r1 in [false, true] {
+                    for external_wins in [false, true] {
+                        let mut cfg = default_automod_config();
+                        for (id, rule) in &mut cfg.rules {
+                            rule.enabled =
+                                matches!(id.as_str(), "mention_spam" | "badword" | "known_spam");
+                        }
+                        cfg.regexes =
+                            vec![jmodguard::normalize::compile_user_regex("scamword").unwrap()]
+                                .into();
+                        cfg.known_spam = jmodguard::known_spam::CompiledList::new(&[
+                            jmodguard::known_spam::Entry::new("url", "known-spam.example/*", None)
+                                .unwrap(),
+                        ]);
+                        let mention = cfg.rules.get_mut("mention_spam").unwrap();
+                        mention.params["max_mentions_in_window"] = serde_json::json!(1);
+                        mention.actions = vec![crate::types::ActionDef {
+                            at: 1,
+                            action: if r2_beats_r1 { "warn" } else { "kick" }.into(),
+                            duration_minutes: 0,
+                            delete_days: 0,
+                            purge_last_hour: false,
+                            reason: "R1".into(),
+                        }];
+                        let badword = cfg.rules.get_mut("badword").unwrap();
+                        badword.actions = vec![crate::types::ActionDef {
+                            at: 1,
+                            action: if r2_beats_r1 { "kick" } else { "warn" }.into(),
+                            duration_minutes: 0,
+                            delete_days: 0,
+                            purge_last_hour: false,
+                            reason: "R2".into(),
+                        }];
+                        // Note: live known_spam emits a ban action, which beats both warn and kick.
+
+                        let engine = AutomodEngine::new();
+                        let mut parts = Vec::new();
+                        if r2_matches {
+                            parts.push("scamword");
+                        }
+                        if external_wins {
+                            parts.push("https://known-spam.example/drop");
+                        }
+                        let content = if parts.is_empty() {
+                            "clean".to_owned()
+                        } else {
+                            parts.join(" ")
+                        };
+                        let mut first = msg(500, &content, 0, false, false);
+                        first.message_id = 1;
+                        first.role_mentions = if r1_matches { 2 } else { 0 };
+                        let first_winner = engine.evaluate(&cfg, &first);
+
+                        let expected_r1_reserved =
+                            r1_matches && !external_wins && !(r2_matches && r2_beats_r1);
+                        let expected_r2_reserved =
+                            r2_matches && !external_wins && (!r1_matches || r2_beats_r1);
+                        assert!(
+                            usize::from(expected_r1_reserved) + usize::from(expected_r2_reserved)
+                                <= 1
+                        );
+                        if external_wins {
+                            assert_eq!(
+                                first_winner.as_ref().map(|p| p.rule_id.as_str()),
+                                Some("known_spam")
+                            );
+                        } else if expected_r1_reserved {
+                            assert_eq!(
+                                first_winner.as_ref().map(|p| p.rule_id.as_str()),
+                                Some("mention_spam")
+                            );
+                        } else if expected_r2_reserved {
+                            assert_eq!(
+                                first_winner.as_ref().map(|p| p.rule_id.as_str()),
+                                Some("badword")
+                            );
+                        } else {
+                            assert!(first_winner.is_none());
+                        }
+
+                        // Probe r1 (mention_spam) and r2 (badword) individually to observe
+                        // which strike-1 reservations are actually held in the engine.
+                        let mut probe_r1 = msg(500, "clean", 0, false, false);
+                        probe_r1.message_id = 2;
+                        probe_r1.role_mentions = 2;
+                        let r1_was_reserved = engine.evaluate(&cfg, &probe_r1).is_none();
+
+                        let mut probe_r2 = msg(500, "scamword", 0, false, false);
+                        probe_r2.message_id = 3;
+                        let r2_was_reserved = engine.evaluate(&cfg, &probe_r2).is_none();
+
+                        assert_eq!(
+                            r1_was_reserved, expected_r1_reserved,
+                            "r1 reservation mismatch for r1={r1_matches} r2={r2_matches} r2_beats={r2_beats_r1} ext={external_wins}"
+                        );
+                        assert_eq!(
+                            r2_was_reserved, expected_r2_reserved,
+                            "r2 reservation mismatch for r1={r1_matches} r2={r2_matches} r2_beats={r2_beats_r1} ext={external_wins}"
+                        );
+                        assert!(
+                            usize::from(r1_was_reserved) + usize::from(r2_was_reserved) <= 1,
+                            "at most one built-in reservation may remain held after evaluate()"
+                        );
+                        if external_wins {
+                            assert!(
+                                !r1_was_reserved && !r2_was_reserved,
+                                "external rule win must release all built-in reservations"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

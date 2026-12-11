@@ -549,5 +549,293 @@ library_unit_tests!(
                 );
             }
         }
+
+        #[test]
+        fn smt_erasure_and_updater_fences_signature_expiry_and_base_checks() {
+            // Conformance with tests/models/erasure-and-updater-fences.smt2 (Part A):
+            // 1. SignatureExpiry::Enforce enforces strict `now < not_after` (rejecting
+            //    exact boundary `now == not_after` as well as `now > not_after`).
+            // 2. SignatureExpiry::AllowExpired accepts expired valid signatures,
+            //    yet NEVER weakens any of the 10 `sig_base_checks` conjuncts.
+            let signer = crate::signing_fixture::signing();
+            let manifest = b"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"}";
+            let digest = format!("sha256:{}", crate::oci::sha256_hex(manifest));
+            let not_after_str = "2026-09-24T00:00:00Z";
+            let not_after: chrono::DateTime<chrono::Utc> = not_after_str.parse().unwrap();
+
+            let valid_env = test_support::sign_manifest(
+                &signer.private_pem,
+                &signer.public_pem,
+                "api",
+                &digest,
+                not_after_str,
+            );
+
+            // Proof #1 & counterexample #2: strict `<` expiry boundary under Enforce.
+            verify_manifest_signature(
+                "api",
+                &digest,
+                manifest,
+                &valid_env,
+                not_after - chrono::Duration::seconds(1),
+                SignatureExpiry::Enforce,
+            )
+            .expect("now < not_after must be accepted under Enforce");
+
+            for (label, now) in [
+                ("exact boundary now == not_after", not_after),
+                (
+                    "past expiry now > not_after",
+                    not_after + chrono::Duration::seconds(1),
+                ),
+            ] {
+                let err = verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &valid_env,
+                    now,
+                    SignatureExpiry::Enforce,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    signature_rejection_phrase(&err),
+                    Some(EXPIRED_IMAGE_SIGNATURE),
+                    "{label} must be rejected as expired under Enforce: {err:#}"
+                );
+            }
+
+            // Proof #3: AllowExpired accepts a valid expired signature,
+            // but rejects whenever ANY individual base check fails.
+            let expired_now = not_after + chrono::Duration::hours(24);
+            verify_manifest_signature(
+                "api",
+                &digest,
+                manifest,
+                &valid_env,
+                expired_now,
+                SignatureExpiry::AllowExpired,
+            )
+            .expect("valid expired signature must be accepted under AllowExpired");
+
+            // 3.1 envelope_valid = false (malformed JSON)
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    b"{not-json",
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.2 payload_type_ok = false
+            let mut wrong_payload_type: serde_json::Value =
+                serde_json::from_slice(&valid_env).unwrap();
+            wrong_payload_type["payloadType"] = serde_json::json!("application/octet-stream");
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &serde_json::to_vec(&wrong_payload_type).unwrap(),
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.3 single_sig = false (0 signatures and 2 signatures)
+            let mut zero_sigs: serde_json::Value = serde_json::from_slice(&valid_env).unwrap();
+            zero_sigs["signatures"] = serde_json::json!([]);
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &serde_json::to_vec(&zero_sigs).unwrap(),
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+            let mut two_sigs: serde_json::Value = serde_json::from_slice(&valid_env).unwrap();
+            let first_sig = two_sigs["signatures"][0].clone();
+            two_sigs["signatures"]
+                .as_array_mut()
+                .unwrap()
+                .push(first_sig);
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &serde_json::to_vec(&two_sigs).unwrap(),
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.4 key_trusted = false (valid signature by an untrusted keypair)
+            let (untrusted_pub, untrusted_priv) = test_support::generate_key_pair();
+            let untrusted_env = test_support::sign_manifest(
+                &untrusted_priv,
+                &untrusted_pub,
+                "api",
+                &digest,
+                not_after_str,
+            );
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &untrusted_env,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.5 crypto_sig_ok = false (bit flip in signature bytes)
+            let mut tampered_sig: serde_json::Value = serde_json::from_slice(&valid_env).unwrap();
+            let mut sig_bytes = STANDARD
+                .decode(tampered_sig["signatures"][0]["sig"].as_str().unwrap())
+                .unwrap();
+            sig_bytes[0] ^= 0xff;
+            tampered_sig["signatures"][0]["sig"] = serde_json::json!(STANDARD.encode(&sig_bytes));
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &serde_json::to_vec(&tampered_sig).unwrap(),
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.6 sig_type_ok = false
+            let bad_sig_type = test_support::sign_manifest_with(
+                &signer.private_pem,
+                &signer.public_pem,
+                "api",
+                &digest,
+                not_after_str,
+                |payload| {
+                    payload["critical"]["type"] = serde_json::json!("wrong signature type");
+                },
+            );
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &bad_sig_type,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.7 component_match = false (signed for "api", verified for "bot")
+            assert!(
+                verify_manifest_signature(
+                    "bot",
+                    &digest,
+                    manifest,
+                    &valid_env,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.8 digest_matches_claim = false
+            let other_digest = format!("sha256:{}", crate::oci::sha256_hex(b"other-manifest"));
+            let wrong_claim = test_support::sign_manifest(
+                &signer.private_pem,
+                &signer.public_pem,
+                "api",
+                &other_digest,
+                not_after_str,
+            );
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &wrong_claim,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.9 digest_matches_bytes = false (bytes modified after signing)
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    b"tampered-manifest-bytes",
+                    &valid_env,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+
+            // 3.10 not_after_present_valid = false (missing and unparseable not-after)
+            let missing_expiry = test_support::sign_manifest_with(
+                &signer.private_pem,
+                &signer.public_pem,
+                "api",
+                &digest,
+                not_after_str,
+                |payload| {
+                    payload["optional"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("io.jmodguard.not-after");
+                },
+            );
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &missing_expiry,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+            let malformed_expiry = test_support::sign_manifest_with(
+                &signer.private_pem,
+                &signer.public_pem,
+                "api",
+                &digest,
+                not_after_str,
+                |payload| {
+                    payload["optional"]["io.jmodguard.not-after"] =
+                        serde_json::json!("not-a-timestamp");
+                },
+            );
+            assert!(
+                verify_manifest_signature(
+                    "api",
+                    &digest,
+                    manifest,
+                    &malformed_expiry,
+                    expired_now,
+                    SignatureExpiry::AllowExpired,
+                )
+                .is_err()
+            );
+        }
     }
 );
