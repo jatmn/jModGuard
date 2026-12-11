@@ -268,6 +268,7 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
     mkdirSync(join(cwd, "tools"));
     write("tools/test-flake-allowlist.tsv", "");
     write(file, source);
+    write("scripts/frontend-state-harness.mjs", "");
     write("scripts/administration-state-test.mjs", "");
     write("scripts/package-webui-test.mjs", "");
     git("add", ".");
