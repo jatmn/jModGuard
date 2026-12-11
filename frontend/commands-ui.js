@@ -75,10 +75,10 @@ const h = React.createElement;
 
 /**
  * @typedef {CommandNameDirectory & {
+ *   status?: "loading" | "loaded" | "failed" | "unavailable",
  *   channels?: readonly { id: string, name: string }[],
- *   users?: readonly { id: string, name: string }[],
- *   error?: string | null,
- *   loading?: boolean,
+ *   mediaPresetChannelKinds?: readonly string[],
+ *   users?: Map<string, string>,
  * }} ServerNamesDirectory
  */
 
@@ -178,7 +178,7 @@ const h = React.createElement;
  *   idLabel?: string,
  *   ids: string[],
  *   names: ServerNamesDirectory,
- *   rememberUser?: (user: unknown) => void,
+ *   rememberUser?: (id: string, name: string) => void,
  *   onChange: () => void,
  *   pending: Set<unknown>,
  *   single?: boolean,
@@ -223,7 +223,7 @@ const h = React.createElement;
  *   ) => React.ReactElement,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   trackDraft: (event: React.FormEvent<HTMLElement>) => void,
- *   useServerNames: (userIds: readonly string[]) => [ServerNamesDirectory, (user: unknown) => void],
+ *   useServerNames: (userIds: readonly string[]) => [ServerNamesDirectory, (id: string, name: string) => void],
  * }} CommandsDeps
  */
 
