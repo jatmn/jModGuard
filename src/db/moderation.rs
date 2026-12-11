@@ -982,36 +982,54 @@ pub enum GatewayBanWrite {
 /// active row with any other id, including none, is ended and kept as history. `Some`
 /// means a row was inserted or filled and the caller may publish. `None` means do not
 /// publish.
-#[expect(clippy::too_many_arguments)]
+/// Subject, moderator, and reason metadata for enrolled ban recording.
+pub struct EnrolledBanInput<'a> {
+    pub user_id: i64,
+    pub user_name: Option<&'a str>,
+    pub user_display_name: Option<&'a str>,
+    pub moderator_id: Option<i64>,
+    pub moderator_name: Option<&'a str>,
+    pub reason: &'a str,
+    pub occurred_at: Option<&'a str>,
+}
+
+/// Subject and ownership metadata for gateway ban recording.
+pub struct GatewayBanInput<'a> {
+    pub user_id: i64,
+    pub user_name: Option<&'a str>,
+    pub user_display_name: Option<&'a str>,
+    pub occurred_at: Option<&'a str>,
+    pub owned_by_bot: bool,
+    pub operation_id: Option<&'a str>,
+    pub member_was_banned: bool,
+}
+
+pub(super) struct GatewayBanConnInput<'a> {
+    pub(super) guild_id: i64,
+    pub(super) user_id: i64,
+    pub(super) user_name: Option<String>,
+    pub(super) user_display_name: Option<String>,
+    pub(super) reason: String,
+    pub(super) now: String,
+    pub(super) owned_by_bot: bool,
+    pub(super) operation_id: Option<String>,
+    pub(super) member_was_banned: bool,
+    pub(super) gateway_audit_entry_id: Option<i64>,
+    pub(super) pending_audit_entries: Vec<i64>,
+    pub(super) audit_after_ms: i64,
+    pub(super) delivery_id: Option<&'a str>,
+}
+
 pub async fn record_enrolled_ban_if_absent(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
-    user_id: i64,
-    user_name: Option<&str>,
-    user_display_name: Option<&str>,
-    moderator_id: Option<i64>,
-    moderator_name: Option<&str>,
-    reason: &str,
-    occurred_at: Option<&str>,
+    ban: EnrolledBanInput<'_>,
     kind: BanRecord,
     operation_id: Option<&str>,
 ) -> Result<Option<i64>> {
-    record_ban_if_absent_binding(
-        db,
-        enrollment,
-        user_id,
-        user_name,
-        user_display_name,
-        moderator_id,
-        moderator_name,
-        reason,
-        occurred_at,
-        kind,
-        operation_id,
-        None,
-    )
-    .await
-    .map(|recorded| recorded.published)
+    record_ban_if_absent_binding(db, enrollment, ban, kind, operation_id, None)
+        .await
+        .map(|recorded| recorded.published)
 }
 
 /// What [`record_ban_if_absent_binding`] wrote, and which row a timed ban may bind.
@@ -1053,21 +1071,23 @@ impl BanCaptureMatch {
 /// nothing is written) may take the deadline. A lift, replacement or newly
 /// recorded ban since the capture leaves `expiry_ban` empty: a check made
 /// before this transaction cannot authorize that rebinding.
-#[expect(clippy::too_many_arguments)]
 pub async fn record_ban_if_absent_binding(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
-    user_id: i64,
-    user_name: Option<&str>,
-    user_display_name: Option<&str>,
-    moderator_id: Option<i64>,
-    moderator_name: Option<&str>,
-    reason: &str,
-    occurred_at: Option<&str>,
+    ban: EnrolledBanInput<'_>,
     kind: BanRecord,
     operation_id: Option<&str>,
     captured: Option<Option<i64>>,
 ) -> Result<CommandBanRecord> {
+    let EnrolledBanInput {
+        user_id,
+        user_name,
+        user_display_name,
+        moderator_id,
+        moderator_name,
+        reason,
+        occurred_at,
+    } = ban;
     let (now, reason) = (
         occurred_at.map(str::to_owned).unwrap_or_else(now_str),
         reason.to_string(),
@@ -1168,30 +1188,34 @@ pub async fn record_enrolled_ban(
     record_enrolled_ban_with_identity(
         db,
         enrollment,
-        user_id,
-        None,
-        None,
-        moderator_id,
-        None,
-        reason,
-        None,
+        EnrolledBanInput {
+            user_id,
+            user_name: None,
+            user_display_name: None,
+            moderator_id,
+            moderator_name: None,
+            reason,
+            occurred_at: None,
+        },
     )
     .await
     .map(|_| ())
 }
 
-#[expect(clippy::too_many_arguments)]
 pub async fn record_enrolled_ban_with_identity(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
-    user_id: i64,
-    user_name: Option<&str>,
-    user_display_name: Option<&str>,
-    moderator_id: Option<i64>,
-    moderator_name: Option<&str>,
-    reason: &str,
-    occurred_at: Option<&str>,
+    ban: EnrolledBanInput<'_>,
 ) -> Result<i64> {
+    let EnrolledBanInput {
+        user_id,
+        user_name,
+        user_display_name,
+        moderator_id,
+        moderator_name,
+        reason,
+        occurred_at,
+    } = ban;
     let (now, reason) = (
         occurred_at.map(str::to_owned).unwrap_or_else(now_str),
         reason.to_string(),
@@ -1228,31 +1252,12 @@ pub async fn record_enrolled_ban_with_identity(
 /// an earlier ban cycle is ended and replaced when `member_was_banned` is false,
 /// an intervening unban was observed, the row is already attributed to a prior
 /// manual ban, or a bot echo belongs to a different attempt.
-#[expect(clippy::too_many_arguments)]
 pub async fn record_gateway_ban(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
-    user_id: i64,
-    user_name: Option<&str>,
-    user_display_name: Option<&str>,
-    occurred_at: Option<&str>,
-    owned_by_bot: bool,
-    operation_id: Option<&str>,
-    member_was_banned: bool,
+    ban: GatewayBanInput<'_>,
 ) -> Result<GatewayBanWrite> {
-    record_gateway_ban_with_audit(
-        db,
-        enrollment,
-        user_id,
-        user_name,
-        user_display_name,
-        occurred_at,
-        owned_by_bot,
-        operation_id,
-        member_was_banned,
-        None,
-    )
-    .await
+    record_gateway_ban_with_audit(db, enrollment, ban, None).await
 }
 
 /// Known identities are supplied by callers that already own the action match.
@@ -1275,19 +1280,21 @@ impl From<Option<i64>> for GatewayBanAuditEntries {
 }
 
 /// Like [`record_gateway_ban`], but accepts the Discord audit-log entry id for this delivery when known.
-#[expect(clippy::too_many_arguments)]
 pub async fn record_gateway_ban_with_audit(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
-    user_id: i64,
-    user_name: Option<&str>,
-    user_display_name: Option<&str>,
-    occurred_at: Option<&str>,
-    owned_by_bot: bool,
-    operation_id: Option<&str>,
-    member_was_banned: bool,
+    ban: GatewayBanInput<'_>,
     audit_entries: impl Into<GatewayBanAuditEntries>,
 ) -> Result<GatewayBanWrite> {
+    let GatewayBanInput {
+        user_id,
+        user_name,
+        user_display_name,
+        occurred_at,
+        owned_by_bot,
+        operation_id,
+        member_was_banned,
+    } = ban;
     let (gateway_audit_entry_id, pending_audit_entries, audit_after_ms) = match audit_entries.into()
     {
         GatewayBanAuditEntries::Known(entry) => (entry, Vec::new(), 0),
@@ -1312,19 +1319,21 @@ pub async fn record_gateway_ban_with_audit(
         record_gateway_ban_conn(
             conn,
             &enrollment,
-            guild_id,
-            user_id,
-            user_name,
-            user_display_name,
-            reason,
-            now,
-            owned_by_bot,
-            operation_id,
-            member_was_banned,
-            gateway_audit_entry_id,
-            pending_audit_entries,
-            audit_after_ms,
-            None,
+            GatewayBanConnInput {
+                guild_id,
+                user_id,
+                user_name,
+                user_display_name,
+                reason,
+                now,
+                owned_by_bot,
+                operation_id,
+                member_was_banned,
+                gateway_audit_entry_id,
+                pending_audit_entries,
+                audit_after_ms,
+                delivery_id: None,
+            },
         )
     })
     .await
@@ -2112,24 +2121,26 @@ pub async fn gateway_manual_ban_audit_entry_is_known(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn record_gateway_ban_conn(
     conn: &mut Connection,
     enrollment: &GuildEnrollment,
-    guild_id: i64,
-    user_id: i64,
-    user_name: Option<String>,
-    user_display_name: Option<String>,
-    reason: String,
-    now: String,
-    owned_by_bot: bool,
-    operation_id: Option<String>,
-    member_was_banned: bool,
-    gateway_audit_entry_id: Option<i64>,
-    pending_audit_entries: Vec<i64>,
-    audit_after_ms: i64,
-    delivery_id: Option<&str>,
+    input: GatewayBanConnInput<'_>,
 ) -> Result<GatewayBanWrite> {
+    let GatewayBanConnInput {
+        guild_id,
+        user_id,
+        user_name,
+        user_display_name,
+        reason,
+        now,
+        owned_by_bot,
+        operation_id,
+        member_was_banned,
+        gateway_audit_entry_id,
+        pending_audit_entries,
+        audit_after_ms,
+        delivery_id,
+    } = input;
     let mut tx = conn.transaction_primary_write()?;
     super::enrollments::verify_enrollment_conn(&tx, enrollment)?;
     super::guild_stores::refuse_fenced_write(&tx, enrollment.guild_id)?;

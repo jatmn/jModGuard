@@ -2374,13 +2374,15 @@ mod tests {
         let id = db::record_enrolled_ban_if_absent(
             &bot.db,
             Some(enrollment),
-            55,
-            None,
-            None,
-            Some(1),
-            None,
-            "spam",
-            None,
+            db::EnrolledBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                moderator_id: Some(1),
+                moderator_name: None,
+                reason: "spam",
+                occurred_at: None,
+            },
             db::BanRecord::Fresh,
             None,
         )

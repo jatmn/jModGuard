@@ -183,13 +183,15 @@ async fn gateway_ban_identity_survives_scoped_read_and_reopen() {
     record_enrolled_ban_with_identity(
         &f.db,
         Some(scope.clone()),
-        user_id,
-        Some("test-user-1"),
-        Some("Test-User-1"),
-        Some(10_002),
-        Some("test-mod-1"),
-        "No reason provided",
-        Some("2020-01-01T12:00:00Z"),
+        EnrolledBanInput {
+            user_id,
+            user_name: Some("test-user-1"),
+            user_display_name: Some("Test-User-1"),
+            moderator_id: Some(10_002),
+            moderator_name: Some("test-mod-1"),
+            reason: "No reason provided",
+            occurred_at: Some("2020-01-01T12:00:00Z"),
+        },
     )
     .await
     .unwrap();
@@ -223,13 +225,15 @@ async fn gateway_ban_identity_survives_scoped_read_and_reopen() {
     let later_id = record_enrolled_ban_with_identity(
         &f.db,
         Some(scope.clone()),
-        user_id + 1,
-        Some("other-user"),
-        None,
-        None,
-        None,
-        "Reason unavailable",
-        None,
+        EnrolledBanInput {
+            user_id: user_id + 1,
+            user_name: Some("other-user"),
+            user_display_name: None,
+            moderator_id: None,
+            moderator_name: None,
+            reason: "Reason unavailable",
+            occurred_at: None,
+        },
     )
     .await
     .unwrap();
@@ -377,13 +381,15 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
     record_enrolled_ban_with_identity(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(1),
-        None,
-        "old reason",
-        Some("2020-01-01T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(1),
+            moderator_name: None,
+            reason: "old reason",
+            occurred_at: Some("2020-01-01T00:00:00+00:00"),
+        },
     )
     .await
     .unwrap();
@@ -391,13 +397,15 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
     let id = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "new reason",
-        Some(occurred),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "new reason",
+            occurred_at: Some(occurred),
+        },
         BanRecord::Retry,
         None,
     )
@@ -417,13 +425,15 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
     let again = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "new reason",
-        Some(occurred),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "new reason",
+            occurred_at: Some(occurred),
+        },
         BanRecord::Retry,
         None,
     )
@@ -448,13 +458,15 @@ async fn same_dispatch_without_occurred_at_inserts_once() {
     let first = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "handoff",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "handoff",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         None,
     )
@@ -464,13 +476,15 @@ async fn same_dispatch_without_occurred_at_inserts_once() {
     let second = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "handoff",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "handoff",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         None,
     )
@@ -492,13 +506,15 @@ async fn ended_ban_does_not_block_a_new_insert() {
     record_enrolled_ban_with_identity(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(1),
-        None,
-        "ended",
-        Some("2020-01-01T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(1),
+            moderator_name: None,
+            reason: "ended",
+            occurred_at: Some("2020-01-01T00:00:00+00:00"),
+        },
     )
     .await
     .unwrap();
@@ -508,13 +524,15 @@ async fn ended_ban_does_not_block_a_new_insert() {
     let id = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "fresh",
-        Some("2024-03-03T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "fresh",
+            occurred_at: Some("2024-03-03T00:00:00+00:00"),
+        },
         BanRecord::Retry,
         None,
     )
@@ -541,13 +559,15 @@ async fn fresh_ban_replaces_a_matching_active_row() {
     let first = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -557,13 +577,15 @@ async fn fresh_ban_replaces_a_matching_active_row() {
     let replacement = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -586,13 +608,15 @@ async fn missed_unban_then_the_same_automod_reban_inserts_a_new_active_row() {
     let first = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        None,
-        None,
-        reason,
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            moderator_id: None,
+            moderator_name: None,
+            reason,
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -602,13 +626,15 @@ async fn missed_unban_then_the_same_automod_reban_inserts_a_new_active_row() {
     let replacement = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        None,
-        None,
-        reason,
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            moderator_id: None,
+            moderator_name: None,
+            reason,
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -632,13 +658,15 @@ async fn unban_then_reban_with_the_same_reason_and_moderator_inserts() {
     let first = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -651,13 +679,15 @@ async fn unban_then_reban_with_the_same_reason_and_moderator_inserts() {
     let again = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         None,
     )
@@ -680,13 +710,15 @@ async fn retry_of_the_same_ban_dispatch_inserts_once() {
     let first = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         None,
     )
@@ -695,13 +727,15 @@ async fn retry_of_the_same_ban_dispatch_inserts_once() {
     let again = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         None,
     )
@@ -733,13 +767,15 @@ async fn manual_discord_ban_is_recorded_once() {
     let recorded = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        Some("Member"),
-        Some("2024-04-04T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: Some("Member"),
+            occurred_at: Some("2024-04-04T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -749,13 +785,15 @@ async fn manual_discord_ban_is_recorded_once() {
     let again = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        Some("Member"),
-        Some("2024-04-04T00:00:01+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: Some("Member"),
+            occurred_at: Some("2024-04-04T00:00:01+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -781,26 +819,30 @@ async fn duplicate_gateway_ban_events_leave_one_row() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
     let second = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -832,13 +874,15 @@ async fn bot_ban_is_not_recorded_again_when_the_gateway_echo_arrives() {
     let inserted = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "spam",
-        Some("2024-04-04T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "spam",
+            occurred_at: Some("2024-04-04T00:00:00+00:00"),
+        },
         BanRecord::Fresh,
         None,
     )
@@ -848,13 +892,15 @@ async fn bot_ban_is_not_recorded_again_when_the_gateway_echo_arrives() {
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-04-04T00:00:01+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-04-04T00:00:01+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -886,13 +932,15 @@ async fn gateway_echo_before_the_command_still_leaves_the_bot_row() {
     let recovered = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        true,
-        Some("attempt-same"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: true,
+            operation_id: Some("attempt-same"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -917,13 +965,15 @@ async fn gateway_echo_before_the_command_still_leaves_the_bot_row() {
     let inserted = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        None,
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: None,
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         Some("attempt-same"),
     )
@@ -933,13 +983,15 @@ async fn gateway_echo_before_the_command_still_leaves_the_bot_row() {
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -965,13 +1017,15 @@ async fn manual_reban_after_unban_inserts_a_new_row() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -981,13 +1035,15 @@ async fn manual_reban_after_unban_inserts_a_new_row() {
     let second = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1018,26 +1074,30 @@ async fn database_guard_rejects_a_second_active_ban_row() {
     record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
     let error = record_enrolled_ban_with_identity(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        None,
-        "second active",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: None,
+            moderator_name: None,
+            reason: "second active",
+            occurred_at: None,
+        },
     )
     .await
     .unwrap_err();
@@ -1062,13 +1122,15 @@ async fn uncertain_bot_ban_echo_inserts_one_active_row() {
     let write = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-04-04T00:00:00+00:00"),
-        true,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-04-04T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1078,13 +1140,15 @@ async fn uncertain_bot_ban_echo_inserts_one_active_row() {
     let again = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        true,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: true,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1116,13 +1180,15 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
     let write = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        None,
-        true,
-        Some("attempt-same"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: true,
+            operation_id: Some("attempt-same"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1142,13 +1208,15 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
     let filled = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         Some("attempt-same"),
     )
@@ -1158,13 +1226,15 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
     let again = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Retry,
         Some("attempt-same"),
     )
@@ -1182,13 +1252,15 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        None,
-        true,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: true,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1211,13 +1283,15 @@ async fn fresh_bot_ban_ends_an_older_manual_row() {
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some(created),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some(created),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1227,13 +1301,15 @@ async fn fresh_bot_ban_ends_an_older_manual_row() {
     let inserted = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "spam",
-        Some("2024-06-01T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "spam",
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+        },
         BanRecord::Fresh,
         Some("bot-attempt-new"),
     )
@@ -1271,13 +1347,15 @@ async fn fresh_bot_ban_ends_an_older_uncertain_echo_row() {
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some(created),
-        true,
-        Some("echo-attempt-old"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some(created),
+            owned_by_bot: true,
+            operation_id: Some("echo-attempt-old"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1287,13 +1365,15 @@ async fn fresh_bot_ban_ends_an_older_uncertain_echo_row() {
     let inserted = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "raid",
-        Some("2024-06-02T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "raid",
+            occurred_at: Some("2024-06-02T00:00:00+00:00"),
+        },
         BanRecord::Fresh,
         Some("bot-attempt-new"),
     )
@@ -1330,13 +1410,15 @@ async fn same_attempt_echo_then_command_keeps_one_bot_row() {
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        None,
-        true,
-        Some("bot-attempt-same"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: None,
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt-same"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1346,13 +1428,15 @@ async fn same_attempt_echo_then_command_keeps_one_bot_row() {
     let filled = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "spam",
-        None,
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "spam",
+            occurred_at: None,
+        },
         BanRecord::Fresh,
         Some("bot-attempt-same"),
     )
@@ -1385,13 +1469,15 @@ async fn id_less_redelivery_after_audit_reconciliation_preserves_original_ban() 
         let first = record_gateway_ban(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some("2024-03-01T00:00:00Z"),
-            false,
-            None,
-            false,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:00Z"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -1425,13 +1511,15 @@ async fn id_less_redelivery_after_audit_reconciliation_preserves_original_ban() 
         let redelivery = record_gateway_ban(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some("2024-03-01T00:00:01Z"),
-            false,
-            None,
-            true,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:01Z"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: true,
+            },
         )
         .await
         .unwrap();
@@ -1455,13 +1543,15 @@ async fn id_less_redelivery_after_audit_reconciliation_preserves_original_ban() 
         let reban = record_gateway_ban(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some("2024-03-01T00:00:02Z"),
-            false,
-            None,
-            false,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:02Z"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -1490,13 +1580,15 @@ async fn attributed_manual_gateway_redelivery_stays_idempotent() {
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(3_001),
     )
     .await
@@ -1518,13 +1610,15 @@ async fn attributed_manual_gateway_redelivery_stays_idempotent() {
     let again = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:02+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:02+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(3_001),
     )
     .await
@@ -1552,13 +1646,15 @@ async fn stale_attributed_manual_mirror_after_unban_records_a_distinct_gateway_b
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1593,13 +1689,15 @@ async fn stale_attributed_manual_mirror_after_unban_records_a_distinct_gateway_b
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1681,13 +1779,15 @@ async fn stale_bot_owned_mirror_manual_reban_records_a_new_row() {
     let stale = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("bot-attempt-old"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt-old"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1697,13 +1797,15 @@ async fn stale_bot_owned_mirror_manual_reban_records_a_new_row() {
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1732,13 +1834,15 @@ async fn bot_echo_with_a_different_operation_id_keeps_an_attributed_manual_mirro
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1759,13 +1863,15 @@ async fn bot_echo_with_a_different_operation_id_keeps_an_attributed_manual_mirro
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        true,
-        Some("bot-attempt-new"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt-new"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1787,13 +1893,15 @@ async fn observed_unban_after_placeholder_allows_a_new_manual_gateway_ban() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1817,13 +1925,15 @@ async fn observed_unban_after_placeholder_allows_a_new_manual_gateway_ban() {
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1848,13 +1958,15 @@ async fn bot_owned_echo_keeps_the_same_attempt_and_replaces_a_stale_one() {
     let stale = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1864,13 +1976,15 @@ async fn bot_owned_echo_keeps_the_same_attempt_and_replaces_a_stale_one() {
     let same = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-02T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-02T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1878,13 +1992,15 @@ async fn bot_owned_echo_keeps_the_same_attempt_and_replaces_a_stale_one() {
     let fresh = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        true,
-        Some("new-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("new-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1905,13 +2021,15 @@ async fn sequential_same_audit_redeliveries_with_false_precheck_keep_the_origina
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         Some(4_001),
     )
     .await
@@ -1923,13 +2041,15 @@ async fn sequential_same_audit_redeliveries_with_false_precheck_keep_the_origina
         let again = record_gateway_ban_with_audit(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(at),
-            false,
-            None,
-            false,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(at),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
             Some(4_001),
         )
         .await
@@ -1954,13 +2074,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_reban() {
     let old = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -1973,13 +2095,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_reban() {
     let newer = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "new bot reason",
-        Some("2024-06-01T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "new bot reason",
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+        },
         BanRecord::Fresh,
         Some("new-attempt"),
     )
@@ -1989,13 +2113,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_reban() {
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2014,13 +2140,15 @@ async fn gateway_unban_event_allows_a_later_manual_ban() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2052,13 +2180,15 @@ async fn gateway_unban_event_allows_a_later_manual_ban() {
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2091,13 +2221,15 @@ async fn nullable_reason_active_mirror_is_handled() {
     let write = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2121,13 +2253,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_manual_gateway_ban() {
     let old = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2140,13 +2274,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_manual_gateway_ban() {
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2156,13 +2292,15 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_manual_gateway_ban() {
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2179,13 +2317,15 @@ async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban(
     let _old = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2195,13 +2335,15 @@ async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban(
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2222,13 +2364,15 @@ async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban(
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2257,13 +2401,15 @@ async fn known_audit_deliveries_preserve_history_and_the_active_ban_after_every_
                             let result = record_gateway_ban_with_audit(
                                 &f.db,
                                 Some(enrollment.clone()),
-                                55,
-                                was_banned.then_some("member"),
-                                None,
-                                Some(&at),
-                                false,
-                                None,
-                                was_banned,
+                                GatewayBanInput {
+                                    user_id: 55,
+                                    user_name: was_banned.then_some("member"),
+                                    user_display_name: None,
+                                    occurred_at: Some(&at),
+                                    owned_by_bot: false,
+                                    operation_id: None,
+                                    member_was_banned: was_banned,
+                                },
                                 Some(id),
                             )
                             .await
@@ -2346,13 +2492,15 @@ async fn late_manual_ban_audit_reconciles_onto_saved_row_before_next_ban() {
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         None,
     )
     .await
@@ -2377,13 +2525,15 @@ async fn late_manual_ban_audit_reconciles_onto_saved_row_before_next_ban() {
     let second = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         None,
     )
     .await
@@ -2412,13 +2562,15 @@ async fn stale_queued_audit_id_does_not_attach_to_later_ban_within_sixty_seconds
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         None,
     )
     .await
@@ -2440,13 +2592,15 @@ async fn stale_queued_audit_id_does_not_attach_to_later_ban_within_sixty_seconds
     let second = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(1_212_912_186_163_200_002),
     )
     .await
@@ -2461,13 +2615,15 @@ async fn sub_sixty_second_manual_reban_without_unban_records_distinct_gateway_ba
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         Some(20_001),
     )
     .await
@@ -2489,13 +2645,15 @@ async fn sub_sixty_second_manual_reban_without_unban_records_distinct_gateway_ba
     let replacement = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         Some(20_002),
     )
     .await
@@ -2525,13 +2683,15 @@ async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(stored_audit),
     )
     .await
@@ -2542,13 +2702,15 @@ async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_
     let redelivery = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:30+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         None,
     )
     .await
@@ -2557,13 +2719,15 @@ async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_
     let replacement = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:01:01+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:01:01+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         None,
     )
     .await
@@ -2588,13 +2752,15 @@ async fn stringified_snowflake_audit_entry_id_dedupes_redelivery() {
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(at),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some(at),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(audit_entry_id),
     )
     .await
@@ -2605,13 +2771,15 @@ async fn stringified_snowflake_audit_entry_id_dedupes_redelivery() {
     let again = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:01+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:01+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         Some(audit_entry_id),
     )
     .await
@@ -2634,13 +2802,15 @@ async fn concurrent_false_precheck_after_attribution_stays_idempotent() {
     let first = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         Some(4_301),
     )
     .await
@@ -2662,13 +2832,15 @@ async fn concurrent_false_precheck_after_attribution_stays_idempotent() {
     let again = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:01+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:01+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
         Some(4_301),
     )
     .await
@@ -2691,13 +2863,15 @@ async fn attributed_missed_unban_stale_mirror_records_a_new_gateway_ban() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2718,13 +2892,15 @@ async fn attributed_missed_unban_stale_mirror_records_a_new_gateway_ban() {
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2752,13 +2928,15 @@ async fn delayed_bot_echo_with_handler_timestamps_keeps_manual_gateway_ban() {
     let _stale = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00.000+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00.000+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2768,13 +2946,15 @@ async fn delayed_bot_echo_with_handler_timestamps_keeps_manual_gateway_ban() {
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00.100+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00.100+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2796,13 +2976,15 @@ async fn delayed_bot_echo_with_handler_timestamps_keeps_manual_gateway_ban() {
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00.105+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00.105+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2829,13 +3011,15 @@ async fn late_bot_echo_keeps_a_newer_finished_bot_owned_mirror() {
     let _old = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2845,13 +3029,15 @@ async fn late_bot_echo_keeps_a_newer_finished_bot_owned_mirror() {
     let newer = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "new bot reason",
-        Some("2024-06-01T00:00:00+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "new bot reason",
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+        },
         BanRecord::Fresh,
         Some("new-attempt"),
     )
@@ -2861,13 +3047,15 @@ async fn late_bot_echo_keeps_a_newer_finished_bot_owned_mirror() {
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        true,
-        Some("old-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("old-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2884,13 +3072,15 @@ async fn manual_gateway_ban_does_not_replace_a_newer_bot_owned_mirror() {
     let bot = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        true,
-        Some("bot-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2900,13 +3090,15 @@ async fn manual_gateway_ban_does_not_replace_a_newer_bot_owned_mirror() {
     let manual = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2931,13 +3123,15 @@ async fn late_gateway_echo_keeps_completed_bot_mirror_without_member_ban_event()
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("bot-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2947,13 +3141,15 @@ async fn late_gateway_echo_keeps_completed_bot_mirror_without_member_ban_event()
     let bot_id = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        "bot reason",
-        Some("2024-01-01T00:00:01+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: "bot reason",
+            occurred_at: Some("2024-01-01T00:00:01+00:00"),
+        },
         BanRecord::Fresh,
         Some("bot-attempt"),
     )
@@ -2963,13 +3159,15 @@ async fn late_gateway_echo_keeps_completed_bot_mirror_without_member_ban_event()
     let late = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -2991,13 +3189,15 @@ async fn confirmed_directory_absence_records_a_later_attributed_manual_gateway_b
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -3018,13 +3218,15 @@ async fn confirmed_directory_absence_records_a_later_attributed_manual_gateway_b
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        Some("member"),
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: Some("member"),
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
     )
     .await
     .unwrap();
@@ -3052,13 +3254,15 @@ async fn confirmed_directory_absence_records_a_later_manual_gateway_placeholder_
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -3068,13 +3272,15 @@ async fn confirmed_directory_absence_records_a_later_manual_gateway_placeholder_
     let replacement = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-06-01T00:00:00+00:00"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-06-01T00:00:00+00:00"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
     )
     .await
     .unwrap();
@@ -3101,13 +3307,15 @@ async fn delayed_gateway_echo_keeps_bot_mirror_when_reason_matches_placeholder_t
     let echo = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-01-01T00:00:00+00:00"),
-        true,
-        Some("bot-attempt"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-01-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("bot-attempt"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -3117,13 +3325,15 @@ async fn delayed_gateway_echo_keeps_bot_mirror_when_reason_matches_placeholder_t
     let filled = record_enrolled_ban_if_absent(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some(9),
-        Some("bot"),
-        GATEWAY_BAN_REASON,
-        Some("2024-01-01T00:00:01+00:00"),
+        EnrolledBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            moderator_id: Some(9),
+            moderator_name: Some("bot"),
+            reason: GATEWAY_BAN_REASON,
+            occurred_at: Some("2024-01-01T00:00:01+00:00"),
+        },
         BanRecord::Fresh,
         Some("bot-attempt"),
     )
@@ -3133,13 +3343,15 @@ async fn delayed_gateway_echo_keeps_bot_mirror_when_reason_matches_placeholder_t
     let resumed = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-02-01T00:00:00+00:00"),
-        true,
-        Some("stale-echo"),
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-02-01T00:00:00+00:00"),
+            owned_by_bot: true,
+            operation_id: Some("stale-echo"),
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap();
@@ -3181,13 +3393,15 @@ async fn late_ban_audit_matches_its_time_subject_guild_and_action_after_reopen()
         record_gateway_ban(
             &f.db,
             Some(enrollment),
-            user,
-            None,
-            None,
-            Some(at),
-            false,
-            None,
-            true,
+            GatewayBanInput {
+                user_id: user,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(at),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: true,
+            },
         )
         .await
         .unwrap();
@@ -3265,13 +3479,15 @@ async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
         record_gateway_ban(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(at),
-            false,
-            None,
-            false,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(at),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -3297,13 +3513,15 @@ async fn late_ban_audit_update_failure_can_retry_without_overwriting_identity() 
     record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00Z"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
     )
     .await
     .unwrap();
@@ -3346,13 +3564,15 @@ async fn pending_new_ban_audit_does_not_attach_to_an_older_idless_ban() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00Z"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
     )
     .await
     .unwrap();
@@ -3365,13 +3585,15 @@ async fn pending_new_ban_audit_does_not_attach_to_an_older_idless_ban() {
     let second = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:02Z"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:02Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         GatewayBanAuditEntries::Pending(vec![audit]),
     )
     .await
@@ -3405,13 +3627,15 @@ async fn late_audit_recovers_existing_observation_without_unban_after_reopen() {
     let first = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:00Z"),
-        false,
-        None,
-        false,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:00Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: false,
+        },
     )
     .await
     .unwrap();
@@ -3422,13 +3646,15 @@ async fn late_audit_recovers_existing_observation_without_unban_after_reopen() {
     let error = record_gateway_ban(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:30Z"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
     )
     .await
     .unwrap_err();
@@ -3442,13 +3668,15 @@ async fn late_audit_recovers_existing_observation_without_unban_after_reopen() {
     let second = record_gateway_ban_with_audit(
         &f.db,
         Some(scope.clone()),
-        55,
-        None,
-        None,
-        Some("2024-03-01T00:00:30Z"),
-        false,
-        None,
-        true,
+        GatewayBanInput {
+            user_id: 55,
+            user_name: None,
+            user_display_name: None,
+            occurred_at: Some("2024-03-01T00:00:30Z"),
+            owned_by_bot: false,
+            operation_id: None,
+            member_was_banned: true,
+        },
         GatewayBanAuditEntries::Pending(vec![]),
     )
     .await
@@ -3508,13 +3736,15 @@ async fn existing_observation_retry_and_late_audit_do_not_reactivate_a_newer_ban
             record_gateway_ban(
                 &f.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some(at),
-                false,
-                None,
-                true,
+                GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some(at),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3533,13 +3763,15 @@ async fn existing_observation_retry_and_late_audit_do_not_reactivate_a_newer_ban
             record_gateway_ban(
                 &f.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some("2024-03-01T00:01:30Z"),
-                false,
-                None,
-                true,
+                GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some("2024-03-01T00:01:30Z"),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3595,13 +3827,15 @@ async fn existing_observations_are_retained_and_legacy_lost_candidates_stay_ambi
         record_gateway_ban(
             &f.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&at),
-            false,
-            None,
-            true,
+            GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&at),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: true,
+            },
         )
         .await
         .unwrap();
@@ -3658,13 +3892,15 @@ async fn multiple_existing_observations_advance_active_ban_in_observation_order(
             record_gateway_ban(
                 &f.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some(&at),
-                false,
-                None,
-                true,
+                GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some(&at),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3706,13 +3942,15 @@ async fn command_ban_record_binds_its_expiry_only_to_the_captured_ban() {
             record_ban_if_absent_binding(
                 &db,
                 Some(scope),
-                user,
-                None,
-                None,
-                Some(7),
-                Some("moderator"),
-                reason,
-                None,
+                EnrolledBanInput {
+                    user_id: user,
+                    user_name: None,
+                    user_display_name: None,
+                    moderator_id: Some(7),
+                    moderator_name: Some("moderator"),
+                    reason,
+                    occurred_at: None,
+                },
                 BanRecord::Retry,
                 None,
                 captured,

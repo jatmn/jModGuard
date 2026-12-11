@@ -1643,15 +1643,17 @@ mod tests {
             db::record_enrolled_ban_if_absent(
                 &original.db,
                 Some(enrollment.clone()),
-                99,
-                None,
-                None,
-                None,
-                None,
-                "[automod:attachment_flood] spam wave",
-                None,
+                db::EnrolledBanInput {
+                    user_id: 99,
+                    user_name: None,
+                    user_display_name: None,
+                    moderator_id: None,
+                    moderator_name: None,
+                    reason: "[automod:attachment_flood] spam wave",
+                    occurred_at: None
+                },
                 db::BanRecord::Fresh,
-                None,
+                None
             )
             .await
             .unwrap()

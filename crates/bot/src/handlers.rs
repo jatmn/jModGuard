@@ -2362,13 +2362,15 @@ mod tests {
         let write = db::record_gateway_ban(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some("2024-03-01T00:00:00Z"),
-            false,
-            None,
-            false,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:00Z"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -2508,13 +2510,15 @@ mod tests {
                         let result = db::record_gateway_ban(
                             &write_app.db,
                             Some(write_scope),
-                            55,
-                            None,
-                            None,
-                            Some("2024-03-01T00:00:00Z"),
-                            false,
-                            None,
-                            false,
+                            db::GatewayBanInput {
+                                user_id: 55,
+                                user_name: None,
+                                user_display_name: None,
+                                occurred_at: Some("2024-03-01T00:00:00Z"),
+                                owned_by_bot: false,
+                                operation_id: None,
+                                member_was_banned: false,
+                            },
                         )
                         .await;
                         let _ = committed_tx.send(());
@@ -2566,13 +2570,15 @@ mod tests {
             crate::db::record_gateway_ban(
                 &app.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some("2024-03-01T00:00:00Z"),
-                false,
-                None,
-                false,
+                crate::db::GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some("2024-03-01T00:00:00Z"),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: false,
+                },
             )
             .await
             .unwrap();
@@ -2621,13 +2627,15 @@ mod tests {
                         crate::db::record_gateway_ban_with_audit(
                             &app.db,
                             Some(scope.clone()),
-                            55,
-                            None,
-                            None,
-                            Some("2024-03-01T00:00:30Z"),
-                            false,
-                            None,
-                            true,
+                            crate::db::GatewayBanInput {
+                                user_id: 55,
+                                user_name: None,
+                                user_display_name: None,
+                                occurred_at: Some("2024-03-01T00:00:30Z"),
+                                owned_by_bot: false,
+                                operation_id: None,
+                                member_was_banned: true,
+                            },
                             crate::db::GatewayBanAuditEntries::Pending(pending),
                         )
                         .await
@@ -2760,13 +2768,15 @@ mod tests {
         crate::db::record_gateway_ban_with_audit(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&at.to_rfc3339()),
-            false,
-            None,
-            false,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&at.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
             crate::db::GatewayBanAuditEntries::Observed {
                 pending: vec![],
                 audit_after_ms: cutoff,
@@ -2969,13 +2979,15 @@ mod tests {
                         crate::db::record_gateway_ban(
                             &app.db,
                             Some(enrollment.clone()),
-                            55,
-                            None,
-                            None,
-                            Some("2024-03-01T00:00:00Z"),
-                            false,
-                            None,
-                            false,
+                            crate::db::GatewayBanInput {
+                                user_id: 55,
+                                user_name: None,
+                                user_display_name: None,
+                                occurred_at: Some("2024-03-01T00:00:00Z"),
+                                owned_by_bot: false,
+                                operation_id: None,
+                                member_was_banned: false,
+                            },
                         )
                         .await
                     }
@@ -3019,13 +3031,15 @@ mod tests {
             let second = crate::db::record_gateway_ban(
                 &app.db,
                 Some(enrollment.clone()),
-                55,
-                None,
-                None,
-                Some("2024-03-01T00:00:30Z"),
-                false,
-                None,
-                true,
+                crate::db::GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some("2024-03-01T00:00:30Z"),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3078,13 +3092,15 @@ mod tests {
         let error = crate::db::record_gateway_ban(
             &app.db,
             Some(enrollment.clone()),
-            55,
-            None,
-            None,
-            Some("2024-03-01T00:00:00Z"),
-            false,
-            None,
-            false,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:00Z"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap_err();
@@ -3114,13 +3130,15 @@ mod tests {
                 crate::db::record_gateway_ban(
                     &app.db,
                     Some(enrollment.clone()),
-                    user,
-                    None,
-                    None,
-                    Some("2024-03-01T00:00:00Z"),
-                    false,
-                    None,
-                    false,
+                    crate::db::GatewayBanInput {
+                        user_id: user,
+                        user_name: None,
+                        user_display_name: None,
+                        occurred_at: Some("2024-03-01T00:00:00Z"),
+                        owned_by_bot: false,
+                        operation_id: None,
+                        member_was_banned: false,
+                    },
                 )
                 .await
                 .unwrap();
@@ -3187,13 +3205,15 @@ mod tests {
         let first = crate::db::record_gateway_ban_with_audit(
             &app.db,
             Some(enrollment.clone()),
-            55,
-            Some("member"),
-            None,
-            Some("2024-03-01T00:00:00+00:00"),
-            false,
-            None,
-            precheck,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:00+00:00"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: precheck,
+            },
             None,
         )
         .await
@@ -3227,13 +3247,15 @@ mod tests {
         let second = crate::db::record_gateway_ban_with_audit(
             &app.db,
             Some(enrollment.clone()),
-            55,
-            Some("member"),
-            None,
-            Some("2024-03-01T00:00:30+00:00"),
-            false,
-            None,
-            precheck,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:30+00:00"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: precheck,
+            },
             None,
         )
         .await
@@ -3288,13 +3310,15 @@ mod tests {
         let first = crate::db::record_gateway_ban_with_audit(
             &app.db,
             Some(enrollment.clone()),
-            55,
-            Some("member"),
-            None,
-            Some("2024-03-01T00:00:00+00:00"),
-            false,
-            None,
-            precheck,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:00+00:00"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: precheck,
+            },
             crate::db::GatewayBanAuditEntries::Pending(
                 app.pending_gateway_manual_ban_audit_entries(10, 55),
             ),
@@ -3317,13 +3341,15 @@ mod tests {
         let second = crate::db::record_gateway_ban_with_audit(
             &app.db,
             Some(enrollment.clone()),
-            55,
-            Some("member"),
-            None,
-            Some("2024-03-01T00:00:30+00:00"),
-            false,
-            None,
-            precheck,
+            crate::db::GatewayBanInput {
+                user_id: 55,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: Some("2024-03-01T00:00:30+00:00"),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: precheck,
+            },
             crate::db::GatewayBanAuditEntries::Pending(
                 app.pending_gateway_manual_ban_audit_entries(10, 55),
             ),
@@ -3547,13 +3573,15 @@ mod tests {
         let write = db::record_gateway_ban(
             &app.db,
             Some(enrollment.clone()),
-            20,
-            Some("member"),
-            None,
-            None,
-            echo.owned_by_bot,
-            echo.operation_id.as_deref(),
-            true,
+            db::GatewayBanInput {
+                user_id: 20,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: None,
+                owned_by_bot: echo.owned_by_bot,
+                operation_id: echo.operation_id.as_deref(),
+                member_was_banned: true,
+            },
         )
         .await
         .unwrap();
@@ -3644,13 +3672,15 @@ mod tests {
             db::record_enrolled_ban_with_identity(
                 &app.db,
                 Some(enrollment.clone()),
-                20,
-                Some("member"),
-                None,
-                Some(42),
-                Some("bot"),
-                "bot reason",
-                None,
+                db::EnrolledBanInput {
+                    user_id: 20,
+                    user_name: Some("member"),
+                    user_display_name: None,
+                    moderator_id: Some(42),
+                    moderator_name: Some("bot"),
+                    reason: "bot reason",
+                    occurred_at: None,
+                },
             )
             .await
             .unwrap();
@@ -3669,13 +3699,15 @@ mod tests {
             let old_write = db::record_gateway_ban(
                 &app.db,
                 Some(enrollment.clone()),
-                20,
-                Some("member"),
-                None,
-                None,
-                delayed.owned_by_bot,
-                delayed.operation_id.as_deref(),
-                true,
+                db::GatewayBanInput {
+                    user_id: 20,
+                    user_name: Some("member"),
+                    user_display_name: None,
+                    occurred_at: None,
+                    owned_by_bot: delayed.owned_by_bot,
+                    operation_id: delayed.operation_id.as_deref(),
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3688,13 +3720,15 @@ mod tests {
                 db::record_enrolled_ban_if_absent(
                     &app.db,
                     Some(enrollment.clone()),
-                    20,
-                    Some("member"),
-                    None,
-                    Some(42),
-                    Some("bot"),
-                    "new bot reason",
-                    None,
+                    db::EnrolledBanInput {
+                        user_id: 20,
+                        user_name: Some("member"),
+                        user_display_name: None,
+                        moderator_id: Some(42),
+                        moderator_name: Some("bot"),
+                        reason: "new bot reason",
+                        occurred_at: None,
+                    },
                     db::BanRecord::Fresh,
                     next_operation,
                 )
@@ -3714,13 +3748,15 @@ mod tests {
             let write = db::record_gateway_ban(
                 &app.db,
                 Some(enrollment.clone()),
-                20,
-                Some("member"),
-                None,
-                None,
-                next.owned_by_bot,
-                next.operation_id.as_deref(),
-                true,
+                db::GatewayBanInput {
+                    user_id: 20,
+                    user_name: Some("member"),
+                    user_display_name: None,
+                    occurred_at: None,
+                    owned_by_bot: next.owned_by_bot,
+                    operation_id: next.operation_id.as_deref(),
+                    member_was_banned: true,
+                },
             )
             .await
             .unwrap();
@@ -3748,13 +3784,15 @@ mod tests {
                         let completed = db::record_enrolled_ban_if_absent(
                             &app.db,
                             Some(enrollment.clone()),
-                            20,
-                            Some("member"),
-                            None,
-                            Some(42),
-                            Some("bot"),
-                            "new bot reason",
-                            None,
+                            db::EnrolledBanInput {
+                                user_id: 20,
+                                user_name: Some("member"),
+                                user_display_name: None,
+                                moderator_id: Some(42),
+                                moderator_name: Some("bot"),
+                                reason: "new bot reason",
+                                occurred_at: None,
+                            },
                             db::BanRecord::Fresh,
                             Some(operation),
                         )
@@ -4054,13 +4092,15 @@ mod tests {
         db::record_enrolled_ban_with_identity(
             &app.db,
             Some(enrollment.clone()),
-            99,
-            Some("member"),
-            None,
-            Some(1),
-            Some("mod"),
-            "spam",
-            None,
+            db::EnrolledBanInput {
+                user_id: 99,
+                user_name: Some("member"),
+                user_display_name: None,
+                moderator_id: Some(1),
+                moderator_name: Some("mod"),
+                reason: "spam",
+                occurred_at: None,
+            },
         )
         .await
         .unwrap();
