@@ -670,8 +670,8 @@ fn all_backup_restore_preview_responses(
             preview_id: "prev_enc_01".to_owned(),
             encrypted: true,
             needs_password: true,
-            archive_sha256: "e".repeat(64),
-            archive_bytes: 524_288,
+            archive_sha256: sample_preview.archive_sha256.clone(),
+            archive_bytes: sample_preview.archive_bytes,
         },
         move |resp| match resp {
             BackupRestorePreviewResponse::Encrypted { .. } => {
@@ -1834,6 +1834,13 @@ async fn build_live_contract_fixtures() -> Value {
         .map(|error| error.code())
         .collect();
 
+    let sample_members_responses = all_platform_members_responses(now_ms);
+    let sample_complete_members = sample_members_responses
+        .iter()
+        .find(|resp| matches!(resp, PlatformMembersResponse::Complete(_)))
+        .expect("complete platform members response")
+        .clone();
+
     json!({
         "deletions": {
             "origins": all_deletion_origins(),
@@ -1891,10 +1898,10 @@ async fn build_live_contract_fixtures() -> Value {
             "ranges": ANALYTICS_RANGES,
             "directory_coverages": all_directory_coverages(),
             "sample_analytics": sample_platform_analytics,
-            "sample_members_responses": all_platform_members_responses(now_ms),
+            "sample_members_responses": sample_members_responses,
             "sample_analytics_with_members": PlatformAnalyticsResponse {
                 core: sample_platform_analytics.clone(),
-                members: Some(all_platform_members_responses(now_ms)[1].clone()),
+                members: Some(sample_complete_members),
             },
             "sample_analytics_without_members": PlatformAnalyticsResponse {
                 core: sample_platform_analytics.clone(),
@@ -3068,10 +3075,13 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     let platform_uri: Uri = "/api/platform/analytics?days=30&include_members=false"
         .parse()
         .expect("valid platform analytics URI");
-    let _: Query<PlatformQuery> = Query::try_from_uri(&platform_uri)
+    let Query(platform_query): Query<PlatformQuery> = Query::try_from_uri(&platform_uri)
         .expect("Query<PlatformQuery> accepts days and include_members");
-    let _: LeaveBody = serde_json::from_value(json!({ "request_id": "req_leave_01" }))
+    assert_eq!(platform_query.days, Some(30));
+    assert_eq!(platform_query.include_members, Some(false));
+    let leave_body: LeaveBody = serde_json::from_value(json!({ "request_id": "req_leave_01" }))
         .expect("LeaveBody deserializes");
+    assert_eq!(leave_body.request_id, "req_leave_01");
     assert!(
         serde_json::from_value::<LeaveBody>(json!({ "request_id": "req_leave_01", "extra": 1 }))
             .is_err(),

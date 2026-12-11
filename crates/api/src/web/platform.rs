@@ -31,8 +31,8 @@ fn error(status: StatusCode, message: &'static str) -> (StatusCode, Json<Value>)
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlatformQuery {
-    days: Option<i64>,
-    include_members: Option<bool>,
+    pub(super) days: Option<i64>,
+    pub(super) include_members: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
