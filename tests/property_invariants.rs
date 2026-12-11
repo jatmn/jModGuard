@@ -652,12 +652,12 @@ fn prop_known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes() {
             let sample = match case % 4 {
                 0 => KnownSpamSample::Random(gen_string(rng, 40)),
                 1 => KnownSpamSample::UrlInContext {
-                    prefix: "check ".to_owned(),
+                    prefix: "check".to_owned(),
                     suffix: "extra now".to_owned(),
                 },
                 2 => KnownSpamSample::ExactPhrase,
                 _ => KnownSpamSample::UrlInContext {
-                    prefix: format!("{} ", gen_string(rng, 12)),
+                    prefix: gen_string(rng, 12),
                     suffix: "x".to_owned(),
                 },
             };
@@ -684,10 +684,13 @@ fn prop_known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes() {
 
             let (sample, must_match) = match &input.sample {
                 KnownSpamSample::Random(s) => (s.clone(), false),
-                KnownSpamSample::UrlInContext { prefix, suffix } => (
-                    format!("{prefix}https://{host}/{}{suffix}", input.path.value),
-                    true,
-                ),
+                KnownSpamSample::UrlInContext { prefix, suffix } => {
+                    let sep = if prefix.is_empty() { "" } else { " " };
+                    (
+                        format!("{prefix}{sep}https://{host}/{}{suffix}", input.path.value),
+                        true,
+                    )
+                }
                 KnownSpamSample::ExactPhrase => (input.phrase.value.clone(), true),
             };
             let norm = normalize_lenient(&sample);
