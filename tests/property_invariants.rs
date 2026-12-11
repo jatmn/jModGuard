@@ -1,10 +1,14 @@
 //! Deterministic property-based invariant suites encoding core historical
-//! bug-fix classes without adding external dependencies.
+//! bug-fix classes with built-in counterexample shrinking and zero external
+//! dependencies.
 //!
 //! Each property tests hundreds of generated edge-case inputs from a fixed
-//! SplitMix64 seed and prints the exact failing seed and input on failure.
+//! SplitMix64 seed. On failure, `check_property` shrinks the failing input to a
+//! minimal counterexample and prints the exact seed, failing case, original
+//! input, and shrunk counterexample.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
 use jmodguard::ban_reason::{BanAttemptTag, attempt_tag, discord_reason, without_tag};
@@ -57,6 +61,366 @@ impl Rng {
     }
 }
 
+/// Deterministic counterexample shrinker for property-based tests.
+///
+/// Candidates must strictly decrease a well-founded complexity measure (for
+/// example, `(v.unsigned_abs(), u8::from(v < 0))` for signed integers, and
+/// byte-length / scalar value for strings) so greedy shrinking terminates.
+trait Shrink: Clone + Debug {
+    fn shrink(&self) -> Vec<Self>;
+}
+
+impl Shrink for bool {
+    fn shrink(&self) -> Vec<Self> {
+        if *self { vec![false] } else { Vec::new() }
+    }
+}
+
+impl Shrink for u64 {
+    fn shrink(&self) -> Vec<Self> {
+        if *self == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0];
+        let mut step = *self / 2;
+        while step > 0 {
+            let candidate = *self - step;
+            if candidate > 0 && candidate < *self && !out.contains(&candidate) {
+                out.push(candidate);
+            }
+            step /= 2;
+        }
+        if *self > 1 && !out.contains(&(*self - 1)) {
+            out.push(*self - 1);
+        }
+        out
+    }
+}
+
+impl Shrink for usize {
+    fn shrink(&self) -> Vec<Self> {
+        (*self as u64)
+            .shrink()
+            .into_iter()
+            .map(|v| v as usize)
+            .collect()
+    }
+}
+
+impl Shrink for i64 {
+    fn shrink(&self) -> Vec<Self> {
+        if *self == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0];
+        if *self < 0
+            && let Some(pos) = self.checked_neg()
+        {
+            out.push(pos);
+        }
+        let mut step = *self / 2;
+        while step != 0 {
+            let candidate = *self - step;
+            if candidate != 0 && candidate != *self && !out.contains(&candidate) {
+                out.push(candidate);
+            }
+            step /= 2;
+        }
+        let toward_zero = if *self > 0 { *self - 1 } else { *self + 1 };
+        if toward_zero != 0 && !out.contains(&toward_zero) {
+            out.push(toward_zero);
+        }
+        out
+    }
+}
+
+impl Shrink for String {
+    fn shrink(&self) -> Vec<Self> {
+        let chars: Vec<char> = self.chars().collect();
+        let len = chars.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        // Delta-debugging: try removing chunks from large (half) down to single chars.
+        let mut chunk = len.div_ceil(2);
+        while chunk >= 1 {
+            let mut start = 0;
+            while start < len {
+                let end = (start + chunk).min(len);
+                let mut candidate = String::with_capacity(self.len());
+                for &ch in &chars[..start] {
+                    candidate.push(ch);
+                }
+                for &ch in &chars[end..] {
+                    candidate.push(ch);
+                }
+                if candidate.len() < self.len() && seen.insert(candidate.clone()) {
+                    out.push(candidate);
+                }
+                start += chunk;
+            }
+            if chunk == 1 {
+                break;
+            }
+            chunk /= 2;
+        }
+        // Simplify individual characters toward 'a' (strictly smaller scalar value).
+        for (idx, &ch) in chars.iter().enumerate() {
+            if ch > 'a' {
+                let mut candidate = String::with_capacity(self.len());
+                for (i, &c) in chars.iter().enumerate() {
+                    candidate.push(if i == idx { 'a' } else { c });
+                }
+                if seen.insert(candidate.clone()) {
+                    out.push(candidate);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<T: Shrink> Shrink for Option<T> {
+    fn shrink(&self) -> Vec<Self> {
+        let Some(inner) = self else {
+            return Vec::new();
+        };
+        let mut out = vec![None];
+        out.extend(inner.shrink().into_iter().map(Some));
+        out
+    }
+}
+
+impl<T: Shrink> Shrink for Vec<T> {
+    fn shrink(&self) -> Vec<Self> {
+        let len = self.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut chunk = len.div_ceil(2);
+        while chunk >= 1 {
+            let mut start = 0;
+            while start < len {
+                let end = (start + chunk).min(len);
+                let mut candidate = Vec::with_capacity(len - (end - start));
+                candidate.extend_from_slice(&self[..start]);
+                candidate.extend_from_slice(&self[end..]);
+                out.push(candidate);
+                start += chunk;
+            }
+            if chunk == 1 {
+                break;
+            }
+            chunk /= 2;
+        }
+        for (idx, item) in self.iter().enumerate() {
+            for shrunk_item in item.shrink() {
+                let mut candidate = self.clone();
+                candidate[idx] = shrunk_item;
+                out.push(candidate);
+            }
+        }
+        out
+    }
+}
+
+impl<A: Shrink, B: Shrink> Shrink for (A, B) {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for a in self.0.shrink() {
+            out.push((a, self.1.clone()));
+        }
+        for b in self.1.shrink() {
+            out.push((self.0.clone(), b));
+        }
+        out
+    }
+}
+
+impl<A: Shrink, B: Shrink, C: Shrink> Shrink for (A, B, C) {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for a in self.0.shrink() {
+            out.push((a, self.1.clone(), self.2.clone()));
+        }
+        for b in self.1.shrink() {
+            out.push((self.0.clone(), b, self.2.clone()));
+        }
+        for c in self.2.shrink() {
+            out.push((self.0.clone(), self.1.clone(), c));
+        }
+        out
+    }
+}
+
+impl<A: Shrink, B: Shrink, C: Shrink, D: Shrink> Shrink for (A, B, C, D) {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for a in self.0.shrink() {
+            out.push((a, self.1.clone(), self.2.clone(), self.3.clone()));
+        }
+        for b in self.1.shrink() {
+            out.push((self.0.clone(), b, self.2.clone(), self.3.clone()));
+        }
+        for c in self.2.shrink() {
+            out.push((self.0.clone(), self.1.clone(), c, self.3.clone()));
+        }
+        for d in self.3.shrink() {
+            out.push((self.0.clone(), self.1.clone(), self.2.clone(), d));
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+struct PropertyFailure<T> {
+    seed: u64,
+    case: usize,
+    original_input: T,
+    original_error: String,
+    minimal_input: T,
+    minimal_error: String,
+    shrink_steps: usize,
+    shrink_exhausted: bool,
+}
+
+const MAX_SHRINK_STEPS: usize = 4096;
+
+fn shrink_counterexample<T, F>(
+    initial: T,
+    initial_error: String,
+    check: &F,
+) -> (T, String, usize, bool)
+where
+    T: Shrink,
+    F: Fn(&T) -> Result<(), String>,
+{
+    let mut best = initial;
+    let mut best_error = initial_error;
+    let mut steps = 0;
+    let mut exhausted = false;
+    loop {
+        let mut improved = false;
+        for candidate in best.shrink() {
+            if let Err(err) = check(&candidate) {
+                if steps >= MAX_SHRINK_STEPS {
+                    exhausted = true;
+                    break;
+                }
+                best = candidate;
+                best_error = err;
+                steps += 1;
+                improved = true;
+                break;
+            }
+        }
+        if !improved || exhausted {
+            break;
+        }
+    }
+    (best, best_error, steps, exhausted)
+}
+
+fn run_property<T, G, F>(
+    seed: u64,
+    cases: usize,
+    mut generate: G,
+    check: F,
+) -> Result<(), PropertyFailure<T>>
+where
+    T: Shrink,
+    G: FnMut(&mut Rng, usize) -> T,
+    F: Fn(&T) -> Result<(), String>,
+{
+    let mut rng = Rng::new(seed);
+    for case in 0..cases {
+        let input = generate(&mut rng, case);
+        if let Err(original_error) = check(&input) {
+            let (minimal_input, minimal_error, shrink_steps, shrink_exhausted) =
+                shrink_counterexample(input.clone(), original_error.clone(), &check);
+            return Err(PropertyFailure {
+                seed,
+                case,
+                original_input: input,
+                original_error,
+                minimal_input,
+                minimal_error,
+                shrink_steps,
+                shrink_exhausted,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_property<T, G, F>(
+    name: &str,
+    default_seed: u64,
+    default_cases: usize,
+    generate: G,
+    check: F,
+) where
+    T: Shrink,
+    G: FnMut(&mut Rng, usize) -> T,
+    F: Fn(&T) -> Result<(), String>,
+{
+    let seed = match std::env::var("JMODGUARD_PROP_SEED") {
+        Ok(raw) => raw
+            .strip_prefix("0x")
+            .map_or_else(|| raw.parse(), |hex| u64::from_str_radix(hex, 16))
+            .unwrap_or_else(|err| panic!("invalid JMODGUARD_PROP_SEED={raw:?}: {err}")),
+        Err(std::env::VarError::NotPresent) => default_seed,
+        Err(err) => panic!("invalid JMODGUARD_PROP_SEED: {err}"),
+    };
+    let cases = match std::env::var("JMODGUARD_PROP_CASES") {
+        Ok(raw) => {
+            let parsed: usize = raw
+                .parse()
+                .unwrap_or_else(|err| panic!("invalid JMODGUARD_PROP_CASES={raw:?}: {err}"));
+            assert!(parsed > 0, "JMODGUARD_PROP_CASES must be > 0");
+            parsed
+        }
+        Err(std::env::VarError::NotPresent) => default_cases,
+        Err(err) => panic!("invalid JMODGUARD_PROP_CASES: {err}"),
+    };
+    if let Err(failure) = run_property(seed, cases, generate, check) {
+        let label = if failure.shrink_exhausted {
+            "shrunk input (shrink budget exhausted; not locally minimal)"
+        } else {
+            "minimal input"
+        };
+        panic!(
+            "property `{name}` failed (seed=0x{:x}, case={}, shrink_steps={})\n  {label}: {:?}\n  shrunk error: {}\n  original input: {:?}\n  original error: {}",
+            failure.seed,
+            failure.case,
+            failure.shrink_steps,
+            failure.minimal_input,
+            failure.minimal_error,
+            failure.original_input,
+            failure.original_error,
+        );
+    }
+}
+
+macro_rules! prop_ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(format!($($arg)+));
+        }
+    };
+}
+
+macro_rules! prop_ensure_eq {
+    ($left:expr, $right:expr, $($arg:tt)+) => {
+        if $left != $right {
+            return Err(format!("{} (left={:?}, right={:?})", format_args!($($arg)+), $left, $right));
+        }
+    };
+}
+
 const ADVERSARIAL_ALPHABET: &[char] = &[
     'a', 'b', 'c', 'e', 'g', 'i', 'l', 'o', 's', 't', 'z', 'A', 'E', 'S', 'Z', '0', '1', '2', '3',
     '4', '5', '6', '7', '8', '9', '@', '$', '!', '|', '+', '€', '£', '¢', ' ', '\t', '\n',
@@ -90,253 +454,555 @@ fn gen_ascii_word(rng: &mut Rng, min_len: usize, max_len: usize) -> String {
 
 #[test]
 fn prop_normalize_compact_equivalence_and_idempotence() {
-    let mut rng = Rng::new(0x1001);
-    for case in 0..512 {
-        let input = gen_string(&mut rng, 48);
-        let lenient = normalize_lenient(&input);
-        let compact = normalize_compact(&input);
+    check_property(
+        "normalize_compact_equivalence_and_idempotence",
+        0x1001,
+        512,
+        |rng, _| gen_string(rng, 48),
+        |input| {
+            let lenient = normalize_lenient(input);
+            let compact = normalize_compact(input);
 
-        assert_eq!(
-            compact,
-            compact_normalized(&lenient),
-            "case {case}: normalize_compact drifted from compact_normalized(normalize_lenient) on {input:?}"
-        );
-        assert_eq!(
-            normalize_lenient(&lenient),
-            lenient,
-            "case {case}: normalize_lenient not idempotent on {input:?}"
-        );
-        assert_eq!(
-            normalize_compact(&compact),
-            compact,
-            "case {case}: normalize_compact not idempotent on {input:?}"
-        );
-        assert!(
-            !compact
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_ascii_uppercase() || ZERO_WIDTH.contains(&c)),
-            "case {case}: normalize_compact retained forbidden chars on {input:?} -> {compact:?}"
-        );
+            prop_ensure_eq!(
+                compact,
+                compact_normalized(&lenient),
+                "normalize_compact drifted from compact_normalized(normalize_lenient) on {input:?}"
+            );
+            prop_ensure_eq!(
+                normalize_lenient(&lenient),
+                lenient,
+                "normalize_lenient not idempotent on {input:?}"
+            );
+            prop_ensure_eq!(
+                normalize_compact(&compact),
+                compact,
+                "normalize_compact not idempotent on {input:?}"
+            );
+            prop_ensure!(
+                !compact.chars().any(|c| c.is_whitespace()
+                    || c.is_ascii_uppercase()
+                    || ZERO_WIDTH.contains(&c)),
+                "normalize_compact retained forbidden chars on {input:?} -> {compact:?}"
+            );
+            // Non-vacuity: every ASCII letter in `input` must survive as lowercase in both outputs.
+            for ch in input.chars().filter(char::is_ascii_alphabetic) {
+                let lower = ch.to_ascii_lowercase();
+                prop_ensure!(
+                    lenient.contains(lower) && compact.contains(lower),
+                    "normalization dropped ASCII letter {lower:?} from {input:?} -> lenient={lenient:?}, compact={compact:?}"
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Clone, Debug)]
+struct AsciiWord {
+    value: String,
+    min_len: usize,
+}
+
+impl Shrink for AsciiWord {
+    fn shrink(&self) -> Vec<Self> {
+        self.value
+            .shrink()
+            .into_iter()
+            .filter(|cand| {
+                cand.len() >= self.min_len && cand.bytes().all(|b| b.is_ascii_lowercase())
+            })
+            .map(|value| Self {
+                value,
+                min_len: self.min_len,
+            })
+            .collect()
     }
 }
 
 #[test]
 fn prop_literal_badword_roundtrip_and_obfuscated_matching() {
-    let mut rng = Rng::new(0x2002);
-    for case in 0..256 {
-        let word = gen_ascii_word(&mut rng, 3, 12);
-        let pat = literal_badword_pattern(&word).expect("valid ASCII word pattern");
-        assert_eq!(
-            badword_literal(&pat).as_deref(),
-            Some(word.as_str()),
-            "case {case}: badword_literal roundtrip failed for {word:?} ({pat:?})"
-        );
-        let re = compile_user_regex(&pat).expect("literal pattern must compile");
-
-        // Exact word, uppercase, and spaced obfuscation must all match.
-        let spaced: String = word
-            .chars()
-            .map(|c| c.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        for variant in [word.clone(), word.to_ascii_uppercase(), spaced] {
-            let norm = normalize_lenient(&variant);
-            assert!(
-                matches_badword(&variant, &norm, &re),
-                "case {case}: failed to match {variant:?} against {pat:?}"
+    check_property(
+        "literal_badword_roundtrip_and_obfuscated_matching",
+        0x2002,
+        256,
+        |rng, _| AsciiWord {
+            value: gen_ascii_word(rng, 3, 12),
+            min_len: 3,
+        },
+        |word| {
+            let word = &word.value;
+            let pat = literal_badword_pattern(word)
+                .map_err(|err| format!("expected valid ASCII word pattern for {word:?}: {err}"))?;
+            prop_ensure_eq!(
+                badword_literal(&pat).as_deref(),
+                Some(word.as_str()),
+                "badword_literal roundtrip failed for {word:?} ({pat:?})"
             );
+            let re = compile_user_regex(&pat)
+                .map_err(|err| format!("literal pattern failed to compile: {err}"))?;
+
+            // Exact word, uppercase, and spaced obfuscation must all match.
+            let spaced: String = word
+                .chars()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for variant in [word.clone(), word.to_ascii_uppercase(), spaced] {
+                let norm = normalize_lenient(&variant);
+                prop_ensure!(
+                    matches_badword(&variant, &norm, &re),
+                    "failed to match {variant:?} against {pat:?}"
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Clone, Debug)]
+enum KnownSpamSample {
+    Random(String),
+    UrlInContext { prefix: String, suffix: String },
+    ExactPhrase,
+}
+
+impl Shrink for KnownSpamSample {
+    fn shrink(&self) -> Vec<Self> {
+        match self {
+            Self::Random(s) => s.shrink().into_iter().map(Self::Random).collect(),
+            Self::UrlInContext { prefix, suffix } => {
+                let mut out = Vec::new();
+                for p in prefix.shrink() {
+                    out.push(Self::UrlInContext {
+                        prefix: p,
+                        suffix: suffix.clone(),
+                    });
+                }
+                for s in suffix.shrink() {
+                    out.push(Self::UrlInContext {
+                        prefix: prefix.clone(),
+                        suffix: s,
+                    });
+                }
+                out
+            }
+            Self::ExactPhrase => Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct KnownSpamInput {
+    host_label: AsciiWord,
+    path: AsciiWord,
+    phrase: AsciiWord,
+    sample: KnownSpamSample,
+}
+
+impl Shrink for KnownSpamInput {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for sample in self.sample.shrink() {
+            out.push(Self {
+                sample,
+                ..self.clone()
+            });
+        }
+        for host_label in self.host_label.shrink() {
+            out.push(Self {
+                host_label,
+                ..self.clone()
+            });
+        }
+        for path in self.path.shrink() {
+            out.push(Self {
+                path,
+                ..self.clone()
+            });
+        }
+        for phrase in self.phrase.shrink() {
+            out.push(Self {
+                phrase,
+                ..self.clone()
+            });
+        }
+        out
     }
 }
 
 #[test]
 fn prop_known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes() {
-    let mut rng = Rng::new(0x3003);
-    for case in 0..256 {
-        let host = format!("{}.example", gen_ascii_word(&mut rng, 3, 8));
-        let path = gen_ascii_word(&mut rng, 2, 6);
-        let phrase = gen_ascii_word(&mut rng, 4, 10);
-        let rows = vec![
-            Entry::new("sample", &phrase, None).unwrap(),
-            Entry::new("url", &format!("https://{host}/{path}*"), None).unwrap(),
-        ];
-        let compiled = CompiledList::new(&rows);
+    check_property(
+        "known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes",
+        0x3003,
+        256,
+        |rng, case| {
+            let host_label = AsciiWord {
+                value: gen_ascii_word(rng, 3, 8),
+                min_len: 3,
+            };
+            let path = AsciiWord {
+                value: gen_ascii_word(rng, 2, 6),
+                min_len: 2,
+            };
+            let phrase = AsciiWord {
+                value: gen_ascii_word(rng, 4, 10),
+                min_len: 4,
+            };
+            let sample = match case % 4 {
+                0 => KnownSpamSample::Random(gen_string(rng, 40)),
+                1 => KnownSpamSample::UrlInContext {
+                    prefix: "check".to_owned(),
+                    suffix: "extra now".to_owned(),
+                },
+                2 => KnownSpamSample::ExactPhrase,
+                _ => KnownSpamSample::UrlInContext {
+                    prefix: gen_string(rng, 12),
+                    suffix: "x".to_owned(),
+                },
+            };
+            KnownSpamInput {
+                host_label,
+                path,
+                phrase,
+                sample,
+            }
+        },
+        |input| {
+            let host = format!("{}.example", input.host_label.value);
+            let rows = vec![
+                Entry::new("sample", &input.phrase.value, None)
+                    .map_err(|err| format!("valid sample entry failed: {err}"))?,
+                Entry::new(
+                    "url",
+                    &format!("https://{host}/{}*", input.path.value),
+                    None,
+                )
+                .map_err(|err| format!("valid url entry failed: {err}"))?,
+            ];
+            let compiled = CompiledList::new(&rows);
 
-        let (sample, must_match) = match case % 4 {
-            0 => (gen_string(&mut rng, 40), false),
-            1 => (format!("check https://{host}/{path}extra now"), true),
-            2 => (phrase.clone(), true),
-            _ => (
-                format!("{} https://{host}/{path}x", gen_string(&mut rng, 12)),
-                true,
-            ),
-        };
-        let norm = normalize_lenient(&sample);
-        let compact = compact_normalized(&norm);
-        let eager = compiled.matches(&sample);
-        let forms = compiled.matches_forms(&sample, &norm, &compact);
-        let lazy = compiled.matches_lazy_forms(&sample, || &norm, || &compact);
-        if must_match {
-            assert!(eager, "case {case}: expected positive match on {sample:?}");
-        }
-        assert_eq!(eager, forms, "case {case}: eager != forms on {sample:?}");
-        assert_eq!(eager, lazy, "case {case}: eager != lazy on {sample:?}");
+            let (sample, must_match) = match &input.sample {
+                KnownSpamSample::Random(s) => (s.clone(), false),
+                KnownSpamSample::UrlInContext { prefix, suffix } => {
+                    let sep = if prefix.is_empty() { "" } else { " " };
+                    (
+                        format!("{prefix}{sep}https://{host}/{}{suffix}", input.path.value),
+                        true,
+                    )
+                }
+                KnownSpamSample::ExactPhrase => (input.phrase.value.clone(), true),
+            };
+            let norm = normalize_lenient(&sample);
+            let compact = compact_normalized(&norm);
+            let eager = compiled.matches(&sample);
+            let forms = compiled.matches_forms(&sample, &norm, &compact);
+            let lazy = compiled.matches_lazy_forms(&sample, || &norm, || &compact);
+            if must_match {
+                prop_ensure!(eager, "expected positive match on {sample:?}");
+            }
+            prop_ensure_eq!(eager, forms, "eager != forms on {sample:?}");
+            prop_ensure_eq!(eager, lazy, "eager != lazy on {sample:?}");
 
-        // Zero-width chars inside the scheme prefix must never turn a malformed
-        // scheme into an HTTP(S) URL match.
-        let malformed = format!("ht\u{200B}tps://{host}/{path}x");
-        assert!(
-            !compiled.matches(&malformed),
-            "case {case}: malformed zero-width scheme matched {malformed:?}"
-        );
-    }
+            // Zero-width chars inside the scheme prefix must never turn a malformed
+            // scheme into an HTTP(S) URL match.
+            let malformed = format!("ht\u{200B}tps://{host}/{}x", input.path.value);
+            prop_ensure!(
+                !compiled.matches(&malformed),
+                "malformed zero-width scheme matched {malformed:?}"
+            );
+            Ok(())
+        },
+    );
 }
 
 #[test]
 fn prop_template_render_is_non_recursive_and_respects_scalar_bound() {
-    let mut rng = Rng::new(0x4004);
-    for case in 0..256 {
-        let mut vars = BTreeMap::new();
-        let injected = format!("{{secret}} {}", gen_string(&mut rng, 20));
-        vars.insert("user".to_owned(), injected.clone());
-        vars.insert("secret".to_owned(), "LEAKED_VALUE".to_owned());
+    check_property(
+        "template_render_is_non_recursive_and_respects_scalar_bound",
+        0x4004,
+        256,
+        |rng, _| {
+            let injected_suffix = gen_string(rng, 20);
+            let tail = gen_string(rng, 24);
+            let limit = rng.usize(64);
+            (injected_suffix, tail, limit)
+        },
+        |(injected_suffix, tail, limit)| {
+            let mut vars = BTreeMap::new();
+            let injected = format!("{{secret}} {injected_suffix}");
+            vars.insert("user".to_owned(), injected.clone());
+            vars.insert("secret".to_owned(), "LEAKED_VALUE".to_owned());
 
-        let tail = gen_string(&mut rng, 24);
-        let template = format!("Notice for {{user}} {tail}");
-        let expected = format!("Notice for {injected} {tail}");
-        let rendered = render(&template, &vars);
-        assert!(
-            !rendered.contains("LEAKED_VALUE"),
-            "case {case}: template value recursively expanded {{secret}}: {rendered:?}"
-        );
-        assert_eq!(
-            rendered, expected,
-            "case {case}: rendered output drifted from exact non-recursive expansion"
-        );
+            let template = format!("Notice for {{user}} {tail}");
+            let expected = format!("Notice for {injected} {tail}");
+            let rendered = render(&template, &vars);
+            prop_ensure!(
+                !rendered.contains("LEAKED_VALUE"),
+                "template value recursively expanded {{secret}}: {rendered:?}"
+            );
+            prop_ensure_eq!(
+                rendered,
+                expected,
+                "rendered output drifted from exact non-recursive expansion"
+            );
 
-        let limit = rng.usize(64);
-        let bounded = render_bounded(&template, &vars, limit);
-        assert!(
-            bounded.encode_utf16().count() <= limit,
-            "case {case}: render_bounded exceeded UTF-16 code-unit limit {limit}: len={} ({bounded:?})",
-            bounded.encode_utf16().count()
-        );
-        if rendered.encode_utf16().count() <= limit {
-            assert_eq!(
-                bounded, rendered,
-                "case {case}: render_bounded altered input that fit within {limit} UTF-16 units"
+            let bounded = render_bounded(&template, &vars, *limit);
+            prop_ensure!(
+                bounded.encode_utf16().count() <= *limit,
+                "render_bounded exceeded UTF-16 code-unit limit {limit}: len={} ({bounded:?})",
+                bounded.encode_utf16().count()
             );
-        } else if limit == 0 {
-            assert!(
-                bounded.is_empty(),
-                "case {case}: render_bounded must be empty when limit == 0"
-            );
-        } else {
-            let prefix = bounded
-                .strip_suffix('…')
-                .expect("truncated render_bounded output with limit > 0 must end with '…'");
-            assert!(
-                rendered.starts_with(prefix),
-                "case {case}: render_bounded prefix {prefix:?} does not match {rendered:?}"
-            );
-            let next_ch = rendered[prefix.len()..]
-                .chars()
-                .next()
-                .expect("truncated string must have a following char");
-            assert!(
-                bounded.encode_utf16().count() + next_ch.len_utf16() > limit,
-                "case {case}: render_bounded stopped early before UTF-16 limit {limit}"
-            );
-        }
-    }
+            if rendered.encode_utf16().count() <= *limit {
+                prop_ensure_eq!(
+                    bounded,
+                    rendered,
+                    "render_bounded altered input that fit within {limit} UTF-16 units"
+                );
+            } else if *limit == 0 {
+                prop_ensure!(
+                    bounded.is_empty(),
+                    "render_bounded must be empty when limit == 0"
+                );
+            } else {
+                let prefix = bounded.strip_suffix('…').ok_or_else(|| {
+                    "truncated render_bounded output with limit > 0 must end with '…'".to_owned()
+                })?;
+                prop_ensure!(
+                    rendered.starts_with(prefix),
+                    "render_bounded prefix {prefix:?} does not match {rendered:?}"
+                );
+                let next_ch = rendered[prefix.len()..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "truncated string must have a following char".to_owned())?;
+                prop_ensure!(
+                    bounded.encode_utf16().count() + next_ch.len_utf16() > *limit,
+                    "render_bounded stopped early before UTF-16 limit {limit}"
+                );
+            }
+            Ok(())
+        },
+    );
 }
 
 #[test]
 fn prop_ban_reason_preserves_tag_and_discord_length_limit() {
-    let mut rng = Rng::new(0x5005);
-    for case in 0..256 {
-        let reason = gen_string(&mut rng, 700);
-        let id = format!("{:020x}", rng.next_u64() as u128);
-        let tag = if rng.bool() {
-            Some(BanAttemptTag::try_from(id).expect("20-hex tag"))
-        } else {
-            None
-        };
-        let out = discord_reason(&reason, tag.as_ref());
-        assert!(
-            out.chars().count() <= 512,
-            "case {case}: discord_reason exceeded 512 scalars (got {})",
-            out.chars().count()
-        );
-        if let Some(expected_tag) = &tag {
-            assert_eq!(
-                attempt_tag(&out),
-                Some(expected_tag.as_str()),
-                "case {case}: attempt_tag lost tag in {out:?}"
+    check_property(
+        "ban_reason_preserves_tag_and_discord_length_limit",
+        0x5005,
+        256,
+        |rng, _| {
+            let reason = gen_string(rng, 700);
+            let raw_id = rng.next_u64();
+            let tag_seed = if rng.bool() { Some(raw_id) } else { None };
+            (reason, tag_seed)
+        },
+        |(reason, tag_seed)| {
+            let tag = tag_seed.map(|raw| {
+                BanAttemptTag::try_from(format!("{:020x}", u128::from(raw))).expect("20-hex tag")
+            });
+            let out = discord_reason(reason, tag.as_ref());
+            prop_ensure!(
+                out.chars().count() <= 512,
+                "discord_reason exceeded 512 scalars (got {})",
+                out.chars().count()
             );
-            assert!(
-                attempt_tag(without_tag(&out)).is_none(),
-                "case {case}: without_tag retained tag prefix in {out:?}"
+            let tag_prefix_len = if tag.is_some() { 27 } else { 0 };
+            let stripped_input = without_tag(reason);
+            let actual_body = without_tag(&out);
+            let expected_len = stripped_input.chars().count().min(512 - tag_prefix_len);
+            prop_ensure!(
+                stripped_input.starts_with(actual_body),
+                "without_tag(discord_reason) is not a prefix of without_tag(reason): body={actual_body:?}"
             );
+            prop_ensure_eq!(
+                actual_body.chars().count(),
+                expected_len,
+                "without_tag(discord_reason) dropped or truncated unexpected scalars"
+            );
+            if let Some(expected_tag) = &tag {
+                prop_ensure_eq!(
+                    attempt_tag(&out),
+                    Some(expected_tag.as_str()),
+                    "attempt_tag lost tag in {out:?}"
+                );
+                prop_ensure!(
+                    attempt_tag(without_tag(&out)).is_none(),
+                    "without_tag retained tag prefix in {out:?}"
+                );
+            }
+            Ok(())
+        },
+    );
+}
+
+#[derive(Clone, Debug)]
+struct CustomRuleScopeInput {
+    content: String,
+    author: u64,
+    channel: u64,
+    roles: [u64; 2],
+    skip_moderators: bool,
+    exempt_channel: bool,
+    exempt_role: bool,
+    exempt_user: bool,
+}
+
+impl Shrink for CustomRuleScopeInput {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for content in self.content.shrink() {
+            out.push(Self {
+                content,
+                ..self.clone()
+            });
         }
+        for author in self.author.shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                author,
+                ..self.clone()
+            });
+        }
+        for channel in self.channel.shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                channel,
+                ..self.clone()
+            });
+        }
+        for role0 in self.roles[0].shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                roles: [role0, self.roles[1]],
+                ..self.clone()
+            });
+        }
+        for role1 in self.roles[1].shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                roles: [self.roles[0], role1],
+                ..self.clone()
+            });
+        }
+        for skip_moderators in self.skip_moderators.shrink() {
+            out.push(Self {
+                skip_moderators,
+                ..self.clone()
+            });
+        }
+        for exempt_channel in self.exempt_channel.shrink() {
+            out.push(Self {
+                exempt_channel,
+                ..self.clone()
+            });
+        }
+        for exempt_role in self.exempt_role.shrink() {
+            out.push(Self {
+                exempt_role,
+                ..self.clone()
+            });
+        }
+        for exempt_user in self.exempt_user.shrink() {
+            out.push(Self {
+                exempt_user,
+                ..self.clone()
+            });
+        }
+        out
     }
 }
 
 #[test]
 fn prop_custom_rule_scope_and_everyone_attempt_invariants() {
-    let mut rng = Rng::new(0x6006);
-    for case in 0..256 {
-        let content = gen_string(&mut rng, 32);
-        // Discord's mention_everyone flag must always trigger everyone_attempt.
-        assert!(
-            everyone_attempt_matches(&content, true),
-            "case {case}: mention_everyone=true must always match on {content:?}"
-        );
-
-        let author = rng.next_u64() % 10 + 1;
-        let channel = rng.next_u64() % 10 + 1;
-        let roles = [rng.next_u64() % 10 + 1, rng.next_u64() % 10 + 1];
-        let mut rule = RuleDef {
-            name: "test".into(),
-            description: String::new(),
-            enabled: true,
-            dry_run: false,
-            params: serde_json::json!({}),
-            actions: vec![],
+    check_property(
+        "custom_rule_scope_and_everyone_attempt_invariants",
+        0x6006,
+        256,
+        |rng, _| CustomRuleScopeInput {
+            content: gen_string(rng, 32),
+            author: rng.next_u64() % 10 + 1,
+            channel: rng.next_u64() % 10 + 1,
+            roles: [rng.next_u64() % 10 + 1, rng.next_u64() % 10 + 1],
             skip_moderators: rng.bool(),
-            whitelist_channels: if rng.bool() { vec![channel] } else { vec![] },
-            whitelist_roles: if rng.bool() { vec![roles[0]] } else { vec![] },
-            whitelist_users: if rng.bool() { vec![author] } else { vec![] },
-            include_channels: vec![],
-            log_automod: true,
-            open_case: true,
-        };
-
-        // Any explicit exemption or moderator-with-skip must skip the rule.
-        let expected_skip = !rule.whitelist_channels.is_empty()
-            || !rule.whitelist_roles.is_empty()
-            || !rule.whitelist_users.is_empty();
-        assert_eq!(
-            rule_scope_skips(&rule, author, channel, &roles, false, true),
-            expected_skip,
-            "case {case}: non-moderator skip mismatch"
-        );
-        if rule.skip_moderators {
-            assert!(
-                rule_scope_skips(&rule, author, channel, &roles, true, true),
-                "case {case}: moderator must be skipped when skip_moderators=true"
+            exempt_channel: rng.bool(),
+            exempt_role: rng.bool(),
+            exempt_user: rng.bool(),
+        },
+        |input| {
+            // Discord's mention_everyone flag must always trigger everyone_attempt.
+            prop_ensure!(
+                everyone_attempt_matches(&input.content, true),
+                "mention_everyone=true must always match on {:?}",
+                input.content
             );
-        }
-        // An include_channels list that excludes `channel` must always skip.
-        rule.whitelist_channels.clear();
-        rule.whitelist_roles.clear();
-        rule.whitelist_users.clear();
-        rule.include_channels = vec![channel + 100];
-        assert!(
-            rule_scope_skips(&rule, author, channel, &roles, false, true),
-            "case {case}: channel outside include_channels must be skipped"
-        );
-    }
+
+            let mut rule = RuleDef {
+                name: "test".into(),
+                description: String::new(),
+                enabled: true,
+                dry_run: false,
+                params: serde_json::json!({}),
+                actions: vec![],
+                skip_moderators: input.skip_moderators,
+                whitelist_channels: if input.exempt_channel {
+                    vec![input.channel]
+                } else {
+                    vec![]
+                },
+                whitelist_roles: if input.exempt_role {
+                    vec![input.roles[0]]
+                } else {
+                    vec![]
+                },
+                whitelist_users: if input.exempt_user {
+                    vec![input.author]
+                } else {
+                    vec![]
+                },
+                include_channels: vec![],
+                log_automod: true,
+                open_case: true,
+            };
+
+            // Any explicit exemption or moderator-with-skip must skip the rule.
+            let expected_skip = !rule.whitelist_channels.is_empty()
+                || !rule.whitelist_roles.is_empty()
+                || !rule.whitelist_users.is_empty();
+            prop_ensure_eq!(
+                rule_scope_skips(
+                    &rule,
+                    input.author,
+                    input.channel,
+                    &input.roles,
+                    false,
+                    true
+                ),
+                expected_skip,
+                "non-moderator skip mismatch"
+            );
+            if rule.skip_moderators {
+                prop_ensure!(
+                    rule_scope_skips(&rule, input.author, input.channel, &input.roles, true, true),
+                    "moderator must be skipped when skip_moderators=true"
+                );
+            }
+            // An include_channels list that excludes `channel` must always skip.
+            rule.whitelist_channels.clear();
+            rule.whitelist_roles.clear();
+            rule.whitelist_users.clear();
+            rule.include_channels = vec![input.channel + 100];
+            prop_ensure!(
+                rule_scope_skips(
+                    &rule,
+                    input.author,
+                    input.channel,
+                    &input.roles,
+                    false,
+                    true
+                ),
+                "channel outside include_channels must be skipped"
+            );
+            Ok(())
+        },
+    );
 }
 
 struct TempTestDir(PathBuf);
@@ -1091,73 +1757,92 @@ fn prop_rbac_access_level_lattice_and_builtin_permission_floor() {
         best
     };
 
-    for case in 0..256 {
-        let map_len = rng.usize(10);
-        let mut mappings = Vec::with_capacity(map_len);
-        let mut used_ids = BTreeSet::new();
-        for _ in 0..map_len {
-            let role_id = (rng.next_u64() % 20 + 1) as i64;
-            if used_ids.insert(role_id) {
-                mappings.push(AccessRole {
-                    role_id,
-                    level: *rng.pick(&levels),
-                });
+    check_property(
+        "rbac_access_level_lattice",
+        0x8008,
+        256,
+        |rng, _| {
+            let map_len = rng.usize(10);
+            let mut mappings = Vec::with_capacity(map_len);
+            let mut used_ids = BTreeSet::new();
+            for _ in 0..map_len {
+                let role_id = (rng.next_u64() % 20 + 1) as i64;
+                if used_ids.insert(role_id) {
+                    let level_idx = rng.usize(levels.len());
+                    mappings.push((role_id, level_idx));
+                }
             }
-        }
-        let roles_a: Vec<i64> = (0..rng.usize(8))
-            .map(|_| (rng.next_u64() % 25 + 1) as i64)
-            .collect();
-        let roles_b: Vec<i64> = (0..rng.usize(8))
-            .map(|_| (rng.next_u64() % 25 + 1) as i64)
-            .collect();
+            let roles_a: Vec<i64> = (0..rng.usize(8))
+                .map(|_| (rng.next_u64() % 25 + 1) as i64)
+                .collect();
+            let roles_b: Vec<i64> = (0..rng.usize(8))
+                .map(|_| (rng.next_u64() % 25 + 1) as i64)
+                .collect();
+            (mappings, roles_a, roles_b)
+        },
+        |(raw_mappings, roles_a, roles_b)| {
+            // Preserve distinct positive role IDs across shrinks.
+            let mut seen = BTreeSet::new();
+            let mappings: Vec<AccessRole> = raw_mappings
+                .iter()
+                .filter(|&&(role_id, level_idx)| {
+                    role_id > 0 && role_id < 100 && level_idx < levels.len() && seen.insert(role_id)
+                })
+                .map(|&(role_id, level_idx)| AccessRole {
+                    role_id,
+                    level: levels[level_idx],
+                })
+                .collect();
 
-        let level_a = access_level_for_roles(&mappings, &roles_a);
-        let level_b = access_level_for_roles(&mappings, &roles_b);
-        assert_eq!(
-            level_a,
-            oracle_access(&mappings, &roles_a),
-            "case {case}: level_a diverged from oracle"
-        );
-        assert_eq!(
-            level_b,
-            oracle_access(&mappings, &roles_b),
-            "case {case}: level_b diverged from oracle"
-        );
-        let mut union = roles_a.clone();
-        union.extend_from_slice(&roles_b);
-        let level_union = access_level_for_roles(&mappings, &union);
+            let level_a = access_level_for_roles(&mappings, roles_a);
+            let level_b = access_level_for_roles(&mappings, roles_b);
+            prop_ensure_eq!(
+                level_a,
+                oracle_access(&mappings, roles_a),
+                "level_a diverged from oracle"
+            );
+            prop_ensure_eq!(
+                level_b,
+                oracle_access(&mappings, roles_b),
+                "level_b diverged from oracle"
+            );
+            let mut union = roles_a.clone();
+            union.extend_from_slice(roles_b);
+            let level_union = access_level_for_roles(&mappings, &union);
 
-        // Join/supremum + monotonicity: union grants max(level_a, level_b) and never downgrades.
-        assert_eq!(
-            level_union,
-            level_a.max(level_b),
-            "case {case}: access_level_for_roles failed join law"
-        );
-        assert!(
-            level_union >= level_a && level_union >= level_b,
-            "case {case}: adding roles downgraded access"
-        );
+            // Join/supremum + monotonicity: union grants max(level_a, level_b) and never downgrades.
+            prop_ensure_eq!(
+                level_union,
+                level_a.max(level_b),
+                "access_level_for_roles failed join law"
+            );
+            prop_ensure!(
+                level_union >= level_a && level_union >= level_b,
+                "adding roles downgraded access"
+            );
 
-        // Duplicate-idempotence and permutation-invariance.
-        let mut doubled = union.clone();
-        doubled.extend_from_slice(&union);
-        doubled.reverse();
-        let mut rev_mappings = mappings.clone();
-        rev_mappings.reverse();
-        assert_eq!(
-            access_level_for_roles(&rev_mappings, &doubled),
-            level_union,
-            "case {case}: permutation or duplicate roles changed access level"
-        );
+            // Duplicate-idempotence and permutation-invariance.
+            let mut doubled = union.clone();
+            doubled.extend_from_slice(&union);
+            doubled.reverse();
+            let mut rev_mappings = mappings.clone();
+            rev_mappings.reverse();
+            prop_ensure_eq!(
+                access_level_for_roles(&rev_mappings, &doubled),
+                level_union,
+                "permutation or duplicate roles changed access level"
+            );
 
-        // Disjoint role IDs must always grant None.
-        let disjoint = [100_i64, 200, 300];
-        assert_eq!(
-            access_level_for_roles(&mappings, &disjoint),
-            None,
-            "case {case}: unmapped roles granted access"
-        );
-    }
+            // Disjoint role IDs must always grant None.
+            let disjoint = [100_i64, 200, 300];
+            prop_ensure_eq!(
+                access_level_for_roles(&mappings, &disjoint),
+                Option::<AccessLevel>::None,
+                "unmapped roles granted access"
+            );
+            Ok(())
+        },
+    );
 
     // Command permission rank total order & unknown rejection.
     assert_eq!(command_permission_rank("everyone"), Some(0));
@@ -1509,12 +2194,12 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
         ("s", 1),
     ];
 
-    let parse_canonical_duration = |formatted: &str| -> u64 {
+    let parse_canonical_duration = |formatted: &str| -> Result<u64, String> {
         if formatted == "0s" {
-            return 0;
+            return Ok(0);
         }
         let tokens: Vec<&str> = formatted.split(' ').collect();
-        assert!(!tokens.is_empty(), "empty duration string");
+        prop_ensure!(!tokens.is_empty(), "empty duration string");
         let mut total = 0_u128;
         let mut prev_unit_idx: Option<usize> = None;
         for (pos, token) in tokens.iter().enumerate() {
@@ -1523,19 +2208,20 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
                 .enumerate()
                 .find(|(_, (u, _))| {
                     token.ends_with(u)
+                        && !token[..token.len() - u.len()].is_empty()
                         && token[..token.len() - u.len()]
                             .bytes()
                             .all(|b| b.is_ascii_digit())
                 })
-                .unwrap_or_else(|| panic!("invalid duration token {token:?} in {formatted:?}"));
+                .ok_or_else(|| format!("invalid duration token {token:?} in {formatted:?}"))?;
             let count: u64 = token[..token.len() - unit.len()]
                 .parse()
-                .expect("numeric count");
+                .map_err(|err| format!("non-numeric duration count in {token:?}: {err}"))?;
             if pos == 0 || pos + 1 == tokens.len() {
-                assert!(count > 0, "leading or trailing zero unit in {formatted:?}");
+                prop_ensure!(count > 0, "leading or trailing zero unit in {formatted:?}");
             }
             if let Some(prev) = prev_unit_idx {
-                assert_eq!(
+                prop_ensure_eq!(
                     idx,
                     prev + 1,
                     "units must be contiguous descending in {formatted:?}"
@@ -1544,7 +2230,8 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
             prev_unit_idx = Some(idx);
             total += u128::from(count) * u128::from(*weight);
         }
-        u64::try_from(total).expect("duration sum fits u64")
+        u64::try_from(total)
+            .map_err(|err| format!("duration sum overflow for {formatted:?}: {err}"))
     };
 
     let boundaries = [
@@ -1569,30 +2256,37 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
         u64::MAX,
     ];
     let mut rng = Rng::new(0xa00a);
-    let mut samples: Vec<u64> = boundaries.to_vec();
-    for _ in 0..512 {
-        let v = match rng.usize(4) {
-            0 => rng.next_u64() % 100_000,
-            1 => rng.next_u64() % 100_000_000,
-            2 => rng.next_u64() % 10_000_000_000,
-            _ => rng.next_u64(),
-        };
-        samples.push(v);
-    }
-
-    for secs in samples {
-        let formatted = format_duration(secs);
-        assert_eq!(
-            format_compact_duration(secs),
-            formatted,
-            "compact duration diverged for {secs}"
-        );
-        assert_eq!(
-            parse_canonical_duration(&formatted),
-            secs,
-            "duration roundtrip failed for {secs} -> {formatted:?}"
-        );
-    }
+    check_property(
+        "duration_formatting_bijection",
+        0xa00a,
+        boundaries.len() + 512,
+        |rng, case| {
+            if let Some(&b) = boundaries.get(case) {
+                b
+            } else {
+                match rng.usize(4) {
+                    0 => rng.next_u64() % 100_000,
+                    1 => rng.next_u64() % 100_000_000,
+                    2 => rng.next_u64() % 10_000_000_000,
+                    _ => rng.next_u64(),
+                }
+            }
+        },
+        |&secs| {
+            let formatted = format_duration(secs);
+            prop_ensure_eq!(
+                format_compact_duration(secs),
+                formatted,
+                "compact duration diverged for {secs}"
+            );
+            prop_ensure_eq!(
+                parse_canonical_duration(&formatted)?,
+                secs,
+                "duration roundtrip failed for {secs} -> {formatted:?}"
+            );
+            Ok(())
+        },
+    );
 
     // Template key extraction and presentation-boundary timestamp formatting.
     for case in 0..128 {
@@ -1627,4 +2321,63 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
         assert_eq!(vars["account_created"], "not-a-timestamp");
         assert_eq!(vars["other_timestamp"], "2026-04-01T00:00:00Z");
     }
+}
+
+#[test]
+fn shrinker_minimizes_strings_numbers_vecs_and_tuples() {
+    // 1. Adversarial Unicode string failing when it contains '🦀' shrinks to "🦀".
+    let str_failure = run_property(
+        0xbeef,
+        64,
+        |rng, _| format!("{}🦀{}", gen_string(rng, 24), gen_string(rng, 24)),
+        |s| {
+            prop_ensure!(!s.contains('🦀'), "found crab in {s:?}");
+            Ok(())
+        },
+    )
+    .expect_err("synthetic string property must fail");
+    assert_eq!(str_failure.minimal_input, "🦀");
+    assert!(str_failure.shrink_steps > 0);
+
+    // 2. Tuple of (u64, Vec<i64>, Option<bool>) shrinks every component to its exact boundary.
+    let tuple_failure = run_property(
+        0xcafe,
+        32,
+        |rng, _| {
+            let n = 500 + (rng.next_u64() % 10_000);
+            let mut items: Vec<i64> = (0..12).map(|_| (rng.next_u64() % 100) as i64).collect();
+            items.insert(5, 42);
+            (n, items, Some(true))
+        },
+        |(n, items, flag)| {
+            prop_ensure!(
+                !(*n >= 17 && items.iter().any(|&v| v >= 9) && flag.is_some()),
+                "synthetic threshold hit"
+            );
+            Ok(())
+        },
+    )
+    .expect_err("synthetic tuple property must fail");
+    assert_eq!(
+        tuple_failure.minimal_input,
+        (17_u64, vec![9_i64], Some(false))
+    );
+    assert!(tuple_failure.shrink_steps > 0);
+
+    // 3. Negative i64 shrinks toward 0 without overflowing on i64::MIN.
+    let neg_failure = run_property(
+        0xdead,
+        16,
+        |_, _| i64::MIN,
+        |&v| {
+            prop_ensure!(v > -13, "too negative: {v}");
+            Ok(())
+        },
+    )
+    .expect_err("synthetic negative i64 property must fail");
+    assert_eq!(neg_failure.minimal_input, -13_i64);
+    assert!(neg_failure.shrink_steps > 0);
+    assert!(!neg_failure.shrink_exhausted);
+    assert!(!str_failure.shrink_exhausted);
+    assert!(!tuple_failure.shrink_exhausted);
 }
