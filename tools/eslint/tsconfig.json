@@ -68,6 +68,7 @@
     "../../frontend/spam-lists-ui.js",
     "../../frontend/commands-ui.js",
     "../../frontend/id-picker-ui.js",
+    "../../frontend/rules-ui.js",
     "../webui/mantine.js"
   ]
 }

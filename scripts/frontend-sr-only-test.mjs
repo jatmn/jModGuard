@@ -6,7 +6,7 @@ import { test } from "node:test";
 // Check the built stylesheet the pages actually load;
 // ci-preflight builds it with `npm run build --prefix tools/webui` before this test.
 const css = readFileSync(new URL("../dist/frontend/style.css", import.meta.url), "utf8");
-const app = readFileSync(new URL("../frontend/app.js", import.meta.url), "utf8");
+const rulesUi = readFileSync(new URL("../frontend/rules-ui.js", import.meta.url), "utf8");
 
 function declarations(selector) {
   const found = {};
@@ -22,7 +22,7 @@ function declarations(selector) {
 }
 
 test("the hidden Ban behavior label resolves to a visually-hidden rule in the shipped CSS", () => {
-  assert.match(app, /h\(Label, \{ className: "sr-only" \}, "Ban behavior"\)/);
+  assert.match(rulesUi, /h\(Label, \{ className: "sr-only" \}, "Ban behavior"\)/);
   const rule = declarations(".sr-only");
   assert.ok(Object.keys(rule).length, "shipped CSS has no .sr-only rule");
   assert.deepEqual(
