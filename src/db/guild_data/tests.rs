@@ -234,10 +234,7 @@ fn assert_registration_open_counts(
     let runtimes = probe.runtime_starts();
     let store = GuildDataStore::open(options, reg).unwrap();
     assert_eq!(store.test_db().permits.available_permits(), CAPACITY);
-    assert_eq!(
-        store.test_db().connections.idle.lock().unwrap().len(),
-        CAPACITY
-    );
+    assert_eq!(store.test_db().connections.idle.lock().len(), CAPACITY);
     assert_eq!(
         probe.connection_opens() - before,
         CAPACITY as u64 + 1,
@@ -249,7 +246,7 @@ fn assert_registration_open_counts(
         "only the pool runtime"
     );
     assert!(store.test_db().lease_runtime.is_none());
-    assert!(store.test_db().lease_connection.lock().unwrap().is_none());
+    assert!(store.test_db().lease_connection.lock().is_none());
 }
 
 #[tokio::test]
@@ -1135,14 +1132,7 @@ async fn guild_epoch_handover_waits_for_in_flight_commit() {
 
     // Force an actual lock attempt to return instead of relying on scheduling
     // or a sleep to infer that the replacement reached BEGIN IMMEDIATE.
-    for conn in replacement
-        .test_db()
-        .connections
-        .idle
-        .lock()
-        .unwrap()
-        .iter()
-    {
+    for conn in replacement.test_db().connections.idle.lock().iter() {
         conn.execute_batch("PRAGMA busy_timeout=0").unwrap();
     }
     let blocked = replacement.raise_writer_epoch(2).await;

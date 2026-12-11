@@ -2034,7 +2034,7 @@ mod tests {
             let waker = Waker::from(Arc::new(CasReady(wake)));
             {
                 // Hold the connection for the first poll so the real CAS worker must park.
-                let _held = db.lease_connection.lock().unwrap();
+                let _held = db.lease_connection.lock();
                 assert!(
                     cas.as_mut()
                         .poll(&mut Context::from_waker(&waker))
@@ -2582,17 +2582,17 @@ mod tests {
                 .with_writer_link(link)
         };
         #[derive(Clone)]
-        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        struct Capture(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
         impl std::io::Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
+                self.0.lock().extend_from_slice(bytes);
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bytes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let writer = Capture(bytes.clone());
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
@@ -2626,7 +2626,7 @@ mod tests {
             "launcher receipt was not saved (control link unavailable): waiting",
             "the transport cause stays in the caller's line"
         );
-        let logs = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let logs = String::from_utf8(bytes.lock().clone()).unwrap();
         assert!(
             !logs.contains("receipt was not recorded"),
             "the forwarding layer must not log an unsaved attempt: {logs}"

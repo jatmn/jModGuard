@@ -8,10 +8,11 @@
 //! the bot to collect over the private read link.
 
 use crate::cgroup::{CgroupScopes, ContainerSample, CpuLimit, MemoryUse};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Seconds in one persisted minute rollup.
@@ -54,10 +55,8 @@ static GAUGES: Mutex<BTreeMap<&'static str, i64>> = Mutex::new(BTreeMap::new());
 static RECENT: Mutex<VecDeque<Rollup>> = Mutex::new(VecDeque::new());
 static DISK: Mutex<Vec<DiskUse>> = Mutex::new(Vec::new());
 
-fn activity() -> std::sync::MutexGuard<'static, Activity> {
-    ACTIVITY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn activity() -> MutexGuard<'static, Activity> {
+    ACTIVITY.lock()
 }
 
 /// Adds `n` to this process's counter for the current minute.
@@ -106,25 +105,18 @@ pub fn observe_latency_ms(ms: u64) {
 /// Sets a point-in-time value (for example guild count) reported with the
 /// next completed minute and the current status.
 pub fn set_gauge(name: &'static str, value: i64) {
-    GAUGES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(name, value);
+    GAUGES.lock().insert(name, value);
 }
 
 /// Removes a gauge whose value is no longer known; it is then reported as
 /// unavailable rather than as its last value.
 pub fn clear_gauge(name: &'static str) {
-    GAUGES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(name);
+    GAUGES.lock().remove(name);
 }
 
 fn gauges() -> BTreeMap<String, i64> {
     GAUGES
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .map(|(name, value)| ((*name).to_owned(), *value))
         .collect()
@@ -422,9 +414,7 @@ impl RollupBuilder {
 
 /// Keeps a completed minute for the bot to collect. Oldest minutes drop first.
 pub fn publish_recent(rollup: Rollup) {
-    let mut recent = RECENT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut recent = RECENT.lock();
     recent.retain(|kept| kept.start_secs != rollup.start_secs);
     recent.push_back(rollup);
     while recent.len() > RECENT_MINUTES {
@@ -441,7 +431,6 @@ pub fn recent_rollups() -> Vec<Rollup> {
 pub fn recent_rollups_after(saved_through: Option<i64>) -> Vec<Rollup> {
     RECENT
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .filter(|rollup| saved_through.is_none_or(|saved| rollup.start_secs > saved))
         .cloned()
@@ -653,7 +642,7 @@ fn parse_size(text: &str) -> Option<u64> {
 
 /// Keeps the latest [`measure_disk`] result for [`ProcessStatus::current`].
 pub fn set_disk(disk: Vec<DiskUse>) {
-    *DISK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = disk;
+    *DISK.lock() = disk;
 }
 
 /// Current view of one process: static facts, the latest cgroup sample and
@@ -686,10 +675,7 @@ impl ProcessStatus {
             cpu_tenths: sample.cpu_tenths,
             memory: sample.memory,
             cgroup_scopes,
-            disk: DISK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
+            disk: DISK.lock().clone(),
             gauges: gauges(),
         }
     }

@@ -1172,8 +1172,8 @@ fn bind_host(bind: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::Config;
+    use parking_lot::Mutex;
     use std::ffi::OsString;
-    use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn shared_store_environment_is_atomic_and_preserves_other_store_entries() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let names = [
             "JMODGUARD_GUILD_STORE_URL",
             "JMODGUARD_GUILD_STORE_TOKEN",
@@ -1279,7 +1279,7 @@ mod tests {
         assert_eq!(bot.image_spam.metadata_bytes, 8388608);
         assert!(Config::parse_file("[image_spam]\nconcurrency='bad'", true).is_ok());
         assert!(Config::parse_file("[image_spam]\nconcurrency='bad'", false).is_err());
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_IMAGE_SPAM_LIMITS"]);
         unsafe {
             std::env::set_var("JMODGUARD_IMAGE_SPAM_LIMITS", "invalid");
@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn worker_environment_overrides_are_validated_only_by_bot() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&[
             "JMODGUARD_ACTION_POLL_SECS",
             "JMODGUARD_ACTION_BATCH_SIZE",
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[test]
     fn hosting_estimate_is_api_only_and_accepts_custom_rates() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_HOSTING_ESTIMATE"]);
         let raw = "[web.hosting_estimate]\nenabled=true\nassume_disjoint_cgroups=true\nmemory_usd_per_block_hour=0.001\ncpu_usd_per_core_hour=0.0";
         let mut api = Config::parse_file(raw, true).unwrap();
@@ -1443,7 +1443,7 @@ mod tests {
         assert_eq!(cfg.bot.control_bind, "127.0.0.1:8082");
         assert!(cfg.bot.control_target.is_empty());
         assert_eq!(cfg.web.bind, "127.0.0.1:8080");
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_CONTROL_BIND", "JMODGUARD_CONTROL_TARGET"]);
         unsafe { std::env::set_var("JMODGUARD_CONTROL_BIND", "127.0.0.1:9") };
         unsafe { std::env::set_var("JMODGUARD_CONTROL_TARGET", "") };
@@ -1514,7 +1514,7 @@ mod tests {
 
     #[test]
     fn control_secret_loads_for_bot_and_api() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_CONTROL_SECRET"]);
         let secret = "x".repeat(32);
         unsafe { std::env::set_var("JMODGUARD_CONTROL_SECRET", &secret) };
@@ -1531,7 +1531,7 @@ mod tests {
 
     #[test]
     fn membership_repair_environment_applies_only_to_bot() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&[
             "JMODGUARD_ENROLLMENT_BATCH_SIZE",
             "JMODGUARD_ENROLLMENT_REPAIR_ENABLED",
@@ -1576,7 +1576,7 @@ mod tests {
 
     #[test]
     fn process_environment_loads_oauth_only_for_api_and_bot_token_for_both() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_OAUTH_CLIENT_ID",
             "JMODGUARD_OAUTH_CLIENT_SECRET",
@@ -1605,7 +1605,7 @@ mod tests {
 
     #[test]
     fn legal_configuration_loads_from_toml_with_api_only_environment_overrides() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&[
             "JMODGUARD_LEGAL_PRIVACY_CONTACT",
             "JMODGUARD_LEGAL_SUBPROCESSORS",
@@ -1650,7 +1650,7 @@ mod tests {
 
     #[test]
     fn bunny_database_environment_names_populate_remote_config() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1675,7 +1675,7 @@ mod tests {
 
     #[test]
     fn database_environment_credentials_are_an_atomic_pair() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1714,7 +1714,7 @@ mod tests {
 
     #[test]
     fn remote_tokens_are_trimmed() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1739,7 +1739,7 @@ mod tests {
 
     #[test]
     fn require_remote_db_fails_closed_without_credentials() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1764,7 +1764,7 @@ mod tests {
 
     #[test]
     fn blank_portable_env_does_not_block_bunny_credentials() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn require_remote_db_fails_closed_with_url_but_no_token() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_URL",
             "JMODGUARD_DB_TOKEN",
@@ -1905,7 +1905,7 @@ mod tests {
 
     #[test]
     fn invalid_owner_id_env_fails_closed() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &["JMODGUARD_OWNER_ID"];
         let _saved = SavedEnv::capture(NAMES);
         unsafe { std::env::set_var("JMODGUARD_OWNER_ID", "not-a-snowflake") };
@@ -1919,7 +1919,7 @@ mod tests {
 
     #[test]
     fn pool_size_and_bot_env_override_config_file_defaults() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &[
             "JMODGUARD_DB_POOL_SIZE",
             "JMODGUARD_DEFAULT_PREFIX",
@@ -1952,7 +1952,7 @@ mod tests {
 
     #[test]
     fn empty_bot_status_env_does_not_clear_default() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &["JMODGUARD_BOT_STATUS"];
         let _saved = SavedEnv::capture(NAMES);
         unsafe { std::env::set_var("JMODGUARD_BOT_STATUS", "  ") };
@@ -1963,7 +1963,7 @@ mod tests {
 
     #[test]
     fn pool_size_env_rejects_below_minimum() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &["JMODGUARD_DB_POOL_SIZE"];
         let _saved = SavedEnv::capture(NAMES);
         unsafe { std::env::set_var("JMODGUARD_DB_POOL_SIZE", "1") };
@@ -1977,7 +1977,7 @@ mod tests {
 
     #[test]
     fn retention_days_keeps_legacy_terminal_default_and_accepts_file_bounds() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_RETENTION_DAYS"]);
         unsafe { std::env::set_var("JMODGUARD_RETENTION_DAYS", "  ") };
         let omitted = Config::parse_file("[bot]", false).unwrap();
@@ -1997,7 +1997,7 @@ mod tests {
 
     #[test]
     fn retention_days_env_rejects_above_maximum() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &["JMODGUARD_RETENTION_DAYS"];
         let _saved = SavedEnv::capture(NAMES);
         unsafe { std::env::set_var("JMODGUARD_RETENTION_DAYS", "100001") };
@@ -2015,7 +2015,7 @@ mod tests {
 
     #[test]
     fn retention_days_file_value_rejects_above_maximum() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         const NAMES: &[&str] = &["JMODGUARD_RETENTION_DAYS"];
         let _saved = SavedEnv::capture(NAMES);
         unsafe { std::env::remove_var("JMODGUARD_RETENTION_DAYS") };
@@ -2030,7 +2030,7 @@ mod tests {
 
     #[test]
     fn message_capture_defaults_on_and_has_explicit_disable() {
-        let _env_lock = ENV_LOCK.lock().unwrap();
+        let _env_lock = ENV_LOCK.lock();
         let _saved = SavedEnv::capture(&["JMODGUARD_MESSAGE_CAPTURE_ENABLED"]);
         unsafe { std::env::remove_var("JMODGUARD_MESSAGE_CAPTURE_ENABLED") };
         assert!(Config::default().bot.message_capture_enabled);

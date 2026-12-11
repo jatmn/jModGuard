@@ -7,11 +7,12 @@
 //! reported or used as estimates; the host's `MemTotal` only identifies a v1
 //! limit that caps nothing. Nothing here writes a database or calls a provider.
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_CGROUP_FILE_BYTES: usize = 64 * 1024;
@@ -275,24 +276,17 @@ fn host_memory_total(proc: &Path) -> Option<u64> {
 /// Copies an in-memory snapshot. Does not open cgroup files and does not wait
 /// for the sampler. CPU is `None` until a percentage exists.
 pub fn latest_container_sample() -> ContainerSample {
-    let guard = LATEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = LATEST.lock();
     guard.sample
 }
 
 /// When the sampler last published, `None` before its first pass.
 pub fn latest_container_sample_at() -> Option<SystemTime> {
-    LATEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .at
+    LATEST.lock().at
 }
 
 pub(crate) fn latest_status_sample() -> (ContainerSample, Option<SystemTime>, CgroupScopes) {
-    let latest = LATEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let latest = LATEST.lock();
     (latest.sample, latest.at, latest.scopes.clone())
 }
 
@@ -394,9 +388,7 @@ fn fold_sample(
 }
 
 fn publish(sample: ContainerSample, scopes: CgroupScopes) {
-    let mut guard = LATEST
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = LATEST.lock();
     *guard = LatestSample {
         sample,
         at: Some(SystemTime::now()),
@@ -2686,15 +2678,11 @@ mod tests {
         } else {
             tracing::Level::WARN
         };
-        assert_eq!(
-            *capture.0.lock().unwrap(),
-            vec![expected],
-            "log once per process"
-        );
+        assert_eq!(*capture.0.lock(), vec![expected], "log once per process");
     }
 
     #[derive(Clone, Default)]
-    struct LogLevels(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+    struct LogLevels(std::sync::Arc<parking_lot::Mutex<Vec<tracing::Level>>>);
 
     impl tracing::Subscriber for LogLevels {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -2707,7 +2695,7 @@ mod tests {
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
             if event.metadata().target() == "jmodguard_runtime::cgroup" {
-                self.0.lock().unwrap().push(*event.metadata().level());
+                self.0.lock().push(*event.metadata().level());
             }
         }
         fn enter(&self, _: &tracing::span::Id) {}

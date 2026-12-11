@@ -159,7 +159,7 @@ impl ProviderModel {
         match &self.clock {
             ProviderClock::Wall(started) => started.elapsed(),
             ProviderClock::Manual(clock) => clock.elapsed(),
-            ProviderClock::Modeled(elapsed) => *elapsed.lock().unwrap(),
+            ProviderClock::Modeled(elapsed) => *elapsed.lock(),
         }
     }
 
@@ -167,7 +167,7 @@ impl ProviderModel {
         match &self.clock {
             ProviderClock::Wall(_) => tokio::time::sleep(self.delay).await,
             ProviderClock::Manual(clock) => clock.advance(self.delay),
-            ProviderClock::Modeled(elapsed) => *elapsed.lock().unwrap() += self.delay,
+            ProviderClock::Modeled(elapsed) => *elapsed.lock() += self.delay,
         }
     }
 }
@@ -179,7 +179,7 @@ async fn provider_response(
     model: &ProviderModel,
 ) -> Response<Body> {
     let baton = {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock();
         state.requests += 1;
         match input["baton"].as_str() {
             Some(baton) => baton.to_owned(),
@@ -195,7 +195,7 @@ async fn provider_response(
         vec![input.clone()]
     };
     let first_sql = requests.first().map(statement_sql).unwrap_or_default();
-    if let Some(delays) = &mut state.lock().unwrap().client_delays {
+    if let Some(delays) = &mut state.lock().client_delays {
         let first = &requests[0];
         let sql = first["sql"]
             .as_str()
@@ -209,24 +209,24 @@ async fn provider_response(
             let (_, delay) = delays.requests.remove(index);
             delays.clock.advance(delay);
             if let ProviderClock::Modeled(elapsed) = &model.clock {
-                *elapsed.lock().unwrap() += delay;
+                *elapsed.lock() += delay;
             }
         }
     }
     if first_sql.starts_with("INSERT INTO MUTATION_RECEIPTS") {
-        let before_receipt = state.lock().unwrap().before_next_receipt.take();
+        let before_receipt = state.lock().before_next_receipt.take();
         if let Some(write) = before_receipt {
             tokio::task::spawn_blocking(write).await.unwrap();
         }
     }
-    let owns_transaction = model.transactions.lock().unwrap().contains_key(&baton);
+    let owns_transaction = model.transactions.lock().contains_key(&baton);
     if owns_transaction
         && path == "/v3/cursor"
         && first_sql.trim_end_matches(';') == "SELECT 1"
         && model.stall_select_cursor.swap(false, Ordering::SeqCst)
     {
         {
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock();
             guard.statement_hung = true;
             guard.progress.notify_waiters();
         }
@@ -238,9 +238,9 @@ async fn provider_response(
     for request in &requests {
         let sql = statement_sql(request);
         if request["type"] == "close" {
-            let owned = model.transactions.lock().unwrap().remove(&baton);
+            let owned = model.transactions.lock().remove(&baton);
             if owned.is_some() {
-                let mut state = state.lock().unwrap();
+                let mut state = state.lock();
                 let (runtime, conn) = state.backing.as_ref().unwrap();
                 runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
                 state.in_transaction = false;
@@ -256,7 +256,7 @@ async fn provider_response(
             continue;
         }
         if sql.is_empty() {
-            let owns = model.transactions.lock().unwrap().contains_key(&baton);
+            let owns = model.transactions.lock().contains_key(&baton);
             responses.push(
                 json!({"type":"ok","response":{"type":"get_autocommit","is_autocommit":!owns}}),
             );
@@ -265,21 +265,20 @@ async fn provider_response(
         let expired = model
             .transactions
             .lock()
-            .unwrap()
             .get(&baton)
             .is_some_and(|(_, start)| model.now() - *start > model.limit);
         if expired {
-            let owned = model.transactions.lock().unwrap().remove(&baton);
-            let mut state = state.lock().unwrap();
+            let owned = model.transactions.lock().remove(&baton);
+            let mut state = state.lock();
             let (runtime, conn) = state.backing.as_ref().unwrap();
             runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
             state.in_transaction = false;
             state.write_locked = false;
-            model.timed_out.lock().unwrap().insert(baton.clone());
+            model.timed_out.lock().insert(baton.clone());
             model.timeouts.fetch_add(1, Ordering::SeqCst);
             drop(owned);
         }
-        if model.timed_out.lock().unwrap().contains(&baton) {
+        if model.timed_out.lock().contains(&baton) {
             let error = json!({"message":"Transaction timed out","code":"TRANSACTION_TIMEOUT"});
             if path == "/v3/cursor" {
                 return body(
@@ -294,7 +293,7 @@ async fn provider_response(
             responses.push(json!({"type":"ok","response":{"type":"batch","result":{"step_results":[null],"step_errors":[error]}}}));
             continue;
         }
-        let owns = model.transactions.lock().unwrap().contains_key(&baton);
+        let owns = model.transactions.lock().contains_key(&baton);
         // Autocommit statements hold the writer for just their execution. BEGIN
         // retains it on that stream; a competing writer waits for the permit.
         let permit = if owns {
@@ -307,7 +306,7 @@ async fn provider_response(
                 () = std::future::ready(()), if sql.starts_with("UPDATE META") && sql.contains("'ACTIVE_BOT_LEASE'") => {
                     // Report a CAS only after its actual writer acquisition polled pending.
                     {
-                        let mut guard = state.lock().unwrap();
+                        let mut guard = state.lock();
                         guard.blocked_lease_requests += 1;
                         guard.progress.notify_waiters();
                     }
@@ -317,7 +316,7 @@ async fn provider_response(
             Some(permit.unwrap())
         };
         let (results, errors) = {
-            let mut state = state.lock().unwrap();
+            let mut state = state.lock();
             state.in_transaction = owns;
             state.write_locked = owns;
             let single = vec![request.clone()];
@@ -358,24 +357,19 @@ async fn provider_response(
             (results, errors)
         };
         if sql.starts_with("BEGIN") && !results[0].is_null() {
-            state.lock().unwrap().begin_sql.push(sql.clone());
+            state.lock().begin_sql.push(sql.clone());
             model
                 .transactions
                 .lock()
-                .unwrap()
                 .insert(baton.clone(), (permit.unwrap(), model.now()));
         } else if (sql.starts_with("COMMIT") || sql.starts_with("ROLLBACK"))
             && !results[0].is_null()
         {
-            let owned = model.transactions.lock().unwrap().remove(&baton);
+            let owned = model.transactions.lock().remove(&baton);
             if sql.starts_with("COMMIT") {
                 let (_, start) = owned.as_ref().expect("COMMIT must own a transaction");
-                model
-                    .committed_durations
-                    .lock()
-                    .unwrap()
-                    .push(model.now() - *start);
-                if std::mem::take(&mut state.lock().unwrap().drop_next_commit_response) {
+                model.committed_durations.lock().push(model.now() - *start);
+                if std::mem::take(&mut state.lock().drop_next_commit_response) {
                     let (sender, response) = Body::channel();
                     sender.abort();
                     return body(StatusCode::OK, response);
@@ -435,7 +429,7 @@ impl HranaFixture {
                     let state = Arc::clone(&state);
                     async move {
                         let reset = {
-                            let mut guard = state.lock().unwrap();
+                            let mut guard = state.lock();
                             std::mem::take(&mut guard.reset_next_request)
                         };
                         if reset {
@@ -508,7 +502,7 @@ impl HranaFixture {
             .connect()
             .unwrap();
         {
-            let mut state = fixture.state.lock().unwrap();
+            let mut state = fixture.state.lock();
             state.backing = Some((runtime, backing));
             state.provider = provider;
         }
@@ -517,11 +511,11 @@ impl HranaFixture {
     }
 
     pub(in crate::db) fn assert_committed_within_lifetime(&self, expected: usize) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         let model = state.provider.as_ref().unwrap();
         assert_eq!(model.timeouts.load(Ordering::SeqCst), 0);
-        assert!(model.transactions.lock().unwrap().is_empty());
-        let durations = model.committed_durations.lock().unwrap();
+        assert!(model.transactions.lock().is_empty());
+        let durations = model.committed_durations.lock();
         assert_eq!(durations.len(), expected);
         for duration in durations.iter() {
             assert!(
@@ -542,7 +536,7 @@ impl HranaFixture {
         requests: Vec<(&'static str, Duration)>,
     ) -> Arc<crate::db_compat::ManualClock> {
         let clock = install_clock(db);
-        self.state.lock().unwrap().client_delays = Some(ClientDelays {
+        self.state.lock().client_delays = Some(ClientDelays {
             clock: Arc::clone(&clock),
             requests,
         });
@@ -550,17 +544,17 @@ impl HranaFixture {
     }
 
     pub(in crate::db) fn assert_client_delays_used(&self) {
-        let guard = self.state.lock().unwrap();
+        let guard = self.state.lock();
         let pending = &guard.client_delays.as_ref().unwrap().requests;
         assert!(pending.is_empty(), "unused client delays: {pending:?}");
     }
 
     pub(in crate::db) fn before_next_receipt(&self, write: impl FnOnce() + Send + 'static) {
-        self.state.lock().unwrap().before_next_receipt = Some(Box::new(write));
+        self.state.lock().before_next_receipt = Some(Box::new(write));
     }
 
     pub(in crate::db) fn drop_next_commit_response(&self) {
-        self.state.lock().unwrap().drop_next_commit_response = true;
+        self.state.lock().drop_next_commit_response = true;
     }
 
     pub(in crate::db) fn db_with_operation_timeout(&self, timeout: Duration) -> Db {
@@ -632,7 +626,7 @@ impl HranaFixture {
     }
 
     fn expire_latest(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let baton = state
             .latest_baton
             .clone()
@@ -641,27 +635,27 @@ impl HranaFixture {
     }
 
     fn expire_next_cursor(&self) {
-        self.state.lock().unwrap().expire_next_cursor = true;
+        self.state.lock().expire_next_cursor = true;
     }
 
     fn expired_requests(&self) -> usize {
-        self.state.lock().unwrap().expired_requests
+        self.state.lock().expired_requests
     }
 
     fn fail_next_commit(&self) {
-        self.state.lock().unwrap().fail_next_commit = true;
+        self.state.lock().fail_next_commit = true;
     }
 
     fn commit_timeouts(&self) -> usize {
-        self.state.lock().unwrap().commit_timeouts
+        self.state.lock().commit_timeouts
     }
 
     fn rollback_requests(&self) -> usize {
-        self.state.lock().unwrap().rollback_requests
+        self.state.lock().rollback_requests
     }
 
     fn begin_sql(&self) -> Vec<String> {
-        self.state.lock().unwrap().begin_sql.clone()
+        self.state.lock().begin_sql.clone()
     }
 
     pub(in crate::db) fn immediate_begins(&self) -> usize {
@@ -673,16 +667,16 @@ impl HranaFixture {
 
     /// The next request whose SQL probes `sqlite_master` for `meta` returns 429.
     pub(in crate::db) fn fail_next_meta_probe(&self) {
-        self.state.lock().unwrap().fail_next_meta_probe = true;
+        self.state.lock().fail_next_meta_probe = true;
     }
 
     fn timeout_next_cursor(&self) {
-        self.state.lock().unwrap().next_cursor_error =
+        self.state.lock().next_cursor_error =
             Some(("TRANSACTION_TIMEOUT", "Transaction timed out"));
     }
 
     pub(in crate::db) fn timeout_next_matching_cursor(&self, sql: &'static str) {
-        self.state.lock().unwrap().timeout_cursor_sql = Some(sql);
+        self.state.lock().timeout_cursor_sql = Some(sql);
     }
 
     /// SQL sent since the previous call, without transaction edges.
@@ -729,48 +723,48 @@ impl HranaFixture {
     }
 
     pub(in crate::db) fn take_statements(&self) -> Vec<String> {
-        std::mem::take(&mut self.state.lock().unwrap().statements)
+        std::mem::take(&mut self.state.lock().statements)
     }
 
     pub(in crate::db) fn read_begins(&self) -> usize {
-        self.state.lock().unwrap().read_begins
+        self.state.lock().read_begins
     }
 
     fn hang_next_commit(&self) {
-        self.state.lock().unwrap().hang_next_commit = true;
+        self.state.lock().hang_next_commit = true;
     }
 
     fn hang_next_statement(&self) {
-        self.state.lock().unwrap().hang_next_statement = true;
+        self.state.lock().hang_next_statement = true;
     }
 
     fn hang_next_begin(&self) {
-        self.state.lock().unwrap().hang_next_begin = true;
+        self.state.lock().hang_next_begin = true;
     }
 
     fn release_begin(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.begin_released = true;
         state.begin_release.notify_waiters();
     }
 
     fn hang_rollback(&self) {
-        self.state.lock().unwrap().hang_rollback = true;
+        self.state.lock().hang_rollback = true;
     }
 
     fn write_locked(&self) -> bool {
-        self.state.lock().unwrap().write_locked
+        self.state.lock().write_locked
     }
 
     fn closes(&self) -> usize {
-        self.state.lock().unwrap().closes
+        self.state.lock().closes
     }
 
     async fn wait_until(&self, flag: impl Fn(&HranaState) -> bool) {
         loop {
-            let progress = Arc::clone(&self.state.lock().unwrap().progress);
+            let progress = Arc::clone(&self.state.lock().progress);
             let notified = progress.notified();
-            if flag(&self.state.lock().unwrap()) {
+            if flag(&self.state.lock()) {
                 return;
             }
             notified.await;
@@ -800,7 +794,7 @@ fn is_transaction_edge(sql: &str) -> bool {
 /// Park this HTTP request forever after publishing the flag the test waits on.
 /// The mutex is released before the park so a later ROLLBACK can still arrive.
 fn park_request(path: &str, input: &Json, state: &Arc<Mutex<HranaState>>) -> bool {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock();
     match path {
         "/v3/pipeline" => {
             let Some(requests) = input["requests"].as_array() else {
@@ -848,7 +842,7 @@ fn park_request(path: &str, input: &Json, state: &Arc<Mutex<HranaState>>) -> boo
 
 async fn hold_immediate_begin(path: &str, input: &Json, state: &Arc<Mutex<HranaState>>) -> bool {
     let release = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = state.lock();
         if path != "/v3/pipeline" || !guard.hang_next_begin {
             return false;
         }
@@ -872,7 +866,7 @@ async fn hold_immediate_begin(path: &str, input: &Json, state: &Arc<Mutex<HranaS
     };
     loop {
         let notified = release.notified();
-        if state.lock().unwrap().begin_released {
+        if state.lock().begin_released {
             return true;
         }
         notified.await;
@@ -880,7 +874,7 @@ async fn hold_immediate_begin(path: &str, input: &Json, state: &Arc<Mutex<HranaS
 }
 
 fn meta_probe_is_rate_limited(state: &Mutex<HranaState>, input: &Json) -> bool {
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock();
     if !guard.fail_next_meta_probe {
         return false;
     }
@@ -921,7 +915,7 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
         })
     {
         let (stall, status) = {
-            let mut state = state.lock().unwrap();
+            let mut state = state.lock();
             state.read_begins += 1;
             (
                 state.stall_reads.contains(&route),
@@ -936,22 +930,22 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
         }
     }
     let held_begin = hold_immediate_begin(&path, &input, &state).await;
-    let provider = state.lock().unwrap().provider.clone();
+    let provider = state.lock().provider.clone();
     if let Some(provider) = provider {
         return provider_response(&path, &input, &state, &provider).await;
     }
     if held_begin {
         // The lock was taken when the request arrived. This response is that
         // same BEGIN, so it must not be reported as a second writer.
-        state.lock().unwrap().skip_immediate_lock = true;
+        state.lock().skip_immediate_lock = true;
     } else if park_request(&path, &input, &state) {
         std::future::pending::<()>().await;
     }
-    if let Some(message) = state.lock().unwrap().fail_next_request.take() {
+    if let Some(message) = state.lock().fail_next_request.take() {
         return body(StatusCode::BAD_REQUEST, message.to_owned());
     }
     let supplied_baton = input["baton"].as_str();
-    let mut state = state.lock().unwrap();
+    let mut state = state.lock();
     state.requests += 1;
     if supplied_baton.is_some_and(|baton| state.expired.contains(baton)) {
         state.expired_requests += 1;
@@ -1237,13 +1231,13 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let remote = fixture.db();
     copy_enrolled_guild_config(&remote, source, destination, vec!["rules".into()])
         .await
         .unwrap();
     {
-        let state = fixture.state.lock().unwrap();
+        let state = fixture.state.lock();
         let inserts = state
             .statements
             .iter()
@@ -1368,7 +1362,7 @@ async fn bot_config_proof_miss_keeps_the_full_snapshot_request_budget() {
     )
     .await;
 
-    let requests = || fixture.state.lock().unwrap().requests;
+    let requests = || fixture.state.lock().requests;
     let before_cold = requests();
     let cold = read_bot_config(&remote, 10, false, None).await.unwrap();
     assert_eq!(cold.parts.unwrap().badwords, ["original"]);
@@ -1452,8 +1446,8 @@ async fn advised_bot_action_claim_request_budget() {
         }
         .unwrap();
 
-        let requests = fixture.state.lock().unwrap().requests;
-        let time = *elapsed.lock().unwrap();
+        let requests = fixture.state.lock().requests;
+        let time = *elapsed.lock();
         let statements = fixture.take_data_statements();
         // Pruning runs every 256 receipts across the process. Report the
         // claim path's cost separately from that optional maintenance request.
@@ -1521,7 +1515,7 @@ async fn advised_bot_action_claim_revalidates_after_busy_promotion() {
         .await;
         let writer_path = path.clone();
         let first_id = first.id.clone();
-        fixture.state.lock().unwrap().before_next_receipt = Some(Box::new(move || {
+        fixture.state.lock().before_next_receipt = Some(Box::new(move || {
             // An independent SQLite writer commits after the primary due
             // read but before the same transaction attempts its first write.
             let writer = Connection::open(&writer_path).unwrap();
@@ -1614,7 +1608,7 @@ fn hold_advised_fallback_permits(
     let permits = Arc::clone(&remote.permits);
     let clock = Arc::clone(clock);
     let (send, receive) = tokio::sync::oneshot::channel();
-    *remote.after_advised_busy.lock().unwrap() = Some(Box::new(move || {
+    *remote.after_advised_busy.lock() = Some(Box::new(move || {
         let held = permits.try_acquire_many_owned(2).unwrap();
         clock.advance(spent);
         send.send(held).unwrap();
@@ -1737,7 +1731,7 @@ async fn advised_claim_busy_fallback_permit_wait_uses_remaining_budget() {
 async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
     let path = super::tmp_db_path("remote_action_claim_expired_probe");
     let (local, fixture, remote, action) = advised_claim_fallback_fixture(&path).await;
-    fixture.state.lock().unwrap().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
     let failure = remote
         .with_ungated_conn(|conn| conn.transaction_primary_snapshot()?.finish_read())
         .await
@@ -1756,7 +1750,7 @@ async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
     let held = hold_advised_fallback_permits(&remote, &clock, write_limit - remaining);
     let pool = Arc::clone(&remote.connections);
     {
-        let mut after_busy = remote.after_advised_busy.lock().unwrap();
+        let mut after_busy = remote.after_advised_busy.lock();
         let hold_permits = after_busy.take().unwrap();
         *after_busy = Some(Box::new(move || {
             let gate = &pool.outage;
@@ -1811,7 +1805,7 @@ async fn advised_claim_busy_fallback_expiry_releases_primary_probe() {
 
     // The next caller must reach the primary immediately. A failure there
     // starts a fresh cooldown because that caller actually sent a probe.
-    fixture.state.lock().unwrap().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    fixture.state.lock().fail_next_status = Some(StatusCode::SERVICE_UNAVAILABLE);
     let error = read_primary_fixture(&remote).await.unwrap_err();
     assert!(format!("{error:#}").contains("status=503"), "{error:#}");
     assert!(is_primary_outage(&error), "{error:#}");
@@ -1847,7 +1841,7 @@ async fn check_busy_fallback_deadline(spent: Duration) {
     let clock = install_clock(&remote);
     let write_limit = remote.connections.runtime.operation_limit().unwrap();
     let due_clock = Arc::clone(&clock);
-    *remote.after_advised_due_read.lock().unwrap() = Some(Box::new(move || {
+    *remote.after_advised_due_read.lock() = Some(Box::new(move || {
         due_clock.advance(spent);
     }));
     fixture.hang_next_begin();
@@ -2125,7 +2119,7 @@ async fn advised_claim_after_due_read(promotion_time: Duration, succeeds: bool) 
     let attempts = if succeeds { 1 } else { 2 };
     for _ in 0..attempts {
         let clock = Arc::clone(&clock);
-        *remote.after_advised_due_read.lock().unwrap() = Some(Box::new(move || {
+        *remote.after_advised_due_read.lock() = Some(Box::new(move || {
             // Advance only once the real due read has succeeded.
             clock.advance(promotion_time);
         }));
@@ -2230,7 +2224,7 @@ async fn idle_remote_cursor_baton_is_reset_before_async_pool_reuse() {
     assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
     assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
     assert_eq!(fixture.expired_requests(), 0);
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 2);
+    assert_eq!(db.connections.idle.lock().len(), 2);
     assert_eq!(db.permits.available_permits(), 2);
 }
 
@@ -2243,7 +2237,7 @@ async fn idle_remote_cursor_baton_is_reset_before_sync_pool_reuse() {
     assert_eq!(sync_read(db.clone()).await.unwrap(), 1);
     assert_eq!(sync_read(db.clone()).await.unwrap(), 1);
     assert_eq!(fixture.expired_requests(), 0);
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 2);
+    assert_eq!(db.connections.idle.lock().len(), 2);
     assert_eq!(db.permits.available_permits(), 2);
 }
 
@@ -2264,7 +2258,7 @@ async fn remote_stream_error_discards_lease_without_replaying_closure() {
     assert_eq!(error.to_string(), "remote database query failed");
     assert!(format!("{error:#}").contains("STREAM_EXPIRED"));
     assert_eq!(executions.load(Ordering::SeqCst), 1);
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 1);
+    assert_eq!(db.connections.idle.lock().len(), 1);
     assert_eq!(db.permits.available_permits(), 2);
 
     let second_count = Arc::clone(&executions);
@@ -2277,7 +2271,7 @@ async fn remote_stream_error_discards_lease_without_replaying_closure() {
         .unwrap();
     assert_eq!(value, 1);
     assert_eq!(executions.load(Ordering::SeqCst), 2);
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 1);
+    assert_eq!(db.connections.idle.lock().len(), 1);
     assert_eq!(db.permits.available_permits(), 2);
 }
 
@@ -2322,7 +2316,7 @@ async fn remote_commit_error_is_reconciled_against_durable_rows() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let remote = fixture.db();
 
     fixture.fail_next_commit();
@@ -2338,12 +2332,12 @@ async fn remote_commit_error_is_reconciled_against_durable_rows() {
     drop(remote);
     let remote = fixture.db();
     fixture.fail_next_commit();
-    fixture.state.lock().unwrap().drop_next_commit_response = true;
+    fixture.state.lock().drop_next_commit_response = true;
     let error = add_enrolled_badwords(&remote, scope.clone(), "sample", None)
         .await
         .expect_err("a lost response after a rolled-back COMMIT must fail");
     assert_eq!(fixture.commit_timeouts(), 2);
-    assert!(!fixture.state.lock().unwrap().drop_next_commit_response);
+    assert!(!fixture.state.lock().drop_next_commit_response);
     assert!(
         matches!(
             error.downcast_ref::<libsql::Error>(),
@@ -2355,11 +2349,11 @@ async fn remote_commit_error_is_reconciled_against_durable_rows() {
     assert!(!is_database_commit_indeterminate(&error), "{error:#}");
     assert!(list_badwords(&local, 10).await.unwrap().is_empty());
 
-    fixture.state.lock().unwrap().drop_next_commit_response = true;
+    fixture.state.lock().drop_next_commit_response = true;
     let saved = add_enrolled_badwords(&remote, scope, "sample", None)
         .await
         .expect("a lost response after an applied COMMIT must reconcile as success");
-    assert!(!fixture.state.lock().unwrap().drop_next_commit_response);
+    assert!(!fixture.state.lock().drop_next_commit_response);
     let stored = list_badwords(&local, 10).await.unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(saved.len(), 1);
@@ -2405,7 +2399,7 @@ async fn primary_snapshot_skips_rollback_when_the_cursor_stream_is_closed() {
             .any(|sql| sql.contains("DEFERRED") && !sql.contains("IMMEDIATE")),
         "primary snapshot must be deferred: {begins:?}"
     );
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 1);
+    assert_eq!(db.connections.idle.lock().len(), 1);
     assert_eq!(db.permits.available_permits(), 2);
 }
 
@@ -2415,7 +2409,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
     struct Log(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Log {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            self.0.lock().extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -2440,7 +2434,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let db = fixture.db_with_operation_timeout(Duration::from_secs(7));
     let other = db.clone();
     let launcher = UpdateControl::from_application(&db);
@@ -2457,7 +2451,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         .finish();
     let capture = tracing::subscriber::set_default(subscriber);
 
-    fixture.state.lock().unwrap().stall_reads = &[ReadRoute::Primary];
+    fixture.state.lock().stall_reads = &[ReadRoute::Primary];
     let started = tokio::time::Instant::now().into_std();
     let (snapshot, versions) =
         tokio::join!(get_primary_versions(&db), get_primary_versions(&other));
@@ -2468,7 +2462,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
             "{error:#}"
         );
     }
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 2);
+    assert_eq!(fixture.state.lock().read_begins, 2);
 
     for _ in 0..3 {
         let (snapshot, versions) =
@@ -2481,13 +2475,13 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         }
     }
     assert_eq!(
-        fixture.state.lock().unwrap().read_begins,
+        fixture.state.lock().read_begins,
         2,
         "deferred callers must not send database requests"
     );
 
     let deadline = started + Duration::from_secs(12);
-    fixture.state.lock().unwrap().fail_next_cas = true;
+    fixture.state.lock().fail_next_cas = true;
     assert!(
         renew_active_bot(
             &db,
@@ -2518,15 +2512,15 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         "a missing fence must still be reacquired while ordinary work backs off"
     );
     assert!(launcher.launcher_fence_deadline().unwrap() > launcher_deadline);
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 2);
+    assert_eq!(fixture.state.lock().read_begins, 2);
 
-    fixture.state.lock().unwrap().stall_reads = &[];
+    fixture.state.lock().stall_reads = &[];
     tokio::time::advance(Duration::from_secs(5)).await;
     let (probe_owner, contender) =
         tokio::join!(db.with_conn(|_| Ok(())), other.with_conn(|_| Ok(())));
     assert_ne!(probe_owner.is_ok(), contender.is_ok());
     assert_eq!(
-        fixture.state.lock().unwrap().read_begins,
+        fixture.state.lock().read_begins,
         3,
         "one caller may probe the primary after the cooldown"
     );
@@ -2537,7 +2531,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
     );
 
     drop(capture);
-    let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let log = String::from_utf8(bytes.lock().clone()).unwrap();
     assert_eq!(log.matches("WARN ").count(), 1, "{log}");
     assert_eq!(log.matches("primary recovered").count(), 1, "{log}");
     for field in ["count=", "first_failure=", "last_failure=", "operations="] {
@@ -2565,10 +2559,10 @@ async fn version_poll_confirms_primary_health_after_ambiguous_read_failure() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let db = fixture.db_with_operation_timeout(Duration::from_secs(7));
 
-    fixture.state.lock().unwrap().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
+    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
     let error = get_version_state(&db).await.unwrap_err();
     assert!(
         error.to_string().contains("begin consistent read"),
@@ -2576,44 +2570,44 @@ async fn version_poll_confirms_primary_health_after_ambiguous_read_failure() {
     );
     assert!(!is_primary_outage(&error), "{error:#}");
     assert_eq!(
-        fixture.state.lock().unwrap().read_begins,
+        fixture.state.lock().read_begins,
         1,
         "an on-demand check must return after its first failed read"
     );
 
-    fixture.state.lock().unwrap().stall_reads = &[ReadRoute::ReplicaRoutable];
+    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable];
     assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 3);
+    assert_eq!(fixture.state.lock().read_begins, 3);
     assert_eq!(get_primary_versions(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 4);
+    assert_eq!(fixture.state.lock().read_begins, 4);
 
     // The same fallback applies when a READONLY statement fails after BEGIN.
-    fixture.state.lock().unwrap().stall_reads = &[];
+    fixture.state.lock().stall_reads = &[];
     fixture.timeout_next_cursor();
     assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 6);
+    assert_eq!(fixture.state.lock().read_begins, 6);
 
     // Only the version poll sees this shared-endpoint outage. Its fallback
     // reaches the stalled primary and opens the gate for the next poll.
-    fixture.state.lock().unwrap().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
+    fixture.state.lock().stall_reads = &[ReadRoute::ReplicaRoutable, ReadRoute::Primary];
     let error = poll_version_state(&db).await.unwrap_err();
     assert!(is_primary_outage(&error), "{error:#}");
     assert!(
         error.to_string().contains("begin primary snapshot"),
         "{error:#}"
     );
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 8);
+    assert_eq!(fixture.state.lock().read_begins, 8);
     let error = poll_version_state(&db).await.unwrap_err();
     assert!(
         error.to_string().contains("primary is backing off"),
         "{error:#}"
     );
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 8);
+    assert_eq!(fixture.state.lock().read_begins, 8);
 
-    fixture.state.lock().unwrap().stall_reads = &[];
+    fixture.state.lock().stall_reads = &[];
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(poll_version_state(&db).await.unwrap(), expected);
-    assert_eq!(fixture.state.lock().unwrap().read_begins, 10);
+    assert_eq!(fixture.state.lock().read_begins, 10);
 
     drop(db);
     drop(fixture);
@@ -2656,7 +2650,7 @@ fn version(config: u64, slash: u64, config_revision: &str, slash_revision: &str)
 async fn observe_versions(fixture: &HranaFixture, db: &Db) -> Vec<(VersionState, Vec<String>)> {
     let mut observed = Vec::new();
     for route in 0..3 {
-        fixture.state.lock().unwrap().statements.clear();
+        fixture.state.lock().statements.clear();
         let state = match route {
             0 => get_version_state(db).await,
             1 => poll_version_state(db).await,
@@ -2666,7 +2660,6 @@ async fn observe_versions(fixture: &HranaFixture, db: &Db) -> Vec<(VersionState,
         let data = fixture
             .state
             .lock()
-            .unwrap()
             .statements
             .iter()
             .filter(|sql| !is_transaction_edge(&sql.trim().to_ascii_uppercase()))
@@ -2694,7 +2687,7 @@ async fn version_observation_reads_counters_and_revisions_in_one_statement() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let db = fixture.db();
 
     let cases = [
@@ -2778,14 +2771,14 @@ async fn observe_guild_stats(
     let mut observed = Vec::new();
     for scope in scopes {
         for enrolled in [false, true] {
-            fixture.state.lock().unwrap().statements.clear();
+            fixture.state.lock().statements.clear();
             let stats = if enrolled {
                 enrolled_guild_stats(db, scope.clone()).await
             } else {
                 guild_stats(db, scope.guild_id).await
             }
             .unwrap();
-            let statements = std::mem::take(&mut fixture.state.lock().unwrap().statements);
+            let statements = std::mem::take(&mut fixture.state.lock().statements);
             observed.push(ObservedGuildStats {
                 counts: (stats.events, stats.warns, stats.bans),
                 statements,
@@ -2919,7 +2912,7 @@ async fn primary_gate_counts_gateway_errors_and_closed_http_connections() {
         let db = fixture.db();
         for reported in [false, true] {
             {
-                let mut state = fixture.state.lock().unwrap();
+                let mut state = fixture.state.lock();
                 state.fail_next_status = status;
                 state.reset_next_request = status.is_none();
             }
@@ -2957,14 +2950,13 @@ async fn isolated_primary_errors_remain_visible_until_the_gate_reports_an_outage
     }
 
     for _ in 0..2 {
-        fixture.state.lock().unwrap().fail_next_status = Some(StatusCode::FORBIDDEN);
+        fixture.state.lock().fail_next_status = Some(StatusCode::FORBIDDEN);
         let error = get_primary_versions(&db).await.unwrap_err();
         assert!(format!("{error:#}").contains("status=403"), "{error:#}");
         assert!(!is_primary_outage(&error), "{error:#}");
     }
     for _ in 0..2 {
-        fixture.state.lock().unwrap().next_cursor_error =
-            Some(("SQLITE_ERROR", "no such table: example"));
+        fixture.state.lock().next_cursor_error = Some(("SQLITE_ERROR", "no such table: example"));
         let error = read_primary_fixture(&db).await.unwrap_err();
         assert!(format!("{error:#}").contains("no such table"), "{error:#}");
         assert!(!is_primary_outage(&error), "{error:#}");
@@ -3244,7 +3236,7 @@ async fn lease_renewal_survives_provider_bulk_writer() {
         ProviderClock::Manual(clock.clone()),
     );
     {
-        let mut state = fixture.state.lock().unwrap();
+        let mut state = fixture.state.lock();
         state.backing = Some((runtime, backing));
         state.provider = Some(model.clone());
     }
@@ -3300,7 +3292,7 @@ async fn lease_renewal_survives_provider_bulk_writer() {
         .unwrap()
         .expect("bulk writer must finish six transactions");
     assert_eq!(model.timeouts.load(Ordering::SeqCst), 0);
-    let state = fixture.state.lock().unwrap();
+    let state = fixture.state.lock();
     let renewal_statements = state
         .statements
         .iter()
@@ -3341,7 +3333,7 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
             .await
             .unwrap()
     );
-    let blocked = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let blocked = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
     let mut holders = Vec::new();
     for _ in 0..2 {
@@ -3352,9 +3344,9 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
             db.with_conn(move |_| {
                 entered.add_permits(1);
                 let (lock, ready) = &*blocked;
-                let mut released = lock.lock().unwrap();
+                let mut released = lock.lock();
                 while !*released {
-                    released = ready.wait(released).unwrap();
+                    ready.wait(&mut released);
                 }
                 Ok(())
             })
@@ -3375,7 +3367,7 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
         ),
     )
     .await;
-    *blocked.0.lock().unwrap() = true;
+    *blocked.0.lock() = true;
     blocked.1.notify_all();
     for holder in holders {
         holder.await.unwrap();
@@ -3402,7 +3394,7 @@ async fn lease_claim_admission_cases(use_remote: bool, pause_growth: bool) {
                 .unwrap()
                 .connect()
                 .unwrap();
-            fixture.state.lock().unwrap().backing = Some((runtime, backing));
+            fixture.state.lock().backing = Some((runtime, backing));
             Some(fixture)
         } else {
             None
@@ -3472,13 +3464,12 @@ async fn lease_claim_admission_cases(use_remote: bool, pause_growth: bool) {
                     .unwrap();
                 // Some free bytes remain, but not enough for the first remote
                 // receipt (or the local metadata write's conservative allowance).
-                for conn in db.connections.idle.lock().unwrap().iter_mut() {
+                for conn in db.connections.idle.lock().iter_mut() {
                     conn.set_test_capacity_limits(allocation + 1, allocation + 16 * 1024 * 1024);
                 }
                 // Armed renewal uses its own connection and must face the same headroom.
                 db.lease_connection
                     .lock()
-                    .unwrap()
                     .as_mut()
                     .expect("lease connection initialized")
                     .set_test_capacity_limits(allocation + 1, allocation + 16 * 1024 * 1024);
@@ -3628,7 +3619,7 @@ async fn lease_extend_only_cases(use_remote: bool) {
             .unwrap()
             .connect()
             .unwrap();
-        fixture.state.lock().unwrap().backing = Some((runtime, backing));
+        fixture.state.lock().backing = Some((runtime, backing));
         Some(fixture)
     } else {
         None
@@ -3784,7 +3775,7 @@ async fn lease_extend_only_cases(use_remote: bool) {
         let (held_tx, held_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocker = tokio::task::spawn_blocking(move || {
-            let _slot = blocked.lease_connection.lock().unwrap();
+            let _slot = blocked.lease_connection.lock();
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -3943,7 +3934,7 @@ async fn launcher_cas_recovers_missing_row_then_resumes_cas() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let remote = fixture.db();
     let control = UpdateControl::from_application(&remote);
     let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3973,11 +3964,11 @@ async fn launcher_cas_recovers_missing_row_then_resumes_cas() {
     assert_eq!(stored_owner, owner);
     assert!(expiry.parse::<i64>().unwrap() > crate::control::now_ms());
 
-    fixture.state.lock().unwrap().statements.clear();
+    fixture.state.lock().statements.clear();
     assert!(control.renew_launcher_fence_cas().await.unwrap());
     assert!(control.launcher_fence_deadline().unwrap() > recovered);
     {
-        let state = fixture.state.lock().unwrap();
+        let state = fixture.state.lock();
         assert_eq!(state.statements.len(), 1, "the next tick must use only CAS");
         // libSQL normalizes SQL before sending it over Hrana.
         assert!(state.statements[0].starts_with("UPDATE meta SET value"));
@@ -4088,11 +4079,11 @@ async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let remote = fixture.db();
     let clock = install_lease_clock(&remote);
     remote.arm_writer_term(instance, local.leased_generation().unwrap());
-    fixture.state.lock().unwrap().fail_next_cas = true;
+    fixture.state.lock().fail_next_cas = true;
     let error = renew_active_bot(
         &remote,
         instance,
@@ -4103,7 +4094,7 @@ async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
     .await
     .unwrap_err();
     assert!(format!("{error:#}").contains("TRANSACTION_TIMEOUT"));
-    assert!(remote.lease_connection.lock().unwrap().is_none());
+    assert!(remote.lease_connection.lock().is_none());
     assert!(
         renew_active_bot(
             &remote,
@@ -4115,7 +4106,7 @@ async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
         .await
         .unwrap()
     );
-    assert!(remote.lease_connection.lock().unwrap().is_some());
+    assert!(remote.lease_connection.lock().is_some());
     fixture.expire_latest();
     assert!(
         renew_active_bot(
@@ -4134,7 +4125,7 @@ async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
         "CAS must reset each remote stream before use"
     );
     assert_eq!(
-        fixture.state.lock().unwrap().requests,
+        fixture.state.lock().requests,
         3,
         "each CAS attempt is exactly one HTTP request"
     );
@@ -4174,7 +4165,7 @@ async fn lease_window_provider_case(writer_wait: bool) {
         Duration::from_secs(5),
     );
     {
-        let mut state = fixture.state.lock().unwrap();
+        let mut state = fixture.state.lock();
         state.backing = Some((runtime, backing));
         state.provider = Some(Arc::clone(&model));
     }
@@ -4296,7 +4287,7 @@ async fn assert_stalled_snapshot_releases_lease(
         .connect()
         .unwrap();
     {
-        let mut state = fixture.state.lock().unwrap();
+        let mut state = fixture.state.lock();
         state.backing = Some((runtime, backing));
         state.provider = Some(model.clone());
     }
@@ -4333,7 +4324,7 @@ async fn assert_stalled_snapshot_releases_lease(
             !is_database_operation_timeout(&blocked),
             "the activation loop exits on a database operation timeout: {blocked:#}"
         );
-        assert!(remote.lease_connection.lock().unwrap().is_none());
+        assert!(remote.lease_connection.lock().is_none());
         assert_eq!(
             lease_row(),
             before,
@@ -4359,14 +4350,13 @@ async fn assert_stalled_snapshot_releases_lease(
             "query used the pool deadline: {error:#}"
         );
         assert!(
-            model.transactions.lock().unwrap().is_empty(),
+            model.transactions.lock().is_empty(),
             "ROLLBACK must release the provider writer"
         );
         assert!(
             fixture
                 .state
                 .lock()
-                .unwrap()
                 .statements
                 .iter()
                 .any(|sql| sql.trim_end_matches(';').eq_ignore_ascii_case("ROLLBACK"))
@@ -4399,7 +4389,7 @@ async fn assert_stalled_snapshot_releases_lease(
             format!("{instance} {}", now + ACTIVE_BOT_LEASE_TTL_MS)
         );
         assert!(now > initial && now < initial + ACTIVE_BOT_LEASE_TTL_MS);
-        assert!(remote.lease_connection.lock().unwrap().is_some());
+        assert!(remote.lease_connection.lock().is_some());
     })
     .await
     .expect("renewal must finish inside the original TTL");
@@ -4447,10 +4437,10 @@ async fn snapshot_rollback_stops_inside_the_read_budget() {
     let clock = install_clock(&db);
     let (selected_tx, selected_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let first_connection = Arc::new(std::sync::Mutex::new(0usize));
+    let first_connection = Arc::new(Mutex::new(0usize));
     let record_connection = Arc::clone(&first_connection);
     let call = spawn_write(db.clone(), move |conn| {
-        *record_connection.lock().unwrap() = conn.pool_identity();
+        *record_connection.lock() = conn.pool_identity();
         let tx = conn.transaction_primary_snapshot()?;
         tx.query_row("SELECT 1", (), |_| Ok(()))?;
         selected_tx.send(()).unwrap();
@@ -4473,12 +4463,12 @@ async fn snapshot_rollback_stops_inside_the_read_budget() {
         .expect("a stalled final ROLLBACK must not fail the collected snapshot");
     assert!(fixture.rollback_requests() >= 1);
     assert_eq!(
-        db.connections.idle.lock().unwrap().len(),
+        db.connections.idle.lock().len(),
         1,
         "the timed-out rollback must not return its connection to the pool"
     );
-    fixture.state.lock().unwrap().hang_rollback = false;
-    let stale = *first_connection.lock().unwrap();
+    fixture.state.lock().hang_rollback = false;
+    let stale = *first_connection.lock();
     let mut fresh = 0usize;
     db.with_conn_sync(|conn| {
         fresh = conn.pool_identity();
@@ -4500,11 +4490,11 @@ async fn snapshot_rollback_after_expired_budget_uses_the_short_release() {
     let db = fixture.db_with_operation_timeout(Duration::from_secs(30));
     let clock = install_clock(&db);
     fixture.hang_rollback();
-    let first_connection = Arc::new(std::sync::Mutex::new(0usize));
+    let first_connection = Arc::new(Mutex::new(0usize));
     let record_connection = Arc::clone(&first_connection);
     let snapshot_clock = Arc::clone(&clock);
     let call = spawn_write(db.clone(), move |conn| {
-        *record_connection.lock().unwrap() = conn.pool_identity();
+        *record_connection.lock() = conn.pool_identity();
         let tx = conn.transaction_primary_snapshot()?;
         tx.query_row("SELECT 1", (), |_| Ok(()))?;
         snapshot_clock.advance(crate::db_compat::INTERACTIVE_READ_BUDGET);
@@ -4532,12 +4522,12 @@ async fn snapshot_rollback_after_expired_budget_uses_the_short_release() {
         .expect("expired-budget ROLLBACK waited on the pool deadline")
         .expect("a stalled ROLLBACK must not fail the collected snapshot");
     assert_eq!(
-        db.connections.idle.lock().unwrap().len(),
+        db.connections.idle.lock().len(),
         1,
         "the short-release timeout must not return its connection to the pool"
     );
-    fixture.state.lock().unwrap().hang_rollback = false;
-    let stale = *first_connection.lock().unwrap();
+    fixture.state.lock().hang_rollback = false;
+    let stale = *first_connection.lock();
     let mut fresh = 0usize;
     db.with_conn_sync(|conn| {
         fresh = conn.pool_identity();
@@ -4553,16 +4543,16 @@ async fn snapshot_rollback_after_expired_budget_uses_the_short_release() {
 async fn snapshot_finish_reuses_the_connection_when_rollback_succeeds() {
     let fixture = HranaFixture::start().await;
     let db = fixture.db();
-    let first_connection = Arc::new(std::sync::Mutex::new(0usize));
+    let first_connection = Arc::new(Mutex::new(0usize));
     let record_connection = Arc::clone(&first_connection);
     db.with_conn_sync(move |conn| {
-        *record_connection.lock().unwrap() = conn.pool_identity();
+        *record_connection.lock() = conn.pool_identity();
         let tx = conn.transaction_primary_snapshot()?;
         tx.query_row("SELECT 1", (), |_| Ok(()))?;
         tx.finish_read()
     })
     .expect("a fast snapshot rollback must succeed");
-    let stale = *first_connection.lock().unwrap();
+    let stale = *first_connection.lock();
     let mut fresh = 0usize;
     db.with_conn_sync(|conn| {
         fresh = conn.pool_identity();
@@ -4575,7 +4565,7 @@ async fn snapshot_finish_reuses_the_connection_when_rollback_succeeds() {
         fresh, stale,
         "a completed rollback must return the connection to the pool"
     );
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 2);
+    assert_eq!(db.connections.idle.lock().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4624,7 +4614,7 @@ async fn remote_constructor_isolates_the_lease_runtime() {
     let remote = Db::open_with_bootstrap(&opts, |_| Ok(()), |_| Ok(())).unwrap();
     {
         let lease_runtime = remote.lease_runtime.as_ref().expect("lease runtime");
-        let lease = remote.lease_connection.lock().unwrap();
+        let lease = remote.lease_connection.lock();
         let lease_conn = lease.as_ref().expect("lease connection");
         assert!(
             lease_conn.runtime_same_owner(lease_runtime),
@@ -4638,7 +4628,7 @@ async fn remote_constructor_isolates_the_lease_runtime() {
             lease_runtime.operation_limit(),
             Some(crate::db_compat::INTERACTIVE_READ_BUDGET)
         );
-        let idle = remote.connections.idle.lock().unwrap();
+        let idle = remote.connections.idle.lock();
         assert!(
             idle.iter()
                 .all(|conn| conn.runtime_same_owner(&remote.runtime))
@@ -4653,7 +4643,7 @@ async fn remote_constructor_isolates_the_lease_runtime() {
     let local = Db::open(&path, 2).unwrap();
     {
         let lease_runtime = local.lease_runtime.as_ref().expect("local lease runtime");
-        let lease = local.lease_connection.lock().unwrap();
+        let lease = local.lease_connection.lock();
         let lease_conn = lease.as_ref().expect("local lease connection");
         assert!(lease_conn.runtime_same_owner(&local.runtime));
         assert!(lease_conn.runtime_same_owner(lease_runtime));
@@ -4695,7 +4685,7 @@ async fn remote_read_only_open_builds_no_lease_runtime_or_connection() {
         "bootstrap plus two pooled connections, no lease stream"
     );
     assert!(read_only.lease_runtime.is_none());
-    assert!(read_only.lease_connection.lock().unwrap().is_none());
+    assert!(read_only.lease_connection.lock().is_none());
 
     let (writable, runtimes, opens) = open_remote_counted(&fixture, false);
     assert_eq!(runtimes, 2, "writable remote open keeps the lease runtime");
@@ -4704,13 +4694,13 @@ async fn remote_read_only_open_builds_no_lease_runtime_or_connection() {
         "bootstrap, two pooled connections and the lease stream"
     );
     assert!(writable.lease_runtime.is_some());
-    assert!(writable.lease_connection.lock().unwrap().is_some());
+    assert!(writable.lease_connection.lock().is_some());
 
-    let requests = fixture.state.lock().unwrap().requests;
+    let requests = fixture.state.lock().requests;
     let error = read_only.with_lease_conn(|_| Ok(())).await.unwrap_err();
     assert_eq!(error.to_string(), "read-only database cannot renew a lease");
-    assert_eq!(fixture.state.lock().unwrap().requests, requests);
-    assert!(read_only.lease_connection.lock().unwrap().is_none());
+    assert_eq!(fixture.state.lock().requests, requests);
+    assert!(read_only.lease_connection.lock().is_none());
     drop(read_only);
     drop(writable);
     drop(fixture);
@@ -4728,13 +4718,13 @@ async fn launcher_window_three_second_response_renews() {
         .unwrap()
         .connect()
         .unwrap();
-    fixture.state.lock().unwrap().backing = Some((runtime, backing));
+    fixture.state.lock().backing = Some((runtime, backing));
     let remote = fixture.db();
     let control = UpdateControl::from_application(&remote);
     control.arm_launcher_fence("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     assert!(control.renew_launcher_fence().await.unwrap());
     let before = control.launcher_fence_deadline().unwrap();
-    fixture.state.lock().unwrap().provider = Some(ProviderModel::new(
+    fixture.state.lock().provider = Some(ProviderModel::new(
         Duration::from_secs(3),
         Duration::from_secs(5),
     ));
@@ -4764,7 +4754,7 @@ async fn lease_window_expired_never_sends_cas() {
         result.unwrap_err().to_string(),
         "active-bot lease authority window expired"
     );
-    assert_eq!(fixture.state.lock().unwrap().requests, 0);
+    assert_eq!(fixture.state.lock().requests, 0);
 
     // Admit a second renewal while its connection is busy. The blocking worker
     // must check the time left before sending to the provider.
@@ -4777,14 +4767,14 @@ async fn lease_window_expired_never_sends_cas() {
     );
     tokio::pin!(queued);
     {
-        let _held = remote.lease_connection.lock().unwrap();
+        let _held = remote.lease_connection.lock();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(queued.as_mut().poll(&mut cx).is_pending());
         clock.advance(window);
     }
     let error = queued.await.unwrap_err();
     assert_eq!(error.to_string(), "lease CAS authority window expired");
-    assert_eq!(fixture.state.lock().unwrap().requests, 0);
+    assert_eq!(fixture.state.lock().requests, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4815,7 +4805,7 @@ async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
         "active-bot lease renewal completed too late"
     );
     assert_eq!(clock.now().into_std(), deadline);
-    assert_eq!(fixture.state.lock().unwrap().requests, 1);
+    assert_eq!(fixture.state.lock().requests, 1);
     let stored = local
         .with_conn_sync(|conn| meta_string_conn(conn, "active_bot_lease"))
         .unwrap()
@@ -4851,7 +4841,7 @@ async fn lease_window_fast_connection_reset_recovers_before_deadline() {
         .connect()
         .unwrap();
     {
-        let mut state = fixture.state.lock().unwrap();
+        let mut state = fixture.state.lock();
         state.backing = Some((runtime, backing));
         state.provider = Some(ProviderModel::with_clock(
             Duration::from_millis(60),
@@ -4872,7 +4862,7 @@ async fn lease_window_fast_connection_reset_recovers_before_deadline() {
             !is_database_operation_timeout(&error),
             "reset must be a non-timeout error: {error:#}"
         );
-        assert!(remote.lease_connection.lock().unwrap().is_none());
+        assert!(remote.lease_connection.lock().is_none());
         clock.advance(Duration::from_millis(100));
         assert!(
             renew_active_bot(&remote, instance, 1_000_100, deadline, refuse)
@@ -4922,7 +4912,7 @@ async fn remote_runtime_outlives_temporary_callers_and_closes_idle_streams() {
     // No ambient runtime remains on this thread when the idle connection drops.
     std::thread::spawn(move || drop(db)).join().unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while fixture.state.lock().unwrap().closes == 0 {
+        while fixture.state.lock().closes == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -4940,17 +4930,17 @@ async fn remote_runtime_stream_errors_discard_transactions_and_allow_reconnect()
         for prepared in [false, true] {
             let fixture = HranaFixture::start().await;
             let db = fixture.db();
-            db.connections.idle.lock().unwrap().truncate(1);
+            db.connections.idle.lock().truncate(1);
             let state = Arc::clone(&fixture.state);
             let error = db
                 .with_conn(move |conn| {
                     let tx = conn.transaction_primary_snapshot()?;
                     let query = if prepared {
                         let mut stmt = tx.prepare("SELECT 1")?;
-                        state.lock().unwrap().fail_next_request = Some(message);
+                        state.lock().fail_next_request = Some(message);
                         stmt.query_map((), |row| Ok(row.get::<i64>(0)?)).map(|_| ())
                     } else {
-                        state.lock().unwrap().fail_next_request = Some(message);
+                        state.lock().fail_next_request = Some(message);
                         tx.query_row("SELECT 1", (), |_| Ok(()))
                     };
                     let finished = tx.finish_read();
@@ -4965,9 +4955,9 @@ async fn remote_runtime_stream_errors_discard_transactions_and_allow_reconnect()
                 0,
                 "lost streams cannot roll back"
             );
-            assert_eq!(db.connections.idle.lock().unwrap().len(), 0);
+            assert_eq!(db.connections.idle.lock().len(), 0);
             tokio::time::timeout(Duration::from_secs(2), async {
-                while fixture.state.lock().unwrap().closes == 0 {
+                while fixture.state.lock().closes == 0 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -4986,20 +4976,20 @@ async fn remote_runtime_failed_read_cleanup_is_nonfatal_and_discards_connection(
     ] {
         let fixture = HranaFixture::start().await;
         let db = fixture.db();
-        db.connections.idle.lock().unwrap().truncate(1);
+        db.connections.idle.lock().truncate(1);
         let state = Arc::clone(&fixture.state);
         let value = db
             .with_conn(move |conn| {
                 let tx = conn.transaction_primary_snapshot()?;
                 let value = tx.query_row("SELECT 1", (), |row| Ok(row.get::<i64>(0)?))?;
-                state.lock().unwrap().fail_next_request = Some(message);
+                state.lock().fail_next_request = Some(message);
                 tx.finish_read()?;
                 Ok(value)
             })
             .await
             .expect("cleanup failure must not invalidate collected rows");
         assert_eq!(value, 1);
-        assert_eq!(db.connections.idle.lock().unwrap().len(), 0);
+        assert_eq!(db.connections.idle.lock().len(), 0);
         assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
     }
 }

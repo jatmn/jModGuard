@@ -7960,7 +7960,8 @@ async fn coverage_gap_mark_rolls_back_mid_batch_and_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
-    use std::sync::{Arc, Mutex, mpsc};
+    use parking_lot::Mutex;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     let _hook_lock = super::super::member_directory::test_coverage_gap_hook_lock().await;
@@ -8029,12 +8030,9 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
         first
             .test_db()
             .install_commit_lease_probe(Arc::new(move |commit| {
-                if let Some(entered) = entered.lock().unwrap().take() {
+                if let Some(entered) = entered.lock().take() {
                     let _ = entered.send(());
-                    release
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10))?;
+                    release.lock().recv_timeout(Duration::from_secs(10))?;
                 }
                 commit()
             }));
@@ -8079,10 +8077,10 @@ async fn coverage_gap_mark_racing_sync_completion_preserves_newer_gap() {
             }
         };
         tokio::pin!(rival);
-        let idle_before = store.test_db().connections.idle.lock().unwrap().len();
+        let idle_before = store.test_db().connections.idle.lock().len();
         assert!(idle_before > 0);
         let rival_entered = async {
-            while store.test_db().connections.idle.lock().unwrap().len() == idle_before {
+            while store.test_db().connections.idle.lock().len() == idle_before {
                 tokio::task::yield_now().await;
             }
         };

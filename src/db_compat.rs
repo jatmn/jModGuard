@@ -10,12 +10,13 @@ use fallible_iterator::FallibleIterator;
 use libsql::params::IntoParams;
 use libsql_sqlite3_parser::ast::{Cmd, PragmaBody, Stmt};
 use libsql_sqlite3_parser::lexer::sql::Parser;
+use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -278,10 +279,10 @@ struct RuntimeThread {
 
 impl Drop for RuntimeThread {
     fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.lock().expect("runtime shutdown lock").take() {
+        if let Some(shutdown) = self.shutdown.lock().take() {
             let _ = shutdown.send(());
         }
-        if let Some(join) = self.join.lock().expect("runtime join lock").take() {
+        if let Some(join) = self.join.lock().take() {
             let _ = join.join();
         }
     }
@@ -345,29 +346,16 @@ impl StartupProbe {
 
     /// Primary statements this probe's databases counted under `label`.
     pub fn primary_statements(&self, label: &str) -> u64 {
-        self.primary_paths
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .copied()
-            .unwrap_or(0)
+        self.primary_paths.lock().get(label).copied().unwrap_or(0)
     }
 
     /// Every path label with primary statements counted by this probe.
     pub fn primary_labels(&self) -> Vec<String> {
-        self.primary_paths
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+        self.primary_paths.lock().keys().cloned().collect()
     }
 
     fn record_primary(&self, label: &str, statements: u64) {
-        let mut paths = self
-            .primary_paths
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut paths = self.primary_paths.lock();
         let count = paths.entry(label.to_owned()).or_default();
         *count = count.saturating_add(statements);
     }
@@ -724,7 +712,7 @@ impl DbRuntime {
         wait: Option<DatabaseWait>,
     ) -> Result<(Duration, impl Future<Output = ()> + use<>)> {
         #[cfg(test)]
-        let clock = self.manual_clock.lock().expect("manual clock lock").clone();
+        let clock = self.manual_clock.lock().clone();
         #[cfg(test)]
         if let Some(clock) = &clock {
             clock.enter_operation(operation);
@@ -791,7 +779,7 @@ impl DbRuntime {
         }
         let watch = active_caller_abandon();
         #[cfg(test)]
-        let clock = self.manual_clock.lock().expect("manual clock lock").clone();
+        let clock = self.manual_clock.lock().clone();
         #[cfg(test)]
         let open_releases = Arc::clone(&self.open_releases);
         enum Stop {
@@ -953,7 +941,7 @@ impl DbRuntime {
     // and blocking database worker run on different Tokio runtimes.
     pub(crate) fn lease_clock(&self) -> impl Fn() -> std::time::Instant + Clone + use<> {
         #[cfg(test)]
-        let clock = self.manual_clock.lock().expect("manual clock lock").clone();
+        let clock = self.manual_clock.lock().clone();
         move || {
             #[cfg(test)]
             if let Some(clock) = &clock {
@@ -965,11 +953,7 @@ impl DbRuntime {
 
     pub(crate) fn lease_time_ms(&self) -> i64 {
         #[cfg(test)]
-        if let Some(clock) = self
-            .manual_clock
-            .lock()
-            .expect("manual clock lock")
-            .as_ref()
+        if let Some(clock) = self.manual_clock.lock().as_ref()
             && let Some(epoch) = clock.unix_epoch_ms
         {
             return epoch + i64::try_from(clock.elapsed().as_millis()).unwrap();
@@ -979,12 +963,7 @@ impl DbRuntime {
 
     fn snapshot_now(&self) -> tokio::time::Instant {
         #[cfg(test)]
-        if let Some(clock) = self
-            .manual_clock
-            .lock()
-            .expect("manual clock lock")
-            .as_ref()
-        {
+        if let Some(clock) = self.manual_clock.lock().as_ref() {
             return clock.now();
         }
         tokio::time::Instant::now()
@@ -1034,7 +1013,7 @@ impl DbRuntime {
 
     #[cfg(test)]
     pub(crate) fn install_manual_clock(&self, clock: Option<Arc<ManualClock>>) {
-        *self.manual_clock.lock().expect("manual clock lock") = clock;
+        *self.manual_clock.lock() = clock;
     }
 }
 
@@ -1081,11 +1060,11 @@ impl ManualClock {
     }
 
     pub(crate) fn advance_at_operation(&self, operation: &'static str, by: Duration) {
-        *self.advance_at_operation.lock().unwrap() = Some((operation, by));
+        *self.advance_at_operation.lock() = Some((operation, by));
     }
 
     fn enter_operation(&self, operation: &'static str) {
-        let mut scheduled = self.advance_at_operation.lock().unwrap();
+        let mut scheduled = self.advance_at_operation.lock();
         if let Some((name, by)) = *scheduled
             && name == operation
         {
@@ -1465,7 +1444,8 @@ pub trait SqlExecutor {
     ///
     /// ```
     /// use jmodguard::db::{SchemaVerification, SqlExecutor};
-    /// use std::sync::{Arc, Mutex};
+    /// use parking_lot::Mutex;
+    /// use std::sync::Arc;
     ///
     /// fn verification_slot(executor: &impl SqlExecutor) -> Arc<Mutex<Option<SchemaVerification>>> {
     ///     executor.schema_verification_slot()
@@ -2858,10 +2838,7 @@ impl Transaction {
                 || self.runtime.growth_guard.state() == GrowthAdmission::Open,
             "database growth paused after an underestimated write bound"
         );
-        let mut reservation = self
-            .capacity_reservation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?;
+        let mut reservation = self.capacity_reservation.lock();
         let current = match *reservation {
             Some(current) => current,
             None => {
@@ -2915,10 +2892,7 @@ impl Transaction {
     }
 
     fn capacity_page_size_cached(&self) -> Result<u64> {
-        let mut reservation = self
-            .capacity_reservation
-            .lock()
-            .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?;
+        let mut reservation = self.capacity_reservation.lock();
         if let Some(current) = *reservation {
             return Ok(current.page_size);
         }
@@ -3197,7 +3171,6 @@ impl Transaction {
         let limit = self
             .capacity_reservation
             .lock()
-            .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?
             .as_ref()
             .and_then(|r| r.limit.selected())
             .unwrap_or(self.capacity_limits.growth);
@@ -3286,7 +3259,6 @@ impl Transaction {
             let limit = self
                 .capacity_reservation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?
                 .as_ref()
                 .and_then(|r| r.limit.selected())
                 .unwrap_or(self.capacity_limits.growth);
@@ -3323,7 +3295,6 @@ impl Transaction {
             let expected = self
                 .capacity_reservation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?
                 .ok_or_else(|| anyhow::anyhow!("capacity reservation missing"))?;
             anyhow::ensure!(
                 actual.page_size == expected.page_size,
@@ -3799,7 +3770,6 @@ impl SqlExecutor for Transaction {
         let limit = self
             .capacity_reservation
             .lock()
-            .map_err(|_| anyhow::anyhow!("capacity reservation lock poisoned"))?
             .as_ref()
             .and_then(|r| r.limit.selected())
             .unwrap_or(self.capacity_limits.growth);
@@ -4896,7 +4866,7 @@ mod tests {
         //    end_capture_read() rejects promotion instead of resetting the budget.
         let clock = ManualClock::new();
         let runtime = DbRuntime::with_operation_timeout(Some(Duration::from_secs(10))).unwrap();
-        *runtime.manual_clock.lock().unwrap() = Some(Arc::clone(&clock));
+        *runtime.manual_clock.lock() = Some(Arc::clone(&clock));
         let budget = Duration::from_secs(10);
         let deadline = clock.now() + budget;
 

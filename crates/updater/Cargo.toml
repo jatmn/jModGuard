@@ -13,6 +13,7 @@ anyhow = "1"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"
+parking_lot = "0.13"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
 ring = { version = "0.17", default-features = false, features = ["std"] }

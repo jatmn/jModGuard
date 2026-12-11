@@ -3176,7 +3176,7 @@ async fn assert_legacy_rule_save_omits_patch(rule_id: &str, rule: serde_json::Va
         let (op, _, _, _) = jmodguard::control::open_frame(
             &"x".repeat(32).into_bytes(),
             &request,
-            &std::sync::Mutex::new(jmodguard::control::NonceWindow::new()),
+            &parking_lot::Mutex::new(jmodguard::control::NonceWindow::new()),
         )
         .unwrap();
         let db::ControlOp::UpsertRule { id, rule, .. } = op else {
@@ -3950,7 +3950,7 @@ async fn action_errors_from_legacy_or_future_control_peers_stay_generic() {
             let (op, _, _, _) = jmodguard::control::open_frame(
                 &"x".repeat(32).into_bytes(),
                 &request,
-                &std::sync::Mutex::new(jmodguard::control::NonceWindow::new()),
+                &parking_lot::Mutex::new(jmodguard::control::NonceWindow::new()),
             )
             .unwrap();
             assert!(matches!(op, db::ControlOp::EnqueueBotAction { .. }));
@@ -8579,7 +8579,7 @@ async fn known_bad_image_routes_require_current_page_and_live_permission() {
 
 #[tokio::test]
 async fn known_bad_image_http_omits_stale_patch_after_writer_recovers_a_lost_reply() {
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -10906,7 +10906,7 @@ async fn managed_server_removal_is_hidden_until_the_writer_supports_it() {
     f.use_writer_link(listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
         let key = "x".repeat(32).into_bytes();
-        let nonces = std::sync::Mutex::new(jmodguard::control::NonceWindow::new());
+        let nonces = parking_lot::Mutex::new(jmodguard::control::NonceWindow::new());
         for probe in [true, true, false] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let length = stream.read_u32().await.unwrap();

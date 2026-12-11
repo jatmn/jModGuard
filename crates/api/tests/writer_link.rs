@@ -1502,7 +1502,9 @@ async fn observed_link(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (sent, frames) = tokio::sync::mpsc::unbounded_channel();
-    let nonces = Arc::new(std::sync::Mutex::new(jmodguard::control::NonceWindow::new()));
+    let nonces = Arc::new(parking_lot::Mutex::new(
+        jmodguard::control::NonceWindow::new(),
+    ));
     tokio::spawn(async move {
         while let Ok((mut api, _)) = listener.accept().await {
             let sent = sent.clone();

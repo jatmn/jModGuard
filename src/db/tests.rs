@@ -321,7 +321,7 @@ fn timed_out_connection_is_discarded_before_pool_reuse() {
     .expect_err("simulated operation must time out");
     assert!(is_database_operation_timeout(&error));
     assert_eq!(
-        db.connections.idle.lock().unwrap().len(),
+        db.connections.idle.lock().len(),
         1,
         "timed-out connection must not be returned to the idle pool"
     );
@@ -329,7 +329,7 @@ fn timed_out_connection_is_discarded_before_pool_reuse() {
     let first = ConnectionLease::checkout(Arc::clone(&db.connections)).unwrap();
     let replacement = ConnectionLease::checkout(Arc::clone(&db.connections)).unwrap();
     drop((first, replacement));
-    assert_eq!(db.connections.idle.lock().unwrap().len(), 2);
+    assert_eq!(db.connections.idle.lock().len(), 2);
 
     let _ = std::fs::remove_file(tmp);
 }
@@ -346,7 +346,7 @@ fn failed_remote_operation_discards_connection_before_reuse() {
     .expect_err("simulated remote operation must fail");
     assert!(error.to_string().contains("simulated transport failure"));
     assert_eq!(
-        db.connections.idle.lock().unwrap().len(),
+        db.connections.idle.lock().len(),
         1,
         "failed remote connection must not be returned to the idle pool"
     );
@@ -375,7 +375,7 @@ fn cancelled_caller_does_not_release_blocking_task_permit() {
 
         started_rx.await.unwrap();
         assert_eq!(db.permits.available_permits(), 1);
-        assert_eq!(db.connections.idle.lock().unwrap().len(), 1);
+        assert_eq!(db.connections.idle.lock().len(), 1);
 
         task.abort();
         tokio::task::yield_now().await;
@@ -385,7 +385,7 @@ fn cancelled_caller_does_not_release_blocking_task_permit() {
             "aborting the async caller must not release blocking work's permit"
         );
         assert_eq!(
-            db.connections.idle.lock().unwrap().len(),
+            db.connections.idle.lock().len(),
             1,
             "aborting the async caller must not return an in-use connection"
         );
@@ -399,7 +399,7 @@ fn cancelled_caller_does_not_release_blocking_task_permit() {
                 .unwrap(),
         );
         assert_eq!(db.permits.available_permits(), 2);
-        assert_eq!(db.connections.idle.lock().unwrap().len(), 2);
+        assert_eq!(db.connections.idle.lock().len(), 2);
     });
 
     cleanup_db(&tmp);

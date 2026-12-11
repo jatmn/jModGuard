@@ -14,8 +14,9 @@ pub fn mark_child_ready() -> std::io::Result<()> {
     Ok(())
 }
 
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::watch;
 
@@ -50,21 +51,16 @@ static SIGNAL_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Names the process in the stop-signal line. Set this before waiting.
 pub fn set_shutdown_context(context: &'static str) {
-    if let Ok(mut slot) = SHUTDOWN_CONTEXT.lock() {
-        *slot = context;
-    }
+    *SHUTDOWN_CONTEXT.lock() = context;
 }
 
 fn shutdown_context() -> &'static str {
-    SHUTDOWN_CONTEXT
-        .lock()
-        .map(|slot| *slot)
-        .unwrap_or("process")
+    *SHUTDOWN_CONTEXT.lock()
 }
 
 /// Logs elapsed time since the stop signal. Does nothing when no signal arrived.
 pub fn log_shutdown_finished(work: &str) {
-    let started = SIGNAL_AT.lock().ok().and_then(|slot| *slot);
+    let started = *SIGNAL_AT.lock();
     let Some(started) = started else {
         return;
     };
@@ -138,9 +134,7 @@ pub fn arm_shutdown_listener() {
             #[cfg(not(unix))]
             wait_for_ctrl_c().await;
             tracing::info!("stop signal arrived ({})", shutdown_context());
-            if let Ok(mut slot) = SIGNAL_AT.lock() {
-                *slot = Some(Instant::now());
-            }
+            *SIGNAL_AT.lock() = Some(Instant::now());
             latch.request();
         });
     });

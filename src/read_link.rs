@@ -9,10 +9,11 @@ use crate::control::{
     parse_private_bind, random_nonce_with, verify_mac,
 };
 use anyhow::{Context as _, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -509,9 +510,7 @@ pub fn open_read_route(
     if wire.nonce.len() != 32 || !wire.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         anyhow::bail!("read failed");
     }
-    let mut guard = nonces
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = nonces.lock();
     if !guard.accept(&wire.nonce, wire.expires_ms, now) {
         anyhow::bail!("read failed");
     }
@@ -566,7 +565,7 @@ fn random_nonce() -> Result<String> {
 mod tests {
     use super::*;
     use crate::control::{CONTROL_LINK_DIRECTION, CONTROL_LINK_ROUTE, open_frame, seal};
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
 
     #[test]
     fn sealed_read_rejects_a_replayed_body() {

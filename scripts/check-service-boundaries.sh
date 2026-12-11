@@ -492,6 +492,12 @@ require_clippy_entries() {
   done
 }
 
+require_clippy_entries clippy.toml \
+  'setting:allow-unwrap-in-tests=true' \
+  'setting:allow-expect-in-tests=true' \
+  'disallowed-types:std::sync::Mutex' \
+  'disallowed-types:std::sync::RwLock'
+
 require_clippy_entries crates/api/clippy.toml \
   'setting:allow-unwrap-in-tests=true' \
   'setting:allow-expect-in-tests=true' \
@@ -619,11 +625,11 @@ is_enrollment_tests_expect() {
   ' "$file"
 }
 
-service_rs=()
+workspace_rs=()
 while IFS= read -r -d '' path; do
-  service_rs+=("$path")
-done < <(find "$root/crates/api" "$root/crates/bot" -name '*.rs' -print0 | sort -z)
-suppression_hits="$(disallowed_suppression_hits "${service_rs[@]}")"
+  workspace_rs+=("$path")
+done < <(find "$root/src" "$root/tests" "$root/crates/api" "$root/crates/bot" "$root/crates/runtime" "$root/crates/updater" "$root/crates/integration-tests" -name '*.rs' -print0 | sort -z)
+suppression_hits="$(disallowed_suppression_hits "${workspace_rs[@]}")"
 allowed_enrollment_hits=0
 while IFS= read -r hit; do
   [[ -z "$hit" ]] && continue
@@ -770,7 +776,12 @@ rm -f "$manifest_fixture"
 if ! manifest_err="$(check_workspace_lint_manifest "$root/Cargo.toml")"; then
   fail "Cargo.toml: $manifest_err"
 fi
-for crate_manifest in crates/api/Cargo.toml crates/bot/Cargo.toml; do
+for crate_manifest in \
+  crates/api/Cargo.toml \
+  crates/bot/Cargo.toml \
+  crates/runtime/Cargo.toml \
+  crates/updater/Cargo.toml \
+  crates/integration-tests/Cargo.toml; do
   if ! manifest_err="$(check_crate_lint_inheritance "$root/$crate_manifest")"; then
     fail "$crate_manifest: $manifest_err"
   fi
