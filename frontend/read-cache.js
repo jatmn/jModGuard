@@ -182,7 +182,7 @@ export function createReadCache(env) {
 
   /**
    * @param {string} path
-   * @param {number | null | undefined} listSize
+   * @param {string | number | null | undefined} listSize
    * @param {string | null | undefined} enrollment
    * @returns {string | null}
    */

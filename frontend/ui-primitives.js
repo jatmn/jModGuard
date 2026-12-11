@@ -64,11 +64,11 @@ export function FieldCheckbox(props) {
 /**
  * @param {boolean | PromiseLike<boolean>} result
  * @param {() => void} next
- * @returns {boolean | PromiseLike<boolean>}
+ * @returns {boolean | Promise<boolean>}
  */
 export function afterAllowed(result, next) {
   if (typeof result !== "boolean" && result && typeof result.then === "function") {
-    return result.then((ok) => {
+    return Promise.resolve(result).then((ok) => {
       if (ok) next();
       return ok;
     });

@@ -38,9 +38,11 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {Omit<LogChannelConfigRowWire, "ignore"> & {
+ * @typedef {Omit<LogChannelConfigRowWire, "effective" | "guild_override" | "ignore"> & {
+ *   effective: string | null,
+ *   guild_override: string | null,
  *   ignore: LogFilterWire,
- *   pending_action?: BotActionRecord | null,
+ *   pending_action?: { readonly id: string, readonly state: string } | null,
  * }} LogChannelRow
  */
 
@@ -53,14 +55,14 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   readonly value: unknown,
- *   readonly group?: string,
+ *   readonly group?: string | null,
  * }} DraftEntry
  */
 
 /**
  * @typedef {{
  *   drafts: Record<string, DraftEntry>,
- *   draftBaselines?: Record<string, unknown>,
+ *   draftBaselines: Record<string, unknown>,
  *   edits: "clean" | "dirty",
  * }} TemplatesUiSnapshot
  */
@@ -122,7 +124,7 @@ const h = React.createElement;
  *   getGuildId: () => string,
  *   getTab: () => string,
  *   getWorkbenchView: (guildId: string, enrollmentId: string | null) => WorkbenchViewState,
- *   loadConfig: () => Promise<boolean>,
+ *   loadConfig: () => Promise<boolean | undefined>,
  *   patchWorkbenchView: (guildId: string, enrollmentId: string | null, section: "logs", patch: { event: string }) => void,
  *   pauseLogChannelPolls: (invalidate?: boolean) => void,
  *   reconcileQueuedLogChannel: (job: BotActionRecord) => Promise<void>,
@@ -138,7 +140,7 @@ const h = React.createElement;
  *     draftKey?: string,
  *     onChange?: (event: React.ChangeEvent<HTMLSelectElement>) => void,
  *   ) => React.ReactElement,
- *   submitBotAction: (path: string, method: string, body: unknown) => Promise<BotActionRecord>,
+ *   submitBotAction: (path: string, method: string, body: Record<string, unknown>) => Promise<BotActionRecord>,
  *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   ui: import("./state.js").StateStore<TemplatesUiSnapshot>,
  * }} TemplatesAndLogsDeps

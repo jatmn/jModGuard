@@ -89,12 +89,7 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {{
- *   status: string,
- *   roles: unknown[],
- *   channels: unknown[],
- *   users: Map<string, string>,
- * }} PickerNamesState
+ * @typedef {import("./id-picker-ui.js").ServerNamesState} PickerNamesState
  */
 
 /**
@@ -152,7 +147,7 @@ const h = React.createElement;
  *   ActionButton: React.ComponentType<CaseActionButtonProps>,
  *   FieldTextarea: React.ComponentType<CaseFieldTextareaProps>,
  *   IconButton: React.ComponentType<CaseIconButtonProps>,
- *   IdPicker: React.ComponentType<Record<string, unknown>>,
+ *   IdPicker: React.ComponentType<import("./list-controls.js").ListUserPickerProps>,
  *   api: <T = unknown>(path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<T>,
  *   apiRead: <T = unknown>(path: string, signal?: AbortSignal) => Promise<T>,
  *   canManageServer: () => boolean,
@@ -170,10 +165,10 @@ const h = React.createElement;
  *   openMemberPage: (guildId: string, userId: string) => void,
  *   pageEnrollment: (path: string, method: string) => string | null | undefined,
  *   renderTab: () => void,
- *   runAfterLeave: (action: () => void) => boolean | Promise<boolean>,
+ *   runAfterLeave: (action: () => void) => boolean | PromiseLike<boolean>,
  *   tabAllowed: (tab: string) => boolean,
  *   takePendingCase: () => { guildId: string, caseId: string } | null,
- *   toast: (message: string, kind?: string) => void,
+ *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   trackDraft: (event: React.FormEvent<HTMLDivElement>) => void,
  *   workspaceQuery: (destination?: URLSearchParams | null) => URLSearchParams,
  *   writeWorkspaceLocation: (query: URLSearchParams, push?: boolean) => void,

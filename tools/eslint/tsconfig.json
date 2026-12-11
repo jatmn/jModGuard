@@ -69,6 +69,7 @@
     "../../frontend/commands-ui.js",
     "../../frontend/id-picker-ui.js",
     "../../frontend/rules-ui.js",
+    "../../frontend/app.js",
     "../webui/mantine.js"
   ]
 }

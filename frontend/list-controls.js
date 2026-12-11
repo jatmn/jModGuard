@@ -403,10 +403,30 @@ function ListPageSize({ controls }) {
 }
 
 /**
+ * @typedef {{
+ *   names: import("./id-picker-ui.js").ServerNamesState,
+ *   rememberUser?: import("./id-picker-ui.js").RememberUserFn,
+ *   memberStatus?: import("./api-types.d.ts").MemberStatusFilter,
+ * }} ListUserPickerExtraProps
+ */
+
+/**
+ * @typedef {ListUserPickerExtraProps & {
+ *   kind: "user",
+ *   label: string,
+ *   ids: string[],
+ *   single: boolean,
+ *   draft: boolean,
+ *   onChange: () => void,
+ *   idLabel?: string,
+ * }} ListUserPickerProps
+ */
+
+/**
  * @param {{
  *   controls: ListControlsHandle,
- *   UserPicker?: import("react").ComponentType<Record<string, unknown>>,
- *   userPickerProps?: Record<string, unknown>,
+ *   UserPicker?: import("react").ComponentType<ListUserPickerProps>,
+ *   userPickerProps?: ListUserPickerExtraProps,
  *   filterOptions?: Record<string, Record<string, ListFilterOption>>,
  * }} props
  */
@@ -465,7 +485,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
   return h("div", { className: "list-filters", "data-no-draft": true, role: "group", "aria-label": config.filterLabel },
     ...config.filters.map(({ key, label, options, kind, idLabel, render, placeholder, emptyLabel }) => {
       if (kind === "user") {
-        if (!UserPicker) throw new Error(`ListControls filter "${key}" requires UserPicker`);
+        if (!UserPicker || !userPickerProps) throw new Error(`ListControls filter "${key}" requires UserPicker`);
         const currentValue = filters[key];
         const ids = currentValue ? [currentValue] : [];
         return h(UserPicker, {

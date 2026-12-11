@@ -87,7 +87,183 @@ const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
 /** @typedef {"idle" | "busy"} EditorActivity */
 /** @typedef {"clean" | "dirty"} EditorEdits */
-const ui = createState({
+/**
+ * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
+ * @typedef {import("./api-types.d.ts").CommandConfigRowWire} CommandConfigRowWire
+ * @typedef {import("./api-types.d.ts").GuildConfigResponseWire} GuildConfigResponseWire
+ * @typedef {import("./api-types.d.ts").LogChannelConfigRowWire} LogChannelConfigRowWire
+ * @typedef {import("./api-types.d.ts").LogChannelDetailResponseWire} LogChannelDetailResponseWire
+ * @typedef {import("./api-types.d.ts").LogFilterWire} LogFilterWire
+ * @typedef {import("./api-types.d.ts").LogoutResponseWire} LogoutResponseWire
+ * @typedef {import("./api-types.d.ts").ManagedServerStatus} ManagedServerStatus
+ * @typedef {import("./api-types.d.ts").MeGuildAccess} MeGuildAccess
+ * @typedef {import("./api-types.d.ts").MeResponseWire} MeResponseWire
+ * @typedef {import("./api-types.d.ts").PreviewLaunchResponseWire} PreviewLaunchResponseWire
+ * @typedef {import("./list-controls.js").ListPageSizeValue} ListPageSize
+ * @typedef {number} ListProgressValue
+ */
+/**
+ * @typedef {{
+ *   readonly value: unknown,
+ *   readonly group?: string | null,
+ *   readonly error?: string,
+ * }} DraftEntry
+ */
+/**
+ * @typedef {{
+ *   readonly guildId: string | null,
+ *   readonly tab: string | null,
+ *   readonly drafts: Record<string, DraftEntry>,
+ *   readonly enrollmentId: string | null | undefined,
+ * }} PendingDraftsState
+ */
+/**
+ * @typedef {{
+ *   readonly guildId: string,
+ *   readonly id: string,
+ * }} CopySourceState
+ */
+/**
+ * @typedef {{
+ *   view: "startup-view" | "login-view" | "main-view",
+ *   startupStatus: string,
+ *   previewAvailability: "unchecked" | "unavailable",
+ *   contentRevision: number,
+ *   editor: React.ReactElement | null,
+ *   modalToast: { message: string, seq: number },
+ *   activity: EditorActivity,
+ *   edits: EditorEdits,
+ *   copySource: CopySourceState | null,
+ *   drafts: Record<string, DraftEntry>,
+ *   draftBaselines: Record<string, unknown>,
+ *   pendingDrafts: PendingDraftsState | null,
+ * }} AppUiSnapshot
+ */
+/**
+ * @typedef {{
+ *   title: string,
+ *   message: string,
+ *   confirmLabel: string,
+ *   cancelLabel: string,
+ *   destructive: boolean,
+ * }} ConfirmDialogState
+ */
+/**
+ * @typedef {{
+ *   title?: string,
+ *   confirmLabel?: string,
+ *   cancelLabel?: string,
+ *   destructive?: boolean,
+ * }} ConfirmActionOptions
+ */
+/**
+ * @typedef {{
+ *   readonly id: string,
+ *   readonly name: string,
+ *   readonly icon: string | null,
+ *   readonly enrolled?: boolean,
+ *   readonly enrollment_status?: ManagedServerStatus,
+ *   readonly manage?: boolean,
+ *   readonly access?: MeGuildAccess,
+ *   readonly can_ban_members?: boolean,
+ *   readonly can_delete_cases?: boolean,
+ *   readonly can_handle_deletions?: boolean,
+ * }} WorkspaceGuild
+ */
+/**
+ * @typedef {{
+ *   id: string,
+ *   state: string,
+ *   previous: { effective: string | null, guild_override: string | null },
+ * }} PendingLogChannelState
+ */
+/**
+ * @typedef {Omit<LogChannelConfigRowWire, "effective" | "guild_override" | "ignore"> & {
+ *   effective: string | null,
+ *   guild_override: string | null,
+ *   ignore: LogFilterWire,
+ *   pending_action?: PendingLogChannelState | null,
+ * }} MutableLogChannelRow
+ */
+/**
+ * @typedef {Omit<GuildConfigResponseWire, "log_channels"> & {
+ *   log_channels: MutableLogChannelRow[],
+ * }} WorkspaceConfig
+ */
+/**
+ * @typedef {{
+ *   me: MeResponseWire | null,
+ *   guilds: WorkspaceGuild[],
+ *   guildId: string | null,
+ *   config: WorkspaceConfig | null,
+ *   tab: string | null,
+ *   configRead: { activity: "idle" | "loading", error: string | null, errorCode?: string | null },
+ * }} AppState
+ */
+/**
+ * @typedef {{
+ *   view: AppUiSnapshot["view"],
+ *   startupStatus: string,
+ *   previewAvailability: AppUiSnapshot["previewAvailability"],
+ *   contentRevision: number,
+ *   editor: React.ReactElement | null,
+ *   activity: EditorActivity,
+ *   edits: EditorEdits,
+ *   me: MeResponseWire | null,
+ *   guilds: WorkspaceGuild[],
+ *   guildId: string | null,
+ *   config: WorkspaceConfig | null,
+ *   tab: string | null,
+ *   configRead: AppState["configRead"],
+ * }} WorkspaceSnapshot
+ */
+/**
+ * @typedef {{
+ *   guildId: string | null,
+ *   enrollmentId: string | null,
+ *   rules: { query: string, modeFilter: "all" | "on" | "dry" | "off", selectedId: string | null },
+ *   commands: { query: string, category: string, selectedName: string | null },
+ *   logs: { event: string },
+ * }} WorkbenchViewState
+ */
+/**
+ * @typedef {Error & {
+ *   status?: number,
+ *   code?: string | null,
+ *   retryAfterMs?: number,
+ *   saveLookup?: boolean,
+ * }} AppApiError
+ */
+/**
+ * @typedef {{
+ *   onClick?: (event: React.MouseEvent<HTMLButtonElement>) => unknown,
+ *   savedFields?: readonly string[],
+ *   disabled?: boolean,
+ *   component?: React.ElementType,
+ *   children?: React.ReactNode,
+ *   [key: string]: unknown,
+ * }} ActionButtonProps
+ */
+/**
+ * @typedef {{
+ *   action: keyof typeof ACTION_ICONS,
+ *   label: string,
+ *   variant?: string,
+ *   size?: string,
+ *   [key: string]: unknown,
+ * }} IconButtonProps
+ */
+/**
+ * @typedef {{
+ *   draftKey?: string,
+ *   defaultValue?: string | number | readonly string[],
+ *   disabled?: boolean,
+ *   onChange?: (event: never) => void,
+ *   [key: string]: unknown,
+ * }} DraftControlProps
+ */
+
+const ui = createState(/** @type {AppUiSnapshot} */ ({
   view: "startup-view",
   startupStatus: "Waiting for the API to finish starting…",
   previewAvailability: "unchecked",
@@ -100,17 +276,24 @@ const ui = createState({
   drafts: {},
   // Saved values that replace a draft control's default; cleared with drafts.
   draftBaselines: {},
-  pendingDrafts: null
-});
-const confirmUi = createState({ dialog: null });
+  pendingDrafts: null,
+}));
+const confirmUi = createState(/** @type {{ dialog: ConfirmDialogState | null }} */ ({ dialog: null }));
+/** @type {((accepted: boolean) => void) | null} */
 let pendingConfirm = null;
 let leaveDiscardSeq = 0;
+/** @param {boolean} accepted */
 function resolveConfirm(accepted) {
   const current = pendingConfirm;
   pendingConfirm = null;
   confirmUi.set({ dialog: null });
   current?.(Boolean(accepted));
 }
+/**
+ * @param {string} message
+ * @param {ConfirmActionOptions} [options]
+ * @returns {Promise<boolean>}
+ */
 function confirmAction(message, options = {}) {
   if (pendingConfirm) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -137,6 +320,10 @@ function confirmLeave() {
     return accepted;
   });
 }
+/**
+ * @param {() => unknown} action
+ * @returns {boolean | Promise<boolean>}
+ */
 function runAfterLeave(action) {
   if (ui.getSnapshot().activity === "busy") return false;
   if (ui.getSnapshot().edits !== "dirty") {
@@ -147,9 +334,9 @@ function runAfterLeave(action) {
 }
 function ConfirmDialog() {
   const dialog = useStore(confirmUi, (snapshot) => snapshot.dialog);
-  const contentRef = useRef(null);
+  const contentRef = useRef(/** @type {HTMLDivElement | null} */ (null));
   useEffect(() => {
-    if (!dialog) return;
+    if (!dialog) return undefined;
     const reveal = () => {
       const rootEl = contentRef.current;
       const target = rootEl?.querySelector("[data-autofocus='true']") || rootEl?.querySelector("[data-confirm-cancel='true']");
@@ -159,7 +346,7 @@ function ConfirmDialog() {
     };
     if (typeof window.requestAnimationFrame !== "function") {
       reveal();
-      return;
+      return undefined;
     }
     const frame = window.requestAnimationFrame(reveal);
     return () => window.cancelAnimationFrame?.(frame);
@@ -181,10 +368,10 @@ function ConfirmDialog() {
     h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
     h(
       Modal.Content,
-      {
+      /** @type {import("@mantine/core").ModalContentProps & { ref?: React.Ref<HTMLDivElement>, "data-confirm-dialog"?: string }} */ ({
         ref: contentRef,
         "data-confirm-dialog": "true",
-      },
+      }),
       h(
         Modal.Header,
         { className: "sf-confirm-header" },
@@ -228,16 +415,19 @@ function ConfirmDialog() {
     ),
   );
 }
-const root = createRoot(document.getElementById("app"));
+const appMount = document.getElementById("app");
+if (!appMount) throw new Error("Missing #app mount container");
+const root = createRoot(appMount);
 
 // The shared busy policy belongs to the application; React owns the controls.
+/** @param {ActionButtonProps} props */
 function ActionButton({ onClick, savedFields, disabled, component = Button, ...props }) {
   const working = useContext(BusyContext);
   const group = useContext(DraftGroup);
   return h(component, {
     ...props,
     disabled: working || disabled,
-    onClick: onClick && ((event) => handleEvent(onClick, event, savedFields, group)),
+    onClick: onClick && ((/** @type {React.MouseEvent<HTMLButtonElement>} */ event) => handleEvent(onClick, event, savedFields, group)),
   });
 }
 
@@ -245,6 +435,7 @@ function ActionButton({ onClick, savedFields, disabled, component = Button, ...p
 // frontend/icons.js gives each action one icon and one fixed color, sized by the
 // .mantine-ActionIcon-root rules in frontend/style.css. The accessible name and hover
 // tooltip come from the label, and ActionButton keeps the shared busy/disabled path.
+/** @param {IconButtonProps} props */
 function IconButton({ action, label, variant = "default", size = "sm", ...props }) {
   const { icon, intent } = ACTION_ICONS[action];
   return h(
@@ -254,11 +445,22 @@ function IconButton({ action, label, variant = "default", size = "sm", ...props 
   );
 }
 const subscribeWithoutDraft = () => () => {};
+/**
+ * @param {Pick<AppUiSnapshot, "draftBaselines">} snapshot
+ * @param {string} key
+ * @param {unknown} fallback
+ * @param {boolean} [multiline]
+ */
 function draftBaseline(snapshot, key, fallback, multiline) {
   const baseline = String(snapshot.draftBaselines[key] ?? fallback ?? "");
   // The DOM exposes textarea values with LF line endings.
   return multiline ? baseline.replace(/\r\n?/g, "\n") : baseline;
 }
+/**
+ * @param {DraftControlProps} controlProps
+ * @param {boolean} [multiline]
+ * @returns {Record<string, unknown>}
+ */
 function useDraftControl({ draftKey, defaultValue, onChange, ...props }, multiline = false) {
   const group = useContext(DraftGroup);
   const working = useContext(BusyContext);
@@ -273,28 +475,31 @@ function useDraftControl({ draftKey, defaultValue, onChange, ...props }, multili
     "data-no-draft": true,
     value,
     disabled: working || props.disabled,
-    onChange: event => {
-      const value = event.target.value;
+    onChange: (/** @type {React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>} */ event) => {
+      const nextValue = event.target.value;
       const snapshot = ui.getSnapshot();
       const next = { ...snapshot.drafts };
-      if (value === draftBaseline(snapshot, draftKey, defaultValue, multiline)) delete next[draftKey];
-      else next[draftKey] = { value, group };
+      if (nextValue === draftBaseline(snapshot, draftKey, defaultValue, multiline)) delete next[draftKey];
+      else next[draftKey] = { value: nextValue, group };
       ui.set({ drafts: next, edits: Object.keys(next).length > 0 ? "dirty" : "clean" });
-      onChange?.(event);
+      /** @type {((ev: typeof event) => void) | undefined} */ (onChange)?.(event);
     },
   };
 }
+/** @param {DraftControlProps} props */
 function FieldInput(props) {
-  return h(TextInput, { id: useContext(FieldId), ...noAutofill(useDraftControl(props)) });
+  return h(TextInput, /** @type {import("@mantine/core").TextInputProps} */ ({ id: useContext(FieldId), ...noAutofill(useDraftControl(props)) }));
 }
+/** @param {DraftControlProps} props */
 function FieldTextarea(props) {
-  return h(Textarea, { id: useContext(FieldId), ...noAutofill(useDraftControl(props, true)) });
+  return h(Textarea, /** @type {import("@mantine/core").TextareaProps} */ ({ id: useContext(FieldId), ...noAutofill(useDraftControl(props, true)) }));
 }
+/** @param {DraftControlProps} props */
 function FieldSelect(props) {
-  return h(NativeSelect, { id: useContext(FieldId), ...useDraftControl(props) });
+  return h(NativeSelect, /** @type {import("@mantine/core").NativeSelectProps} */ ({ id: useContext(FieldId), ...useDraftControl(props) }));
 }
 function OwnerTools() {
-  const profile = useRef(null);
+  const profile = useRef(/** @type {HTMLSelectElement | null} */ (null));
   if (isPreview())
     return h(
       "div",
@@ -308,7 +513,7 @@ function OwnerTools() {
               await api("/api/preview", "DELETE");
             } catch (_) {}
             clearPreviewToken();
-            window.location = "/";
+            window.location.href = "/";
           },
         },
         h(Icon, { name: NAV_ICONS["exit-preview"].icon, intent: NAV_ICONS["exit-preview"].intent, className: "nav-icon" }),
@@ -325,10 +530,14 @@ function OwnerTools() {
       {
         size: "sm",
         onClick: async () => {
-          const launched = await api("/api/preview", "POST", {
-            guild_id: String(state.guildId),
-            profile: profile.current.value,
-          });
+          const profileEl = profile.current;
+          if (!profileEl) return;
+          const launched = /** @type {PreviewLaunchResponseWire} */ (
+            await api("/api/preview", "POST", {
+              guild_id: String(state.guildId),
+              profile: profileEl.value,
+            })
+          );
           window.open(
             `${location.pathname}#preview=${encodeURIComponent(launched.token)}`,
             "_blank",
@@ -349,6 +558,7 @@ function OwnerTools() {
     ),
   );
 }
+/** @param {HTMLElement} list */
 function revealActivePickerOption(list) {
   const activeId = list.getAttribute("aria-activedescendant");
   const option = activeId && list.ownerDocument.getElementById(activeId);
@@ -365,24 +575,33 @@ function revealActivePickerOption(list) {
 // small listbox: focus moves to the open list, which tracks the active option
 // with aria-activedescendant. It makes no requests; choosing a different server
 // runs the same guarded switch as before.
+/**
+ * @param {{
+ *   guilds: readonly WorkspaceGuild[],
+ *   selectedId: string | null,
+ *   onSelect: (guildId: string) => unknown,
+ * }} props
+ */
 function ServerPicker({ guilds, selectedId, onSelect }) {
   const working = useContext(BusyContext);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
-  const pickerRef = useRef(null);
-  const triggerRef = useRef(null);
-  const listRef = useRef(null);
+  const pickerRef = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const triggerRef = useRef(/** @type {HTMLButtonElement | null} */ (null));
+  const listRef = useRef(/** @type {HTMLUListElement | null} */ (null));
   const selectedIndex = guilds.findIndex((guild) => guild.id === selectedId);
-  const selected = guilds[selectedIndex];
+  const selected = selectedIndex >= 0 ? guilds[selectedIndex] : undefined;
   const disabled = working || !guilds.length;
+  /** @param {WorkspaceGuild} guild */
   const optionId = (guild) => `guild-option-${guild.id}`;
   useEffect(() => {
     if (disabled && open) setOpen(false);
   }, [disabled, open]);
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) return undefined;
     const picker = pickerRef.current;
     const list = listRef.current;
+    if (!picker || !list) return undefined;
     const viewport = picker.ownerDocument.documentElement;
     let listHeight = 0;
     // clientHeight can exceed the visible viewport; the list must stay inside
@@ -442,33 +661,40 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   }, [open]);
   useEffect(() => {
     if (!open) return undefined;
-    listRef.current.focus({ preventScroll: true });
+    listRef.current?.focus({ preventScroll: true });
+    /** @param {MouseEvent} event */
     const outside = (event) => {
-      if (!pickerRef.current?.contains(event.target)) setOpen(false);
+      if (!(event.target instanceof Node) || !pickerRef.current?.contains(event.target)) setOpen(false);
     };
     document.addEventListener("mousedown", outside);
     return () => document.removeEventListener("mousedown", outside);
   }, [open]);
   useEffect(() => {
-    if (open) revealActivePickerOption(listRef.current);
+    if (open && listRef.current) revealActivePickerOption(listRef.current);
   }, [open, active]);
   const show = () => {
     setActive(Math.max(selectedIndex, 0));
     setOpen(true);
   };
+  /** @param {boolean} refocus */
   const close = (refocus) => {
     setOpen(false);
     if (refocus) triggerRef.current?.focus({ preventScroll: true });
   };
+  /** @param {number} index */
   const choose = (index) => {
     close(true);
-    if (guilds[index] && guilds[index].id !== selectedId) onSelect(guilds[index].id);
+    const picked = guilds[index];
+    if (picked && picked.id !== selectedId) onSelect(picked.id);
   };
+  /** @param {React.KeyboardEvent<HTMLUListElement>} event */
   const onListKeyDown = (event) => {
+    /** @type {Record<string, number>} */
     const moves = { ArrowDown: Math.min(active + 1, guilds.length - 1), ArrowUp: Math.max(active - 1, 0), Home: 0, End: guilds.length - 1 };
     if (Object.hasOwn(moves, event.key)) {
       event.preventDefault();
-      setActive(moves[event.key]);
+      const target = moves[event.key];
+      if (target !== undefined) setActive(target);
     } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       choose(active);
@@ -480,6 +706,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
       close(true);
     }
   };
+  const activeGuild = open ? guilds[active] : undefined;
   return h(
     "div",
     { ref: pickerRef, className: "server-picker" },
@@ -496,9 +723,9 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         "aria-expanded": open ? "true" : "false",
         "aria-controls": "guild-select-list",
         "aria-labelledby": "guild-select-label guild-select-value",
-        "aria-describedby": ["set_up", "pending"].includes(selected?.enrollment_status) ? "guild-select-status" : undefined,
+        "aria-describedby": selected?.enrollment_status && ["set_up", "pending"].includes(selected.enrollment_status) ? "guild-select-status" : undefined,
         onClick: () => (open ? close(false) : show()),
-        onKeyDown: (event) => {
+        onKeyDown: (/** @type {React.KeyboardEvent<HTMLButtonElement>} */ event) => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           event.preventDefault();
           show();
@@ -521,7 +748,7 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
         tabIndex: -1,
         className: "menu server-picker-list",
         "aria-labelledby": "guild-select-label",
-        "aria-activedescendant": open && guilds[active] ? optionId(guilds[active]) : undefined,
+        "aria-activedescendant": activeGuild ? optionId(activeGuild) : undefined,
         hidden: !open,
         onKeyDown: onListKeyDown,
       },
@@ -550,6 +777,10 @@ function ServerPicker({ guilds, selectedId, onSelect }) {
   );
 }
 
+/**
+ * @param {string} guildId
+ * @param {string | null} [targetTab]
+ */
 async function switchGuild(guildId, targetTab = state.tab) {
   if (restoringWorkspaceHistory || ui.getSnapshot().activity === "busy") return;
   if (ui.getSnapshot().edits === "dirty" && !(await confirmLeave())) return;
@@ -561,6 +792,7 @@ async function switchGuild(guildId, targetTab = state.tab) {
   await showWorkspacePage(previousGuild, previousTab);
 }
 
+/** @param {string} guildId */
 async function selectServerFromRail(guildId) {
   const onFleetOrOwner = !isGuildTab(state.tab);
   if (guildId === state.guildId) {
@@ -603,10 +835,25 @@ const {
   workspaceKey,
 });
 
+/**
+ * @param {Parameters<typeof formatMemberDirectoryBadge>[0]} directory
+ * @param {string} guildId
+ * @param {string} [importingLabel]
+ */
 function memberDirectoryBadge(directory, guildId, importingLabel = "importing") {
   const canOpenImport = !isPreview() &&
-    state.guilds.some((guild) => guild.id === guildId && GUILD_ACCESS_RANK[guild.access] >= GUILD_ACCESS_RANK.dashboard);
+    state.guilds.some((guild) => guild.id === guildId && guild.access != null && GUILD_ACCESS_RANK[guild.access] >= GUILD_ACCESS_RANK.dashboard);
   return formatMemberDirectoryBadge(directory, guildId, { importingLabel, canOpenImport });
+}
+
+/** @returns {string} */
+function currentGuildId() {
+  return state.guildId ?? "";
+}
+
+/** @returns {WorkspaceConfig} */
+function currentConfig() {
+  return /** @type {WorkspaceConfig} */ (state.config);
 }
 
 const { useServerNames, IdPicker, flushPendingIds } = createIdPicker({
@@ -615,7 +862,7 @@ const { useServerNames, IdPicker, flushPendingIds } = createIdPicker({
   FieldSelect,
   api,
   apiRead,
-  getGuildId: () => state.guildId,
+  getGuildId: currentGuildId,
   markDirty,
   toast,
 });
@@ -632,8 +879,8 @@ const rulesUi = createRulesTab({
   canManageServer,
   closeOverlay,
   flushPendingIds,
-  getConfig: () => state.config,
-  getGuildId: () => state.guildId,
+  getConfig: currentConfig,
+  getGuildId: currentGuildId,
   getWorkbenchView,
   isPreview,
   itemKey,
@@ -687,8 +934,8 @@ const { BanDialog, tabEvents, tabBans, tabActions } = createModerationListTabs({
   clearEdits: () => ui.set({ edits: "clean" }),
   closeOverlay,
   confirmAction,
-  getConfigEventTypes: () => state.config.event_types ?? [],
-  getGuildId: () => state.guildId,
+  getConfigEventTypes: () => state.config?.event_types ?? [],
+  getGuildId: currentGuildId,
   isBotOwner,
   markDirty,
   navigate,
@@ -714,7 +961,7 @@ const { CaseView, tabCases } = createCasesTab({
   confirmAction,
   downloadPrivate,
   fetchPrivate,
-  getGuildId: () => state.guildId,
+  getGuildId: currentGuildId,
   getGuildName: (guildId) => state.guilds.find((g) => g.id === guildId)?.name,
   isPreview,
   isRestoringWorkspaceHistory: () => restoringWorkspaceHistory,
@@ -745,8 +992,8 @@ const { tabMembers } = createMembersTab({
   canManageServer,
   confirmAction,
   getEnrollmentId: () => state.config?.enrollment_id,
-  getGuildId: () => state.guildId,
-  getTab: () => state.tab,
+  getGuildId: currentGuildId,
+  getTab: () => state.tab ?? "",
   isPreview,
   navigate,
   registerAuthLossCleanup: (fn) => {
@@ -773,7 +1020,7 @@ const {
   canEditSettings,
   editRule,
   getConfig: () => state.config,
-  getGuildId: () => state.guildId,
+  getGuildId: currentGuildId,
   isBotOwner,
   isPreview,
   memberDirectoryBadge,
@@ -795,16 +1042,16 @@ const { tabSettings } = createSettingsTab({
   canManageServer,
   confirmAction,
   currentDrafts,
-  getConfig: () => state.config,
-  getGuildId: () => state.guildId,
-  getGuilds: () => state.guilds,
+  getConfig: currentConfig,
+  getGuildId: currentGuildId,
+  getGuilds: () => /** @type {readonly import("./api-types.d.ts").MeGuildWire[]} */ (state.guilds),
   handleEvent,
   isBotOwner,
   isPreview,
   pageEnrollment,
   reloadAfter,
   reportApiError,
-  selectedGuild,
+  selectedGuild: () => /** @type {import("./api-types.d.ts").MeGuildWire | undefined} */ (selectedGuild()),
   toast,
   ui,
 });
@@ -818,10 +1065,10 @@ const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
   canEditSettings,
   canLeave,
   draftBaseline,
-  getConfig: () => state.config,
+  getConfig: currentConfig,
   getFieldTextarea: () => FieldTextarea,
-  getGuildId: () => state.guildId,
-  getTab: () => state.tab,
+  getGuildId: currentGuildId,
+  getTab: () => state.tab ?? "",
   getWorkbenchView,
   loadConfig,
   patchWorkbenchView,
@@ -850,9 +1097,9 @@ const { tabBadwords, tabKnownSpam, tabKnownBadImages } = createSpamListTabs({
   confirmAction,
   currentDrafts,
   editRule,
-  getConfig: () => state.config,
-  getGuildId: () => state.guildId,
-  getTab: () => state.tab,
+  getConfig: currentConfig,
+  getGuildId: currentGuildId,
+  getTab: () => state.tab ?? "",
   handleEvent,
   isBotOwner,
   reloadAfter,
@@ -877,8 +1124,8 @@ const { CommandEditor, tabCommands } = createCommandsTab({
   confirmAction,
   editCommand,
   flushPendingIds,
-  getConfig: () => state.config,
-  getGuildId: () => state.guildId,
+  getConfig: currentConfig,
+  getGuildId: currentGuildId,
   getWorkbenchView,
   handleEvent,
   isBotOwner,
@@ -905,16 +1152,24 @@ function PolicyLinks() {
 }
 
 // Keep the workspace snapshot stable while only field values or baselines change.
+/** @type {WorkspaceSnapshot | undefined} */
 let workspaceSnapshot;
+/**
+ * @param {AppUiSnapshot} snapshot
+ * @returns {WorkspaceSnapshot}
+ */
 function selectWorkspace(snapshot) {
-  if (!workspaceSnapshot || WORKSPACE_FIELDS.some(key => workspaceSnapshot[key] !== snapshot[key]) ||
-    WORKSPACE_STATE_FIELDS.some(key => workspaceSnapshot[key] !== state[key])) {
-    workspaceSnapshot = Object.fromEntries([
-      ...WORKSPACE_FIELDS.map(key => [key, snapshot[key]]),
-      ...WORKSPACE_STATE_FIELDS.map(key => [key, state[key]]),
-    ]);
+  const prev = /** @type {Record<string, unknown> | undefined} */ (/** @type {unknown} */ (workspaceSnapshot));
+  const snapRecord = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (snapshot));
+  const stateRecord = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (state));
+  if (!prev || WORKSPACE_FIELDS.some(key => prev[key] !== snapRecord[key]) ||
+    WORKSPACE_STATE_FIELDS.some(key => prev[key] !== stateRecord[key])) {
+    workspaceSnapshot = /** @type {WorkspaceSnapshot} */ (Object.fromEntries([
+      ...WORKSPACE_FIELDS.map(key => [key, snapRecord[key]]),
+      ...WORKSPACE_STATE_FIELDS.map(key => [key, stateRecord[key]]),
+    ]));
   }
-  return workspaceSnapshot;
+  return /** @type {WorkspaceSnapshot} */ (workspaceSnapshot);
 }
 
 function workspaceRoleBadge() {
@@ -926,6 +1181,12 @@ function workspaceRoleBadge() {
   });
 }
 
+/**
+ * @param {{
+ *   display: WorkspaceSnapshot,
+ *   ribbonRef: React.RefObject<HTMLDivElement | null>,
+ * }} props
+ */
 function TelemetryRibbon({ display, ribbonRef }) {
   const cfg = display.config;
   const rules = (cfg?.rules ?? []).filter((r) => r.rule_id !== "known_spam");
@@ -992,15 +1253,20 @@ function App() {
   return h(WebuiTheme, { scheme: appearance.scheme, notificationsLive: !editorOpen && !confirmOpen }, h(Workspace, { appearance }));
 }
 
+/**
+ * @param {AppUiSnapshot["view"]} view
+ * @param {boolean} preview
+ * @param {boolean} showSubBar
+ */
 function useWorkspaceNavOffsets(view, preview, showSubBar) {
-  const main = useRef(null);
-  const banner = useRef(null);
-  const ribbon = useRef(null);
-  const header = useRef(null);
-  const subBar = useRef(null);
+  const main = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const banner = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const ribbon = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const header = useRef(/** @type {HTMLElement | null} */ (null));
+  const subBar = useRef(/** @type {HTMLElement | null} */ (null));
   useLayoutEffect(() => {
     const workspace = main.current;
-    if (!workspace) return;
+    if (!workspace) return undefined;
     const viewport = workspace.ownerDocument.documentElement;
     const rows = [banner.current, ribbon.current, header.current, subBar.current];
     const measure = () => {
@@ -1008,6 +1274,10 @@ function useWorkspaceNavOffsets(view, preview, showSubBar) {
       // Reserve room to scroll and interact with content even when the bars wrap.
       const limit = height - Math.min(height / 4, 96);
       let bottom = rows[0]?.getBoundingClientRect().height ?? 0;
+      /**
+       * @param {HTMLElement | null | undefined} row
+       * @param {boolean} [eligible]
+       */
       const pin = (row, eligible = true) => {
         if (!row) return false;
         const next = bottom + row.getBoundingClientRect().height;
@@ -1049,6 +1319,7 @@ function readRailExpanded() {
   }
 }
 
+/** @param {boolean} expanded */
 function writeRailExpanded(expanded) {
   try {
     window.localStorage.setItem(RAIL_EXPANDED_STORAGE_KEY, expanded ? "true" : "false");
@@ -1057,6 +1328,7 @@ function writeRailExpanded(expanded) {
   }
 }
 
+/** @param {{ appearance: ReturnType<typeof useAppearance> }} props */
 function Workspace({ appearance }) {
   const display = useStore(ui, selectWorkspace);
   const confirmOpen = useStore(confirmUi, snapshot => Boolean(snapshot.dialog));
@@ -1070,6 +1342,7 @@ function Workspace({ appearance }) {
   };
 
   useEffect(() => {
+    /** @param {StorageEvent} event */
     const onStorage = (event) => {
       if (event.key === RAIL_EXPANDED_STORAGE_KEY) {
         setRailExpanded(event.newValue === "true");
@@ -1082,6 +1355,7 @@ function Workspace({ appearance }) {
   }, []);
 
   useLayoutEffect(() => {
+    /** @param {BeforeUnloadEvent} event */
     const beforeUnload = (event) => {
       if ((ui.getSnapshot().edits === "dirty") || (ui.getSnapshot().activity === "busy")) {
         event.preventDefault();
@@ -1090,7 +1364,9 @@ function Workspace({ appearance }) {
     };
     // Focus the skip link's target without adding a fragment-only history entry.
     const skipLink = document.querySelector(".skip-link");
-    const skipToContent = (event) => {
+    /** @param {Event} rawEvent */
+    const skipToContent = (rawEvent) => {
+      const event = /** @type {MouseEvent} */ (rawEvent);
       const content = document.getElementById("content");
       if (event.button || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       event.preventDefault();
@@ -1106,6 +1382,7 @@ function Workspace({ appearance }) {
       skipLink?.removeEventListener("click", skipToContent);
     };
   }, []);
+  /** @type {Map<string, string>} */
   const tabLabels = new Map(workspaceNavigation.flatMap(([, items]) => items.map(([tab, label]) => [tab, label])));
   const allowedTabs = new Set(
     workspaceNavigation.flatMap(([, items]) => items
@@ -1114,12 +1391,14 @@ function Workspace({ appearance }) {
   );
   const hubs = WORKSPACE_HUBS
     .map((hub) => {
-      const items = hub.tabs.filter((tab) => allowedTabs.has(tab)).map((tab) => [tab, tabLabels.get(tab)]);
+      /** @type {[string, string][]} */
+      const items = hub.tabs.filter((tab) => allowedTabs.has(tab)).map((tab) => [tab, tabLabels.get(tab) ?? tab]);
       return { ...hub, items };
     })
     .filter((hub) => hub.items.length > 0);
-  const activeHubId = hubs.some((hub) => hub.id === hubForTab(display.tab))
-    ? hubForTab(display.tab)
+  const currentHubId = hubForTab(display.tab ?? "");
+  const activeHubId = hubs.some((hub) => hub.id === currentHubId)
+    ? currentHubId
     : hubs[0]?.id ?? "command";
   const activeHub = hubs.find((hub) => hub.id === activeHubId);
   const fleetHub = hubs.find((hub) => hub.id === "fleet");
@@ -1127,6 +1406,7 @@ function Workspace({ appearance }) {
   const showSubBar = (activeHub?.items.length ?? 0) > 1;
   const preview = isPreview();
   const navigationRefs = useWorkspaceNavOffsets(display.view, preview, showSubBar);
+  const editorProps = /** @type {{ dialogLabel?: string } | null | undefined} */ (display.editor?.props);
   return h(
     BusyContext.Provider,
     { value: (display.activity === "busy") },
@@ -1233,7 +1513,10 @@ function Workspace({ appearance }) {
                     "aria-label": railExpanded ? undefined : "Fleet and server access",
                     "aria-current": activeHubId === "fleet" ? "true" : undefined,
                     title: "Fleet and server access",
-                    onClick: () => navigate(fleetHub.items[0][0]),
+                    onClick: () => {
+                      const firstFleet = fleetHub.items[0]?.[0];
+                      if (firstFleet) navigate(firstFleet);
+                    },
                   },
                   h(
                     "span",
@@ -1279,7 +1562,8 @@ function Workspace({ appearance }) {
                   { id: "hub-nav", className: "sf-hub-pills", "aria-label": "Workspace hubs" },
                   ...hubs.map((hub) => {
                     const active = activeHubId === hub.id;
-                    const singleTab = hub.items.length === 1 ? hub.items[0][0] : undefined;
+                    const firstTab = hub.items[0]?.[0];
+                    const singleTab = hub.items.length === 1 ? firstTab : undefined;
                     return h(
                       ActionButton,
                       {
@@ -1289,7 +1573,7 @@ function Workspace({ appearance }) {
                         "data-tab": singleTab,
                         className: `sf-hub-pill${active ? " sf-hub-pill-active" : ""}`,
                         "aria-current": active ? "page" : undefined,
-                        onClick: () => navigate(hub.items[0][0]),
+                        onClick: () => { if (firstTab) navigate(firstTab); },
                       },
                       h(Icon, { name: hub.icon, intent: hub.intent, className: "nav-icon" }),
                       hub.label,
@@ -1322,14 +1606,15 @@ function Workspace({ appearance }) {
                   ),
                 ),
               ),
-              showSubBar && h(
+              showSubBar && activeHub && h(
                 "nav",
                 { ref: navigationRefs.subBar, className: "sf-sub-bar", "aria-label": "Workspace navigation" },
                 h(
                   "ul",
                   { id: "tabs", className: "menu sf-sub-tabs" },
-                  ...activeHub.items.map(([tab, label]) =>
-                    h(
+                  ...activeHub.items.map(([tab, label]) => {
+                    const navIcon = NAV_ICONS[/** @type {keyof typeof NAV_ICONS} */ (tab)];
+                    return h(
                       "li",
                       { key: tab },
                       h(
@@ -1341,11 +1626,11 @@ function Workspace({ appearance }) {
                           "aria-current": display.tab === tab ? "page" : undefined,
                           onClick: () => navigate(tab),
                         },
-                        h(Icon, { name: NAV_ICONS[tab].icon, intent: NAV_ICONS[tab].intent, className: "nav-icon" }),
+                        h(Icon, { name: navIcon.icon, intent: navIcon.intent, className: "nav-icon" }),
                         label,
                       ),
-                    ),
-                  ),
+                    );
+                  }),
                 ),
               ),
               h(
@@ -1445,12 +1730,13 @@ function Workspace({ appearance }) {
         },
         h(Modal.Overlay, { color: "var(--overlay)", backgroundOpacity: 1 }),
         h(Modal.Content, {
-          "aria-label": display.editor?.props?.dialogLabel || "Configuration editor",
+          "aria-label": editorProps?.dialogLabel || "Configuration editor",
         }, h(FocusTrap.InitialFocus, { className: "sr-only" }), display.editor, h(ModalToastStatus)),
       ),
     h(ConfirmDialog),
   );
 }
+/** @param {React.ReactElement | null} editor */
 function modalSizeFor(editor) {
   if (editor?.type === CaseView) return "60rem";
   if (editor?.type === BanDialog) return "34rem";
@@ -1467,16 +1753,19 @@ function ModalToastStatus() {
   }, message ? h("span", { key: seq }, message) : null);
 }
 // Searches, filters, and controls with their own save or draft handling opt out.
+/** @param {React.FormEvent<HTMLElement>} event */
 function trackDraft(event) {
   if (
+    event.target instanceof Element &&
     event.target.matches("input, textarea, select") &&
     !event.target.hasAttribute("data-search") &&
     !event.target.closest("[data-no-draft]") &&
-    !["events", "members", "bans", "deletions", "owner-deletions"].includes(state.tab)
+    !["events", "members", "bans", "deletions", "owner-deletions"].includes(state.tab ?? "")
   )
     markDirty();
 }
 function Content() {
+  /** @type {Record<string, React.ComponentType>} */
   const components = {
     dashboard: tabDashboard,
     analytics: tabAnalytics,
@@ -1496,6 +1785,7 @@ function Content() {
   };
   // Owner sections cover every server the bot serves; they need no selected
   // guild or loaded configuration.
+  /** @type {Record<string, React.ComponentType>} */
   const ownerSections = {
     "server-admins": TabServerAdmins,
     usage: TabDatabaseUsage, "platform-analytics": TabPlatformAnalytics,
@@ -1507,7 +1797,10 @@ function Content() {
   if (tab === "server-approvals") return h(TabServerApprovals);
   if (tab === "system-log-channels") return h(TabSystemLogChannels);
   if (tab === "system-admins") return h(TabSystemAdmins);
-  if (Object.hasOwn(ownerSections, tab)) return h(ownerSections[tab]);
+  if (tab && Object.hasOwn(ownerSections, tab)) {
+    const OwnerSection = ownerSections[tab];
+    if (OwnerSection) return h(OwnerSection);
+  }
   if (tab === "deletions") return h(TabDeletions, { key: state.guildId });
   if (!tab)
     return emptyPanel(
@@ -1535,7 +1828,8 @@ function Content() {
         ),
       { role: "status" },
     );
-  return h(components[tab]);
+  const TabComponent = components[tab];
+  return TabComponent ? h(TabComponent) : null;
 }
 function renderTab() {
   const pending = ui.getSnapshot().pendingDrafts;
@@ -1550,20 +1844,28 @@ function renderTab() {
   });
 }
 
+/** @param {boolean} value */
 function setBusy(value) {
   ui.set({ activity: value ? "busy" : "idle" });
 }
+/** @param {AppUiSnapshot["view"]} id */
 function showView(id) {
   ui.set({ view: id });
 }
+/** @param {string} text */
 function setStartupStatus(text) {
   ui.set({ startupStatus: text });
 }
 function showPreviewUnavailable() {
   ui.set({ view: "startup-view", previewAvailability: "unavailable", startupStatus: "This preview is no longer signed in. Return to the owner dashboard and launch a new preview." });
 }
+/** @type {Record<"success" | "error" | "info", string>} */
 const TOAST_COLORS = { success: "var(--good)", error: "var(--bad)", info: "var(--accent)" };
 let modalToastSeq = 0;
+/**
+ * @param {string} message
+ * @param {"info" | "success" | "error"} [kind]
+ */
 function toast(message, kind = "info") {
   const modalOpen = Boolean(ui.getSnapshot().editor);
   const text = String(message);
@@ -1571,7 +1873,7 @@ function toast(message, kind = "info") {
   notifications.clean();
   if (modalOpen) ui.set({ modalToast: { message: text, seq } });
   else if (ui.getSnapshot().modalToast.message) ui.set({ modalToast: { message: "", seq } });
-  notifications.show({
+  notifications.show(/** @type {import("@mantine/notifications").NotificationData & { "data-toast-kind"?: string }} */ ({
     message,
     color: TOAST_COLORS[kind] || TOAST_COLORS.info,
     autoClose: kind === "error" ? 5000 : 2600,
@@ -1583,7 +1885,7 @@ function toast(message, kind = "info") {
     onClose: () => {
       if (ui.getSnapshot().modalToast.seq === seq) ui.set({ modalToast: { message: "", seq } });
     },
-  });
+  }));
 }
 function closeOverlay() {
   ui.set({ editor: null, edits: "clean", modalToast: { message: "", seq: ++modalToastSeq } });
@@ -1596,6 +1898,7 @@ function dismissOverlay() {
     closeOverlay();
   });
 }
+/** @param {CommandConfigRowWire | null} record */
 function editCommand(record) {
   ui.set({ editor: h(CommandEditor, { record }) });
 }
@@ -1605,7 +1908,7 @@ async function init() {
   const isCurrent = () => request === profileRequest;
   try {
     const profile = await waitForApiMe(isCurrent);
-    if (!isCurrent()) return;
+    if (!isCurrent() || !profile) return;
     state.me = profile;
     readSessionEnding = false;
     const previousGuild = state.guildId;
@@ -1629,9 +1932,10 @@ async function init() {
   } catch (error) {
     if (!isCurrent()) return;
     if (!handleAuthLoss(error)) {
+      const msg = error instanceof Error ? error.message : String(error);
       showView("startup-view");
-      setStartupStatus("Failed to load: " + (error.message || String(error)));
-      toast("Failed to load: " + error.message, "error");
+      setStartupStatus("Failed to load: " + msg);
+      toast("Failed to load: " + msg, "error");
     }
   }
 }
@@ -1649,19 +1953,20 @@ async function logout() {
       await api("/api/preview", "DELETE");
     } catch (_) {}
     clearPreviewToken();
-    window.location = "/";
+    window.location.href = "/";
     return;
   }
   clearPreviewToken();
   try {
     const response = await fetch(authUrl("/logout"), { method: "POST", credentials: "include" });
-    const data = await response.json();
-    window.location = data.return_to || "/";
+    const data = /** @type {LogoutResponseWire} */ (await response.json());
+    window.location.href = data.return_to || "/";
   } catch (_) {
-    window.location = "/";
+    window.location.href = "/";
   }
 }
 
+/** @type {AppState} */
 const state = {
   me: null,
   guilds: [],
@@ -1680,14 +1985,44 @@ function resetGuildConfig() {
   state.configRead = { activity: "idle", error: null };
 }
 
+/**
+ * @param {number} request
+ * @param {string | null} guildId
+ */
 function ownsConfigRead(request, guildId) {
   return request === configRequest && guildId === state.guildId;
 }
 
+/**
+ * @typedef {{
+ *   job: BotActionRecord,
+ *   requested: string | null,
+ *   previous: { effective: string | null, guild_override: string | null },
+ * }} PendingLogChannelEntry
+ */
+/**
+ * @typedef {{
+ *   timer: ReturnType<typeof setTimeout> | null,
+ *   dueAt: number,
+ *   retryUntil: number,
+ *   attempt: number,
+ *   flight: { kind: "idle" } | { kind: "running", promise: Promise<void> },
+ *   generation: number,
+ *   admission: number,
+ * }} LogChannelPollState
+ */
+/** @type {Map<string, PendingLogChannelEntry>} */
 const pendingLogChannelActions = new Map();
+/** @type {Map<string, LogChannelPollState>} */
 const logChannelPolls = new Map();
+/** @type {Set<() => void>} */
 const authLossCleanups = new Set();
 
+/**
+ * @param {string | null} [guildId]
+ * @param {string | null} [enrollmentId]
+ * @returns {WorkbenchViewState}
+ */
 function defaultWorkbenchView(guildId = null, enrollmentId = null) {
   return {
     guildId,
@@ -1704,6 +2039,11 @@ function clearWorkbenchViewState() {
   workbenchView = defaultWorkbenchView();
 }
 
+/**
+ * @param {string | null} guildId
+ * @param {string | null} enrollmentId
+ * @returns {WorkbenchViewState}
+ */
 function getWorkbenchView(guildId, enrollmentId) {
   if (workbenchView.guildId !== guildId || workbenchView.enrollmentId !== enrollmentId) {
     workbenchView = defaultWorkbenchView(guildId, enrollmentId);
@@ -1711,30 +2051,42 @@ function getWorkbenchView(guildId, enrollmentId) {
   return workbenchView;
 }
 
+/**
+ * @template {"rules" | "commands" | "logs"} K
+ * @param {string | null} guildId
+ * @param {string | null} enrollmentId
+ * @param {K} section
+ * @param {Partial<WorkbenchViewState[K]>} patch
+ * @returns {WorkbenchViewState[K]}
+ */
 function patchWorkbenchView(guildId, enrollmentId, section, patch) {
   const current = getWorkbenchView(guildId, enrollmentId);
   workbenchView = { ...current, [section]: { ...current[section], ...patch } };
   return workbenchView[section];
 }
 
+/** @type {{ guildId: string, caseId: string } | null} */
 let pendingCase = null;
+/** @type {{ guildId: string, userId: string } | null} */
 let pendingMember = null;
 
 function workspaceKey() {
-  return `jmodguard.workspace:${apiBase()}:${state.me.user.id}`;
+  return `jmodguard.workspace:${apiBase()}:${state.me?.user.id ?? ""}`;
 }
 
 // OAuth still returns to the allowed origin. Only workspace query fields are restored.
 const savedWorkspaceLocation = "jmodguard.list-before-login";
+/** @type {number | null} */
 let workspaceHistoryIndex = null;
 let restoringWorkspaceHistory = false;
 let pendingHistoryLeave = false;
 
+/** @param {URLSearchParams} query */
 function readWorkspaceLink(query) {
   const { list, guild, caseId } = readListLocation(query);
-  if (WORKSPACE_LISTS.has(list)) return { tab: list, guild, caseId };
+  if (list && WORKSPACE_LISTS.has(list)) return { tab: list, guild, caseId };
   const tab = query.get("tab");
-  return { tab: tabAccess.has(tab) ? tab : null, guild, caseId: null };
+  return { tab: tab && tabAccess.has(tab) ? tab : null, guild, caseId: null };
 }
 
 function rememberWorkspaceLocation() {
@@ -1748,7 +2100,8 @@ function rememberWorkspaceLocation() {
 function workspaceQueryAfterLogin() {
   const query = new URLSearchParams(location.search);
   try {
-    const remembered = new URLSearchParams(window.sessionStorage.getItem(savedWorkspaceLocation));
+    const rawRemembered = window.sessionStorage.getItem(savedWorkspaceLocation);
+    const remembered = new URLSearchParams(rawRemembered ?? "");
     window.sessionStorage.removeItem(savedWorkspaceLocation);
     if (readWorkspaceLink(query).tab) return query;
     const { tab, guild } = readWorkspaceLink(remembered);
@@ -1756,30 +2109,40 @@ function workspaceQueryAfterLogin() {
     const config = WORKSPACE_LISTS.get(tab);
     const keys = config ? listLinkKeys(config) : ["tab", "guild"];
     for (const key of keys) {
-      if (remembered.has(key)) query.set(key, remembered.get(key));
+      const rememberedValue = remembered.get(key);
+      if (rememberedValue !== null) query.set(key, rememberedValue);
     }
   } catch (_) {}
   return query;
 }
 
-function selectWorkspaceLink(query, saved = {}, enrollmentSelection) {
+/**
+ * @param {URLSearchParams} query
+ * @param {{ guildId?: string | null, tab?: string | null }} [saved]
+ * @param {string | null} [enrollmentSelection]
+ */
+function selectWorkspaceLink(query, saved = {}, enrollmentSelection = null) {
   const { tab, guild, caseId } = readWorkspaceLink(query);
   const available = state.guilds.filter((entry) => entry.enrolled !== false);
   const guildTab = isGuildTab(tab);
   const linkedGuilds = guildTab ? available : state.guilds;
-  const linkedGuild = tab && linkedGuilds.find((entry) => entry.id === guild);
+  const linkedGuild = tab ? linkedGuilds.find((entry) => entry.id === guild) : undefined;
   const retainedEnrollment = state.guilds.find((entry) => entry.id === enrollmentSelection);
   const savedGuilds = saved.tab === "server-enrollment" ? state.guilds : available;
   state.guildId = linkedGuild?.id || retainedEnrollment?.id ||
     savedGuilds.find((entry) => entry.id === saved.guildId)?.id || available[0]?.id || null;
   state.tab = workspaceTab(tab ? (guildTab && guild && !linkedGuild ? null : tab)
-    : retainedEnrollment ? "server-enrollment" : saved.tab);
-  pendingCase = linkedGuild && state.tab === "cases" && caseId ? { guildId: guild, caseId } : null;
+    : retainedEnrollment ? "server-enrollment" : (saved.tab ?? null));
+  pendingCase = linkedGuild && guild && state.tab === "cases" && caseId ? { guildId: guild, caseId } : null;
 }
 
+/**
+ * @param {URLSearchParams | null} [destination]
+ * @param {URLSearchParams} [query]
+ */
 function workspaceQuery(destination = null, query = new URLSearchParams(location.search)) {
   const { list, guild, caseId } = readListLocation(query);
-  const existingList = WORKSPACE_LISTS.get(list);
+  const existingList = list ? WORKSPACE_LISTS.get(list) : undefined;
   if (existingList && (list !== state.tab || guild !== state.guildId)) {
     for (const key of listLinkKeys(existingList)) query.delete(key);
   }
@@ -1796,11 +2159,15 @@ function workspaceQuery(destination = null, query = new URLSearchParams(location
       for (const [key, value] of destination) query.set(key, value);
     }
     // Preserve each entry’s page size even after another server changes the preference.
-    if (config && state.guildId) query.set("page_size", listPageSize(config, query.get("page_size")));
+    if (config && state.guildId) query.set("page_size", String(listPageSize(config, query.get("page_size"))));
   }
   return query;
 }
 
+/**
+ * @param {URLSearchParams} query
+ * @param {boolean} [push]
+ */
 function writeWorkspaceLocation(query, push = false) {
   const index = history.state?.workspaceIndex;
   const previousIndex = Number.isSafeInteger(index) && index >= 0 ? index : 0;
@@ -1823,6 +2190,7 @@ function writeWorkspaceLocation(query, push = false) {
   }
 }
 
+/** @param {boolean} [push] */
 function clearCaseLocation(push = false) {
   const query = new URLSearchParams(location.search);
   if (!readListLocation(query).caseId) return;
@@ -1830,10 +2198,13 @@ function clearCaseLocation(push = false) {
   writeWorkspaceLocation(query, push);
 }
 
-function restoreWorkspace(enrollmentSelection) {
+/** @param {string | null} [enrollmentSelection] */
+function restoreWorkspace(enrollmentSelection = null) {
+  /** @type {{ guildId?: string | null, tab?: string | null }} */
   let saved = {};
   try {
-    saved = JSON.parse(window.localStorage.getItem(workspaceKey())) || {};
+    const raw = window.localStorage.getItem(workspaceKey());
+    saved = (raw ? JSON.parse(raw) : null) || {};
   } catch (_) {
     /* Storage may be unavailable. */
   }
@@ -1842,6 +2213,7 @@ function restoreWorkspace(enrollmentSelection) {
   writeWorkspaceLocation(workspaceQuery(null, query));
 }
 
+/** @param {PopStateEvent} event */
 function restoreWorkspaceHistory(event) {
   const index = event.state?.workspaceIndex;
   if (index === workspaceHistoryIndex) {
@@ -1859,8 +2231,12 @@ function restoreWorkspaceHistory(event) {
       void showWorkspacePage(previousGuild, previousTab);
     });
   };
+  /**
+   * @param {number} expectedIndex
+   * @param {unknown} fromIndex
+   */
   const reject = (expectedIndex, fromIndex) => {
-    if (!Number.isSafeInteger(fromIndex) || fromIndex === expectedIndex) {
+    if (typeof fromIndex !== "number" || !Number.isSafeInteger(fromIndex) || fromIndex === expectedIndex) {
       restoringWorkspaceHistory = false;
       return;
     }
@@ -1915,11 +2291,21 @@ function currentDrafts() {
   return ui.getSnapshot().drafts;
 }
 
+/**
+ * @param {readonly string[] | undefined} savedFields
+ * @param {string | null | undefined} group
+ */
 function captureDrafts(savedFields, group) {
   return Object.fromEntries(Object.entries(currentDrafts()).filter(([key, draft]) =>
     savedFields ? !savedFields.includes(key) : !group || draft.group !== group));
 }
 
+/**
+ * @param {string | null} guildId
+ * @param {string | null} tab
+ * @param {Record<string, DraftEntry>} drafts
+ * @param {string | null | undefined} enrollmentId
+ */
 function retainDrafts(guildId, tab, drafts, enrollmentId) {
   if (guildId !== state.guildId || tab !== state.tab) return;
   if (state.config && enrollmentId !== state.config.enrollment_id) return;
@@ -1927,6 +2313,13 @@ function retainDrafts(guildId, tab, drafts, enrollmentId) {
     pendingDrafts: state.config ? null : { guildId, tab, drafts, enrollmentId } });
 }
 
+/**
+ * @template [E=unknown]
+ * @param {(event: E) => unknown} handler
+ * @param {E} [event]
+ * @param {readonly string[]} [savedFields]
+ * @param {string | null} [group]
+ */
 async function handleEvent(handler, event, savedFields, group) {
   if ((ui.getSnapshot().activity === "busy")) return;
   const guildId = state.guildId, tab = state.tab, enrollmentId = state.config?.enrollment_id ?? ui.getSnapshot().pendingDrafts?.enrollmentId;
@@ -1934,8 +2327,8 @@ async function handleEvent(handler, event, savedFields, group) {
   const discardSeq = leaveDiscardSeq;
   const drafts = captureDrafts(savedFields, group);
   try {
-    const result = handler(event);
-    if (result && typeof result.then === "function") {
+    const result = handler(/** @type {E} */ (event));
+    if (result && typeof result === "object" && "then" in result && typeof result.then === "function") {
       setBusy(true);
       await result;
       if (revision !== ui.getSnapshot().contentRevision && discardSeq === leaveDiscardSeq) {
@@ -1949,7 +2342,11 @@ async function handleEvent(handler, event, savedFields, group) {
   }
 }
 
-async function showWorkspacePage(previousGuild, previousTab) {
+/**
+ * @param {string | null} previousGuild
+ * @param {string | null} [previousTab]
+ */
+async function showWorkspacePage(previousGuild, previousTab = null) {
   if (state.guildId !== previousGuild) resetGuildConfig();
   ui.set({
     view: "main-view", pendingDrafts: null, drafts: {}, draftBaselines: {},
@@ -1963,14 +2360,18 @@ async function showWorkspacePage(previousGuild, previousTab) {
   }
 }
 
-function navigate(tab, destination) {
+/**
+ * @param {string} tab
+ * @param {URLSearchParams | null} [destination]
+ */
+function navigate(tab, destination = null) {
   if (restoringWorkspaceHistory) return false;
   return runAfterLeave(() => {
     state.tab = workspaceTab(tab);
     const query = workspaceQuery(destination);
     if (state.tab !== "cases" || destination) {
       const { caseId } = readListLocation(query);
-      pendingCase = caseId ? { guildId: state.guildId, caseId } : null;
+      pendingCase = caseId && state.guildId ? { guildId: state.guildId, caseId } : null;
     }
     writeWorkspaceLocation(query, true);
     void showWorkspacePage(state.guildId);
@@ -1988,6 +2389,7 @@ function isSystemAdmin() {
 // Web UI access in the selected server: "manage" (owner or Manage Server),
 // or a level a server admin mapped to one of the user's Discord roles. The API
 // enforces every level; hiding controls here is only presentation.
+/** @returns {MeGuildAccess} */
 function guildAccess() {
   const access = selectedGuild()?.access;
   return typeof access === "string" && Object.hasOwn(GUILD_ACCESS_RANK, access) ? access : "none";
@@ -2005,6 +2407,7 @@ function canBanMembers() {
   return !isPreview() && guildAccess() !== "none" && selectedGuild()?.can_ban_members === true;
 }
 
+/** @param {Pick<WorkspaceSnapshot, "activity" | "edits">} uiState */
 function workspaceStatus(uiState) {
   return workspaceStatusFor(uiState, {
     preview: isPreview(),
@@ -2021,12 +2424,16 @@ function canHandleDeletions() {
 }
 
 function enrollmentUnavailable() {
-  return ["guild_enrollment_inactive", "guild_enrollment_changed", "server_admin_access_denied"]
-    .includes(state.configRead.errorCode);
+  return Boolean(state.configRead.errorCode) &&
+    ["guild_enrollment_inactive", "guild_enrollment_changed", "server_admin_access_denied"]
+      .includes(state.configRead.errorCode ?? "");
 }
 
+/** @param {string | null | undefined} tab */
 function tabAllowed(tab) {
+  if (!tab) return false;
   const access = tabAccess.get(tab);
+  if (!access) return false;
   if (isGuildTab(tab) && selectedGuild()?.enrolled === false) return false;
   if (access === "owner") return isBotOwner();
   if (access === "bot-servers") return isBotOwner() || isSystemAdmin();
@@ -2034,11 +2441,15 @@ function tabAllowed(tab) {
   if (access === "deletions") return canHandleDeletions();
   if (access === "approver") return isSystemAdmin();
   if (access === "system-logs") return isBotOwner() || isSystemAdmin();
-  return GUILD_ACCESS_RANK[guildAccess()] >= GUILD_ACCESS_RANK[access];
+  return GUILD_ACCESS_RANK[guildAccess()] >= GUILD_ACCESS_RANK[/** @type {MeGuildAccess} */ (access)];
 }
 
+/**
+ * @param {string | null | undefined} tab
+ * @returns {string | null}
+ */
 function workspaceTab(tab) {
-  if (tabAllowed(tab)) return tab;
+  if (tab && tabAllowed(tab)) return tab;
   if (tabAllowed("dashboard")) return "dashboard";
   if (tabAllowed("deletions")) return "deletions";
   if (isSystemAdmin() && !state.me?.can_enroll_server) return "server-approvals";
@@ -2048,7 +2459,8 @@ function workspaceTab(tab) {
 
 // Deletions loads its own membership token; a moderator may have no dashboard access.
 function tabNeedsGuildConfig() {
-  return Object.hasOwn(GUILD_ACCESS_RANK, tabAccess.get(state.tab));
+  const access = state.tab ? tabAccess.get(state.tab) : undefined;
+  return Boolean(access) && Object.hasOwn(GUILD_ACCESS_RANK, /** @type {string} */ (access));
 }
 
 async function loadWorkspaceConfig() {
@@ -2061,6 +2473,7 @@ async function loadWorkspaceConfig() {
   if (tabNeedsGuildConfig() && await loadConfig() && tabNeedsGuildConfig()) renderTab();
 }
 
+/** @type {{ kind: "absent" } | { kind: "captured", token: string }} */
 let previewCapability = { kind: "absent" };
 
 function capturedPreviewToken() {
@@ -2128,6 +2541,7 @@ function stopPrivateWatchers() {
   for (const key of pendingLogChannelActions.keys()) clearPendingLogChannelEntry(key);
 }
 
+/** @param {unknown} error */
 function handleAuthLoss(error) {
   if (!isUnauthenticated(error)) return false;
   stopPrivateWatchers();
@@ -2139,7 +2553,7 @@ function handleAuthLoss(error) {
     return true;
   }
   if (ui.getSnapshot().view !== "login-view") {
-    if (WORKSPACE_LISTS.has(state.tab) && state.guildId) flushPendingListSearch(state.tab, state.guildId);
+    if (state.tab && WORKSPACE_LISTS.has(state.tab) && state.guildId) flushPendingListSearch(state.tab, state.guildId);
     state.me = null;
     state.guilds = [];
     state.guildId = null;
@@ -2148,10 +2562,15 @@ function handleAuthLoss(error) {
   return true;
 }
 
+/** @param {unknown} error */
 function reportApiError(error) {
-  if (!handleAuthLoss(error)) toast(error.message || String(error), error.code === "save_pending" ? "info" : "error");
+  if (!handleAuthLoss(error)) {
+    const err = /** @type {AppApiError | null} */ (error && typeof error === "object" ? error : null);
+    toast(err?.message || String(error), err?.code === "save_pending" ? "info" : "error");
+  }
 }
 
+/** @param {number} ms */
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -2160,12 +2579,22 @@ function returnFromPreview() {
   clearPreviewToken();
 }
 
+/**
+ * @param {string} path
+ * @param {string} [method]
+ */
 function pageEnrollment(path, method = "GET") {
   return pageEnrollmentFor(path, method, state.guildId, state.config?.enrollment_id);
 }
 
+/**
+ * @param {string} path
+ * @param {string} method
+ * @returns {RequestInit & { headers: Record<string, string> }}
+ */
 function credentialedOpts(path, method) {
   // credentials: include so cross-origin CDN SPA (JMODGUARD_API_BASE) sends the session cookie.
+  /** @type {RequestInit & { headers: Record<string, string> }} */
   const opts = { method, headers: {}, credentials: "include", cache: "no-store" };
   const enrollment = pageEnrollment(path, method);
   if (enrollment) opts.headers["x-jmodguard-enrollment"] = enrollment;
@@ -2174,31 +2603,61 @@ function credentialedOpts(path, method) {
   return opts;
 }
 
+/**
+ * @param {unknown} data
+ * @param {number} status
+ * @param {number} [retryAfterMs]
+ * @returns {never}
+ */
 function throwApiFailure(data, status, retryAfterMs) {
-  const msg = data && (data.error || data.message) ? data.error || data.message : `HTTP ${status}`;
-  const error = apiError(msg, status, retryAfterMs);
-  error.code = data && data.code;
+  const payload = /** @type {{ error?: unknown, message?: unknown, code?: string | null } | null} */ (
+    data && typeof data === "object" ? data : null
+  );
+  const msg = payload && (payload.error || payload.message) ? String(payload.error || payload.message) : `HTTP ${status}`;
+  const error = /** @type {AppApiError} */ (apiError(msg, status, retryAfterMs));
+  error.code = payload ? payload.code : undefined;
   if (error.code === "preview_expired") leaveExpiredPreview();
   else handleAuthLoss(error);
   throw error;
 }
 
+/**
+ * @template [T=unknown]
+ * @param {string} path
+ * @param {string} [method]
+ * @param {unknown} [body]
+ * @param {AbortSignal} [signal]
+ * @param {() => Promise<unknown>} [reconcileRecovered]
+ * @returns {Promise<T>}
+ */
 async function api(path, method = "GET", body = null, signal, reconcileRecovered) {
   const save = ["POST", "PUT"].includes(method) &&
     /^\/api\/guilds\/\d+\/(settings|rules|badwords|known-spam|known-bad-images|commands|templates|copy|logfilters|case-delete-roles|access-roles)(?:\/|$)/.test(path) &&
     (method !== "POST" || body !== null);
-  if (save) return submitSave(path, method, body, signal, reconcileRecovered);
+  if (save) return /** @type {Promise<T>} */ (submitSave(path, method, body, signal, reconcileRecovered));
   return apiRequest(path, method, body, signal);
 }
 
+/**
+ * @param {string} path
+ * @param {string} method
+ * @param {unknown} body
+ * @param {AbortSignal} [signal]
+ * @param {() => Promise<unknown>} [reconcileRecovered]
+ * @returns {Promise<unknown>}
+ */
 async function submitSave(path, method, body, signal, reconcileRecovered) {
   // A remount reads the current role revision while retaining an unresolved
   // role draft. Match that intent by its roles, then look up the captured revision.
   const roleSave = method === "PUT" && /^\/api\/guilds\/\d+\/(case-delete-roles|access-roles)$/.test(path);
-  const canonical = canonicalSaveBody(roleSave ? { roles: body.roles } : body);
+  const bodyRecord = /** @type {Record<string, unknown>} */ (body && typeof body === "object" ? body : {});
+  const canonical = canonicalSaveBody(roleSave ? { roles: bodyRecord.roles } : body);
   const key = `${workspaceKey()}:save:${method}:${path}:${JSON.stringify(canonical)}`;
   const enrollment = pageEnrollment(path, method);
-  let raw, saved;
+  /** @type {string | null} */
+  let raw;
+  /** @type {{ id?: unknown, enrollment?: unknown, revision?: unknown } | null} */
+  let saved;
   /** @type {"submit" | "lookup"} */
   let saveMode;
   try {
@@ -2209,20 +2668,20 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
   }
   // Only a new save needs the initial read. An unresolved save already owns
   // its original revision and must remain lookup-only while that read is pending.
-  if (roleSave && saveMode === "submit" && !body.revision) {
+  if (roleSave && saveMode === "submit" && !bodyRecord.revision) {
     throw new Error("Roles have not loaded yet. Wait for them to load before saving.");
   }
   try {
     saved = raw ? JSON.parse(raw) : {
       id: (crypto.randomUUID() + crypto.randomUUID()).replaceAll("-", ""),
       enrollment,
-      ...(roleSave ? { revision: body.revision } : {}),
+      ...(roleSave ? { revision: bodyRecord.revision } : {}),
     };
     setSessionItemWithReadCacheFallback(window.sessionStorage, key, JSON.stringify(saved));
   } catch (_) {
     throw new Error("Browser session storage must be available and valid to safely save changes.");
   }
-  if (!saved || !/^[0-9a-f]{64}$/.test(saved.id) || saved.enrollment !== enrollment ||
+  if (!saved || typeof saved.id !== "string" || !/^[0-9a-f]{64}$/.test(saved.id) || saved.enrollment !== enrollment ||
     (roleSave && typeof saved.revision !== "string")) {
     if (
       await confirmAction(
@@ -2235,7 +2694,7 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
     throw new Error("Saved request was not submitted. Reload and review this server before saving again.");
   }
   try {
-    const capturedBody = roleSave ? { ...body, revision: saved.revision } : body;
+    const capturedBody = roleSave ? { ...bodyRecord, revision: saved.revision } : body;
     let result = await apiRequest(path, method, capturedBody, signal, {
       "x-jmodguard-save": saved.id,
       "x-jmodguard-save-lookup": saveMode === "lookup" ? "1" : "0",
@@ -2247,10 +2706,14 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
     try { window.sessionStorage.removeItem(key); } catch (_) { /* A retained ID only queries its result. */ }
     // The page may already include this commit, or a newer edit. Reconcile
     // current configuration instead of applying a historical patch again.
-    return saveMode === "lookup" ? { ...result, config_patch: null } : result;
+    return saveMode === "lookup"
+      ? { ...(result && typeof result === "object" ? /** @type {Record<string, unknown>} */ (result) : {}), config_patch: null }
+      : result;
   } catch (error) {
     // A lookup-only attempt never submits a new save, whether or not the server answered it.
-    if (saveMode === "lookup" && error && typeof error === "object") error.saveLookup = true;
+    if (saveMode === "lookup" && error && typeof error === "object") {
+      /** @type {AppApiError} */ (error).saveLookup = true;
+    }
     if (saveFailureState(error) === "expired") {
       try { window.sessionStorage.removeItem(key); } catch (_) { /* Keep lookup-only behavior if storage fails. */ }
     }
@@ -2268,12 +2731,21 @@ async function submitSave(path, method, body, signal, reconcileRecovered) {
   }
 }
 
+/**
+ * @template [T=unknown]
+ * @param {string} path
+ * @param {string} [method]
+ * @param {unknown} [body]
+ * @param {AbortSignal} [signal]
+ * @param {Record<string, string>} [headers]
+ * @returns {Promise<T>}
+ */
 async function apiRequest(path, method = "GET", body = null, signal, headers = {}) {
   const opts = credentialedOpts(path, method);
   Object.assign(opts.headers, headers);
   const controller = signal ? null : new AbortController();
   const timeout = controller ? setTimeout(() => controller.abort(), 30000) : null;
-  opts.signal = signal || controller.signal;
+  opts.signal = signal || controller?.signal;
   try {
     if (body !== null) {
       opts.headers["content-type"] = "application/json";
@@ -2281,16 +2753,19 @@ async function apiRequest(path, method = "GET", body = null, signal, headers = {
     }
     const res = await fetch(apiUrl(path), opts);
     const text = await res.text();
+    /** @type {unknown} */
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
     } catch (_) {
       data = text;
     }
-    if (!res.ok || data?.code === "save_pending") throwApiFailure(data, res.status, parseRetryAfterMs(res.headers.get("retry-after"), Number.MAX_SAFE_INTEGER / 1000));
-    return data;
+    const code = data && typeof data === "object" && "code" in data ? data.code : undefined;
+    if (!res.ok || code === "save_pending") throwApiFailure(data, res.status, parseRetryAfterMs(res.headers.get("retry-after"), Number.MAX_SAFE_INTEGER / 1000));
+    return /** @type {T} */ (data);
   } catch (e) {
-    if (e && (e.name === "AbortError" || e.name === "TimeoutError")) {
+    const errName = e && typeof e === "object" && "name" in e ? e.name : undefined;
+    if (errName === "AbortError" || errName === "TimeoutError") {
       throw apiError(
         signal ? "Failed to fetch" : "Request timed out. Refresh to verify saved state before trying again.",
       );
@@ -2301,14 +2776,22 @@ async function apiRequest(path, method = "GET", body = null, signal, headers = {
   }
 }
 
+/**
+ * @template [T=unknown]
+ * @param {string} path
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<T>}
+ */
 function apiRead(path, signal) {
   return api(path, "POST", null, signal);
 }
 
+/** @param {string} path */
 async function fetchPrivate(path) {
   const opts = credentialedOpts(path, "GET");
   const res = await fetch(apiUrl(path), opts);
   if (!res.ok) {
+    /** @type {unknown} */
     let data = null;
     try {
       data = JSON.parse(await res.text());
@@ -2318,6 +2801,10 @@ async function fetchPrivate(path) {
   return res.blob();
 }
 
+/**
+ * @param {string} path
+ * @param {string} [filename]
+ */
 async function downloadPrivate(path, filename) {
   const blob = await fetchPrivate(path);
   const url = URL.createObjectURL(blob);
@@ -2331,6 +2818,12 @@ async function downloadPrivate(path, filename) {
   URL.revokeObjectURL(url);
 }
 
+/**
+ * @param {string} path
+ * @param {string} method
+ * @param {Record<string, unknown>} body
+ * @returns {Promise<BotActionRecord>}
+ */
 async function submitBotAction(path, method, body) {
   const canonicalBody = Object.fromEntries(
     Object.keys(body)
@@ -2342,6 +2835,7 @@ async function submitBotAction(path, method, body) {
   const guildId = path.split("/")[3];
   if (!enrollmentId || guildId !== state.guildId)
     throw new Error("Reload this server before requesting an action.");
+  /** @type {{ request_id?: unknown, enrollment_id?: unknown } | null} */
   let saved;
   try {
     const raw = window.sessionStorage.getItem(key);
@@ -2369,14 +2863,16 @@ async function submitBotAction(path, method, body) {
     );
   }
   const requestId = saved.request_id;
+  /** @type {BotActionRecord} */
   let job;
   try {
-    job = await api(path, method, { ...body, request_id: requestId });
+    job = /** @type {BotActionRecord} */ (await api(path, method, { ...body, request_id: requestId }));
   } catch (error) {
+    const err = /** @type {AppApiError | null} */ (error && typeof error === "object" ? error : null);
     if (
-      ((error.status === 410 && error.code === "action_request_expired") ||
-        (error.status === 400 && error.code === "action_request_invalid") ||
-        (error.status === 409 && error.code === "action_enrollment_changed")) &&
+      ((err?.status === 410 && err.code === "action_request_expired") ||
+        (err?.status === 400 && err.code === "action_request_invalid") ||
+        (err?.status === 409 && err.code === "action_enrollment_changed")) &&
       (await confirmAction(
         "The earlier action may already have run, and its result may no longer be listed. Have you checked Bot actions and Discord, and want to clear this saved request? This will not submit another action.",
         { title: "Clear saved request", confirmLabel: "Clear request", destructive: true },
@@ -2393,7 +2889,7 @@ async function submitBotAction(path, method, body) {
     !job ||
     typeof job.id !== "string" ||
     job.guild_id !== guildId ||
-    job.actor_id !== state.me.user.id ||
+    job.actor_id !== state.me?.user.id ||
     job.enrollment_id !== enrollmentId ||
     botActionPhase(job) === "invalid"
   ) {
@@ -2419,32 +2915,52 @@ async function submitBotAction(path, method, body) {
   return job;
 }
 
+/** @param {string} event */
 function logChannelRow(event) {
   return state.config?.log_channels?.find((row) => row.event === event);
 }
 
-function logChannelActionKey(job) {
-  return `${job.guild_id}:${job.enrollment_id}:${job.action.event}`;
+/** @param {BotActionRecord} job */
+function logChannelActionEvent(job) {
+  return "event" in job.action && typeof job.action.event === "string" ? job.action.event : "";
 }
 
+/** @param {BotActionRecord} job */
+function logChannelActionChannelId(job) {
+  return "channel_id" in job.action && typeof job.action.channel_id === "string" ? job.action.channel_id : null;
+}
+
+/** @param {BotActionRecord} job */
+function logChannelActionKey(job) {
+  return `${job.guild_id}:${job.enrollment_id}:${logChannelActionEvent(job)}`;
+}
+
+/** @param {string} key */
 function clearPendingLogChannelEntry(key) {
   const entry = pendingLogChannelActions.get(key);
   pendingLogChannelActions.delete(key);
   if (!entry) return;
   const groupKey = logChannelPollKey(entry.job);
   if (![...pendingLogChannelActions.values()].some(item => logChannelPollKey(item.job) === groupKey)) {
-    clearTimeout(logChannelPolls.get(groupKey)?.timer);
+    const existingPoll = logChannelPolls.get(groupKey);
+    if (existingPoll?.timer != null) clearTimeout(existingPoll.timer);
     logChannelPolls.delete(groupKey);
   }
 }
 
+/**
+ * @param {WorkspaceConfig | null} config
+ * @param {string | null} guildId
+ */
 function overlayPendingLogChannels(config, guildId) {
   if (!config?.enrollment_id) return [];
+  /** @type {Array<{ key: string, entry: PendingLogChannelEntry }>} */
   const overlaid = [];
   for (const [key, entry] of pendingLogChannelActions) {
     const job = entry.job;
     if (job.guild_id !== guildId || job.enrollment_id !== config.enrollment_id) continue;
-    const row = config.log_channels?.find((candidate) => candidate.event === job.action.event);
+    const eventName = logChannelActionEvent(job);
+    const row = config.log_channels?.find((candidate) => candidate.event === eventName);
     if (!row) continue;
     row.effective = entry.requested;
     row.guild_override = entry.requested;
@@ -2462,6 +2978,7 @@ function renderLogChannelsPreservingDrafts() {
   renderTab();
 }
 
+/** @param {BotActionRecord} job */
 function applyQueuedLogChannel(job) {
   if (
     !actionIsLogChannel(job) ||
@@ -2469,7 +2986,7 @@ function applyQueuedLogChannel(job) {
     job.enrollment_id !== state.config?.enrollment_id
   )
     return false;
-  const row = logChannelRow(job.action.event);
+  const row = logChannelRow(logChannelActionEvent(job));
   if (!row) return false;
   const active = botActionPhase(job) === "active";
   const terminal = ["succeeded", "terminal"].includes(botActionPhase(job));
@@ -2491,13 +3008,14 @@ function applyQueuedLogChannel(job) {
       effective: row.effective ?? null,
       guild_override: row.guild_override ?? null,
     };
-  const requested = job.action.channel_id ?? null;
+  const requested = logChannelActionChannelId(job);
   row.effective = requested;
   row.guild_override = requested;
   if (job.state === "succeeded") {
     clearPendingLogChannelEntry(key);
     row.pending_action = null;
   } else {
+    /** @type {PendingLogChannelEntry} */
     const entry = {
       job,
       requested,
@@ -2508,7 +3026,7 @@ function applyQueuedLogChannel(job) {
     if (poll && existing?.job.id !== job.id) {
       poll.attempt = 0;
       ++poll.admission;
-      poll.dueAt = Math.max(poll.dueAt, Date.now() + actionReconcileDelays[0]);
+      poll.dueAt = Math.max(poll.dueAt, Date.now() + (actionReconcileDelays[0] ?? 0));
     }
     row.pending_action = { id: job.id, state: job.state, previous };
   }
@@ -2520,18 +3038,21 @@ function applyQueuedLogChannel(job) {
   return true;
 }
 
+/** @param {BotActionRecord} job */
 function logChannelPollKey(job) {
   return `${job.guild_id}:${job.enrollment_id}`;
 }
 
+/** @param {BotActionRecord} job */
 function logChannelPollVisible(job) {
   return document.visibilityState === "visible" && state.tab === "logchannels" &&
     state.guildId === job.guild_id && state.config?.enrollment_id === job.enrollment_id;
 }
 
+/** @param {boolean} [invalidate] */
 function pauseLogChannelPolls(invalidate = false) {
   for (const poll of logChannelPolls.values()) {
-    clearTimeout(poll.timer);
+    if (poll.timer !== null) clearTimeout(poll.timer);
     poll.timer = null;
     if (invalidate) ++poll.generation;
   }
@@ -2541,11 +3062,12 @@ function resumeLogChannelPolls() {
   for (const { job } of pendingLogChannelActions.values()) scheduleLogChannelReconcile(job);
 }
 
+/** @param {BotActionRecord} job */
 function scheduleLogChannelReconcile(job) {
   const key = logChannelPollKey(job);
   let poll = logChannelPolls.get(key);
   if (!poll) {
-    poll = { timer: null, dueAt: Date.now() + actionReconcileDelays[0], retryUntil: 0, attempt: 0, flight: { kind: "idle" }, generation: 0, admission: 0 };
+    poll = { timer: null, dueAt: Date.now() + (actionReconcileDelays[0] ?? 0), retryUntil: 0, attempt: 0, flight: { kind: "idle" }, generation: 0, admission: 0 };
     logChannelPolls.set(key, poll);
   }
   if (poll.timer !== null || poll.flight.kind === "running" || !logChannelPollVisible(job) ||
@@ -2553,12 +3075,19 @@ function scheduleLogChannelReconcile(job) {
   poll.timer = setTimeout(() => {
     poll.timer = null;
     if (!logChannelPollVisible(job)) return;
-    if (Date.now() < poll.dueAt) return scheduleLogChannelReconcile(job);
+    if (Date.now() < poll.dueAt) {
+      scheduleLogChannelReconcile(job);
+      return;
+    }
     const current = [...pendingLogChannelActions.values()].find(item => logChannelPollKey(item.job) === key);
-    if (current) return reconcileQueuedLogChannel(current.job);
+    if (current) void reconcileQueuedLogChannel(current.job);
   }, Math.min(Math.max(0, poll.dueAt - Date.now()), 2147483647));
 }
 
+/**
+ * @param {BotActionRecord} original
+ * @returns {Promise<void>}
+ */
 async function reconcileQueuedLogChannel(original) {
   const entry = pendingLogChannelActions.get(logChannelActionKey(original));
   if (!entry || entry.job.id !== original.id || original.guild_id !== state.guildId ||
@@ -2566,9 +3095,10 @@ async function reconcileQueuedLogChannel(original) {
   const key = logChannelPollKey(original);
   scheduleLogChannelReconcile(original);
   const poll = logChannelPolls.get(key);
+  if (!poll) return;
   if (poll.flight.kind === "running") return poll.flight.promise;
   if (Date.now() < poll.retryUntil || ((poll.attempt > 0 || poll.admission > 0) && Date.now() < poll.dueAt)) return;
-  clearTimeout(poll.timer);
+  if (poll.timer !== null) clearTimeout(poll.timer);
   poll.timer = null;
   const generation = poll.generation;
   const admission = poll.admission;
@@ -2577,8 +3107,10 @@ async function reconcileQueuedLogChannel(original) {
     let retryUntil = 0;
     try {
       const entries = [...pendingLogChannelActions.values()].filter(item => logChannelPollKey(item.job) === key);
+      /** @type {readonly BotActionRecord[]} */
       const jobs = entries.some(item => botActionPhase(item.job) === "active")
-        ? await apiRead(`/api/guilds/${original.guild_id}/actions`) : [];
+        ? /** @type {readonly BotActionRecord[]} */ (await apiRead(`/api/guilds/${original.guild_id}/actions`))
+        : [];
       for (const item of entries) {
         if (!current() || document.visibilityState !== "visible") break;
         try {
@@ -2586,12 +3118,14 @@ async function reconcileQueuedLogChannel(original) {
         } catch (error) {
           if (isUnauthenticated(error)) throw error;
           // One unavailable mapping must not strand other terminal receipts.
-          retryUntil = Math.max(retryUntil, Date.now() + (error.retryAfterMs || 0));
+          const retryMs = error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;
+          retryUntil = Math.max(retryUntil, Date.now() + retryMs);
         }
       }
     } catch (error) {
       if (isUnauthenticated(error)) return;
-      retryUntil = Math.max(retryUntil, Date.now() + (error.retryAfterMs || 0));
+      const retryMs = error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;
+      retryUntil = Math.max(retryUntil, Date.now() + retryMs);
     } finally {
       poll.flight = { kind: "idle" };
       if (logChannelPolls.get(key) === poll) {
@@ -2607,10 +3141,16 @@ async function reconcileQueuedLogChannel(original) {
   return poll.flight.promise;
 }
 
+/**
+ * @param {BotActionRecord} original
+ * @param {readonly BotActionRecord[]} jobs
+ * @param {() => boolean} current
+ */
 async function reconcileLogChannelEntry(original, jobs, current) {
   const key = logChannelActionKey(original);
+  const eventName = logChannelActionEvent(original);
   let entry = pendingLogChannelActions.get(key);
-  let row = logChannelRow(original.action.event);
+  let row = logChannelRow(eventName);
   if (
     !current() ||
     !entry ||
@@ -2622,11 +3162,12 @@ async function reconcileLogChannelEntry(original, jobs, current) {
   )
     return;
   const originalTerminal = ["succeeded", "terminal"].includes(botActionPhase(original));
+  /** @type {BotActionRecord | undefined} */
   let job = original;
   if (!originalTerminal) {
     job = jobs.find((candidate) => candidate.id === original.id);
     entry = pendingLogChannelActions.get(key);
-    row = logChannelRow(original.action.event);
+    row = logChannelRow(eventName);
     if (
       !current() ||
       !entry ||
@@ -2658,10 +3199,13 @@ async function reconcileLogChannelEntry(original, jobs, current) {
     return;
   }
 
+  /** @type {LogChannelDetailResponseWire} */
   let authoritative;
   try {
-    authoritative = await apiRead(
-      `/api/guilds/${original.guild_id}/logchannels/${encodeURIComponent(original.action.event)}`,
+    authoritative = /** @type {LogChannelDetailResponseWire} */ (
+      await apiRead(
+        `/api/guilds/${original.guild_id}/logchannels/${encodeURIComponent(eventName)}`,
+      )
     );
   } catch (error) {
     if (isUnauthenticated(error)) return;
@@ -2669,7 +3213,7 @@ async function reconcileLogChannelEntry(original, jobs, current) {
     throw error;
   }
   entry = pendingLogChannelActions.get(key);
-  row = logChannelRow(original.action.event);
+  row = logChannelRow(eventName);
   if (
     !current() ||
     !entry ||
@@ -2688,8 +3232,14 @@ async function reconcileLogChannelEntry(original, jobs, current) {
   toast(`Log-channel action ${job.state}: ${job.outcome || "the saved mapping was not changed"}`, "error");
 }
 
+/**
+ * @param {() => boolean} isCurrent
+ * @returns {Promise<MeResponseWire | undefined>}
+ */
 async function waitForApiMe(isCurrent) {
+  /** @type {{ kind: "unused" } | { kind: "running", startedAt: number }} */
   let warmup = { kind: "unused" };
+  /** @type {{ kind: "unused" } | { kind: "running", startedAt: number }} */
   let reachability = { kind: "unused" };
   let delay = 500;
   let startupDisplay = "unshown";
@@ -2698,22 +3248,23 @@ async function waitForApiMe(isCurrent) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ORIGIN_REACHABILITY_BUDGET_MS);
     try {
-      const me = await apiRead("/api/me", controller.signal);
+      const me = /** @type {MeResponseWire} */ (await apiRead("/api/me", controller.signal));
       return me;
     } catch (e) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return undefined;
       if (!isOriginStarting(e)) throw e;
+      const err = /** @type {AppApiError | null} */ (e && typeof e === "object" ? e : null);
       const now = Date.now();
       if (isApiWarmup(e)) {
         reachability = { kind: "unused" };
         if (warmup.kind === "unused") warmup = { kind: "running", startedAt: attemptStarted };
         if (now - warmup.startedAt >= API_WARMUP_BUDGET_MS) {
-          throw apiError(originGaveUpMessage(e), e.status || 0, 0);
+          throw apiError(originGaveUpMessage(e), err?.status || 0, 0);
         }
       } else {
         if (reachability.kind === "unused") reachability = { kind: "running", startedAt: attemptStarted };
         if (now - reachability.startedAt >= ORIGIN_REACHABILITY_BUDGET_MS) {
-          throw apiError(originGaveUpMessage(e), e.status || 0, 0);
+          throw apiError(originGaveUpMessage(e), err?.status || 0, 0);
         }
       }
       if (startupDisplay === "unshown") {
@@ -2721,14 +3272,16 @@ async function waitForApiMe(isCurrent) {
         showView("startup-view");
         setStartupStatus("Waiting for the API to finish starting…");
       }
-      await sleep(Math.max(e.retryAfterMs || 0, delay));
+      await sleep(Math.max(err?.retryAfterMs || 0, delay));
       delay = Math.min(Math.floor(delay * 1.5), 2000);
     } finally {
       clearTimeout(timer);
     }
   }
+  return undefined;
 }
 
+/** @returns {Promise<boolean | undefined>} */
 async function loadConfig() {
   const guildId = state.guildId;
   const request = ++configRequest;
@@ -2741,7 +3294,7 @@ async function loadConfig() {
   state.configRead.errorCode = null;
   if (!state.config) renderTab();
   try {
-    const config = await apiRead(`/api/guilds/${guildId}/config`);
+    const config = /** @type {WorkspaceConfig} */ (await apiRead(`/api/guilds/${guildId}/config`));
     if (!ownsConfigRead(request, guildId)) return;
     if (state.config && state.config.enrollment_id !== config.enrollment_id) {
       ui.set({ pendingDrafts: null, drafts: {}, draftBaselines: {}, copySource: null, edits: "clean" });
@@ -2760,8 +3313,9 @@ async function loadConfig() {
     if (isUnauthenticated(e)) return;
     state.config = null;
     ui.set({ editor: null });
-    state.configRead.error = e.message || String(e);
-    state.configRead.errorCode = e.code;
+    const err = /** @type {AppApiError | null} */ (e && typeof e === "object" ? e : null);
+    state.configRead.error = err?.message || String(e);
+    state.configRead.errorCode = err?.code;
     if (tabNeedsGuildConfig()) toast("Could not refresh configuration: " + state.configRead.error, "error");
   } finally {
     if (request === configRequest) {
@@ -2775,20 +3329,29 @@ function selectedGuild() {
   return state.guilds.find((g) => g.id === state.guildId);
 }
 
+/** @param {unknown} res */
 function applyConfigPatch(res) {
-  const patch = res?.config_patch;
+  const patch = res && typeof res === "object" && "config_patch" in res ? res.config_patch : null;
   const config = state.config;
-  if (!patch || !config) return false;
-  const spamList = patch.kind === "known_spam" || patch.kind === "known_bad_images";
-  if (spamList && !applySpamListPatch(config, patch, state.guildId)) return false;
+  if (!patch || typeof patch !== "object" || !config) return false;
+  const typedPatch = /** @type {import("./config-patch.js").ConfigPatch} */ (patch);
+  const mutableConfig = /** @type {import("./config-patch.js").MutableGuildConfig} */ (/** @type {unknown} */ (config));
+  const spamList = typedPatch.kind === "known_spam" || typedPatch.kind === "known_bad_images";
+  if (spamList && !applySpamListPatch(mutableConfig, typedPatch, state.guildId ?? "")) return false;
   // Any snapshot requested before this acknowledged commit is now stale.
   ++configRequest;
   state.configRead.activity = "idle";
   state.configRead.error = null;
   if (spamList) return true;
-  return applyConfigMutationPatch(config, patch);
+  return applyConfigMutationPatch(mutableConfig, typedPatch);
 }
 
+/**
+ * @template T
+ * @param {() => Promise<T>} work
+ * @param {(res: T) => void} [onSuccess]
+ * @param {string} [capturedGuild]
+ */
 async function reloadAfter(work, onSuccess, capturedGuild) {
   const request = configRequest;
   const enrollment = state.config?.enrollment_id;
@@ -2803,6 +3366,7 @@ async function reloadAfter(work, onSuccess, capturedGuild) {
   renderTab();
 }
 
+/** @param {BotActionRecord} job */
 function actionCanCancel(job) {
   return actionCanCancelFor(job, {
     isPreview: isPreview(),
@@ -2812,7 +3376,14 @@ function actionCanCancel(job) {
   });
 }
 
-
+/**
+ * @param {React.Ref<HTMLSelectElement>} ref
+ * @param {string} [guildLabel]
+ * @param {string} [globalLabel]
+ * @param {boolean} [allowGlobal]
+ * @param {string} [draftKey]
+ * @param {(event: React.ChangeEvent<HTMLSelectElement>) => void} [onChange]
+ */
 function scopeSelect(
   ref,
   guildLabel = "This server only",
@@ -2823,16 +3394,25 @@ function scopeSelect(
 ) {
   return h(
     FieldSelect,
-    { ref, draftKey, defaultValue: "guild", onChange },
+    { ref, draftKey, defaultValue: "guild", onChange: /** @type {DraftControlProps["onChange"]} */ (onChange) },
     h("option", { value: "guild" }, guildLabel),
     allowGlobal && isBotOwner() && h("option", { value: "global" }, globalLabel),
   );
 }
+/** @type {WeakMap<object, number>} */
 const itemKeys = new WeakMap();
 let nextItemKey = 0;
+/**
+ * @param {object} item
+ * @returns {number}
+ */
 function itemKey(item) {
-  if (!itemKeys.has(item)) itemKeys.set(item, ++nextItemKey);
-  return itemKeys.get(item);
+  let id = itemKeys.get(item);
+  if (id === undefined) {
+    id = ++nextItemKey;
+    itemKeys.set(item, id);
+  }
+  return id;
 }
 let readSessionEnding = false;
 const {
@@ -2852,36 +3432,87 @@ const {
   parse: (text) => JSON.parse(text),
 });
 
+/**
+ * @template [T=unknown]
+ * @typedef {{
+ *   identity?: string,
+ *   loading?: boolean,
+ *   data?: T | null,
+ *   error?: Error | null,
+ *   refreshError?: Error | null,
+ *   accessFailed?: boolean,
+ *   revalidating?: boolean,
+ *   updatedAt?: number | null,
+ *   canceled?: boolean,
+ *   progress?: ListProgressValue | null,
+ * }} CachedReadState
+ */
+
+/**
+ * @template [T=unknown]
+ * @param {string | null} path
+ * @param {string} shape
+ * @param {{
+ *   listSize?: ListPageSize,
+ *   holdBackgroundResult?: boolean,
+ *   cache?: boolean,
+ * }} [options]
+ * @returns {{
+ *   loading: boolean,
+ *   data: T | null,
+ *   error: Error | null,
+ *   refreshError?: Error | null,
+ *   accessFailed?: boolean,
+ *   revalidating?: boolean,
+ *   updatedAt?: number | null,
+ *   canceled?: boolean,
+ *   progress: ListProgressValue | null,
+ *   cancel: () => void,
+ *   refresh: () => void,
+ * }}
+ */
 function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false, cache = true } = {}) {
-  const enrollment = pageEnrollment(path, "POST");
-  const readKey = readCacheKey(path, listSize, enrollment);
+  const safePath = path ?? "";
+  const enrollment = pageEnrollment(safePath, "POST");
+  const readKey = readCacheKey(safePath, listSize, enrollment);
   // A view can require fresh rows while still using scheduled revalidation.
   const cacheKey = cache ? readKey : null;
-  const identity = readKey ?? JSON.stringify([path, listSize, enrollment]);
+  const identity = readKey ?? JSON.stringify([safePath, listSize, enrollment]);
   const poll = Boolean(readKey) || isPreview();
-  const [result, setResult] = useState(null);
-  const controls = useRef(null);
+  const [result, setResult] = useState(/** @type {CachedReadState<T> | null} */ (null));
+  const controls = useRef(/** @type {{ cancel: () => void, refresh: () => void } | null} */ (null));
   const holdResult = useRef(holdBackgroundResult);
   useLayoutEffect(() => { holdResult.current = holdBackgroundResult; }, [holdBackgroundResult]);
 
   // Read a matching snapshot before the first output. The effect owns all
   // further publication and storage changes for this identity.
   const initialCopy = result?.identity !== identity && cacheKey ? cachedRead(cacheKey, shape) : null;
-  const shown = result?.identity === identity ? result : initialCopy
-    ? { data: initialCopy.data, updatedAt: initialCopy.at }
-    : { loading: true };
+  /** @type {CachedReadState<T>} */
+  const shown = result?.identity === identity
+    ? result
+    : initialCopy
+      ? { data: /** @type {T} */ (initialCopy.data), updatedAt: initialCopy.at }
+      : { loading: true };
 
   useEffect(() => {
-    if (readSessionEnding) return undefined;
-    const [endpoint, query] = path.split("?", 2);
+    if (!path || readSessionEnding) return undefined;
+    const currentPath = path;
+    const [endpoint = "", query = ""] = currentPath.split("?", 2);
+    /** @type {{ at: number, data: Record<string, unknown> } | null} */
     let snapshot = cacheKey ? cachedRead(cacheKey, shape) : null;
-    if (snapshot) rememberRead(cacheKey, snapshot);
+    if (snapshot && cacheKey) rememberRead(cacheKey, snapshot);
+    /** @type {{ cancel: () => void } | null} */
     let active = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let timer = null;
     let nextAt = Date.now();
     let disposed = false;
+    /** @param {Partial<CachedReadState<T>>} [fields] */
     const show = (fields = {}) => setResult({
-      identity, data: snapshot?.data, updatedAt: snapshot?.at, ...fields,
+      identity,
+      data: /** @type {T | undefined} */ (snapshot?.data),
+      updatedAt: snapshot?.at,
+      ...fields,
     });
     const clearTimer = () => {
       if (timer !== null) clearTimeout(timer);
@@ -2899,6 +3530,7 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
       if (delay <= 0) void start(true);
       else timer = setTimeout(schedule, delay);
     };
+    /** @param {boolean} background */
     async function start(background) {
       if (disposed || (background && active)) return;
       clearTimer();
@@ -2913,27 +3545,36 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
       active = request;
       const copy = cacheKey || (!cache && background) ? snapshot : null;
       show({
-        data: copy?.data, updatedAt: copy?.at, loading: !copy,
-        revalidating: Boolean(copy), progress: listLoadProgress(listSize),
+        data: /** @type {T | undefined} */ (copy?.data),
+        updatedAt: copy?.at,
+        loading: !copy,
+        revalidating: Boolean(copy),
+        progress: listSize !== undefined ? listLoadProgress(listSize) : null,
       });
+      /**
+       * @param {string} url
+       * @param {AbortSignal} [requestSignal]
+       */
       const read = async (url, requestSignal) => {
         const data = await apiRequest(url, "POST", null, requestSignal,
           enrollment ? { "x-jmodguard-enrollment": enrollment } : {});
         if (!validDisplayRead(data, shape)) throw new Error("The API returned an invalid display response.");
-        return data;
+        return /** @type {Record<string, unknown>} */ (data);
       };
       const holdsBackgroundResult = () => background && snapshot !== null && holdResult.current;
       try {
-        const data = listSize === undefined ? await read(path, signal) : await readListPage({
-          read, path: endpoint, query, collection: shape, size: listSize, signal,
-          beforeChunk: background ? () => waitForReadVisibility(signal) : undefined,
-          // The first scoped read still detects access loss. The editor only
-          // prevents dispatching subsequent chunks that cannot be published.
-          shouldContinue: background ? () => !holdsBackgroundResult() : undefined,
-          onProgress: (progress) => {
-            if (active === request) setResult((current) => ({ ...current, progress }));
-          },
-        });
+        const data = listSize === undefined
+          ? await read(currentPath, signal)
+          : await readListPage({
+              read, path: endpoint, query, collection: shape, size: listSize, signal,
+              beforeChunk: background ? () => waitForReadVisibility(signal) : undefined,
+              // The first scoped read still detects access loss. The editor only
+              // prevents dispatching subsequent chunks that cannot be published.
+              shouldContinue: background ? () => !holdsBackgroundResult() : undefined,
+              onProgress: (progress) => {
+                if (active === request) setResult((current) => ({ ...current, progress }));
+              },
+            });
         if (active !== request) return;
         signal.throwIfAborted();
         // A normal data refresh must not remove an inline reason editor. The
@@ -2946,12 +3587,16 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
         show();
       } catch (error) {
         if (active !== request) return;
-        const failure = signal.aborted
-          ? apiError("Request timed out. Refresh to verify saved state before trying again.")
-          : error;
+        const failure = /** @type {AppApiError} */ (
+          signal.aborted
+            ? apiError("Request timed out. Refresh to verify saved state before trying again.")
+            : error instanceof Error
+              ? error
+              : new Error(String(error))
+        );
         const accessFailed = readAccessFailed(failure, enrollment);
         const { status, code } = failure;
-        const canKeep = cacheKey && !accessFailed &&
+        const canKeep = Boolean(cacheKey) && !accessFailed &&
           (!status || status === 408 || status === 429 || status >= 500 || code === "list_deadline");
         if (cacheKey && accessFailed) clearReadCache();
         if (snapshot && canKeep) {
@@ -3001,19 +3646,55 @@ function useCachedApiRead(path, shape, { listSize, holdBackgroundResult = false,
   }, [path, shape, listSize, enrollment, cache, cacheKey, identity, poll]);
 
   return {
-    ...shown,
+    loading: Boolean(shown.loading),
+    data: shown.data ?? null,
+    error: shown.error ?? null,
+    refreshError: shown.refreshError,
+    accessFailed: shown.accessFailed,
+    revalidating: shown.revalidating,
+    updatedAt: shown.updatedAt ?? null,
+    canceled: shown.canceled,
     progress: shown.progress ?? null,
     cancel: () => controls.current?.cancel(),
     refresh: () => controls.current?.refresh(),
   };
 }
 
+/**
+ * @template [T=unknown]
+ * @typedef {{
+ *   kind: "loading" | "loaded" | "failed" | "canceled",
+ *   path?: string,
+ *   data?: T | null,
+ *   error?: Error | null,
+ *   progress?: ListProgressValue | null,
+ * }} ApiReadState
+ */
+
+/**
+ * @template [T=unknown]
+ * @param {string | null} path
+ * @param {{
+ *   retainData?: boolean,
+ *   listSize?: ListPageSize,
+ *   collection?: string,
+ * }} [options]
+ * @returns {{
+ *   loading: boolean,
+ *   data: T | null,
+ *   error: Error | null,
+ *   progress: ListProgressValue | null,
+ *   canceled: boolean,
+ *   cancel: () => void,
+ *   refresh: () => void,
+ * }}
+ */
 function useApiRead(path, { retainData = false, listSize, collection } = {}) {
   const [revision, setRevision] = useState(0);
-  const [result, setResult] = useState({ kind: "loading" });
-  const cancel = useRef(null);
+  const [result, setResult] = useState(/** @type {ApiReadState<T>} */ ({ kind: "loading" }));
+  const cancel = useRef(/** @type {(() => void) | null} */ (null));
   useEffect(() => {
-    if (!path) return;
+    if (!path) return undefined;
     const controller = new AbortController();
     let publication = "current";
     const timeout = collection ? null : setTimeout(() => controller.abort(), 30000);
@@ -3022,16 +3703,25 @@ function useApiRead(path, { retainData = false, listSize, collection } = {}) {
       // A pending retry does not make the retained snapshot fresh again.
       return {
         kind: "loading", path, data: retained ? current.data : null, error: retained ? current.error : null,
-        progress: listLoadProgress(listSize),
+        progress: listSize !== undefined ? listLoadProgress(listSize) : null,
       };
     });
-    const [endpoint, query] = path.split("?", 2);
-    const read = collection ? readListPage({
-      read: apiRead, path: endpoint, query, collection, size: listSize, signal: controller.signal,
-      onProgress: (progress) => {
-        if (publication === "current") setResult((current) => ({ ...current, progress }));
-      },
-    }) : apiRead(path, controller.signal);
+    const [endpoint = "", query = ""] = path.split("?", 2);
+    const read = collection
+      ? /** @type {Promise<T>} */ (
+          readListPage({
+            read: (url, signal) => /** @type {Promise<Record<string, unknown>>} */ (apiRead(url, signal)),
+            path: endpoint,
+            query,
+            collection,
+            size: listSize ?? "",
+            signal: controller.signal,
+            onProgress: (progress) => {
+              if (publication === "current") setResult((current) => ({ ...current, progress }));
+            },
+          })
+        )
+      : /** @type {Promise<T>} */ (apiRead(path, controller.signal));
     cancel.current = () => {
       publication = "disposed";
       controller.abort();
@@ -3049,7 +3739,9 @@ function useApiRead(path, { retainData = false, listSize, collection } = {}) {
             progress: null,
             error: controller.signal.aborted
               ? apiError("Request timed out. Refresh to verify saved state before trying again.")
-              : error,
+              : error instanceof Error
+                ? error
+                : new Error(String(error)),
           }));
       })
       .finally(() => { if (timeout !== null) clearTimeout(timeout); });
@@ -3061,8 +3753,8 @@ function useApiRead(path, { retainData = false, listSize, collection } = {}) {
   }, [path, revision, retainData, collection, listSize]);
   return {
     loading: Boolean(path) && result.kind === "loading",
-    data: retainData ? (result.path === path ? result.data ?? null : null) : result.kind === "loaded" ? result.data : null,
-    error: retainData ? (result.path === path ? result.error ?? null : null) : result.kind === "failed" ? result.error : null,
+    data: retainData ? (result.path === path ? result.data ?? null : null) : result.kind === "loaded" ? result.data ?? null : null,
+    error: retainData ? (result.path === path ? result.error ?? null : null) : result.kind === "failed" ? result.error ?? null : null,
     progress: result.progress ?? null,
     canceled: result.kind === "canceled",
     cancel: () => cancel.current?.(),
