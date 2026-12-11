@@ -62,6 +62,7 @@
     "../../frontend/moderation-lists-ui.js",
     "../../frontend/cases-ui.js",
     "../../frontend/members-ui.js",
+    "../../frontend/dashboard-ui.js",
     "../webui/mantine.js"
   ]
 }
