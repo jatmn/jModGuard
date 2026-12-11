@@ -285,7 +285,7 @@ const ANALYTICS_RANGES = [7, 30, 90];
 
 // Enforcement metrics in panel order. Records overlap (a !warn writes a
 // warning and a mod action), so they are shown side by side, never summed.
-/** @type {readonly (readonly [string, string, string])[]} */
+/** @type {readonly (readonly ["warns" | "bans" | "automod" | "modActions" | "timeouts", string, string])[]} */
 export const ENFORCEMENT_METRICS = [
   ["warns", "Warnings", "an-warns"],
   ["bans", "Bans", "an-bans"],
