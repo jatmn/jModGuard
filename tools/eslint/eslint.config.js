@@ -11,6 +11,7 @@ import testFlake from "./test-flake.js";
 export const frontendTests = [
     "scripts/frontend*-test.mjs",
     "scripts/frontend-state-harness.mjs",
+    "scripts/frontend-state-tests/*.mjs",
     "scripts/administration-state-test.mjs",
     "scripts/package-webui-test.mjs",
 ];

@@ -1,0 +1,3121 @@
+import { clipEmbedText, templateEmbedPreview } from '../../frontend/template-preview.js';
+import {
+  findNode,
+  fire,
+  harness,
+  openTooltip,
+  response,
+  settle,
+  test,
+  textOf,
+} from '../frontend-state-harness.mjs';
+import assert from '../frontend-test-assert.mjs';
+import {
+  ANALYTICS_CONFIG,
+  SHIPPED_PERMISSION,
+  analyticsSummary,
+  assertAccessible,
+  assertShortHelp,
+  builtinRecord,
+  chooseOption,
+  commandEditorHarness,
+  commandFixture,
+  iconAction,
+  memberView,
+  pickerByName,
+  pickerLabelled,
+  ruleSaveHarness,
+  runMemberPoll,
+  visibility,
+} from './shared.mjs';
+import fs from 'node:fs';
+
+const BUILTIN_COMMAND_FIXTURES = [
+  ['ban', { kind: 'ban', params: { default_reason: 'Banned by a moderator', delete_days: 0 } }, [['Default reason', 'text', 'Spam'], ['Delete messages', 'select', 'Delete 2 days']], { default_reason: 'Spam', delete_days: 2 }],
+  ['softban', { kind: 'softban', params: { default_reason: 'Softbanned by a moderator' } }, [['Default reason', 'text', 'Raid']], { default_reason: 'Raid' }],
+  ['unban', { kind: 'unban', params: { default_reason: 'Unbanned' } }, [['Default reason', 'text', 'Appeal']], { default_reason: 'Appeal' }],
+  ['kick', { kind: 'kick', params: { default_reason: 'Kicked by a moderator' } }, [['Default reason', 'text', 'Rules']], { default_reason: 'Rules' }],
+  ['timeout', { kind: 'timeout', params: { default_minutes: 60 } }, [['Default length', 'text', '30']], { default_minutes: 30 }],
+  ['warn', { kind: 'warn', params: { default_reason: 'Warning from moderator' } }, [['Default reason', 'text', 'Be nice']], { default_reason: 'Be nice' }],
+  ['warns', { kind: 'warns' }],
+  ['warnclear', { kind: 'warn_clear' }],
+  ['userinfo', { kind: 'user_info' }],
+  ['purge', { kind: 'purge', params: { default_count: 50 } }, [['Default count', 'text', '25']], { default_count: 25 }],
+  ['say', { kind: 'say' }],
+  ['slowmode', { kind: 'slowmode', params: { default_seconds: 5 } }, [['Default slowmode', 'text', '10']], { default_seconds: 10 }],
+  ['banlist', { kind: 'banlist' }],
+  ['voice', { kind: 'voice' }],
+  ['setname', { kind: 'setname' }],
+  ['prefix', { kind: 'set_prefix' }],
+  ['template', { kind: 'template', params: { action: 'list' } }, [['Default subcommand', 'select', 'list']], { action: 'list' }],
+  ['rule', { kind: 'rule', params: { action: 'list' } }, [['Default subcommand', 'select', 'list']], { action: 'list' }],
+  ['logchannel', { kind: 'logchannel', params: { action: 'list' } }, [['Default subcommand', 'select', 'list']], { action: 'list' }],
+  ['testregex', { kind: 'testregex' }],
+  ['help', { kind: 'help' }],
+  ['about', { kind: 'about' }],
+  ['stats', { kind: 'stats' }],
+];
+
+const labelled = (root, label) => findNode(root, n => n.localName === 'label' && textOf(n) === label)?.control;
+
+const commandSave = (modal) => findNode(modal, n => n.localName === 'button' && n.textContent === 'Save');
+
+const commandSummary = (modal) => textOf(modal.querySelector('.rule-summary[role="status"]'));
+
+async function typeValue(control, value) {
+  assert.ok(control, `control for ${value}`);
+  control.value = value;
+  await fire(control, 'input');
+}
+
+test('command switches submit only enabled, disable during save, and roll back on the affected row', async () => {
+  const builtin = commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 0 } });
+  const custom = commandFixture('greet', { kind: 'plan', params: { steps: [] } });
+  const commands = [
+    builtinRecord(builtin),
+    { name: custom.name, scope: 'global', effective: custom, guild_override: custom, global: custom },
+  ];
+  const writes = [];
+  let served = commands;
+  const h = harness((url, options) => {
+    if (url.endsWith('/config')) return response({ enrollment_id: 'page-membership', commands: served });
+    if (url.includes('/commands/')) return new Promise(resolve => writes.push({ url, options, resolve }));
+    return response({});
+  });
+  h.app.state.config = { enrollment_id: 'page-membership', commands };
+  h.app.state.tab = 'commands';
+  h.app.renderTab();
+  const toggle = name => h.nodes.get(`input[role="switch"][aria-label="Enable /${name}"]`);
+  const ban = toggle('ban');
+  assert.equal(ban.type, 'checkbox');
+  assert.equal(ban.tabIndex, 0);
+  assert.equal(ban.checked, true);
+  await fire(ban, 'change', { target: { checked: false } });
+  assert.equal(ban.checked, false);
+  assert.equal(ban.disabled, true);
+  await fire(ban, 'click');
+  assert.equal(writes.length, 1);
+  assert.equal(ban.checked, false);
+  assert.equal(writes[0].url, `/api/guilds/${h.app.state.guildId}/commands/ban`);
+  assert.equal(writes[0].options.method, 'PUT');
+  assert.deepEqual(JSON.parse(writes[0].options.body), { scope: 'guild', enabled: false });
+  assert.equal(writes[0].options.headers['x-jmodguard-enrollment'], 'page-membership');
+  writes[0].resolve({
+    ok: false,
+    status: 400,
+    headers: { get: () => null },
+    text: async () => '{"error":"Command save refused"}',
+  });
+  await settle();
+  assert.equal(ban.checked, true);
+  assert.equal(ban.disabled, false);
+  assert.equal(ban.closest('tr').querySelector('[role="alert"]').textContent, 'Command save refused');
+  assert.equal(toggle('greet').closest('tr').querySelector('[role="alert"]'), null);
+  assert.equal(h.app.isDirty(), false);
+
+  await fire(toggle('greet'), 'change', { target: { checked: false } });
+  assert.deepEqual(JSON.parse(writes[1].options.body), { scope: 'guild', enabled: false });
+  served = [commands[0], { ...commands[1], effective: { ...custom, enabled: false } }];
+  writes[1].resolve(response({ ok: true }));
+  await settle();
+  assert.equal(toggle('greet').checked, false);
+  assert.equal(toggle('greet').disabled, false);
+  h.app.navigate('dashboard');
+  assert.match(h.nodes.get('#content').textContent, /Commands enabled1 \/ 2/);
+});
+
+test('command state stays read-only without the permission to change its scope', async () => {
+  const builtin = commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 0 } });
+  const global = commandFixture('greet', { kind: 'plan', params: { steps: [] } }, { enabled: false });
+  const commands = [
+    builtinRecord(builtin),
+    { name: global.name, scope: 'global', effective: global, global, guild_override: null },
+  ];
+  const writes = [];
+  const h = harness((url, options) => {
+    if (url.endsWith('/config')) return response({ enrollment_id: 'page-membership', commands });
+    writes.push({ url, options });
+    return response({ ok: true });
+  });
+  h.app.state.config = { enrollment_id: 'page-membership', commands };
+  h.app.state.tab = 'commands';
+  h.app.state.guilds[0].access = 'settings';
+  h.app.renderTab();
+  assert.equal(h.nodes.get('input[role="switch"]'), null);
+  assert.deepEqual([...h.document.querySelectorAll('.commands-table tbody tr')].map(row => row.cells[4].textContent), ['enabled', 'disabled']);
+  assert.equal(writes.length, 0);
+
+  h.app.state.guilds[0].access = 'manage';
+  h.app.renderTab();
+  const toggle = () => h.nodes.get('input[aria-label="Enable /greet"]');
+  assert.equal(toggle().disabled, true);
+  assert.equal(h.nodes.get('input[aria-label="Enable /ban"]').disabled, false);
+  h.app.state.me.is_bot_owner = true;
+  h.app.renderTab();
+  assert.equal(toggle().disabled, false);
+  await fire(toggle(), 'change', { target: { checked: true } });
+  assert.deepEqual(JSON.parse(writes[0].options.body), { scope: 'global', enabled: true });
+});
+
+test('every built-in command edits its behavior through typed fields and saves the same shape', async () => {
+  for (const [name, behavior, edits = [], params] of BUILTIN_COMMAND_FIXTURES) {
+    const { h, writes } = commandEditorHarness();
+    const effective = commandFixture(name, behavior, { aliases: ['x'], roles: ['9007199254740993'], cooldown_secs: 5, response: 'Done {target}', permission: SHIPPED_PERMISSION(name) });
+    let modal = await h.app.editCommand(builtinRecord(effective));
+    assert.equal(modal.querySelector('textarea.mono, pre.raw-behavior') === null, true, `${name}: no JSON box`);
+    assert.doesNotMatch(textOf(modal), /JSON/, name);
+    assert.deepEqual([...modal.querySelectorAll('.editor-section-title')].map(textOf), ['Basics', 'What it does', 'Who can use it and where', 'Logging'], name);
+    assert.match(commandSummary(modal), new RegExp(`^!${name} <user>: \\S`), name);
+    if (!edits.length) assert.match(textOf(modal), /This built-in has no settings\./, name);
+    // An untouched save sends exactly the loaded definition.
+    await fire(commandSave(modal), 'click');
+    assert.equal(writes.length, 1, name);
+    assert.equal(writes[0].method, 'PUT', name);
+    assert.equal(writes[0].body.scope, 'guild', `${name}: a built-in override is saved for this server`);
+    assert.deepEqual(writes[0].body.data, effective, `${name}: unchanged round trip`);
+    if (!edits.length) continue;
+    modal = await h.app.editCommand(builtinRecord(effective));
+    for (const [label, how, value] of edits) {
+      const control = labelled(modal, label);
+      assert.ok(control, `${name}: ${label}`);
+      if (how === 'select') await chooseOption(control, value);
+      else await typeValue(control, value);
+    }
+    await fire(commandSave(modal), 'click');
+    assert.equal(writes.length, 2, name);
+    assert.deepEqual(writes[1].body.data.behavior, { kind: behavior.kind, params }, `${name}: edited round trip`);
+  }
+});
+
+test('every behavior kind and plan step in src/types.rs has form fields for exactly its params', () => {
+  const { app } = harness();
+  const types = fs.readFileSync(new URL('../../src/types.rs', import.meta.url), 'utf8');
+  const variants = (name) => {
+    const body = types.match(new RegExp(`pub enum ${name} \\{\\n([\\s\\S]*?)\\n\\}`))[1];
+    const out = new Map();
+    for (const [, variant, fields = ''] of body.matchAll(/^ {4}(\w+)(?: \{([^}]*)\})?,$/gm))
+      out.set(variant.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(), [...fields.matchAll(/^\s*(\w+): [\w<>]+,$/gm)].map(m => m[1]).sort());
+    return out;
+  };
+  const behaviors = variants('Behavior');
+  assert.ok(behaviors.size >= 24, 'parsed the Behavior enum');
+  for (const [kind, fields] of behaviors) {
+    if (kind === 'plan') { assert.deepEqual(fields, ['steps']); continue; }
+    const spec = app.COMMAND_BEHAVIORS[kind];
+    assert.ok(spec, `${kind} has a form entry`);
+    assert.deepEqual([...(spec.fields || []).map(f => f.key)].sort(), fields, `${kind} fields`);
+  }
+  assert.deepEqual(Object.keys(app.COMMAND_BEHAVIORS).sort(), [...behaviors.keys()].filter(k => k !== 'plan').sort());
+  const steps = variants('PlanStep');
+  assert.deepEqual(Object.keys(app.PLAN_STEP_LABELS).sort(), [...steps.keys()].sort());
+  for (const [type, fields] of steps)
+    assert.deepEqual(Object.keys(app.planStepFor(type, {})).filter(k => k !== 'type').sort(), fields, `${type} step fields`);
+});
+
+test('built-in commands save per-server overrides within their permission floor and reset to default', async () => {
+  const { h, writes } = commandEditorHarness({ owner: true });
+  const setname = commandFixture('setname', { kind: 'setname' }, { permission: 'admin' });
+  let modal = await h.app.editCommand(builtinRecord(setname));
+  assert.match(textOf(modal), /BUILT-IN COMMAND/);
+  assert.equal(labelled(modal, 'Name').readOnly, true, 'built-in names stay fixed');
+  assert.deepEqual([...labelled(modal, 'Permission').options].map(textOf), ['Admins and up', 'Bot owner only'], 'no level below the shipped one');
+  assert.deepEqual([...labelled(modal, 'Applies to').options].map(o => o.value), ['guild'], 'even the bot owner saves built-ins per server');
+  const noOverride = findNode(modal, n => n.localName === 'button' && /^(Delete|Reset to default)$/.test(n.textContent));
+  assert.equal(noOverride !== null && noOverride.hidden, true, 'nothing to reset without an override');
+  await chooseOption(labelled(modal, 'Permission'), 'Bot owner only');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes.at(-1).body.data.permission, 'owner');
+  assert.equal(writes.at(-1).body.scope, 'guild');
+
+  modal = await h.app.editCommand(builtinRecord({ ...setname, permission: 'owner' }, { guild_override: { ...setname, permission: 'owner' } }));
+  const reset = findNode(modal, n => n.localName === 'button' && n.textContent === 'Reset to default');
+  assert.equal(reset.hidden, false);
+  await fire(reset, 'click');
+  const removal = writes.find(w => w.method === 'DELETE');
+  assert.ok(removal, 'reset sends a delete');
+  assert.match(removal.url, /\/commands\/setname$/);
+  assert.equal(removal.body.scope, 'guild');
+  assert.match(h.toast().textContent, /Reset to default/);
+
+  // The global view cannot change built-ins: they are per server.
+  h.app.state.guildId = '0';
+  modal = await h.app.editCommand(builtinRecord(setname));
+  assert.match(textOf(modal), /Built-ins are changed one server at a time/);
+  assert.equal(commandSave(modal).hidden, true);
+});
+
+test('command deletion and reset send no request until confirmed', async () => {
+  const setname = commandFixture('setname', { kind: 'setname' }, { permission: 'admin' });
+  const greet = commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'Hello' }] } });
+  const cases = [
+    [builtinRecord(setname, { guild_override: setname }), 'Reset to default', 'Reset setname to its default?'],
+    [{ name: 'greet', scope: 'guild', effective: greet, guild_override: greet }, 'Delete', 'Delete command greet?'],
+  ];
+  for (const [record, label, prompt] of cases) {
+    let allowed = false;
+    const prompts = [];
+    const { h, writes, reads } = commandEditorHarness({
+      commands: [record],
+      confirm(message) {
+        prompts.push(message);
+        return allowed;
+      },
+    });
+    const modal = await h.app.editCommand(record);
+    const button = findNode(modal, n => n.localName === 'button' && n.textContent === label);
+    assert.ok(button && !button.hidden, label);
+    const commandsBefore = structuredClone(h.app.state.config.commands);
+    await fire(button, 'click');
+    assert.deepEqual(prompts, [prompt]);
+    assert.deepEqual(writes, [], `declining ${label} sends no command request`);
+    assert.deepEqual(reads, [], `declining ${label} avoids a configuration reload`);
+    assert.equal(modal.isConnected, true, `declining ${label} keeps the editor open`);
+    assert.deepEqual(h.app.state.config.commands, commandsBefore, `declining ${label} keeps the loaded command`);
+
+    allowed = true;
+    await fire(button, 'click');
+    assert.deepEqual(prompts, [prompt, prompt]);
+    assert.deepEqual(writes, [{
+      url: `/api/guilds/${h.app.state.guildId}/commands/${record.name}`,
+      method: 'DELETE',
+      body: { scope: 'guild' },
+    }]);
+  }
+});
+
+test('a command save shows the server effective aliases of every command, not the saved row', async () => {
+  // Aliases resolve across commands (src/defaults.rs): a built-in override's alias
+  // beats a custom alias, and a custom name beats a built-in override alias. The
+  // second ack is an earlier API's raw saved row, which must not be shown as effective.
+  const acks = {
+    current: (body, method) => response(method === 'POST' ? { ok: true, name: body.data.name } : { ok: true }),
+    'raw row': (body) => response({ ok: true, config_patch: { kind: 'command', name: body.data.name, scope: 'guild', value: body.data } }),
+  };
+  const ban = (aliases) => commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 0 } }, { aliases });
+  const greet = (aliases) => commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'hi' }] } }, { category: 'Custom', permission: 'everyone', aliases });
+  const banRow = (stored, effective) => builtinRecord(ban(effective), { guild_override: ban(stored) });
+  const greetRow = (stored, effective) => ({ name: 'greet', scope: 'guild', builtin: false, min_permission: null, global: null, guild_override: greet(stored), effective: greet(effective) });
+  const row = (h, name) => h.app.state.config.commands.find(c => c.name === name);
+  // The app parses in its own realm; copy before a strict deep comparison.
+  const aliases = (h, name, layer = 'effective') => [...row(h, name)[layer].aliases];
+  for (const [label, ack] of Object.entries(acks)) {
+    let served = [banRow(['yeet', 'b', 'hammer'], ['yeet', 'b', 'hammer']), greetRow([], [])];
+    const { h, writes, reads } = commandEditorHarness({ commands: structuredClone(served), ack, served: () => structuredClone(served) });
+
+    // The custom command saves alias hammer, but the ban override keeps it.
+    let modal = await h.app.editCommand(row(h, 'greet'));
+    await typeValue(labelled(modal, 'Aliases'), 'hammer');
+    served = [banRow(['yeet', 'b', 'hammer'], ['yeet', 'b', 'hammer']), greetRow(['hammer'], [])];
+    await fire(commandSave(modal), 'click');
+    assert.equal(writes.at(-1).method, 'PUT', label);
+    assert.deepEqual(writes.at(-1).body.data.aliases, ['hammer'], label);
+    assert.deepEqual(reads, [1], `${label}: the save reloads the configuration`);
+    assert.equal(modal.isConnected, false, label);
+    assert.deepEqual(aliases(h, 'greet', 'guild_override'), ['hammer'], label);
+    assert.deepEqual(aliases(h, 'greet'), [], `${label}: the edited command shows only aliases it answers to`);
+
+    // The override releases hammer: the custom peer now answers to it.
+    modal = await h.app.editCommand(row(h, 'ban'));
+    await typeValue(labelled(modal, 'Aliases'), 'yeet, b');
+    served = [banRow(['yeet', 'b'], ['yeet', 'b']), greetRow(['hammer'], ['hammer'])];
+    await fire(commandSave(modal), 'click');
+    assert.deepEqual(reads, [1, 2], label);
+    assert.deepEqual(aliases(h, 'ban'), ['yeet', 'b'], label);
+    assert.deepEqual(aliases(h, 'greet'), ['hammer'], `${label}: a peer gets back a released alias`);
+
+    // A new custom command named like an override alias takes it from the built-in.
+    served = [banRow(['yeet', 'b', 'mallet'], ['yeet', 'b', 'mallet']), greetRow(['hammer'], ['hammer'])];
+    h.app.state.config.commands = structuredClone(served);
+    modal = await h.app.editCommand(null);
+    await typeValue(labelled(modal, 'Name'), 'mallet');
+    served = [banRow(['yeet', 'b', 'mallet'], ['yeet', 'b']), greetRow(['hammer'], ['hammer']), { ...greetRow([], []), name: 'mallet', effective: { ...greet([]), name: 'mallet' }, guild_override: { ...greet([]), name: 'mallet' } }];
+    await fire(commandSave(modal), 'click');
+    assert.equal(writes.at(-1).method, 'POST', label);
+    assert.deepEqual(reads, [1, 2, 3], label);
+    assert.deepEqual(aliases(h, 'ban'), ['yeet', 'b'], `${label}: a peer loses an alias a new command name takes`);
+    assert.ok(row(h, 'mallet'), label);
+  }
+});
+
+test('command edits preserve saved aliases while precedence hides them', async () => {
+  const plan = { kind: 'plan', params: { steps: [{ type: 'reply', template: 'hi' }] } };
+  const custom = commandFixture('greet', plan, { aliases: [], permission: 'everyone' });
+  const ban = commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 0 } }, { aliases: [], permission: 'mod' });
+  const warn = commandFixture('warn', { kind: 'warn', params: { default_reason: 'r' } }, { aliases: [], permission: 'mod' });
+  const cases = [
+    ['custom guild', { name: 'greet', effective: custom, guild_override: { ...custom, aliases: ['hammer'] }, global: { ...custom, aliases: ['global-alias'] } }, ['hammer']],
+    ['custom global fallback', { name: 'greet', effective: custom, guild_override: null, global: { ...custom, aliases: ['hammer'] } }, ['hammer']],
+    ['builtin vs custom name', builtinRecord(ban, { guild_override: { ...ban, builtin_override: true, aliases: ['hammer'], permission: 'everyone', behavior: { kind: 'say' } } }), ['hammer']],
+    ['builtin vs earlier builtin', builtinRecord(warn, { guild_override: { ...warn, builtin_override: true, aliases: ['hammer'] } }), ['hammer']],
+    ['explicit empty guild aliases', { name: 'greet', effective: custom, guild_override: custom, global: { ...custom, aliases: ['global-alias'] } }, []],
+    ['builtin ignores global seeds', builtinRecord({ ...ban, aliases: ['yeet', 'b'] }, { global: { ...ban, aliases: ['stale-global-alias'] } }), ['yeet', 'b']],
+  ];
+  for (const [label, record, expected] of cases) {
+    const { h, writes } = commandEditorHarness();
+    // Both an untouched save and an unrelated edit must retain the saved setting.
+    for (const edit of [false, true]) {
+      const modal = await h.app.editCommand(record);
+      assert.deepEqual(labelled(modal, 'Aliases').value.split(',').map(s => s.trim()).filter(Boolean), expected, label);
+      if (edit) await typeValue(labelled(modal, 'Description'), 'Changed description');
+      await fire(commandSave(modal), 'click');
+      const saved = writes.at(-1).body.data;
+      assert.deepEqual(saved.aliases, expected, label);
+      assert.equal(saved.description, edit ? 'Changed description' : record.effective.description, label);
+      assert.equal(saved.permission, record.effective.permission, `${label}: retain the normalized permission`);
+      assert.deepEqual(saved.behavior, record.effective.behavior, `${label}: retain the normalized behavior`);
+      assert.deepEqual(record.effective.aliases, label === 'builtin ignores global seeds' ? ['yeet', 'b'] : [], 'editing does not mutate the effective display');
+    }
+    // Preservation must not prevent an intentional replacement or removal.
+    for (const [input, expectedEdit] of [['replacement', ['replacement']], ['', []]]) {
+      const modal = await h.app.editCommand(record);
+      await typeValue(labelled(modal, 'Aliases'), input);
+      await fire(commandSave(modal), 'click');
+      assert.deepEqual(writes.at(-1).body.data.aliases, expectedEdit, label);
+    }
+  }
+});
+
+// The saved action runs only when the command gets no arguments (crates/bot
+// run_rule, run_template, run_logchannel), and every other subcommand needs an
+// argument, so `list` is the only default offered. Other saved values stay.
+test('default subcommands offer only list and keep other saved values visible until changed', async () => {
+  const needsArgs = { rule: ['toggle', 'dryrun'], template: ['get', 'set', 'reset'], logchannel: ['set', 'unset'] };
+  for (const name of ['rule', 'template', 'logchannel']) {
+    for (const builtin of [true, false]) {
+      for (const saved of ['list', '', ...needsArgs[name]]) {
+        const label = `${name} ${builtin ? 'built-in' : 'custom'} saved ${JSON.stringify(saved)}`;
+        const effective = commandFixture(builtin ? name : `custom-${name}`, { kind: name, params: { action: saved } }, { permission: 'admin' });
+        const record = builtin ? builtinRecord(effective) : { name: effective.name, effective };
+        const { h, writes } = commandEditorHarness();
+        let modal = await h.app.editCommand(record);
+        let choice = labelled(modal, 'Default subcommand');
+        const shown = saved === 'list' ? [] : [saved === '' ? 'Not set' : `${saved} (fails without arguments)`];
+        assert.deepEqual([...choice.options].map(textOf), [...shown, 'list'], label);
+        assert.equal(choice.value, saved, label);
+        assert.match(textOf(modal), /Runs when the command is used with no arguments\. Other subcommands must be typed\./, label);
+        const stale = saved && saved !== 'list' ? ', which fails without arguments' : '';
+        assert.equal(commandSummary(modal).includes(`(default: ${saved || '…'}${stale})`), true, `${label}: ${commandSummary(modal)}`);
+        await fire(commandSave(modal), 'click');
+        assert.equal(writes.at(-1).body.data.behavior.params.action, saved, `${label}: kept unchanged`);
+        modal = await h.app.editCommand(record);
+        choice = labelled(modal, 'Default subcommand');
+        await chooseOption(choice, 'list');
+        assert.equal(commandSummary(modal).includes('(default: list)'), true, `${label}: ${commandSummary(modal)}`);
+        await fire(commandSave(modal), 'click');
+        assert.equal(writes.at(-1).body.data.behavior.params.action, 'list', label);
+      }
+    }
+  }
+});
+
+test('action plan steps show only their own fields and round-trip every step type', async () => {
+  const { h, writes } = commandEditorHarness();
+  const modal = await h.app.editCommand(null);
+  await typeValue(labelled(modal, 'Name'), 'Steps');
+  const add = () => fire(findNode(modal, n => n.localName === 'button' && n.textContent === '+ add step'), 'click');
+  const step = (i) => modal.querySelectorAll('.command-step')[i];
+  const setType = (i, label) => chooseOption(step(i).querySelector('select'), label);
+  const message = (i) => step(i).querySelector('.escalation-reason input');
+  const plan = [
+    ['Reply', async (i) => typeValue(message(i), 'Hi {user}'), { type: 'reply', template: 'Hi {user}' }],
+    ['Send DM', async (i) => typeValue(message(i), 'Hello'), { type: 'dm', template: 'Hello' }],
+    ['Log', async (i) => { await chooseOption(step(i).querySelectorAll('select')[1], 'Mod action'); await typeValue(message(i), '{actor} ran it'); }, { type: 'log', event: 'mod_action', template: '{actor} ran it' }],
+    ['Add role', async (i) => chooseOption(labelled(step(i), `Role for step ${i + 1}`), '@Moderators'), { type: 'add_role', role_id: '9007199254740993' }],
+    ['Remove role', async (i) => { const box = findNode(modal, n => n.getAttribute?.('aria-label') === `Add a role by ID for step ${i + 1}`); await typeValue(box, '<@&111>'); await fire(box, 'keydown', { key: 'Enter' }); }, { type: 'remove_role', role_id: '111' }],
+    ['Timeout', async (i) => typeValue(labelled(step(i), `Step ${i + 1} minutes`), '15'), { type: 'timeout', minutes: 15 }],
+    ['Kick', async () => {}, { type: 'kick' }],
+    ['Ban', async (i) => chooseOption(labelled(step(i), `Step ${i + 1} messages`), 'Delete 3 days'), { type: 'ban', delete_days: 3 }],
+    ['Delete command message', async () => {}, { type: 'delete_command_message' }],
+    ['React', async (i) => chooseOption(labelled(step(i), `Step ${i + 1} emoji`), '🎉'), { type: 'react', emoji: '🎉' }],
+    ['React', async (i) => { await chooseOption(labelled(step(i), `Step ${i + 1} emoji`), 'Other…'); await typeValue(labelled(step(i), `Step ${i + 1} other emoji`), '🦊'); }, { type: 'react', emoji: '🦊' }],
+    ['Wait', async (i) => typeValue(labelled(step(i), `Step ${i + 1} seconds`), '3'), { type: 'wait', secs: 3 }],
+  ];
+  for (let i = 0; i < plan.length; i++) {
+    if (i > 0) await add();
+    await setType(i, plan[i][0]);
+    // Only this type's own controls: the type picker plus its fields and the remove button.
+    const own = { Reply: 1, 'Send DM': 1, Log: 2, Timeout: 1, Kick: 0, Ban: 1, 'Delete command message': 0, Wait: 1 }[plan[i][0]];
+    if (own !== undefined) assert.equal(step(i).querySelectorAll('input, select').length - 1, own, `${plan[i][0]} shows only its own fields`);
+    await plan[i][1](i);
+  }
+  assert.match(commandSummary(modal), /^!steps: replies “Hi \{user\}”, DMs “Hello”, logs Mod action, gives @Moderators, removes role 111, times out the target for 15 min, kicks the target, bans the target \(deleting 3 days of messages\), deletes the command message, reacts 🎉, reacts 🦊 and waits 3s\. Everyone\./);
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].method, 'POST');
+  assert.equal(writes[0].body.data.name, 'steps');
+  assert.deepEqual(writes[0].body.data.behavior, { kind: 'plan', params: { steps: plan.map(([, , expected]) => expected) } });
+});
+
+test('saved edge values stay visible, and removing a step or typing a role ID keeps the rest', async () => {
+  const { h, writes } = commandEditorHarness();
+  const steps = [
+    { type: 'ban', delete_days: 9 },
+    { type: 'log', event: '', template: 't' },
+    { type: 'react', emoji: '' },
+    { type: 'wait', secs: 7 },
+    { type: 'add_role', role_id: '' },
+  ];
+  const modal = await h.app.editCommand({ name: 'legacy', scope: 'guild', effective: commandFixture('legacy', { kind: 'plan', params: { steps } }) });
+  const step = (i) => modal.querySelectorAll('.command-step')[i];
+  const days = labelled(step(0), 'Step 1 messages');
+  assert.equal(days.value, '9');
+  assert.equal(days.selectedOptions[0].textContent, 'Delete 9 days', 'an old day count is shown, not Keep messages');
+  const event = step(1).querySelectorAll('select')[1];
+  assert.equal(event.value, '');
+  assert.equal(event.selectedOptions[0].textContent, 'Choose an event…');
+  assert.ok(labelled(step(2), 'Step 3 other emoji'), 'an empty emoji opens the Other box');
+  await fire(commandSave(modal), 'click');
+  assert.match(h.toast().textContent, /Step 2: choose a log event\./);
+  await chooseOption(event, 'Member join');
+  await typeValue(labelled(step(2), 'Step 3 other emoji'), '🦊');
+  // Remove the wait step; the steps after it keep their own values and names.
+  await fire(findNode(modal, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Remove step 4'), 'click');
+  assert.equal(modal.querySelectorAll('.command-step').length, 4);
+  // A role ID typed without Enter is added on Save, as a string.
+  await typeValue(findNode(modal, n => n.getAttribute?.('aria-label') === 'Add a role by ID for step 4'), '222');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].body.data.behavior.params.steps, [
+    { type: 'ban', delete_days: 9 },
+    { type: 'log', event: 'member_join', template: 't' },
+    { type: 'react', emoji: '🦊' },
+    { type: 'add_role', role_id: '222' },
+  ]);
+});
+
+test('command form errors keep the editor open with accessible messages until fixed', async () => {
+  const { h, writes } = commandEditorHarness({ refuse: 1 });
+  const modal = await h.app.editCommand({ name: 'timeout', scope: 'global', effective: commandFixture('timeout', { kind: 'timeout', params: { default_minutes: 60 } }) });
+  const length = labelled(modal, 'Default length');
+  for (const [value, message] of [['', /Default length must be a whole number from 0 to 40320/], ['1.5', /Default length/], ['40321', /Default length/]]) {
+    await typeValue(length, value);
+    await fire(commandSave(modal), 'click');
+    assert.equal(writes.length, 0, value);
+    assert.equal(modal.isConnected, true);
+    assert.match(h.toast().textContent, message);
+    assertAccessible(h.toast());
+  }
+  await typeValue(labelled(modal, 'Cooldown'), '-1');
+  await typeValue(length, '0');
+  await fire(commandSave(modal), 'click');
+  assert.match(h.toast().textContent, /Cooldown must be a whole number/);
+  await typeValue(labelled(modal, 'Cooldown'), '5');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes.length, 1);
+  assert.match(h.toast().textContent, /command write refused/);
+  assert.equal(length.value, '0', 'a refused save keeps the typed value');
+  await fire(commandSave(modal), 'click');
+  assert.equal(modal.isConnected, false);
+  assert.deepEqual(writes.at(-1).body.data.behavior, { kind: 'timeout', params: { default_minutes: 0 } });
+  assert.equal(writes.at(-1).body.data.cooldown_secs, 5);
+
+  const plan = commandEditorHarness();
+  const editor = await plan.h.app.editCommand(null);
+  await typeValue(labelled(editor, 'Name'), 'roles');
+  await chooseOption(editor.querySelector('.command-step select'), 'Add role');
+  await fire(commandSave(editor), 'click');
+  assert.match(plan.h.toast().textContent, /Step 1: choose a role\./);
+  await chooseOption(editor.querySelector('.command-step select'), 'Timeout');
+  await typeValue(labelled(editor, 'Step 1 minutes'), '0');
+  await fire(commandSave(editor), 'click');
+  assert.match(plan.h.toast().textContent, /Step 1: timeout must be 1 to 40320 minutes\./);
+  await typeValue(labelled(editor, 'Name'), '');
+  await fire(commandSave(editor), 'click');
+  assert.match(plan.h.toast().textContent, /Name required/);
+  assert.equal(plan.writes.length, 0);
+});
+
+test('command restrictions use name pickers and the log event is a dropdown of real events', async () => {
+  const { h, writes } = commandEditorHarness();
+  const modal = await h.app.editCommand({ name: 'kick', scope: 'global', effective: commandFixture('kick', { kind: 'kick', params: { default_reason: 'x' } }, { channels: ['9007199254740995'], log_event: 'custom_event' }) });
+  const chips = (label) => [...modal.querySelectorAll(`ul.picker-chips[aria-label="${label}"] .picker-chip-text`)].map(textOf);
+  assert.deepEqual(chips('Only in these channels'), ['#mod-chat']);
+  await chooseOption(labelled(modal, 'Only these roles'), '@Moderators');
+  assert.deepEqual(chips('Only these roles'), ['@Moderators']);
+  assert.equal(findNode(modal, n => n.localName === 'input' && /role ids|channel ids/.test(n.getAttribute('placeholder') || '')) === null, true, 'no comma-separated ID boxes');
+  const log = labelled(modal, 'Log event');
+  assert.equal(log.localName, 'select');
+  assert.deepEqual([...log.options].map(textOf), ['None', 'custom_event (not a log event)', 'Member join', 'Mod action', 'Plan executed', 'System', 'Voice join']);
+  assert.equal(log.value, 'custom_event', 'an unknown saved event is kept');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes[0].body.data.log_event, 'custom_event');
+  assert.deepEqual(writes[0].body.data.roles, ['9007199254740993']);
+  assert.deepEqual(writes[0].body.data.channels, ['9007199254740995']);
+  const again = await h.app.editCommand({ name: 'kick', scope: 'global', effective: commandFixture('kick', { kind: 'kick', params: { default_reason: 'x' } }) });
+  await chooseOption(labelled(again, 'Log event'), 'Plan executed');
+  await fire(commandSave(again), 'click');
+  assert.equal(writes[1].body.data.log_event, 'plan_executed');
+  const none = await h.app.editCommand({ name: 'kick', scope: 'global', effective: commandFixture('kick', { kind: 'kick', params: { default_reason: 'x' } }) });
+  await chooseOption(labelled(none, 'Log event'), 'None');
+  await fire(commandSave(none), 'click');
+  assert.equal(writes[2].body.data.log_event, '');
+});
+
+test('allowed roles are picked per server, summarized, and kept by other edits', async () => {
+  const { h, writes } = commandEditorHarness();
+  const kick = commandFixture('kick', { kind: 'kick', params: { default_reason: 'x' } });
+  const modal = await h.app.editCommand(builtinRecord(kick));
+  const chips = (root) => [...root.querySelectorAll('ul.picker-chips[aria-label="Also allow these roles"] .picker-chip-text')].map(textOf);
+  assert.match(textOf(modal), /Members with one of these roles can use it without the permission above\. Never for Bot owner only\./);
+  await chooseOption(labelled(modal, 'Also allow these roles'), '@Moderators');
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  assert.match(commandSummary(modal), /Mods and up or 1 allowed role\./);
+  await chooseOption(labelled(modal, 'Permission'), 'Bot owner only');
+  assert.doesNotMatch(commandSummary(modal), /allowed role/);
+  await chooseOption(labelled(modal, 'Permission'), 'Mods and up');
+  await fire(commandSave(modal), 'click');
+  assert.deepEqual(writes[0].body.data.grant_roles, ['9007199254740993']);
+
+  // Saved grants stay as exact strings when another field changes.
+  const saved = { ...kick, grant_roles: ['9007199254740993'] };
+  const again = await h.app.editCommand(builtinRecord(saved, { guild_override: saved }));
+  assert.deepEqual(chips(again), ['@Moderators']);
+  await typeValue(labelled(again, 'Cooldown'), '3');
+  await fire(commandSave(again), 'click');
+  assert.deepEqual(writes[1].body.data.grant_roles, ['9007199254740993']);
+  assert.equal(writes[1].body.data.cooldown_secs, 3);
+
+  // The global scope takes no grants, so its editor has no picker.
+  h.app.state.guildId = '0';
+  const global = await h.app.editCommand({ name: 'greet', scope: 'global', effective: commandFixture('greet', { kind: 'plan', params: { steps: [] } }) });
+  assert.equal(labelled(global, 'Also allow these roles'), undefined);
+  assert.equal(labelled(global, 'Only these roles') !== undefined, true);
+});
+
+test('allowed roles follow the Applies to scope chosen on a server page', async () => {
+  const { h, writes } = commandEditorHarness({ owner: true });
+  const greet = commandFixture('greet', { kind: 'plan', params: { steps: [{ type: 'reply', template: 'hi' }] } }, { grant_roles: ['9007199254740993'] });
+  const record = { name: 'greet', scope: 'guild', effective: greet, guild_override: greet, global: null };
+  const chips = (root) => [...root.querySelectorAll('ul.picker-chips[aria-label="Also allow these roles"] .picker-chip-text')].map(textOf);
+
+  // Switching to Global hides the picker; switching back keeps the draft's roles.
+  let modal = await h.app.editCommand(record);
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  await chooseOption(labelled(modal, 'Applies to'), 'Global (all servers)');
+  assert.equal(labelled(modal, 'Also allow these roles'), undefined);
+  assert.doesNotMatch(commandSummary(modal), /allowed role/);
+  await chooseOption(labelled(modal, 'Applies to'), 'This server only');
+  assert.deepEqual(chips(modal), ['@Moderators']);
+  assert.match(commandSummary(modal), /Mods and up or 1 allowed role/);
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes[0].body.scope, 'guild');
+  assert.deepEqual(writes[0].body.data.grant_roles, ['9007199254740993']);
+
+  // A global save sends no roles.
+  modal = await h.app.editCommand(record);
+  await chooseOption(labelled(modal, 'Applies to'), 'Global (all servers)');
+  await fire(commandSave(modal), 'click');
+  assert.equal(writes[1].body.scope, 'global');
+  assert.equal('grant_roles' in writes[1].body.data, false);
+});
+
+test('the command summary reads the form live in plain words', async () => {
+  const { h } = commandEditorHarness();
+  const modal = await h.app.editCommand({ name: 'ban', scope: 'global', effective: commandFixture('ban', { kind: 'ban', params: { default_reason: 'r', delete_days: 1 } }, { usage: '!ban @user reason', response: 'Banned {target}', cooldown_secs: 5 }) });
+  assert.equal(commandSummary(modal), '!ban @user reason: bans the target, deletes 1 day of messages and replies “Banned {target}”. Mods and up, 5s cooldown. Logs Mod action.');
+  await chooseOption(labelled(modal, 'Permission'), 'Everyone');
+  await typeValue(labelled(modal, 'Cooldown'), '0');
+  await chooseOption(labelled(modal, 'Delete messages'), 'Keep messages');
+  await chooseOption(labelled(modal, 'Log event'), 'None');
+  await fire(modal.querySelector('.rule-toggles input[type="checkbox"]'), 'change', { target: { checked: false } });
+  assert.equal(commandSummary(modal), '!ban @user reason: bans the target and replies “Banned {target}”. Everyone. Off: the bot replies that it is disabled.');
+});
+
+test('only the bot owner sees a read-only raw behavior view', async () => {
+  const effective = commandFixture('purge', { kind: 'purge', params: { default_count: 50 } });
+  const member = commandEditorHarness();
+  assert.doesNotMatch(textOf(await member.h.app.editCommand({ name: 'purge', scope: 'global', effective })), /Advanced \(raw\)/);
+  const owner = commandEditorHarness({ owner: true });
+  const modal = await owner.h.app.editCommand({ name: 'purge', scope: 'global', effective });
+  const raw = findNode(modal, n => n.localName === 'details' && textOf(n.querySelector('summary')) === 'Advanced (raw)');
+  assert.ok(raw);
+  assert.equal(raw.open, false, 'collapsed by default');
+  assert.equal(raw.querySelector('input, textarea, select') === null, true, 'read-only');
+  assert.deepEqual(JSON.parse(textOf(raw.querySelector('pre'))), effective.behavior);
+  // It shows the form's current behavior, so it follows unsaved edits and says so.
+  assert.equal(raw.querySelector('pre').getAttribute('aria-label'), 'Behavior as edited in this form (read-only)');
+  await typeValue(labelled(modal, 'Default count'), '20');
+  assert.deepEqual(JSON.parse(textOf(raw.querySelector('pre'))), { kind: 'purge', params: { default_count: 20 } });
+});
+
+test('acknowledged command deletion exposes Retry when the config refresh fails', async () => {
+  const calls = [];
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/server-names')) return response({roles: [], channels: []});
+    calls.push({url, method: options.method});
+    if (options.method === 'DELETE') return response({ok: true});
+    throw new Error('refresh unavailable');
+  });
+  h.app.state.config = { commands: [] };
+  h.app.state.tab = 'commands';
+  const modal = await h.app.editCommand({name: 'hello', scope: 'guild', effective: {name: 'hello', behavior: {kind: 'plan', params: {steps: []}}}});
+  await fire(findNode(modal, n => n.localName === 'button' && n.textContent === 'Delete'), 'click');
+  assert.deepEqual(calls.map(call => call.method), ['DELETE', 'POST']);
+  assert.equal(h.app.state.config, null);
+  assert.equal(modal.isConnected, false);
+  assertAccessible(findNode(h.nodes.get('#content'), n => n.localName === 'button' && n.textContent === 'Retry'));
+});
+
+test('read views retain request deadlines and cancel obsolete reads without rendering errors', async () => {
+  for (const tab of ['dashboard', 'events', 'bans', 'actions']) {
+    const signals = [];
+    const h = harness((_url, options) => new Promise((_resolve, reject) => {
+      signals.push(options.signal);
+      options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})), {once: true});
+    }));
+    h.app.state.config = {enrollment_id: 'membership', settings: {}, rules: [], commands: [], badwords: [], log_channels: [], templates: [], event_types: []};
+    h.app.navigate(tab);
+    await settle();
+    const deadlines = [...h.timers.values()].filter(timer => timer.delay === 30000);
+    assert.ok(deadlines.length > 0, tab + ' must bound loading');
+    for (const deadline of deadlines) await deadline.fn();
+    assert.ok(signals.every(signal => signal.aborted), tab + ' aborts timed-out reads');
+    assert.match(textOf(h.nodes.get('#content')), tab === 'dashboard' ? /Unavailable/ : /Request timed out/);
+    assert.equal([...h.timers.values()].some(timer => timer.delay === 30000), false);
+    h.app.navigate(tab);
+    await settle();
+    const pending = signals.at(-1);
+    h.app.navigate('templates');
+    await settle();
+    assert.equal(pending.aborted, true);
+    assert.equal([...h.timers.values()].some(timer => timer.delay === 30000), false);
+    assert.doesNotMatch(textOf(h.nodes.get('#content')), /Request timed out|Failed to fetch/);
+  }
+});
+
+test('field labels exclude control values and command steps have individual identities', async () => {
+  const h = harness();
+  h.app.state.config = {templates: [{event: 'member_join', effective: 'Welcome {user}'}]};
+  h.app.navigate('templates');
+  await settle();
+  for (const label of h.nodes.get('#content').querySelectorAll('.field > label')) {
+    assert.ok(['Message template', 'Save to'].includes(label.textContent));
+    assert.ok(label.control);
+    assert.equal(label.control.labels[0], label);
+  }
+  const modal = await h.app.editCommand(null);
+  await fire(findNode(modal, n => n.localName === 'button' && n.textContent === '+ add step'), 'click');
+  const steps = [...modal.querySelectorAll('.command-step')];
+  const inputs = steps.flatMap(step => [...step.querySelectorAll('input, select')]);
+  assert.equal(inputs.length, 4);
+  assert.equal(new Set(inputs.map(input => input.id)).size, inputs.length);
+  // Each step control is named for its own step number, so no two share a name.
+  const names = [];
+  steps.forEach((step, i) => {
+    for (const input of step.querySelectorAll('input, select')) {
+      const name = [...input.labels].map(label => label.textContent).join(' ');
+      assert.match(name, new RegExp(`[Ss]tep ${i + 1}\\b`));
+      names.push(name);
+    }
+  });
+  assert.equal(new Set(names).size, names.length);
+});
+
+test('appearance retains the session choice across startup and workspace when storage is blocked', async () => {
+  const blocked = {get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); }};
+  const h = harness(undefined, blocked);
+  const picker = h.document.querySelector('select[aria-label="Appearance"]');
+  picker.value = 'dark';
+  await fire(picker, 'change');
+  assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
+  h.app.state.config = {templates: []};
+  h.app.navigate('templates');
+  await settle();
+  assert.equal(picker.isConnected, false);
+  assert.equal(h.document.querySelector('select[aria-label="Appearance"]').value, 'dark');
+  assert.equal(h.document.documentElement.dataset.theme, 'dark');
+  assert.equal(h.document.documentElement.dataset.mantineColorScheme, 'dark');
+});
+
+test('custom rule rename updates the card heading after save without reloading', async () => {
+  const id = 'custom:0123456789abcdef';
+  const calls = [];
+  let acknowledge;
+  const h = harness(async (url, options) => {
+    calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    assert.equal(options.method, 'PUT');
+    assert.ok(url.endsWith(`/rules/${id}`));
+    return new Promise(resolve => { acknowledge = resolve; });
+  });
+  const rule = {
+    name: 'Original name', enabled: true, dry_run: true,
+    params: { kind: 'pattern', pattern: 'scam' },
+    actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }],
+  };
+  h.app.state.config = {
+    enrollment_id: 'membership',
+    rules: [{ rule_id: id, name: rule.name, effective: rule, guild_override: rule, global: null }],
+  };
+  h.app.navigate('rules');
+  const heading = () => h.document.querySelector('#content .rule-heading h3').textContent;
+  assert.equal(heading(), 'Original name');
+  await fire(findNode(h.nodes.get('#content'), n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
+  const modal = h.document.querySelector('.mantine-Modal-content');
+  const nameField = [...modal.querySelectorAll('.field')].find(n => n.querySelector('label')?.textContent === 'Name');
+  const name = nameField.querySelector('input');
+  name.value = 'Renamed rule';
+  await fire(name, 'input');
+  assert.equal(heading(), 'Original name');
+  await fire(findNode(modal, n => n.localName === 'button' && n.textContent === 'Save'), 'click');
+  assert.equal(calls[0].body.data.name, 'Renamed rule');
+  assert.equal(heading(), 'Original name');
+  acknowledge(response({ ok: true, config_patch: { kind: 'rule', id, scope: 'guild', value: calls[0].body.data } }));
+  await settle();
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+  assert.equal(heading(), 'Renamed rule');
+  assert.equal(calls.length, 1, 'the acknowledged patch must not need a configuration reload');
+  await fire(findNode(h.nodes.get('#content'), n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
+  assert.equal(h.document.querySelector('.mantine-Modal-content .mantine-Modal-title').textContent, 'Edit custom rule: Renamed rule');
+});
+
+test('honeypot switch shows the kick action that save submits', async () => {
+  const calls = [];
+  const h = harness(async (_url, options) => {
+    if (options.method === 'PUT') calls.push(JSON.parse(options.body));
+    return response({ settings: {}, rules: [], commands: [], log_channels: [], badwords: [] });
+  });
+  const modal = await h.app.editRule({
+    name: 'Live pattern',
+    rule_id: 'custom:0123456789abcdef',
+    effective: {
+      name: 'Live pattern',
+      enabled: true,
+      dry_run: false,
+      params: { kind: 'pattern', pattern: 'scam' },
+      actions: [{ at: 1, action: 'delete', duration_minutes: 0, delete_days: 0, reason: '' }],
+    },
+  });
+  const type = findNode(modal, (n) => n.localName === 'select' && [...n.options].some((option) => option.value === 'honeypot_role'));
+  type.value = 'honeypot_role';
+  await fire(type, 'change');
+  const action = findNode(modal, (n) => n.localName === 'select' && [...n.options].some((option) => option.value === 'kick') && ![...n.options].some((option) => option.value === 'honeypot_role'));
+  assert.equal(action.value, 'kick');
+  const role = findNode(modal, (n) => n.localName === 'label' && textOf(n) === 'Honeypot role').control;
+  role.value = '42';
+  await fire(role, 'input');
+  await fire(role, 'keydown', {key: 'Enter'});
+  await fire(findNode(modal, (n) => n.localName === 'button' && n.textContent === 'Save'), 'click');
+  assert.equal(calls[0].data.actions[0].action, 'kick');
+  assert.equal(calls[0].data.dry_run, false);
+  assert.equal(calls[0].data.params.kind, 'honeypot_role');
+  assert.equal(calls[0].data.params.role_id, '42');
+  assert.equal(action.value, 'kick');
+});
+
+test('built-in onboarding trap starts off, warns on unsafe setup, and saves a guild role', async () => {
+  const calls = [];
+  const id = 'onboarding_bot_trap';
+  const roleId = '22';
+  const removableId = String((1n << 60n) + 7n);
+  const reason = '[Automod] Kicked for suspected bot (onboarding)';
+  const record = {
+    rule_id: id,
+    name: 'Onboarding bot trap',
+    description: 'Kick members who select the trap role in Discord Onboarding.',
+    effective: {
+      enabled: false, dry_run: true, skip_moderators: true, log_automod: true, open_case: true,
+      params: { role_id: null, join_window_minutes: 30 },
+      actions: [{ at: 1, action: 'kick', reason }],
+    },
+  };
+  const original = record.effective;
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/server-names')) return response({
+      roles: [
+        { id: roleId, name: 'Anti-bot', managed: false },
+        { id: removableId, name: 'Newcomer', managed: false },
+        { id: '24', name: 'Managed', managed: true },
+      ],
+      channels: [],
+      onboarding_trap: { bot_can_kick: false, roles_at_or_above_bot: [roleId], roles_with_grants: [roleId], roles_with_member_grants: [roleId] },
+    });
+    assert.equal(options.method, 'PUT');
+    assert.match(url, new RegExp(`/rules/${id}$`));
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return response({ config_patch: { kind: 'rule', id, scope: 'guild', value: body.data } });
+  });
+  h.app.state.config = { enrollment_id: 'membership', rules: [record] };
+  h.app.navigate('rules');
+  const card = h.nodes.get('#content');
+  assert.match(textOf(card), /Onboarding bot trap.*disabled/s);
+  const guide = findNode(card, n => n.localName === 'a' && textOf(n) === 'Onboarding bot trap setup guide');
+  assert.match(guide.getAttribute('href'), /docs\/ONBOARDING-BOT-TRAP\.md$/);
+  const edit = async () => {
+    await fire(findNode(card, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
+    await settle();
+    return h.document.querySelector('.mantine-Modal-content');
+  };
+  const save = (modal) => fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
+  let modal = await edit();
+  assert.equal(pickerLabelled(modal, 'Enabled').disabled, true);
+  assert.equal(pickerLabelled(modal, 'Join window (minutes)').value, '30');
+  assert.equal(pickerLabelled(modal, 'Recent-message cleanup (minutes)').value, '0');
+  assert.equal(pickerLabelled(modal, 'Kick reason').value, reason);
+  await chooseOption(pickerLabelled(modal, 'Trap role'), '@Anti-bot');
+  const enabled = pickerLabelled(modal, 'Enabled');
+  assert.equal(enabled.checked, false);
+  assert.equal(enabled.disabled, false);
+  enabled.checked = true;
+  await fire(enabled, 'change');
+  assert.match(textOf(modal), /lacks Kick Members/);
+  assert.match(textOf(modal), /below jModGuard’s highest role/);
+  assert.match(textOf(modal), /grants permissions or channel access/);
+  assert.match(textOf(modal), /individual channel permission grant/);
+  await typeValue(pickerLabelled(modal, 'Join window (minutes)'), '0');
+  await typeValue(pickerLabelled(modal, 'Recent-message cleanup (minutes)'), '25');
+  const removeRoles = pickerLabelled(modal, 'Roles to remove before kicking');
+  assert.ok(removeRoles);
+  assert.deepEqual([...removeRoles.options].map(option => option.value).filter(Boolean), [removableId]);
+  await chooseOption(removeRoles, '@Newcomer');
+  await save(modal);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].scope, 'guild');
+  assert.deepEqual(calls[0].expected, original);
+  assert.equal(calls[0].data.enabled, true);
+  assert.equal(calls[0].data.dry_run, true);
+  assert.equal(calls[0].data.skip_moderators, true);
+  assert.deepEqual(calls[0].data.params, { role_id: roleId, join_window_minutes: 0, cleanup_window_minutes: 25, remove_role_ids: [removableId] });
+  assert.deepEqual(calls[0].data.actions, [{ at: 1, action: 'kick', reason }]);
+  await settle();
+  assert.match(textOf(card), /lacks Kick Members/);
+  assert.match(textOf(card), /individual channel permission grant/);
+
+  modal = await edit();
+  assert.equal(pickerLabelled(modal, 'Recent-message cleanup (minutes)').value, '25');
+  await fire(pickerByName(modal, 'Remove @Newcomer'), 'click');
+  await typeValue(pickerLabelled(modal, 'Recent-message cleanup (minutes)'), '0');
+  await fire(pickerByName(modal, 'Remove @Anti-bot'), 'click');
+  assert.equal(pickerLabelled(modal, 'Enabled').disabled, true);
+  await save(modal);
+  assert.equal(calls[1].data.enabled, false);
+  assert.equal(calls[1].data.params.role_id, null);
+  assert.equal(calls[1].data.params.cleanup_window_minutes, 0);
+  assert.deepEqual(calls[1].data.params.remove_role_ids, []);
+  assert.deepEqual(calls[1].expected, calls[0].data);
+});
+
+test('delegated settings can edit cleanup while onboarding role removal stays locked', async () => {
+  const id = 'onboarding_bot_trap';
+  for (const [enabled, dryRun] of [[false, false], [true, true], [true, false]]) {
+    const effective = {
+      enabled, dry_run: dryRun, skip_moderators: true, log_automod: true, open_case: true,
+      params: { role_id: '22', join_window_minutes: 30, remove_role_ids: ['23'] },
+      actions: [{ at: 1, action: 'kick', reason: 'Fixture kick' }],
+    };
+    const writes = [];
+    const h = harness(async (url, options) => {
+      if (url.endsWith('/server-names')) return response({ roles: [{ id: '22', name: 'Anti-bot' }], channels: [] });
+      assert.equal(options.method, 'PUT');
+      assert.ok(url.endsWith(`/rules/${id}`));
+      const body = JSON.parse(options.body);
+      writes.push(body);
+      return response({ config_patch: { kind: 'rule', id, scope: 'guild', value: body.data } });
+    });
+    h.app.state.guilds[0].access = 'settings';
+    h.app.state.config = { enrollment_id: 'membership', rules: [{ rule_id: id, name: 'Onboarding bot trap', effective }] };
+    h.app.navigate('rules');
+    const card = h.nodes.get('#content');
+    await fire(findNode(card, n => n.localName === 'button' && n.getAttribute('aria-label') === 'Edit'), 'click');
+    await settle();
+    const modal = h.document.querySelector('.mantine-Modal-content');
+    assert.match(textOf(modal), /Manage Server to change or activate role removal/);
+    assert.ok(![...modal.querySelectorAll('label')].some(label => textOf(label) === 'Roles to remove before kicking'));
+    assert.equal(pickerLabelled(modal, 'Enabled').disabled, !enabled && !dryRun);
+    assert.equal(pickerLabelled(modal, 'Dry-run (log only)').disabled, enabled && dryRun);
+    assert.equal(pickerLabelled(modal, 'Join window (minutes)').disabled, enabled && !dryRun);
+    await typeValue(pickerLabelled(modal, 'Recent-message cleanup (minutes)'), '12');
+    await fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].expected, effective);
+    assert.deepEqual(writes[0].data, { ...effective, params: { ...effective.params, cleanup_window_minutes: 12 } });
+  }
+});
+
+for (const [label, inactive] of [['Enabled', false], ['Dry-run (log only)', true]]) {
+  test(`delegated settings can restore a saved live onboarding removal policy after changing ${label}`, async () => {
+    const id = 'onboarding_bot_trap';
+    const effective = {
+      enabled: true, dry_run: false, skip_moderators: true, log_automod: true, open_case: true,
+      params: { role_id: '22', join_window_minutes: 30, remove_role_ids: ['23'] },
+      actions: [{ at: 1, action: 'kick', reason: 'Fixture kick' }],
+    };
+    const record = { rule_id: id, name: 'Onboarding bot trap', effective };
+    const writes = [];
+    const h = harness(async (url, options) => {
+      if (url.endsWith('/server-names')) return response({
+        roles: [{ id: '22', name: 'Anti-bot' }, { id: '24', name: 'Other trap' }],
+        channels: [],
+      });
+      assert.equal(options.method, 'PUT');
+      assert.ok(url.endsWith(`/rules/${id}`));
+      const body = JSON.parse(options.body);
+      writes.push(body);
+      return response({ config_patch: { kind: 'rule', id, scope: 'guild', value: body.data } });
+    });
+    h.app.state.guilds[0].access = 'settings';
+    h.app.state.config = { enrollment_id: 'membership', rules: [record] };
+    const modal = await h.app.editRule(record);
+    const toggle = () => pickerLabelled(modal, label);
+    const joinWindow = () => pickerLabelled(modal, 'Join window (minutes)');
+    const trapRole = () => labelled(modal, 'Trap role');
+    await typeValue(pickerLabelled(modal, 'Recent-message cleanup (minutes)'), '12');
+    assert.equal(joinWindow().disabled, true);
+    assert.equal(trapRole(), undefined);
+    await fire(toggle(), 'change', { target: { checked: inactive } });
+    assert.equal(toggle().checked, inactive);
+    assert.equal(toggle().disabled, false, 'the saved live policy can be restored');
+
+    await typeValue(joinWindow(), '45');
+    assert.equal(toggle().disabled, true, 'a changed join window requires Manage Server');
+    await typeValue(joinWindow(), '30');
+    assert.equal(toggle().disabled, false);
+    await chooseOption(trapRole(), '@Other trap');
+    assert.equal(toggle().disabled, true, 'a changed trap role requires Manage Server');
+    await chooseOption(trapRole(), '@Anti-bot');
+    assert.equal(toggle().disabled, false);
+
+    await fire(toggle(), 'change', { target: { checked: !inactive } });
+    assert.equal(toggle().checked, !inactive);
+    assert.equal(joinWindow().disabled, true);
+    assert.equal(trapRole(), undefined);
+    assert.equal(pickerLabelled(modal, 'Recent-message cleanup (minutes)').value, '12');
+    await fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].expected, effective);
+    assert.deepEqual(writes[0].data, { ...effective, params: { ...effective.params, cleanup_window_minutes: 12 } });
+  });
+}
+
+test('custom pattern draft save uses dry_run and custom id', () => {
+  const h = harness();
+  const draft = h.app.buildCustomRuleSaveBody(
+    {
+      name: 'x',
+      dry_run: false,
+      params: { kind: 'pattern', pattern: 'scam' },
+      actions: [{ at: 1, action: 'delete', reason: '', duration_minutes: 0, delete_days: 0 }],
+    },
+    true,
+  );
+  assert.equal(draft.dry_run, true);
+  assert.equal(draft.params.kind, 'pattern');
+  const record = h.app.newCustomRuleDraft();
+  assert.match(record.rule_id, /^custom:[0-9a-f]{16}$/);
+});
+
+test('No links or media preset requires channels and saves ordered actions and reply settings', async () => {
+  const writes = [];
+  const channels = [
+    ['70', 'general', 'text'], ['71', 'news', 'announcement'],
+    ['72', 'voice', 'voice'], ['73', 'events', 'stage'],
+    ['74', 'topics', 'forum'], ['75', 'gallery', 'media'],
+    ['76', 'rooms', 'category'], ['77', 'unknown', 'other'],
+  ].map(([id, name, kind]) => ({ id, name, kind }));
+  const h = harness(async (url, options) => {
+    if (options.method === 'PUT') {
+      const { data } = JSON.parse(options.body);
+      const id = url.split('/').pop();
+      assert.match(id, /^custom:[0-9a-f]{16}$/);
+      writes.push(data);
+      return response({ ok: true, config_patch: { kind: 'rule', id, scope: 'guild', value: data } });
+    }
+    return response({
+      roles: [],
+      channels,
+      media_preset_channel_kinds: ['text', 'announcement', 'voice', 'stage'],
+    });
+  });
+  h.app.state.config = { enrollment_id: 'membership', rules: [] };
+  h.app.navigate('rules');
+  const button = (root, text) => findNode(root, n => n.localName === 'button' && textOf(n) === text);
+  await fire(button(h.nodes.get('#content'), 'No links or media'), 'click');
+  const modal = h.nodes.get('.mantine-Modal-content');
+  const control = (text) => findNode(modal, n => n.localName === 'label' && textOf(n) === text).control;
+  const enabled = control('Enabled');
+  assert.equal(enabled.checked, false);
+  assert.equal(enabled.disabled, true);
+  assert.equal(control('Skip moderators').checked, true);
+  for (const label of ['Links', 'Attachments and images', 'GIF picker links', 'Stickers']) {
+    assert.equal(control(label).checked, true);
+  }
+  const addId = async (label, id) => {
+    const input = control(label);
+    input.value = id;
+    await fire(input, 'input');
+    await fire(input, 'keydown', { key: 'Enter' });
+  };
+  const channelPicker = control('Only check these channels');
+  assert.deepEqual([...channelPicker.options].map(option => option.value), ['', '70', '71', '72', '73']);
+  assert.equal(channelPicker.closest('.id-picker').querySelector('input'), null);
+  const pickChannel = async (id) => {
+    channelPicker.value = id;
+    await fire(channelPicker, 'change');
+  };
+  await pickChannel('70');
+  assert.equal(enabled.disabled, false);
+  await fire(enabled, 'click');
+  assert.equal(enabled.checked, true);
+  await fire(modal.querySelector('button[aria-label="Remove #general"]'), 'click');
+  assert.equal(enabled.checked, false);
+  assert.equal(enabled.disabled, true);
+  await pickChannel('71');
+  await fire(enabled, 'click');
+  await addId('Skip roles', '7');
+
+  await fire(button(modal, 'Add action'), 'click');
+  assert.equal(control('Delete reply after (seconds)').value, '10');
+  control('Delete reply after (seconds)').value = '0';
+  await fire(control('Delete reply after (seconds)'), 'input');
+  control('Reply text').value = '{user} Try another channel. <:wave:12>';
+  await fire(control('Reply text'), 'input');
+  control('Allowed domains').value = 'example.test';
+  await fire(control('Allowed domains'), 'input');
+  await fire(modal.querySelector('button[aria-label="Move action 3 up"]'), 'click');
+  await fire(button(modal, 'Save'), 'click');
+
+  assert.equal(writes.length, 1);
+  const [saved] = writes;
+  assert.equal(saved.name, 'No links or media');
+  assert.equal(saved.params.preset, 'no_links_or_media');
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.dry_run, true);
+  assert.deepEqual(saved.include_channels, ['71']);
+  assert.deepEqual(saved.whitelist_roles, ['7']);
+  assert.deepEqual(saved.params.allowed_domains, ['example.test']);
+  assert.deepEqual(saved.params.channel_reply, {
+    template: '{user} Try another channel. <:wave:12>',
+    delete_after_seconds: 0,
+  });
+  assert.deepEqual(saved.actions.map(action => action.action), ['delete', 'channel_reply', 'log']);
+});
+
+test('No links or media reports removed channels and uses the saved disabled state', async () => {
+  const id = 'custom:01234567';
+  const rule = {
+    name: 'No links or media', enabled: true, dry_run: false,
+    params: { kind: 'channel_content', preset: 'no_links_or_media', links: true },
+    actions: [{ at: 1, action: 'delete' }],
+    include_channels: ['70'],
+  };
+  const h = harness(async (_url, options) => {
+    if (options.method === 'PUT') {
+      const { data } = JSON.parse(options.body);
+      assert.equal(data.enabled, true);
+      assert.deepEqual(data.include_channels, ['70']);
+      return response({
+        ok: true,
+        config_patch: { kind: 'rule', id, scope: 'guild', value: { ...data, enabled: false, include_channels: [] } },
+      });
+    }
+    return response({ roles: [], channels: [], media_preset_channel_kinds: ['text'] });
+  });
+  const record = { rule_id: id, name: rule.name, effective: rule, guild_override: rule };
+  h.app.state.config = { enrollment_id: 'membership', rules: [record] };
+  const modal = await h.app.editRule(record);
+  await fire(findNode(modal, n => n.localName === 'button' && textOf(n) === 'Save'), 'click');
+  assert.equal(h.nodes.get('.mantine-Modal-content'), null);
+  assert.equal(h.app.state.config.rules[0].effective.enabled, false);
+  assert.deepEqual(Array.from(h.app.state.config.rules[0].effective.include_channels), []);
+  assert.equal(h.toast().textContent, 'Rule saved. Removed 1 unavailable channel. The rule is now off.');
+});
+
+test('a request reference in an ordinary API error preserves the session', () => {
+  const h = harness();
+  const me = { id: "42", owner: true };
+  h.app.state.me = me;
+  const references = ['401', '(401)', 'req-401/ref', 'ref 401 retry'];
+  for (let at = 0; at <= 5; at++) {
+    references.push('abcde'.slice(0, at) + '401' + 'abcde'.slice(at));
+  }
+  for (const status of [400, 403, 404, 409, 429, 500, 503]) {
+    for (const reference of references) {
+      assert.equal(h.app.handleAuthLoss({ status, message: `Request ${reference} is unavailable` }), false, `${status}: ${reference}`);
+      assert.equal(h.app.state.me, me);
+    }
+  }
+});
+
+for (const failure of [
+  { status: 401, error: 'authorization expired' },
+  { status: 400, error: 'authorization expired', code: 'auth_lost' },
+  { status: 400, error: 'discord authorization failed' },
+]) test(`auth loss stops Members polling and returns to sign-in: ${JSON.stringify(failure)}`, async () => {
+  let rejected = false, reads = 0;
+  const h = harness(async url => {
+    reads++;
+    if (rejected) return { ok: false, status: failure.status, headers: { get: () => null }, text: async () => JSON.stringify(failure) };
+    return response(url.endsWith('/member-sync') ? { status: 'running', phase: 'members', progress_revision: 1 } : { members: [] });
+  });
+  h.app.state.tab = 'members';
+  h.app.state.config = { enrollment_id: 'member-enrollment' };
+  h.app.tabMembers();
+  await settle();
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 10000));
+  rejected = true;
+  await assert.rejects(h.app.api('/api/me'));
+  await settle();
+  assert.equal([...h.timers.values()].filter(timer => [1000, 10000].includes(timer.delay)).length, 0);
+  assert.equal(h.documentListeners.has('visibilitychange'), false);
+  assert.equal(h.nodes.get('#login-view').classList.contains('hidden'), false);
+  const afterLoss = reads;
+  h.app.handleAuthLoss(Object.assign(new Error(failure.error), failure));
+  await settle();
+  assert.equal(reads, afterLoss);
+});
+
+test('transient Discord errors leave Members polling and sign-in state unchanged', async () => {
+  const h = harness(async url => response(url.endsWith('/member-sync') ? { status: 'running', phase: 'members', progress_revision: 1 } : { members: [] }));
+  h.app.state.tab = 'members';
+  h.app.state.config = { enrollment_id: 'member-enrollment' };
+  h.app.tabMembers();
+  await settle();
+  for (const status of [429, ...Array.from({ length: 100 }, (_, offset) => 500 + offset)]) {
+    assert.equal(h.app.handleAuthLoss(Object.assign(new Error('temporary failure'), { status })), false);
+    assert.ok([...h.timers.values()].some(timer => timer.delay === 10000), String(status));
+    assert.ok(h.app.state.me, String(status));
+  }
+});
+
+// Known-bad images: the list search (shown once it has items), then the add form's hash and note.
+const knownBadInputs = panel => ['input[data-search]', 'input[data-hash]', 'input[data-note]'].map(selector => panel.querySelector(selector));
+
+test('known-bad images renders hash-only metadata and searches without re-fetching', async () => {
+  const requests = [];
+  const h = harness(async (url, options) => { requests.push({url, options}); return response({}); });
+  h.app.state.config = { enrollment_id: 'fixture-membership', known_bad_images: [
+    {hash: 'ab'.repeat(32), added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: 'confirmed spam'},
+    {hash: 'cd'.repeat(32), added_at: '2026-01-02T00:00:00Z', added_via: 'webui', actor: 'unknown', note: 'other'},
+  ] };
+  const panel = h.app.tabKnownBadImages();
+  assert.match(textOf(panel), /confirmed spam/);
+  assert.match(textOf(panel), /unknown/);
+  const search = knownBadInputs(panel)[0];
+  search.value = 'confirmed'; await fire(search, 'input');
+  assert.match(textOf(panel), /confirmed spam/);
+  assert.doesNotMatch(textOf(panel), /cdcdcdcd/);
+  assert.equal(requests.length, 0);
+  const add = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash');
+  assert.equal(add.disabled, true);
+  const digest = knownBadInputs(panel)[1];
+  digest.value = 'ab'.repeat(32); await fire(digest, 'input');
+  assert.equal(add.disabled, false);
+});
+
+test('known-bad image add and remove buttons apply canonical acknowledgement rows without reloading', async () => {
+  const requests = [], hash = 'ab'.repeat(32);
+  const later = {hash: 'cd'.repeat(32), added_at: '2026-01-02T00:00:00Z', added_via: 'webui', actor: 'unknown', note: 'older listing'};
+  let rows = [later], revision = '1'.repeat(32);
+  const config = () => ({enrollment_id: 'fixture-membership', known_bad_images: rows, config_revision: revision, log_channels: []});
+  const h = harness(async (url, options) => {
+    requests.push({url, options});
+    if (url.endsWith('/config')) return response(config());
+    const previous_revision = revision;
+    let patch, changed;
+    if (options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      assert.equal(payload.hash.toLowerCase(), hash);
+      const existing = rows.find(row => row.hash === hash);
+      changed = !existing;
+      const row = existing || {hash, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: payload.note.trim()};
+      if (changed) {
+        revision = '2'.repeat(32);
+        rows = [row, later];
+      }
+      patch = { operation: 'add', value: row };
+    } else {
+      revision = '3'.repeat(32);
+      rows = [later];
+      changed = true;
+      patch = { operation: 'delete', value: hash };
+    }
+    return response({ok: true, changed, config_patch: { ...patch, kind: 'known_bad_images', previous_revision, revision }});
+  });
+  h.app.state.config = config();
+  let panel = h.app.tabKnownBadImages();
+  const inputs = knownBadInputs(panel);
+  inputs[1].value = hash.toUpperCase(); await fire(inputs[1], 'input');
+  inputs[2].value = '  confirmed spam  '; await fire(inputs[2], 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash'), 'click');
+  await settle();
+  assert.deepEqual(Array.from(h.app.state.config.known_bad_images, row => row.hash), [hash, later.hash]);
+  assert.equal(h.app.state.config.known_bad_images[0].note, 'confirmed spam');
+  assert.equal(requests.length, 1, 'ordinary add sends only the write');
+  assert.equal(requests[0].options.headers['x-jmodguard-enrollment'], 'fixture-membership');
+  panel = h.app.tabKnownBadImages();
+  const duplicate = knownBadInputs(panel);
+  duplicate[1].value = hash; await fire(duplicate[1], 'input');
+  duplicate[2].value = 'different note'; await fire(duplicate[2], 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash'), 'click');
+  assert.equal(requests.length, 2, 'duplicate add sends only the write');
+  assert.equal(h.app.state.config.known_bad_images[0].note, 'confirmed spam');
+  assert.equal(h.app.state.config.known_bad_images.length, 2);
+  panel = h.app.tabKnownBadImages();
+  await fire([...panel.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Remove'), 'click');
+  await settle();
+  assert.deepEqual(Array.from(h.app.state.config.known_bad_images, row => row.hash), [later.hash]);
+  assert.equal(requests.length, 3, 'ordinary delete sends only the write');
+  const removal = requests.find(r => r.options.method === 'DELETE');
+  assert.equal(removal.options.headers['x-jmodguard-enrollment'], 'fixture-membership');
+  assert(removal.url.endsWith(hash));
+});
+
+for (const scenario of ['concurrent write', 'recovered save']) {
+  test(`known-bad image add reloads the authoritative list after a ${scenario}`, async () => {
+    const requests = [];
+    const before = '1'.repeat(32), observed = '2'.repeat(32), current = '3'.repeat(32);
+    const hash = 'ab'.repeat(32), newer = 'cd'.repeat(32);
+    const row = {hash, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: null};
+    const h = harness(async (url, options) => {
+      requests.push({url, options});
+      if (url.endsWith('/config')) {
+        return response({enrollment_id: 'fixture-membership', config_revision: current,
+          known_bad_images: [{...row, hash: newer, note: 'newer listing'}], log_channels: []});
+      }
+      if (scenario === 'recovered save' && requests.length === 1) return response({code: 'save_pending'});
+      return response({ok: true, changed: true, config_patch: {
+        kind: 'known_bad_images', operation: 'add', value: row,
+        previous_revision: scenario === 'recovered save' ? before : observed, revision: observed,
+      }});
+    });
+    h.app.state.config = {enrollment_id: 'fixture-membership', config_revision: before, known_bad_images: []};
+    const panel = h.app.tabKnownBadImages();
+    const digest = knownBadInputs(panel)[1];
+    digest.value = hash; await fire(digest, 'input');
+    const save = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash');
+    await fire(save, 'click');
+    if (scenario === 'recovered save') {
+      assert.equal(requests.length, 1);
+      await fire(save, 'click');
+      assert.equal(requests[1].options.headers['x-jmodguard-save-lookup'], '1');
+      assert.equal(requests[1].options.headers['x-jmodguard-save'], requests[0].options.headers['x-jmodguard-save']);
+    }
+    assert.equal(requests.at(-1).url, `/api/guilds/${h.app.state.guildId}/config`);
+    assert.deepEqual(Array.from(h.app.state.config.known_bad_images, entry => entry.hash), [newer]);
+  });
+}
+
+test('known-bad image acknowledgement cannot replace the switched guild list', async () => {
+  const requests = [];
+  const before = '1'.repeat(32), after = '2'.repeat(32);
+  const hash = 'ab'.repeat(32), otherHash = 'cd'.repeat(32);
+  const row = {hash, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: null};
+  let acknowledge;
+  const h = harness(async (url) => {
+    requests.push(url);
+    if (url.endsWith('/config')) {
+      return response({enrollment_id: 'other-membership', config_revision: before,
+        known_bad_images: [{...row, hash: otherHash}], log_channels: []});
+    }
+    return new Promise(resolve => { acknowledge = () => resolve(response({ok: true, changed: true, config_patch: {
+      kind: 'known_bad_images', operation: 'add', value: row, previous_revision: before, revision: after,
+    }})); });
+  });
+  const [origin, destination] = h.app.state.guilds.map(guild => guild.id);
+  h.app.state.config = {enrollment_id: 'fixture-membership', config_revision: before, known_bad_images: []};
+  h.app.state.tab = 'known-bad-images';
+  const panel = h.app.tabKnownBadImages();
+  const digest = knownBadInputs(panel)[1];
+  digest.value = hash; await fire(digest, 'input');
+  const saving = fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash'), 'click');
+  await settle();
+  assert.equal(typeof acknowledge, 'function');
+  h.app.state.guildId = destination;
+  assert.equal(await h.app.loadConfig(), true);
+  acknowledge();
+  await saving;
+  assert.deepEqual(requests, [`/api/guilds/${origin}/known-bad-images`, `/api/guilds/${destination}/config`]);
+  assert.deepEqual(Array.from(h.app.state.config.known_bad_images, entry => entry.hash), [otherHash]);
+});
+
+test('known-bad image add clears only its draft fields', async () => {
+  const hash = 'ab'.repeat(32);
+  let rows = [];
+  const config = () => ({ enrollment_id: 'fixture-membership', known_bad_images: rows, log_channels: [] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/config')) return response(config());
+    if (options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      rows = [{ hash: payload.hash, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: payload.note }];
+    }
+    return response({ ok: true, changed: true });
+  });
+  h.app.state.config = config();
+  let panel = h.app.tabKnownBadImages();
+  await settle();
+  const inputs = knownBadInputs(panel);
+  inputs[1].value = hash; await fire(inputs[1], 'input');
+  inputs[2].value = 'saved note'; await fire(inputs[2], 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add hash'), 'click');
+  await settle();
+  panel = h.app.tabKnownBadImages();
+  await settle();
+  const cleared = knownBadInputs(panel);
+  assert.equal(cleared[1].value, '');
+  assert.equal(cleared[2].value, '');
+  assert.equal(h.app.isDirty(), false);
+});
+
+test('known-bad image delete succeeds after 429 without losing unrelated draft', async () => {
+  const listed = 'ab'.repeat(32);
+  const draftHash = 'cd'.repeat(32);
+  let rows = [{ hash: listed, added_at: '2026-01-01T00:00:00Z', added_via: 'webui', actor: 'unknown', note: 'listed' }];
+  let deleteCalls = 0;
+  const config = () => ({ enrollment_id: 'fixture-membership', known_bad_images: rows, log_channels: [] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/config')) return response(config());
+    if (options.method === 'DELETE') {
+      deleteCalls += 1;
+      if (deleteCalls === 1) return { ok: false, status: 429, headers: { get: () => null }, text: async () => JSON.stringify({ code: 'discord_rate_limited' }) };
+      rows = [];
+      return response({ ok: true, changed: true });
+    }
+    return response({ ok: true });
+  });
+  h.app.state.config = config();
+  let panel = h.app.tabKnownBadImages();
+  await settle();
+  const inputs = knownBadInputs(panel);
+  inputs[1].value = draftHash; await fire(inputs[1], 'input');
+  inputs[2].value = 'draft note'; await fire(inputs[2], 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Remove'), 'click');
+  await settle();
+  assert.equal(h.app.state.config.known_bad_images.length, 1);
+  assert.equal(h.app.isDirty(), true);
+  panel = h.app.tabKnownBadImages();
+  await fire([...panel.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === 'Remove'), 'click');
+  await settle();
+  assert.equal(h.app.state.config.known_bad_images.length, 0);
+  const after = knownBadInputs(panel);
+  assert.equal(after[1].value, draftHash);
+  assert.equal(after[2].value, 'draft note');
+  assert.equal(h.app.isDirty(), true);
+});
+
+test('known-bad drafts do not restore after enrollment replacement', async () => {
+  const h = harness(async url => response(url.endsWith('/config') ? { enrollment_id: 'replacement', known_bad_images: [], log_channels: [] } : {}));
+  h.app.state.config = { enrollment_id: 'fixture-membership', known_bad_images: [], log_channels: [] };
+  h.app.state.tab = 'known-bad-images';
+  h.app.renderTab();
+  await settle();
+  let panel = h.app.tabKnownBadImages();
+  await settle();
+  const inputs = knownBadInputs(panel);
+  inputs[1].value = 'cd'.repeat(32); await fire(inputs[1], 'input');
+  inputs[2].value = 'draft note'; await fire(inputs[2], 'input');
+  await h.app.handleEvent(async () => {
+    h.app.state.config = { ...h.app.state.config, enrollment_id: 'replacement' };
+    h.app.renderTab();
+  }, {});
+  await settle();
+  panel = h.app.tabKnownBadImages();
+  await settle();
+  const after = knownBadInputs(panel);
+  assert.equal(after[1].value, '');
+  assert.equal(after[2].value, '');
+  assert.equal(h.app.isDirty(), false);
+});
+
+for (const reload of [false, true]) test(`role retry preserves its captured revision after ${reload ? 'reload' : 'a sibling save remount'}`, async () => {
+  const calls = [];
+  let revision = '11111111111111111111111111111111', roles = ['1'], roleWrites = 0;
+  const config = {enrollment_id:'abcdef0123456789abcdef0123456789', settings:{prefix:'!',bot_name:''}, settings_override:{}, global_settings:{prefix:'/'}, rules:[], commands:[], badwords:[], log_channels:[]};
+  const session = new Map();
+  const fetchRoles = async (url,opts) => {
+    const body=opts.body ? JSON.parse(opts.body):null;
+    calls.push({url,opts,body});
+    if (url.endsWith('/access-roles?include_case_delete_roles=true') && opts.method === 'POST') {
+      return response({ roles: [], case_delete_roles: roles, revision });
+    }
+    if(url.endsWith('/case-delete-roles') && opts.method==='POST') return response({roles,revision});
+    if(url.endsWith('/case-delete-roles') && opts.method==='PUT') {
+      if(opts.headers['x-jmodguard-save-lookup']==='1') {
+        assert.deepEqual(body, {roles:['2'],revision:'1'.repeat(32)}, 'lookup must hash the complete original operation');
+        return response({revision:'2'.repeat(32)});
+      }
+      assert.equal(body.revision, revision, 'fixture must enforce the current role revision just like production');
+      roleWrites++;
+      if(roleWrites===1) {roles=['2']; revision='22222222222222222222222222222222'; throw new Error('ack lost');}
+      roles=body.roles; revision='44444444444444444444444444444444'; return response({revision});
+    }
+    if(url.endsWith('/settings')) return response({config_patch:{kind:'settings',scope:'guild',settings:{prefix:'?',bot_name:''},prefix_present:true,prefix:'?'}});
+    throw new Error('unexpected '+url);
+  };
+  const make = () => {
+    const page = harness(fetchRoles, new Map(), session);
+    page.app.state.config = structuredClone(config); page.app.state.tab = 'settings'; page.app.renderTab();
+    return page;
+  };
+  let h = make();
+  h.app.state.config=config; h.app.state.tab='settings'; h.app.renderTab(); await settle();
+  const roleInput=()=>h.elements.find(n=>n.localName==='input' && /role id/i.test(n.getAttribute('placeholder')||''));
+  const roleSave=()=>h.elements.find(n=>n.localName==='button' && n.textContent==='Save case-removal roles');
+  roleInput().value='2'; await fire(roleInput(),'input'); await fire(roleSave(),'click');
+  // An independent administrator changed roles after the first save committed.
+  roles=['3']; revision='33333333333333333333333333333333';
+  if (reload) {
+    h = make(); await settle();
+    roleInput().value='2'; await fire(roleInput(),'input');
+  } else {
+    const prefix=h.elements.find(n=>n.localName==='input' && n.value==='!');
+    prefix.value='?'; await fire(prefix,'input');
+    await fire(h.elements.find(n=>n.localName==='button' && n.textContent==='Save'),'click');
+    await settle();
+  }
+  assert.equal(roleInput().value,'2','unrelated prefix save preserves the unresolved role draft');
+  await fire(roleSave(),'click');
+  const puts=calls.filter(c=>c.url.endsWith('/case-delete-roles') && c.opts.method==='PUT');
+  assert.equal(puts[1].opts.headers['x-jmodguard-save-lookup'],'1','retry must retrieve accepted original identity');
+  assert.equal(puts[1].opts.headers['x-jmodguard-save'],puts[0].opts.headers['x-jmodguard-save']);
+  assert.equal(roleWrites,1,'retry may not replace newer roles');
+  assert.deepEqual(roles,['3']);
+  assert.equal(roleInput().value,'3','recovery displays current roles');
+  assert.equal(session.size,0);
+  roleInput().value='4'; await fire(roleInput(),'input'); await fire(roleSave(),'click');
+  const next = calls.filter(c=>c.url.endsWith('/case-delete-roles') && c.opts.method==='PUT')[2];
+  assert.equal(next.body.revision,'3'.repeat(32),'next edit uses reconciled revision');
+  assert.equal(next.opts.headers['x-jmodguard-save-lookup'],'0');
+  assert.notEqual(next.opts.headers['x-jmodguard-save'],puts[0].opts.headers['x-jmodguard-save']);
+  assert.equal(roleWrites,2);
+});
+
+for (const recovering of [false, true]) test(`role save with a pending initial read ${recovering ? 'recovers its accepted revision' : 'waits before capturing a new revision'}`, async () => {
+  const calls = [], session = new Map();
+  const originalRevision = '1'.repeat(32), currentRevision = '3'.repeat(32);
+  const config = { enrollment_id: 'membership', settings: { prefix: '!', bot_name: '' }, settings_override: {}, global_settings: { prefix: '/' } };
+  let resolveInitialRead, writes = 0, receipt;
+  const fetchRoles = async (url, opts) => {
+    if (url.endsWith('/access-roles?include_case_delete_roles=true') && opts.method === 'POST') {
+      return new Promise(resolve => { resolveInitialRead = resolve; });
+    }
+    assert.ok(url.endsWith('/case-delete-roles'));
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ opts, body });
+    if (opts.method === 'POST') {
+      return response({ roles: ['3'], revision: currentRevision });
+    }
+    if (opts.headers['x-jmodguard-save-lookup'] === '1') {
+      assert.deepEqual(body, { roles: ['2'], revision: originalRevision });
+      return response(receipt);
+    }
+    const expectedRevision = recovering && writes > 0 ? currentRevision : originalRevision;
+    if (body.revision !== expectedRevision) {
+      return { ok: false, status: 400, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'tenant settings changed' }) };
+    }
+    writes++;
+    receipt = { revision: '2'.repeat(32) };
+    if (recovering && writes === 1) throw new Error('acknowledgement lost');
+    return response(receipt);
+  };
+  if (recovering) {
+    const original = harness(fetchRoles, new Map(), session);
+    original.app.state.config = structuredClone(config);
+    await assert.rejects(original.app.api(`/api/guilds/${original.app.state.guildId}/case-delete-roles`, 'PUT', {
+      roles: ['2'], revision: originalRevision,
+    }), /acknowledgement lost/);
+  }
+  const h = harness(fetchRoles, new Map(), session);
+  h.app.state.config = structuredClone(config);
+  h.app.state.tab = 'settings'; h.app.renderTab(); await settle();
+  const input = () => h.elements.find(n => n.localName === 'input' && /role id/i.test(n.getAttribute('placeholder') || ''));
+  const save = () => h.elements.find(n => n.localName === 'button' && n.textContent === 'Save case-removal roles');
+  const puts = () => calls.filter(c => c.opts.method === 'PUT');
+  input().value = '2'; await fire(input(), 'input'); await fire(save(), 'click');
+  if (recovering) {
+    assert.deepEqual(puts().map(c => c.opts.headers['x-jmodguard-save-lookup']), ['0', '1']);
+    assert.equal(puts()[1].opts.headers['x-jmodguard-save'], puts()[0].opts.headers['x-jmodguard-save']);
+    assert.equal(writes, 1, 'recovery before the initial read completes must not mutate again');
+    assert.equal(input().value, '3');
+  } else {
+    assert.equal(puts().length, 0, 'a loading placeholder must not be submitted or retained as a save');
+    assert.equal(session.size, 0);
+    assert.equal(input().value, '2');
+    assert.equal(h.app.isDirty(), true);
+    assert.match(h.toast().textContent, /roles.*load/i);
+  }
+  resolveInitialRead(response({ roles: [], case_delete_roles: ['1'], revision: originalRevision })); await settle();
+  if (recovering) {
+    assert.equal(input().value, '3', 'the late initial read must not replace reconciled roles');
+    input().value = '4'; await fire(input(), 'input');
+  }
+  await fire(save(), 'click');
+  const latest = puts().at(-1);
+  assert.equal(latest.opts.headers['x-jmodguard-save-lookup'], '0');
+  assert.equal(latest.body.revision, recovering ? currentRevision : originalRevision);
+  assert.deepEqual(latest.body.roles, recovering ? ['4'] : ['2']);
+  assert.equal(writes, recovering ? 2 : 1);
+  assert.equal(session.size, 0);
+  assert.equal(h.app.isDirty(), false);
+});
+
+test('untouched rule reload recovers reordered nested parameters', async () => {
+  const wire = value => Array.isArray(value) ? value.map(wire) : value && typeof value === 'object'
+    ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,wire(value[key])])) : value;
+  const first = await ruleSaveHarness({scope:'guild', override:true});
+  const membership = 'abcdef0123456789abcdef0123456789';
+  first.app.state.config.enrollment_id = membership;
+  const initial = wire(first.app.state.config.rules[0]);
+  first.app.state.config.rules[0] = initial;
+  await fire(first.elements.find(n=>n.localName==='button' && n.textContent==='Cancel'),'click');
+  await first.app.editRule(initial);
+  first.failures.lost = true;
+  const params = findNode(first.document.querySelector('.mantine-Modal-content'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
+  params.value = '12'; await fire(params,'input');
+  await fire(first.elements.find(n=>n.localName==='button' && n.textContent==='Save'),'click');
+  const original = first.calls.find(c=>c.method==='PUT');
+  assert.equal(first.session.size,1);
+  const current = wire(first.snapshot().rules[0]); // production /config builds serde_json::Value, ordered object maps
+  const nextConfig = {enrollment_id:membership,settings:{prefix:'!',bot_name:''},rules:[current],commands:[],badwords:[],templates:[],log_channels:[]};
+  const calls = [];
+  const next = harness(async (url,opts) => {
+    calls.push({url,opts,body:opts.body && JSON.parse(opts.body)});
+    if (opts.method === 'PUT') {
+      assert.equal(opts.headers['x-jmodguard-save-lookup'],'1','reloaded editor must query, never apply a second mutation');
+      return response({ok:true});
+    }
+    return response(nextConfig);
+  },new Map(),first.session);
+  next.app.state.me.is_bot_owner = true;
+  next.app.state.config = nextConfig;
+  next.app.state.tab = 'rules';
+  await next.app.editRule(current);
+  // No input, change or scope event occurs in this reloaded editor.
+  await fire(next.elements.find(n=>n.localName==='button' && n.textContent==='Save'),'click');
+  const retry = calls.find(c=>c.opts.method==='PUT');
+  assert.deepEqual(wire(original.body), wire(retry.body),'complete captured request has identical values');
+  assert.equal(retry.opts.headers['x-jmodguard-save-lookup'],'1','untouched reloaded request must recover the accepted identity');
+  assert.equal(retry.opts.headers['x-jmodguard-save'],original.headers['x-jmodguard-save']);
+});
+
+test('nested command matching preserves array order and changed values as new saves', async () => {
+  const calls = [], session = new Map(), path = '/api/guilds/987654321098765432/commands/test';
+  const h = harness(async (_, opts) => { calls.push(opts); throw new Error('lost'); }, new Map(), session);
+  h.app.state.config = {enrollment_id:'abcdef0123456789abcdef0123456789'};
+  const body = {scope:'guild',data:{name:'test',aliases:[],category:'',description:'',usage:'',enabled:true,permission:'everyone',roles:[],channels:[],cooldown_secs:0,response:'',log_event:'',behavior:{kind:'plan',params:{steps:[{type:'log',event:'join',template:'first'},{type:'reply',template:'second'}]}}}};
+  await assert.rejects(h.app.api(path,'PUT',body));
+  const reordered = structuredClone(body);
+  reordered.data.behavior.params.steps[0] = {template:'first',event:'join',type:'log'};
+  await assert.rejects(h.app.api(path,'PUT',reordered));
+  reordered.data.behavior.params.steps.reverse();
+  await assert.rejects(h.app.api(path,'PUT',reordered));
+  reordered.data.behavior.params.steps[0].template = 'changed';
+  await assert.rejects(h.app.api(path,'PUT',reordered));
+  assert.deepEqual(calls.map(c=>c.headers['x-jmodguard-save-lookup']),['0','1','0','0']);
+  assert.equal(calls[0].headers['x-jmodguard-save'],calls[1].headers['x-jmodguard-save']);
+  assert.notEqual(calls[1].headers['x-jmodguard-save'],calls[2].headers['x-jmodguard-save']);
+  assert.notEqual(calls[2].headers['x-jmodguard-save'],calls[3].headers['x-jmodguard-save']);
+});
+
+test('global rule retry after detection edits preserves a newer guild override', async () => {
+  const h = await ruleSaveHarness({scope:'global', override:true});
+  h.app.state.config.enrollment_id = 'abcdef0123456789abcdef0123456789';
+  h.failures.lost = true;
+  const params = findNode(h.document.querySelector('.mantine-Modal-content'), n => n.localName === 'label' && textOf(n) === 'Window (seconds)').control;
+  params.value = '12'; await fire(params,'input'); await fire(h.save,'click');
+  const first = h.calls.find(c=>c.method==='PUT');
+  assert.equal(first.body.scope,'global');
+  assert.equal(first.body.clear_guild_override,true);
+  h.replaceOverride({...h.snapshot().rules[0].global, name:'Newer override'});
+  h.failures.lost = false;
+  params.value = '12'; await fire(params,'input'); await fire(h.save,'click');
+  const retry = h.calls.filter(c=>c.method==='PUT')[1];
+  assert.deepEqual(retry.body,first.body,'unchanged detection fields preserve complete payload values');
+  assert.equal(retry.headers['x-jmodguard-save-lookup'],'1');
+  assert.equal(retry.headers['x-jmodguard-save'],first.headers['x-jmodguard-save']);
+  assert.equal(h.snapshot().rules[0].guild_override.name,'Newer override');
+});
+
+for (const count of [0, 50]) test(`Cases renders ${count} summaries with one list request`, async () => {
+  const ids = Array.from({length: count}, (_, i) => String(i + 1).padStart(32, '0'));
+  const calls = [];
+  const h = harness(async url => {
+    calls.push(url);
+    return response({cases: ids, summaries: Object.fromEntries(ids.map(id => [id, {
+      action: 'ban', outcome: 'succeeded', subject_id: '9007199254740993', occurred_at_ms: 1,
+    }]))});
+  });
+  const panel = h.app.tabCases();
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /\/cases\?/);
+  if (count) {
+    assert.equal(panel.querySelectorAll('tbody tr').length, count);
+    // Without a directory name the subject keeps its exact ID; no moderator was recorded.
+    assert.match(textOf(panel), /BanSucceeded9007199254740993Not recorded/);
+  } else assert.match(textOf(panel), /No selected cases on this page/);
+});
+
+test('Cases retains rows without summaries without fetching details', async () => {
+  const calls = [];
+  const h = harness(async url => { calls.push(url); return response({cases: ['a'.repeat(32)]}); });
+  const panel = h.app.tabCases();
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.match(textOf(panel), /aaaaaaaa/);
+  assert.match(textOf(panel), /Summary unavailable/);
+});
+
+for (const audit of [false, true]) test(`Members waits for scheduled ${audit ? 'audit recovery' : 'import'} attempt`, async () => {
+  const h = harness(async url => response(url.endsWith('/member-sync') ? {
+    status: audit ? 'complete' : 'waiting', as_of: 1000,
+    next_attempt_at: audit ? null : 301000,
+    audit_recovery_status: audit ? 'waiting' : 'complete',
+    audit_recovery_next_attempt_at: audit ? 301000 : null,
+  } : {members: []}));
+  h.app.state.tab = 'members';
+  h.app.state.config = {enrollment_id: 'membership'};
+  h.app.tabMembers();
+  await settle();
+  assert.ok([...h.timers.values()].some(timer => timer.delay >= 299000 && timer.delay <= 300000));
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 10000).length, 0);
+});
+
+for (const reason of ['permission_denied', 'pagination_stalled']) {
+  test(`Members refreshes only scheduled audit recovery after ${reason}`, async () => {
+    const now = Date.UTC(2026, 10, 23, 12);
+    const retryAt = now + 3600000;
+    const stalled = reason === 'pagination_stalled';
+    const reconcileAt = now + 7200000;
+    const savedImport = {
+      status: 'complete', phase: 'complete', run_id: 'import-1', run_kind: stalled ? 'reconcile' : 'initial',
+      initial_completed_at: now - 60000, progress_revision: 7, next_attempt_at: null,
+    };
+    let reads = 0;
+    const h = harness(async url => {
+      if (!url.endsWith('/member-sync')) return response({ members: [] });
+      reads++;
+      if (reads === 3) return response({
+        ...savedImport, coverage: 'complete', as_of: retryAt + 20000,
+        reconciliation_needed: false, gap_auto_clear: false, automatic_reconcile_at: null,
+        audit_recovery_status: 'complete', audit_recovery_next_attempt_at: null,
+      });
+      return response({
+        ...savedImport, coverage: 'uncertain', as_of: reads === 1 ? now : retryAt,
+        reconciliation_needed: true, reconciliation_reason: 'bot restarted', gap_at: now,
+        gap_auto_clear: true, automatic_reconcile_at: stalled ? reconcileAt : null,
+        audit_recovery_status: 'needs_attention', audit_recovery_reason: reason,
+        audit_recovery_phase: 'ban', audit_recovery_next_attempt_at: retryAt,
+        audit_recovery_pending: !stalled && reads === 2,
+      });
+    });
+    h.app.state.tab = 'members';
+    h.app.state.config = { enrollment_id: 'membership' };
+    const panel = h.app.tabMembers();
+    await settle();
+    assert.equal(reads, 1);
+    assert.match(textOf(panel), /Member list may be out of date/);
+    const delays = () => [...h.timers.values()].map(timer => timer.delay);
+    if (stalled) {
+      assert.ok(delays().includes(reconcileAt - now), 'the scheduled full Reconcile still activates polling');
+      assert.ok(!delays().includes(3600000));
+      assert.ok(!delays().includes(10000));
+      return;
+    }
+    assert.ok(!delays().includes(10000), 'wait for the saved audit retry');
+    await runMemberPoll(h, 3600000);
+    assert.equal(reads, 2);
+    assert.match(textOf(panel), /Member list may be out of date/);
+    await runMemberPoll(h, 20000);
+    assert.equal(reads, 3);
+    assert.doesNotMatch(textOf(panel), /Member list may be out of date|Audit recovery next attempt:/);
+    assert.ok(!delays().includes(10000) && !delays().includes(20000));
+  });
+}
+
+const logJob = (event = 'member_join', guild_id = '987654321098765432') => ({
+  id: `${guild_id}-${event}`, guild_id, enrollment_id: 'membership', state: 'pending',
+  action: {kind: 'set_log_channel', event, channel_id: '222'},
+});
+
+function logView(h, guildId = h.app.state.guildId) {
+  h.app.state.guildId = guildId;
+  h.app.state.tab = 'logchannels';
+  h.app.state.config = {enrollment_id: 'membership', settings: {}, settings_override: {}, global_settings: {}, log_channels:
+    ['member_join', 'member_leave'].map(event => ({event, effective: '111', guild_override: '111'}))};
+  h.app.renderTab();
+}
+
+function queueLog(h, job) {
+  assert.equal(h.app.applyQueuedLogChannel(job), true);
+  h.app.scheduleLogChannelReconcile(job);
+}
+
+async function runLogPoll(h, delay) {
+  const pending = [...h.timers].find(([, timer]) => timer.delay === delay);
+  assert.ok(pending, `expected log poll after ${delay}ms; timers=${JSON.stringify([...h.timers.values()].map(t => t.delay))}; guild=${h.app.state.guildId}; tab=${h.app.state.tab}`);
+  h.timers.delete(pending[0]);
+  h.advanceTime(delay);
+  await pending[1].fn();
+  await settle();
+}
+
+test('log-channel events share one guild check and continue after the first event settles', async () => {
+  let reads = 0;
+  const first = logJob(), second = logJob('member_leave');
+  const h = harness(async url => {
+    assert.match(url, /\/actions$/);
+    reads++;
+    return response([{...first, state: 'succeeded'}, {...second, state: reads === 1 ? 'pending' : 'succeeded'}]);
+  });
+  logView(h);
+  queueLog(h, first);
+  queueLog(h, second);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 1000).length, 1);
+  await runLogPoll(h, 1000);
+  assert.equal(reads, 1);
+  assert.equal(h.app.state.config.log_channels[0].pending_action, null);
+  await runLogPoll(h, 1500);
+  assert.equal(reads, 2);
+  assert.equal(h.app.state.config.log_channels[1].pending_action, null);
+});
+
+for (const succeededFirst of [false, true]) test(`log-channel mapping failures do not strand successful receipts (succeeded first: ${succeededFirst})`, async () => {
+  const failed = logJob(), succeeded = logJob('member_leave');
+  let receiptReads = 0, mappingReads = 0;
+  const h = harness(async url => {
+    if (url.endsWith('/actions')) {
+      receiptReads++;
+      return response([{...failed, state: 'failed'}, {...succeeded, state: 'succeeded'}]);
+    }
+    assert.ok(url.endsWith('/logchannels/member_join'));
+    mappingReads++;
+    return {ok: false, status: 503, headers: {get: () => null}, text: async () => '{}'};
+  });
+  logView(h);
+  for (const job of succeededFirst ? [succeeded, failed] : [failed, succeeded]) queueLog(h, job);
+  for (const delay of h.app.actionReconcileDelays) {
+    await runLogPoll(h, delay);
+    assert.equal(h.app.state.config.log_channels[1].pending_action, null);
+    assert.equal(h.app.state.config.log_channels[1].effective, '222');
+    assert.equal(h.app.state.config.log_channels[0].pending_action.state, 'failed');
+    assert.equal(h.app.state.config.log_channels[0].effective, '222');
+  }
+  assert.equal(receiptReads, 1, 'known terminal receipts need only mapping retries');
+  assert.equal(mappingReads, 10, 'the unresolved mapping gets the full shared window');
+  assert.equal(h.timers.size, 1, 'only the exhaustion toast expiry remains');
+});
+
+test('log-channel mapping 401 clears auth and stops the shared loop', async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let reads = 0;
+  const h = harness(async url => {
+    reads++;
+    if (url.endsWith('/actions')) return response([{...first, state: 'failed'}, {...second, state: 'succeeded'}]);
+    assert.ok(url.endsWith('/logchannels/member_join'));
+    return {ok: false, status: 401, headers: {get: () => null}, text: async () => '{}'};
+  });
+  logView(h);
+  queueLog(h, first);
+  queueLog(h, second);
+  const secondRow = h.app.state.config.log_channels[1];
+  await runLogPoll(h, 1000);
+  assert.equal(h.app.state.me, null);
+  assert.equal(h.app.state.guildId, null);
+  assert.equal(secondRow.pending_action.state, 'pending', 'auth loss stops before the second receipt');
+  visibility(h, 'hidden');
+  visibility(h, 'visible');
+  logView(h);
+  await h.app.reconcileQueuedLogChannel(first);
+  await h.app.reconcileQueuedLogChannel(second);
+  assert.equal(reads, 2, 'auth cleanup removed both pending entries');
+  assert.equal(h.timers.size, 0);
+});
+
+test('log-channel mapping Retry-After defers the shared timer while another receipt settles', async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let reads = 0;
+  const h = harness(async url => {
+    reads++;
+    if (url.endsWith('/actions')) return response([{...first, state: 'uncertain'}, {...second, state: 'succeeded'}]);
+    assert.ok(url.endsWith('/logchannels/member_join'));
+    return {ok: false, status: 429, headers: {get: () => '120'}, text: async () => '{}'};
+  });
+  logView(h);
+  queueLog(h, first);
+  queueLog(h, second);
+  await runLogPoll(h, 1000);
+  assert.equal(h.app.state.config.log_channels[1].pending_action, null);
+  assert.equal(h.app.state.config.log_channels[0].pending_action.state, 'uncertain');
+  await h.app.reconcileQueuedLogChannel(first);
+  assert.equal(reads, 2, 'manual reconciliation cannot bypass shared Retry-After');
+  visibility(h, 'hidden');
+  h.advanceTime(500);
+  visibility(h, 'visible');
+  await runLogPoll(h, 119500);
+  assert.equal(reads, 3);
+});
+
+for (const headers of [['120', '30'], ['30', '120']]) test(`log-channel mapping failures aggregate the latest deadline (${headers})`, async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let mappingReads = 0;
+  const h = harness(async url => {
+    if (url.endsWith('/actions')) return response([{...first, state: 'failed'}, {...second, state: 'uncertain'}]);
+    const header = headers[mappingReads++];
+    if (mappingReads === 2) h.advanceTime(10000);
+    return {ok: false, status: 429, headers: {get: () => header}, text: async () => '{}'};
+  });
+  logView(h);
+  queueLog(h, first);
+  queueLog(h, second);
+  await runLogPoll(h, 1000);
+  assert.equal(mappingReads, 2);
+  assert.equal(h.timers.size, 1, 'both failures retain one shared timer');
+  assert.equal([...h.timers.values()][0].delay, Math.max(Number(headers[0]) * 1000 - 10000, Number(headers[1]) * 1000));
+});
+
+for (const change of ['removed', 'replaced']) test(`log-channel loop fences a later entry ${change} during a mapping read`, async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let finish, reads = 0;
+  const h = harness(async url => {
+    reads++;
+    if (url.endsWith('/actions')) return response([{...first, state: 'failed'}, {...second, state: 'failed'}]);
+    assert.ok(url.endsWith('/logchannels/member_join'), 'the stale second entry must not start a mapping read');
+    return new Promise(resolve => { finish = resolve; });
+  });
+  logView(h);
+  queueLog(h, first);
+  queueLog(h, second);
+  const read = runLogPoll(h, 1000);
+  await settle();
+  const shared = h.app.reconcileQueuedLogChannel(second);
+  if (change === 'removed') h.app.applyQueuedLogChannel({...second, state: 'succeeded'});
+  else queueLog(h, {...second, id: 'replacement', action: {...second.action, channel_id: '333'}});
+  const snapshot = JSON.stringify(h.app.state.config.log_channels[1]);
+  finish({ok: false, status: 503, headers: {get: () => null}, text: async () => '{}'});
+  await Promise.all([read, shared]);
+  assert.equal(JSON.stringify(h.app.state.config.log_channels[1]), snapshot);
+  assert.equal(reads, 2, 'the mapping read remains single flight');
+  assert.equal(h.app.state.config.log_channels[0].pending_action.state, 'failed');
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === (change === 'removed' ? 1500 : 1000)).length, 1);
+});
+
+for (const header of ['120', '1800', null, 'invalid', '-1']) test(`log-channel checks respect Retry-After ${header}`, async () => {
+  let reads = 0;
+  const h = harness(async () => {
+    reads++;
+    return {ok: false, status: 429, headers: {get: () => header}, text: async () => JSON.stringify({error: 'rate limited'})};
+  });
+  logView(h);
+  queueLog(h, logJob());
+  queueLog(h, logJob('member_leave'));
+  await runLogPoll(h, 1000);
+  assert.equal(reads, 1);
+  const delay = Number(header) > 0 ? Number(header) * 1000 : 1500;
+  assert.ok([...h.timers.values()].some(timer => timer.delay === delay));
+  visibility(h, 'hidden');
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === delay).length, 0);
+  h.advanceTime(500);
+  visibility(h, 'visible');
+  assert.equal(reads, 1);
+  await runLogPoll(h, delay - 500);
+  assert.equal(reads, 2);
+});
+
+test('log-channel checks remain paused when queued hidden and resume once visible', async () => {
+  let reads = 0;
+  const job = logJob();
+  const h = harness(async () => { reads++; return response([job]); });
+  logView(h);
+  visibility(h, 'hidden');
+  queueLog(h, job);
+  assert.equal(h.timers.size, 0);
+  h.advanceTime(10000);
+  visibility(h, 'visible');
+  visibility(h, 'visible');
+  assert.equal(h.timers.size, 1);
+  await runLogPoll(h, 0);
+  assert.equal(reads, 1);
+});
+
+test('log-channel checks are single flight when another event is queued during a read', async () => {
+  let resolve;
+  const pending = {promise: new Promise(done => { resolve = done; }), resolve: value => resolve(value)};
+  let reads = 0;
+  const h = harness(async () => { reads++; return pending.promise; });
+  logView(h);
+  const first = logJob(), second = logJob('member_leave');
+  queueLog(h, first);
+  const read = h.app.reconcileQueuedLogChannel(first);
+  queueLog(h, second);
+  const shared = h.app.reconcileQueuedLogChannel(second);
+  assert.equal(reads, 1);
+  pending.resolve(response([first, second]));
+  await Promise.all([read, shared]);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 1000).length, 1);
+});
+
+test('log-channel timers stop on navigation and keep guild schedules separate', async () => {
+  const calls = [];
+  const first = logJob(), second = logJob('member_join', '987654321098765433');
+  const h = harness(async url => { calls.push(url); return response([url.includes(first.guild_id) ? first : second]); });
+  logView(h);
+  h.app.renderTab();
+  queueLog(h, first);
+  const firstConfig = h.app.state.config;
+  h.app.navigate('cases');
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 1000).length, 0);
+  logView(h, second.guild_id);
+  h.app.renderTab();
+  queueLog(h, second);
+  await runLogPoll(h, 1000);
+  assert.deepEqual(calls.filter(url => url.endsWith('/actions')), [`/api/guilds/${second.guild_id}/actions`]);
+  logView(h, first.guild_id);
+  h.app.state.config = firstConfig;
+  h.app.renderTab();
+  await settle();
+  await runLogPoll(h, 0);
+  assert.equal(calls.filter(url => url.endsWith('/actions')).at(-1), `/api/guilds/${first.guild_id}/actions`);
+});
+
+for (const failure of [false, true]) test(`Members backs off ${failure ? 'failed checks' : 'unchanged progress'} and stops on auth_lost mid-backoff`, async () => {
+  let reads = 0;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    reads++;
+    if (failure) throw new Error('offline');
+    return response({status: 'running', progress_revision: 1});
+  });
+  memberView(h);
+  await settle();
+  await runMemberPoll(h);
+  assert.equal(reads, 2);
+  await runMemberPoll(h, 20000);
+  assert.equal(reads, 3);
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 40000));
+  h.app.handleAuthLoss({code: 'auth_lost', message: 'authorization expired'});
+  visibility(h, 'hidden');
+  h.advanceTime(40000);
+  visibility(h, 'visible');
+  assert.equal(reads, 3);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay >= 10000).length, 0);
+});
+
+test('Members stops when a backed-off status check returns auth_lost', async () => {
+  let reads = 0;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    if (++reads < 3) return response({status: 'running'});
+    return {ok: false, status: 400, headers: {get: () => null}, text: async () => JSON.stringify({code: 'auth_lost', error: 'expired'})};
+  });
+  memberView(h);
+  await settle();
+  await runMemberPoll(h);
+  await runMemberPoll(h, 20000);
+  visibility(h, 'visible');
+  assert.equal(reads, 3);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay >= 10000).length, 0);
+});
+
+test('Members waits for the earlier of simultaneous import and audit schedules', async () => {
+  const h = harness(async url => response(url.endsWith('/member-sync') ? {
+    status: 'waiting', as_of: 1000, next_attempt_at: 301000,
+    audit_recovery_status: 'waiting', audit_recovery_next_attempt_at: 121000,
+  } : {members: []}));
+  memberView(h);
+  await settle();
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 120000));
+});
+
+test('Members cancels a backed-off poll on navigation', async () => {
+  let reads = 0;
+  const h = harness(async url => {
+    if (url.endsWith('/member-sync')) { reads++; return response({status: 'running'}); }
+    return response({members: [], log_channels: [], settings: {}});
+  });
+  h.app.state.config = {enrollment_id: 'membership'};
+  h.app.navigate('members');
+  await settle();
+  await runMemberPoll(h);
+  h.app.navigate('cases');
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 20000).length, 0);
+  visibility(h, 'visible');
+  assert.equal(reads, 2);
+});
+
+test('log-channel auth_lost cancels shared backoff and visibility cannot restart it', async () => {
+  let reads = 0;
+  const h = harness(async () => { reads++; throw new Error('offline'); });
+  logView(h);
+  queueLog(h, logJob());
+  queueLog(h, logJob('member_leave'));
+  await runLogPoll(h, 1000);
+  h.app.handleAuthLoss({code: 'auth_lost', message: 'expired'});
+  visibility(h, 'hidden');
+  h.advanceTime(1500);
+  visibility(h, 'visible');
+  assert.equal(reads, 1);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 1500).length, 0);
+});
+
+test('new log-channel requests preserve an existing Retry-After deadline', async () => {
+  let reads = 0;
+  const h = harness(async () => {
+    reads++;
+    return {ok: false, status: 429, headers: {get: () => '120'}, text: async () => '{}'};
+  });
+  logView(h);
+  queueLog(h, logJob());
+  await runLogPoll(h, 1000);
+  const terminal = {...logJob('member_leave'), state: 'failed'};
+  queueLog(h, terminal);
+  await h.app.reconcileQueuedLogChannel(terminal);
+  assert.equal(reads, 1);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 120000).length, 1);
+});
+
+test('a newly queued log-channel request restarts an exhausted shared watcher', async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let reads = 0;
+  const h = harness(async () => { reads++; return response([first, second]); });
+  logView(h);
+  queueLog(h, first);
+  for (const delay of h.app.actionReconcileDelays) await runLogPoll(h, delay);
+  assert.equal(reads, 10);
+  queueLog(h, second);
+  await runLogPoll(h, 1000);
+  assert.equal(reads, 11);
+});
+
+test('Members caps backoff and resets it only when progress changes', async () => {
+  let revision = 1;
+  const h = harness(async url => response(url.endsWith('/member-sync') ?
+    {status: 'running', progress_revision: revision} : {members: []}));
+  memberView(h);
+  await settle();
+  for (const delay of [10000, 20000, 40000, 80000, 160000, 300000]) await runMemberPoll(h, delay);
+  revision++;
+  await runMemberPoll(h, 300000);
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 10000));
+});
+
+test('Members preserves Retry-After through hidden-to-visible transitions', async () => {
+  let reads = 0;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    reads++;
+    return {ok: false, status: 429, headers: {get: () => '120'}, text: async () => '{}'};
+  });
+  memberView(h);
+  await settle();
+  visibility(h, 'hidden');
+  h.advanceTime(20000);
+  visibility(h, 'visible');
+  assert.equal(reads, 1);
+  await runMemberPoll(h, 100000);
+  assert.equal(reads, 2);
+});
+
+test('restarting an exhausted log watcher still respects its last Retry-After', async () => {
+  let reads = 0;
+  const h = harness(async () => {
+    reads++;
+    return {ok: false, status: 429, headers: {get: () => '1800'}, text: async () => '{}'};
+  });
+  logView(h);
+  queueLog(h, logJob());
+  await runLogPoll(h, 1000);
+  for (let attempt = 1; attempt < 10; attempt++) await runLogPoll(h, 1800000);
+  const terminal = {...logJob('member_leave'), state: 'failed'};
+  queueLog(h, terminal);
+  await h.app.reconcileQueuedLogChannel(terminal);
+  assert.equal(reads, 10);
+  await runLogPoll(h, 1800000);
+  assert.equal(reads, 11);
+});
+
+for (const timing of ['before', 'in-flight', 'after']) test(`new log admission gets a full window ${timing} exhaustion`, async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let reads = 0, finish;
+  const h = harness(async () => {
+    reads++;
+    if (timing === 'in-flight' && reads === 10) return new Promise(resolve => { finish = resolve; });
+    return response([first, second]);
+  });
+  logView(h);
+  queueLog(h, first);
+  for (const delay of h.app.actionReconcileDelays.slice(0, 9)) await runLogPoll(h, delay);
+  if (timing === 'before') queueLog(h, second);
+  const final = runLogPoll(h, 150000);
+  if (timing === 'in-flight') {
+    queueLog(h, second);
+    h.app.reconcileQueuedLogChannel(second);
+    assert.equal(reads, 10);
+  }
+  if (finish) finish(response([first, second]));
+  await final;
+  if (timing === 'after') queueLog(h, second);
+  await runLogPoll(h, timing === 'before' ? 1500 : 1000);
+  assert.equal(reads, 11, 'new admission must keep the shared watcher alive');
+  for (const delay of h.app.actionReconcileDelays.slice(timing === 'before' ? 2 : 1)) await runLogPoll(h, delay);
+  assert.equal(reads, timing === 'before' ? 19 : 20, 'new action receives ten checks');
+  assert.equal(h.timers.size, 1, 'only the informational toast expiry remains');
+});
+
+for (const status of ['paused', 'complete', 'needs_attention']) test(`Members discovers an externally resumed ${status} import on visibility return`, async () => {
+  let reads = 0, finish;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    if (++reads === 1) return response({status});
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const panel = memberView(h);
+  await settle();
+  visibility(h, 'hidden');
+  visibility(h, 'visible');
+  visibility(h, 'visible');
+  assert.equal(reads, 2, 'visibility performs one fresh read without duplicating an in-flight read');
+  finish(response({status: 'running', progress_revision: 2}));
+  await settle();
+  assert.match(textOf(panel), /Running/);
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 10000));
+});
+
+for (const failure of [503, 429]) test(`new log admission preserves ${failure} cooldown and retries`, async () => {
+  const first = logJob(), second = logJob('member_leave');
+  let reads = 0;
+  const h = harness(async () => {
+    if (++reads === 1) return {ok: false, status: failure, headers: {get: () => failure === 429 ? '120' : null}, text: async () => '{}'};
+    return response([first, {...second, state: 'succeeded'}]);
+  });
+  logView(h);
+  queueLog(h, first);
+  await runLogPoll(h, 1000);
+  queueLog(h, second);
+  await h.app.reconcileQueuedLogChannel(second);
+  assert.equal(reads, 1);
+  await runLogPoll(h, failure === 429 ? 120000 : 1500);
+  assert.equal(h.app.state.config.log_channels[1].pending_action, null);
+  assert.equal(reads, 2);
+});
+
+test('replayed admission does not extend the bounded log watcher', async () => {
+  const job = logJob();
+  const h = harness(async () => response([job]));
+  logView(h);
+  queueLog(h, job);
+  for (const delay of h.app.actionReconcileDelays) {
+    queueLog(h, job);
+    await runLogPoll(h, delay);
+  }
+  assert.equal(h.timers.size, 1, 'only toast expiry remains');
+});
+
+for (const stage of ['receipt', 'mapping']) for (const exit of ['navigation', 'navigation return', 'auth loss', 'logout'])
+  test(`late log ${stage} response after ${exit} cannot update the row`, async () => {
+    const job = logJob();
+    let finish, calls = 0;
+    const h = harness(async url => {
+      if (url.endsWith('/logout')) return new Promise(() => {});
+      if (!url.endsWith('/actions') && !url.includes('/logchannels/')) return response({cases: []});
+      calls++;
+      if (stage === 'mapping' && url.endsWith('/actions')) return response([{...job, state: 'failed'}]);
+      return new Promise(resolve => { finish = resolve; });
+    });
+    logView(h);
+    queueLog(h, job);
+    const pending = h.app.reconcileQueuedLogChannel(job);
+    await settle();
+    const row = h.app.state.config.log_channels[0];
+    const snapshot = JSON.stringify(row);
+    if (exit.startsWith('navigation')) {
+      h.app.navigate('cases');
+      if (exit === 'navigation return') h.app.navigate('logchannels');
+    } else if (exit === 'logout') h.app.logout();
+    else h.app.handleAuthLoss({code: 'auth_lost', message: 'expired'});
+    await settle();
+    finish(response(stage === 'receipt' ? [{...job, state: 'succeeded'}] : {effective: '999', guild_override: '999'}));
+    await pending;
+    await settle();
+    assert.equal(JSON.stringify(row), snapshot);
+    visibility(h, 'hidden');
+    visibility(h, 'visible');
+    assert.equal(calls, stage === 'receipt' ? 1 : 2);
+    assert.equal([...h.timers.values()].filter(timer => timer.delay === 1500).length, exit === 'navigation return' ? 1 : 0);
+  });
+
+for (const failure of [503, 429]) test(`Members visibility refresh recovers from ${failure} without bypassing cooldown`, async () => {
+  let reads = 0;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    if (++reads === 1) return response({status: 'paused'});
+    if (reads === 2) return {ok: false, status: failure, headers: {get: () => failure === 429 ? '120' : null}, text: async () => '{}'};
+    return response({status: 'running'});
+  });
+  const panel = memberView(h);
+  await settle();
+  visibility(h, 'hidden'); visibility(h, 'visible'); await settle();
+  assert.equal(reads, 2);
+  visibility(h, 'hidden'); h.advanceTime(5000); visibility(h, 'visible');
+  assert.equal(reads, 2);
+  await runMemberPoll(h, failure === 429 ? 115000 : 5000);
+  assert.equal(reads, 3);
+  assert.match(textOf(panel), /Running/);
+});
+
+for (const exit of ['navigation', 'auth loss', 'logout']) test(`Members visibility read ignores a late response after ${exit}`, async () => {
+  let reads = 0, finish;
+  const h = harness(async url => {
+    if (url.endsWith('/logout')) return new Promise(() => {});
+    if (!url.endsWith('/member-sync')) return response({members: [], cases: []});
+    if (++reads === 1) return response({status: 'paused'});
+    return new Promise(resolve => { finish = resolve; });
+  });
+  h.app.state.config = {enrollment_id: 'membership'};
+  h.app.navigate('members');
+  await settle();
+  visibility(h, 'hidden'); visibility(h, 'visible');
+  assert.equal(reads, 2);
+  if (exit === 'navigation') h.app.navigate('cases');
+  else if (exit === 'logout') h.app.logout();
+  else h.app.handleAuthLoss({code: 'auth_lost', message: 'expired'});
+  await settle();
+  finish(response({status: 'running', progress_revision: 2}));
+  await settle();
+  visibility(h, 'hidden'); visibility(h, 'visible');
+  assert.equal(reads, 2);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay >= 10000).length, 0);
+  assert.doesNotMatch(h.nodes.get('#content')?.textContent || '', /running/i);
+});
+
+for (const failure of [false, true]) test(`Members preserves a ${failure ? 'rate limit' : 'worker deadline'} received while hidden`, async () => {
+  let reads = 0, finish;
+  const h = harness(async url => {
+    if (!url.endsWith('/member-sync')) return response({members: []});
+    if (++reads === 1) return response({status: 'paused'});
+    return new Promise(resolve => { finish = resolve; });
+  });
+  memberView(h); await settle();
+  visibility(h, 'hidden'); visibility(h, 'visible'); visibility(h, 'hidden');
+  finish(failure
+    ? {ok: false, status: 429, headers: {get: () => '120'}, text: async () => '{}'}
+    : response({status: 'waiting', as_of: 1000, next_attempt_at: 121000}));
+  await settle();
+  h.advanceTime(20000); visibility(h, 'visible');
+  assert.equal(reads, 2);
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 100000));
+});
+
+test('logout rejects an admission response that arrives before logout completes', async () => {
+  const h = harness(async () => new Promise(() => {}));
+  logView(h);
+  h.app.logout();
+  assert.equal(h.app.applyQueuedLogChannel(logJob()), false);
+  assert.equal(h.app.state.config.log_channels[0].effective, '111');
+});
+
+test('a late authoritative mapping rate limit preserves its deadline after navigation', async () => {
+  let finish;
+  const job = {...logJob(), state: 'failed'};
+  const h = harness(async url => {
+    if (url.includes('/logchannels/')) return new Promise(resolve => { finish = resolve; });
+    return response({cases: []});
+  });
+  logView(h);
+  queueLog(h, job);
+  const read = h.app.reconcileQueuedLogChannel(job);
+  h.app.navigate('cases');
+  finish({ok: false, status: 429, headers: {get: () => '120'}, text: async () => '{}'});
+  await read;
+  h.app.navigate('logchannels');
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 120000));
+  assert.equal(h.app.state.config.log_channels[0].effective, '222');
+});
+
+test('Members refreshes on visibility after a rejected control leaves an idle status', async () => {
+  let reads = 0;
+  const action = {id: 'resume', guild_id: '987654321098765432', actor_id: '123456789012345678', enrollment_id: 'membership', state: 'pending'};
+  const h = harness(async url => {
+    if (url.endsWith('/member-sync/actions')) return response(action);
+    if (url.endsWith('/actions')) return response([{...action, state: 'failed'}]);
+    if (url.endsWith('/member-sync')) return response({status: ++reads <= 2 ? 'paused' : 'running', run_id: 'import', progress_revision: 1});
+    return response({members: []});
+  });
+  const panel = memberView(h);
+  await settle();
+  await fire(findNode(panel, n => n.localName === 'button' && textOf(n) === 'Resume'), 'click');
+  assert.equal(reads, 2);
+  assert.match(textOf(panel), /action failed/);
+  assert.equal([...h.timers.values()].filter(timer => timer.delay >= 10000).length, 0);
+  visibility(h, 'hidden'); visibility(h, 'visible'); await settle();
+  assert.equal(reads, 3, 'an inactive status must not retain an obsolete poll deadline');
+  assert.match(textOf(panel), /Running/);
+});
+
+for (const id of ['mention_spam', 'custom:0123456789abcdef', 'attachment_flood', 'repeat_text']) {
+  test(`${id} ban editor defaults safely, persists purge and preserves legacy days`, async () => {
+    const calls = [];
+    const h = harness(async (_url, options) => {
+      if (options.method === 'PUT') calls.push(JSON.parse(options.body));
+      return response({settings: {}, rules: [], commands: [], log_channels: [], badwords: []});
+    });
+    const spam = ['attachment_flood', 'repeat_text'].includes(id);
+    const effective = {
+      name: 'Spam', enabled: true, dry_run: false,
+      params: id.startsWith('custom:') ? {kind:'word', words:['scam']} :
+        id === 'attachment_flood' ? {mode:'exact_image', min_channels:3, min_attachments:2, window_secs:60} :
+        id === 'repeat_text' ? {mode:'exact_text', min_channels:3, min_length:20, window_secs:60} : {},
+      actions: [...(spam ? [{at:1, action:'delete'}] : []), {at:1, action:'ban', delete_days:0}],
+    };
+    const edit = data => h.app.editRule({name:'Spam', rule_id:id, effective:data});
+    const banSelect = modal => [...modal.querySelectorAll('select')].find(select => [...select.options].some(o => o.textContent === 'Delete last hour'));
+    const save = modal => fire(findNode(modal, n => n.localName === 'button' && n.textContent === 'Save'), 'click');
+    let modal = await edit(effective);
+    assert.equal(banSelect(modal).value, 'ban', 'missing option stays Ban');
+    await save(modal);
+    let action = calls.at(-1).data.actions.find(a=>a.action === 'ban');
+    assert.equal(action.delete_days, 0);
+    assert.ok(!action.purge_last_hour);
+    modal = await edit(calls.at(-1).data);
+    await chooseOption(banSelect(modal), 'Delete last hour');
+    await save(modal);
+    action = calls.at(-1).data.actions.find(a=>a.action === 'ban');
+    assert.equal(action.purge_last_hour, true);
+    assert.equal(action.delete_days, 0);
+    modal = await edit(calls.at(-1).data);
+    assert.equal(banSelect(modal).value, 'purge');
+    await chooseOption(banSelect(modal), 'Keep messages');
+    await save(modal);
+    action = calls.at(-1).data.actions.find(a=>a.action === 'ban');
+    assert.equal(action.purge_last_hour, false);
+    assert.equal(action.delete_days, 0);
+    const legacy = structuredClone(effective);
+    legacy.actions.at(-1).delete_days = 1;
+    modal = await edit(legacy);
+    assert.equal(banSelect(modal).value, 'legacy');
+    await save(modal);
+    assert.equal(calls.at(-1).data.actions.at(-1).delete_days, 1, 'unchanged save keeps one day');
+    modal = await edit(calls.at(-1).data);
+    await chooseOption(banSelect(modal), 'Delete last hour');
+    await save(modal);
+    assert.equal(calls.at(-1).data.actions.at(-1).delete_days, 0);
+    assert.equal(calls.at(-1).data.actions.at(-1).purge_last_hour, true);
+    if (spam) {
+      modal = await edit(calls.at(-1).data);
+      const toggle = findNode(modal,n=>n.localName === 'label' && textOf(n).includes('Dry-run (log only)'));
+      findNode(toggle,n=>n.localName === 'input').checked = true;
+      await save(modal);
+      assert.deepEqual(calls.at(-1).data.actions.map(a=>a.action), ['log']);
+      assert.equal(calls.at(-1).data.actions[0].purge_last_hour, true, 'dry-run retains inert preference');
+      modal = await edit(calls.at(-1).data);
+      assert.equal(banSelect(modal).value, 'purge');
+    }
+  });
+}
+
+test('Cases shows a prominent loading state before the list resolves, then empty state', async () => {
+  let resolve;
+  const h = harness(() => new Promise(done => { resolve = done; }));
+  const panel = h.app.tabCases();
+  const status = panel.querySelector('[role="status"]');
+  assert.ok(status, 'loading is visible on the initial render');
+  assert.match(status.textContent, /Loading cases/);
+  assert.equal(panel.querySelector('table'), null, 'hide the empty table while loading');
+  resolve(response({cases: [], summaries: {}}));
+  await settle();
+  assert.equal(panel.querySelector('[role="status"]'), null);
+  assert.match(textOf(panel), /No selected cases on this page/);
+});
+
+test('Cases replaces loading with the browser timeout error', async () => {
+  const h = harness((_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+  }));
+  const panel = h.app.tabCases();
+  await settle();
+  const timer = [...h.timers.values()].find(timer => timer.delay === 30000);
+  assert.ok(timer);
+  await timer.fn();
+  assert.equal(panel.querySelector('[role="status"]'), null);
+  assert.match(panel.querySelector('[role="alert"]').textContent, /Could not load cases: Request timed out/);
+});
+
+test('Cases cancels the superseded list on refresh and displays server errors', async () => {
+  const signals = [];
+  let resolve;
+  const h = harness((_url, options) => {
+    signals.push(options.signal);
+    return new Promise(done => { resolve = done; });
+  });
+  const panel = h.app.tabCases();
+  await settle();
+  const refresh = [...panel.querySelectorAll('button')].find(button => button.textContent === 'Refresh');
+  await fire(refresh, 'click');
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(signals[1].aborted, false);
+  resolve({ok: false, status: 503, headers: {get: () => null}, text: async () => JSON.stringify({error: 'guild store is unavailable'})});
+  await settle();
+  assert.match(panel.querySelector('[role="alert"]').textContent, /Could not load cases: guild store is unavailable/);
+  assert.equal(panel.querySelector('[role="status"]'), null);
+});
+
+test('Badwords setup adds literal lists, displays entries and tests saved plus draft words', async () => {
+  const calls = [];
+  const word = {id: 7, guild_id: '987654321098765432', pattern: 'compiled', word: 'pump and dump', note: 'retained note', valid: true};
+  const h = harness(async (url, options) => {
+    const body = options.body && JSON.parse(options.body); calls.push({url, body, headers: options.headers});
+    if (url.endsWith('/testbadwords')) return response({matched: true, matches: [{label: 'pump and dump', source: 'saved'}]});
+    if (url.endsWith('/config')) return response({enrollment_id: 'membership', badwords: [word], rules: []});
+    if (body.pattern) return response({ok: true, config_patch: {kind: 'badword', operation: 'add', value: {...word, id: 8, pattern: body.pattern, word: null}}});
+    return response({ok: true, config_patch: {kind: 'badword', operation: 'add_many', ids: [word.id]}});
+  });
+  h.app.state.config = {enrollment_id: 'membership', badwords: [], rules: []};
+  h.app.state.tab = 'badwords'; h.app.renderTab();
+  const words = h.document.querySelector('textarea'); assert.ok(words);
+  words.value = 'scam, pump and dump\nc++'; await fire(words, 'input');
+  const button = text => [...h.document.querySelectorAll('button')].find(n => n.textContent === text);
+  await fire(button('Add'), 'click');
+  assert.equal(calls[0].body.words, 'scam, pump and dump\nc++');
+  assert.equal(calls[0].body.pattern, undefined);
+  assert.ok(calls[1].url.endsWith('/config'), 'compact batch acknowledgement reloads configuration');
+  assert.equal(calls[1].headers['x-jmodguard-save'], undefined);
+  assert.match(h.document.body.textContent, /retained note/);
+  assert.equal(h.app.state.config.badwords.length, 1);
+  assert.match(h.document.body.textContent, /pump and dump/);
+  const draft = h.document.querySelector('textarea'); draft.value = 'draft'; await fire(draft, 'input');
+  const sample = h.document.querySelector('input[placeholder*="sample"]'); sample.value = 'pump and dump'; await fire(sample, 'input');
+  await fire(button('Test'), 'click');
+  assert.equal(calls.at(-1).body.words, 'draft');
+  assert.equal(calls.at(-1).headers['x-jmodguard-enrollment'], 'membership');
+  assert.equal(calls.at(-1).headers['x-jmodguard-save'], undefined);
+  assert.match(h.document.querySelector('.tester-result').textContent, /“pump and dump” matched:pump and dumpSaved list/);
+  assert.equal(h.document.querySelector('#test-pattern'), null);
+  const advanced = [...h.document.querySelectorAll('select')].find(n => [...n.options].some(o => /Advanced regex/.test(o.textContent)));
+  assert.ok(advanced); advanced.value = 'regex'; await fire(advanced, 'change');
+  const pattern = h.document.querySelector('textarea'); pattern.value = '^ADVANCED$'; await fire(pattern, 'input');
+  await fire(button('Add'), 'click');
+  assert.equal(calls.at(-1).body.pattern, '^ADVANCED$');
+});
+
+test('Badwords setup reaches existing rule enable escalation exemptions without empty JSON', async () => {
+  const h = harness();
+  const rule = {rule_id: 'badword', name: 'Badwords', effective: {enabled: true, dry_run: true, params: {}, actions: [{at: 1, action: 'warn'}]}};
+  h.app.state.config = {badwords: [], rules: [rule]}; h.app.state.tab = 'badwords'; h.app.renderTab();
+  const settings = [...h.document.querySelectorAll('button')].find(n => n.textContent === 'Edit actions & exemptions');
+  assert.ok(settings); await fire(settings, 'click');
+  const modal = h.document.querySelector('.mantine-Modal-content');
+  for (const text of ['Enabled', 'Dry-run', 'Actions', 'Skip roles', 'Skip moderators']) assert.ok(modal.textContent.includes(text));
+  assert.doesNotMatch(modal.textContent, /Parameters \(JSON\)/);
+  const other = await h.app.editRule({...rule, rule_id: 'mention_spam'});
+  assert.doesNotMatch(other.textContent, /Parameters \(JSON\)/);
+  assert.match(other.textContent, /Window \(seconds\)/);
+  assert.match(other.textContent, /Maximum mentions in window/);
+});
+
+test('Workspace pages keep explanatory text short and move details into collapsed notes', async () => {
+  const badword = { rule_id: 'badword', name: 'Badwords', description: 'Blocks listed words.', effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } };
+  const knownSpam = { rule_id: 'known_spam', name: 'Known spam', description: 'Bans confirmed spam.', effective: { enabled: true, dry_run: true, params: {}, actions: [] } };
+  const config = {
+    enrollment_id: 'membership', settings: { prefix: '!', bot_name: '' }, badwords: [], known_spam: [], known_bad_images: [], log_channels: [],
+    rules: [badword, knownSpam], commands: [{ name: 'ping', scope: 'guild', effective: { name: 'ping', category: 'util', description: 'Ping', permission: 'everyone', enabled: true } }],
+  };
+  const expected = {
+    dashboard: /Save in each editor/,
+    rules: /Each rule catches one kind of abuse/,
+    badwords: /Block words and phrases/,
+    'known-spam': /Ban members who post spam/,
+    'known-bad-images': /Ban images you've already confirmed/,
+    commands: /Change command replies/,
+  };
+  for (const [tab, intro] of Object.entries(expected)) {
+    const h = harness(async () => response({ events: 0, warns: 0, bans: 0, cases: 0 }));
+    h.app.state.config = config;
+    h.app.state.tab = tab;
+    h.app.renderTab();
+    await settle();
+    const content = h.nodes.get('#content');
+    assert.match(content.textContent, intro, tab);
+    assertShortHelp(content, tab);
+  }
+});
+
+test('Community pages keep explanatory text short and move details into collapsed notes', async () => {
+  const config = {
+    enrollment_id: 'membership', settings: { prefix: '!', bot_name: 'Guard' }, settings_override: {}, global_settings: { prefix: '!' },
+    rules: [], commands: [], badwords: [], log_channels: [{ event: 'message_delete', effective: null, scope: 'guild' }],
+  };
+  const expected = {
+    logchannels: /Pick a channel in this server for each kind of event report/,
+    bans: /Bans the bot made or saw in Discord/,
+    actions: /The latest 50 requests sent to the bot/,
+    cases: /Moderation cases for this server/,
+    settings: /Members with a listed role can sign in and open this server only/,
+  };
+  for (const [tab, intro] of Object.entries(expected)) {
+    const h = harness(async (url) => response(/access-roles/.test(url) ? { roles: [], revision: 'r1', ttl_secs: 30 }
+      : /case-delete-roles/.test(url) ? { roles: [], revision: 'r1' } : /cases/.test(url) ? { cases: [] } : []));
+    h.app.state.config = config;
+    h.app.state.tab = tab;
+    h.app.renderTab();
+    await settle();
+    const content = h.nodes.get('#content');
+    assert.match(content.textContent, intro, tab);
+    assertShortHelp(content, tab);
+  }
+  // The Analytics tooltip is one short idea per line.
+  const h = harness(async () => response(analyticsSummary(30)));
+  h.app.state.config = ANALYTICS_CONFIG;
+  const panel = h.app.tabAnalytics();
+  await settle();
+  const tip = await openTooltip(panel.querySelector('.tooltip-trigger'));
+  const lines = [...tip.querySelectorAll('.tooltip-line')].map((line) => line.textContent);
+  assert.ok(lines.length > 1, 'the tooltip is split into lines');
+  for (const line of lines) assert.ok(line.split(/\s+/).length <= 20, line);
+});
+
+test('Badwords shows what is handled automatically, an entry counter, the action in words and results only after a test', async () => {
+  const requests = [];
+  const h = harness(async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body) });
+    return response({ matched: true, matches: [{ label: 'scam', source: 'saved' }, { label: 'Regex · c.m', source: 'draft' }] });
+  });
+  const rule = { rule_id: 'badword', name: 'Badwords', effective: { enabled: true, dry_run: false, params: {}, actions: [
+    { at: 3, action: 'timeout', duration_minutes: 10 }, { at: 1, action: 'warn' }, { at: 5, action: 'ban', purge_last_hour: true },
+  ] } };
+  h.app.state.config = { enrollment_id: 'membership', badwords: [], rules: [rule] };
+  h.app.state.tab = 'badwords'; h.app.renderTab(); await settle();
+  const content = h.nodes.get('#content');
+  const auto = content.querySelector('[aria-label="Words and phrases handle automatically"]');
+  assert.match(auto.textContent, /^Words and phrases handle automatically:/);
+  const autoItems = [...auto.querySelectorAll('li')].slice(1);
+  assert.deepEqual(autoItems.map((chip) => chip.textContent),
+    ['Upper and lower case', 'Accents', 'Hidden characters', 'Spacing', 'Leetspeak', 'Whole words']);
+  for (const chip of autoItems) assert.ok(chip.title, `${chip.textContent} explains itself on hover`);
+  assert.equal(textOf(content.querySelector('.list-status .rule-summary')),
+    'When a message matches your Badwords list: Strike 1: Warn · Strike 3: Timeout 10 min · Strike 5: Ban (delete last hour).');
+  assert.match(content.textContent, /No words yet\. Add some above, for example: scam, free nitro/);
+  assert.match(content.textContent, /0\/32 entries/);
+  const words = content.querySelector('textarea[aria-label="Words or phrases"]');
+  words.value = 'scam, free nitro\n\nspam,'; await fire(words, 'input');
+  assert.match(content.textContent, /3\/32 entries/);
+  assert.equal(content.querySelector('.tester-result'), null, 'no empty results box before a test');
+  const sample = content.querySelector('input[placeholder^="sample text"]');
+  sample.value = '5c4m'; await fire(sample, 'input');
+  await fire([...content.querySelectorAll('button')].find((b) => b.textContent === 'Test'), 'click');
+  assert.equal(requests.at(-1).body.sample, '5c4m');
+  const result = content.querySelector('.tester-result');
+  assert.equal(result.querySelector('.tester-result-title').textContent, '“5c4m” matched:');
+  assert.deepEqual([...result.querySelectorAll('li')].map((li) => [...li.children].map((n) => n.textContent)),
+    [['scam', 'Saved list'], ['Regex · c.m', 'Draft above']], 'each matching entry and where it came from');
+
+  // Advanced regex is also checked against the disguise-free lowercase forms (normalize::matches_badword),
+  // but only ordinary words get automatic whole-word boundaries (normalize::literal_badword_pattern).
+  const entryHelp = () => content.querySelector('.list-add .entry-help').textContent;
+  assert.equal(entryHelp(), 'Matches whole words and catches common disguises.');
+  await chooseOption(content.querySelector('.list-add select'), 'Advanced regex');
+  assert.equal(entryHelp(), 'Checked as written and as a lowercase copy with disguises removed. Add \\b for whole words.');
+  assert.ok(content.querySelector('textarea[aria-label="Advanced regex pattern"]'));
+  assert.match(content.textContent, /One pattern, up to 512 bytes\./);
+  assert.doesNotMatch(content.textContent, /Disguises are not handled/);
+
+  // The summary names what the bot runs (RuleDef::action_for_strike, timeout of at least one minute).
+  const summary = () => textOf(h.nodes.get('#content').querySelector('.list-status .rule-summary'));
+  const when = 'When a message matches your Badwords list: ';
+  for (const [actions, expected] of [
+    [[{ at: 1, action: 'timeout', duration_minutes: 0 }], 'Timeout 1 min'],
+    [[{ at: 1, action: 'timeout' }], 'Timeout 1 min'],
+    [[{ at: 1, action: 'ban' }, { at: 1, action: 'warn' }], 'Warn'],
+    [[{ at: 1, action: 'warn' }, { at: 1, action: 'ban' }], 'Ban (keep messages)'],
+    [[{ at: 0, action: 'warn' }, { at: 2, action: 'kick' }], 'Strike 1: Warn · Strike 2: Kick'],
+    [[{ at: 0, action: 'warn' }, { at: 1, action: 'kick' }], 'Kick'],
+    [[], 'no action'],
+  ]) {
+    rule.effective.actions = actions;
+    rule.effective.dry_run = false;
+    h.app.renderTab(); await settle();
+    assert.equal(summary(), `${when}${expected}.`, JSON.stringify(actions));
+    rule.effective.dry_run = true;
+    h.app.renderTab(); await settle();
+    assert.equal(summary(), `${when}${expected}. Dry-run: only logs.`, JSON.stringify(actions));
+  }
+  rule.effective.enabled = false;
+  h.app.renderTab(); await settle();
+  assert.equal(summary(), `${when}no action. Off: the rule is ignored.`);
+});
+
+test('Badwords rule saves enable actions and exemptions through the setup path', async () => {
+  let submitted;
+  const h = harness(async (url, options) => {
+    submitted = JSON.parse(options.body);
+    return response({config_patch: {kind: 'rule', id: 'badword', scope: 'guild', value: submitted.data}});
+  });
+  const rule = {rule_id: 'badword', name: 'Badwords', effective: {enabled: false, dry_run: true, params: {}, actions: [{at: 1, action: 'warn'}]}};
+  h.app.state.config = {enrollment_id: 'membership', badwords: [], rules: [rule]};
+  h.app.state.tab = 'badwords'; h.app.renderTab();
+  await fire([...h.document.querySelectorAll('button')].find(n => n.textContent === 'Edit actions & exemptions'), 'click');
+  const modal = h.document.querySelector('.mantine-Modal-content');
+  await fire(modal.querySelector('input[type="checkbox"]'), 'change', {target: {checked: true}});
+  await chooseOption(modal.querySelector('.escalation-step select'), 'Timeout');
+  const roles = findNode(modal, n => n.localName === 'label' && textOf(n).startsWith('Skip roles')).control;
+  roles.value = '9007199254740993'; await fire(roles, 'input'); await fire(roles, 'keydown', {key: 'Enter'});
+  await fire(findNode(modal, n => n.localName === 'button' && n.textContent === 'Save'), 'click');
+  assert.equal(submitted.data.enabled, true);
+  assert.equal(submitted.data.dry_run, true);
+  assert.equal(submitted.data.actions[0].action, 'timeout');
+  assert.deepEqual(submitted.data.whitelist_roles, ['9007199254740993']);
+  assert.deepEqual(submitted.data.params, {});
+  assert.equal(h.app.state.tab, 'badwords');
+  assert.equal(h.document.querySelector('.mantine-Modal-content'), null);
+});
+
+// #622: Badwords, Known spam and Known-bad images share one page pattern.
+const LIST_RULES = () => [
+  { rule_id: 'badword', name: 'Badwords', guild_override: true, effective: { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } },
+  { rule_id: 'known_spam', name: 'Known spam', global: true, effective: { enabled: true, dry_run: true, params: {}, actions: [{ at: 1, action: 'ban', purge_last_hour: true }] } },
+  { rule_id: 'attachment_flood', name: 'Exact image spam', effective: { enabled: true, dry_run: false,
+    params: { mode: 'exact_image', min_channels: 3, min_attachments: 2, window_secs: 90 },
+    actions: [{ at: 1, action: 'delete', reason: 'spam match' }, { at: 1, action: 'ban', reason: 'spam match', delete_days: 0, purge_last_hour: true }] } },
+];
+
+test('list pages show status, add form, list, then tester or preview, with search and filters once the list has items', async () => {
+  const guild = '987654321098765432';
+  const config = {
+    enrollment_id: 'membership', rules: LIST_RULES(),
+    badwords: [
+      { id: 1, guild_id: guild, word: 'free nitro', pattern: 'x', note: 'nitro wave', valid: true },
+      { id: 2, guild_id: '0', word: 'scam', pattern: 'x', note: '', valid: true },
+      { id: 3, guild_id: guild, word: null, pattern: '(a+)+$', note: '', valid: false, error: 'failed compile limits' },
+    ],
+    known_spam: [{ id: '1', guild_id: guild, kind: 'url', value: 'tinyurl.com/*', note: null }],
+    known_bad_images: [{ hash: 'ab'.repeat(32), added_at: '2026-01-01', added_via: 'webui', actor: 'unknown', note: 'qr' }],
+  };
+  const expected = {
+    badwords: [['list-status', 'list-add', 'list-table', 'list-extra'], 'When a message matches your Badwords list: Warn.'],
+    'known-spam': [['list-status', 'list-add', 'list-table', 'list-extra'], 'When a message matches Known spam: Ban and delete the last hour of messages. Dry-run: only logs.'],
+    'known-bad-images': [['list-status', 'list-add', 'list-table'], 'When someone posts a listed image, or posts the same 2 or more images in 3 or more channels within 90 seconds: Delete the messages and ban (delete last hour).'],
+  };
+  for (const [tab, [order, summary]] of Object.entries(expected)) {
+    const h = harness();
+    h.app.state.config = structuredClone(config);
+    h.app.state.tab = tab; h.app.renderTab(); await settle();
+    const page = h.nodes.get('#content .list-page');
+    const sections = [...page.querySelectorAll('.list-card')].map((card) => order.find((name) => card.classList.contains(name)));
+    assert.deepEqual(sections, order, tab);
+    assert.equal(textOf(page.querySelector('.list-status .rule-summary')), summary, tab);
+    const editButton = page.querySelector('.list-status button');
+    assert.equal(editButton.textContent, 'Edit actions & exemptions', tab);
+    assert.equal(editButton.getAttribute('data-size'), 'md', `${tab}: normal-size edit button`);
+    assert.ok(page.querySelector('.list-add .list-form-submit button[data-variant="filled"]'), `${tab}: Add is the primary button under the entry`);
+    assert.ok(page.querySelector('.list-table input[data-search]'), `${tab}: search once the list has items`);
+    const tester = page.querySelector('details.list-extra');
+    if (tester) assert.equal(tester.open, false, `${tab}: the tester or preview starts collapsed`);
+  }
+
+  // Badwords: the table has the issue's columns; search and filters narrow the rows without a request.
+  const requests = [];
+  const h = harness(async (url) => { requests.push(url); return response({}); });
+  h.app.state.config = structuredClone(config);
+  h.app.state.tab = 'badwords'; h.app.renderTab(); await settle();
+  const table = () => h.nodes.get('#content .list-table');
+  const entries = () => [...table().querySelectorAll('tbody tr')].map((row) => row.cells[0].textContent);
+  assert.deepEqual([...table().querySelectorAll('th')].map((th) => th.textContent), ['Entry', 'Type', 'Scope', 'Note', 'Actions']);
+  assert.deepEqual([...table().querySelectorAll('tbody tr')][2].cells[0].textContent, '(a+)+$not enforced');
+  assert.equal([...table().querySelectorAll('tbody tr')][1].cells[2].textContent, 'Global');
+  const search = table().querySelector('input[data-search]');
+  search.value = 'NITRO'; await fire(search, 'input');
+  assert.deepEqual(entries(), ['free nitro'], 'search matches entries and notes, ignoring case');
+  search.value = ''; await fire(search, 'input');
+  await chooseOption(table().querySelector('select[aria-label="Filter by type"]'), 'Advanced regex');
+  assert.deepEqual(entries(), ['(a+)+$not enforced']);
+  await chooseOption(table().querySelector('select[aria-label="Filter by scope"]'), 'Global');
+  assert.deepEqual(entries(), ['Nothing matches the search.']);
+  await chooseOption(table().querySelector('select[aria-label="Filter by type"]'), 'All types');
+  assert.deepEqual(entries(), ['scam']);
+  assert.deepEqual(requests, [], 'filtering never re-fetches');
+  assert.equal(h.app.isDirty(), false, 'search and filters are not unsaved edits');
+
+  // The tester stays open across the remount after a save.
+  const tester = () => h.nodes.get('#content details.list-extra');
+  tester().open = true; await fire(tester(), 'toggle');
+  h.app.renderTab(); await settle();
+  assert.equal(tester().open, true);
+
+  // An empty list shows its hint without search or filters.
+  h.app.state.config = { ...structuredClone(config), badwords: [] };
+  h.app.renderTab(); await settle();
+  assert.equal(table().querySelector('input[data-search], select'), null);
+  assert.match(table().textContent, /No words yet/);
+});
+
+test('list page status toggles save the rule with only that change and show the saved state after a failure', async () => {
+  const puts = [];
+  let fail = false;
+  const h = harness(async (url, options) => {
+    if (options.method !== 'PUT') return response({});
+    const body = JSON.parse(options.body);
+    puts.push({ url, body });
+    if (fail) return { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'database unavailable' }) };
+    return response({ config_patch: { kind: 'rule', id: url.split('/').pop(), scope: 'guild', value: body.data } });
+  });
+  h.app.state.config = { enrollment_id: 'membership', rules: LIST_RULES(), badwords: [], known_spam: [], known_bad_images: [] };
+  const toggle = (label) => findNode(h.nodes.get('#content .list-status'), (n) => n.localName === 'label' && textOf(n).startsWith(label)).querySelector('input');
+
+  h.app.state.tab = 'badwords'; h.app.renderTab(); await settle();
+  await fire(toggle('Enabled'), 'change', { target: { checked: false } });
+  assert.ok(puts[0].url.endsWith('/rules/badword'));
+  assert.deepEqual(puts[0].body, { scope: 'guild', clear_guild_override: false, data: { enabled: false, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] } });
+  assert.equal(textOf(h.nodes.get('#content .rule-summary')), 'When a message matches your Badwords list: Warn. Off: the rule is ignored.');
+  assert.equal(toggle('Enabled').checked, false);
+  assert.equal(h.app.isDirty(), false, 'a toggle saves at once, so it leaves no unsaved edit');
+
+  // Exact image spam keeps its test and enforce shapes, as the rule editor saves them.
+  h.app.state.tab = 'known-bad-images'; h.app.renderTab(); await settle();
+  await fire(toggle('Dry-run'), 'change', { target: { checked: true } });
+  const image = puts[1];
+  assert.ok(image.url.endsWith('/rules/attachment_flood'));
+  assert.equal(image.body.data.dry_run, true);
+  assert.deepEqual(image.body.data.params, { mode: 'exact_image_test', min_channels: 3, min_attachments: 2, window_secs: 90 });
+  assert.deepEqual(image.body.data.actions.map((a) => [a.action, a.purge_last_hour]), [['log', true]]);
+  assert.equal(h.app.spamConfigured('attachment_flood', image.body.data), true);
+  await fire(toggle('Dry-run'), 'change', { target: { checked: false } });
+  assert.deepEqual(puts[2].body.data.params.mode, 'exact_image');
+  assert.deepEqual(puts[2].body.data.actions.map((a) => a.action), ['delete', 'ban']);
+  assert.equal(puts[2].body.data.actions[1].purge_last_hour, true);
+
+  // A failed save leaves the toggle on the saved state.
+  fail = true;
+  await fire(toggle('Enabled'), 'change', { target: { checked: false } });
+  assert.equal(puts.length, 4);
+  assert.equal(toggle('Enabled').checked, true);
+  assert.equal(h.app.state.config.rules.find((r) => r.rule_id === 'attachment_flood').effective.enabled, true);
+  assert.equal(h.app.isDirty(), false);
+
+  // An unconverted legacy image rule can only be fixed in the editor.
+  h.app.state.config.rules.find((r) => r.rule_id === 'attachment_flood').effective = { enabled: true, dry_run: false, params: {}, actions: [{ at: 1, action: 'warn' }] };
+  h.app.renderTab(); await settle();
+  assert.equal(toggle('Enabled').disabled, true);
+  assert.equal(toggle('Dry-run').disabled, true);
+  assert.equal(textOf(h.nodes.get('#content .rule-summary')), 'Exact image spam is inactive. Open it to convert it.');
+});
+
+// Known spam's add form shows the sample or the URL entry, picked by its Entry type.
+const knownSpamType = root => [...root.querySelectorAll('select')].find(s => [...s.options].some(o => o.textContent === 'URL pattern'));
+
+test('known spam dedicated page adds samples and URL wildcards and confirms scoped removal', async () => {
+  let rows = [], revision = '1'.repeat(32);
+  const requests = [];
+  const prompts = [];
+  const removalPrompt = 'Remove this known spam entry?';
+  let allowRemoval = false;
+  const config = () => ({ enrollment_id: 'fixture-membership', known_spam: rows, config_revision: revision, rules: [], log_channels: [] });
+  const h = harness(async (url, options) => {
+    requests.push({url, options});
+    if (url.endsWith('/config')) return response(config());
+    const previous_revision = revision;
+    revision = String(Number(revision[0]) + 1).repeat(32);
+    let patch;
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      const row = { id: String(rows.length + 1), guild_id: body.scope === 'global' ? '0' : h.app.state.guildId,
+        kind: body.kind, value: body.value.trim(), note: body.note?.trim() || null };
+      rows = [...rows, row];
+      patch = { operation: 'add', value: row };
+    } else {
+      const removed = rows.find(row => url.endsWith('/' + row.id));
+      rows = rows.filter(row => row !== removed);
+      patch = { operation: 'delete', value: removed.id };
+    }
+    return response({ok: true, config_patch: { ...patch, kind: 'known_spam', previous_revision, revision }});
+  }, new Map(), new Map(), message => {
+    prompts.push(message);
+    return allowRemoval;
+  });
+  h.app.state.config = config();
+  h.app.state.tab = 'known-spam';
+  let panel = h.app.tabKnownSpam();
+  await settle();
+  assert.match(panel.textContent, /reworded copy may not match/i);
+  // Samples and URL patterns count against one 1024-entry limit per scope (db::known_spam).
+  assert.match(panel.textContent, /This server and global each hold up to 1024 entries, samples and URL patterns combined\./);
+  assert.doesNotMatch(panel.textContent, /1024 patterns/);
+  const sample = panel.querySelector('textarea');
+  sample.value = 'I used to work as Full Stack AI developer'; await fire(sample, 'input');
+  const note = panel.querySelector('input[data-note]');
+  note.value = 'Owner sample'; await fire(note, 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add sample'), 'click');
+  assert.equal(requests.length, 1, 'ordinary add sends only the write');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.equal(JSON.parse(requests[0].options.body).kind, 'sample');
+  assert.equal(JSON.parse(requests[0].options.body).note, 'Owner sample');
+  panel = h.app.tabKnownSpam(); await settle();
+  assert.match(panel.textContent, /Full Stack AI developer/);
+  await chooseOption(knownSpamType(panel), 'URL pattern');
+  const url = panel.querySelector('input[data-url]');
+  url.value = 'tinyurl.com/*'; await fire(url, 'input');
+  await fire([...panel.querySelectorAll('button')].find(b => b.textContent === 'Add URL pattern'), 'click');
+  assert.equal(requests.length, 2, 'each add sends only the write');
+  assert.equal(JSON.parse(requests[1].options.body).kind, 'url');
+  panel = h.app.tabKnownSpam(); await settle();
+  assert.match(panel.textContent, /tinyurl.com/);
+  const findUrlRow = () => [...panel.querySelectorAll('tbody tr')].find(row => row.cells[0].textContent === 'tinyurl.com/*');
+  const urlRow = findUrlRow();
+  assert.ok(urlRow, 'the URL pattern has its own row');
+  const remove = iconAction(urlRow, 'Remove');
+  const removals = () => requests.filter(({ options }) => options.method === 'DELETE').map(({ url }) => url);
+  await fire(remove, 'click');
+  assert.deepEqual(removals(), [], 'declining sends no removal request');
+  assert.deepEqual(prompts, [removalPrompt]);
+  assert.ok(findUrlRow(), 'declining leaves the URL pattern in the table');
+
+  allowRemoval = true;
+  await fire(remove, 'click');
+  assert.deepEqual(prompts, [removalPrompt, removalPrompt]);
+  assert.deepEqual(removals(), [`/api/guilds/${h.app.state.guildId}/known-spam/2`]);
+  assert.deepEqual(Array.from(h.app.state.config.known_spam, row => row.id), ['1']);
+  assert.equal(requests.length, 3, 'ordinary delete sends only the write');
+});
+
+test('known spam Global add keeps Global selected without an unsaved draft and keeps the other unsaved entry', async () => {
+  let rows = [], revision = '1'.repeat(32);
+  const posts = [];
+  const config = () => ({ enrollment_id: 'fixture-membership', known_spam: structuredClone(rows), config_revision: revision, rules: [], log_channels: [] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/config')) return response(config());
+    if (!url.endsWith('/known-spam')) return response({});
+    const body = JSON.parse(options.body);
+    posts.push(body);
+    const previous_revision = revision;
+    revision = String(Number(revision[0]) + 1).repeat(32);
+    const value = { id: String(rows.length + 1), guild_id: body.scope === 'global' ? '0' : h.app.state.guildId, ...body };
+    rows = [...rows, value];
+    return response({ ok: true, id: rows.length, config_patch: {
+      kind: 'known_spam', operation: 'add', previous_revision, revision, value,
+    } });
+  });
+  h.app.state.me.is_bot_owner = true;
+  h.app.state.config = config();
+  h.app.navigate('known-spam');
+  const content = () => h.document.querySelector('#app');
+  const scopeSelect = () => [...content().querySelectorAll('select')].find(s => [...s.options].some(o => o.textContent === 'This server'));
+  await chooseOption(scopeSelect(), 'Global');
+  await chooseOption(knownSpamType(content()), 'URL pattern');
+  const url = content().querySelector('input[data-url]');
+  url.value = 'tinyurl.com/*'; await fire(url, 'input');
+  await chooseOption(knownSpamType(content()), 'Full message sample');
+  const sample = content().querySelector('textarea');
+  sample.value = 'Join our stocks community'; await fire(sample, 'input');
+  await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Add sample'), 'click');
+  assert.equal(posts[0].scope, 'global');
+  assert.deepEqual(Object.keys(h.app.currentDrafts()), ['known-spam:url'], 'only the unsaved URL remains a draft');
+  assert.equal(h.app.isDirty(), true);
+  assert.equal(scopeSelect().value, 'global', 'the saved scope stays selected for the next add');
+  await chooseOption(knownSpamType(content()), 'URL pattern');
+  assert.equal(content().querySelector('input[data-url]').value, 'tinyurl.com/*', 'the URL draft survives switching forms');
+  await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Add URL pattern'), 'click');
+  assert.equal(posts[1].scope, 'global');
+  assert.equal(posts[1].kind, 'url');
+  assert.deepEqual(Object.keys(h.app.currentDrafts()), []);
+  assert.equal(h.app.isDirty(), false, 'a successful Global add must not prompt to discard changes');
+  assert.equal(scopeSelect().value, 'global');
+  assert.ok(content().querySelector('input[data-url]'), 'the URL form stays chosen after its save');
+  assert.match(content().textContent, /Join our stocks community/);
+  assert.deepEqual(Array.from(h.app.state.config.known_spam, row => [row.id, row.guild_id]), [['1', '0'], ['2', '0']]);
+  h.app.navigate('known-bad-images'); await settle();
+  h.app.navigate('known-spam'); await settle();
+  assert.equal(scopeSelect().value, 'guild', 'leaving the page resets the scope, as it cleared the Global draft before');
+  assert.equal(knownSpamType(content()).value, 'sample', 'and the entry type');
+  assert.equal(h.app.isDirty(), false);
+});
+
+test('known spam acknowledged Global add keeps Global selected when the refresh fails', async () => {
+  let configFails = false;
+  const posts = [];
+  const config = () => ({ enrollment_id: 'fixture-membership', known_spam: [], rules: [], log_channels: [] });
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/config')) {
+      if (configFails) { configFails = false; return { ok: false, status: 500, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'database unavailable' }) }; }
+      return response(config());
+    }
+    posts.push(JSON.parse(options.body));
+    configFails = true;
+    return response({ ok: true, id: 1 });
+  });
+  h.app.state.me.is_bot_owner = true;
+  h.app.state.config = config();
+  h.app.navigate('known-spam');
+  const content = () => h.document.querySelector('#app');
+  const scopeSelect = () => [...content().querySelectorAll('select')].find(s => [...s.options].some(o => o.textContent === 'This server'));
+  await chooseOption(scopeSelect(), 'Global');
+  const sample = content().querySelector('textarea');
+  sample.value = 'Join our stocks community'; await fire(sample, 'input');
+  await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Add sample'), 'click');
+  assert.equal(posts[0].scope, 'global');
+  assert.match(content().textContent, /Configuration unavailable/);
+  await fire([...content().querySelectorAll('button')].find(b => b.textContent === 'Retry'), 'click');
+  assert.equal(scopeSelect().value, 'global', 'the acknowledged scope stays selected after the refresh recovers');
+  assert.equal(content().querySelector('.list-add [role="alert"]'), null, 'an acknowledged add is not reported as unconfirmed');
+  assert.deepEqual(Object.keys(h.app.currentDrafts()), []);
+  assert.equal(h.app.isDirty(), false);
+});
+
+test('known spam add failure stays with its draft without claiming an outcome the browser cannot know', async () => {
+  const lookups = [];
+  const replies = [
+    () => ({ ok: false, status: 400, headers: { get: () => null }, text: async () => JSON.stringify({ error: 'known spam entry already exists' }) }),
+    () => ({ ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ code: 'save_unknown', error: 'Save outcome unavailable. Check the current configuration before saving again.' }) }),
+    () => { throw new TypeError('Failed to fetch'); },
+  ];
+  const h = harness(async (url, options) => {
+    if (url.endsWith('/config')) return response({ enrollment_id: 'fixture-membership', known_spam: [], rules: [], log_channels: [] });
+    if (JSON.parse(options.body).kind === 'url') return response({ ok: true, id: 1 });
+    lookups.push(options.headers['x-jmodguard-save-lookup']);
+    return replies[lookups.length - 1]();
+  }, new Map(), new Map(), () => false);
+  h.app.state.config = { enrollment_id: 'fixture-membership', known_spam: [], rules: [], log_channels: [] };
+  h.app.navigate('known-spam');
+  const content = () => h.document.querySelector('#app');
+  const sample = content().querySelector('textarea');
+  sample.value = 'Join our stocks community'; await fire(sample, 'input');
+  const add = label => fire([...content().querySelectorAll('button')].find(b => b.textContent === label), 'click');
+  const alert = () => content().querySelector('.list-add [role="alert"]')?.textContent || '';
+  await add('Add sample');
+  assert.equal(alert(), 'Sample not confirmed as added: known spam entry already exists');
+  assert.equal(h.app.currentDrafts()['known-spam:sample'].value, 'Join our stocks community');
+  await add('Add sample');
+  assert.equal(alert(), 'Sample not confirmed as added: Save outcome unavailable. Check the current configuration before saving again. Retrying the same entry, note and scope only looks up the earlier request; no new save was sent.');
+  await add('Add sample');
+  const unconfirmed = 'Sample not confirmed as added: Failed to fetch Retrying the same entry, note and scope only looks up the earlier request; no new save was sent.';
+  assert.equal(alert(), unconfirmed);
+  assert.deepEqual(lookups, ['0', '1', '1']);
+  assert.doesNotMatch(alert(), /checked|did not complete/);
+  await chooseOption(knownSpamType(content()), 'URL pattern');
+  assert.equal(alert(), '', 'the sample warning stays with the sample form');
+  assert.deepEqual(Object.keys(h.app.currentDrafts()), ['known-spam:sample'], 'switching forms is not an edit');
+  const url = content().querySelector('input[data-url]');
+  url.value = 'tinyurl.com/*'; await fire(url, 'input');
+  await add('Add URL pattern');
+  assert.deepEqual(Object.keys(h.app.currentDrafts()), ['known-spam:sample'], 'the URL add saved; the unconfirmed sample remains');
+  await chooseOption(knownSpamType(content()), 'Full message sample');
+  assert.equal(alert(), unconfirmed, 'the other entry\'s add keeps the sample warning');
+  const edited = content().querySelector('textarea');
+  edited.value = 'Join our stocks community today'; await fire(edited, 'input');
+  assert.equal(alert(), '', 'editing the sample starts a new request, so the old warning goes');
+});
+
+test('known spam settings reuse exemptions and dry-run with a fixed action', async () => {
+  const calls = [];
+  const h = harness(async (_url, options) => {
+    if (options.method === 'PUT') calls.push(JSON.parse(options.body));
+    return response({settings: {}, rules: [], commands: [], log_channels: [], badwords: [], known_spam: []});
+  });
+  const rule = {name:'Known spam', enabled:true, dry_run:false, params:{}, actions:[{at:1,action:'ban',delete_days:0,purge_last_hour:true}], whitelist_users:[],whitelist_roles:[],whitelist_channels:[],include_channels:[],skip_moderators:false};
+  const modal = await h.app.editRule({name:'Known spam',rule_id:'known_spam',effective:rule});
+  assert.match(modal.textContent,/3600 seconds/);
+  assert.equal(modal.querySelector('.escalation-step'), null, 'no strike ladder');
+  const dryLabel = findNode(modal,n=>n.localName === 'label' && textOf(n).includes('Dry-run (log only)'));
+  await fire(findNode(dryLabel,n=>n.localName === 'input'),'change',{target:{checked:true}});
+  const skipLabel = findNode(modal,n=>n.localName === 'label' && textOf(n).includes('Skip moderators'));
+  await fire(findNode(skipLabel,n=>n.localName === 'input'),'change',{target:{checked:true}});
+  await fire(findNode(modal,n=>n.localName === 'button' && n.textContent === 'Save'),'click');
+  assert.equal(calls[0].data.dry_run,true);
+  assert.equal(calls[0].data.skip_moderators,true);
+  assert.equal(calls[0].data.actions[0].purge_last_hour,true);
+});
+
+test('known spam inherited globals are visible and removal is owner only', async () => {
+  const h = harness();
+  h.app.state.config = {rules: [], known_spam: [{id:'7',guild_id:'0',kind:'url',value:'tinyurl.com/*',note:null}]};
+  const panel = h.app.tabKnownSpam(); await settle();
+  const row = [...panel.querySelectorAll('tr')].find(r=>[...r.querySelectorAll('td')].some(c=>c.textContent === 'tinyurl.com/*'));
+  assert.ok(row, 'the inherited global entry is listed');
+  assert.match(row.textContent,/Owner only/);
+  // No control of any rendering (icon with aria-label or text) may remove it.
+  assert.equal(row.querySelectorAll('button').length,0);
+});
+
+test('template preview shows embed color, title and fields, then live custom description', async () => {
+  const h = harness();
+  const shipped = 'Message deleted\n\n**Channel:** {channel}\n**Author:** {mention}\n**Time:** `{time}`\n**Last observed text:** {content}';
+  h.app.state.config = { templates: [{
+    event: 'message_delete', effective: shipped, shipped,
+    embed_style: {title: 'Message deleted', color: 0xff6666, action_colors: {}, removal_color: null},
+  }] };
+  h.app.navigate('templates');
+  let embed = h.document.querySelector('.log-embed');
+  assert.equal(embed.style.borderLeftColor, 'rgb(255, 102, 102)');
+  assert.equal(embed.querySelector('.log-embed-title').textContent, 'Message deleted');
+  assert.deepEqual([...embed.querySelectorAll('.log-embed-field > strong')].map(el => el.textContent), ['Channel', 'Author', 'Time', 'Last observed text']);
+  assert.match(embed.textContent, /#general/);
+  assert.match(embed.textContent, /@alice/);
+  assert.equal(embed.querySelector('code').textContent, 'Nov 09, 2026 • 22:35:54 UTC');
+  const input = h.document.querySelector('.template-card textarea');
+  input.value = 'My custom wording: {user} {reason} <script>alert(1)</script>';
+  await fire(input, 'input');
+  embed = h.document.querySelector('.log-embed');
+  assert.equal(embed.querySelectorAll('.log-embed-field').length, 0);
+  assert.equal(embed.querySelector('.log-embed-description').textContent, 'My custom wording: Alice spam <script>alert(1)</script>');
+  assert.equal(embed.querySelector('script'), null);
+  assert.equal(embed.style.borderLeftColor, 'rgb(255, 102, 102)');
+  input.value = '🦀'.repeat(3000);
+  await fire(input, 'input');
+  const description = h.document.querySelector('.log-embed-description').textContent;
+  assert.equal(description.length, 4095);
+  assert.ok(description.endsWith('…'));
+});
+
+test('embed preview applies dynamic action/removal accents and aggregate field limits', () => {
+  const preview = templateEmbedPreview;
+  assert.equal(preview({embed_style: {title: 'Log event', color: 0xffb347}}, 'Unknown {constructor} {__proto__} {missing}', {}).description, 'Unknown {constructor} {__proto__} {missing}');
+  const record = {
+    shipped: 'Role changed\n\n**Action:** {action}',
+    embed_style: {title: 'Role changed', color: 0xffb347, action_colors: {created: 0x77dd77, deleted: 0xff6666}},
+  };
+  assert.equal(preview(record, record.shipped, {action: 'created'}).color, 0x77dd77);
+  assert.equal(preview(record, record.shipped, {action: 'deleted'}).color, 0xff6666);
+  assert.equal(preview(record, record.shipped, {action: 'updated'}).color, 0xffb347);
+  record.embed_style.removal_color = 0xff6666;
+  assert.equal(preview(record, record.shipped, {removed: '<@&123>'}).color, 0xff6666);
+  record.shipped = 'Role changed\n\n' + Array.from({length: 30}, (_, i) => `**Field ${i}:** {content}`).join('\n');
+  const embed = preview(record, record.shipped, {content: '🦀'.repeat(1000)});
+  const total = embed.title.length + embed.description.length + embed.fields.reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+  assert.ok(embed.fields.length <= 25);
+  assert.ok(embed.fields.every(f => f.name.length <= 256 && f.value.length <= 1024));
+  assert.ok(total <= 6000);
+  assert.equal(embed.fields[0].value.length, 1023);
+  assert.equal(embed.fields[0].value.at(-1), '…');
+});
+
+test('Discord preview matches the bot renderer for every template type, including emoji', () => {
+  const preview = templateEmbedPreview;
+  // Golden cases written by the API test template_preview_cases_match_the_bot_renderer.
+  const golden = JSON.parse(fs.readFileSync(new URL('../../crates/api/src/web/template_preview_cases.json', import.meta.url), 'utf8'));
+  const cases = golden.cases.map(c => ({...c, vars: {...golden.vars, action: c.action}}));
+  const emoji = /\p{Extended_Pictographic}/u;
+  let decorated = 0;
+  for (const c of cases) {
+    const got = preview(c.record, c.template, c.vars);
+    // JSON round-trip drops the vm realm's prototypes before a strict comparison.
+    const actual = JSON.parse(JSON.stringify({title: got.title, color: got.color, description: got.description, fields: got.fields.map(({name, value}) => ({name, value}))}));
+    assert.deepEqual(actual, c.discord, c.name);
+    if (c.template === c.record.shipped) {
+      assert.ok(emoji.test(got.title.split(' ')[0]), `${c.name}: title emoji`);
+      assert.ok(got.fields.every(f => emoji.test(f.name.split(' ')[0])), `${c.name}: label emoji`);
+      decorated++;
+    }
+  }
+  assert.ok(decorated >= 26, 'every shipped template type is replayed');
+  const custom = cases.find(c => c.name === 'member_ban custom with emoji');
+  assert.ok(preview(custom.record, custom.template, custom.vars).description.startsWith('\u{1F528} '));
+  const plain = cases.find(c => c.name === 'member_ban custom without emoji');
+  assert.equal(preview(plain.record, plain.template, plain.vars).description, 'Plain v-user {emoji} \u{1F528} own wording');
+  // Without preview data (older API) the preview stays as before.
+  const legacy = {...custom.record, preview_emoji: undefined};
+  assert.equal(preview(legacy, legacy.shipped, custom.vars).title, legacy.embed_style.title);
+});
+
+test('Discord preview clipping never splits an emoji sequence', () => {
+  const clip = clipEmbedText;
+  for (const text of ['\u{1F9D1}\u200d\u2696\ufe0f Moderator', '\u2139\ufe0f Details', '\u23f1\ufe0f Timeout added', '\u{1F5D1}\ufe0f x']) {
+    const lead = text.split(' ')[0];
+    for (let limit = 0; limit <= text.length + 1; limit++) {
+      const out = clip(text, limit);
+      assert.ok(out.length <= limit, `${limit}`);
+      const kept = out.replace(/…$/, '');
+      assert.ok(kept === '' || kept.startsWith(lead), `${JSON.stringify(text)} ${limit}: ${JSON.stringify(out)}`);
+    }
+  }
+  assert.equal(clip('\u{1F9D1}\u200d\u2696\ufe0f Moderator', 4), '…');
+  assert.equal(clip('\u{1F980}', 1), '…');
+  assert.equal(clip('abc', 3), 'abc');
+});
