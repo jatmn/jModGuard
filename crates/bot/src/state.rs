@@ -4400,13 +4400,15 @@ mod tests {
             db::record_gateway_ban(
                 &app.db,
                 Some(scope.clone()),
-                user as i64,
-                None,
-                None,
-                Some("2024-03-01T00:00:00Z"),
-                false,
-                None,
-                false,
+                db::GatewayBanInput {
+                    user_id: user as i64,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some("2024-03-01T00:00:00Z"),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: false,
+                },
             )
             .await
             .unwrap();
@@ -4472,13 +4474,15 @@ mod tests {
         db::record_gateway_ban_with_audit(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&observation.observed.to_rfc3339()),
-            false,
-            None,
-            false,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&observation.observed.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
             db::GatewayBanAuditEntries::Observed {
                 pending: vec![],
                 audit_after_ms: observation.audit_after_ms(),
@@ -4553,13 +4557,15 @@ mod tests {
             db::record_gateway_ban(
                 &app.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some(&observed.to_rfc3339()),
-                false,
-                None,
-                false,
+                db::GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some(&observed.to_rfc3339()),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: false,
+                },
             )
             .await
             .unwrap();
@@ -4606,13 +4612,15 @@ mod tests {
             db::record_gateway_ban(
                 &app.db,
                 Some(scope.clone()),
-                55,
-                None,
-                None,
-                Some("2024-03-01T00:00:00Z"),
-                false,
-                None,
-                false,
+                db::GatewayBanInput {
+                    user_id: 55,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some("2024-03-01T00:00:00Z"),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: false,
+                },
             )
             .await
             .unwrap();
@@ -4724,13 +4732,15 @@ mod tests {
         db::record_gateway_ban(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&observation.observed.to_rfc3339()),
-            false,
-            None,
-            false,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&observation.observed.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -4794,13 +4804,15 @@ mod tests {
         db::record_gateway_ban(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&observed.to_rfc3339()),
-            false,
-            None,
-            false,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&observed.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -4838,13 +4850,15 @@ mod tests {
         db::record_gateway_ban_with_audit(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&later.observed.to_rfc3339()),
-            false,
-            None,
-            true,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&later.observed.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: true,
+            },
             db::GatewayBanAuditEntries::Observed {
                 pending: vec![],
                 audit_after_ms: later.audit_after_ms(),
@@ -4882,13 +4896,15 @@ mod tests {
         db::record_gateway_ban(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&old_time.to_rfc3339()),
-            false,
-            None,
-            false,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&old_time.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: false,
+            },
         )
         .await
         .unwrap();
@@ -4969,13 +4985,15 @@ mod tests {
         db::record_gateway_ban_with_audit(
             &app.db,
             Some(scope.clone()),
-            55,
-            None,
-            None,
-            Some(&observation.observed.to_rfc3339()),
-            false,
-            None,
-            true,
+            db::GatewayBanInput {
+                user_id: 55,
+                user_name: None,
+                user_display_name: None,
+                occurred_at: Some(&observation.observed.to_rfc3339()),
+                owned_by_bot: false,
+                operation_id: None,
+                member_was_banned: true,
+            },
             db::GatewayBanAuditEntries::Observed {
                 pending: vec![],
                 audit_after_ms: observation.audit_after_ms(),
@@ -5068,17 +5086,19 @@ mod tests {
                 db::record_gateway_ban_with_audit(
                     &app.db,
                     Some(current.clone()),
-                    *user as i64,
-                    None,
-                    None,
-                    Some(
-                        &chrono::DateTime::from_timestamp_millis(base)
-                            .unwrap()
-                            .to_rfc3339(),
-                    ),
-                    false,
-                    None,
-                    false,
+                    db::GatewayBanInput {
+                        user_id: *user as i64,
+                        user_name: None,
+                        user_display_name: None,
+                        occurred_at: Some(
+                            &chrono::DateTime::from_timestamp_millis(base)
+                                .unwrap()
+                                .to_rfc3339(),
+                        ),
+                        owned_by_bot: false,
+                        operation_id: None,
+                        member_was_banned: false,
+                    },
                     db::GatewayBanAuditEntries::Observed {
                         pending: vec![],
                         audit_after_ms: cutoff,
@@ -5133,13 +5153,15 @@ mod tests {
             db::record_gateway_ban(
                 &app.db,
                 Some(scope.clone()),
-                *user as i64,
-                None,
-                None,
-                Some(&at),
-                false,
-                None,
-                false,
+                db::GatewayBanInput {
+                    user_id: *user as i64,
+                    user_name: None,
+                    user_display_name: None,
+                    occurred_at: Some(&at),
+                    owned_by_bot: false,
+                    operation_id: None,
+                    member_was_banned: false,
+                },
             )
             .await
             .unwrap();

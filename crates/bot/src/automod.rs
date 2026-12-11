@@ -2472,13 +2472,15 @@ async fn execute_live<'a>(
                         && db::record_enrolled_ban_if_absent(
                             &app.db,
                             enrollment.clone(),
-                            target.id.get() as i64,
-                            Some(&target.name),
-                            target.global_name.as_deref(),
-                            None,
-                            None,
-                            &format!("[automod:{}] {}", pending.rule_id, reason),
-                            None,
+                            db::EnrolledBanInput {
+                                user_id: target.id.get() as i64,
+                                user_name: Some(&target.name),
+                                user_display_name: target.global_name.as_deref(),
+                                moderator_id: None,
+                                moderator_name: None,
+                                reason: &format!("[automod:{}] {}", pending.rule_id, reason),
+                                occurred_at: None,
+                            },
                             db::BanRecord::Retry,
                             None,
                         )
@@ -2687,13 +2689,18 @@ async fn execute_live<'a>(
                                         publish_report = db::record_enrolled_ban_if_absent(
                                             &app.db,
                                             enrollment.clone(),
-                                            target.id.get() as i64,
-                                            Some(&target.name),
-                                            target.global_name.as_deref(),
-                                            None,
-                                            None,
-                                            &format!("[automod:{}] {}", pending.rule_id, reason),
-                                            None,
+                                            db::EnrolledBanInput {
+                                                user_id: target.id.get() as i64,
+                                                user_name: Some(&target.name),
+                                                user_display_name: target.global_name.as_deref(),
+                                                moderator_id: None,
+                                                moderator_name: None,
+                                                reason: &format!(
+                                                    "[automod:{}] {}",
+                                                    pending.rule_id, reason
+                                                ),
+                                                occurred_at: None,
+                                            },
                                             db::BanRecord::Fresh,
                                             Some(&operation_id),
                                         )
@@ -8354,13 +8361,15 @@ mod tests {
         let write = crate::db::record_gateway_ban(
             &app.db,
             Some(enrollment),
-            99,
-            Some("member"),
-            None,
-            None,
-            owned_echo,
-            echoed_operation.as_deref(),
-            true,
+            crate::db::GatewayBanInput {
+                user_id: 99,
+                user_name: Some("member"),
+                user_display_name: None,
+                occurred_at: None,
+                owned_by_bot: owned_echo,
+                operation_id: echoed_operation.as_deref(),
+                member_was_banned: true,
+            },
         )
         .await
         .unwrap();

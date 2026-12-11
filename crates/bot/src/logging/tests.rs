@@ -3046,13 +3046,15 @@ async fn check_gateway_ban_audit_sequence(reports: bool, owned_by_bot: bool, fir
             db::record_gateway_ban(
                 db,
                 Some(enrollment),
-                123,
-                Some("member"),
-                None,
-                Some(&at(ms).to_rfc3339()),
-                bot,
-                None,
-                already_banned,
+                db::GatewayBanInput {
+                    user_id: 123,
+                    user_name: Some("member"),
+                    user_display_name: None,
+                    occurred_at: Some(&at(ms).to_rfc3339()),
+                    owned_by_bot: bot,
+                    operation_id: None,
+                    member_was_banned: already_banned,
+                },
             )
             .await
         }

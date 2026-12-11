@@ -224,7 +224,7 @@ pub async fn apply_gateway_ban_delivery(db: &Db, id: String) -> Result<Option<Ga
         if GatewayProjection::from_applied(applied) == GatewayProjection::Applied { return result.map(|r|serde_json::from_str(&r).map_err(Into::into)).transpose(); }
         match delivery.payload {
             GatewayBanPayload::Ban {user_name,user_display_name,owned_by_bot,operation_id,member_was_banned,pending_audits,audit_after_ms,..} => {
-                super::moderation::record_gateway_ban_conn(conn,&delivery.enrollment,delivery.enrollment.guild_id,delivery.user_id,Some(user_name),user_display_name,GATEWAY_BAN_REASON.to_owned(),delivery.observed_at,owned_by_bot,operation_id,member_was_banned,None,pending_audits,audit_after_ms,Some(&id)).map(Some)
+                super::moderation::record_gateway_ban_conn(conn,&delivery.enrollment,super::moderation::GatewayBanConnInput{guild_id:delivery.enrollment.guild_id,user_id:delivery.user_id,user_name:Some(user_name),user_display_name,reason:GATEWAY_BAN_REASON.to_owned(),now:delivery.observed_at,owned_by_bot,operation_id,member_was_banned,gateway_audit_entry_id:None,pending_audit_entries:pending_audits,audit_after_ms,delivery_id:Some(&id)}).map(Some)
             }
             GatewayBanPayload::Unban {suppressed} => {
                 let mut tx=conn.transaction_primary_write()?;

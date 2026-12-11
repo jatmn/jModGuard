@@ -2536,13 +2536,15 @@ async fn ban_list_filters_and_orders_use_the_same_cursor_page() {
         db::record_enrolled_ban_with_identity(
             &f.app.db,
             Some(scope.clone()),
-            user,
-            name,
-            display,
-            actor,
-            actor_name,
-            reason,
-            Some(at),
+            db::EnrolledBanInput {
+                user_id: user,
+                user_name: name,
+                user_display_name: display,
+                moderator_id: actor,
+                moderator_name: actor_name,
+                reason,
+                occurred_at: Some(at),
+            },
         )
         .await
         .unwrap();
@@ -2725,13 +2727,15 @@ async fn ban_list_pages_through_long_stored_text_keys() {
         db::record_enrolled_ban_if_absent(
             &f.app.db,
             Some(scope.clone()),
-            user,
-            Some("username"),
-            Some(text),
-            Some(8),
-            Some(text),
-            text,
-            None,
+            db::EnrolledBanInput {
+                user_id: user,
+                user_name: Some("username"),
+                user_display_name: Some(text),
+                moderator_id: Some(8),
+                moderator_name: Some(text),
+                reason: text,
+                occurred_at: None,
+            },
             db::BanRecord::Fresh,
             None,
         )
