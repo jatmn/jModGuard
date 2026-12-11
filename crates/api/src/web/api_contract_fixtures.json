@@ -1383,6 +1383,12 @@
       "failed",
       "uncertain"
     ],
+    "reason_corrections": [
+      "clear",
+      {
+        "set": "Updated moderation reason"
+      }
+    ],
     "sample_case": {
       "action": "ban",
       "actor_id": null,
@@ -1406,6 +1412,169 @@
         }
       },
       "subject_id": "234567890123456789"
+    },
+    "sample_delete_roles_response": {
+      "can_delete": true,
+      "delegated_roles_require_member_scope": false,
+      "revision": "rev_case_del_01",
+      "roles": [
+        "678901234567890123"
+      ]
+    },
+    "sample_delete_roles_revision_response": {
+      "revision": "rev_case_del_02"
+    },
+    "sample_detail_response": {
+      "can_delete": true,
+      "case": {
+        "action": "ban",
+        "actor_id": null,
+        "evidence": {
+          "text": [
+            {
+              "author_id": "234567890123456789",
+              "channel_id": "345678901234567890",
+              "message_id": "456789012345678901",
+              "occurred_at_ms": 1739999995000,
+              "text": "join discord.gg/example"
+            }
+          ]
+        },
+        "occurred_at_ms": 1740000000000,
+        "outcome": "succeeded",
+        "reason": "[automod:spam] repeated invite flood",
+        "source": {
+          "application": {
+            "operation_id": "0123456789abcdef0123456789abcdef"
+          }
+        },
+        "subject_id": "234567890123456789"
+      },
+      "id": "0123456789abcdef0123456789abcdef",
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      }
+    },
+    "sample_evidence_list_response": {
+      "evidence": [
+        {
+          "attachment_id": "567890123456789012",
+          "bytes": 4096,
+          "channel_id": "345678901234567890",
+          "id": "ev_01",
+          "message_id": "456789012345678901",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "sample_history_response": {
+      "history": [
+        {
+          "entry": {
+            "actor_id": "9007199254740993",
+            "body": {
+              "note": {
+                "text": "Reviewed evidence with moderation team."
+              }
+            },
+            "recorded_at_ms": 1740000010000
+          },
+          "id": "hist_01",
+          "sequence": "1"
+        },
+        {
+          "entry": {
+            "actor_id": "9007199254740993",
+            "body": {
+              "correction": {
+                "explanation": "Clarified reason after review",
+                "outcome": "succeeded",
+                "reason": {
+                  "set": "Confirmed spam wave"
+                }
+              }
+            },
+            "recorded_at_ms": 1740000011000
+          },
+          "id": "hist_02",
+          "sequence": "2"
+        },
+        {
+          "entry": {
+            "actor_id": "9007199254740993",
+            "body": {
+              "policy": {
+                "description": "Limits mass mentions",
+                "revision": "rev_01",
+                "rule_id": "mention_spam"
+              }
+            },
+            "recorded_at_ms": 1740000012000
+          },
+          "id": "hist_03",
+          "sequence": "3"
+        },
+        {
+          "entry": {
+            "actor_id": null,
+            "actor_removed": true,
+            "body": {
+              "removed": {}
+            },
+            "recorded_at_ms": 1740000013000
+          },
+          "id": "hist_04",
+          "sequence": "4"
+        }
+      ],
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      }
+    },
+    "sample_list_response": {
+      "can_delete": true,
+      "cases": [
+        "0123456789abcdef0123456789abcdef"
+      ],
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      },
+      "next_cursor": "cursor_cases_02",
+      "summaries": {
+        "0123456789abcdef0123456789abcdef": {
+          "action": "ban",
+          "actor_id": "9007199254740993",
+          "occurred_at_ms": 1740000000000,
+          "outcome": "succeeded",
+          "source_kind": "application",
+          "subject_id": "234567890123456789"
+        }
+      },
+      "total": 42
+    },
+    "sample_note_response": {
+      "result": "created"
     },
     "sample_redacted_case": {
       "action": "delete",
@@ -1437,6 +1606,11 @@
       "source_kind": "gateway_observation",
       "subject_id": "0",
       "subject_redacted": true
+    },
+    "sample_remove_response": {
+      "cleanup_pending": true,
+      "discord_action_reversed": false,
+      "removed": true
     },
     "sample_sources": [
       {
@@ -2275,6 +2449,264 @@
       "verified_at_ms": 1740000060000,
       "verified_by": "9007199254740993"
     },
+    "sample_guild_list_response": {
+      "enrollment_id": "enr_01",
+      "requests": [
+        {
+          "attempts": 1,
+          "attention": null,
+          "completed_at_ms": 1740000180000,
+          "confirmed_at_ms": 1740000120000,
+          "confirmed_by": "9007199254740993",
+          "created_at_ms": 1740000000000,
+          "created_by": "9007199254740993",
+          "expires_at_ms": 1747776180000,
+          "origin": "guild",
+          "request_id": "0123456789abcdef0123456789abcdef",
+          "result": {
+            "audit_records": 6,
+            "cases_redacted": 3,
+            "core_records": 7,
+            "directory_entries": 1,
+            "evidence_items": 5,
+            "history_entries": 4,
+            "message_snapshots": 2,
+            "retained_active_bans": 1
+          },
+          "state": "complete",
+          "subject_id": null,
+          "updated_at_ms": 1740000180000,
+          "verification": "discord_dm",
+          "verified_at_ms": 1740000060000,
+          "verified_by": "9007199254740993"
+        },
+        {
+          "attempts": 2,
+          "attention": "moderation_in_progress",
+          "completed_at_ms": null,
+          "confirmed_at_ms": 1740000120000,
+          "confirmed_by": "9007199254740993",
+          "created_at_ms": 1740000000000,
+          "created_by": "9007199254740993",
+          "expires_at_ms": null,
+          "origin": "operator",
+          "request_id": "fedcba9876543210fedcba9876543210",
+          "result": {
+            "audit_records": 0,
+            "cases_redacted": 0,
+            "core_records": 0,
+            "directory_entries": 0,
+            "evidence_items": 0,
+            "history_entries": 0,
+            "message_snapshots": 0,
+            "retained_active_bans": 0
+          },
+          "state": "attention",
+          "subject_id": "123456789012345678",
+          "updated_at_ms": 1740000240000,
+          "verification": "signed_in_ticket",
+          "verified_at_ms": 1740000060000,
+          "verified_by": "9007199254740993"
+        }
+      ],
+      "retention": {
+        "completed_days": 90,
+        "unconfirmed_days": 30
+      }
+    },
+    "sample_owner_create_responses": [
+      {
+        "guilds": [
+          {
+            "guild_id": "123456789012345678",
+            "ok": {
+              "attempts": 2,
+              "attention": "moderation_in_progress",
+              "completed_at_ms": null,
+              "confirmed_at_ms": 1740000120000,
+              "confirmed_by": "9007199254740993",
+              "created_at_ms": 1740000000000,
+              "created_by": "9007199254740993",
+              "expires_at_ms": null,
+              "origin": "operator",
+              "request_id": "fedcba9876543210fedcba9876543210",
+              "result": {
+                "audit_records": 0,
+                "cases_redacted": 0,
+                "core_records": 0,
+                "directory_entries": 0,
+                "evidence_items": 0,
+                "history_entries": 0,
+                "message_snapshots": 0,
+                "retained_active_bans": 0
+              },
+              "state": "attention",
+              "subject_id": "123456789012345678",
+              "updated_at_ms": 1740000240000,
+              "verification": "signed_in_ticket",
+              "verified_at_ms": 1740000060000,
+              "verified_by": "9007199254740993"
+            }
+          },
+          {
+            "code": "deletion_request_active",
+            "error": "An active deletion request already exists for this account.",
+            "guild_id": "234567890123456789",
+            "request_id": "0123456789abcdef0123456789abcdef"
+          },
+          {
+            "error": "guild database unavailable",
+            "guild_id": "345678901234567890"
+          }
+        ],
+        "request_id": "fedcba9876543210fedcba9876543210"
+      },
+      {
+        "code": "deletion_owner_stores_unreadable",
+        "error": "Some guild databases could not be inspected.",
+        "existing_guilds": [
+          "123456789012345678"
+        ],
+        "guilds": [
+          {
+            "error": "guild database unavailable",
+            "guild_id": "345678901234567890"
+          }
+        ],
+        "request_id": "fedcba9876543210fedcba9876543210",
+        "written": false
+      }
+    ],
+    "sample_owner_list_response": {
+      "hosted_guilds": [
+        {
+          "guild_id": "123456789012345678",
+          "joined_at_ms": 1739000000000
+        }
+      ],
+      "requests": [
+        {
+          "guilds": [
+            {
+              "guild_id": "123456789012345678",
+              "request": {
+                "attempts": 2,
+                "attention": "moderation_in_progress",
+                "completed_at_ms": null,
+                "confirmed_at_ms": 1740000120000,
+                "confirmed_by": "9007199254740993",
+                "created_at_ms": 1740000000000,
+                "created_by": "9007199254740993",
+                "expires_at_ms": null,
+                "origin": "operator",
+                "request_id": "fedcba9876543210fedcba9876543210",
+                "result": {
+                  "audit_records": 0,
+                  "cases_redacted": 0,
+                  "core_records": 0,
+                  "directory_entries": 0,
+                  "evidence_items": 0,
+                  "history_entries": 0,
+                  "message_snapshots": 0,
+                  "retained_active_bans": 0
+                },
+                "state": "attention",
+                "subject_id": "123456789012345678",
+                "updated_at_ms": 1740000240000,
+                "verification": "signed_in_ticket",
+                "verified_at_ms": 1740000060000,
+                "verified_by": "9007199254740993"
+              }
+            }
+          ],
+          "recovery_open": true,
+          "request_id": "fedcba9876543210fedcba9876543210"
+        }
+      ],
+      "retention": {
+        "completed_days": 90,
+        "unconfirmed_days": 30
+      },
+      "unavailable_guilds": [
+        "234567890123456789"
+      ]
+    },
+    "sample_owner_preview_response": {
+      "guilds": [
+        {
+          "guild_id": "123456789012345678",
+          "ok": {
+            "core": {
+              "active_bans": 1,
+              "audit_log_entries": 4,
+              "bans": 1,
+              "warnings": 2
+            },
+            "guild": {
+              "audit_records": 7,
+              "cases_about": 3,
+              "cases_mentioning": 4,
+              "directory_entries": 1,
+              "evidence_items": 6,
+              "history_entries": 5,
+              "message_snapshots": 2,
+              "moderation_in_progress": true
+            },
+            "subject_id": "123456789012345678"
+          }
+        },
+        {
+          "code": "deletion_store_unavailable",
+          "error": "guild database unavailable",
+          "guild_id": "345678901234567890"
+        }
+      ],
+      "request_id": "fedcba9876543210fedcba9876543210"
+    },
+    "sample_owner_step_response": {
+      "guilds": [
+        {
+          "guild_id": "123456789012345678",
+          "ok": {
+            "attempts": 2,
+            "attention": "moderation_in_progress",
+            "completed_at_ms": null,
+            "confirmed_at_ms": 1740000120000,
+            "confirmed_by": "9007199254740993",
+            "created_at_ms": 1740000000000,
+            "created_by": "9007199254740993",
+            "expires_at_ms": null,
+            "origin": "operator",
+            "request_id": "fedcba9876543210fedcba9876543210",
+            "result": {
+              "audit_records": 0,
+              "cases_redacted": 0,
+              "core_records": 0,
+              "directory_entries": 0,
+              "evidence_items": 0,
+              "history_entries": 0,
+              "message_snapshots": 0,
+              "retained_active_bans": 0
+            },
+            "state": "attention",
+            "subject_id": "123456789012345678",
+            "updated_at_ms": 1740000240000,
+            "verification": "signed_in_ticket",
+            "verified_at_ms": 1740000060000,
+            "verified_by": "9007199254740993"
+          }
+        },
+        {
+          "guild_id": "234567890123456789",
+          "ok": null
+        },
+        {
+          "error": "guild database unavailable",
+          "guild_id": "345678901234567890"
+        }
+      ],
+      "request_id": "fedcba9876543210fedcba9876543210"
+    },
     "sample_preview": {
       "audit_records": 7,
       "cases_about": 3,
@@ -2285,6 +2717,90 @@
       "message_snapshots": 2,
       "moderation_in_progress": true
     },
+    "sample_preview_response": {
+      "core": {
+        "active_bans": 1,
+        "audit_log_entries": 4,
+        "bans": 1,
+        "warnings": 2
+      },
+      "guild": {
+        "audit_records": 7,
+        "cases_about": 3,
+        "cases_mentioning": 4,
+        "directory_entries": 1,
+        "evidence_items": 6,
+        "history_entries": 5,
+        "message_snapshots": 2,
+        "moderation_in_progress": true
+      },
+      "subject_id": "123456789012345678"
+    },
+    "sample_request_response": {
+      "request": {
+        "attempts": 2,
+        "attention": "moderation_in_progress",
+        "completed_at_ms": null,
+        "confirmed_at_ms": 1740000120000,
+        "confirmed_by": "9007199254740993",
+        "created_at_ms": 1740000000000,
+        "created_by": "9007199254740993",
+        "expires_at_ms": null,
+        "origin": "operator",
+        "request_id": "fedcba9876543210fedcba9876543210",
+        "result": {
+          "audit_records": 0,
+          "cases_redacted": 0,
+          "core_records": 0,
+          "directory_entries": 0,
+          "evidence_items": 0,
+          "history_entries": 0,
+          "message_snapshots": 0,
+          "retained_active_bans": 0
+        },
+        "state": "attention",
+        "subject_id": "123456789012345678",
+        "updated_at_ms": 1740000240000,
+        "verification": "signed_in_ticket",
+        "verified_at_ms": 1740000060000,
+        "verified_by": "9007199254740993"
+      }
+    },
+    "sample_step_responses": [
+      {
+        "request": {
+          "attempts": 2,
+          "attention": "moderation_in_progress",
+          "completed_at_ms": null,
+          "confirmed_at_ms": 1740000120000,
+          "confirmed_by": "9007199254740993",
+          "created_at_ms": 1740000000000,
+          "created_by": "9007199254740993",
+          "expires_at_ms": null,
+          "origin": "operator",
+          "request_id": "fedcba9876543210fedcba9876543210",
+          "result": {
+            "audit_records": 0,
+            "cases_redacted": 0,
+            "core_records": 0,
+            "directory_entries": 0,
+            "evidence_items": 0,
+            "history_entries": 0,
+            "message_snapshots": 0,
+            "retained_active_bans": 0
+          },
+          "state": "attention",
+          "subject_id": "123456789012345678",
+          "updated_at_ms": 1740000240000,
+          "verification": "signed_in_ticket",
+          "verified_at_ms": 1740000060000,
+          "verified_by": "9007199254740993"
+        }
+      },
+      {
+        "request": null
+      }
+    ],
     "states": [
       "verifying",
       "verified",

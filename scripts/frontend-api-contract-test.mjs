@@ -123,11 +123,13 @@ import {
  * @template T
  * @typedef {T extends string
  *   ? string
- *   : T extends readonly (infer U)[]
- *     ? readonly WidenStrings<U>[]
- *     : T extends object
- *       ? { readonly [K in keyof T]: WidenStrings<T[K]> }
- *       : T} WidenStrings
+ *   : T extends boolean
+ *     ? boolean
+ *     : T extends readonly (infer U)[]
+ *       ? readonly WidenStrings<U>[]
+ *       : T extends object
+ *         ? { readonly [K in keyof T]: WidenStrings<T[K]> }
+ *         : T} WidenStrings
  */
 
 /**
@@ -808,6 +810,40 @@ test("deletions wire contract matches frontend deletions-model and api-types.d.t
   assert.match(summary, /1 member-directory entries/);
   assert.match(summary, /7 warnings, ban list and audit log records/);
   assert.match(summary, /An active ban keeps only your Discord ID/);
+
+  const {
+    sample_guild_list_response,
+    sample_request_response,
+    sample_step_responses,
+    sample_preview_response,
+    sample_owner_list_response,
+    sample_owner_create_responses,
+    sample_owner_step_response,
+    sample_owner_preview_response,
+  } = fixtures.deletions;
+  assert.equal(sample_guild_list_response.enrollment_id, "enr_01");
+  assert.equal(sample_guild_list_response.requests.length, 2);
+  assert.ok(sample_guild_list_response.retention.unconfirmed_days > 0);
+  assert.ok(sample_guild_list_response.retention.completed_days > 0);
+  assert.equal(sample_request_response.request.request_id, "fedcba9876543210fedcba9876543210");
+  assert.equal(sample_step_responses.length, 2);
+  assert.equal(sample_step_responses[0]?.request?.request_id, "fedcba9876543210fedcba9876543210");
+  assert.equal(sample_step_responses[1]?.request, null);
+  assert.equal(sample_preview_response.subject_id, "123456789012345678");
+  assert.equal(sample_preview_response.core.active_bans, 1);
+  assert.equal(sample_owner_list_response.requests[0]?.recovery_open, true);
+  assert.equal(sample_owner_list_response.hosted_guilds[0]?.guild_id, "123456789012345678");
+  assert.deepEqual(sample_owner_list_response.unavailable_guilds, ["234567890123456789"]);
+  assert.equal(sample_owner_create_responses.length, 2);
+  const [createdResp, unreadableResp] = sample_owner_create_responses;
+  assert.ok(createdResp && !("written" in createdResp));
+  assert.equal(createdResp.guilds.length, 3);
+  assert.ok(createdResp.guilds[0] && "ok" in createdResp.guilds[0]);
+  assert.ok(createdResp.guilds[1] && "error" in createdResp.guilds[1] && createdResp.guilds[1].code === "deletion_request_active");
+  assert.ok(createdResp.guilds[2] && "error" in createdResp.guilds[2] && !("code" in createdResp.guilds[2]));
+  assert.ok(unreadableResp && "written" in unreadableResp && unreadableResp.written === false);
+  assert.equal(sample_owner_step_response.guilds.length, 3);
+  assert.ok(sample_owner_preview_response.guilds[0] && "ok" in sample_owner_preview_response.guilds[0]);
 });
 
 test("bot action states, payloads, and save errors match frontend api-client and api-types.d.ts", () => {
@@ -915,11 +951,20 @@ test("cases wire contract matches frontend case-format helpers and api-types.d.t
     outcomes,
     source_kinds,
     sorts,
+    reason_corrections,
     sample_sources,
     sample_summary,
     sample_redacted_summary,
     sample_case,
     sample_redacted_case,
+    sample_list_response,
+    sample_detail_response,
+    sample_history_response,
+    sample_note_response,
+    sample_remove_response,
+    sample_evidence_list_response,
+    sample_delete_roles_response,
+    sample_delete_roles_revision_response,
   } = fixtures.cases;
 
   assertMatchesUnion(actions, CASE_ACTION_UNION, "CaseAction union must match Rust CaseAction");
@@ -980,6 +1025,31 @@ test("cases wire contract matches frontend case-format helpers and api-types.d.t
   });
   assert.equal(sample_redacted_case.evidence, "unavailable");
   assert.equal(sample_redacted_case.redacted?.mentions, true);
+
+  assert.equal(reason_corrections[0], "clear");
+  assert.ok(
+    reason_corrections[1] &&
+      typeof reason_corrections[1] === "object" &&
+      "set" in reason_corrections[1],
+  );
+  assert.equal(sample_list_response.cases[0], "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_list_response.names["123456789012345678"]?.display_name, "Alice");
+  assert.equal(sample_list_response.total, 42);
+  assert.equal(sample_detail_response.id, "0123456789abcdef0123456789abcdef");
+  assert.equal(sample_detail_response.can_delete, true);
+  assert.deepEqual(
+    sample_history_response.history.map((item) => Object.keys(item.entry.body)[0]),
+    ["note", "correction", "policy", "removed"],
+  );
+  assert.equal("actor_removed" in (sample_history_response.history[0]?.entry ?? {}), false);
+  assert.equal(sample_history_response.history[3]?.entry.actor_removed, true);
+  assert.equal(sample_note_response.result, "created");
+  assert.equal(sample_remove_response.removed, true);
+  assert.equal(sample_remove_response.cleanup_pending, true);
+  assert.equal(sample_remove_response.discord_action_reversed, false);
+  assert.equal(sample_evidence_list_response.evidence[0]?.attachment_id, "567890123456789012");
+  assert.deepEqual(sample_delete_roles_response.roles, ["678901234567890123"]);
+  assert.equal(sample_delete_roles_revision_response.revision, "rev_case_del_02");
 });
 
 test("database usage wire contract matches frontend usage-model helpers and api-types.d.ts", () => {
