@@ -62,7 +62,7 @@ expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/w
 expect "contracts frontend $api_embed_groups publish-tests supply-chain" tools/webui/build.mjs
 expect "contracts frontend fmt dylint $api_groups boundaries $integration_groups supply-chain" frontend/app.js crates/api/src/lib.rs
 expect_each "contracts frontend" \
-  scripts/frontend-api-contract-test.mjs scripts/frontend-modules-test.mjs scripts/frontend-state-test.mjs scripts/frontend-test-assert.mjs scripts/frontend-contrast-test.mjs \
+  scripts/frontend-api-contract-test.mjs scripts/frontend-modules-test.mjs scripts/frontend-state-test.mjs scripts/frontend-test-assert.mjs scripts/frontend-test-loader.mjs scripts/frontend-contrast-test.mjs \
   scripts/frontend-warmup-test.mjs scripts/frontend-sr-only-test.mjs scripts/package-webui.mjs \
   scripts/package-webui-test.mjs scripts/administration-state-test.mjs scripts/require-host-eslint-node.sh \
   tools/eslint/package.json tools/eslint/tsconfig.json tools/eslint/tsconfig.node.json tools/eslint-web-selftest.sh

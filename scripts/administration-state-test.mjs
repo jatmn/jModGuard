@@ -1,32 +1,22 @@
 #!/usr/bin/env node
 import assert from "./frontend-test-assert.mjs";
-import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
 import { JSDOM } from "../tools/webui/node_modules/jsdom/lib/api.js";
-import React, { useSyncExternalStore, useEffect, useState } from "../tools/webui/node_modules/react/index.js";
+import React from "../tools/webui/node_modules/react/index.js";
 import { createRoot as reactRoot } from "../tools/webui/node_modules/react-dom/client.js";
 import { flushSync } from "../tools/webui/node_modules/react-dom/index.js";
 import { afterEach } from "node:test";
 import * as mantine from "../tools/webui/mantine.js";
-import * as administrationModel from "../frontend/administration-model.js";
-import { formatExact } from "../frontend/format-numbers.js";
+import { bundleFrontendEntry } from "./frontend-test-loader.mjs";
 
-const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
-  .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
-const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replaceAll('export function', 'function');
-const chartsSource = fs.readFileSync(new URL("../frontend/charts.js", import.meta.url), "utf8")
-  .replace(/^import .*;$/gm, "").replace(/^export \{[^}]*\} from .*;$/gm, "").replace(/^const h = React\.createElement;$/m, "")
-  .replaceAll("export const", "const").replaceAll("export function", "function");
-const iconsSource = fs.readFileSync(new URL("../frontend/icons.js", import.meta.url), "utf8")
-  .replace(/^import .*;$/gm, "").replaceAll("export const", "const").replaceAll("export function", "function");
-const noAutofillSource = fs.readFileSync(new URL("../frontend/no-autofill.js", import.meta.url), "utf8")
-  .replace("export function", "function");
-const source = fs.readFileSync(path.resolve(import.meta.dirname, "../frontend/administration.js"), "utf8")
-  .replace(/^import[\s\S]*?from\s+["'][^"']+["'];$/gm, "");
+const adminBundle = await bundleFrontendEntry({
+  entryPath: path.resolve(import.meta.dirname, "../frontend/administration.js"),
+  runtime: { React, mantine },
+  footer: "Object.assign(globalThis, { ui, refresh, request, uptime, scheduleRefresh });",
+});
 const NOW_SECONDS = 1800000000;
 const pages = [];
 afterEach(() => {
@@ -55,23 +45,24 @@ function page(fetchImpl = () => new Promise(() => {}), { apiBase = "", origin = 
   const roots = [];
   const timers = new Map();
   let nextTimer = 0;
-  const context = vm.createContext({
-    document, window, React, useSyncExternalStore, useEffect, useState, formatExact, ...administrationModel, ...mantine,
-    createRoot(container) {
+  const createRoot = (container) => {
+    globalThis.window = window; globalThis.document = document;
+    const root = reactRoot(container); roots.push(root);
+    return { render(element) {
       globalThis.window = window; globalThis.document = document;
-      const root = reactRoot(container); roots.push(root);
-      return { render(element) {
-        globalThis.window = window; globalThis.document = document;
-        flushSync(() => root.render(element));
-      } };
-    },
+      flushSync(() => root.render(element));
+    } };
+  };
+  const context = vm.createContext({
+    document, window,
+    __jmgRuntime: { React, createRoot, flushSync, mantine },
     fetch: fetchImpl,
     setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
     Date: { now },
   });
   pages.push({ dom, roots });
-  vm.runInContext(stateSource + "\n" + appearanceSource + "\n" + chartsSource + "\n" + iconsSource + "\n" + noAutofillSource + "\n" + source, context);
+  vm.runInContext(adminBundle, context);
   return { context, elements: { get: id => document.getElementById(id) }, timers };
 }
 

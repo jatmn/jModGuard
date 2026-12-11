@@ -10,6 +10,7 @@
   },
   "include": [
     "../webui/build.mjs",
-    "../../scripts/frontend-api-contract-test.mjs"
+    "../../scripts/frontend-api-contract-test.mjs",
+    "../../scripts/frontend-test-loader.mjs"
   ]
 }
