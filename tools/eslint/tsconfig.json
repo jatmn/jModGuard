@@ -61,6 +61,7 @@
     "../../frontend/enrollment-ui.js",
     "../../frontend/moderation-lists-ui.js",
     "../../frontend/cases-ui.js",
+    "../../frontend/members-ui.js",
     "../webui/mantine.js"
   ]
 }
