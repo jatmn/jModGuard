@@ -653,7 +653,8 @@ export function createMembersTab(deps) {
         const reconciling = sync.coverage === "reconciling";
         const auditRecovery = sync.gap_auto_clear && sync.status === "complete" &&
           (reconciling || sync.coverage == null) &&
-          (sync.audit_recovery_status == null || ["queued", "running"].includes(sync.audit_recovery_status));
+          (sync.audit_recovery_status === undefined ||
+            (sync.audit_recovery_status !== null && ["queued", "running"].includes(sync.audit_recovery_status)));
         const reconcileInNotice = sync.reconciliation_needed && !reconciling && !auditRecovery && !isPreview() && canManageServer();
         const reconcileButton = reconcileInNotice && syncControlButton("reconcile", "Reconcile from Discord");
         /** @type {React.ReactNode} */
