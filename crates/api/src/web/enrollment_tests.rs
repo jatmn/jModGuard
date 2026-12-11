@@ -627,6 +627,23 @@ impl Fixture {
             .await
             .unwrap();
     }
+    async fn activate(&self, guild: i64) -> db::GuildEnrollment {
+        let enrollment = db::guild_enrollment(&self.app.db, guild)
+            .await
+            .unwrap()
+            .unwrap();
+        self.app
+            .tenant
+            .activate(enrollment.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        enrollment
+    }
+    async fn enroll_and_activate(&self, guild: i64) -> db::GuildEnrollment {
+        self.enroll(guild).await;
+        self.activate(guild).await
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -645,14 +662,8 @@ impl Drop for Fixture {
 async fn retired_and_unregistered_guild_routes_deny_even_installation_owner() {
     for operator in [false, true] {
         let f = Fixture::new(operator).await;
-        f.enroll(10).await;
         // Verify denial while placed-guild payload awaits asynchronous erasure.
-        f.app
-            .tenant
-            .activate(db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        f.enroll_and_activate(10).await;
         db::patch_settings(&f.app.db, 10, Some(Some("private".into())), None, None)
             .await
             .unwrap();
@@ -1809,14 +1820,7 @@ async fn member_sync_controls_require_an_existing_job_and_missing_job_receipt_fa
     }
 
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let path = "/api/guilds/10/member-sync/actions";
     let body =
@@ -1881,14 +1885,7 @@ async fn member_sync_controls_require_an_existing_job_and_missing_job_receipt_fa
 #[tokio::test]
 async fn member_sync_controls_reject_invalid_operations_before_queueing() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, MEMBER_FIXTURE_MS)
@@ -1943,14 +1940,7 @@ async fn member_sync_controls_reject_invalid_operations_before_queueing() {
 #[tokio::test]
 async fn member_sync_retry_admits_audit_pagination_stall_after_initial_complete() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let enrollment_id = enrollment.id.clone();
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     store
@@ -2037,14 +2027,7 @@ async fn member_sync_status_uses_saved_bot_identity_and_tracks_current_progress(
             .sum::<u64>()
     };
     let f = Fixture::with_oauth_client_id(false, "999999999999999990").await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let poll = async |expected_status: &str, coverage: &str| {
         let (status, body) = f.request("GET", "/api/guilds/10/member-sync", "").await;
@@ -3484,8 +3467,7 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
     let mut f = Fixture::new(true).await;
     f.enroll(10).await;
     f.enroll(20).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -4242,14 +4224,7 @@ async fn audit_log_event_page_size_clamps_and_keeps_legacy_array_reads() {
 #[tokio::test]
 async fn audit_log_event_search_combines_filters_and_matches_reasons_and_names() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -5423,14 +5398,7 @@ async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
     };
     use crate::db::guild_stores::{StoreId, StorePolicy, assign_initial_placement, register_store};
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     f.app
         .tenant
         .record_selected_case(
@@ -5507,14 +5475,7 @@ async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     f.app
         .tenant
         .record_selected_case(
@@ -8812,14 +8773,7 @@ async fn case_list_summary_pages_preserve_cursor_and_private_fields() {
         CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseSource,
     };
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let mut expected = Vec::new();
     for n in 1..=51 {
@@ -8925,14 +8879,7 @@ async fn case_history_pages_use_one_history_snapshot() {
     let probe = Arc::new(db::StartupProbe::default());
     let _guard = db::enter_startup_probe(Some(probe.clone()));
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let case = CaseId::new();
     store
@@ -9021,14 +8968,7 @@ async fn case_evidence_metadata_uses_one_select_for_each_live_list() {
     let probe = Arc::new(db::StartupProbe::default());
     let _guard = db::enter_startup_probe(Some(probe.clone()));
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     let case = CaseId::new();
     store
@@ -9183,14 +9123,7 @@ async fn case_reads_filter_the_list_and_name_known_members() {
         CaseSource, TextEvidence,
     };
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -9375,14 +9308,7 @@ async fn bans_and_audit_log_open_the_directory_store_only_for_people_to_name() {
             .sum::<u64>()
     };
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -9484,14 +9410,7 @@ async fn moderation_pages_name_people_from_empty_missing_and_mixed_directory_row
     // Snowflakes above 2^53 must reach the browser as exact strings.
     const BIG: i64 = 9_007_199_254_740_993;
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -9792,14 +9711,7 @@ async fn member_picker_search_matches_current_member_names_ignoring_case() {
     use db::guild_data::MemberObservation;
 
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -9864,14 +9776,7 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
         CaseAction as Action, CaseData, CaseEvidence, CaseId, CaseOutcome as Outcome, CaseSource,
     };
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     const DAY: i64 = 1_767_312_000_000; // 2026-01-02 UTC
     const NEXT_DAY: i64 = DAY + 86_400_000;
@@ -10048,9 +9953,7 @@ async fn case_list_orders_and_filters_are_applied_before_paging() {
             "list cursor does not match the guild or filters"
         );
     }
-    f.enroll(20).await;
-    let other = db::guild_enrollment(&f.app.db, 20).await.unwrap().unwrap();
-    f.app.tenant.activate(other).await.unwrap().unwrap();
+    f.enroll_and_activate(20).await;
     let (status, body) = f
         .request(
             "GET",
@@ -10109,14 +10012,7 @@ async fn dashboard_lists_bound_each_page_and_follow_cursors_through_all_matches(
     const ROWS: i64 = 1_037;
     const CAP: usize = 250;
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     for id in 1..=ROWS {
         store
@@ -10235,14 +10131,7 @@ async fn removed_case_list_checks_for_a_row_past_the_maximum_page() {
     admin.owner = true;
     *f.discord.guilds.lock().unwrap() = vec![admin.clone()];
     tests::seed_auth_caches(&f.app, 42, vec![admin]);
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let limits = crate::tenant::case_limits();
     let max = limits.max_page_size;
@@ -10307,14 +10196,7 @@ async fn case_list_deadline_includes_waiting_for_a_local_connection() {
     use tokio::time;
 
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (entered, mut received) = tokio::sync::mpsc::unbounded_channel();
     let mut releases = Vec::new();
     let mut blockers = Vec::new();
@@ -12455,13 +12337,7 @@ async fn platform_member_totals_distinguish_empty_unavailable_and_incomplete_fle
     assert_eq!(unavailable["guilds_unavailable"], 1);
     assert_eq!(unavailable["snapshot_guild_ids"], serde_json::json!(["10"]));
 
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.activate(10).await;
     let (status, not_started) = read_members().await;
     assert_eq!(status, StatusCode::OK, "{not_started}");
     assert_eq!(not_started["status"], "partial", "{not_started}");
@@ -12508,9 +12384,7 @@ async fn platform_history_skips_tenant_reads_while_member_totals_are_pending() {
     let sql = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&sql)));
     let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     let guild_statements = || {
         sql.primary_labels()
             .iter()
@@ -12654,14 +12528,7 @@ async fn dashboard_role_cannot_use_settings_routes() {
     use serde_json::json;
 
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
 
     let request = |method, path: &str, body: serde_json::Value| {
         let path = format!("/api/guilds/10/{path}");
@@ -13069,9 +12936,7 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
 async fn role_access_fails_closed_without_the_member_scope() {
     use db::guild_data::{AccessLevel, AccessRole};
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -13104,9 +12969,7 @@ async fn ban_members_moderator_with_a_settings_role_sees_its_log_channel_work() 
     use db::guild_data::{AccessLevel, AccessRole};
     for can_ban in [false, true] {
         let f = Fixture::new(false).await;
-        f.enroll(10).await;
-        let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-        f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+        f.enroll_and_activate(10).await;
         set_access_roles(
             &f,
             10,
@@ -13170,9 +13033,7 @@ async fn ban_members_moderator_with_a_settings_role_sees_its_log_channel_work() 
 #[tokio::test]
 async fn role_cache_stays_bounded_with_live_entries() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -13203,9 +13064,7 @@ async fn role_cache_stays_bounded_with_live_entries() {
 #[tokio::test]
 async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -13236,9 +13095,7 @@ async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
 #[tokio::test]
 async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_access_visible() {
     let mut f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -13290,9 +13147,7 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
 #[tokio::test]
 async fn role_discovery_has_one_total_deadline() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     set_access_roles(
         &f,
         10,
@@ -13318,9 +13173,7 @@ async fn role_discovery_has_one_total_deadline() {
 #[tokio::test]
 async fn access_role_limit_rejects_oversized_requests_without_changing_mappings() {
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app.tenant.activate(enrollment).await.unwrap().unwrap();
+    f.enroll_and_activate(10).await;
     let (_, loaded) = f.request("POST", "/api/guilds/10/access-roles", "").await;
     let roles: Vec<_> = (100..133)
         .map(|id| serde_json::json!({"role_id":id.to_string(), "level":"dashboard"}))
@@ -13356,14 +13209,7 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
             .sum::<u64>()
     };
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
     let revision = store.tenant_settings(scope.clone()).await.unwrap().revision;
     store
@@ -13585,14 +13431,7 @@ async fn member_names_read_one_bounded_batch_from_the_loaded_guild() {
 #[tokio::test]
 async fn server_names_serve_the_bot_snapshot_with_string_ids_and_no_discord_call() {
     let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (status, body) = f.request("POST", "/api/guilds/10/server-names", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -13777,14 +13616,7 @@ async fn media_preset_saves_with_deleted_channels_and_validates_remaining_types(
 #[tokio::test]
 async fn analytics_serves_each_range_from_stored_data_and_caches_it_per_membership() {
     let f = Fixture::new(true).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment.clone()).await.unwrap();
     store
         .initialize_member_directory(scope.clone(), 42, 1_000)
@@ -14011,14 +13843,7 @@ async fn analytics_overlapping_sessions_share_only_the_exact_unexpired_load() {
     let sql = Arc::new(db::StartupProbe::default());
     let _probe = db::enter_startup_probe(Some(Arc::clone(&sql)));
     let f = Fixture::new(false).await;
-    f.enroll(10).await;
-    let enrollment = db::guild_enrollment(&f.app.db, 10).await.unwrap().unwrap();
-    f.app
-        .tenant
-        .activate(enrollment.clone())
-        .await
-        .unwrap()
-        .unwrap();
+    let enrollment = f.enroll_and_activate(10).await;
 
     let second = Session::new(None, Arc::new(f.store.clone()), None);
     second.insert(SESSION_USER, 99u64).await.unwrap();
