@@ -4675,10 +4675,10 @@ mod tests {
             }
         }
 
-        // 2. Cleanup partition on real Transaction instances across
+        // 2. Cleanup predicate + real Transaction::drop dispatch across
         //    (is_remote, StreamState, WriteState, has_read_deadline).
-        let conn = Connection::open(":memory:").unwrap();
-        let now = Instant::now();
+        let clock = ManualClock::new();
+        let now = clock.now();
         for is_remote in [false, true] {
             for &(state, ci_after, pc_after) in &all_states {
                 for write_state in [
@@ -4687,7 +4687,12 @@ mod tests {
                     WriteState::Prepared,
                 ] {
                     for has_read_deadline in [false, true] {
+                        let conn = Connection::open(":memory:").unwrap();
+                        conn.execute_batch_bounded("CREATE TABLE t(x INTEGER)", 2_000_000)
+                            .unwrap();
                         let mut tx = conn.transaction_immediate().unwrap();
+                        tx.execute_unchecked("INSERT INTO t(x) VALUES(1)", ())
+                            .unwrap();
                         tx.runtime.operation_timeout = is_remote.then_some(Duration::from_secs(5));
                         tx.stream = Arc::new(TransactionStream(AtomicU8::new(state as u8)));
                         tx.write_state = write_state;
@@ -4702,28 +4707,30 @@ mod tests {
                         assert_eq!(tx.remote_write_needs_prompt_release(), expected_prompt);
                         assert_eq!(tx.stream.provider_closed(), pc_after);
 
-                        // Exactly one cleanup path applies: provider_closed, prompt_release, or plain_rollback.
-                        let provider_closed = tx.stream.provider_closed();
-                        let prompt_release =
-                            !provider_closed && tx.remote_write_needs_prompt_release();
-                        let plain_rollback = !provider_closed && !prompt_release;
-                        assert_eq!(
-                            usize::from(provider_closed)
-                                + usize::from(prompt_release)
-                                + usize::from(plain_rollback),
-                            1
-                        );
-                        if is_remote && allows_write && ci_after && !pc_after {
-                            assert!(prompt_release && !plain_rollback);
-                        }
-                        if pc_after {
-                            assert!(!prompt_release && !plain_rollback);
-                        }
-
-                        // Reset to local before drop so local rollback runs cleanly.
-                        tx.runtime.operation_timeout = None;
-                        tx.stream = Arc::new(TransactionStream::new());
+                        // Drop WITHOUT resetting remote/stream state so Transaction::drop
+                        // executes the real dispatch branch.
                         drop(tx);
+                        if pc_after {
+                            // ProviderClosed always taints the connection without issuing ROLLBACK.
+                            assert!(
+                                conn.is_tainted(),
+                                "ProviderClosed drop must taint connection"
+                            );
+                        } else {
+                            // Non-closed drop runs bounded/prompt/plain ROLLBACK and leaves the
+                            // uncommitted write rolled back with an untainted connection.
+                            assert!(
+                                !conn.is_tainted(),
+                                "clean rollback drop must not taint connection"
+                            );
+                            let rows: i64 = conn
+                                .query_row("SELECT COUNT(*) FROM t", (), |r| Ok(r.get(0)?))
+                                .unwrap();
+                            assert_eq!(
+                                rows, 0,
+                                "dropped transaction must roll back uncommitted row"
+                            );
+                        }
                     }
                 }
             }
@@ -4836,10 +4843,14 @@ mod tests {
     #[test]
     fn smt_read_templates_and_deadlines_cache_and_budget_conservation() {
         // Conformance with tests/models/read-templates-and-deadlines.smt2:
-        // 1. Standalone SqlKindCache preserves cap <= 512, never inserts invalid SQL,
-        //    and every cached slot matches live sql_kind(sql) across FIFO eviction.
+        // 1. Standalone SqlKindCache preserves cap <= 512, evicts oldest entries
+        //    in strict FIFO order, and matches live sql_kind(sql) for every
+        //    retained slot; production cached_sql_kind rejects invalid SQL
+        //    without caching it.
         let mut cache = SqlKindCache::new();
-        let total = SQL_KIND_CACHE_CAPACITY + 64;
+        let overflow = 64_usize;
+        let total = SQL_KIND_CACHE_CAPACITY + overflow;
+        let mut inserted = Vec::with_capacity(total);
         for i in 0..total {
             let sql = match i % 4 {
                 0 => format!("SELECT {i}"),
@@ -4849,17 +4860,35 @@ mod tests {
             };
             let parsed = sql_kind(&sql).expect("valid SQL must parse");
             cache.insert(&sql, parsed);
+            inserted.push((sql.clone(), parsed));
             assert!(cache.entries.len() <= SQL_KIND_CACHE_CAPACITY);
             assert_eq!(cache.entries.len(), cache.order.len());
             assert_eq!(cache.get(&sql), Some(parsed));
-
-            let bad_sql = format!("SELECT {i}; DELETE FROM t");
-            assert!(sql_kind(&bad_sql).is_err());
-            assert_eq!(cache.get(&bad_sql), None);
         }
         assert_eq!(cache.entries.len(), SQL_KIND_CACHE_CAPACITY);
-        for (k, &v) in &cache.entries {
-            assert_eq!(sql_kind(k).expect("cached SQL must stay valid"), v);
+        for (evicted_sql, _) in &inserted[..overflow] {
+            assert_eq!(
+                cache.get(evicted_sql),
+                None,
+                "FIFO eviction must remove oldest entry {evicted_sql}"
+            );
+        }
+        for (retained_sql, expected_kind) in &inserted[overflow..] {
+            assert_eq!(cache.get(retained_sql), Some(*expected_kind));
+            assert_eq!(
+                sql_kind(retained_sql).expect("cached SQL must stay valid"),
+                *expected_kind
+            );
+        }
+
+        // Production cache path must reject invalid/multi-statement SQL without inserting it.
+        for bad_sql in [
+            "SELECT 1; DELETE FROM smt_bad_cache_probe",
+            "SELECT FROM WHERE smt_syntax_error",
+            "   ",
+        ] {
+            assert!(cached_sql_kind(bad_sql).is_err());
+            assert_eq!(SQL_KIND_CACHE.read().get(bad_sql), None);
         }
 
         // 2. Splitting a fixed write deadline across read -> promotion -> write
@@ -4888,13 +4917,19 @@ mod tests {
         assert_eq!(tx.write_deadline, Some(deadline));
 
         // After another 4s (total spent + elapsed == 10s == budget), the kept
-        // original deadline is exhausted (no budget reset at promotion).
+        // original deadline is exhausted and end_capture_read() rejects promotion.
         clock.advance(Duration::from_secs(4));
         assert!(
             runtime
                 .remaining_until("post-promotion write", tx.write_deadline.unwrap())
                 .is_err()
         );
+        let err = tx.end_capture_read().unwrap_err();
+        assert!(
+            is_database_operation_timeout(&err),
+            "expired promotion must fail with timeout: {err:#}"
+        );
+        tx.runtime.operation_timeout = None;
         drop(tx);
     }
 }

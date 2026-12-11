@@ -4856,6 +4856,24 @@ mod smt_conformance {
                                             sql_selected,
                                             "Ready eligible row must be selected by SQL"
                                         );
+                                        let needs_gap_check = gap_at
+                                            .is_some_and(|gap| checked_at.is_none_or(|c| c < gap));
+                                        if needs_gap_check {
+                                            assert!(
+                                                matches!(
+                                                    step,
+                                                    CleanupStep::CheckMember(
+                                                        "cleanup_during_coverage_gap"
+                                                    )
+                                                ),
+                                                "Ready row with uncovered gap must dispatch CheckMember"
+                                            );
+                                        } else {
+                                            assert!(
+                                                matches!(step, CleanupStep::CheckBan),
+                                                "Ready row with no uncovered gap must dispatch CheckBan"
+                                            );
+                                        }
                                     }
                                 }
                             }

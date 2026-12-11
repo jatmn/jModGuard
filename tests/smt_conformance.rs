@@ -139,6 +139,50 @@ async fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix()
     ];
     let expected_ids: HashSet<String> = cases.iter().map(|c| c.0.to_owned()).collect();
     let case_count = cases.len();
+    #[derive(Clone)]
+    struct OracleRow {
+        id: String,
+        subject_id: i64,
+        actor_id: Option<i64>,
+        occurred_at_ms: i64,
+        action: &'static str,
+        outcome: &'static str,
+    }
+    let oracle_rows: Vec<OracleRow> = cases
+        .iter()
+        .map(
+            |(id, subject_id, actor_id, occurred_at_ms, action, outcome)| {
+                let stored_subject = if *subject_id == redacted_subject_id {
+                    0
+                } else {
+                    *subject_id
+                };
+                let action_str = match action {
+                    CaseAction::Ban => "ban",
+                    CaseAction::Delete => "delete",
+                    CaseAction::Kick => "kick",
+                    CaseAction::Warning => "warning",
+                    CaseAction::Timeout => "timeout",
+                    CaseAction::Unban => "unban",
+                    CaseAction::TimeoutRemoval => "timeout_removal",
+                };
+                let outcome_str = match outcome {
+                    CaseOutcome::Attempted => "attempted",
+                    CaseOutcome::Succeeded => "succeeded",
+                    CaseOutcome::Failed => "failed",
+                    CaseOutcome::Uncertain => "uncertain",
+                };
+                OracleRow {
+                    id: (*id).to_owned(),
+                    subject_id: stored_subject,
+                    actor_id: *actor_id,
+                    occurred_at_ms: *occurred_at_ms,
+                    action: action_str,
+                    outcome: outcome_str,
+                }
+            },
+        )
+        .collect();
     let limits = CaseLimits::default();
     for (idx, (id, subject_id, actor_id, occurred_at_ms, action, outcome)) in
         cases.into_iter().enumerate()
@@ -285,6 +329,36 @@ async fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix()
             let unique_full: HashSet<String> = full_ids.iter().cloned().collect();
             assert_eq!(unique_full, expected_ids);
 
+            // Independently compute expected order for (sort, descending) using
+            // the SMT total-order rule `(sort_key, case_id)` (tie-breaker shares direction).
+            let mut expected_sorted = oracle_rows.clone();
+            expected_sorted.sort_by(|a, b| {
+                let ord = match sort {
+                    CaseSort::Date => a
+                        .occurred_at_ms
+                        .cmp(&b.occurred_at_ms)
+                        .then_with(|| a.id.cmp(&b.id)),
+                    CaseSort::Case => a.id.cmp(&b.id),
+                    CaseSort::Action => a.action.cmp(b.action).then_with(|| a.id.cmp(&b.id)),
+                    CaseSort::Subject => a
+                        .subject_id
+                        .cmp(&b.subject_id)
+                        .then_with(|| a.id.cmp(&b.id)),
+                    CaseSort::Actor => a
+                        .actor_id
+                        .unwrap_or(0)
+                        .cmp(&b.actor_id.unwrap_or(0))
+                        .then_with(|| a.id.cmp(&b.id)),
+                    CaseSort::Outcome => a.outcome.cmp(b.outcome).then_with(|| a.id.cmp(&b.id)),
+                };
+                if descending { ord.reverse() } else { ord }
+            });
+            let expected_order: Vec<String> = expected_sorted.into_iter().map(|r| r.id).collect();
+            assert_eq!(
+                full_ids, expected_order,
+                "list_cases full snapshot order mismatch for sort={sort:?} desc={descending}"
+            );
+
             for page_size in [1_u32, 2, 3, case_count as u32, case_count as u32 + 1] {
                 let mut cursor = None;
                 let mut collected = Vec::new();
@@ -339,14 +413,19 @@ async fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix()
 
     // SMT proof #6: ban_reason prefix (0 or 27 chars) distributes over 512-scalar truncation.
     let tag = BanAttemptTag::new();
-    let tag_prefix_len = ban_reason::discord_reason("", Some(&tag)).chars().count();
-    assert_eq!(tag_prefix_len, 27);
-    for (prefix_len, maybe_tag) in [(0_usize, None), (27_usize, Some(&tag))] {
+    let tag_prefix = ban_reason::discord_reason("", Some(&tag));
+    assert_eq!(tag_prefix.chars().count(), 27);
+    assert!(tag_prefix.starts_with("[jmg:"));
+    for (prefix_str, maybe_tag) in [("", None), (tag_prefix.as_str(), Some(&tag))] {
+        let prefix_len = prefix_str.chars().count();
         for human_len in [0_usize, 1, 10, 484, 485, 486, 511, 512, 513, 600] {
             let human: String = (0..human_len)
                 .map(|i| if i % 3 == 0 { 'é' } else { 'a' })
                 .collect();
             let formatted = ban_reason::discord_reason(&human, maybe_tag);
+            let (expected_suffix, _) = jmodguard::scalars::clip(&human, 512 - prefix_len);
+            let expected = format!("{prefix_str}{expected_suffix}");
+            assert_eq!(formatted, expected);
             let actual_chars = formatted.chars().count();
             let expected_total = (prefix_len + human_len).min(512);
             let expected_distributed = prefix_len + human_len.min(512 - prefix_len);

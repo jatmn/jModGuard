@@ -388,7 +388,7 @@ mod smt_conformance {
     use std::path::PathBuf;
 
     struct TempCoreDb {
-        db: Db,
+        db: Option<Db>,
         path: PathBuf,
     }
 
@@ -399,14 +399,19 @@ mod smt_conformance {
                 rand::random::<u128>()
             ));
             Self {
-                db: Db::open(&path, 2).unwrap(),
+                db: Some(Db::open(&path, 2).unwrap()),
                 path,
             }
+        }
+
+        fn db(&self) -> &Db {
+            self.db.as_ref().expect("temp db open")
         }
     }
 
     impl Drop for TempCoreDb {
         fn drop(&mut self) {
+            drop(self.db.take());
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
             }
@@ -424,149 +429,214 @@ mod smt_conformance {
         let guild_id = 700_i64;
         let store_a = StoreId::new();
         let store_b = StoreId::new();
-        register_store(&f.db, store_a.clone(), StorePolicy::Shared)
+        register_store(f.db(), store_a.clone(), StorePolicy::Shared)
             .await
             .unwrap();
-        register_store(&f.db, store_b.clone(), StorePolicy::Dedicated { guild_id })
+        register_store(f.db(), store_b.clone(), StorePolicy::Dedicated { guild_id })
             .await
             .unwrap();
 
-        let enr_old = enroll_guild(&f.db, guild_id, 100)
+        let enr_old = enroll_guild(f.db(), guild_id, 100)
             .await
             .unwrap()
             .expect("initial enrollment");
-        let place_old = assign_initial_placement(&f.db, guild_id, store_a.clone())
+        let place_old = assign_initial_placement(f.db(), guild_id, store_a.clone())
             .await
             .unwrap();
-        patch_settings(&f.db, guild_id, Some(Some("?".into())), None, None)
+        patch_settings(f.db(), guild_id, Some(Some("?".into())), None, None)
             .await
             .unwrap();
 
         // Depart old membership and queue an erasure job for it.
-        retire_guild_enrollment(&f.db, guild_id, enr_old.joined_at_ns)
+        retire_guild_enrollment(f.db(), guild_id, enr_old.joined_at_ns)
             .await
             .unwrap();
-        queue_guild_erasure(&f.db, enr_old.clone(), place_old.clone())
+        queue_guild_erasure(f.db(), enr_old.clone(), place_old.clone())
             .await
             .unwrap();
-        let job = next_guild_erasure(&f.db)
+        let job = next_guild_erasure(f.db())
             .await
             .unwrap()
             .expect("queued erasure job");
 
-        // 1. Mismatched job 5-tuple (wrong placement revision) must fail closed
-        //    with GuildWriteFenced and preserve directory data.
-        let mut wrong_tuple = job.clone();
-        wrong_tuple.enrollment.joined_at_ns += 1;
-        let err = advance_erasure_core_step(&f.db, &wrong_tuple, ErasureCoreStep::Directory)
-            .await
-            .unwrap_err();
-        assert!(
-            err.is::<GuildWriteFenced>(),
-            "expected GuildWriteFenced: {err:#}"
-        );
-        assert_eq!(get_settings(&f.db, guild_id).await.unwrap().prefix, "?");
+        // 1. Mutating any individual field of the erasure job 5-tuple
+        //    (guild_id, enrollment_id, joined_at_ns, store_id, placement_revision)
+        //    must fail closed with GuildWriteFenced and preserve directory data.
+        let mut wrong_guild = job.clone();
+        wrong_guild.guild_id += 1;
+        let mut wrong_enr_id = job.clone();
+        wrong_enr_id.enrollment.id = "ffffffffffffffffffffffffffffffff".into();
+        let mut wrong_joined = job.clone();
+        wrong_joined.enrollment.joined_at_ns += 1;
+        let mut wrong_store = job.clone();
+        wrong_store.placement =
+            GuildPlacement::from_parts(guild_id, store_b.clone(), place_old.revision().to_owned())
+                .unwrap();
+        let mut wrong_rev = job.clone();
+        wrong_rev.placement = GuildPlacement::from_parts(
+            guild_id,
+            store_a.clone(),
+            format!("{:032x}", 0xbad0_cafe_u128),
+        )
+        .unwrap();
+        for (label, bad_job) in [
+            ("guild_id", wrong_guild),
+            ("enrollment_id", wrong_enr_id),
+            ("joined_at_ns", wrong_joined),
+            ("store_id", wrong_store),
+            ("placement_revision", wrong_rev),
+        ] {
+            let err = advance_erasure_core_step(f.db(), &bad_job, ErasureCoreStep::Directory)
+                .await
+                .unwrap_err();
+            assert!(
+                err.is::<GuildWriteFenced>(),
+                "mismatched {label} must fail with GuildWriteFenced: {err:#}"
+            );
+            assert_eq!(get_settings(f.db(), guild_id).await.unwrap().prefix, "?");
+        }
 
         // 2. Guild write fence must reject directory wipe with GuildWriteFenced
         //    and preserve directory data.
         let fence_gen = format!("{:032x}", 0x1111_2222_u128);
         let fence_rev = format!("{:032x}", 0x3333_4444_u128);
-        f.db.with_conn({
-            let store_b = store_b.clone();
-            move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_bounded(
-                    "INSERT INTO guild_write_fences(
-                        guild_id, generation, phase, destination_store_id, destination_revision, created_at
-                     ) VALUES(?1, ?2, 'freeze', ?3, ?4, 1)",
-                    params![guild_id, fence_gen.as_str(), store_b.as_str(), fence_rev.as_str()],
-                    4096,
-                )?;
-                tx.commit()
-            }
-        })
-        .await
-        .unwrap();
-        let err = advance_erasure_core_step(&f.db, &job, ErasureCoreStep::Directory)
+        f.db()
+            .with_conn({
+                let store_b = store_b.clone();
+                move |conn| {
+                    let mut tx = conn.transaction_primary_write()?;
+                    tx.ensure_mutation_receipt()?;
+                    tx.execute_bounded(
+                        "INSERT INTO guild_write_fences(
+                            guild_id, generation, phase, destination_store_id, destination_revision, created_at
+                         ) VALUES(?1, ?2, 'freeze', ?3, ?4, 1)",
+                        params![guild_id, fence_gen.as_str(), store_b.as_str(), fence_rev.as_str()],
+                        4096,
+                    )?;
+                    tx.commit()
+                }
+            })
+            .await
+            .unwrap();
+        let err = advance_erasure_core_step(f.db(), &job, ErasureCoreStep::Directory)
             .await
             .unwrap_err();
         assert!(
             err.is::<GuildWriteFenced>(),
             "expected GuildWriteFenced: {err:#}"
         );
-        assert_eq!(get_settings(&f.db, guild_id).await.unwrap().prefix, "?");
+        assert_eq!(get_settings(f.db(), guild_id).await.unwrap().prefix, "?");
 
         // Clear fence so we can test active replacement enrollment and superseded placement.
-        f.db.with_conn(move |conn| {
-            let mut tx = conn.transaction_primary_write()?;
-            tx.ensure_mutation_receipt()?;
-            tx.execute_bounded(
-                "DELETE FROM guild_write_fences WHERE guild_id=?1",
-                params![guild_id],
-                4096,
-            )?;
-            tx.commit()
-        })
-        .await
-        .unwrap();
+        f.db()
+            .with_conn(move |conn| {
+                let mut tx = conn.transaction_primary_write()?;
+                tx.ensure_mutation_receipt()?;
+                tx.execute_bounded(
+                    "DELETE FROM guild_write_fences WHERE guild_id=?1",
+                    params![guild_id],
+                    4096,
+                )?;
+                tx.commit()
+            })
+            .await
+            .unwrap();
 
         // 3. Rejoined active replacement enrollment: Directory step returns Superseded
         //    and MUST NOT wipe the rejoined guild's directory settings.
-        let _enr_new = enroll_guild(&f.db, guild_id, 200).await.unwrap();
-        let progress = advance_erasure_core_step(&f.db, &job, ErasureCoreStep::Directory)
+        let _enr_new = enroll_guild(f.db(), guild_id, 200).await.unwrap();
+        let progress = advance_erasure_core_step(f.db(), &job, ErasureCoreStep::Directory)
             .await
             .unwrap();
         assert_eq!(progress, ErasureCoreProgress::Superseded);
-        assert_eq!(get_settings(&f.db, guild_id).await.unwrap().prefix, "?");
+        assert_eq!(get_settings(f.db(), guild_id).await.unwrap().prefix, "?");
 
-        // 4. Stale placement fencing (SMT proof #5): re-queue stale job targeting
-        //    place_old while live placement has moved to store_b (new store_id & revision).
-        //    Placement step MUST raise GuildWriteFenced and leave store_b placement intact.
-        queue_guild_erasure(&f.db, enr_old.clone(), place_old.clone())
+        // 4. Stale placement fencing (SMT proof #5): test revision-only mismatch
+        //    AND store_id-only mismatch individually. Each MUST raise GuildWriteFenced
+        //    and leave the live replacement placement intact.
+        queue_guild_erasure(f.db(), enr_old.clone(), place_old.clone())
             .await
             .unwrap();
-        let stale_job = next_guild_erasure(&f.db)
+        let stale_job = next_guild_erasure(f.db())
             .await
             .unwrap()
             .expect("re-queued stale erasure job");
+
+        // 4a. Same store_id, superseded revision only.
         let new_rev = format!("{:032x}", 0xdead_beef_u128);
-        f.db.with_conn({
-            let store_b = store_b.clone();
-            let new_rev = new_rev.clone();
-            move |conn| {
-                let mut tx = conn.transaction_primary_write()?;
-                tx.ensure_mutation_receipt()?;
-                tx.execute_bounded(
-                    "UPDATE guild_store_placements
-                     SET store_id=?2, revision=?3
-                     WHERE guild_id=?1",
-                    params![guild_id, store_b.as_str(), new_rev.as_str()],
-                    4096,
-                )?;
-                tx.commit()
-            }
-        })
-        .await
-        .unwrap();
-        let live_before = guild_placement(&f.db, guild_id)
+        f.db()
+            .with_conn({
+                let store_a = store_a.clone();
+                let new_rev = new_rev.clone();
+                move |conn| {
+                    let mut tx = conn.transaction_primary_write()?;
+                    tx.ensure_mutation_receipt()?;
+                    tx.execute_bounded(
+                        "UPDATE guild_store_placements
+                         SET store_id=?2, revision=?3
+                         WHERE guild_id=?1",
+                        params![guild_id, store_a.as_str(), new_rev.as_str()],
+                        4096,
+                    )?;
+                    tx.commit()
+                }
+            })
+            .await
+            .unwrap();
+        let live_rev_only = guild_placement(f.db(), guild_id)
             .await
             .unwrap()
-            .expect("live replacement placement");
-        assert_eq!(live_before.store_id(), &store_b);
-        assert_eq!(live_before.revision(), new_rev.as_str());
-
-        let err = advance_erasure_core_step(&f.db, &stale_job, ErasureCoreStep::Placement)
+            .expect("live placement after revision bump");
+        assert_eq!(live_rev_only.store_id(), &store_a);
+        assert_eq!(live_rev_only.revision(), new_rev.as_str());
+        let err = advance_erasure_core_step(f.db(), &stale_job, ErasureCoreStep::Placement)
             .await
             .unwrap_err();
         assert!(
             err.is::<GuildWriteFenced>(),
-            "expected GuildWriteFenced: {err:#}"
+            "revision-only mismatch must raise GuildWriteFenced: {err:#}"
         );
-        let live_after = guild_placement(&f.db, guild_id)
+        assert_eq!(
+            guild_placement(f.db(), guild_id).await.unwrap(),
+            Some(live_rev_only)
+        );
+
+        // 4b. Superseded store_id only, same revision as stale_job.
+        f.db()
+            .with_conn({
+                let store_b = store_b.clone();
+                let orig_rev = place_old.revision().to_owned();
+                move |conn| {
+                    let mut tx = conn.transaction_primary_write()?;
+                    tx.ensure_mutation_receipt()?;
+                    tx.execute_bounded(
+                        "UPDATE guild_store_placements
+                         SET store_id=?2, revision=?3
+                         WHERE guild_id=?1",
+                        params![guild_id, store_b.as_str(), orig_rev.as_str()],
+                        4096,
+                    )?;
+                    tx.commit()
+                }
+            })
+            .await
+            .unwrap();
+        let live_store_only = guild_placement(f.db(), guild_id)
             .await
             .unwrap()
-            .expect("replacement placement must remain intact");
-        assert_eq!(live_after, live_before);
+            .expect("live placement after store move");
+        assert_eq!(live_store_only.store_id(), &store_b);
+        assert_eq!(live_store_only.revision(), place_old.revision());
+        let err = advance_erasure_core_step(f.db(), &stale_job, ErasureCoreStep::Placement)
+            .await
+            .unwrap_err();
+        assert!(
+            err.is::<GuildWriteFenced>(),
+            "store-only mismatch must raise GuildWriteFenced: {err:#}"
+        );
+        assert_eq!(
+            guild_placement(f.db(), guild_id).await.unwrap(),
+            Some(live_store_only)
+        );
     }
 }
