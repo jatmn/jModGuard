@@ -63,6 +63,7 @@
     "../../frontend/cases-ui.js",
     "../../frontend/members-ui.js",
     "../../frontend/dashboard-ui.js",
+    "../../frontend/settings-ui.js",
     "../webui/mantine.js"
   ]
 }
