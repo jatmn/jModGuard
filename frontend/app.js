@@ -50,7 +50,6 @@ import {
   USAGE_HELP,
   thresholdMB,
   usageAge,
-  usageAgeMs,
   usageFacts,
   usageLimits,
   usageMB,
@@ -229,16 +228,51 @@ import {
 } from "./list-controls.js";
 import { ACTION_ICONS, DASHBOARD_ICONS, Icon, NAV_ICONS } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
-import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, createContext, useContext, useId } from "react";
+import {
+  AuditRawDetails,
+  BanReasonText,
+  BusyContext,
+  CasePersonCell,
+  CaseTime,
+  DataTable,
+  DraftCard,
+  DraftGroup,
+  Field,
+  FieldCheckbox,
+  FieldId,
+  FieldSwitch,
+  GoodToKnow,
+  Label,
+  LastUpdated,
+  LetterAvatar,
+  ModalDialogShell,
+  PagedTable,
+  SentinelCard,
+  ServerEnrollmentMarker,
+  ServerIcon,
+  afterAllowed,
+  directoryTime,
+  emptyPanel,
+  eventHeading,
+  eventLabel,
+  field,
+  helpTooltip,
+  pageHeader,
+  resourceFacts,
+  resourceMetric,
+  resourceValue,
+  serverIconUrl,
+  usageMetric,
+} from "./ui-primitives.js";
+import React, { useState, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useContext } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { ActionIcon, Badge, Box, Button, Checkbox, FocusTrap, Modal, NativeSelect, Paper, Switch, Table, TextInput, Textarea, Tooltip, UnstyledButton, notifications } from "../tools/webui/mantine.js";
+import { ActionIcon, Badge, Box, Button, FocusTrap, Modal, NativeSelect, Paper, Table, TextInput, Textarea, UnstyledButton, notifications } from "../tools/webui/mantine.js";
 
 const h = React.createElement;
 // Activity and edits are independent: an in-flight save may retain other drafts.
 /** @typedef {"idle" | "busy"} EditorActivity */
 /** @typedef {"clean" | "dirty"} EditorEdits */
-const BusyContext = createContext(false);
 const ui = createState({
   view: "startup-view",
   startupStatus: "Waiting for the API to finish starting…",
@@ -288,17 +322,6 @@ function confirmLeave() {
     if (accepted) leaveDiscardSeq += 1;
     return accepted;
   });
-}
-function afterAllowed(result, next) {
-  if (result && typeof result.then === "function") {
-    return result.then((ok) => {
-      if (ok) next();
-      return ok;
-    });
-  }
-  if (!result) return false;
-  next();
-  return true;
 }
 function runAfterLeave(action) {
   if (ui.getSnapshot().activity === "busy") return false;
@@ -394,21 +417,6 @@ function ConfirmDialog() {
 const root = createRoot(document.getElementById("app"));
 
 // The shared busy policy belongs to the application; React owns the controls.
-const DraftGroup = createContext(null);
-const FieldId = createContext(undefined);
-function Field({ children, ...props }) {
-  const id = useId();
-  return h(FieldId.Provider, { value: id }, h(Box, props, children));
-}
-function Label(props) {
-  return h("label", { htmlFor: useContext(FieldId), ...props });
-}
-function SentinelCard({ className = "", withBorder = true, ...props }) {
-  return h(Paper, { withBorder, ...props, className: className ? `sf-card ${className}` : "sf-card" });
-}
-function DraftCard({ group, children, ...props }) {
-  return h(DraftGroup.Provider, { value: group }, h(SentinelCard, props, children));
-}
 function ActionButton({ onClick, savedFields, disabled, component = Button, ...props }) {
   const working = useContext(BusyContext);
   const group = useContext(DraftGroup);
@@ -471,14 +479,6 @@ function FieldTextarea(props) {
 function FieldSelect(props) {
   return h(NativeSelect, { id: useContext(FieldId), ...useDraftControl(props) });
 }
-function FieldSwitch(props) {
-  const working = useContext(BusyContext);
-  return h(Switch, noAutofill({ ...props, disabled: working || props.disabled }));
-}
-function FieldCheckbox(props) {
-  const working = useContext(BusyContext);
-  return h(Checkbox, noAutofill({ ...props, disabled: working || props.disabled }));
-}
 function OwnerTools() {
   const profile = useRef(null);
   if (isPreview())
@@ -535,39 +535,6 @@ function OwnerTools() {
     ),
   );
 }
-function directoryTime(joinedAtNs) {
-  if (joinedAtNs === null || joinedAtNs === undefined || joinedAtNs === "") return "Unknown";
-  const date = new Date(Number(joinedAtNs) / 1e6);
-  return Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString(undefined, { timeZoneName: "short" });
-}
-
-function serverIconUrl(server) {
-  return server.icon_hash
-    ? `https://cdn.discordapp.com/icons/${server.guild_id}/${server.icon_hash}.png`
-    : null;
-}
-
-// A server's Discord CDN icon (the icon hash /api/me already returns), or a
-// letter avatar when it has none or the image fails to load.
-function ServerIcon({ guild, size = 20 }) {
-  const url = serverIconUrl({ guild_id: guild.id, icon_hash: guild.icon });
-  const [failed, setFailed] = useState(null);
-  if (url && failed !== url)
-    return h("img", { className: "server-icon", src: url, alt: "", width: size, height: size, onError: () => setFailed(url) });
-  const initial = Array.from(String(guild.name || "").trim())[0] || "?";
-  return h("span", { className: "server-icon server-icon-letter", "aria-hidden": "true" }, initial.toUpperCase());
-}
-
-function ServerEnrollmentMarker({ status, id }) {
-  if (status !== "set_up" && status !== "pending") return null;
-  const ready = status === "set_up";
-  const label = ready ? "Set up" : "Enrollment pending";
-  return h("span", { id, title: label, className: "server-enrollment-marker" },
-    h(Icon, { name: ready ? "check-circle" : "clock", intent: ready ? "success" : "warning" }),
-    h("span", { className: "sr-only" }, label),
-  );
-}
-
 function revealActivePickerOption(list) {
   const activeId = list.getAttribute("aria-activedescendant");
   const option = activeId && list.ownerDocument.getElementById(activeId);
@@ -1785,16 +1752,6 @@ function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
 // Pure threshold/fact math lives in ./usage-model.js.
 // ---------------------------------------------------------------------------
 
-function usageMetric(label, body, caption) {
-  return h(
-    "div",
-    { className: "du-metric" },
-    h("span", { className: "du-metric-label" }, label),
-    body,
-    h("span", { className: "du-metric-caption" }, caption),
-  );
-}
-
 function UsageCard({ database: initial, stale, revision }) {
   const [detail, setDetail] = useState(null);
   const [detailRead, setDetailRead] = useState({ kind: "idle" });
@@ -2283,29 +2240,6 @@ function PlatformAnalytics() {
 // stale. Nothing is drawn as 0 unless it was measured as 0.
 // ---------------------------------------------------------------------------
 
-function resourceValue(text) {
-  return text == null ? h("span", { className: "br-unavailable" }, UNAVAILABLE) : text;
-}
-
-function resourceMetric(label, value, caption, chart) {
-  return h(
-    "div",
-    { className: "du-metric br-metric" },
-    h("span", { className: "du-metric-label" }, label),
-    h("strong", { className: "br-value" }, resourceValue(value)),
-    caption ? h("span", { className: "du-metric-caption" }, caption) : null,
-    chart || null,
-  );
-}
-
-function resourceFacts(rows) {
-  const known = rows.filter(([, value]) => value != null && value !== "");
-  const unknown = rows.filter(([, value]) => value == null || value === "").map(([label]) => label);
-  return [
-    h("dl", { key: "facts", className: "du-facts" }, ...known.map(([label, value]) => h("div", { key: label }, h("dt", null, label), h("dd", null, value)))),
-    unknown.length ? h("p", { key: "unknown", className: "du-unknown" }, `Unavailable: ${unknown.join(", ")}.`) : null,
-  ];
-}
 
 function MemoryBillingPanel({ snapshot, nowMs }) {
   const billing = snapshot.memory_billing;
@@ -3449,52 +3383,6 @@ function modalSizeFor(editor) {
   if (editor?.type === CaseView) return "60rem";
   if (editor?.type === BanDialog) return "34rem";
   return "56rem";
-}
-function ModalDialogShell({
-  className = "",
-  headerClassName = "",
-  eyebrow = null,
-  title,
-  titleProps = null,
-  titleExtra = null,
-  headerActions = null,
-  headerSub = null,
-  closeLabel = "Close",
-  bodyClassName = "",
-  footer = null,
-  footerClassName = "",
-  children,
-  ...rest
-}) {
-  const working = useContext(BusyContext);
-  return h(
-    "div",
-    { className: `sf-modal-shell ${className}`.trim(), ...rest },
-    h(
-      Modal.Header,
-      { className: headerClassName || undefined },
-      h(
-        "div",
-        { className: "sf-modal-header-main" },
-        h(
-          "div",
-          { className: "sf-modal-title-group" },
-          eyebrow ? h("span", { className: "eyebrow" }, eyebrow) : null,
-          h(
-            "div",
-            { className: "sf-modal-title-row" },
-            h(Modal.Title, titleProps, title),
-            titleExtra,
-          ),
-        ),
-        headerActions ? h("div", { className: "sf-modal-header-actions" }, headerActions) : null,
-        h(Modal.CloseButton, { "aria-label": closeLabel, title: closeLabel, disabled: working }),
-      ),
-      headerSub,
-    ),
-    h("div", { className: `sf-modal-body ${bodyClassName}`.trim() }, children),
-    footer ? h("footer", { className: `sf-modal-footer ${footerClassName}`.trim() }, footer) : null,
-  );
 }
 function ModalToastStatus() {
   const { message, seq } = useStore(ui, snapshot => snapshot.modalToast);
@@ -4852,76 +4740,6 @@ async function reloadAfter(work, onSuccess, capturedGuild) {
   if (!(canPatch && applyConfigPatch(res)) && !(await loadConfig())) return;
   if (onSuccess) onSuccess(res);
   renderTab();
-}
-
-function emptyPanel(title, body, action, attrs) {
-  const { className, ...rest } = attrs || {};
-  return h(
-    SentinelCard,
-    { className: className ? `sf-empty-panel ${className}` : "sf-empty-panel", ...rest },
-    h("div", { className: "sf-empty-panel-copy" }, h("h2", {}, title), h("p", {}, body), action || null),
-  );
-}
-
-function field(label, ...children) {
-  return h(Field, { className: "fieldset field" }, h(Label, { className: "fieldset-legend" }, label), ...children);
-}
-
-function eventLabel(event) {
-  return String(event).replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
-}
-
-function eventHeading(event) {
-  return h(
-    "div",
-    { className: "event-heading" },
-    h("h3", { className: "sf-card-title" }, eventLabel(event)),
-    h("code", { className: "muted" }, event),
-  );
-}
-
-// One header line per page (#590): the title, an optional muted detail and actions.
-function pageHeader(title, detail, ...actions) {
-  return h(
-    "header",
-    { className: "page-header" },
-    h("h2", {}, title),
-    detail ? h("span", { className: "page-header-detail muted" }, detail) : null,
-    actions.length ? h("div", { className: "page-header-actions" }, ...actions) : null,
-  );
-}
-
-// Explanatory text behind a keyboard-focusable info button using Mantine Tooltip.
-// Hover, keyboard focus, pointer-over-content and Escape dismiss are handled by
-// Tooltip's shared WCAG 1.4.13 defaults in frontend/appearance.js.
-function helpTooltip(label, content) {
-  // An array is one short idea per line (#620).
-  const body = Array.isArray(content)
-    ? h(React.Fragment, null, ...content.map((line, index) => h("span", { key: index, className: "tooltip-line" }, line)))
-    : content;
-  return h(
-    Tooltip,
-    { label: body },
-    h(
-      UnstyledButton,
-      {
-        type: "button",
-        className: "tooltip-trigger",
-        "aria-label": label,
-      },
-      h("span", { "aria-hidden": "true" }, "ⓘ"),
-    ),
-  );
-}
-
-// Short notes a moderator may want, collapsed by default (#620): one idea per line.
-function GoodToKnow({ items, summary = "Good to know" }) {
-  return h(
-    "details",
-    { className: "good-to-know" },
-    h("summary", null, summary),
-    h("ul", null, ...items.filter(Boolean).map((item, index) => h("li", { key: index }, item))),
-  );
 }
 
 // Getting started is complete when the loaded configuration already has at least
@@ -9803,34 +9621,6 @@ function CaseBadge({ kind, value }) {
   );
 }
 
-// Relative time, with the exact time on hover.
-function CaseTime({ ms }) {
-  const date = memberInstant(ms);
-  if (!date) return h("span", { className: "muted" }, "Time unknown");
-  return h("time", { dateTime: date.toISOString(), title: memberTime(ms) }, usageAgeMs(Number(ms), Date.now()));
-}
-
-function LetterAvatar({ name, large = false }) {
-  return h(
-    "span",
-    { className: `case-avatar${large ? " case-avatar-lg" : ""}`, "aria-hidden": "true" },
-    (Array.from(String(name || "?").trim())[0] || "?").toUpperCase(),
-  );
-}
-
-function CasePersonCell({ id, names, empty }) {
-  if (!id) return h("span", { className: "muted" }, empty);
-  const person = casePerson(id, names);
-  if (!person.name) return h("span", { className: "mono", title: id }, id);
-  return h(
-    "span",
-    { className: "case-person", title: id },
-    h(LetterAvatar, { name: person.name }),
-    h("span", { className: "case-person-name" }, person.name),
-    person.handle ? h("small", { className: "muted" }, `@${person.handle}`) : null,
-  );
-}
-
 let pendingMember = null;
 
 // Leave the case dialog for another view, asking first about an unsent note.
@@ -11591,104 +11381,6 @@ function useApiRead(path, { retainData = false, listSize, collection } = {}) {
   };
 }
 
-// When a cached display read was last confirmed by the API.
-function LastUpdated({ result }) {
-  const text = result.revalidating
-    ? "Refreshing…"
-    : result.updatedAt
-      ? `Last updated ${new Date(result.updatedAt).toLocaleTimeString()}`
-      : null;
-  return h(React.Fragment, null,
-    text ? h("span", { className: "muted last-updated", role: "status" }, text) : null,
-    result.refreshError ? h("span", { className: "err", role: "alert" },
-      `Refresh failed: ${result.refreshError.message}. Showing the last successful response (stale).`,
-    ) : null,
-  );
-}
-function DataTable({
-  headings,
-  children,
-  className,
-  rowCount,
-  striped = "even",
-  highlightOnHover = false,
-  stickyHeader = false,
-  ...tableProps
-}) {
-  return h(
-    Paper,
-    {
-      className: "table-scroll",
-      tabIndex: 0,
-      role: "region",
-      "aria-label": "Scrollable data table",
-    },
-    h(
-      Table,
-      { striped, highlightOnHover, stickyHeader, className, "aria-rowcount": rowCount, ...tableProps },
-      h(
-        Table.Thead,
-        null,
-        h(
-          Table.Tr,
-          { "aria-rowindex": rowCount ? 1 : undefined },
-          ...headings.map((heading) => (typeof heading === "string" ? h(Table.Th, { key: heading, scope: "col" }, heading) : heading)),
-        ),
-      ),
-      h(Table.Tbody, null, ...React.Children.toArray(children)),
-    ),
-  );
-}
-
-const TABLE_WINDOW_SIZE = 100;
-
-function PagedTable({ rows, renderRow, fallback, canMove, ...table }) {
-  if (rows?.length >= 500) return h(TableWindow, { rows, renderRow, canMove, table });
-  return h(DataTable, table, rows?.map(renderRow) ?? fallback);
-}
-
-function TableWindow({ rows, renderRow, canMove = () => true, table }) {
-  const [requestedOffset, setOffset] = useState(0);
-  const lastOffset = Math.floor((rows.length - 1) / TABLE_WINDOW_SIZE) * TABLE_WINDOW_SIZE;
-  const offset = Math.min(requestedOffset, lastOffset);
-  const end = Math.min(offset + TABLE_WINDOW_SIZE, rows.length);
-  // Keep the navigation buttons focusable at the ends of the table.
-  const move = (label, available, next) => h(Button, {
-    type: "button", size: "sm", variant: "default", "aria-disabled": !available,
-    onClick: () => { if (available) afterAllowed(canMove(), () => setOffset(next)); },
-  }, label);
-  return h(React.Fragment, null,
-    h("div", { className: "row list-pagination" },
-      move("Previous rows", offset > 0, offset - TABLE_WINDOW_SIZE),
-      move("Next rows", end < rows.length, end),
-      h("span", { className: "muted", role: "status" },
-        `Showing rows ${(offset + 1).toLocaleString()}–${end.toLocaleString()} of ${rows.length.toLocaleString()} on this page`,
-      ),
-    ),
-    h(DataTable, { ...table, rowCount: rows.length + 1 },
-      rows.slice(offset, end).map((row, i) =>
-        React.cloneElement(renderRow(row, offset + i), { "aria-rowindex": offset + i + 2 }),
-      ),
-    ),
-  );
-}
-
-function AuditRawDetails({ data }) {
-  const [open, setOpen] = useState(false);
-  let raw;
-  if (open) {
-    try {
-      raw = JSON.stringify(JSON.parse(data), null, 1);
-    } catch (_) {
-      raw = data;
-    }
-  }
-  return h("details", {
-    className: "audit-raw",
-    onToggle: (event) => setOpen(event.currentTarget.open),
-  }, h("summary", null, "Raw"), open ? h("pre", { className: "mono" }, raw) : null);
-}
-
 function AuditEventDetails({ record, guildId }) {
   const summary = auditEventSummary(record);
   const openBan = () => navigate("bans", filteredListQuery(BANS_LIST, guildId, { subject: String(record.user_id) }));
@@ -12083,29 +11775,6 @@ function BanModeratorCell({ record, names, rule, filterLink }) {
     rule
       ? h("strong", { className: "ban-person-name" }, `jModGuard (automod: ${rule})`)
       : h("span", { className: "muted" }, "Unknown"),
-  );
-}
-
-// Two lines until clicked; a long reason never stretches the row. A disclosure,
-// not a row action, so it is the text itself rather than an icon button.
-function BanReasonText({ text }) {
-  const [open, setOpen] = useState(false);
-  return h(
-    "span",
-    {
-      role: "button",
-      tabIndex: 0,
-      className: `ban-reason${open ? " ban-reason-open" : ""}`,
-      "aria-expanded": open,
-      title: open ? "Show less" : "Show the whole reason",
-      onClick: () => setOpen(!open),
-      onKeyDown: (event) => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        setOpen(!open);
-      },
-    },
-    text,
   );
 }
 

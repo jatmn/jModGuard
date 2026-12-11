@@ -59,6 +59,7 @@ const appBundle = await bundleFrontendEntry({
   testHooks: [
     { fileSuffix: 'frontend/enrollment-model.js', exportName: 'rankedManagedServerPage', hookName: 'onManagedServerRanking' },
     { fileSuffix: 'frontend/charts.js', exportName: 'ResourceChart', hookName: 'onResourceChartRender' },
+    { fileSuffix: 'frontend/ui-primitives.js', exportName: 'PagedTable', hookName: 'wrapPagedTable', mode: 'wrap' },
   ],
   footer: `
 __jmgOut.value = {
@@ -73,8 +74,7 @@ __jmgOut.value = {
     ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
   },
   instrumentMemberRowRenders: (count) => {
-    const original = PagedTable;
-    PagedTable = ({ renderRow, ...props }) => h(original, {
+    __jmgTestHooks.wrapPagedTable = (original, { renderRow, ...props }) => h(original, {
       ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
     });
   },
