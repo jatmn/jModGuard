@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useId, useState } from "react";
 import { Box, Button, Checkbox, Modal, Paper, Switch, Table, Tooltip, UnstyledButton } from "../tools/webui/mantine.js";
-import { Icon } from "./icons.js";
+import { DASHBOARD_ICONS, Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
 import { UNAVAILABLE } from "./resource-format.js";
 import { usageAgeMs } from "./usage-model.js";
@@ -254,6 +254,50 @@ export function emptyPanel(title, body, action, attrs) {
     { className: className ? `sf-empty-panel ${className}` : "sf-empty-panel", ...rest },
     h("div", { className: "sf-empty-panel-copy" }, h("h2", {}, title), h("p", {}, body), action || null),
   );
+}
+
+export function ownerAccessRequired() {
+  return emptyPanel("Owner access required", "This section is available only to the configured bot owner.");
+}
+
+/**
+ * Dashboard tiles pass a DASHBOARD_ICONS key; the decorative icon leads the label (#608).
+ *
+ * @param {React.ReactNode} label
+ * @param {React.ReactNode} value
+ * @param {keyof typeof DASHBOARD_ICONS | null} [icon]
+ */
+export function stat(label, value, icon) {
+  const tile = icon && DASHBOARD_ICONS[icon];
+  return h(
+    "div",
+    { className: "stat", "data-testid": "dashboard-stat" },
+    h("div", { className: "stat-title", "data-testid": "dashboard-stat-label" }, tile && h(Icon, { name: tile.icon, intent: tile.intent }), ...[label].flat()),
+    h("div", { className: "stat-value", "data-testid": "dashboard-stat-value" }, value),
+  );
+}
+
+/**
+ * @param {React.ReactNode} title
+ * @param {string} id
+ * @param {React.ReactNode} body
+ * @param {string} [className]
+ * @param {React.ReactNode} [control]
+ */
+export function analyticsPanel(title, id, body, className = "", control = null) {
+  return h(
+    SentinelCard,
+    { component: "section", className: className ? `an-panel ${className}` : "an-panel", "aria-labelledby": id },
+    h("header", { className: "an-panel-header" }, h("h3", { className: "an-panel-title", id }, title), control),
+    body,
+  );
+}
+
+/**
+ * @param {{ importLink?: string | null, title?: string } | null | undefined} badge
+ */
+export function memberImportLink(badge) {
+  return badge?.importLink ? h("a", { className: "link", href: badge.importLink, title: badge.title }, "Import") : null;
 }
 
 /**

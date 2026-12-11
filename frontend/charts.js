@@ -882,7 +882,7 @@ export function CapacityGauge({ used, limit, marks, tone, summary }) {
 // An unknown whole draws an empty dashed bar, like an unknown gauge.
 /**
  * @param {{
- *   parts: ReadonlyArray<{ key: string, value: number, tone: string }>,
+ *   parts: ReadonlyArray<{ key: string, value: number | null | undefined, tone: string }>,
  *   total: number,
  *   summary: string,
  *   unknown?: boolean,
@@ -893,7 +893,7 @@ export function ShareBar({ parts, total, summary, unknown }) {
     "div",
     { className: `du-share${unknown ? " du-share-unknown" : ""}`, role: "img", "aria-label": summary },
     ...parts
-      .filter((part) => part.value > 0)
+      .filter(/** @type {(part: { key: string, value: number | null | undefined, tone: string }) => part is { key: string, value: number, tone: string }} */ ((part) => typeof part.value === "number" && part.value > 0))
       .map((part) => h("span", { key: part.key, className: `du-share-part du-tone-${part.tone}`, style: { width: `${sharePercent(part.value, total).toFixed(2)}%` } })),
   );
 }
