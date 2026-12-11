@@ -50,16 +50,9 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").BotActionRecord} BotActionRecord
  * @typedef {import("./api-types.d.ts").DirectoryNameEntryWire} DirectoryNameEntryWire
  * @typedef {import("./api-types.d.ts").EventRowWire} EventRowWire
+ * @typedef {import("./api-types.d.ts").EventsResponseWire} EventsResponseWire
  * @typedef {ReturnType<typeof banPerson>} BanPerson
  * @typedef {import("./list-controls.js").ListPageSizeValue} ListPageSizeValue
- */
-
-/**
- * @typedef {{
- *   readonly events?: readonly EventRowWire[],
- *   readonly names?: Readonly<Record<string, DirectoryNameEntryWire>>,
- *   readonly next_cursor?: string | null,
- * }} EventsPageWire
  */
 
 /**
@@ -136,7 +129,7 @@ const h = React.createElement;
  *   error: (Error & { status?: number }) | null,
  *   canceled?: boolean,
  *   progress?: number | null,
- *   cancel?: () => void,
+ *   cancel: () => void,
  *   accessFailed?: boolean,
  *   revalidating?: boolean,
  *   updatedAt?: number | null,
@@ -317,11 +310,12 @@ export function createModerationListTabs(deps) {
     const controls = useListControls(EVENTS_LIST, guildId, () => setAfter(""));
     const query = controls.query();
     if (after) query.set("after", after);
-    /** @type {ModerationReadResult<EventsPageWire>} */
+    /** @type {ModerationReadResult<EventsResponseWire>} */
     const result = useCachedApiRead(`/api/guilds/${guildId}/events?${query}`, "events", { listSize: controls.view.pageSize });
-    const rows = result.data?.events;
-    const names = result.data?.names || {};
-    const next = result.data?.next_cursor;
+    const data = result.data;
+    const rows = data ? ("events" in data ? data.events : data) : undefined;
+    const names = data && "names" in data ? data.names : {};
+    const next = data && "next_cursor" in data ? data.next_cursor : null;
     const eventTypes = Object.fromEntries([...new Set([...getConfigEventTypes(), ...AUDIT_EXTRA_EVENT_TYPES])]
       .map((value) => [value, { label: value }]));
     const fallback = result.canceled
@@ -374,7 +368,7 @@ export function createModerationListTabs(deps) {
             h(ActionButton, { type: "button", variant: "default", size: "sm", disabled: !next || !!fallback, onClick: () => { if (next) setAfter(next); } }, "Next page"),
             h(LastUpdated, { result }),
           ),
-          result.progress != null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel ?? (() => {}) }) : null,
+          result.progress != null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
           renderPagedTable({
             headings: [
               ...EVENTS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
@@ -833,7 +827,7 @@ export function createModerationListTabs(deps) {
               : null,
             h(LastUpdated, { result }),
           ),
-          result.progress != null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel ?? (() => {}) }) : null,
+          result.progress != null ? h(ListLoadProgress, { loaded: result.progress, onCancel: result.cancel }) : null,
           renderPagedTable({
             headings: [
               ...BANS_LIST.columns.map((column) => h(ListSortHeading, { key: column.key, column, controls })),
