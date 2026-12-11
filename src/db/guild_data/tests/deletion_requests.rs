@@ -1019,12 +1019,14 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
     let row = store
         .create_deletion_request_at(
             scope.clone(),
-            DeletionOrigin::Operator,
-            CaseId::new(),
-            SUBJECT,
-            MODERATOR,
-            NOW,
-            Some(started),
+            NewDeletionRequest {
+                origin: DeletionOrigin::Operator,
+                id: CaseId::new(),
+                subject: SUBJECT,
+                actor: MODERATOR,
+                now_ms: NOW,
+                recorded_at_ms: Some(started),
+            },
         )
         .await
         .unwrap();
@@ -1045,12 +1047,14 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
         let error = store
             .create_deletion_request_at(
                 scope.clone(),
-                DeletionOrigin::Operator,
-                CaseId::new(),
-                OTHER,
-                MODERATOR,
-                NOW,
-                Some(recorded_at),
+                NewDeletionRequest {
+                    origin: DeletionOrigin::Operator,
+                    id: CaseId::new(),
+                    subject: OTHER,
+                    actor: MODERATOR,
+                    now_ms: NOW,
+                    recorded_at_ms: Some(recorded_at),
+                },
             )
             .await
             .unwrap_err();
@@ -1087,12 +1091,14 @@ async fn a_row_added_to_an_existing_request_keeps_its_start_time() {
     let replayed = store
         .create_deletion_request_at(
             scope.clone(),
-            DeletionOrigin::Operator,
-            row.request_id.clone(),
-            SUBJECT,
-            MODERATOR,
-            later,
-            Some(started),
+            NewDeletionRequest {
+                origin: DeletionOrigin::Operator,
+                id: row.request_id.clone(),
+                subject: SUBJECT,
+                actor: MODERATOR,
+                now_ms: later,
+                recorded_at_ms: Some(started),
+            },
         )
         .await
         .unwrap();

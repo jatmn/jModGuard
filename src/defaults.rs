@@ -195,278 +195,255 @@ pub fn custom_command_fixture(name: &str) -> CommandDef {
 )]
 pub fn default_commands() -> Vec<CommandDef> {
     let mut out = Vec::new();
-    out.push(cmd(
-        "ban",
-        "Moderation",
-        "Ban a user from the server.",
-        "!ban <user> [--dm] [--minutes N] [reason]",
-        "mod",
-        Behavior::Ban {
+    out.push(cmd(BuiltinCommand {
+        name: "ban",
+        category: "Moderation",
+        description: "Ban a user from the server.",
+        usage: "!ban <user> [--dm] [--minutes N] [reason]",
+        permission: "mod",
+        behavior: Behavior::Ban {
             default_reason: "Banned by a moderator".into(),
             delete_days: 0,
         },
-        "Banned {target} | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "softban",
-        "Moderation",
-        "Ban, delete the last day of messages, then unban a user.",
-        "!softban <user> [reason]",
-        "mod",
-        Behavior::Softban {
+        response: "Banned {target} | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "softban",
+        category: "Moderation",
+        description: "Ban, delete the last day of messages, then unban a user.",
+        usage: "!softban <user> [reason]",
+        permission: "mod",
+        behavior: Behavior::Softban {
             default_reason: "Softbanned by a moderator".into(),
         },
-        "Softbanned {target} | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "unban",
-        "Moderation",
-        "Unban a user from the server.",
-        "!unban <user> [reason]",
-        "mod",
-        Behavior::Unban {
+        response: "Softbanned {target} | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "unban",
+        category: "Moderation",
+        description: "Unban a user from the server.",
+        usage: "!unban <user> [reason]",
+        permission: "mod",
+        behavior: Behavior::Unban {
             default_reason: "Unbanned".into(),
         },
-        "Unbanned {target} | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "kick",
-        "Moderation",
-        "Kick a user from the server.",
-        "!kick <user> [--dm] [reason]",
-        "mod",
-        Behavior::Kick {
+        response: "Unbanned {target} | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "kick",
+        category: "Moderation",
+        description: "Kick a user from the server.",
+        usage: "!kick <user> [--dm] [reason]",
+        permission: "mod",
+        behavior: Behavior::Kick {
             default_reason: "Kicked by a moderator".into(),
         },
-        "Kicked {target} | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "timeout",
-        "Moderation",
-        "Timeout a user (0 minutes removes the timeout).",
-        "!timeout <user> <minutes> [reason]",
-        "mod",
-        Behavior::Timeout {
+        response: "Kicked {target} | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "timeout",
+        category: "Moderation",
+        description: "Timeout a user (0 minutes removes the timeout).",
+        usage: "!timeout <user> <minutes> [reason]",
+        permission: "mod",
+        behavior: Behavior::Timeout {
             default_minutes: 60,
         },
-        "Timed out {target} for {minutes} minutes | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "warn",
-        "Moderation",
-        "Warn a user.",
-        "!warn <user> <reason>",
-        "mod",
-        Behavior::Warn {
+        response: "Timed out {target} for {minutes} minutes | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "warn",
+        category: "Moderation",
+        description: "Warn a user.",
+        usage: "!warn <user> <reason>",
+        permission: "mod",
+        behavior: Behavior::Warn {
             default_reason: "Warning from moderator".into(),
         },
-        "Warned {target} | {reason}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "warns",
-        "Moderation",
-        "List a user's active warnings.",
-        "!warns <user>",
-        "mod",
-        Behavior::Warns,
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "warnclear",
-        "Moderation",
-        "Clear all warnings for a user.",
-        "!warnclear <user>",
-        "mod",
-        Behavior::WarnClear,
-        "Cleared all warnings for {target}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "userinfo",
-        "Moderation",
-        "Show a member's cached profile, warnings, and recent cases.",
-        "!userinfo [user]",
-        "mod",
-        Behavior::UserInfo,
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "purge",
-        "Moderation",
-        "Delete the last N messages in this channel.",
-        "!purge [count]",
-        "mod",
-        Behavior::Purge { default_count: 50 },
-        "Deleted {count} messages",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "say",
-        "Moderation",
-        "Post a message as the bot (optional #channel).",
-        "!say [#channel] <text>",
-        "mod",
-        Behavior::Say,
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "slowmode",
-        "Moderation",
-        "Set slowmode on this channel in seconds.",
-        "!slowmode <seconds>",
-        "mod",
-        Behavior::Slowmode { default_seconds: 5 },
-        "Slowmode set to {seconds}s",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "banlist",
-        "Moderation",
-        "List recent bans tracked by the bot.",
-        "!banlist [limit]",
-        "mod",
-        Behavior::Banlist,
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "voice",
-        "Moderation",
-        "Report which voice channel a user is in (gateway cache).",
-        "!voice <user>",
-        "mod",
-        Behavior::Voice,
-        "",
-        "",
-        vec![],
-    ));
-    out.push(cmd(
-        "setname",
-        "Admin",
-        "Queue the bot's nickname in this server (omit / clear / - to reset).",
-        "!setname [name|clear|-]",
-        "admin",
-        Behavior::Setname,
-        "Bot nickname queued: {name}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "prefix",
-        "Admin",
-        "Set this server's command prefix.",
-        "!prefix <prefix>",
-        "admin",
-        Behavior::SetPrefix,
-        "Prefix set to {prefix}",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "template",
-        "Admin",
-        "View or edit log event templates: !template <get|set|list|reset> [event] [text]",
-        "!template <get|set|list|reset> [event] [text]",
-        "admin",
-        Behavior::Template {
+        response: "Warned {target} | {reason}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "warns",
+        category: "Moderation",
+        description: "List a user's active warnings.",
+        usage: "!warns <user>",
+        permission: "mod",
+        behavior: Behavior::Warns,
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "warnclear",
+        category: "Moderation",
+        description: "Clear all warnings for a user.",
+        usage: "!warnclear <user>",
+        permission: "mod",
+        behavior: Behavior::WarnClear,
+        response: "Cleared all warnings for {target}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "userinfo",
+        category: "Moderation",
+        description: "Show a member's cached profile, warnings, and recent cases.",
+        usage: "!userinfo [user]",
+        permission: "mod",
+        behavior: Behavior::UserInfo,
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "purge",
+        category: "Moderation",
+        description: "Delete the last N messages in this channel.",
+        usage: "!purge [count]",
+        permission: "mod",
+        behavior: Behavior::Purge { default_count: 50 },
+        response: "Deleted {count} messages",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "say",
+        category: "Moderation",
+        description: "Post a message as the bot (optional #channel).",
+        usage: "!say [#channel] <text>",
+        permission: "mod",
+        behavior: Behavior::Say,
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "slowmode",
+        category: "Moderation",
+        description: "Set slowmode on this channel in seconds.",
+        usage: "!slowmode <seconds>",
+        permission: "mod",
+        behavior: Behavior::Slowmode { default_seconds: 5 },
+        response: "Slowmode set to {seconds}s",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "banlist",
+        category: "Moderation",
+        description: "List recent bans tracked by the bot.",
+        usage: "!banlist [limit]",
+        permission: "mod",
+        behavior: Behavior::Banlist,
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "voice",
+        category: "Moderation",
+        description: "Report which voice channel a user is in (gateway cache).",
+        usage: "!voice <user>",
+        permission: "mod",
+        behavior: Behavior::Voice,
+        response: "",
+        log_event: "",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "setname",
+        category: "Admin",
+        description: "Queue the bot's nickname in this server (omit / clear / - to reset).",
+        usage: "!setname [name|clear|-]",
+        permission: "admin",
+        behavior: Behavior::Setname,
+        response: "Bot nickname queued: {name}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "prefix",
+        category: "Admin",
+        description: "Set this server's command prefix.",
+        usage: "!prefix <prefix>",
+        permission: "admin",
+        behavior: Behavior::SetPrefix,
+        response: "Prefix set to {prefix}",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "template",
+        category: "Admin",
+        description: "View or edit log event templates: !template <get|set|list|reset> [event] [text]",
+        usage: "!template <get|set|list|reset> [event] [text]",
+        permission: "admin",
+        behavior: Behavior::Template {
             action: "list".into(),
         },
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "rule",
-        "Admin",
-        "Automod rule controls: !rule <list|toggle|dryrun> [rule] [on|off]",
-        "!rule <list|toggle|dryrun> [rule] [on|off]",
-        "admin",
-        Behavior::Rule {
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "rule",
+        category: "Admin",
+        description: "Automod rule controls: !rule <list|toggle|dryrun> [rule] [on|off]",
+        usage: "!rule <list|toggle|dryrun> [rule] [on|off]",
+        permission: "admin",
+        behavior: Behavior::Rule {
             action: "list".into(),
         },
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "logchannel",
-        "Admin",
-        "Route log events to channels: !logchannel <list|set|unset> [event] [#channel]",
-        "!logchannel <list|set|unset> [event] [#channel]",
-        "admin",
-        Behavior::Logchannel {
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "logchannel",
+        category: "Admin",
+        description: "Route log events to channels: !logchannel <list|set|unset> [event] [#channel]",
+        usage: "!logchannel <list|set|unset> [event] [#channel]",
+        permission: "admin",
+        behavior: Behavior::Logchannel {
             action: "list".into(),
         },
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "testregex",
-        "Admin",
-        "Test a regex against a sample (raw and normalized).",
-        "!testregex <pattern> <sample>",
-        "admin",
-        Behavior::Testregex,
-        "",
-        "mod_action",
-        vec![],
-    ));
-    out.push(cmd(
-        "help",
-        "Utility",
-        "List commands and their descriptions.",
-        "!help [command]",
-        "everyone",
-        Behavior::Help,
-        "",
-        "",
-        vec![],
-    ));
-    out.push(cmd(
-        "about",
-        "Utility",
-        "About this bot.",
-        "!about",
-        "everyone",
-        Behavior::About,
-        "",
-        "",
-        vec![],
-    ));
-    out.push(cmd(
-        "stats",
-        "System admin only",
-        "This server's moderation counts, release state, and container CPU and memory.",
-        "!stats",
-        "admin",
-        Behavior::Stats,
-        "",
-        "",
-        vec![],
-    ));
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "testregex",
+        category: "Admin",
+        description: "Test a regex against a sample (raw and normalized).",
+        usage: "!testregex <pattern> <sample>",
+        permission: "admin",
+        behavior: Behavior::Testregex,
+        response: "",
+        log_event: "mod_action",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "help",
+        category: "Utility",
+        description: "List commands and their descriptions.",
+        usage: "!help [command]",
+        permission: "everyone",
+        behavior: Behavior::Help,
+        response: "",
+        log_event: "",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "about",
+        category: "Utility",
+        description: "About this bot.",
+        usage: "!about",
+        permission: "everyone",
+        behavior: Behavior::About,
+        response: "",
+        log_event: "",
+    }));
+    out.push(cmd(BuiltinCommand {
+        name: "stats",
+        category: "System admin only",
+        description: "This server's moderation counts, release state, and container CPU and memory.",
+        usage: "!stats",
+        permission: "admin",
+        behavior: Behavior::Stats,
+        response: "",
+        log_event: "",
+    }));
 
     for c in &mut out {
         c.aliases = aliases_for(&c.name);
@@ -899,33 +876,33 @@ fn aliases_for(name: &str) -> Vec<String> {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn cmd(
-    name: &str,
-    category: &str,
-    description: &str,
-    usage: &str,
-    permission: &str,
+struct BuiltinCommand<'a> {
+    name: &'a str,
+    category: &'a str,
+    description: &'a str,
+    usage: &'a str,
+    permission: &'a str,
     behavior: Behavior,
-    response: &str,
-    log_event: &str,
-    _roles: Vec<u64>,
-) -> CommandDef {
+    response: &'a str,
+    log_event: &'a str,
+}
+
+fn cmd(spec: BuiltinCommand<'_>) -> CommandDef {
     CommandDef {
-        name: name.into(),
+        name: spec.name.into(),
         aliases: vec![],
-        category: category.into(),
-        description: description.into(),
-        usage: usage.into(),
+        category: spec.category.into(),
+        description: spec.description.into(),
+        usage: spec.usage.into(),
         enabled: true,
-        permission: permission.into(),
+        permission: spec.permission.into(),
         roles: vec![],
         grant_roles: vec![],
         channels: vec![],
         cooldown_secs: 0,
-        behavior,
-        response: response.into(),
-        log_event: log_event.into(),
+        behavior: spec.behavior,
+        response: spec.response.into(),
+        log_event: spec.log_event.into(),
         builtin_override: false,
     }
 }

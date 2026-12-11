@@ -1922,11 +1922,13 @@ async fn run_restore_directly(
     let res = apply_restore_to_deployment(
         &app.db,
         &app.tenant,
-        &staged.path,
-        &pre_path,
-        staged.password.as_deref(),
-        &terminal_defaults.prefix,
-        terminal_defaults.retention_days,
+        jmodguard::backup::RestoreOptions {
+            archive_path: &staged.path,
+            pre_restore_path: &pre_path,
+            password: staged.password.as_deref(),
+            default_prefix: &terminal_defaults.prefix,
+            retention_days: terminal_defaults.retention_days,
+        },
         |phase, msg| {
             let phase_str = match phase {
                 RestorePhase::Validating => "validating",
@@ -2322,31 +2324,35 @@ mod tests {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[derive(Default)]
+    struct TestRequest<'a> {
+        method: &'a str,
+        uri: &'a str,
+        cookie: Option<&'a str>,
+        origin: Option<&'a str>,
+        preview_token: Option<&'a str>,
+        content_type: &'a str,
+        body: Vec<u8>,
+    }
+
     async fn send_req(
         router: &axum::Router,
-        method: &str,
-        uri: &str,
-        cookie: Option<&str>,
-        origin: Option<&str>,
-        preview_token: Option<&str>,
-        content_type: &str,
-        body: Vec<u8>,
+        req: TestRequest<'_>,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(c) = cookie {
+        let mut builder = Request::builder().method(req.method).uri(req.uri);
+        if let Some(c) = req.cookie {
             builder = builder.header("cookie", c);
         }
-        if let Some(o) = origin {
+        if let Some(o) = req.origin {
             builder = builder.header("origin", o);
         }
-        if let Some(p) = preview_token {
+        if let Some(p) = req.preview_token {
             builder = builder.header(PREVIEW_HEADER, p);
         }
-        if !content_type.is_empty() {
-            builder = builder.header("content-type", content_type);
+        if !req.content_type.is_empty() {
+            builder = builder.header("content-type", req.content_type);
         }
-        let req = builder.body(Body::from(body)).unwrap();
+        let req = builder.body(Body::from(req.body)).unwrap();
         let resp = router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -2396,13 +2402,14 @@ mod tests {
             // Anonymous -> 401
             let (st, _, _) = send_req(
                 &t.router,
-                "POST",
-                path,
-                None,
-                Some(origin),
-                None,
-                ct,
-                body.clone(),
+                TestRequest {
+                    method: "POST",
+                    uri: path,
+                    origin: Some(origin),
+                    content_type: ct,
+                    body: body.clone(),
+                    ..Default::default()
+                },
             )
             .await;
             assert_eq!(st, StatusCode::UNAUTHORIZED, "anon {path}");
@@ -2410,13 +2417,15 @@ mod tests {
             // Non-owner -> 403
             let (st, _, _) = send_req(
                 &t.router,
-                "POST",
-                path,
-                Some(&t.non_owner_cookie),
-                Some(origin),
-                None,
-                ct,
-                body.clone(),
+                TestRequest {
+                    method: "POST",
+                    uri: path,
+                    cookie: Some(&t.non_owner_cookie),
+                    origin: Some(origin),
+                    content_type: ct,
+                    body: body.clone(),
+                    ..Default::default()
+                },
             )
             .await;
             assert_eq!(st, StatusCode::FORBIDDEN, "non-owner {path}");
@@ -2424,13 +2433,15 @@ mod tests {
             // System admin (non-owner) -> 403
             let (st, _, _) = send_req(
                 &t.router,
-                "POST",
-                path,
-                Some(&t.sysadmin_cookie),
-                Some(origin),
-                None,
-                ct,
-                body.clone(),
+                TestRequest {
+                    method: "POST",
+                    uri: path,
+                    cookie: Some(&t.sysadmin_cookie),
+                    origin: Some(origin),
+                    content_type: ct,
+                    body: body.clone(),
+                    ..Default::default()
+                },
             )
             .await;
             assert_eq!(st, StatusCode::FORBIDDEN, "sysadmin {path}");
@@ -2438,13 +2449,15 @@ mod tests {
             // Owner with untrusted origin -> 403
             let (st, _, _) = send_req(
                 &t.router,
-                "POST",
-                path,
-                Some(&t.owner_cookie),
-                Some("https://evil.example"),
-                None,
-                ct,
-                body.clone(),
+                TestRequest {
+                    method: "POST",
+                    uri: path,
+                    cookie: Some(&t.owner_cookie),
+                    origin: Some("https://evil.example"),
+                    content_type: ct,
+                    body: body.clone(),
+                    ..Default::default()
+                },
             )
             .await;
             assert_eq!(st, StatusCode::FORBIDDEN, "untrusted origin {path}");
@@ -2464,13 +2477,15 @@ mod tests {
         );
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups",
-            Some(&t.owner_cookie),
-            Some(origin),
-            Some(&token),
-            "application/json",
-            b"{}".to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                preview_token: Some(&token),
+                content_type: "application/json",
+                body: b"{}".to_vec(),
+            },
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
@@ -2500,13 +2515,15 @@ mod tests {
         // 1. Start export.
         let (st, _, body) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/export",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            br#"{"include_evidence":true}"#.to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/export",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: br#"{"include_evidence":true}"#.to_vec(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(
@@ -2526,13 +2543,13 @@ mod tests {
         );
         let (st, _, b) = send_req(
             &t.router,
-            "POST",
-            &format!("/api/owner/backups/jobs/{job_id}"),
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "",
-            Vec::new(),
+            TestRequest {
+                method: "POST",
+                uri: &format!("/api/owner/backups/jobs/{job_id}"),
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2543,13 +2560,13 @@ mod tests {
         // 2. Stream download & verify checksum header + uncacheable headers.
         let (st, headers, archive_bytes) = send_req(
             &t.router,
-            "POST",
-            &format!("/api/owner/backups/{artifact_id}/download"),
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "",
-            Vec::new(),
+            TestRequest {
+                method: "POST",
+                uri: &format!("/api/owner/backups/{artifact_id}/download"),
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2579,13 +2596,15 @@ mod tests {
         // 4. Upload for dry-run preview.
         let (st, _, body) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/preview",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/octet-stream",
-            archive_bytes,
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/preview",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/octet-stream",
+                body: archive_bytes,
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(
@@ -2605,14 +2624,18 @@ mod tests {
         // 5. Wrong typed confirmation must be refused.
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/apply",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            serde_json::to_vec(&json!({ "preview_id": preview_id, "confirmation": "WRONG" }))
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/apply",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: serde_json::to_vec(
+                    &json!({ "preview_id": preview_id, "confirmation": "WRONG" }),
+                )
                 .unwrap(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -2620,14 +2643,18 @@ mod tests {
         // 6. Exact typed confirmation applies restore + creates downloadable pre-restore backup!
         let (st, _, body) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/apply",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            serde_json::to_vec(&json!({ "preview_id": preview_id, "confirmation": phrase }))
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/apply",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: serde_json::to_vec(
+                    &json!({ "preview_id": preview_id, "confirmation": phrase }),
+                )
                 .unwrap(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(
@@ -2651,13 +2678,13 @@ mod tests {
         );
         let (st, _, b) = send_req(
             &t.router,
-            "POST",
-            &format!("/api/owner/backups/jobs/{restore_job_id}"),
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "",
-            Vec::new(),
+            TestRequest {
+                method: "POST",
+                uri: &format!("/api/owner/backups/jobs/{restore_job_id}"),
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2671,13 +2698,13 @@ mod tests {
         // Pre-restore backup is downloadable.
         let (st, _, pre_bytes) = send_req(
             &t.router,
-            "POST",
-            &format!("/api/owner/backups/{pre_restore_id}/download"),
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "",
-            Vec::new(),
+            TestRequest {
+                method: "POST",
+                uri: &format!("/api/owner/backups/{pre_restore_id}/download"),
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2704,13 +2731,15 @@ mod tests {
         // Audit log contains restore_started, restore_succeeded, and export_downloaded!
         let (st, _, overview_bytes) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            b"{}".to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: b"{}".to_vec(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2734,42 +2763,51 @@ mod tests {
         // Maintenance gate blocks /ready and non-backup API routes, but allows /health and /api/owner/backups!
         crate::set_process_ready(true);
         t.app.backups.set_maintenance_active(true);
-        let (st, _, _) =
-            send_req(&t.router, "GET", "/ready", None, None, None, "", Vec::new()).await;
+        let (st, _, _) = send_req(
+            &t.router,
+            TestRequest {
+                method: "GET",
+                uri: "/ready",
+                ..Default::default()
+            },
+        )
+        .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         let (st, _, _) = send_req(
             &t.router,
-            "GET",
-            "/health",
-            None,
-            None,
-            None,
-            "",
-            Vec::new(),
+            TestRequest {
+                method: "GET",
+                uri: "/health",
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/updates",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            b"{}".to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/updates",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: b"{}".to_vec(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            b"{}".to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: b"{}".to_vec(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2779,13 +2817,15 @@ mod tests {
         t.app.backups.set_size_cap_override_for_test(Some(32));
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/preview",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/octet-stream",
-            vec![b'x'; 64],
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/preview",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/octet-stream",
+                body: vec![b'x'; 64],
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
@@ -2809,13 +2849,15 @@ mod tests {
 
         let (st, _, body) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/preview",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/octet-stream",
-            enc_bytes,
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/preview",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/octet-stream",
+                body: enc_bytes,
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2827,13 +2869,16 @@ mod tests {
         // Wrong password fails.
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/unlock",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            serde_json::to_vec(&json!({ "preview_id": pid, "password": "wrong" })).unwrap(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/unlock",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({ "preview_id": pid, "password": "wrong" }))
+                    .unwrap(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -2841,13 +2886,16 @@ mod tests {
         // Right password unlocks preview.
         let (st, _, body) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/unlock",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            serde_json::to_vec(&json!({ "preview_id": pid, "password": secret_pass })).unwrap(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/unlock",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({ "preview_id": pid, "password": secret_pass }))
+                    .unwrap(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2858,13 +2906,15 @@ mod tests {
         // Cancel records restore_cancelled and never leaks the password into audit rows.
         let (st, _, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/cancel",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/json",
-            serde_json::to_vec(&json!({ "preview_id": pid })).unwrap(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/cancel",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({ "preview_id": pid })).unwrap(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -2891,26 +2941,30 @@ mod tests {
         for _ in 0..RESTORE_PREVIEW_MAX_PER_WINDOW {
             let (st, _, _) = send_req(
                 &t.router,
-                "POST",
-                "/api/owner/backups/restore/preview",
-                Some(&t.owner_cookie),
-                Some(origin),
-                None,
-                "application/octet-stream",
-                b"not-a-backup".to_vec(),
+                TestRequest {
+                    method: "POST",
+                    uri: "/api/owner/backups/restore/preview",
+                    cookie: Some(&t.owner_cookie),
+                    origin: Some(origin),
+                    content_type: "application/octet-stream",
+                    body: b"not-a-backup".to_vec(),
+                    ..Default::default()
+                },
             )
             .await;
             assert_eq!(st, StatusCode::BAD_REQUEST);
         }
         let (st, headers, _) = send_req(
             &t.router,
-            "POST",
-            "/api/owner/backups/restore/preview",
-            Some(&t.owner_cookie),
-            Some(origin),
-            None,
-            "application/octet-stream",
-            b"not-a-backup".to_vec(),
+            TestRequest {
+                method: "POST",
+                uri: "/api/owner/backups/restore/preview",
+                cookie: Some(&t.owner_cookie),
+                origin: Some(origin),
+                content_type: "application/octet-stream",
+                body: b"not-a-backup".to_vec(),
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);

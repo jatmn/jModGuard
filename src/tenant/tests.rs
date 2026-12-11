@@ -3021,12 +3021,14 @@ mod user_erasure {
             f.tenant
                 .step_deletion_request(
                     enrollment.clone(),
-                    DeletionOrigin::Guild,
-                    id.clone(),
-                    step,
-                    MODERATOR,
-                    1,
-                    None,
+                    crate::tenant::DeletionStepInput {
+                        origin: DeletionOrigin::Guild,
+                        id: id.clone(),
+                        step,
+                        actor: MODERATOR,
+                        now_ms: 1,
+                        expect_subject: None,
+                    },
                 )
                 .await
                 .unwrap();
@@ -3259,12 +3261,14 @@ mod user_erasure {
         f.tenant
             .step_deletion_request(
                 ours.clone(),
-                DeletionOrigin::Guild,
-                id.clone(),
-                DeletionStep::Retry,
-                MODERATOR,
-                2,
-                None,
+                crate::tenant::DeletionStepInput {
+                    origin: DeletionOrigin::Guild,
+                    id: id.clone(),
+                    step: DeletionStep::Retry,
+                    actor: MODERATOR,
+                    now_ms: 2,
+                    expect_subject: None,
+                },
             )
             .await
             .unwrap();
@@ -3343,12 +3347,14 @@ mod user_erasure {
         f.tenant
             .step_deletion_request(
                 enrollment.clone(),
-                DeletionOrigin::Operator,
-                id.clone(),
-                DeletionStep::Verify(VerificationMethod::DiscordDm),
-                MODERATOR,
-                1,
-                Some(SUBJECT),
+                crate::tenant::DeletionStepInput {
+                    origin: DeletionOrigin::Operator,
+                    id: id.clone(),
+                    step: DeletionStep::Verify(VerificationMethod::DiscordDm),
+                    actor: MODERATOR,
+                    now_ms: 1,
+                    expect_subject: Some(SUBJECT),
+                },
             )
             .await
             .unwrap();
@@ -3356,12 +3362,14 @@ mod user_erasure {
             .tenant
             .step_deletion_request(
                 enrollment.clone(),
-                DeletionOrigin::Operator,
-                id.clone(),
-                DeletionStep::Confirm,
-                MODERATOR,
-                1,
-                Some(SUBJECT + 1),
+                crate::tenant::DeletionStepInput {
+                    origin: DeletionOrigin::Operator,
+                    id: id.clone(),
+                    step: DeletionStep::Confirm,
+                    actor: MODERATOR,
+                    now_ms: 1,
+                    expect_subject: Some(SUBJECT + 1),
+                },
             )
             .await
             .unwrap_err();
@@ -3377,12 +3385,14 @@ mod user_erasure {
             .tenant
             .step_deletion_request(
                 enrollment,
-                DeletionOrigin::Operator,
-                id,
-                DeletionStep::Confirm,
-                MODERATOR,
-                1,
-                Some(SUBJECT),
+                crate::tenant::DeletionStepInput {
+                    origin: DeletionOrigin::Operator,
+                    id,
+                    step: DeletionStep::Confirm,
+                    actor: MODERATOR,
+                    now_ms: 1,
+                    expect_subject: Some(SUBJECT),
+                },
             )
             .await
             .unwrap()

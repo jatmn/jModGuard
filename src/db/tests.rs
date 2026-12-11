@@ -6275,17 +6275,26 @@ async fn copy_rules_fixture(
 
 // Exercise both public copy APIs and the dashboard's control dispatch, including
 // global sources/targets. Expected text is supplied independently of the guard.
-#[expect(clippy::too_many_arguments)]
-async fn assert_invite_copy_case(
-    template: &MigratedTemplate,
-    mode: &str,
+struct InviteCopyCase<'a> {
+    mode: &'a str,
     src: i64,
     dst: i64,
-    description: &str,
-    stored: Option<&str>,
+    description: &'a str,
+    stored: Option<&'a str>,
     marker: bool,
-    expected_description: &str,
-) {
+    expected_description: &'a str,
+}
+
+async fn assert_invite_copy_case(template: &MigratedTemplate, case: InviteCopyCase<'_>) {
+    let InviteCopyCase {
+        mode,
+        src,
+        dst,
+        description,
+        stored,
+        marker,
+        expected_description,
+    } = case;
     let (tmp, db) = template.open_copy("invite_copy");
     let mut scopes = Vec::new();
     for guild in [src, dst] {
@@ -6409,8 +6418,19 @@ fn invite_description_copy_guards_old_text_using_target_row() {
                     (Some(CURRENT), CURRENT),
                     (Some("Target custom guidance"), "Target custom guidance"),
                 ] {
-                    assert_invite_copy_case(&template, mode, src, dst, OLD, stored, true, expected)
-                        .await;
+                    assert_invite_copy_case(
+                        &template,
+                        InviteCopyCase {
+                            mode,
+                            src,
+                            dst,
+                            description: OLD,
+                            stored,
+                            marker: true,
+                            expected_description: expected,
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -6427,13 +6447,15 @@ fn invite_description_copy_preserves_custom_current_and_near_match() {
                 for description in ["Source custom guidance", CURRENT, &format!("{OLD} ")] {
                     assert_invite_copy_case(
                         &template,
-                        mode,
-                        src,
-                        dst,
-                        description,
-                        Some("Target custom guidance"),
-                        true,
-                        description,
+                        InviteCopyCase {
+                            mode,
+                            src,
+                            dst,
+                            description,
+                            stored: Some("Target custom guidance"),
+                            marker: true,
+                            expected_description: description,
+                        },
                     )
                     .await;
                 }
@@ -6458,21 +6480,43 @@ fn invite_description_copy_without_marker_matches_save_semantics() {
                     (Some("Pre-upgrade custom guidance"), OLD),
                 ] {
                     assert_invite_copy_case(
-                        &template, mode, src, dst, OLD, stored, false, expected,
+                        &template,
+                        InviteCopyCase {
+                            mode,
+                            src,
+                            dst,
+                            description: OLD,
+                            stored,
+                            marker: false,
+                            expected_description: expected,
+                        },
                     )
                     .await;
                 }
-                assert_invite_copy_case(&template, mode, src, dst, CURRENT, None, false, CURRENT)
-                    .await;
                 assert_invite_copy_case(
                     &template,
-                    mode,
-                    src,
-                    dst,
-                    "Source custom guidance",
-                    None,
-                    false,
-                    "Source custom guidance",
+                    InviteCopyCase {
+                        mode,
+                        src,
+                        dst,
+                        description: CURRENT,
+                        stored: None,
+                        marker: false,
+                        expected_description: CURRENT,
+                    },
+                )
+                .await;
+                assert_invite_copy_case(
+                    &template,
+                    InviteCopyCase {
+                        mode,
+                        src,
+                        dst,
+                        description: "Source custom guidance",
+                        stored: None,
+                        marker: false,
+                        expected_description: "Source custom guidance",
+                    },
                 )
                 .await;
             }

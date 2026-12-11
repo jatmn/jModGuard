@@ -52,21 +52,33 @@ fn interrupted(error: &anyhow::Error) -> bool {
     db::is_primary_outage(error) || skippable_live(error) || writer_lease_rejected(error)
 }
 
+/// Parameters for [`TenantRuntime::step_deletion_request`].
+pub struct DeletionStepInput {
+    pub origin: DeletionOrigin,
+    pub id: DeletionRequestId,
+    pub step: DeletionStep,
+    pub actor: i64,
+    pub now_ms: i64,
+    pub expect_subject: Option<i64>,
+}
+
 impl TenantRuntime {
     /// Apply a handler step. Confirm and Retry also mark the guild for the bot
     /// task, under the same per-guild lock the task holds while it reads queued
     /// requests and clears the marker, so the two cannot interleave.
-    #[expect(clippy::too_many_arguments)]
     pub async fn step_deletion_request(
         &self,
         enrollment: GuildEnrollment,
-        origin: DeletionOrigin,
-        id: DeletionRequestId,
-        step: DeletionStep,
-        actor: i64,
-        now_ms: i64,
-        expect_subject: Option<i64>,
+        input: DeletionStepInput,
     ) -> Result<Option<DeletionRequest>> {
+        let DeletionStepInput {
+            origin,
+            id,
+            step,
+            actor,
+            now_ms,
+            expect_subject,
+        } = input;
         let guild = enrollment.guild_id;
         let lock = self.lock(guild);
         let _guard = lock.lock().await;
