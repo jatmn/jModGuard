@@ -538,12 +538,14 @@ async fn run_step(
                             crate::cases::begin_application_attempt(
                                 env.app,
                                 enrollment.clone(),
-                                crate::db::guild_data::CaseAction::Ban,
-                                target.get(),
-                                Some(env.actor.get()),
-                                Some("custom command".into()),
-                                crate::db::guild_data::CaseEvidence::Unavailable,
-                                operation_id,
+                                crate::cases::AttemptCaseEntry {
+                                    action: crate::db::guild_data::CaseAction::Ban,
+                                    subject: target.get(),
+                                    actor: Some(env.actor.get()),
+                                    reason: Some("custom command".into()),
+                                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                                    operation_id,
+                                },
                             )
                             .await
                         }
@@ -659,12 +661,14 @@ async fn record_step_outcome(
         crate::cases::record_application(
             app,
             enrollment,
-            action,
-            outcome,
-            target.get(),
-            Some(actor.get()),
-            Some("custom command".into()),
-            crate::db::guild_data::CaseEvidence::Unavailable,
+            crate::cases::CaseEntry {
+                action,
+                outcome,
+                subject: target.get(),
+                actor: Some(actor.get()),
+                reason: Some("custom command".into()),
+                evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+            },
         )
         .await;
         return;
@@ -672,12 +676,14 @@ async fn record_step_outcome(
     crate::cases::record(
         app,
         enrollment,
-        action,
-        outcome,
-        target.get(),
-        Some(actor.get()),
-        Some("custom command".into()),
-        crate::db::guild_data::CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action,
+            outcome,
+            subject: target.get(),
+            actor: Some(actor.get()),
+            reason: Some("custom command".into()),
+            evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;

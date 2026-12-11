@@ -1076,12 +1076,14 @@ mod tests {
         crate::cases::record_application(
             app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            CaseOutcome::Succeeded,
-            USER as u64,
-            Some(7),
-            Some("retention marker".into()),
-            CaseEvidence::Unavailable,
+            crate::cases::CaseEntry {
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Succeeded,
+                subject: USER as u64,
+                actor: Some(7),
+                reason: Some("retention marker".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await;
         db::record_enrolled_ban(

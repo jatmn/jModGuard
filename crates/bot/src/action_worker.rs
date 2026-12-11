@@ -1601,12 +1601,14 @@ async fn dispatch_expired_ban(
         crate::cases::record_application(
             app,
             Some(enrollment.clone()),
-            crate::db::guild_data::CaseAction::Unban,
-            unban_case_outcome(&outcome),
-            user as u64,
-            discord.bot_user_id().map(|id| id as u64),
-            Some("Ban duration expired".into()),
-            crate::db::guild_data::CaseEvidence::Unavailable,
+            crate::cases::CaseEntry {
+                action: crate::db::guild_data::CaseAction::Unban,
+                outcome: unban_case_outcome(&outcome),
+                subject: user as u64,
+                actor: discord.bot_user_id().map(|id| id as u64),
+                reason: Some("Ban duration expired".into()),
+                evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+            },
         )
         .await;
     }

@@ -2262,17 +2262,19 @@ async fn execute_live<'a>(
                 crate::cases::record(
                     app,
                     enrollment.clone(),
-                    crate::db::guild_data::CaseAction::Warning,
-                    outcome.clone(),
-                    target.id.get(),
-                    None,
-                    Some(reason.to_owned()),
-                    crate::cases::text_excerpt(
-                        msg_channel.unwrap_or(0),
-                        msg_id.unwrap_or(0),
-                        target.id.get(),
-                        pending.evidence["content"].as_str().unwrap_or(""),
-                    ),
+                    crate::cases::CaseEntry {
+                        action: crate::db::guild_data::CaseAction::Warning,
+                        outcome: outcome.clone(),
+                        subject: target.id.get(),
+                        actor: None,
+                        reason: Some(reason.to_owned()),
+                        evidence: crate::cases::text_excerpt(
+                            msg_channel.unwrap_or(0),
+                            msg_id.unwrap_or(0),
+                            target.id.get(),
+                            pending.evidence["content"].as_str().unwrap_or(""),
+                        ),
+                    },
                     crate::cases::application_source(),
                 )
                 .await;
@@ -2346,17 +2348,19 @@ async fn execute_live<'a>(
                 crate::cases::record(
                     app,
                     enrollment.clone(),
-                    crate::db::guild_data::CaseAction::Timeout,
-                    outcome.clone(),
-                    target.id.get(),
-                    None,
-                    Some(reason.to_owned()),
-                    crate::cases::text_excerpt(
-                        msg_channel.unwrap_or(0),
-                        msg_id.unwrap_or(0),
-                        target.id.get(),
-                        pending.evidence["content"].as_str().unwrap_or(""),
-                    ),
+                    crate::cases::CaseEntry {
+                        action: crate::db::guild_data::CaseAction::Timeout,
+                        outcome: outcome.clone(),
+                        subject: target.id.get(),
+                        actor: None,
+                        reason: Some(reason.to_owned()),
+                        evidence: crate::cases::text_excerpt(
+                            msg_channel.unwrap_or(0),
+                            msg_id.unwrap_or(0),
+                            target.id.get(),
+                            pending.evidence["content"].as_str().unwrap_or(""),
+                        ),
+                    },
                     crate::cases::application_source(),
                 )
                 .await;
@@ -2411,17 +2415,19 @@ async fn execute_live<'a>(
                 let case = crate::cases::record_application(
                     app,
                     enrollment.clone(),
-                    crate::db::guild_data::CaseAction::Kick,
-                    outcome.clone(),
-                    target.id.get(),
-                    None,
-                    Some(reason.to_owned()),
-                    crate::cases::text_excerpt(
-                        msg_channel.unwrap_or(0),
-                        msg_id.unwrap_or(0),
-                        target.id.get(),
-                        pending.evidence["content"].as_str().unwrap_or(""),
-                    ),
+                    crate::cases::CaseEntry {
+                        action: crate::db::guild_data::CaseAction::Kick,
+                        outcome: outcome.clone(),
+                        subject: target.id.get(),
+                        actor: None,
+                        reason: Some(reason.to_owned()),
+                        evidence: crate::cases::text_excerpt(
+                            msg_channel.unwrap_or(0),
+                            msg_id.unwrap_or(0),
+                            target.id.get(),
+                            pending.evidence["content"].as_str().unwrap_or(""),
+                        ),
+                    },
                 )
                 .await;
                 if let Some(cleanup) = &kick_cleanup {
@@ -2508,17 +2514,21 @@ async fn execute_live<'a>(
                                         crate::cases::begin_application_attempt(
                                             app,
                                             enrollment.clone(),
-                                            crate::db::guild_data::CaseAction::Ban,
-                                            target.id.get(),
-                                            None,
-                                            Some(reason.to_owned()),
-                                            crate::cases::text_excerpt(
-                                                msg_channel.unwrap_or(0),
-                                                msg_id.unwrap_or(0),
-                                                target.id.get(),
-                                                pending.evidence["content"].as_str().unwrap_or(""),
-                                            ),
-                                            operation_id,
+                                            crate::cases::AttemptCaseEntry {
+                                                action: crate::db::guild_data::CaseAction::Ban,
+                                                subject: target.id.get(),
+                                                actor: None,
+                                                reason: Some(reason.to_owned()),
+                                                evidence: crate::cases::text_excerpt(
+                                                    msg_channel.unwrap_or(0),
+                                                    msg_id.unwrap_or(0),
+                                                    target.id.get(),
+                                                    pending.evidence["content"]
+                                                        .as_str()
+                                                        .unwrap_or(""),
+                                                ),
+                                                operation_id,
+                                            },
                                         )
                                         .await
                                     }

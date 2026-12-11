@@ -3557,12 +3557,14 @@ mod tests {
             crate::cases::record(
                 &app,
                 Some(enrollment.clone()),
-                db::guild_data::CaseAction::Ban,
-                db::guild_data::CaseOutcome::Succeeded,
-                20,
-                None,
-                None,
-                db::guild_data::CaseEvidence::Unavailable,
+                crate::cases::CaseEntry {
+                    action: db::guild_data::CaseAction::Ban,
+                    outcome: db::guild_data::CaseOutcome::Succeeded,
+                    subject: 20,
+                    actor: None,
+                    reason: None,
+                    evidence: db::guild_data::CaseEvidence::Unavailable,
+                },
                 db::guild_data::CaseSource::GatewayObservation {
                     observation_id: db::guild_data::CaseId::new(),
                 },
