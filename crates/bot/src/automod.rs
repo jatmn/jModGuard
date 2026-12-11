@@ -1320,24 +1320,35 @@ pub(crate) fn action_vars(
     (vars, reason)
 }
 
+/// Caller context for [`execute_pending`] and [`execute_pending_with`].
+pub struct PendingInvocation<'a> {
+    pub guild_id: GuildId,
+    pub target: &'a serenity::model::user::User,
+    pub provided_member: Option<Member>,
+    pub display_name: &'a str,
+    pub msg_id: Option<u64>,
+    pub msg_channel: Option<u64>,
+    pub pending: &'a PendingAction,
+}
+
 /// Executes a decided automod action. Returns true if the action entered the
 /// live path, even when an execution guard later skips the Discord action.
-#[expect(clippy::too_many_arguments)]
 pub async fn execute_pending(
     app: &Arc<BotState>,
     ctx: &Context,
-    guild_id: GuildId,
-    target: &serenity::model::user::User,
-    provided_member: Option<Member>,
-    display_name: &str,
-    msg_id: Option<u64>,
-    msg_channel: Option<u64>,
-    pending: &PendingAction,
+    invocation: PendingInvocation<'_>,
 ) -> bool {
-    execute_pending_with(
-        app,
-        &ctx.http,
-        ctx.cache.as_ref(),
+    execute_pending_with(app, &ctx.http, ctx.cache.as_ref(), invocation).await
+}
+
+/// [`execute_pending`] for a caller that already holds the HTTP client and cache.
+pub(crate) async fn execute_pending_with(
+    app: &Arc<BotState>,
+    http: &Arc<serenity::http::Http>,
+    cache: &serenity::cache::Cache,
+    invocation: PendingInvocation<'_>,
+) -> bool {
+    let PendingInvocation {
         guild_id,
         target,
         provided_member,
@@ -1345,24 +1356,7 @@ pub async fn execute_pending(
         msg_id,
         msg_channel,
         pending,
-    )
-    .await
-}
-
-/// [`execute_pending`] for a caller that already holds the HTTP client and cache.
-#[expect(clippy::too_many_arguments)]
-pub(crate) async fn execute_pending_with(
-    app: &Arc<BotState>,
-    http: &Arc<serenity::http::Http>,
-    cache: &serenity::cache::Cache,
-    guild_id: GuildId,
-    target: &serenity::model::user::User,
-    provided_member: Option<Member>,
-    display_name: &str,
-    msg_id: Option<u64>,
-    msg_channel: Option<u64>,
-    pending: &PendingAction,
-) -> bool {
+    } = invocation;
     let enrollment = crate::cases::capture(app, guild_id.get()).await;
     let loaded = app.configs.get(&app.db, guild_id.get()).await;
     if pending.rule_id == "known_spam" {
@@ -3022,13 +3016,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    guild,
-                    &user,
-                    Some(member.clone()),
-                    "member",
-                    Some(12),
-                    Some(70),
-                    &kick,
+                    super::PendingInvocation {
+                        guild_id: guild,
+                        target: &user,
+                        provided_member: Some(member.clone()),
+                        display_name: "member",
+                        msg_id: Some(12),
+                        msg_channel: Some(70),
+                        pending: &kick,
+                    },
                 )
                 .await,
                 !dry_run,
@@ -3053,13 +3049,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    guild,
-                    &user,
-                    Some(member),
-                    "member",
-                    Some(14),
-                    Some(70),
-                    &delete,
+                    super::PendingInvocation {
+                        guild_id: guild,
+                        target: &user,
+                        provided_member: Some(member),
+                        display_name: "member",
+                        msg_id: Some(14),
+                        msg_channel: Some(70),
+                        pending: &delete,
+                    },
                 )
                 .await,
                 !dry_run,
@@ -3389,13 +3387,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(42),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(42),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await;
             let seen = stub.finish();
@@ -4868,13 +4868,15 @@ mod tests {
             &app,
             &http,
             &cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(MESSAGE),
-            Some(THREAD),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(MESSAGE),
+                msg_channel: Some(THREAD),
+                pending: &pending,
+            },
         )
         .with_subscriber(subscriber)
         .await;
@@ -5094,13 +5096,15 @@ mod tests {
             &app,
             &http,
             &cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .with_subscriber(subscriber)
         .await;
@@ -5358,13 +5362,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    GuildId::new(10),
-                    &user,
-                    None,
-                    "member",
-                    Some(42),
-                    Some(70),
-                    &pending,
+                    super::PendingInvocation {
+                        guild_id: GuildId::new(10),
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(42),
+                        msg_channel: Some(70),
+                        pending: &pending,
+                    },
                 );
                 let edit = async {
                     if let Some((route, edit)) = edit_on {
@@ -5527,13 +5533,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         );
         let save = async {
             let gate = requests.gate.as_ref().unwrap();
@@ -5694,13 +5702,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    GuildId::new(10),
-                    &user,
-                    None,
-                    "member",
-                    Some(42),
-                    Some(70),
-                    &pending,
+                    super::PendingInvocation {
+                        guild_id: GuildId::new(10),
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(42),
+                        msg_channel: Some(70),
+                        pending: &pending,
+                    },
                 );
                 let edit = async {
                     let gate = requests.gate.as_ref().unwrap();
@@ -5897,13 +5907,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    GuildId::new(10),
-                    &user,
-                    None,
-                    "member",
-                    Some(42),
-                    Some(70),
-                    &pending,
+                    super::PendingInvocation {
+                        guild_id: GuildId::new(10),
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(42),
+                        msg_channel: Some(70),
+                        pending: &pending,
+                    },
                 )
                 .await;
                 let seen = stub.finish();
@@ -5942,13 +5954,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    GuildId::new(10),
-                    &user,
-                    None,
-                    "member",
-                    Some(42),
-                    Some(70),
-                    &pending,
+                    super::PendingInvocation {
+                        guild_id: GuildId::new(10),
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(42),
+                        msg_channel: Some(70),
+                        pending: &pending,
+                    },
                 )
                 .await;
                 assert!(stub.finish().is_empty());
@@ -6039,13 +6053,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .await;
         let seen = stub.finish();
@@ -6104,13 +6120,15 @@ mod tests {
                         &app,
                         &stub.http,
                         &stub.cache,
-                        guild,
-                        &member.user,
-                        Some(member.clone()),
-                        "member",
-                        Some(42),
-                        Some(70),
-                        &pending,
+                        super::PendingInvocation {
+                            guild_id: guild,
+                            target: &member.user,
+                            provided_member: Some(member.clone()),
+                            display_name: "member",
+                            msg_id: Some(42),
+                            msg_channel: Some(70),
+                            pending: &pending,
+                        },
                     )
                 };
                 execute().await;
@@ -6291,13 +6309,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    guild,
-                    &user,
-                    None,
-                    "member",
-                    Some(message),
-                    Some(channel),
-                    pending,
+                    super::PendingInvocation {
+                        guild_id: guild,
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(message),
+                        msg_channel: Some(channel),
+                        pending,
+                    },
                 )
             };
             let disable = async {
@@ -6442,13 +6462,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(42),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(42),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             );
             let save = async {
                 if let Some(gate) = &requests.gate {
@@ -6879,13 +6901,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         );
         let edit_and_save = async {
             if let Some(gate) = &requests.gate {
@@ -7068,13 +7092,15 @@ mod tests {
                     &app,
                     &stub.http,
                     &stub.cache,
-                    GuildId::new(10),
-                    &user,
-                    None,
-                    "member",
-                    Some(id),
-                    Some(70),
-                    &pending,
+                    super::PendingInvocation {
+                        guild_id: GuildId::new(10),
+                        target: &user,
+                        provided_member: None,
+                        display_name: "member",
+                        msg_id: Some(id),
+                        msg_channel: Some(70),
+                        pending: &pending,
+                    },
                 )
                 .await
             );
@@ -7111,13 +7137,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(13),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(13),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await
         );
@@ -7128,13 +7156,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(14),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(14),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await
         );
@@ -7151,13 +7181,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(15),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(15),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await
         );
@@ -7456,13 +7488,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .await;
         assert!(
@@ -7674,13 +7708,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            member,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: member,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .with_subscriber(subscriber)
         .await;
@@ -8026,13 +8062,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .with_subscriber(subscriber)
         .await;
@@ -8085,13 +8123,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .with_subscriber(subscriber)
         .await;
@@ -8164,13 +8204,15 @@ mod tests {
                 &app,
                 &stub.http,
                 &stub.cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(42),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(42),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await;
             let seen = stub.finish();
@@ -8223,13 +8265,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .await;
         let sent_reasons = stub.ban_reasons.clone();
@@ -8373,13 +8417,15 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .await;
         assert!(stub.finish().is_empty());
@@ -8478,13 +8524,15 @@ mod tests {
                 &worker_app,
                 &http,
                 &cache,
-                GuildId::new(10),
-                &user,
-                None,
-                "member",
-                Some(42),
-                Some(70),
-                &pending,
+                super::PendingInvocation {
+                    guild_id: GuildId::new(10),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(42),
+                    msg_channel: Some(70),
+                    pending: &pending,
+                },
             )
             .await;
         });
@@ -8569,13 +8617,15 @@ mod tests {
             &app,
             &http,
             &cache,
-            GuildId::new(10),
-            &user,
-            None,
-            "member",
-            Some(42),
-            Some(70),
-            &pending,
+            super::PendingInvocation {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: None,
+                display_name: "member",
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+            },
         )
         .await;
         stop.store(true, Ordering::SeqCst);
