@@ -1,10 +1,11 @@
 //! A child started by a revision-2 launcher answers health and stays up.
 //! Revision 7 and a standalone start pass the gate.
 #![cfg(test)]
+use parking_lot::Mutex;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 struct Running {
@@ -52,10 +53,7 @@ fn pump<R: Read + Send + 'static>(mut pipe: R, log: Arc<Mutex<String>>, open: mp
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => log
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(n) => log.lock().push_str(&String::from_utf8_lossy(&buf[..n])),
             }
         }
         drop(open);
@@ -65,7 +63,7 @@ fn pump<R: Read + Send + 'static>(mut pipe: R, log: Arc<Mutex<String>>, open: mp
 fn wait_log(running: &Running, needle: &str) -> String {
     let started = Instant::now();
     loop {
-        let text = running.log.lock().unwrap().clone();
+        let text = running.log.lock().clone();
         if text.contains(needle) {
             return text;
         }
@@ -186,7 +184,7 @@ fn revision_two_api_child_answers_health_and_does_not_exit() {
             .success()
     );
     let status = wait_exit(&mut running, "refused API did not stop on SIGTERM", &log);
-    let log = running.log.lock().unwrap().clone();
+    let log = running.log.lock().clone();
     let signal = log.find("stop signal arrived (api)").expect(&log);
     let stopped = log.find("API process stopped").expect(&log);
     assert!(

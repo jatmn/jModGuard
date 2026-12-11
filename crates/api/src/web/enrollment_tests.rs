@@ -11,16 +11,16 @@ use tower::ServiceExt;
 mod command_context;
 
 struct DiscordStub {
-    guilds: std::sync::Mutex<Vec<oauth::DiscordGuild>>,
+    guilds: parking_lot::Mutex<Vec<oauth::DiscordGuild>>,
     guild_responses:
-        std::sync::Mutex<std::collections::HashMap<&'static str, Arc<GuildResponseGate>>>,
+        parking_lot::Mutex<std::collections::HashMap<&'static str, Arc<GuildResponseGate>>>,
     failed: AtomicBool,
     calls: AtomicUsize,
     token_calls: AtomicUsize,
     refresh_failed: AtomicBool,
     refresh_rate_limited: AtomicBool,
     refresh_server_failed: AtomicBool,
-    refresh_server_retry_after: std::sync::Mutex<Option<String>>,
+    refresh_server_retry_after: parking_lot::Mutex<Option<String>>,
     still_unauthorized: AtomicBool,
     me_unauthorized: AtomicBool,
     me_rate_limited: AtomicBool,
@@ -29,16 +29,16 @@ struct DiscordStub {
     /// Discord marked the 429 as the shared global limit, which also closes `oauth.me`.
     global_scope: AtomicBool,
     me_calls: AtomicUsize,
-    retry_after: std::sync::Mutex<String>,
-    body_retry_after: std::sync::Mutex<Option<f64>>,
+    retry_after: parking_lot::Mutex<String>,
+    body_retry_after: parking_lot::Mutex<Option<f64>>,
     /// First page is a full 200-guild page; the following page is HTTP 429.
     limit_on_next_page: AtomicBool,
     /// `fixture-token` is rejected until `/token` issues `refreshed-token`.
     unauthorized_until_refresh: AtomicBool,
-    retire_during_lookup: std::sync::Mutex<Option<db::Db>>,
-    replace_destination_during_lookup: std::sync::Mutex<Option<db::Db>>,
+    retire_during_lookup: parking_lot::Mutex<Option<db::Db>>,
+    replace_destination_during_lookup: parking_lot::Mutex<Option<db::Db>>,
     /// `/users/@me/guilds/{id}/member` role IDs; a missing guild is HTTP 404.
-    member_roles: std::sync::Mutex<std::collections::HashMap<u64, Vec<String>>>,
+    member_roles: parking_lot::Mutex<std::collections::HashMap<u64, Vec<String>>>,
     member_unauthorized: AtomicBool,
     member_failed: AtomicBool,
     member_rate_limited: AtomicBool,
@@ -56,7 +56,7 @@ impl DiscordStub {
     fn rate_limit_response(&self) -> Response {
         let global = self.global_scope.load(Ordering::SeqCst);
         let mut headers = HeaderMap::new();
-        let retry_after = self.retry_after.lock().unwrap().clone();
+        let retry_after = self.retry_after.lock().clone();
         if !retry_after.is_empty() {
             headers.insert(
                 axum::http::header::RETRY_AFTER,
@@ -78,7 +78,7 @@ impl DiscordStub {
         );
         let body = serde_json::json!({
             "global": global,
-            "retry_after": *self.body_retry_after.lock().unwrap(),
+            "retry_after": *self.body_retry_after.lock(),
             "message": "PRIVATE_DISCORD_RESPONSE",
         });
         (StatusCode::TOO_MANY_REQUESTS, headers, Json(body)).into_response()
@@ -132,15 +132,15 @@ impl Fixture {
         token_transport: TokenTransport,
     ) -> Self {
         let discord = Arc::new(DiscordStub {
-            guilds: std::sync::Mutex::new(vec![managed_guild(10), managed_guild(20)]),
-            guild_responses: std::sync::Mutex::new(std::collections::HashMap::new()),
+            guilds: parking_lot::Mutex::new(vec![managed_guild(10), managed_guild(20)]),
+            guild_responses: parking_lot::Mutex::new(std::collections::HashMap::new()),
             failed: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             token_calls: AtomicUsize::new(0),
             refresh_failed: AtomicBool::new(false),
             refresh_rate_limited: AtomicBool::new(false),
             refresh_server_failed: AtomicBool::new(false),
-            refresh_server_retry_after: std::sync::Mutex::new(None),
+            refresh_server_retry_after: parking_lot::Mutex::new(None),
             still_unauthorized: AtomicBool::new(false),
             me_unauthorized: AtomicBool::new(false),
             me_rate_limited: AtomicBool::new(false),
@@ -148,13 +148,13 @@ impl Fixture {
             rate_limited: AtomicBool::new(false),
             global_scope: AtomicBool::new(false),
             me_calls: AtomicUsize::new(0),
-            retry_after: std::sync::Mutex::new("2".into()),
-            body_retry_after: std::sync::Mutex::new(None),
+            retry_after: parking_lot::Mutex::new("2".into()),
+            body_retry_after: parking_lot::Mutex::new(None),
             limit_on_next_page: AtomicBool::new(false),
             unauthorized_until_refresh: AtomicBool::new(false),
-            retire_during_lookup: std::sync::Mutex::new(None),
-            replace_destination_during_lookup: std::sync::Mutex::new(None),
-            member_roles: std::sync::Mutex::new(std::collections::HashMap::new()),
+            retire_during_lookup: parking_lot::Mutex::new(None),
+            replace_destination_during_lookup: parking_lot::Mutex::new(None),
+            member_roles: parking_lot::Mutex::new(std::collections::HashMap::new()),
             member_unauthorized: AtomicBool::new(false),
             member_failed: AtomicBool::new(false),
             member_rate_limited: AtomicBool::new(false),
@@ -184,7 +184,7 @@ impl Fixture {
                         if handler.member_unauthorized.load(Ordering::SeqCst) {
                             return StatusCode::UNAUTHORIZED.into_response();
                         }
-                        match handler.member_roles.lock().unwrap().get(&guild) {
+                        match handler.member_roles.lock().get(&guild) {
                             Some(roles) => Json(serde_json::json!({ "roles": roles })).into_response(),
                             None => StatusCode::NOT_FOUND.into_response(),
                         }
@@ -199,19 +199,19 @@ impl Fixture {
                         handler.token_calls.fetch_add(1, Ordering::SeqCst);
                         if handler.refresh_rate_limited.load(Ordering::SeqCst) {
                             let mut headers = HeaderMap::new();
-                            let retry_after = handler.retry_after.lock().unwrap().clone();
+                            let retry_after = handler.retry_after.lock().clone();
                             if !retry_after.is_empty() {
                                 headers.insert(axum::http::header::RETRY_AFTER, retry_after.parse().unwrap());
                             }
                             let mut body = serde_json::json!({"error": "rate limited"});
-                            if let Some(seconds) = *handler.body_retry_after.lock().unwrap() {
+                            if let Some(seconds) = *handler.body_retry_after.lock() {
                                 body["retry_after"] = serde_json::json!(seconds);
                             }
                             return (StatusCode::TOO_MANY_REQUESTS, headers, Json(body)).into_response();
                         }
                         if handler.refresh_server_failed.load(Ordering::SeqCst) {
                             let mut headers = HeaderMap::new();
-                            if let Some(wait) = handler.refresh_server_retry_after.lock().unwrap().as_ref() {
+                            if let Some(wait) = handler.refresh_server_retry_after.lock().as_ref() {
                                 headers.insert(axum::http::header::RETRY_AFTER, wait.parse().unwrap());
                             }
                             if handler.spent_budget.load(Ordering::SeqCst) {
@@ -289,13 +289,12 @@ impl Fixture {
                         let db = handler
                             .replace_destination_during_lookup
                             .lock()
-                            .unwrap()
                             .take();
                         if let Some(db) = db {
                             db::enroll_test_dashboard_guild(&db, 20, 101).await.unwrap();
                         }
                     }
-                    let retire = handler.retire_during_lookup.lock().unwrap().take();
+                    let retire = handler.retire_during_lookup.lock().take();
                     if let Some(db) = retire {
                         db::retire_guild_enrollment(&db, 10, 100).await.unwrap();
                     }
@@ -317,9 +316,9 @@ impl Fixture {
                     } else if query.contains_key("after") {
                         Vec::new()
                     } else {
-                        handler.guilds.lock().unwrap().clone()
+                        handler.guilds.lock().clone()
                     };
-                    let gate = handler.guild_responses.lock().unwrap().remove(bearer);
+                    let gate = handler.guild_responses.lock().remove(bearer);
                     if let Some(gate) = gate {
                         gate.captured.notify_one();
                         gate.release.notified().await;
@@ -769,7 +768,7 @@ async fn current_enrollment_allows_access_but_live_permission_revocation_wins_ov
         StatusCode::OK
     );
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     let (status, body) = f
         .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"revoked"}"#)
         .await;
@@ -839,7 +838,7 @@ async fn copy_requires_manage_permission_on_source_for_guild_and_global_destinat
             .unwrap();
     }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(20)];
+    *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
     for (destination, prefix) in [(20, "destination"), (0, "global")] {
         let (status, body) = f
             .request(
@@ -927,7 +926,7 @@ async fn guild_list_rate_limit_is_temporary_and_does_not_refresh() {
     let f = Fixture::new(false).await;
     f.enroll(10).await;
     f.discord.rate_limited.store(true, Ordering::SeqCst);
-    *f.discord.body_retry_after.lock().unwrap() = Some(4.5);
+    *f.discord.body_retry_after.lock() = Some(4.5);
     let response = f
         .router
         .clone()
@@ -1114,7 +1113,7 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
         last_guild_observation
     );
 
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
     f.discord.global_scope.store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -1171,7 +1170,7 @@ async fn display_cache_churn_keeps_hot_users_and_evicts_cold_payloads() {
 #[tokio::test]
 async fn display_keeps_cached_guilds_when_the_user_cache_is_cold_during_a_global_cooldown() {
     let f = Fixture::new(false).await;
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
     f.discord.global_scope.store(true, Ordering::SeqCst);
     let limited = f
@@ -1218,7 +1217,7 @@ async fn display_keeps_cached_guilds_when_the_user_cache_is_cold_during_a_global
 #[tokio::test]
 async fn display_keeps_cached_guilds_when_a_global_limit_blocks_the_profile_refresh() {
     let f = Fixture::new(false).await;
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
     f.discord.global_scope.store(true, Ordering::SeqCst);
     age_user_cache(&f.app, 42);
@@ -1251,7 +1250,7 @@ async fn stale_display_discovery_stays_incomplete_until_cooldown_expires() {
     let f = Fixture::new(false).await;
     let received = f.app.oauth.freeze_test_time();
     age_guild_cache(&f.app, 42);
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
 
     for attempt in 1..=2 {
@@ -1267,7 +1266,7 @@ async fn stale_display_discovery_stays_incomplete_until_cooldown_expires() {
 
     // Cross the original cooldown boundary so the next request must evict it.
     f.discord.rate_limited.store(false, Ordering::SeqCst);
-    *f.discord.guilds.lock().unwrap() = vec![managed_guild(20)];
+    *f.discord.guilds.lock() = vec![managed_guild(20)];
     f.app.oauth.set_test_time(
         received + std::time::Duration::from_secs(120),
         oauth::TEST_RECEIVED_MS + 120_000,
@@ -1285,7 +1284,7 @@ async fn guild_list_cooldown_survives_a_new_api_process() {
     let received = f.app.oauth.freeze_test_time();
     f.enroll(10).await;
     f.app.guild_cache.clear();
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
     let (status, _) = f.request("POST", "/api/guilds/10/cases/case-1", "{}").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -1438,7 +1437,7 @@ async fn revoked_permission_stays_denied_after_token_refresh() {
         .unauthorized_until_refresh
         .store(true, Ordering::SeqCst);
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     let (status, _) = f
         .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"nope"}"#)
         .await;
@@ -1454,7 +1453,7 @@ async fn revoked_permission_stays_denied_after_token_refresh() {
 async fn retirement_during_discord_authorization_blocks_the_settings_write() {
     let f = Fixture::new(false).await;
     f.enroll(10).await;
-    *f.discord.retire_during_lookup.lock().unwrap() = Some(f.app.db.clone());
+    *f.discord.retire_during_lookup.lock() = Some(f.app.db.clone());
     let (status, body) = f
         .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"too late"}"#)
         .await;
@@ -1468,11 +1467,7 @@ async fn retirement_during_discord_authorization_blocks_the_settings_write() {
 #[tokio::test]
 async fn out_of_range_guild_ids_cannot_wrap_into_database_scopes() {
     let f = Fixture::new(true).await;
-    f.discord
-        .guilds
-        .lock()
-        .unwrap()
-        .push(managed_guild(u64::MAX));
+    f.discord.guilds.lock().push(managed_guild(u64::MAX));
     let (status, body) = f
         .request(
             "PUT",
@@ -1496,7 +1491,7 @@ async fn copy_cannot_write_destination_replaced_after_its_authorization() {
     db::patch_settings(&f.app.db, 10, Some(Some("source".into())), None, None)
         .await
         .unwrap();
-    *f.discord.replace_destination_during_lookup.lock().unwrap() = Some(f.app.db.clone());
+    *f.discord.replace_destination_during_lookup.lock() = Some(f.app.db.clone());
     let (status, body) = f
         .request(
             "POST",
@@ -2329,7 +2324,7 @@ async fn action_visibility_cancellation_and_admission_follow_current_action_perm
     let mut manage_only = managed_guild(10);
     manage_only.permissions = Some(oauth::PermissionsField::Number(1 << 5));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![manage_only];
+    *f.discord.guilds.lock() = vec![manage_only];
     let (status, history) = f.request("GET", "/api/guilds/10/actions", "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(history.as_array().unwrap().len(), 1);
@@ -2354,7 +2349,7 @@ async fn action_visibility_cancellation_and_admission_follow_current_action_perm
     let mut ban_only = managed_guild(10);
     ban_only.permissions = Some(oauth::PermissionsField::Number(1 << 2));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![ban_only];
+    *f.discord.guilds.lock() = vec![ban_only];
     let (_, history) = f.request("GET", "/api/guilds/10/actions", "").await;
     assert_eq!(history.as_array().unwrap().len(), 1);
     assert_eq!(history[0]["id"], unban["id"]);
@@ -2371,7 +2366,7 @@ async fn action_visibility_cancellation_and_admission_follow_current_action_perm
         StatusCode::BAD_REQUEST
     );
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     assert_eq!(
         f.request("GET", "/api/guilds/10/actions", "").await.0,
         StatusCode::BAD_REQUEST
@@ -2405,7 +2400,7 @@ async fn ban_and_reason_edit_routes_require_ban_members_and_page_membership() {
     let mut manage_only = managed_guild(10);
     manage_only.permissions = Some(oauth::PermissionsField::Number(1 << 5));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![manage_only];
+    *f.discord.guilds.lock() = vec![manage_only];
     let (status, denied) = f
         .request("POST", "/api/guilds/10/ban", &ban("denied", 1))
         .await;
@@ -2423,7 +2418,7 @@ async fn ban_and_reason_edit_routes_require_ban_members_and_page_membership() {
     let mut ban_only = managed_guild(10);
     ban_only.permissions = Some(oauth::PermissionsField::Number(1 << 2));
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![ban_only];
+    *f.discord.guilds.lock() = vec![ban_only];
     for (method, path, body) in [
         ("POST", "/api/guilds/10/ban".to_owned(), ban("no-page", 1)),
         ("PUT", reason_path.clone(), edit.clone()),
@@ -2474,7 +2469,7 @@ async fn ban_and_reason_edit_routes_require_ban_members_and_page_membership() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{blank}");
     // The list itself stays a dashboard read.
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![managed_guild(10)];
+    *f.discord.guilds.lock() = vec![managed_guild(10)];
     let (_, listed) = f.request("POST", "/api/guilds/10/bans", "").await;
     let row = &listed["bans"][0];
     assert_eq!(row["reason"], "Spamming", "the original stays visible");
@@ -2872,7 +2867,7 @@ async fn walk_ban_pages(f: &Fixture, query: &str, total: usize) -> Vec<i64> {
 async fn queued_ban_handoff_lists_the_ban_after_the_bot_confirms_it() {
     use jmodguard_bot::action_worker::{DiscordActions, Outcome, WorkerLimits};
 
-    struct Bans(std::sync::Mutex<Vec<(i64, i64, u8, String)>>);
+    struct Bans(parking_lot::Mutex<Vec<(i64, i64, u8, String)>>);
     #[async_trait::async_trait]
     impl DiscordActions for Bans {
         async fn membership_matches(&self, _: &db::BotAction) -> anyhow::Result<bool> {
@@ -2895,10 +2890,7 @@ async fn queued_ban_handoff_lists_the_ban_after_the_bot_confirms_it() {
             Ok(None)
         }
         async fn ban(&self, guild: i64, user: i64, days: u8, reason: &str) -> Outcome {
-            self.0
-                .lock()
-                .unwrap()
-                .push((guild, user, days, reason.to_owned()));
+            self.0.lock().push((guild, user, days, reason.to_owned()));
             Outcome {
                 state: "succeeded",
                 code: "banned",
@@ -2926,7 +2918,7 @@ async fn queued_ban_handoff_lists_the_ban_after_the_bot_confirms_it() {
     .await
     .unwrap();
     assert_eq!(
-        *discord.0.lock().unwrap(),
+        *discord.0.lock(),
         vec![(10, 99, 0, "banned via WebUI".to_owned())]
     );
     let (_, history) = f.request("POST", "/api/guilds/10/actions", "").await;
@@ -3481,11 +3473,7 @@ async fn onboarding_role_removal_delegated_settings_cannot_change_or_activate_po
     // the writer receives a privileged proposed change.
     let bot = f.attach_save_writer().await;
     demote_to_member(&f).await;
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
 
     let id = jmodguard::onboarding_trap::RULE_ID;
     let path = format!("/api/guilds/10/rules/{id}");
@@ -4039,7 +4027,7 @@ async fn moderation_pages_require_loaded_membership_and_current_permissions() {
         );
     }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     for route in ["events", "bans", "stats"] {
         assert_eq!(
             f.request("GET", &format!("/api/guilds/10/{route}"), "")
@@ -4397,7 +4385,7 @@ async fn individual_configuration_reads_require_page_membership_and_fresh_guild_
         assert_eq!(f.request("GET", &path, "").await.0, StatusCode::OK);
     }
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     for suffix in configuration_read_routes() {
         assert_eq!(
             f.request("GET", &format!("/api/guilds/10/{suffix}"), "")
@@ -5014,7 +5002,7 @@ async fn enabled_only_command_updates_require_manage_server() {
     let mut guild = managed_guild(10);
     guild.permissions = Some(oauth::PermissionsField::Number(1 << 2));
     tests::seed_auth_caches(&f.app, 42, vec![guild.clone()]);
-    *f.discord.guilds.lock().unwrap() = vec![guild];
+    *f.discord.guilds.lock() = vec![guild];
     let (status, body) = f
         .request(
             "PUT",
@@ -5424,7 +5412,7 @@ async fn administrator_can_delete_cases_and_offline_stores_fail_closed() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let id = body["cases"][0].as_str().unwrap().to_owned();
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap()[0].owner = true;
+    f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
     let (status, deleted) = f
         .request("DELETE", &format!("/api/guilds/10/cases/{id}"), "")
@@ -5552,7 +5540,7 @@ async fn case_delete_reports_cleanup_pending_when_object_cleanup_fails() {
     std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
 
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap()[0].owner = true;
+    f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
     let (status, deleted) = f
         .request("DELETE", &format!("/api/guilds/10/cases/{id}"), "")
@@ -5617,7 +5605,7 @@ async fn case_delete_and_retry_ignore_retired_backup_queue() {
         .await;
     assert_ne!(denied, StatusCode::OK);
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap()[0].owner = true;
+    f.discord.guilds.lock()[0].owner = true;
     f.app.guild_cache.clear();
     f.app.db.with_conn(|c|{c.execute_batch_bounded("CREATE TRIGGER review_fail BEFORE INSERT ON backup_cleanup_intents BEGIN SELECT RAISE(ABORT,'injected'); END", 64 * 1024 * 1024)?;Ok(())}).await.unwrap();
     let (status, first) = f.request("DELETE", &url, "").await;
@@ -5937,7 +5925,7 @@ async fn session_guild_requests_reuse_coalesce_and_refetch_after_expiry() {
 async fn warm_authorization_shares_guilds_without_leaking_preview_permissions() {
     let f = Fixture::new(true).await;
     f.enroll(10).await;
-    *f.discord.guilds.lock().unwrap() = (1..=200)
+    *f.discord.guilds.lock() = (1..=200)
         .map(|id| oauth::DiscordGuild {
             name: format!("synthetic guild {id}"),
             icon: Some(format!("icon-{id}")),
@@ -6069,12 +6057,11 @@ async fn guild_reads_reuse_the_snapshot_for_minutes_and_refresh_it_in_the_backgr
     // Discord has removed Manage Server. Requests past the refresh point
     // still get the cached answer at once, and share one background request.
     expire_auth_cache(&f.app, revalidating_age()).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     let refresh = Arc::new(GuildResponseGate::default());
     f.discord
         .guild_responses
         .lock()
-        .unwrap()
         .insert("Bearer fixture-token", Arc::clone(&refresh));
     let (a, b, c, ()) = tokio::join!(
         f.request("GET", "/api/guilds/10/config", ""),
@@ -6174,7 +6161,7 @@ async fn rate_limited_background_refresh_serves_the_snapshot_until_the_cooldown_
 
     expire_auth_cache(&f.app, revalidating_age()).await;
     let received = f.app.oauth.freeze_test_time();
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.rate_limited.store(true, Ordering::SeqCst);
     assert_eq!(read().await.0, StatusCode::OK);
     background_refreshes_finished(&f.app).await;
@@ -6226,7 +6213,7 @@ async fn gateway_access_marks_invalidate_only_matching_snapshots() {
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
 
     // This user's roles changed in guild 10: Discord is asked at once.
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();
@@ -6241,7 +6228,7 @@ async fn gateway_access_marks_invalidate_only_matching_snapshots() {
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 2);
 
     // A guild-wide change (roles or owner) does the same for every member.
-    *f.discord.guilds.lock().unwrap() = vec![managed_guild(10), managed_guild(20)];
+    *f.discord.guilds.lock() = vec![managed_guild(10), managed_guild(20)];
     db::record_access_marks(&f.app.db, vec![10], vec![])
         .await
         .unwrap();
@@ -6387,7 +6374,7 @@ async fn copy_uses_one_permission_snapshot() {
             "one access-mark snapshot (begin, select, end)"
         );
 
-        *f.discord.guilds.lock().unwrap() = [10, 20]
+        *f.discord.guilds.lock() = [10, 20]
             .into_iter()
             .filter(|guild| *guild != revoked)
             .map(managed_guild)
@@ -6426,7 +6413,7 @@ async fn display_publishes_new_guilds_during_profile_cooldown() {
     f.enroll(20).await;
     tests::seed_auth_caches(&f.app, 42, vec![managed_guild(10)]);
     age_user_cache(&f.app, 42);
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.me_rate_limited.store(true, Ordering::SeqCst);
 
     let (status, body) = f.request("GET", "/api/guilds/10/config", "").await;
@@ -6458,11 +6445,7 @@ async fn authorization_snapshots_are_not_shared_between_sessions_or_tokens() {
     require_auth_fresh(&f.app, &first)
         .await
         .unwrap_or_else(|error| panic!("{:#}", error.0));
-    f.discord
-        .guilds
-        .lock()
-        .unwrap_or_else(|error| panic!("{error}"))
-        .clear();
+    f.discord.guilds.lock().clear();
     assert!(
         require_auth_fresh(&f.app, &second)
             .await
@@ -6494,7 +6477,6 @@ async fn background_guild_observation_supersedes_overlapping_foreground_response
     f.discord
         .guild_responses
         .lock()
-        .unwrap()
         .insert("Bearer refreshed-token", Arc::clone(&foreground));
     let old_request = {
         let app = Arc::clone(&f.app);
@@ -6516,12 +6498,11 @@ async fn background_guild_observation_supersedes_overlapping_foreground_response
     .await
     .expect("foreground captures the old list");
 
-    *f.discord.guilds.lock().unwrap() = vec![managed_guild(20)];
+    *f.discord.guilds.lock() = vec![managed_guild(20)];
     let background = Arc::new(GuildResponseGate::default());
     f.discord
         .guild_responses
         .lock()
-        .unwrap()
         .insert("Bearer fixture-token", Arc::clone(&background));
     assert_eq!(read().await.0, StatusCode::OK);
     tokio::time::timeout(
@@ -6561,7 +6542,6 @@ async fn delayed_guild_follower_keeps_the_original_observation() {
     f.discord
         .guild_responses
         .lock()
-        .unwrap()
         .insert("Bearer fixture-token", Arc::clone(&gate));
     let mut leader = std::pin::pin!(f.app.oauth.my_guilds_at(42, "fixture-token", 0));
     tokio::select! {
@@ -6581,7 +6561,7 @@ async fn delayed_guild_follower_keeps_the_original_observation() {
     }
     gate.release.notify_one();
     let (leader_observed_at, leader_guilds) = leader.await.unwrap();
-    *f.discord.guilds.lock().unwrap() = vec![managed_guild(20)];
+    *f.discord.guilds.lock() = vec![managed_guild(20)];
     let session = tests::session_for_user(42).await;
     session
         .insert(SESSION_TOKEN, "refreshed-token")
@@ -6691,7 +6671,7 @@ async fn owner_routes_reject_a_discord_administrator() {
         permissions: Some(oauth::PermissionsField::Number((1 << 3) | (1 << 5))),
         ..managed_guild(10)
     };
-    *f.discord.guilds.lock().unwrap() = vec![admin.clone()];
+    *f.discord.guilds.lock() = vec![admin.clone()];
     tests::seed_auth_caches(&f.app, 42, vec![admin]);
     f.enroll(10).await;
     let (status, me) = f.request("POST", "/api/me", "").await;
@@ -7027,7 +7007,7 @@ async fn assert_refresh_wait(f: &Fixture, expected: std::time::Duration) {
 }
 
 fn clear_oauth_budget(f: &Fixture) {
-    *f.app.oauth.guild_list.lock().unwrap() = oauth::GuildListGate::new();
+    *f.app.oauth.guild_list.lock() = oauth::GuildListGate::new();
 }
 
 // Like expire_auth_cache, move only the production deadline; no real sleeps.
@@ -7052,8 +7032,8 @@ async fn temporary_refresh_body_retry_after_and_local_budget_keep_sessions() {
             .unauthorized_until_refresh
             .store(true, Ordering::SeqCst);
         f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
-        *f.discord.retry_after.lock().unwrap() = String::new();
-        *f.discord.body_retry_after.lock().unwrap() = Some(30.0);
+        *f.discord.retry_after.lock() = String::new();
+        *f.discord.body_retry_after.lock() = Some(30.0);
         if local_budget {
             // Another session spent the same user's token budget before this request.
             assert!(
@@ -7177,7 +7157,7 @@ async fn temporary_refresh_hold_never_extends_permission_snapshot_or_copy_author
         .unauthorized_until_refresh
         .store(true, Ordering::SeqCst);
     f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
-    *f.discord.retry_after.lock().unwrap() = "30".into();
+    *f.discord.retry_after.lock() = "30".into();
     assert_eq!(
         f.request("GET", "/api/guilds/10/config", "").await.0,
         StatusCode::TOO_MANY_REQUESTS
@@ -7187,7 +7167,7 @@ async fn temporary_refresh_hold_never_extends_permission_snapshot_or_copy_author
         StatusCode::OK
     );
     expire_auth_cache(&f.app, GUILD_AUTH_MAX_STALE).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     assert_eq!(f.request("POST", "/api/me", "").await.0, StatusCode::OK);
     for (method, path, request) in [
         ("GET", "/api/guilds/10/config", ""),
@@ -7256,7 +7236,7 @@ async fn temporary_refresh_server_retry_after_overrides_default_backoff() {
     f.discord
         .refresh_server_failed
         .store(true, Ordering::SeqCst);
-    *f.discord.refresh_server_retry_after.lock().unwrap() = Some("30".into());
+    *f.discord.refresh_server_retry_after.lock() = Some("30".into());
     f.discord.spent_budget.store(true, Ordering::SeqCst);
     assert_eq!(
         f.request("GET", "/api/guilds/10/config", "").await.0,
@@ -7326,7 +7306,7 @@ async fn coordinator_authenticate_sign_out_cycles_release_entries() {
 
 // Move lifecycle timestamps like the existing snapshot/refresh deadline helpers.
 fn allow_coordinator_sweep(app: &ApiState) {
-    *app.auth_sessions_swept_at.lock().unwrap() = None;
+    *app.auth_sessions_swept_at.lock() = None;
 }
 
 async fn assert_coordinator_payload_released(entry: &tokio::sync::Mutex<SessionAuth>) {
@@ -7521,13 +7501,13 @@ async fn refresh_server_waits_are_capped_without_overflow() {
             .store(true, Ordering::SeqCst);
         if rate_limited {
             f.discord.refresh_rate_limited.store(true, Ordering::SeqCst);
-            *f.discord.retry_after.lock().unwrap() = header;
-            *f.discord.body_retry_after.lock().unwrap() = body;
+            *f.discord.retry_after.lock() = header;
+            *f.discord.body_retry_after.lock() = body;
         } else {
             f.discord
                 .refresh_server_failed
                 .store(true, Ordering::SeqCst);
-            *f.discord.refresh_server_retry_after.lock().unwrap() = Some(header);
+            *f.discord.refresh_server_retry_after.lock() = Some(header);
         }
         let (status, response) = f.request("POST", "/api/me", "").await;
         assert_eq!(
@@ -8090,7 +8070,7 @@ async fn fresh_login_config_refetches_only_after_callback_snapshot_freshness_exp
 }
 
 #[derive(Clone, Default)]
-struct DiscordRateLimitLog(Arc<std::sync::Mutex<Vec<String>>>);
+struct DiscordRateLimitLog(Arc<parking_lot::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for DiscordRateLimitLog {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -8103,7 +8083,7 @@ impl tracing::Subscriber for DiscordRateLimitLog {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         if event.fields().any(|field| field.name() == "route_key") {
-            self.0.lock().unwrap().push(format!("{event:?}"));
+            self.0.lock().push(format!("{event:?}"));
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
@@ -8138,8 +8118,8 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
 
     let mut f = Fixture::new(false).await;
     f.enroll(10).await;
-    *f.discord.retry_after.lock().unwrap() = "120".into();
-    *f.discord.body_retry_after.lock().unwrap() = Some(119.25);
+    *f.discord.retry_after.lock() = "120".into();
+    *f.discord.body_retry_after.lock() = Some(119.25);
     f.discord.rate_limited.store(true, Ordering::SeqCst);
 
     let logs = DiscordRateLimitLog::default();
@@ -8160,7 +8140,7 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
     assert!(f.app.guild_cache.is_empty());
     assert_eq!(f.discord.calls.load(Ordering::SeqCst), 1);
     assert_eq!(f.discord.me_calls.load(Ordering::SeqCst), 1);
-    let records = logs.0.lock().unwrap().clone();
+    let records = logs.0.lock().clone();
     assert_eq!(records.len(), 1, "{records:?}");
     let event = &records[0];
     for field in [
@@ -8206,7 +8186,7 @@ async fn fresh_login_during_discord_429_has_identity_and_retries_discovery() {
 async fn restarted_api_preserves_scoped_discord_wait_and_displays_new_sessions() {
     for global in [false, true] {
         let mut f = Fixture::new(false).await;
-        *f.discord.retry_after.lock().unwrap() = "120".into();
+        *f.discord.retry_after.lock() = "120".into();
         f.discord.rate_limited.store(true, Ordering::SeqCst);
         f.discord.global_scope.store(global, Ordering::SeqCst);
         login_without_cached_discord_data(&mut f).await;
@@ -8558,7 +8538,7 @@ async fn known_bad_image_routes_require_current_page_and_live_permission() {
         StatusCode::OK
     );
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    f.discord.guilds.lock().unwrap().clear();
+    f.discord.guilds.lock().clear();
     assert_ne!(
         f.request("POST", "/api/guilds/10/known-bad-images", &body)
             .await
@@ -10129,7 +10109,7 @@ async fn removed_case_list_checks_for_a_row_past_the_maximum_page() {
     let f = Fixture::new(false).await;
     let mut admin = managed_guild(10);
     admin.owner = true;
-    *f.discord.guilds.lock().unwrap() = vec![admin.clone()];
+    *f.discord.guilds.lock() = vec![admin.clone()];
     tests::seed_auth_caches(&f.app, 42, vec![admin]);
     let enrollment = f.enroll_and_activate(10).await;
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
@@ -10684,7 +10664,7 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
         member_guild(60),
     ];
     guilds.extend((61..255).map(member_guild));
-    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    *f.discord.guilds.lock() = guilds.clone();
     tests::seed_auth_caches(app, 42, guilds);
     f.enroll(10).await;
     db::enroll_guild(&app.db, 40, 100).await.unwrap();
@@ -10782,7 +10762,7 @@ async fn managed_server_statuses_use_current_discord_permissions_and_hide_other_
 
     // A grant-only mark for a guild previously below Manage Server must
     // invalidate the populated snapshot, even without any mark for 10.
-    *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(60)];
+    *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(60)];
     db::record_access_marks(&app.db, vec![], vec![(60, 42)])
         .await
         .unwrap();
@@ -10840,7 +10820,7 @@ async fn server_enrollments_include_discord_role_and_active_member_count() {
         departed_guild,
         rejoined_guild,
     ];
-    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    *f.discord.guilds.lock() = guilds.clone();
     tests::seed_auth_caches(app, 42, guilds);
 
     // Active enrolled guild with recorded join info -> member_count present.
@@ -11032,7 +11012,7 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
             StatusCode::FORBIDDEN,
             "trusted origin is required"
         );
-        *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(20)];
+        *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
         db::record_access_marks(db, vec![], vec![(10, 42)])
             .await
             .unwrap();
@@ -11044,7 +11024,7 @@ async fn managed_server_removal_preserves_data_and_fences_stale_requests() {
                 .is_empty()
         );
 
-        *f.discord.guilds.lock().unwrap() = vec![managed_guild(10), managed_guild(20)];
+        *f.discord.guilds.lock() = vec![managed_guild(10), managed_guild(20)];
         db::record_access_marks(db, vec![], vec![(10, 42)])
             .await
             .unwrap();
@@ -11328,7 +11308,7 @@ async fn server_enrollment_application_reports_unavailable_reservations_without_
 
     let guilds = vec![member_guild(10), managed_guild(20)];
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    *f.discord.guilds.lock() = guilds.clone();
     tests::seed_auth_caches(&f.app, 42, guilds);
     let (status, profile) = applicant("/api/server-enrollments", "").await;
     assert_eq!(status, StatusCode::OK, "{profile}");
@@ -12488,18 +12468,12 @@ fn member_guild(id: u64) -> oauth::DiscordGuild {
 /// Become a plain member (no Manage Server) of both fixture guilds.
 async fn demote_to_member(f: &Fixture) {
     expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-    *f.discord.guilds.lock().unwrap() = vec![member_guild(10), member_guild(20)];
+    *f.discord.guilds.lock() = vec![member_guild(10), member_guild(20)];
     tests::seed_auth_caches(&f.app, 42, vec![member_guild(10), member_guild(20)]);
 }
 
 async fn expire_member_roles(app: &ApiState) {
-    let slots: Vec<_> = app
-        .member_roles
-        .lock()
-        .unwrap()
-        .values()
-        .map(Arc::clone)
-        .collect();
+    let slots: Vec<_> = app.member_roles.lock().values().map(Arc::clone).collect();
     for slot in slots {
         if let Some((at, ..)) = &mut *slot.lock().await {
             *at = std::time::Instant::now()
@@ -12561,11 +12535,7 @@ async fn dashboard_role_cannot_use_settings_routes() {
     assert_eq!(status, StatusCode::ACCEPTED, "{action}");
 
     demote_to_member(&f).await;
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     set_access_roles(
         &f,
         10,
@@ -12740,7 +12710,6 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
     f.discord
         .member_roles
         .lock()
-        .unwrap()
         .extend([(10, vec!["555".to_owned()]), (20, vec!["555".to_owned()])]);
     let (status, me) = f.request("POST", "/api/me", "").await;
     assert_eq!(status, StatusCode::OK, "{me}");
@@ -12896,11 +12865,7 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
 
     // Roles are reused for the TTL, then a removed role loses access.
     let calls = f.discord.member_calls.load(Ordering::SeqCst);
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, Vec::new());
+    f.discord.member_roles.lock().insert(10, Vec::new());
     let (status, _) = f.request("POST", "/api/guilds/10/stats", "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls);
@@ -12910,20 +12875,12 @@ async fn role_mapped_moderator_reaches_only_that_guild_at_its_level() {
     assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls + 1);
 
     // A gateway role change for this member reads the roles again at once.
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     expire_member_roles(&f.app).await;
     let (status, body) = f.request("POST", "/api/guilds/10/stats", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(f.discord.member_calls.load(Ordering::SeqCst), calls + 2);
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, Vec::new());
+    f.discord.member_roles.lock().insert(10, Vec::new());
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();
@@ -12950,7 +12907,6 @@ async fn role_access_fails_closed_without_the_member_scope() {
     f.discord
         .member_roles
         .lock()
-        .unwrap()
         .insert(10, vec!["555".to_owned()]);
     f.discord.member_unauthorized.store(true, Ordering::SeqCst);
     let (status, denied) = f.request("POST", "/api/guilds/10/stats", "").await;
@@ -12986,12 +12942,11 @@ async fn ban_members_moderator_with_a_settings_role_sees_its_log_channel_work() 
             0
         }));
         expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-        *f.discord.guilds.lock().unwrap() = vec![moderator.clone()];
+        *f.discord.guilds.lock() = vec![moderator.clone()];
         tests::seed_auth_caches(&f.app, 42, vec![moderator]);
         f.discord
             .member_roles
             .lock()
-            .unwrap()
             .insert(10, vec!["555".to_owned()]);
         let body = serde_json::json!({"request_id": action_key("log"), "channel_id": "123"});
         let (status, log) = f
@@ -13044,21 +12999,17 @@ async fn role_cache_stays_bounded_with_live_entries() {
     )
     .await;
     demote_to_member(&f).await;
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     let cached_at = f.app.user_cache.get(&42).unwrap().0;
     for i in 0..MEMBER_ROLES_MAX_ENTRIES {
-        f.app.member_roles.lock().unwrap().insert(
+        f.app.member_roles.lock().insert(
             (1000 + i as u64, 10),
             Arc::new(tokio::sync::Mutex::new(Some((cached_at, vec![555], 0)))),
         );
     }
     let (status, body) = f.request("POST", "/api/guilds/10/stats", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(f.app.member_roles.lock().unwrap().len() <= MEMBER_ROLES_MAX_ENTRIES);
+    assert!(f.app.member_roles.lock().len() <= MEMBER_ROLES_MAX_ENTRIES);
 }
 
 #[tokio::test]
@@ -13075,11 +13026,7 @@ async fn role_discovery_reports_failure_and_recovers_without_signing_out() {
     )
     .await;
     demote_to_member(&f).await;
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     f.discord.member_failed.store(true, Ordering::SeqCst);
     let (status, me) = f.request("POST", "/api/me", "").await;
     assert_eq!(status, StatusCode::OK, "{me}");
@@ -13105,13 +13052,9 @@ async fn role_discovery_retries_member_429_after_cooldown_and_keeps_manage_acces
         }],
     )
     .await;
-    *f.discord.guilds.lock().unwrap() = vec![member_guild(10), managed_guild(20)];
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
-    *f.discord.retry_after.lock().unwrap() = "120".into();
+    *f.discord.guilds.lock() = vec![member_guild(10), managed_guild(20)];
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
+    *f.discord.retry_after.lock() = "120".into();
     f.discord.member_rate_limited.store(true, Ordering::SeqCst);
 
     login_without_cached_discord_data(&mut f).await;
@@ -13225,11 +13168,7 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
         }],
     )
     .await;
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     for kind in [
         "administrator",
         "administrator_manager",
@@ -13258,7 +13197,7 @@ async fn case_removal_role_ids_require_administrator_or_server_owner() {
             _ => 0,
         }));
         expire_auth_cache(&f.app, GUILD_AUTH_CACHE_TTL).await;
-        *f.discord.guilds.lock().unwrap() = vec![guild.clone()];
+        *f.discord.guilds.lock() = vec![guild.clone()];
         tests::seed_auth_caches(&f.app, 42, vec![guild]);
         let privileged = matches!(kind, "administrator" | "administrator_manager" | "owner");
         let expected_case_roles = if privileged {
@@ -14231,7 +14170,7 @@ fn use_guild_permissions(f: &Fixture, permissions: u64) {
             ..managed_guild(id)
         })
         .collect();
-    *f.discord.guilds.lock().unwrap() = guilds.clone();
+    *f.discord.guilds.lock() = guilds.clone();
     tests::seed_auth_caches(&f.app, 42, guilds);
 }
 
@@ -14321,11 +14260,7 @@ async fn deletion_requests_need_a_current_moderator() {
     let (status, denied) = f.request("POST", list, "").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(denied["code"], "moderator_required");
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, vec!["555".into()]);
+    f.discord.member_roles.lock().insert(10, vec!["555".into()]);
     set_access_roles(
         &f,
         10,
@@ -14364,11 +14299,7 @@ async fn deletion_requests_need_a_current_moderator() {
         .request("PUT", "/api/guilds/10/settings", r#"{"prefix":"?"}"#)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    f.discord
-        .member_roles
-        .lock()
-        .unwrap()
-        .insert(10, Vec::new());
+    f.discord.member_roles.lock().insert(10, Vec::new());
     db::record_access_marks(&f.app.db, vec![], vec![(10, 42)])
         .await
         .unwrap();

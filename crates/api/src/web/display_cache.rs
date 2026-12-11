@@ -1,7 +1,8 @@
 //! Bounded process-local display data for Discord profiles and guild lists.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::GuildList;
@@ -69,10 +70,7 @@ impl<T> DisplayCache<T> {
 
     // Release the lock before a caller clones a list or uses it for display.
     pub(super) fn get(&self, user: &u64) -> Option<Arc<(Instant, T)>> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut entries = self.entries.lock();
         let entry = entries.users.get_mut(user)?;
         let data = Arc::clone(&entry.data);
         let now = Instant::now();
@@ -85,10 +83,7 @@ impl<T> DisplayCache<T> {
     /// Observations from concurrent logins can finish in any order. Keep the
     /// newer retained value, and skip weighing older and reused snapshots.
     pub(super) fn insert(&self, user: u64, data: (Instant, T)) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut entries = self.entries.lock();
         let last_observed_at = entries
             .users
             .get(&user)
@@ -128,19 +123,19 @@ impl<T> DisplayCache<T> {
     where
         T: Clone,
     {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock();
         let entry = entries.users.get_mut(user).expect("seeded display cache");
         Arc::make_mut(&mut entry.data).0 = observed_at;
     }
 
     #[cfg(test)]
     pub(super) fn remove(&self, user: &u64) {
-        self.entries.lock().unwrap().evict(user);
+        self.entries.lock().evict(user);
     }
 
     #[cfg(test)]
     pub(super) fn clear(&self) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock();
         entries.users.clear();
         entries.recency.clear();
         entries.payload_bytes = 0;
@@ -149,12 +144,12 @@ impl<T> DisplayCache<T> {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.lock().unwrap().users.is_empty()
+        self.entries.lock().users.is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn usage(&self) -> (usize, usize) {
-        let entries = self.entries.lock().unwrap();
+        let entries = self.entries.lock();
         assert!(entries.users.len() <= self.max_users);
         assert!(entries.payload_bytes <= self.max_payload_bytes);
         (entries.users.len(), entries.payload_bytes)
