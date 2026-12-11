@@ -65,6 +65,7 @@
     "../../frontend/dashboard-ui.js",
     "../../frontend/settings-ui.js",
     "../../frontend/templates-and-logs-ui.js",
+    "../../frontend/spam-lists-ui.js",
     "../webui/mantine.js"
   ]
 }
