@@ -40,7 +40,6 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").CommandDefWire} CommandDefWire
  * @typedef {import("./api-types.d.ts").GuildConfigResponseWire} GuildConfigResponseWire
  * @typedef {import("./command-model.js").CommandBehaviorFieldSpec} CommandBehaviorFieldSpec
- * @typedef {import("./command-model.js").CommandNameDirectory} CommandNameDirectory
  * @typedef {import("./command-model.js").PlanStep} PlanStep
  */
 
@@ -74,12 +73,7 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {CommandNameDirectory & {
- *   status?: "loading" | "loaded" | "failed" | "unavailable",
- *   channels?: readonly { id: string, name: string }[],
- *   mediaPresetChannelKinds?: readonly string[],
- *   users?: Map<string, string>,
- * }} ServerNamesDirectory
+ * @typedef {import("./id-picker-ui.js").ServerNamesState} ServerNamesDirectory
  */
 
 /**
