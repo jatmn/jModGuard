@@ -139,17 +139,28 @@ pub async fn retry_deferred_discord_audit_links(app: &BotState, guild: Option<u6
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn remember_owned_application(
-    app: &BotState,
-    enrollment: Option<db::GuildEnrollment>,
+struct OwnedApplicationRef<'a> {
     action: CaseAction,
-    outcome: &CaseOutcome,
+    outcome: &'a CaseOutcome,
     subject: u64,
     case_id: CaseId,
     operation_id: CaseId,
     expects_discord_audit: bool,
+}
+
+async fn remember_owned_application(
+    app: &BotState,
+    enrollment: Option<db::GuildEnrollment>,
+    owned: OwnedApplicationRef<'_>,
 ) {
+    let OwnedApplicationRef {
+        action,
+        outcome,
+        subject,
+        case_id,
+        operation_id,
+        expects_discord_audit,
+    } = owned;
     if !registers_in_process_audit_pending(&action, outcome, expects_discord_audit) || subject == 0
     {
         return;
@@ -188,39 +199,43 @@ pub(crate) async fn remember_recorded_application(
     remember_owned_application(
         app,
         Some(enrollment),
-        data.action.clone(),
-        &data.outcome,
-        subject,
-        case_id,
-        operation_id.clone(),
-        expects_discord_audit,
+        OwnedApplicationRef {
+            action: data.action.clone(),
+            outcome: &data.outcome,
+            subject,
+            case_id,
+            operation_id: operation_id.clone(),
+            expects_discord_audit,
+        },
     )
     .await;
 }
 
+/// Case facts recorded by [`record`] and [`record_application`].
+pub struct CaseEntry {
+    pub action: CaseAction,
+    pub outcome: CaseOutcome,
+    pub subject: u64,
+    pub actor: Option<u64>,
+    pub reason: Option<String>,
+    pub evidence: CaseEvidence,
+}
+
 /// Bot-owned Ban/Unban/Kick recording that later Discord audit events can bind.
-#[expect(clippy::too_many_arguments)]
 pub async fn record_application(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
-    action: CaseAction,
-    outcome: CaseOutcome,
-    subject: u64,
-    actor: Option<u64>,
-    reason: Option<String>,
-    evidence: CaseEvidence,
+    entry: CaseEntry,
 ) -> Option<db::guild_data::CaseId> {
     let operation_id = CaseId::new();
     let pending_enrollment = enrollment.clone();
+    let action = entry.action.clone();
+    let outcome = entry.outcome.clone();
+    let subject = entry.subject;
     let case_id = record(
         app,
         enrollment,
-        action.clone(),
-        outcome.clone(),
-        subject,
-        actor,
-        reason,
-        evidence,
+        entry,
         CaseSource::Application {
             operation_id: operation_id.clone(),
         },
@@ -229,12 +244,14 @@ pub async fn record_application(
     remember_owned_application(
         app,
         pending_enrollment,
-        action,
-        &outcome,
-        subject,
-        case_id.clone(),
-        operation_id,
-        true,
+        OwnedApplicationRef {
+            action,
+            outcome: &outcome,
+            subject,
+            case_id: case_id.clone(),
+            operation_id,
+            expects_discord_audit: true,
+        },
     )
     .await;
     Some(case_id)
@@ -290,20 +307,31 @@ impl ApplicationAttempt {
     }
 }
 
+pub(crate) struct AttemptCaseEntry {
+    pub(crate) action: CaseAction,
+    pub(crate) subject: u64,
+    pub(crate) actor: Option<u64>,
+    pub(crate) reason: Option<String>,
+    pub(crate) evidence: CaseEvidence,
+    pub(crate) operation_id: CaseId,
+}
+
 /// Persist the original application facts before Discord is called.
 /// An attempted case is not an audit binding; settlement does that.
 /// The insert is bounded by the ban-marker deadline and does not hold the ban.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn begin_application_attempt(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
-    action: CaseAction,
-    subject: u64,
-    actor: Option<u64>,
-    reason: Option<String>,
-    evidence: CaseEvidence,
-    operation_id: CaseId,
+    entry: AttemptCaseEntry,
 ) -> Option<ApplicationAttempt> {
+    let AttemptCaseEntry {
+        action,
+        subject,
+        actor,
+        reason,
+        evidence,
+        operation_id,
+    } = entry;
     let enrollment = enrollment?;
     let occurred_at_ms = chrono::Utc::now().timestamp_millis();
     if occurred_at_ms <= 0 {
@@ -458,18 +486,20 @@ pub fn text_excerpt(channel_id: u64, message_id: u64, author_id: u64, text: &str
     }])
 }
 
-#[expect(clippy::too_many_arguments)]
 pub async fn record(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
-    action: CaseAction,
-    outcome: CaseOutcome,
-    subject: u64,
-    actor: Option<u64>,
-    reason: Option<String>,
-    evidence: CaseEvidence,
+    entry: CaseEntry,
     source: CaseSource,
 ) -> Option<db::guild_data::CaseId> {
+    let CaseEntry {
+        action,
+        outcome,
+        subject,
+        actor,
+        reason,
+        evidence,
+    } = entry;
     let enrollment = enrollment?;
     let occurred_at_ms = chrono::Utc::now().timestamp_millis();
     if occurred_at_ms <= 0 {
@@ -600,12 +630,14 @@ mod tests {
             record(
                 &app,
                 Some(old),
-                CaseAction::Ban,
-                CaseOutcome::Succeeded,
-                99,
-                Some(42),
-                Some("old membership private reason".into()),
-                CaseEvidence::Unavailable,
+                CaseEntry {
+                    action: CaseAction::Ban,
+                    outcome: CaseOutcome::Succeeded,
+                    subject: 99,
+                    actor: Some(42),
+                    reason: Some("old membership private reason".into()),
+                    evidence: CaseEvidence::Unavailable,
+                },
                 application_source(),
             )
             .await
@@ -622,12 +654,14 @@ mod tests {
             record(
                 &app,
                 Some(scope.enrollment().clone()),
-                CaseAction::Ban,
-                CaseOutcome::Succeeded,
-                99,
-                None,
-                None,
-                CaseEvidence::Unavailable,
+                CaseEntry {
+                    action: CaseAction::Ban,
+                    outcome: CaseOutcome::Succeeded,
+                    subject: 99,
+                    actor: None,
+                    reason: None,
+                    evidence: CaseEvidence::Unavailable,
+                },
                 application_source(),
             )
             .await
@@ -691,12 +725,14 @@ mod tests {
         let case_id = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            CaseOutcome::Succeeded,
-            99,
-            Some(42),
-            Some("ban".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("ban".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
@@ -753,12 +789,14 @@ mod tests {
         let unmarked = record(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Kick,
-            CaseOutcome::Succeeded,
-            99,
-            None,
-            Some("manual".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Kick,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: None,
+                reason: Some("manual".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
             application_source(),
         )
         .await
@@ -775,12 +813,14 @@ mod tests {
         let owned = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Kick,
-            CaseOutcome::Succeeded,
-            99,
-            Some(42),
-            Some("kick".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Kick,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("kick".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
@@ -802,24 +842,28 @@ mod tests {
         let first = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            CaseOutcome::Succeeded,
-            99,
-            Some(42),
-            Some("ban".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("ban".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
         let second = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            CaseOutcome::Succeeded,
-            99,
-            Some(42),
-            Some("ban".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("ban".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
@@ -867,12 +911,14 @@ mod tests {
         let case_id = record(
             &app,
             Some(enrollment.clone()),
-            data.action.clone(),
-            data.outcome.clone(),
-            99,
-            Some(42),
-            data.reason.clone(),
-            data.evidence.clone(),
+            CaseEntry {
+                action: data.action.clone(),
+                outcome: data.outcome.clone(),
+                subject: 99,
+                actor: Some(42),
+                reason: data.reason.clone(),
+                evidence: data.evidence.clone(),
+            },
             data.source.clone(),
         )
         .await
@@ -981,12 +1027,14 @@ mod tests {
         let first = record(
             &app,
             Some(enrollment.clone()),
-            data.action.clone(),
-            data.outcome.clone(),
-            99,
-            Some(42),
-            data.reason.clone(),
-            data.evidence.clone(),
+            CaseEntry {
+                action: data.action.clone(),
+                outcome: data.outcome.clone(),
+                subject: 99,
+                actor: Some(42),
+                reason: data.reason.clone(),
+                evidence: data.evidence.clone(),
+            },
             data.source.clone(),
         )
         .await
@@ -1035,12 +1083,14 @@ mod tests {
         let second = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Kick,
-            CaseOutcome::Succeeded,
-            99,
-            Some(42),
-            Some("second".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Kick,
+                outcome: CaseOutcome::Succeeded,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("second".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
@@ -1075,12 +1125,14 @@ mod tests {
         let case_id = record_application(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            CaseOutcome::Uncertain,
-            99,
-            Some(42),
-            Some("timeout".into()),
-            CaseEvidence::Unavailable,
+            CaseEntry {
+                action: CaseAction::Ban,
+                outcome: CaseOutcome::Uncertain,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("timeout".into()),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await
         .unwrap();
@@ -1106,12 +1158,14 @@ mod tests {
             record_application(
                 &app,
                 Some(enrollment.clone()),
-                CaseAction::Ban,
-                CaseOutcome::Failed,
-                99,
-                None,
-                None,
-                CaseEvidence::Unavailable,
+                CaseEntry {
+                    action: CaseAction::Ban,
+                    outcome: CaseOutcome::Failed,
+                    subject: 99,
+                    actor: None,
+                    reason: None,
+                    evidence: CaseEvidence::Unavailable,
+                },
             )
             .await
             .is_some()
@@ -1120,12 +1174,14 @@ mod tests {
             record_application(
                 &app,
                 Some(enrollment.clone()),
-                CaseAction::Timeout,
-                CaseOutcome::Succeeded,
-                99,
-                None,
-                None,
-                CaseEvidence::Unavailable,
+                CaseEntry {
+                    action: CaseAction::Timeout,
+                    outcome: CaseOutcome::Succeeded,
+                    subject: 99,
+                    actor: None,
+                    reason: None,
+                    evidence: CaseEvidence::Unavailable,
+                },
             )
             .await
             .is_some()
@@ -1216,12 +1272,14 @@ mod tests {
         let case_id = begin_application_attempt(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("raid".into()),
-            CaseEvidence::Unavailable,
-            CaseId::new(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("raid".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: CaseId::new(),
+            },
         )
         .await
         .unwrap()
@@ -1259,12 +1317,14 @@ mod tests {
         let case_id = begin_application_attempt(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("raid".into()),
-            CaseEvidence::Unavailable,
-            CaseId::new(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("raid".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: CaseId::new(),
+            },
         )
         .await
         .unwrap()
@@ -1308,12 +1368,14 @@ mod tests {
         let attempt = begin_application_attempt(
             &original,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("raid".into()),
-            CaseEvidence::Unavailable,
-            CaseId::new(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("raid".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: CaseId::new(),
+            },
         )
         .await
         .unwrap();
@@ -1388,12 +1450,14 @@ mod tests {
         let attempt = begin_application_attempt(
             &original,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            None,
-            Some("spam wave".into()),
-            evidence.clone(),
-            CaseId::new(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: None,
+                reason: Some("spam wave".into()),
+                evidence: evidence.clone(),
+                operation_id: CaseId::new(),
+            },
         )
         .await
         .unwrap();
@@ -1461,24 +1525,28 @@ mod tests {
         begin_application_attempt(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("raid wave".into()),
-            CaseEvidence::Unavailable,
-            abandoned.clone(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("raid wave".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: abandoned.clone(),
+            },
         )
         .await
         .unwrap();
         let attempt = begin_application_attempt(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            None,
-            Some("raid wave".into()),
-            CaseEvidence::Unavailable,
-            dispatched.clone(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: None,
+                reason: Some("raid wave".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: dispatched.clone(),
+            },
         )
         .await
         .unwrap();
@@ -1515,12 +1583,14 @@ mod tests {
         begin_application_attempt(
             &app,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            Some(42),
-            Some("abandoned before dispatch".into()),
-            CaseEvidence::Unavailable,
-            CaseId::new(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: Some(42),
+                reason: Some("abandoned before dispatch".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: CaseId::new(),
+            },
         )
         .await
         .unwrap();
@@ -1557,12 +1627,14 @@ mod tests {
         let attempt = begin_application_attempt(
             &original,
             Some(enrollment.clone()),
-            CaseAction::Ban,
-            99,
-            None,
-            Some("spam wave".into()),
-            CaseEvidence::Unavailable,
-            operation.clone(),
+            AttemptCaseEntry {
+                action: CaseAction::Ban,
+                subject: 99,
+                actor: None,
+                reason: Some("spam wave".into()),
+                evidence: CaseEvidence::Unavailable,
+                operation_id: operation.clone(),
+            },
         )
         .await
         .unwrap();
@@ -1649,12 +1721,14 @@ mod tests {
                 begin_application_attempt(
                     &app,
                     Some(enrollment.clone()),
-                    CaseAction::Ban,
-                    99,
-                    Some(42),
-                    Some("raid".into()),
-                    CaseEvidence::Unavailable,
-                    operation.clone(),
+                    AttemptCaseEntry {
+                        action: CaseAction::Ban,
+                        subject: 99,
+                        actor: Some(42),
+                        reason: Some("raid".into()),
+                        evidence: CaseEvidence::Unavailable,
+                        operation_id: operation.clone(),
+                    },
                 ),
                 async {
                     stalled

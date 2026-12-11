@@ -709,12 +709,14 @@ async fn load_case_lines_from_store_past_stay_rows_on_first_page() {
     crate::cases::record(
         &app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        91,
-        Some(7),
-        Some("indexed ban".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: 91,
+            actor: Some(7),
+            reason: Some("indexed ban".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -873,12 +875,14 @@ async fn rest_lookup_failure_still_renders_warns_and_cases() {
     crate::cases::record(
         &app,
         Some(enrollment.clone()),
-        CaseAction::Warning,
-        CaseOutcome::Succeeded,
-        91,
-        Some(7),
-        Some("logged".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Warning,
+            outcome: CaseOutcome::Succeeded,
+            subject: 91,
+            actor: Some(7),
+            reason: Some("logged".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -1205,12 +1209,14 @@ async fn integration_warn_and_case_rows() {
     crate::cases::record(
         &app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        91,
-        Some(7),
-        Some("visible".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: 91,
+            actor: Some(7),
+            reason: Some("visible".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -1292,12 +1298,14 @@ async fn retained_case_visible_after_join_depart_noise() {
     crate::cases::record(
         &app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        91,
-        Some(7),
-        Some("still visible".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: 91,
+            actor: Some(7),
+            reason: Some("still visible".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -1521,14 +1529,16 @@ async fn userinfo_prefix_and_slash_hide_voice_the_caller_cannot_view() {
     crate::cases::record(
         &app,
         Some(enrollment),
-        CaseAction::Warning,
-        CaseOutcome::Succeeded,
-        TARGET,
-        Some(ACTOR),
-        Some(format!(
-            "see <#{VISIBLE_CASE_CHANNEL}> and <#{HIDDEN_CASE_CHANNEL}>"
-        )),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Warning,
+            outcome: CaseOutcome::Succeeded,
+            subject: TARGET,
+            actor: Some(ACTOR),
+            reason: Some(format!(
+                "see <#{VISIBLE_CASE_CHANNEL}> and <#{HIDDEN_CASE_CHANNEL}>"
+            )),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -1788,12 +1798,14 @@ async fn userinfo_prefix_and_slash_reject_invalid_mention_ids() {
     crate::cases::record(
         &app,
         Some(enrollment),
-        CaseAction::Warning,
-        CaseOutcome::Succeeded,
-        TARGET,
-        Some(ACTOR),
-        Some(reason),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Warning,
+            outcome: CaseOutcome::Succeeded,
+            subject: TARGET,
+            actor: Some(ACTOR),
+            reason: Some(reason),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;
@@ -1960,12 +1972,14 @@ async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
     crate::cases::record(
         &app,
         Some(enrollment),
-        CaseAction::Warning,
-        CaseOutcome::Succeeded,
-        TARGET,
-        Some(ACTOR),
-        Some(reason),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Warning,
+            outcome: CaseOutcome::Succeeded,
+            subject: TARGET,
+            actor: Some(ACTOR),
+            reason: Some(reason),
+            evidence: CaseEvidence::Unavailable,
+        },
         crate::cases::application_source(),
     )
     .await;

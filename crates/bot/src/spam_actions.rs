@@ -824,12 +824,14 @@ async fn punish_proven_match(
         crate::cases::record(
             app,
             Some(enrollment.clone()),
-            CaseAction::Delete,
-            outcome,
-            found.author,
-            None,
-            Some(found.reason.clone()),
-            message_evidence(&found.excerpts, *channel, *message, found.author),
+            crate::cases::CaseEntry {
+                action: CaseAction::Delete,
+                outcome,
+                subject: found.author,
+                actor: None,
+                reason: Some(found.reason.clone()),
+                evidence: message_evidence(&found.excerpts, *channel, *message, found.author),
+            },
             crate::cases::application_source(),
         )
         .await;
@@ -899,12 +901,14 @@ async fn punish_proven_match(
                                 crate::cases::begin_application_attempt(
                                     app,
                                     Some(enrollment.clone()),
-                                    CaseAction::Ban,
-                                    found.author,
-                                    None,
-                                    Some(found.reason.clone()),
-                                    evidence(found.excerpts.clone()),
-                                    operation_id,
+                                    crate::cases::AttemptCaseEntry {
+                                        action: CaseAction::Ban,
+                                        subject: found.author,
+                                        actor: None,
+                                        reason: Some(found.reason.clone()),
+                                        evidence: evidence(found.excerpts.clone()),
+                                        operation_id,
+                                    },
                                 )
                                 .await
                             }
@@ -1500,12 +1504,14 @@ pub(crate) mod tests {
             let attempted = crate::cases::begin_application_attempt(
                 &app_ban,
                 Some(enrollment_ban.clone()),
-                CaseAction::Ban,
-                99,
-                None,
-                Some("image spam".into()),
-                CaseEvidence::Unavailable,
-                operation,
+                crate::cases::AttemptCaseEntry {
+                    action: CaseAction::Ban,
+                    subject: 99,
+                    actor: None,
+                    reason: Some("image spam".into()),
+                    evidence: CaseEvidence::Unavailable,
+                    operation_id: operation,
+                },
             )
             .await;
             let found = Match {

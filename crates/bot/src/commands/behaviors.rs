@@ -364,12 +364,14 @@ async fn run_with_clock(
                             crate::cases::begin_application_attempt(
                                 env.app,
                                 enrollment.clone(),
-                                crate::db::guild_data::CaseAction::Ban,
-                                target.get(),
-                                Some(env.actor.get()),
-                                Some(reason.clone()),
-                                crate::db::guild_data::CaseEvidence::Unavailable,
-                                operation_id,
+                                crate::cases::AttemptCaseEntry {
+                                    action: crate::db::guild_data::CaseAction::Ban,
+                                    subject: target.get(),
+                                    actor: Some(env.actor.get()),
+                                    reason: Some(reason.clone()),
+                                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                                    operation_id,
+                                },
                             )
                             .await
                         }
@@ -554,12 +556,14 @@ async fn run_with_clock(
                 crate::cases::record_application(
                     env.app,
                     enrollment.clone(),
-                    action,
-                    outcome,
-                    target.get(),
-                    Some(env.actor.get()),
-                    Some(reason.clone()),
-                    crate::db::guild_data::CaseEvidence::Unavailable,
+                    crate::cases::CaseEntry {
+                        action,
+                        outcome,
+                        subject: target.get(),
+                        actor: Some(env.actor.get()),
+                        reason: Some(reason.clone()),
+                        evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                    },
                 )
                 .await;
                 result?;
@@ -611,12 +615,14 @@ async fn run_with_clock(
                     crate::cases::record_application(
                         env.app,
                         enrollment.clone(),
-                        crate::db::guild_data::CaseAction::Unban,
-                        crate::db::guild_data::CaseOutcome::Uncertain,
-                        target.get(),
-                        Some(env.actor.get()),
-                        Some(reason.clone()),
-                        crate::db::guild_data::CaseEvidence::Unavailable,
+                        crate::cases::CaseEntry {
+                            action: crate::db::guild_data::CaseAction::Unban,
+                            outcome: crate::db::guild_data::CaseOutcome::Uncertain,
+                            subject: target.get(),
+                            actor: Some(env.actor.get()),
+                            reason: Some(reason.clone()),
+                            evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                        },
                     )
                     .await;
                     return Err(anyhow!("ban outcome is uncertain; verify it in Discord"));
@@ -642,12 +648,14 @@ async fn run_with_clock(
             crate::cases::record_application(
                 env.app,
                 enrollment.clone(),
-                crate::db::guild_data::CaseAction::Unban,
-                outcome,
-                target.get(),
-                Some(env.actor.get()),
-                Some(reason.clone()),
-                crate::db::guild_data::CaseEvidence::Unavailable,
+                crate::cases::CaseEntry {
+                    action: crate::db::guild_data::CaseAction::Unban,
+                    outcome,
+                    subject: target.get(),
+                    actor: Some(env.actor.get()),
+                    reason: Some(reason.clone()),
+                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                },
             )
             .await;
             discord?;
@@ -716,12 +724,14 @@ async fn run_with_clock(
             crate::cases::record_application(
                 env.app,
                 enrollment.clone(),
-                crate::db::guild_data::CaseAction::Kick,
-                outcome.clone(),
-                target.get(),
-                Some(env.actor.get()),
-                Some(reason.clone()),
-                crate::db::guild_data::CaseEvidence::Unavailable,
+                crate::cases::CaseEntry {
+                    action: crate::db::guild_data::CaseAction::Kick,
+                    outcome: outcome.clone(),
+                    subject: target.get(),
+                    actor: Some(env.actor.get()),
+                    reason: Some(reason.clone()),
+                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                },
             )
             .await;
             lease_held(env)?;
@@ -818,16 +828,18 @@ async fn run_with_clock(
             crate::cases::record(
                 env.app,
                 enrollment.clone(),
-                if minutes == 0 {
-                    crate::db::guild_data::CaseAction::TimeoutRemoval
-                } else {
-                    crate::db::guild_data::CaseAction::Timeout
+                crate::cases::CaseEntry {
+                    action: if minutes == 0 {
+                        crate::db::guild_data::CaseAction::TimeoutRemoval
+                    } else {
+                        crate::db::guild_data::CaseAction::Timeout
+                    },
+                    outcome,
+                    subject: target.get(),
+                    actor: Some(env.actor.get()),
+                    reason: Some(reason.clone()),
+                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
                 },
-                outcome,
-                target.get(),
-                Some(env.actor.get()),
-                Some(reason.clone()),
-                crate::db::guild_data::CaseEvidence::Unavailable,
                 crate::cases::application_source(),
             )
             .await;
@@ -899,12 +911,14 @@ async fn run_with_clock(
             crate::cases::record(
                 env.app,
                 enrollment.clone(),
-                crate::db::guild_data::CaseAction::Warning,
-                outcome.clone(),
-                target.get(),
-                Some(env.actor.get()),
-                Some(reason.clone()),
-                crate::db::guild_data::CaseEvidence::Unavailable,
+                crate::cases::CaseEntry {
+                    action: crate::db::guild_data::CaseAction::Warning,
+                    outcome: outcome.clone(),
+                    subject: target.get(),
+                    actor: Some(env.actor.get()),
+                    reason: Some(reason.clone()),
+                    evidence: crate::db::guild_data::CaseEvidence::Unavailable,
+                },
                 crate::cases::application_source(),
             )
             .await;
@@ -2446,12 +2460,14 @@ mod tests {
             crate::cases::record(
                 &app,
                 Some(enrollment.clone()),
-                CaseAction::Ban,
-                CaseOutcome::Succeeded,
-                42,
-                None,
-                None,
-                CaseEvidence::Unavailable,
+                crate::cases::CaseEntry {
+                    action: CaseAction::Ban,
+                    outcome: CaseOutcome::Succeeded,
+                    subject: 42,
+                    actor: None,
+                    reason: None,
+                    evidence: CaseEvidence::Unavailable,
+                },
                 crate::cases::application_source(),
             )
             .await

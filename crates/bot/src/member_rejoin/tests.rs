@@ -190,12 +190,14 @@ async fn collect_prior_cases_reads_index_after_backfill() {
         record_application(
             &f.app,
             Some(enrollment.clone()),
-            CaseAction::Kick,
-            CaseOutcome::Succeeded,
-            SUBJECT,
-            Some(1),
-            Some(format!("case {index}")),
-            CaseEvidence::Unavailable,
+            crate::cases::CaseEntry {
+                action: CaseAction::Kick,
+                outcome: CaseOutcome::Succeeded,
+                subject: SUBJECT,
+                actor: Some(1),
+                reason: Some(format!("case {index}")),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await;
     }
@@ -224,12 +226,14 @@ async fn collect_prior_cases_reads_store_rows_before_backfill_completes() {
     record_application(
         &f.app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        SUBJECT,
-        Some(1),
-        Some("pre-backfill".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: SUBJECT,
+            actor: Some(1),
+            reason: Some("pre-backfill".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await;
     let cases = collect_prior_cases(&store, scope, SUBJECT as i64)
@@ -258,12 +262,14 @@ async fn legacy_guild_case_without_index_is_not_listed_until_backfill() {
     let case_id = record_application(
         &f.app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        SUBJECT as u64,
-        Some(1),
-        Some("legacy-only".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: SUBJECT as u64,
+            actor: Some(1),
+            reason: Some("legacy-only".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await
     .expect("indexed case");
@@ -290,12 +296,14 @@ async fn indexed_cases_survive_stay_rows_in_store() {
     record_application(
         &f.app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        SUBJECT as u64,
-        Some(1),
-        Some("indexed ban".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: SUBJECT as u64,
+            actor: Some(1),
+            reason: Some("indexed ban".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await;
     for offset in 0..5 {
@@ -340,12 +348,14 @@ async fn ninth_case_is_truncated_not_a_second_post() {
         record_application(
             &f.app,
             Some(enrollment.clone()),
-            CaseAction::Kick,
-            CaseOutcome::Succeeded,
-            SUBJECT,
-            Some(1),
-            Some(format!("case {index}")),
-            CaseEvidence::Unavailable,
+            crate::cases::CaseEntry {
+                action: CaseAction::Kick,
+                outcome: CaseOutcome::Succeeded,
+                subject: SUBJECT,
+                actor: Some(1),
+                reason: Some(format!("case {index}")),
+                evidence: CaseEvidence::Unavailable,
+            },
         )
         .await;
     }
@@ -633,12 +643,14 @@ async fn maybe_emit_defers_rejoin_enrichment_to_log_admission() {
     record_application(
         &f.app,
         Some(enrollment),
-        CaseAction::Kick,
-        CaseOutcome::Succeeded,
-        SUBJECT,
-        Some(1),
-        Some("prior case".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Kick,
+            outcome: CaseOutcome::Succeeded,
+            subject: SUBJECT,
+            actor: Some(1),
+            reason: Some("prior case".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await
     .unwrap();
@@ -897,12 +909,14 @@ async fn concurrent_guild_member_addition_does_not_double_post_rejoin_note() {
     record_application(
         &f.app,
         Some(enrollment),
-        CaseAction::Kick,
-        CaseOutcome::Succeeded,
-        USER as u64,
-        Some(1),
-        Some("prior case for concurrent rejoin".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Kick,
+            outcome: CaseOutcome::Succeeded,
+            subject: USER as u64,
+            actor: Some(1),
+            reason: Some("prior case for concurrent rejoin".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await
     .unwrap();
@@ -1234,12 +1248,14 @@ async fn gateway_rejoin_retries_failed_log_before_clearing_receipt() {
     record_application(
         &f.app,
         Some(enrollment),
-        CaseAction::Kick,
-        CaseOutcome::Succeeded,
-        USER as u64,
-        Some(1),
-        Some("prior case for rejoin".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Kick,
+            outcome: CaseOutcome::Succeeded,
+            subject: USER as u64,
+            actor: Some(1),
+            reason: Some("prior case for rejoin".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await
     .unwrap();
@@ -1449,12 +1465,14 @@ async fn removed_last_case_after_backfill_uses_ban_history_notice() {
     record_application(
         &f.app,
         Some(enrollment.clone()),
-        CaseAction::Ban,
-        CaseOutcome::Succeeded,
-        SUBJECT,
-        Some(1),
-        Some("remove me".into()),
-        CaseEvidence::Unavailable,
+        crate::cases::CaseEntry {
+            action: CaseAction::Ban,
+            outcome: CaseOutcome::Succeeded,
+            subject: SUBJECT,
+            actor: Some(1),
+            reason: Some("remove me".into()),
+            evidence: CaseEvidence::Unavailable,
+        },
     )
     .await;
     let recorded = store
