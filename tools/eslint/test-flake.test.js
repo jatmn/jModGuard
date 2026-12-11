@@ -264,11 +264,12 @@ test("the frontend gate rejects deleting only the mock setup and preserves shift
         },
     });
     git("init", "-q");
-    mkdirSync(join(cwd, "scripts"));
+    mkdirSync(join(cwd, "scripts/frontend-state-tests"), { recursive: true });
     mkdirSync(join(cwd, "tools"));
     write("tools/test-flake-allowlist.tsv", "");
     write(file, source);
     write("scripts/frontend-state-harness.mjs", "");
+    write("scripts/frontend-state-tests/shared.mjs", "");
     write("scripts/administration-state-test.mjs", "");
     write("scripts/package-webui-test.mjs", "");
     git("add", ".");
