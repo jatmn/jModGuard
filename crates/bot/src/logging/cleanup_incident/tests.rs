@@ -1812,13 +1812,15 @@ async fn live_velocity_kick_groups_its_existing_late_strike_deletes() {
             &f.app,
             &stub.http,
             &cache,
-            GuildId::new(GUILD),
-            &user,
-            Some(member.clone()),
-            "member",
-            Some(message),
-            Some(channel),
-            &pending,
+            crate::automod::PendingInvocation {
+                guild_id: GuildId::new(GUILD),
+                target: &user,
+                provided_member: Some(member.clone()),
+                display_name: "member",
+                msg_id: Some(message),
+                msg_channel: Some(channel),
+                pending: &pending,
+            },
         )
         .await;
         if action == "delete" {
@@ -1886,13 +1888,15 @@ async fn live_ban_cleanup_records_blocked_and_cancelled_outcomes() {
                 &f.app,
                 &stub.http,
                 &cache,
-                GuildId::new(GUILD),
-                &user,
-                None,
-                "member",
-                Some(101),
-                Some(1),
-                &pending,
+                crate::automod::PendingInvocation {
+                    guild_id: GuildId::new(GUILD),
+                    target: &user,
+                    provided_member: None,
+                    display_name: "member",
+                    msg_id: Some(101),
+                    msg_channel: Some(1),
+                    pending: &pending,
+                },
             )
             .await;
             if blocked {

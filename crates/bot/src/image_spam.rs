@@ -284,6 +284,12 @@ fn park_author(g: &mut Guild, authors: &mut usize, author: u64, max_watermarks: 
         g.watermarks.remove(&oldest);
     }
 }
+#[derive(Clone, Copy)]
+struct AdmitSubject {
+    guild: u64,
+    author: u64,
+}
+
 pub struct Detector {
     limits: Limits,
     state: Mutex<State>,
@@ -822,20 +828,16 @@ impl Detector {
             }
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Private bounded admission tuple, no external API."
-    )]
     fn admit(
         &self,
-        guild: u64,
-        author: u64,
+        subject: AdmitSubject,
         mut post: Post,
         token: (u64, u64),
         policy: &Policy,
         now: Instant,
         replace: bool,
     ) -> AdmitOutcome {
+        let AdmitSubject { guild, author } = subject;
         let mut state = self.state.lock();
         if post.revision != state.revision {
             return AdmitOutcome::Rejected;
@@ -1874,8 +1876,10 @@ pub fn observe(
     metadata.sort_unstable();
     let token = (cfg.version, cfg.durable_version);
     let outcome = detector.admit(
-        guild.get(),
-        msg.author.id.get(),
+        AdmitSubject {
+            guild: guild.get(),
+            author: msg.author.id.get(),
+        },
         Post {
             id: msg.id.get(),
             channel: msg.channel_id.get(),
@@ -2028,8 +2032,10 @@ pub(crate) fn observe_update(
     metadata.sort_unstable();
     let token = (cfg.version, cfg.durable_version);
     let outcome = detector.admit(
-        guild.get(),
-        author,
+        AdmitSubject {
+            guild: guild.get(),
+            author,
+        },
         Post {
             id: event.id.get(),
             channel: event.channel_id.get(),
@@ -2850,7 +2856,17 @@ mod tests {
     fn admit(d: &Detector, id: u64, channel: u64, at: Instant) -> Option<Job> {
         let mut p = post(id, channel, at, &[1, 2]);
         p.revision = d.revision();
-        match d.admit(1, 2, p, (0, 0), &policy(), at, false) {
+        match d.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            p,
+            (0, 0),
+            &policy(),
+            at,
+            false,
+        ) {
             AdmitOutcome::Matched(job) => Some(job),
             _ => None,
         }
@@ -2882,7 +2898,17 @@ mod tests {
                     media_type: "image/png".into(),
                 });
                 assert!(matches!(
-                    detector.admit(1, 2, message, (0, 0), &policy, admitted_at, false),
+                    detector.admit(
+                        AdmitSubject {
+                            guild: 1,
+                            author: 2
+                        },
+                        message,
+                        (0, 0),
+                        &policy,
+                        admitted_at,
+                        false
+                    ),
                     AdmitOutcome::Admitted
                 ));
             }
@@ -2925,7 +2951,17 @@ mod tests {
         p.revision = d.revision();
         d.invalidate(1, 1, 1); // The create callback has not reached admission yet.
         assert!(matches!(
-            d.admit(1, 2, p, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                p,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Rejected
         ));
         assert!(d.state.lock().index.is_empty());
@@ -2944,7 +2980,17 @@ mod tests {
             media_type: "image/png".into(),
         }];
         assert!(matches!(
-            d.admit(1, 2, first.clone(), (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                first.clone(),
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         let mut same = first.clone();
@@ -2952,7 +2998,17 @@ mod tests {
         same.at = now + Duration::from_secs(1);
         same.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, same, (0, 0), &policy(), now, true),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                same,
+                (0, 0),
+                &policy(),
+                now,
+                true
+            ),
             AdmitOutcome::Unchanged
         ));
         assert_eq!(d.state.lock().guilds[&1].authors[&2].posts[0].at, now);
@@ -2986,7 +3042,17 @@ mod tests {
             .unwrap(),
         ];
         assert!(matches!(
-            d.admit(1, 2, changed, (0, 0), &policy(), now, true),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                changed,
+                (0, 0),
+                &policy(),
+                now,
+                true
+            ),
             AdmitOutcome::Admitted
         ));
         let stored = &d.state.lock().guilds[&1].authors[&2].posts[0];
@@ -3003,7 +3069,17 @@ mod tests {
         let mut first = post(1, 10, now, &[1, 2]);
         first.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, first, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                first,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         assert!(apply_admit_outcome(&d, AdmitOutcome::Unchanged, 1, 10, 1, true).is_none());
@@ -3173,8 +3249,10 @@ mod tests {
         ];
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 replacement,
                 token,
                 &p,
@@ -3227,8 +3305,10 @@ mod tests {
         ];
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 replacement,
                 token,
                 &p,
@@ -3301,8 +3381,10 @@ mod tests {
         assert!(admit(&d, 2, 10, now).is_none());
         assert!(matches!(
             d.admit(
-                2,
-                2,
+                AdmitSubject {
+                    guild: 2,
+                    author: 2,
+                },
                 post(3, 11, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -3313,8 +3395,10 @@ mod tests {
         ));
         assert!(matches!(
             d.admit(
-                1,
-                3,
+                AdmitSubject {
+                    guild: 1,
+                    author: 3,
+                },
                 post(4, 12, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -3437,8 +3521,10 @@ mod tests {
         let j = job(&d, now);
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 post(13, 103, now, &[1, 2]),
                 (1, 1),
                 &policy(),
@@ -3476,7 +3562,17 @@ mod tests {
         let mut next = post(20, 120, now, &[1, 2]);
         next.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, next, (1, 0), &p, now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                next,
+                (1, 0),
+                &p,
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         {
@@ -3505,7 +3601,17 @@ mod tests {
         let mut restore = post(21, 121, now, &[1, 2]);
         restore.revision = parked.revision();
         assert!(matches!(
-            parked.admit(1, 2, restore, (1, 0), &p, now, false),
+            parked.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                restore,
+                (1, 0),
+                &p,
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         {
@@ -3528,7 +3634,17 @@ mod tests {
         let mut token_change = post(50, 150, now, &[1, 2]);
         token_change.revision = retry_d.revision();
         assert!(matches!(
-            retry_d.admit(1, 2, token_change, (1, 0), &p, now, false),
+            retry_d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                token_change,
+                (1, 0),
+                &p,
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         assert!(admit_channel_with_token(&retry_d, 60, 160, now, (1, 0), &p).is_none());
@@ -3554,7 +3670,17 @@ mod tests {
         let mut next = post(20, 120, now, &[1, 2]);
         next.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, next, (1, 0), &p, now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                next,
+                (1, 0),
+                &p,
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         {
@@ -3569,14 +3695,34 @@ mod tests {
         let mut second = post(21, 121, now, &[1, 2]);
         second.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, second, (1, 0), &p, now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                second,
+                (1, 0),
+                &p,
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         let mut third = post(22, 122, now, &[1, 2]);
         third.revision = d.revision();
         assert!(
             matches!(
-                d.admit(1, 2, third, (1, 0), &p, now, false),
+                d.admit(
+                    AdmitSubject {
+                        guild: 1,
+                        author: 2
+                    },
+                    third,
+                    (1, 0),
+                    &p,
+                    now,
+                    false
+                ),
                 AdmitOutcome::Admitted
             ),
             "a verified window still suppresses a new job after the token change"
@@ -3650,8 +3796,10 @@ mod tests {
         )); // six files, five request budget
         assert!(matches!(
             d.admit(
-                2,
-                2,
+                AdmitSubject {
+                    guild: 2,
+                    author: 2,
+                },
                 post(13, 103, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -3684,8 +3832,10 @@ mod tests {
         assert!(admit(&d, 1, 10, now).is_none());
         assert!(matches!(
             d.admit(
-                1,
-                3,
+                AdmitSubject {
+                    guild: 1,
+                    author: 3,
+                },
                 post(2, 11, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -3699,7 +3849,17 @@ mod tests {
         let mut p = post(3, 12, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 3, p, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 3
+                },
+                p,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         {
@@ -4059,9 +4219,17 @@ mod tests {
         let detector = Detector::new(Limits::default()).unwrap();
         let now = detector.freeze_clock();
         let token = (cfg.version, cfg.durable_version);
-        let AdmitOutcome::Matched(job) =
-            detector.admit(1, 2, post(1, 10, now, &[1]), token, &policy, now, false)
-        else {
+        let AdmitOutcome::Matched(job) = detector.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post(1, 10, now, &[1]),
+            token,
+            &policy,
+            now,
+            false,
+        ) else {
             panic!("managed list admits the first post")
         };
         let Report::Verified(found) = complete_report(&detector, job, &policy, false, now).unwrap()
@@ -4363,8 +4531,10 @@ mod tests {
         let mut matched = None;
         for i in 0..if known_bad { 1 } else { 3 } {
             if let AdmitOutcome::Matched(job) = app.image_spam.admit(
-                1,
-                99,
+                AdmitSubject {
+                    guild: 1,
+                    author: 99,
+                },
                 post(10 + i, 100 + i, now, &[1, 2]),
                 token,
                 &policy,
@@ -5226,9 +5396,29 @@ mod tests {
                     let detector = fixture_detector(Limits::default());
                     let now = fixture_epoch();
                     let policy = known_bad_policy();
-                    detector.admit(1, 2, post(10, 100, now, &[1]), (0, 0), &policy, now, false);
+                    detector.admit(
+                        AdmitSubject {
+                            guild: 1,
+                            author: 2,
+                        },
+                        post(10, 100, now, &[1]),
+                        (0, 0),
+                        &policy,
+                        now,
+                        false,
+                    );
                     if retain_live_post {
-                        detector.admit(1, 2, post(11, 101, now, &[2]), (0, 0), &policy, now, false);
+                        detector.admit(
+                            AdmitSubject {
+                                guild: 1,
+                                author: 2,
+                            },
+                            post(11, 101, now, &[2]),
+                            (0, 0),
+                            &policy,
+                            now,
+                            false,
+                        );
                     }
                     let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
                     deleted.finish(true);
@@ -5271,7 +5461,17 @@ mod tests {
                     let mut next = post(12, 102, now, &[1]);
                     next.revision = detector.revision();
                     assert!(matches!(
-                        detector.admit(1, 2, next, (0, 0), &policy, now, false),
+                        detector.admit(
+                            AdmitSubject {
+                                guild: 1,
+                                author: 2
+                            },
+                            next,
+                            (0, 0),
+                            &policy,
+                            now,
+                            false
+                        ),
                         AdmitOutcome::Matched(_)
                     ));
                     assert!(!proving(), "new observations must not revive old receipts");
@@ -5286,7 +5486,17 @@ mod tests {
         let detector = fixture_detector(Limits::default());
         let now = fixture_epoch();
         let policy = known_bad_policy();
-        detector.admit(1, 2, post(10, 100, now, &[1]), (0, 0), &policy, now, false);
+        detector.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post(10, 100, now, &[1]),
+            (0, 0),
+            &policy,
+            now,
+            false,
+        );
         let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
         deleted.finish(true);
         detector.deleted(1, 100, 10);
@@ -5294,7 +5504,17 @@ mod tests {
             let mut next = post(id, 101, now, &[1]);
             next.revision = detector.revision();
             assert!(matches!(
-                detector.admit(1, 2, next, token, &policy, now, false),
+                detector.admit(
+                    AdmitSubject {
+                        guild: 1,
+                        author: 2
+                    },
+                    next,
+                    token,
+                    &policy,
+                    now,
+                    false
+                ),
                 AdmitOutcome::Matched(_)
             ));
             detector.deleted(1, 101, id);
@@ -5324,14 +5544,34 @@ mod tests {
         });
         let now = fixture_epoch();
         let policy = known_bad_policy();
-        detector.admit(1, 2, post(10, 100, now, &[1]), (0, 0), &policy, now, false);
+        detector.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post(10, 100, now, &[1]),
+            (0, 0),
+            &policy,
+            now,
+            false,
+        );
         let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
         deleted.finish(true);
         detector.deleted(1, 100, 10);
         let mut next = post(11, 101, now, &[1]);
         next.revision = detector.revision();
         assert!(matches!(
-            detector.admit(1, 3, next, (0, 0), &policy, now, false),
+            detector.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 3
+                },
+                next,
+                (0, 0),
+                &policy,
+                now,
+                false
+            ),
             AdmitOutcome::Matched(_)
         ));
         detector.deleted(1, 101, 11);
@@ -5358,7 +5598,17 @@ mod tests {
         let detector = fixture_detector(Limits::default());
         let now = fixture_epoch();
         let policy = known_bad_policy();
-        detector.admit(1, 2, post(10, 100, now, &[1]), (0, 0), &policy, now, false);
+        detector.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post(10, 100, now, &[1]),
+            (0, 0),
+            &policy,
+            now,
+            false,
+        );
         let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
         detector.deleted(1, 100, 10);
         let messages = [(100, 10)];
@@ -5409,12 +5659,24 @@ mod tests {
         let detector = fixture_detector(Limits::default());
         let now = fixture_epoch();
         let policy = known_bad_policy();
-        detector.admit(1, 2, post(10, 100, now, &[1]), (0, 0), &policy, now, false);
+        detector.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post(10, 100, now, &[1]),
+            (0, 0),
+            &policy,
+            now,
+            false,
+        );
         let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
         assert!(matches!(
             detector.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 post(10, 100, now, &[2, 3]),
                 (0, 0),
                 &policy,
@@ -5469,8 +5731,10 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -5762,7 +6026,17 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, p, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                p,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         assert!(d.state.lock().guilds[&1].authors[&2].notice.is_incomplete());
@@ -6010,7 +6284,17 @@ mod tests {
     ) -> Option<Job> {
         let mut post = post(id, channel, at, &[1, 2]);
         post.revision = d.revision();
-        match d.admit(1, 2, post, token, policy, at, false) {
+        match d.admit(
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
+            post,
+            token,
+            policy,
+            at,
+            false,
+        ) {
             AdmitOutcome::Matched(job) => Some(job),
             _ => None,
         }
@@ -7101,8 +7385,10 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -7212,8 +7498,10 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                1,
-                2,
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -7305,7 +7593,17 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, p, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                p,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         assert!(admit(&d, 21, 121, now).is_none());
@@ -7365,7 +7663,17 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(1, 2, p, (0, 0), &policy(), now, false),
+            d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                p,
+                (0, 0),
+                &policy(),
+                now,
+                false
+            ),
             AdmitOutcome::Admitted
         ));
         assert!(!d.state.lock().guilds[&1].authors[&2].notice.is_incomplete());
@@ -7564,7 +7872,17 @@ mod tests {
         for (id, channel, values) in [(10, 100, [1, 2]), (11, 101, [3, 4]), (12, 102, [5, 6])] {
             let mut observed = post(id, channel, now, &values);
             observed.revision = d.revision();
-            let _ = d.admit(1, 2, observed, (0, 0), &policy, now, false);
+            let _ = d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
+                observed,
+                (0, 0),
+                &policy,
+                now,
+                false,
+            );
         }
         let stored: Vec<_> = d.state.lock().guilds[&1].authors[&2]
             .posts
@@ -7623,7 +7941,17 @@ mod tests {
         for (id, channel, values) in [(10, 100, [1, 2]), (11, 101, [3, 4]), (12, 102, [5, 6])] {
             let mut observed = post(id, channel, now, &values);
             observed.revision = d.revision();
-            let _ = d.admit(1, 2, observed, (0, 0), &policy, now, false);
+            let _ = d.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2,
+                },
+                observed,
+                (0, 0),
+                &policy,
+                now,
+                false,
+            );
         }
         let kept = d.state.lock().guilds[&1].authors[&2].posts[0]
             .hashes
@@ -7709,8 +8037,10 @@ mod tests {
         let mut restored = post(20, 120, now, &[1, 2]);
         restored.revision = d.revision();
         let _ = d.admit(
-            1,
-            2,
+            AdmitSubject {
+                guild: 1,
+                author: 2,
+            },
             restored,
             (0, 0),
             &policy(),
@@ -7926,8 +8256,14 @@ mod tests {
         for (id, channel) in [(40, 400), (41, 401), (42, 402)] {
             let mut post = post(id, channel, now, &[1, 2]);
             post.revision = d.revision();
-            if let AdmitOutcome::Matched(job) = d.admit(1, author, post, token, &policy, now, false)
-            {
+            if let AdmitOutcome::Matched(job) = d.admit(
+                AdmitSubject { guild: 1, author },
+                post,
+                token,
+                &policy,
+                now,
+                false,
+            ) {
                 pending = Some(job);
             }
         }
@@ -8087,8 +8423,17 @@ mod tests {
         edited.revision = app.image_spam.revision();
         edited.edited_ms = 1;
         assert!(matches!(
-            app.image_spam
-                .admit(1, 2, edited, token, &policy(), now, true),
+            app.image_spam.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                edited,
+                token,
+                &policy(),
+                now,
+                true
+            ),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         {
@@ -8125,7 +8470,17 @@ mod tests {
         replacement.revision = verified.revision();
         replacement.edited_ms = 1;
         assert!(matches!(
-            verified.admit(1, 2, replacement, (0, 0), &policy(), now, true),
+            verified.admit(
+                AdmitSubject {
+                    guild: 1,
+                    author: 2
+                },
+                replacement,
+                (0, 0),
+                &policy(),
+                now,
+                true
+            ),
             AdmitOutcome::Admitted
         ));
         let bucket = &verified.state.lock().guilds[&1].authors[&2];

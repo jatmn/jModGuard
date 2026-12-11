@@ -1491,13 +1491,15 @@ impl EventHandler for Handler {
             let entered_live_path = execute_pending(
                 &app,
                 &ctx,
-                guild_id,
-                &msg.author,
-                member,
-                &display,
-                Some(msg.id.get()),
-                Some(msg.channel_id.get()),
-                &pending,
+                crate::automod::PendingInvocation {
+                    guild_id,
+                    target: &msg.author,
+                    provided_member: member,
+                    display_name: &display,
+                    msg_id: Some(msg.id.get()),
+                    msg_channel: Some(msg.channel_id.get()),
+                    pending: &pending,
+                },
             )
             .await;
             stop_commands =
@@ -1903,13 +1905,15 @@ impl EventHandler for Handler {
                     execute_pending(
                         &app,
                         &ctx,
-                        guild_id,
-                        &new.user,
-                        Some(new.clone()),
-                        new.display_name(),
-                        None,
-                        None,
-                        &pending,
+                        crate::automod::PendingInvocation {
+                            guild_id,
+                            target: &new.user,
+                            provided_member: Some(new.clone()),
+                            display_name: new.display_name(),
+                            msg_id: None,
+                            msg_channel: None,
+                            pending: &pending,
+                        },
                     )
                     .await;
                 }
