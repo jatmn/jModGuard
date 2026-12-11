@@ -59,6 +59,7 @@
     "../../frontend/owner-ops-ui.js",
     "../../frontend/deletions-ui.js",
     "../../frontend/enrollment-ui.js",
+    "../../frontend/moderation-lists-ui.js",
     "../webui/mantine.js"
   ]
 }

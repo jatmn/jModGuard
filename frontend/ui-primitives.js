@@ -491,7 +491,7 @@ const TABLE_WINDOW_SIZE = 100;
  * @template T
  * @typedef {{
  *   rows: readonly T[],
- *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
+ *   renderRow: (row: T, index: number) => React.ReactElement<{ "aria-rowindex"?: number }>,
  *   canMove?: () => boolean | PromiseLike<boolean>,
  *   table: React.ComponentProps<typeof Table> & { headings: Array<string | React.ReactNode> },
  * }} TableWindowProps
@@ -502,7 +502,7 @@ const TABLE_WINDOW_SIZE = 100;
  * @typedef {React.ComponentProps<typeof Table> & {
  *   headings: Array<string | React.ReactNode>,
  *   rows: readonly T[] | null | undefined,
- *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
+ *   renderRow: (row: T, index: number) => React.ReactElement<{ "aria-rowindex"?: number }>,
  *   fallback?: React.ReactNode,
  *   canMove?: () => boolean | PromiseLike<boolean>,
  * }} PagedTableProps
