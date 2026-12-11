@@ -4,14 +4,25 @@ use super::access_roles::{
 use super::api::{BanBody, BanReasonBody, BansQuery, EventsQuery};
 use super::backups::{
     ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
-    BackupJobSnapshot, BackupsOverview, CancelRestoreRequest, ExportRequest, UnlockRequest,
+    BackupJobResponse, BackupJobSnapshot, BackupRestoreCancelResponse,
+    BackupRestorePreviewResponse, BackupRestoreUnlockResponse, BackupsOverview,
+    CancelRestoreRequest, ExportRequest, UnlockRequest,
 };
 use super::bunny_costs;
 use super::cases::CasePage;
 use super::deletions::VerifyBody;
+use super::directory::{DirectoryOverviewResponse, LeaveBody};
+use super::legal::PublicDetails;
 use super::list_controls::{ListQuery, SortDirection};
-use super::members::{HistoryQuery, MemberNamesBody, MembersQuery, SyncActionBody};
+use super::members::{
+    HistoryQuery, MemberListResponse, MemberNamesBody, MembersQuery, SyncActionBody,
+};
+use super::platform::{
+    PlatformAnalyticsResponse, PlatformGuildMembers, PlatformMembersCounted,
+    PlatformMembersResponse, PlatformQuery,
+};
 use super::preview::{LaunchBody, PreviewExitResponse, PreviewLaunchResponse, PreviewProfile};
+use super::recovery::{RecoveryOperationResponse, RecoveryStatusResponse};
 use super::server_admins::{
     AdminRequestSummaryWire, AdminReview, ChangedResponse, EnrollmentCandidateWire,
     EnrollmentSubmission, EnrollmentsResponse, GrantBody, GrantRevision, InstallUrlResponse,
@@ -26,13 +37,15 @@ use super::system_admins::{
 use super::system_log_channels::{Destinations, SaveDestination, parse_channel_id};
 use super::updates::{
     AlertChannelRequest, CheckRequest, CompatibilityCheck, InstallRequest, PolicyRequest,
-    UpdatesSnapshot,
+    UpdateInstallQueuedResponse, UpdatesSnapshot,
 };
+use super::usage::UsageOverviewResponse;
 use super::{
-    ApiError, MeEnrollmentGuildWire, MeGuildAccess, MeGuildWire, MePreviewWire, MeResponse,
-    MeUserWire, resources, save, usage,
+    ApiError, LogoutResponse, MeEnrollmentGuildWire, MeGuildAccess, MeGuildWire, MePreviewWire,
+    MeResponse, MeUserWire, resources, save, usage,
 };
 use crate::bot_actions::{Action, MemberSyncOperation};
+use crate::config::LegalConfig;
 use crate::db::guild_data::{
     AccessLevel, CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort,
     CaseSource, CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId,
@@ -48,10 +61,10 @@ use crate::db::{
     BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
     BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
     EventListSort, EventRow, GuildActivityTotals, GuildEnrollment, LauncherCompatibility,
-    ManagedServerAdmin, ManagedServerStatus, PlatformAnalytics, PreviousTotals, ServerAdminError,
-    ServerAdminGrant, ServerAdminRequest, ServerEnrollmentRemoval, ServerEnrollmentRequest,
-    ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade, SystemAdminGrant,
-    SystemLogDestinationRow, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
+    ManagedServerAdmin, ManagedServerStatus, OwnerServerRow, PlatformAnalytics, PreviousTotals,
+    ServerAdminError, ServerAdminGrant, ServerAdminRequest, ServerEnrollmentRemoval,
+    ServerEnrollmentRequest, ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade,
+    SystemAdminGrant, SystemLogDestinationRow, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
     UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
@@ -580,6 +593,96 @@ fn all_sample_behaviors() -> Vec<Behavior> {
                 }],
             }),
             Behavior::Plan { .. } => None,
+        },
+    )
+}
+
+fn all_platform_members_responses(now_ms: i64) -> Vec<PlatformMembersResponse> {
+    let sample_complete_counted = PlatformMembersCounted {
+        servers: 1,
+        current: 120,
+        banned: 3,
+        known: 125,
+        guilds_counted: 1,
+        guilds_unavailable: 0,
+        guilds_incomplete: 0,
+        by_guild: BTreeMap::from([(
+            "9007199254740993".to_owned(),
+            PlatformGuildMembers {
+                current: 120,
+                coverage: DirectoryCoverage::Complete,
+                reconciliation_reason: None,
+                gap_at: None,
+                status_reason: None,
+                next_attempt_at: None,
+            },
+        )]),
+        snapshot_guild_ids: None,
+    };
+    let sample_partial_counted = PlatformMembersCounted {
+        servers: 2,
+        current: 120,
+        banned: 3,
+        known: 125,
+        guilds_counted: 1,
+        guilds_unavailable: 1,
+        guilds_incomplete: 1,
+        by_guild: BTreeMap::from([(
+            "9007199254740993".to_owned(),
+            PlatformGuildMembers {
+                current: 120,
+                coverage: DirectoryCoverage::Uncertain,
+                reconciliation_reason: Some("bot restarted".to_owned()),
+                gap_at: Some(now_ms - 600_000),
+                status_reason: Some("awaiting scheduled reconciliation".to_owned()),
+                next_attempt_at: Some(now_ms + 600_000),
+            },
+        )]),
+        snapshot_guild_ids: Some(vec!["9007199254740993".to_owned()]),
+    };
+    collect_chain(
+        PlatformMembersResponse::Unavailable {
+            servers: Some(2),
+            guilds_unavailable: Some(2),
+            snapshot_guild_ids: Some(vec!["9007199254740993".to_owned()]),
+        },
+        move |resp| match resp {
+            PlatformMembersResponse::Unavailable { .. } => Some(PlatformMembersResponse::Complete(
+                sample_complete_counted.clone(),
+            )),
+            PlatformMembersResponse::Complete(_) => Some(PlatformMembersResponse::Partial(
+                sample_partial_counted.clone(),
+            )),
+            PlatformMembersResponse::Partial(_) => None,
+        },
+    )
+}
+
+fn all_backup_restore_preview_responses(
+    sample_preview: &BackupPreview,
+) -> Vec<BackupRestorePreviewResponse> {
+    let plain_preview = BackupPreview {
+        encrypted: false,
+        ..sample_preview.clone()
+    };
+    collect_chain(
+        BackupRestorePreviewResponse::Encrypted {
+            preview_id: "prev_enc_01".to_owned(),
+            encrypted: true,
+            needs_password: true,
+            archive_sha256: "e".repeat(64),
+            archive_bytes: 524_288,
+        },
+        move |resp| match resp {
+            BackupRestorePreviewResponse::Encrypted { .. } => {
+                Some(BackupRestorePreviewResponse::Plain {
+                    preview_id: "prev_plain_01".to_owned(),
+                    encrypted: false,
+                    needs_password: false,
+                    preview: Box::new(plain_preview.clone()),
+                })
+            }
+            BackupRestorePreviewResponse::Plain { .. } => None,
         },
     )
 }
@@ -1778,11 +1881,25 @@ async fn build_live_contract_fixtures() -> Value {
             "policies": all_store_policies(),
             "sample_measured_guild": sample_measured_guild,
             "sample_unavailable_core": sample_unavailable_core,
+            "sample_overview": UsageOverviewResponse {
+                databases: vec![sample_unavailable_core.clone(), sample_measured_guild.clone()],
+                catalog_status: "complete",
+                generated_at: now_ms,
+            },
         },
         "platform_analytics": {
             "ranges": ANALYTICS_RANGES,
             "directory_coverages": all_directory_coverages(),
             "sample_analytics": sample_platform_analytics,
+            "sample_members_responses": all_platform_members_responses(now_ms),
+            "sample_analytics_with_members": PlatformAnalyticsResponse {
+                core: sample_platform_analytics.clone(),
+                members: Some(all_platform_members_responses(now_ms)[1].clone()),
+            },
+            "sample_analytics_without_members": PlatformAnalyticsResponse {
+                core: sample_platform_analytics.clone(),
+                members: None,
+            },
         },
         "config": {
             "rule_ids": RULE_IDS,
@@ -1811,12 +1928,39 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_boot_mismatch": sample_boot_mismatch,
             "sample_service_upgrade": sample_service_upgrade,
             "sample_updates_snapshot": sample_updates_snapshot,
+            "sample_update_install_queued": UpdateInstallQueuedResponse {
+                queued: true,
+                component: "bot".to_owned(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+            },
+            "sample_recovery_status": RecoveryStatusResponse {
+                operation: Some(sample_service_upgrade.clone()),
+                boot_mismatches: BTreeMap::from([("api".to_owned(), sample_boot_mismatch.clone())]),
+                launchers: BTreeMap::from([("api".to_owned(), sample_launcher_statuses[3].clone())]),
+                components: vec![sample_component_update.clone()],
+                core_schema: 20,
+                apply_enabled: true,
+            },
+            "sample_recovery_operation": RecoveryOperationResponse {
+                operation: sample_service_upgrade.clone(),
+            },
             "backup_audit_actions": all_backup_audit_actions(),
             "backup_audit_outcomes": all_backup_audit_outcomes(),
             "sample_backup_artifact": sample_backup_artifact,
             "sample_backup_job": sample_backup_job,
+            "sample_backup_job_response": BackupJobResponse {
+                job: sample_backup_job.clone(),
+            },
             "sample_backup_audit": sample_backup_audit,
             "sample_backup_preview": sample_backup_preview,
+            "sample_backup_restore_previews": all_backup_restore_preview_responses(&sample_backup_preview),
+            "sample_backup_restore_unlock": BackupRestoreUnlockResponse {
+                preview_id: "prev_enc_01".to_owned(),
+                encrypted: true,
+                needs_password: false,
+                preview: sample_backup_preview.clone(),
+            },
+            "sample_backup_restore_cancel": BackupRestoreCancelResponse { cancelled: true },
             "sample_backups_overview": sample_backups_overview,
         },
         "members": {
@@ -1826,6 +1970,11 @@ async fn build_live_contract_fixtures() -> Value {
             "sync_phases": all_member_sync_phases(),
             "sync_states": MEMBER_SYNC_STATES,
             "sample_profile": sample_member_profile,
+            "sample_list_response": MemberListResponse {
+                members: vec![sample_member_profile.clone()],
+                next_cursor: Some("cursor_members_02".to_owned()),
+                total: Some(125),
+            },
             "sample_directory_totals": sample_directory_totals,
             "sample_clean_directory_totals": sample_clean_directory_totals,
             "sample_history_page": sample_member_history_page,
@@ -1857,6 +2006,9 @@ async fn build_live_contract_fixtures() -> Value {
             "access_levels": all_access_levels(),
             "preview_profiles": all_preview_profiles(),
             "sample_me": sample_me,
+            "sample_logout": LogoutResponse {
+                return_to: "/dashboard".to_owned(),
+            },
             "sample_access_roles": sample_access_roles,
             "sample_access_roles_without_delete": sample_access_roles_without_delete,
             "sample_access_roles_save": sample_access_roles_save,
@@ -1966,6 +2118,44 @@ async fn build_live_contract_fixtures() -> Value {
                 expires_in: 3600,
             },
             "sample_preview_exit": PreviewExitResponse { ok: true },
+            "sample_legal": PublicDetails::from(&LegalConfig {
+                operator_name: "  Example Ops  ".to_owned(),
+                privacy_contact: "privacy@example.invalid".to_owned(),
+                deletion_instructions: "   ".to_owned(),
+                subprocessors: vec![
+                    "Discord".to_owned(),
+                    "   ".to_owned(),
+                    "Bunny.net".to_owned(),
+                ],
+                jurisdiction: "US-CA".to_owned(),
+                effective_date: "2026-02-20".to_owned(),
+            }),
+            "sample_directory_overview": DirectoryOverviewResponse {
+                servers: vec![
+                    OwnerServerRow {
+                        guild_id: 9_007_199_254_740_993,
+                        enrollment_id: "enr_01".to_owned(),
+                        joined_at_ns: 1_740_000_000_000_000_000,
+                        active: true,
+                        name: Some("Alpha".to_owned()),
+                        icon_hash: Some("a_1234567890abcdef".to_owned()),
+                        member_count: Some(120),
+                        added_by: Some("123456789012345678".to_owned()),
+                        added_by_name: Some("alice".to_owned()),
+                    },
+                    OwnerServerRow {
+                        guild_id: 234_567_890_123_456_789,
+                        enrollment_id: "enr_02".to_owned(),
+                        joined_at_ns: 1_739_000_000_000_000_000,
+                        active: false,
+                        name: None,
+                        icon_hash: None,
+                        member_count: None,
+                        added_by: None,
+                        added_by_name: None,
+                    },
+                ],
+            },
         },
         "server_names": {
             "channel_kinds": SERVER_CHANNEL_KINDS,
@@ -2862,4 +3052,45 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         serde_json::from_value(Value::Object(sample_names_obj)).expect("ServerNames roundtrip");
     assert_eq!(roundtripped_names.roles.len(), 1);
     assert_eq!(roundtripped_names.channels.len(), 1);
+
+    assert!(
+        actual["platform_analytics"]["sample_analytics_without_members"]
+            .get("members")
+            .is_none(),
+        "None members on PlatformAnalyticsResponse must stay omitted"
+    );
+    assert!(
+        actual["platform_analytics"]["sample_analytics_with_members"]
+            .get("members")
+            .is_some(),
+        "Some members on PlatformAnalyticsResponse must be serialized"
+    );
+    let platform_uri: Uri = "/api/platform/analytics?days=30&include_members=false"
+        .parse()
+        .expect("valid platform analytics URI");
+    let _: Query<PlatformQuery> = Query::try_from_uri(&platform_uri)
+        .expect("Query<PlatformQuery> accepts days and include_members");
+    let _: LeaveBody = serde_json::from_value(json!({ "request_id": "req_leave_01" }))
+        .expect("LeaveBody deserializes");
+    assert!(
+        serde_json::from_value::<LeaveBody>(json!({ "request_id": "req_leave_01", "extra": 1 }))
+            .is_err(),
+        "LeaveBody must reject unknown fields"
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_directory_overview"]["servers"][0]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_directory_overview"]["servers"][0]["joined_at_ns"],
+        Value::String("1740000000000000000".to_owned())
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_legal"]["operator_name"],
+        Value::String("Example Ops".to_owned())
+    );
+    assert_eq!(
+        actual["system_ops"]["sample_legal"]["deletion_instructions"],
+        Value::Null
+    );
 }

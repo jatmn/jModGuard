@@ -991,6 +991,7 @@ test("database usage wire contract matches frontend usage-model helpers and api-
     policies,
     sample_measured_guild,
     sample_unavailable_core,
+    sample_overview,
   } = fixtures.database_usage;
 
   assertMatchesUnion(
@@ -1065,10 +1066,24 @@ test("database usage wire contract matches frontend usage-model helpers and api-
   );
   assert.ok(coreFacts.known.some(([k, v]) => k === "Probe status" && v === "timeout"));
   assert.ok(coreFacts.unknown.includes("Breakdown"));
+
+  assert.equal(sample_overview.catalog_status, "complete");
+  assert.equal(sample_overview.generated_at, now_ms);
+  assert.deepEqual(
+    sample_overview.databases.map((db) => db.id),
+    ["core", "guild_01"],
+  );
 });
 
 test("platform analytics wire contract matches frontend platform-model helpers and api-types.d.ts", () => {
-  const { ranges, directory_coverages, sample_analytics } = fixtures.platform_analytics;
+  const {
+    ranges,
+    directory_coverages,
+    sample_analytics,
+    sample_members_responses,
+    sample_analytics_with_members,
+    sample_analytics_without_members,
+  } = fixtures.platform_analytics;
 
   assert.deepEqual([...ranges], [7, 30, 90]);
   assertMatchesUnion(
@@ -1147,6 +1162,18 @@ test("platform analytics wire contract matches frontend platform-model helpers a
   const rankings = platformRankings(rows, { warns: 4, bans: 2, automod: 5, mod_actions: 3, timeouts: 1, joins: 12, leaves: 3 });
   assert.equal(rankings.most[0]?.key, "9007199254740993");
   assert.equal(rankings.movers[0]?.text, "+3");
+
+  assert.deepEqual(
+    sample_members_responses.map((r) => r.status),
+    ["unavailable", "complete", "partial"],
+  );
+  const partialMembers = sample_members_responses[2];
+  assert.ok(partialMembers && partialMembers.status === "partial");
+  assert.equal(partialMembers.by_guild["9007199254740993"]?.coverage, "uncertain");
+  assert.deepEqual(partialMembers.snapshot_guild_ids, ["9007199254740993"]);
+  assert.equal(sample_analytics_with_members.members?.status, "complete");
+  assert.equal("members" in sample_analytics_without_members, false);
+  assert.equal(sample_analytics_without_members.window_days, 30);
 });
 
 test("config rules, commands, behaviors, plan steps, and settings match frontend models and api-types.d.ts", () => {
@@ -1296,12 +1323,19 @@ test("administration updates and backups wire contracts match frontend administr
     sample_boot_mismatch,
     sample_service_upgrade,
     sample_updates_snapshot,
+    sample_update_install_queued,
+    sample_recovery_status,
+    sample_recovery_operation,
     backup_audit_actions,
     backup_audit_outcomes,
     sample_backup_artifact,
     sample_backup_job,
+    sample_backup_job_response,
     sample_backup_audit,
     sample_backup_preview,
+    sample_backup_restore_previews,
+    sample_backup_restore_unlock,
+    sample_backup_restore_cancel,
     sample_backups_overview,
   } = fixtures.administration;
 
@@ -1416,6 +1450,24 @@ test("administration updates and backups wire contracts match frontend administr
   assert.equal(sample_backups_overview.deployment.configured_stores.length, 2);
   assert.equal(formatBackupBytes(sample_backups_overview.deployment.size_cap_bytes), "4.00 GiB");
   assert.equal(sample_backups_overview.audit[0]?.actor_user_id, "9007199254740993");
+
+  assert.equal(sample_update_install_queued.queued, true);
+  assert.equal(sample_update_install_queued.component, "bot");
+  assert.equal(sample_recovery_status.core_schema, 20);
+  assert.equal(sample_recovery_status.operation?.id, sample_service_upgrade.id);
+  assert.equal(sample_recovery_status.launchers.api?.state, "optional");
+  assert.equal(sample_recovery_operation.operation.phase, "starting_bot");
+  assert.equal(sample_backup_job_response.job.id, sample_backup_job.id);
+  assert.equal(sample_backup_restore_previews.length, 2);
+  const [encryptedPreview, plainPreview] = sample_backup_restore_previews;
+  assert.ok(encryptedPreview && "archive_sha256" in encryptedPreview);
+  assert.equal(encryptedPreview.needs_password, true);
+  assert.ok(plainPreview && "preview" in plainPreview);
+  assert.equal(plainPreview.needs_password, false);
+  assert.equal(sample_backup_restore_unlock.preview_id, "prev_enc_01");
+  assert.equal(sample_backup_restore_unlock.needs_password, false);
+  assert.equal(sample_backup_restore_unlock.preview.confirmation_phrase, "RESTORE EEEEEEEE");
+  assert.equal(sample_backup_restore_cancel.cancelled, true);
 });
 
 test("members and bans wire contracts match frontend members-model and api-types.d.ts", () => {
@@ -1425,6 +1477,7 @@ test("members and bans wire contracts match frontend members-model and api-types
     sync_phases,
     sync_states,
     sample_profile,
+    sample_list_response,
     sample_directory_totals,
     sample_clean_directory_totals,
     sample_history_page,
@@ -1511,6 +1564,9 @@ test("members and bans wire contracts match frontend members-model and api-types
     `Page 1 · ${(1).toLocaleString()}–${(1).toLocaleString()} of ${sample_directory_totals.current.toLocaleString()}`,
   );
   assert.equal(sample_profile.user_id, "123456789012345678");
+  assert.equal(sample_list_response.members[0]?.user_id, sample_profile.user_id);
+  assert.equal(sample_list_response.next_cursor, "cursor_members_02");
+  assert.equal(sample_list_response.total, 125);
   assert.equal(sample_history_page.entries[0]?.moderator_id, "9007199254740993");
   assert.match(memberGapCause(sample_directory_totals.reconciliation_reason, ""), /planned bot restart/);
 
@@ -1649,6 +1705,7 @@ test("session, access roles, and server enrollments wire contracts match fronten
     access_levels,
     preview_profiles,
     sample_me,
+    sample_logout,
     sample_access_roles,
     sample_access_roles_without_delete,
     sample_access_roles_save,
@@ -1800,6 +1857,7 @@ test("session, access roles, and server enrollments wire contracts match fronten
   assert.equal(sample_request_bodies.remove.request_id, "dddddddddddddddddddddddddddddddd");
   assert.equal(sample_request_bodies.set_limit.server_limit, 5);
   assert.equal(sample_request_bodies.revoke_guild.request_id, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  assert.equal(sample_logout.return_to, "/dashboard");
 });
 
 test("system ops, preview, and server names wire contracts match api-types.d.ts", () => {
@@ -1813,6 +1871,8 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
     sample_preview_launch_body,
     sample_preview_launch,
     sample_preview_exit,
+    sample_legal,
+    sample_directory_overview,
   } = fixtures.system_ops;
   const { channel_kinds, media_preset_channel_kinds, sample_names, sample_empty_names } =
     fixtures.server_names;
@@ -1854,6 +1914,14 @@ test("system ops, preview, and server names wire contracts match api-types.d.ts"
   assert.equal(sample_preview_launch.profile, "moderator");
   assert.equal(sample_preview_launch.expires_in, 3600);
   assert.equal(sample_preview_exit.ok, true);
+  assert.equal(sample_legal.operator_name, "Example Ops");
+  assert.equal(sample_legal.deletion_instructions, null);
+  assert.deepEqual(sample_legal.subprocessors, ["Discord", "Bunny.net"]);
+  assert.equal(sample_directory_overview.servers.length, 2);
+  assert.equal(sample_directory_overview.servers[0]?.guild_id, "9007199254740993");
+  assert.equal(sample_directory_overview.servers[0]?.joined_at_ns, "1740000000000000000");
+  assert.equal(sample_directory_overview.servers[1]?.active, false);
+  assert.equal(sample_directory_overview.servers[1]?.name, null);
 
   assert.equal(sample_names.roles[0]?.id, "345678901234567890");
   assert.equal(sample_names.channels[0]?.kind, "text");

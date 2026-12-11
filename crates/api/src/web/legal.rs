@@ -14,7 +14,7 @@ use super::ApiState;
 use crate::config::LegalConfig;
 
 #[derive(Serialize)]
-struct PublicDetails<'a> {
+pub(super) struct PublicDetails<'a> {
     operator_name: Option<&'a str>,
     privacy_contact: Option<&'a str>,
     deletion_instructions: Option<&'a str>,
