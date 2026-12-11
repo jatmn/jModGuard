@@ -806,14 +806,17 @@ fn prop_ban_reason_preserves_tag_and_discord_length_limit() {
                 out.chars().count()
             );
             let tag_prefix_len = if tag.is_some() { 27 } else { 0 };
-            let expected_body: String = without_tag(reason)
-                .chars()
-                .take(512 - tag_prefix_len)
-                .collect();
+            let stripped_input = without_tag(reason);
+            let actual_body = without_tag(&out);
+            let expected_len = stripped_input.chars().count().min(512 - tag_prefix_len);
+            prop_ensure!(
+                stripped_input.starts_with(actual_body),
+                "without_tag(discord_reason) is not a prefix of without_tag(reason): body={actual_body:?}"
+            );
             prop_ensure_eq!(
-                without_tag(&out),
-                expected_body.as_str(),
-                "without_tag(discord_reason) drifted from expected clipped reason"
+                actual_body.chars().count(),
+                expected_len,
+                "without_tag(discord_reason) dropped or truncated unexpected scalars"
             );
             if let Some(expected_tag) = &tag {
                 prop_ensure_eq!(
