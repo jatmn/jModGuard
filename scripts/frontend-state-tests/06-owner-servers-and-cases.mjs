@@ -2270,7 +2270,7 @@ test('the Web UI draws SVG icons, never emoji or glyph icons', () => {
   // Sample data shown as-is (a pasteable spam example and a bypass-test placeholder) is not UI chrome,
   // nor are the emoji a command's React step can save (#623).
   const exclusions = {
-    'app.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
+    'spam-lists-ui.js': [/^const STOCKS_SPAM_EXAMPLE = .*$/m, /"sample text to test, e\.g\. [^"]*"/],
     'command-model.js': [/^export const REACT_EMOJI = .*$/m],
   };
   const frontendJs = fs.readdirSync(new URL('../../frontend/', import.meta.url)).filter(file => file.endsWith('.js')).sort();

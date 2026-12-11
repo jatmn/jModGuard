@@ -32,14 +32,14 @@ export function Label(props) {
 }
 
 /**
- * @param {React.ComponentProps<typeof Paper>} props
+ * @param {React.ComponentProps<typeof Paper> & { open?: boolean }} props
  */
 export function SentinelCard({ className = "", withBorder = true, ...props }) {
   return h(Paper, { withBorder, ...props, className: className ? `sf-card ${className}` : "sf-card" });
 }
 
 /**
- * @param {React.ComponentProps<typeof Paper> & { group: string | null }} props
+ * @param {React.ComponentProps<typeof Paper> & { group: string | null, open?: boolean }} props
  */
 export function DraftCard({ group, children, ...props }) {
   return h(DraftGroup.Provider, { value: group }, h(SentinelCard, props, children));
@@ -612,5 +612,20 @@ export function BanReasonText({ text }) {
       },
     },
     text,
+  );
+}
+
+/**
+ * @param {{
+ *   title: string,
+ *   children?: React.ReactNode,
+ *   className?: string,
+ * }} props
+ */
+export function ListCard({ title, children, className = "" }) {
+  return h(
+    SentinelCard,
+    { component: "section", className: `list-card ${className}`.trim(), "aria-label": title },
+    h("div", { className: "sf-card-body" }, h("h3", { className: "sf-card-title" }, title), children),
   );
 }
