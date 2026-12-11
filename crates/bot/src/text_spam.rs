@@ -802,18 +802,20 @@ pub fn observe(
         app,
         ctx,
         cfg,
-        guild.get(),
-        msg.author.id.get(),
-        msg.channel_id.get(),
-        msg.id.get(),
-        Some(&roles),
-        is_moderator,
-        Some(msg.content.as_str()),
-        msg.timestamp.timestamp_millis(),
-        received,
-        received_at,
-        revision,
-        false,
+        TextObservation {
+            guild: guild.get(),
+            author: msg.author.id.get(),
+            channel: msg.channel_id.get(),
+            message: msg.id.get(),
+            roles: Some(&roles),
+            is_moderator,
+            content: Some(msg.content.as_str()),
+            edited_ms: msg.timestamp.timestamp_millis(),
+            received,
+            received_at,
+            revision,
+            replace: false,
+        },
     );
 }
 
@@ -852,39 +854,53 @@ pub(crate) fn observe_update(
         app,
         ctx,
         cfg,
-        guild.get(),
-        author,
-        event.channel_id.get(),
-        event.id.get(),
-        roles.as_deref(),
-        is_moderator,
-        event.content.as_deref(),
-        edited_ms,
-        update.received,
-        update.received_at,
-        revision,
-        true,
+        TextObservation {
+            guild: guild.get(),
+            author,
+            channel: event.channel_id.get(),
+            message: event.id.get(),
+            roles: roles.as_deref(),
+            is_moderator,
+            content: event.content.as_deref(),
+            edited_ms,
+            received: update.received,
+            received_at: update.received_at,
+            revision,
+            replace: true,
+        },
     );
 }
 
-#[expect(clippy::too_many_arguments)]
-fn consider(
-    app: &Arc<BotState>,
-    ctx: &Context,
-    cfg: &CachedGuildConfig,
+struct TextObservation<'a> {
     guild: u64,
     author: u64,
     channel: u64,
     message: u64,
-    roles: Option<&[u64]>,
+    roles: Option<&'a [u64]>,
     is_moderator: bool,
-    content: Option<&str>,
+    content: Option<&'a str>,
     edited_ms: i64,
     received: Instant,
     received_at: chrono::DateTime<chrono::Utc>,
     revision: u64,
     replace: bool,
-) {
+}
+
+fn consider(app: &Arc<BotState>, ctx: &Context, cfg: &CachedGuildConfig, obs: TextObservation<'_>) {
+    let TextObservation {
+        guild,
+        author,
+        channel,
+        message,
+        roles,
+        is_moderator,
+        content,
+        edited_ms,
+        received,
+        received_at,
+        revision,
+        replace,
+    } = obs;
     let Some(rule) = cfg.rules.get("repeat_text") else {
         drop_stale_update(&app.text_spam, guild, channel, message, replace);
         return;

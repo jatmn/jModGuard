@@ -1657,9 +1657,11 @@ async fn sweep_10008_keeps_identity_for_a_later_gateway_delete_without_snapshot(
                 &f.app,
                 &http.http,
                 &enrollment,
-                SUBJECT,
-                PURGE_WINDOW_SECS,
-                BAN_REQUESTED_AT_MS,
+                crate::recent_messages::BanSweep {
+                    author: SUBJECT,
+                    seconds: PURGE_WINDOW_SECS,
+                    sweep_at_ms: BAN_REQUESTED_AT_MS,
+                },
                 Some(&cleanup),
                 || std::future::ready(true),
             )

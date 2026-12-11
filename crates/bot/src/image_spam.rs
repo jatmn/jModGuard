@@ -884,13 +884,15 @@ impl Detector {
         if replace
             && let Some(outcome) = replace_existing(
                 &mut state,
-                guild,
-                author,
-                &post,
-                token,
-                policy,
-                now,
-                &self.limits,
+                ReplaceExistingInput {
+                    guild,
+                    author,
+                    post: &post,
+                    token,
+                    policy,
+                    now,
+                    limits: &self.limits,
+                },
             )
         {
             return match outcome {
@@ -1375,20 +1377,26 @@ fn candidate_job(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Update the owned observation and its existing budget."
-)]
-fn replace_existing(
-    state: &mut State,
+struct ReplaceExistingInput<'a> {
     guild: u64,
     author: u64,
-    post: &Post,
+    post: &'a Post,
     token: (u64, u64),
-    policy: &Policy,
+    policy: &'a Policy,
     now: Instant,
-    limits: &Limits,
-) -> Option<ReplaceOutcome> {
+    limits: &'a Limits,
+}
+
+fn replace_existing(state: &mut State, input: ReplaceExistingInput<'_>) -> Option<ReplaceOutcome> {
+    let ReplaceExistingInput {
+        guild,
+        author,
+        post,
+        token,
+        policy,
+        now,
+        limits,
+    } = input;
     let key = (guild, post.channel, post.id);
     if state.index.get(&key).copied() != Some(author) {
         return None;
@@ -1663,13 +1671,7 @@ struct MetadataMatch {
     reservation: ReportWindow,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Same admitted observation passed to either matcher."
-)]
-fn dispatch_observation(
-    app: &Arc<BotState>,
-    ctx: &Context,
+struct ObservationDispatch {
     outcome: AdmitOutcome,
     guild: u64,
     author: u64,
@@ -1678,7 +1680,19 @@ fn dispatch_observation(
     token: (u64, u64),
     policy: Policy,
     replace: bool,
-) {
+}
+
+fn dispatch_observation(app: &Arc<BotState>, ctx: &Context, dispatch: ObservationDispatch) {
+    let ObservationDispatch {
+        outcome,
+        guild,
+        author,
+        channel,
+        message,
+        token,
+        policy,
+        replace,
+    } = dispatch;
     let detector = &app.image_spam;
     if matches!(outcome, AdmitOutcome::Admitted | AdmitOutcome::Matched(_))
         && let Ok(permit) = Arc::clone(&detector.metadata_slots).try_acquire_owned()
@@ -1884,14 +1898,16 @@ pub fn observe(
     dispatch_observation(
         app,
         ctx,
-        outcome,
-        guild.get(),
-        msg.author.id.get(),
-        msg.channel_id.get(),
-        msg.id.get(),
-        token,
-        policy,
-        false,
+        ObservationDispatch {
+            outcome,
+            guild: guild.get(),
+            author: msg.author.id.get(),
+            channel: msg.channel_id.get(),
+            message: msg.id.get(),
+            token,
+            policy,
+            replace: false,
+        },
     );
 }
 
@@ -2034,7 +2050,18 @@ pub(crate) fn observe_update(
         true,
     );
     dispatch_observation(
-        app, ctx, outcome, guild_id, author, channel, message, token, policy, true,
+        app,
+        ctx,
+        ObservationDispatch {
+            outcome,
+            guild: guild_id,
+            author,
+            channel,
+            message,
+            token,
+            policy,
+            replace: true,
+        },
     );
 }
 

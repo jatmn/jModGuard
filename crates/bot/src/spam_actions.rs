@@ -389,7 +389,19 @@ pub(crate) async fn enforce(
         .await;
         return ReportDisposition::Consumed;
     }
-    punish_proven_match(app, http, cache, found, rule, name, rule_def, enrollment).await
+    punish_proven_match(
+        app,
+        http,
+        cache,
+        found,
+        SpamRuleContext {
+            id: rule,
+            name,
+            def: rule_def,
+        },
+        enrollment,
+    )
+    .await
 }
 
 async fn emit_automod_skip(
@@ -482,17 +494,25 @@ async fn proven_match_is_current(
     .await
 }
 
-#[expect(clippy::too_many_arguments)]
+struct SpamRuleContext<'a> {
+    id: &'a str,
+    name: &'a str,
+    def: &'a jmodguard::types::RuleDef,
+}
+
 async fn punish_proven_match(
     app: &Arc<BotState>,
     http: Arc<serenity::http::Http>,
     cache: &serenity::cache::Cache,
     found: Match,
-    rule: &str,
-    name: &str,
-    rule_def: &jmodguard::types::RuleDef,
+    rule_ctx: SpamRuleContext<'_>,
     enrollment: crate::db::GuildEnrollment,
 ) -> ReportDisposition {
+    let SpamRuleContext {
+        id: rule,
+        name,
+        def: rule_def,
+    } = rule_ctx;
     let member = tokio::time::timeout(
         Duration::from_secs(10),
         http.as_ref()
@@ -915,12 +935,14 @@ async fn punish_proven_match(
                             if let Some(outcome) = dispatch_spam_ban(
                                 app,
                                 enrollment.clone(),
-                                &found,
-                                rule,
-                                now,
-                                pending_ban,
-                                attempted,
-                                cleanup.as_ref(),
+                                SpamBanDispatch {
+                                    found: &found,
+                                    rule,
+                                    now,
+                                    pending_ban,
+                                    attempted,
+                                    cleanup: cleanup.as_ref(),
+                                },
                                 crate::discord::automod_ban(
                                     http.as_ref(),
                                     GuildId::new(found.guild),
@@ -938,9 +960,11 @@ async fn punish_proven_match(
                                         app,
                                         http.as_ref(),
                                         &enrollment,
-                                        found.author,
-                                        purge_seconds,
-                                        sweep_at_ms,
+                                        crate::recent_messages::BanSweep {
+                                            author: found.author,
+                                            seconds: purge_seconds,
+                                            sweep_at_ms,
+                                        },
                                         cleanup.as_ref(),
                                         sweep_rule_is_current,
                                     )
@@ -1113,23 +1137,34 @@ struct CaptureProbe {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// Discord ban, then the case and the core mirror. Capture is last so a slow
-/// download cannot delay or drop the mirror.
-#[expect(clippy::too_many_arguments)]
-async fn dispatch_spam_ban<B>(
-    app: &Arc<BotState>,
-    enrollment: crate::db::GuildEnrollment,
-    found: &Match,
-    rule: &str,
+struct SpamBanDispatch<'a> {
+    found: &'a Match,
+    rule: &'a str,
     now: Instant,
     pending_ban: crate::member_directory::PendingBan,
     attempted: Option<crate::cases::ApplicationAttempt>,
-    cleanup: Option<&crate::logging::Cleanup<'_>>,
+    cleanup: Option<&'a crate::logging::Cleanup<'a>>,
+}
+
+/// Discord ban, then the case and the core mirror. Capture is last so a slow
+/// download cannot delay or drop the mirror.
+async fn dispatch_spam_ban<B>(
+    app: &Arc<BotState>,
+    enrollment: crate::db::GuildEnrollment,
+    dispatch: SpamBanDispatch<'_>,
     ban: B,
 ) -> Option<CaseOutcome>
 where
     B: std::future::Future<Output = Result<(), Box<serenity::Error>>>,
 {
+    let SpamBanDispatch {
+        found,
+        rule,
+        now,
+        pending_ban,
+        attempted,
+        cleanup,
+    } = dispatch;
     let operation_id = pending_ban.operation_id().to_owned();
     let suppression = app.suppress_next_gateway_case(
         crate::state::GatewayCaseAction::Ban,
@@ -1496,12 +1531,14 @@ pub(crate) mod tests {
             dispatch_spam_ban(
                 &app_ban,
                 enrollment_ban,
-                &found,
-                "attachment_flood",
-                app_ban.start,
-                pending,
-                attempted,
-                None,
+                SpamBanDispatch {
+                    found: &found,
+                    rule: "attachment_flood",
+                    now: app_ban.start,
+                    pending_ban: pending,
+                    attempted,
+                    cleanup: None,
+                },
                 async {
                     phases.send("ban-enter").unwrap();
                     pending_ban.await.unwrap();
