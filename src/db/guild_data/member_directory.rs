@@ -5,10 +5,10 @@ use super::tenant_logs::verify_scope;
 use super::*;
 use crate::db::write_budget::MemberSqlWrites;
 use anyhow::bail;
+#[cfg(test)]
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-#[cfg(test)]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 #[cfg(test)]
@@ -35,13 +35,12 @@ fn set_coverage_gap_hook(
     database: &std::path::Path,
     hook: Option<Box<dyn Fn() + Send + Sync>>,
 ) {
-    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        hook.map(|hook| (database.to_path_buf(), hook));
+    *slot.lock() = hook.map(|hook| (database.to_path_buf(), hook));
 }
 
 #[cfg(test)]
 fn run_coverage_gap_hook(slot: &Mutex<Option<CoverageGapHook>>, database: &std::path::Path) {
-    let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = slot.lock();
     if let Some((path, hook)) = guard.as_ref()
         && path == database
     {

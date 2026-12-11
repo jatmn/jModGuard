@@ -3086,8 +3086,8 @@ mod user_erasure {
         .await
         .unwrap();
         let id = confirm(&f, &ours).await;
-        let forgotten = std::sync::Mutex::new(Vec::new());
-        let forget = |guild: i64, subject: i64| forgotten.lock().unwrap().push((guild, subject));
+        let forgotten = parking_lot::Mutex::new(Vec::new());
+        let forget = |guild: i64, subject: i64| forgotten.lock().push((guild, subject));
         f.tenant.drive_user_erasures(&forget).await.unwrap();
 
         let done = state(&f, &ours, &id).await;
@@ -3095,7 +3095,7 @@ mod user_erasure {
         assert_eq!(done.subject_id, None);
         assert_eq!(done.result.cases_redacted, 1);
         assert_eq!(done.result.retained_active_bans, 1);
-        assert_eq!(*forgotten.lock().unwrap(), vec![(10, SUBJECT)]);
+        assert_eq!(*forgotten.lock(), vec![(10, SUBJECT)]);
         assert!(db::pending_user_erasures(&f.db).await.unwrap().is_empty());
 
         let (store, scope) = f.tenant.live(ours.clone()).await.unwrap();

@@ -261,14 +261,15 @@ fn logging_filter(level: &str) -> tracing_subscriber::EnvFilter {
 #[cfg(test)]
 mod logging_tests {
     use super::resources;
+    use parking_lot::Mutex;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[derive(Clone)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Write for Capture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            self.0.lock().extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -298,7 +299,7 @@ mod logging_tests {
             .unwrap();
 
         assert_eq!(user_id, None);
-        let logs = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        let logs = String::from_utf8(bytes.0.lock().clone()).unwrap();
         assert!(
             logs.is_empty(),
             "unexpected stale-session diagnostics: {logs}"
@@ -320,7 +321,7 @@ mod logging_tests {
             tracing::error!(target: "tower_sessions_core::session", error = "store unavailable");
         });
 
-        let logs = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        let logs = String::from_utf8(bytes.0.lock().clone()).unwrap();
         assert!(
             logs.contains("WARN called load with no session id"),
             "{logs}"
@@ -364,7 +365,7 @@ mod logging_tests {
                 tracing::warn!(target: "reqwest", "transport warning");
                 tracing::error!(target: "serenity::gateway", "gateway error");
             });
-            let logs = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+            let logs = String::from_utf8(bytes.0.lock().clone()).unwrap();
             assert!(!logs.contains("PRIVATE"), "level {level}: {logs}");
             assert_eq!(
                 logs.contains("app debug"),
@@ -405,7 +406,7 @@ mod logging_tests {
             tracing::debug!(target: "serenity::http::ratelimiting", "Pre-emptive ratelimit on route PRIVATE for 5ms");
             tracing::info!(target: "jmodguard_bot", "counted line");
         });
-        let logs = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        let logs = String::from_utf8(bytes.0.lock().clone()).unwrap();
         assert!(!logs.contains("PRIVATE"), "{logs}");
         assert!(logs.contains("counted line"));
         // Other tests may count concurrently; these only ever grow.

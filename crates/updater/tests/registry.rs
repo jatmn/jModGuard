@@ -22,11 +22,12 @@ pub mod signature;
 #[path = "../src/signing_fixture.rs"]
 pub mod signing_fixture;
 use oci::Registry;
+use parking_lot::Mutex;
 use serde_json::json;
 use signature::{signature_rejection_phrase, signature_tag_for_digest};
 use signing_fixture::{BadSignature, SigningKeyChoice, signature_not_after_far_future, signing};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::{collections::HashMap, io::Write};
@@ -73,7 +74,7 @@ async fn issue_pull_token(
         .filter(|_| request.service == "ghcr.io")
         .ok_or(StatusCode::BAD_REQUEST)?;
     let fixture = state.read().await;
-    let mut requests = fixture.pulls.as_ref().unwrap().lock().unwrap();
+    let mut requests = fixture.pulls.as_ref().unwrap().lock();
     let pull = requests.get_mut(repo).ok_or(StatusCode::FORBIDDEN)?;
     let credential = format!("{:032x}", rand::random::<u128>());
     pull.tokens += 1;
@@ -96,7 +97,7 @@ async fn serve_object(
                     .or_else(|| path.rsplit_once("/blobs/"))
             })
             .map(|(repo, _)| repo);
-        let mut requests = requests.lock().unwrap();
+        let mut requests = requests.lock();
         let Some(pull) = repo.and_then(|repo| requests.get_mut(repo)) else {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
@@ -132,7 +133,7 @@ async fn serve_object(
     if let Some(payload) = &fixture.payload_expiry
         && key == payload.digest
     {
-        let mut clock = payload.clock.lock().unwrap();
+        let mut clock = payload.clock.lock();
         assert!(
             *clock < payload.expires,
             "payload request must start before expiry"
@@ -413,7 +414,7 @@ async fn signed_download_reuses_one_pull_token_and_renews_once() {
     bot.image = format!("ghcr.io/{BOT}");
     let (registry, server) = serve(fixture).await;
     let counts = |repo: &str| {
-        let requests = requests.lock().unwrap();
+        let requests = requests.lock();
         let pull = &requests[repo];
         (pull.tokens, pull.objects)
     };
@@ -425,7 +426,7 @@ async fn signed_download_reuses_one_pull_token_and_renews_once() {
     // The first staging operation uses one token. Expire the next operation's
     // credential at its final layer so the streaming reader exercises renewal.
     for (expire_at, expected) in [(vec![], (1, 5)), (vec![10], (3, 11))] {
-        requests.lock().unwrap().get_mut(BOT).unwrap().expire_at = expire_at;
+        requests.lock().get_mut(BOT).unwrap().expire_at = expire_at;
         let staged = registry
             .stage_executable(&bot, BOT_FILE, INVENTORY, &staging)
             .await
@@ -447,7 +448,7 @@ async fn signed_download_reuses_one_pull_token_and_renews_once() {
 
     // Expire a later API operation on its initial manifest and again on its signature
     // after a successful renewal. The second 401 must end the operation.
-    requests.lock().unwrap().get_mut(API).unwrap().expire_at = vec![6, 8];
+    requests.lock().get_mut(API).unwrap().expire_at = vec![6, 8];
     let denied = registry.files(&api, &[API_FILE]).await.unwrap_err();
     assert!(denied.to_string().contains("registry returned HTTP 401"));
     assert!(!oci::registry_unreachable(&denied));

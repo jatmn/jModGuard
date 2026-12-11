@@ -649,8 +649,8 @@ pub fn get_primary_versions_sync(db: &Db) -> Result<VersionState> {
 /// Stored in `meta` so bot and API share one source of truth when the global
 /// settings override is empty. Process-local config alone caused split-brain
 /// whenever the two processes loaded different config values.
-static STARTING_STATE_FAILURES: std::sync::Mutex<Vec<(std::path::PathBuf, u32)>> =
-    std::sync::Mutex::new(Vec::new());
+static STARTING_STATE_FAILURES: parking_lot::Mutex<Vec<(std::path::PathBuf, u32)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Fail the next `times` starting-state reads for this database path only.
 /// The error is the local startup lock text, so the production retry treats it
@@ -659,14 +659,11 @@ static STARTING_STATE_FAILURES: std::sync::Mutex<Vec<(std::path::PathBuf, u32)>>
 pub fn test_fail_starting_state_read(path: &std::path::Path, times: u32) {
     STARTING_STATE_FAILURES
         .lock()
-        .expect("starting-state failure lock")
         .push((path.to_path_buf(), times));
 }
 
 fn take_starting_state_failure(path: &std::path::Path) -> bool {
-    let mut pending = STARTING_STATE_FAILURES
-        .lock()
-        .expect("starting-state failure lock");
+    let mut pending = STARTING_STATE_FAILURES.lock();
     let Some(index) = pending.iter().position(|(candidate, _)| candidate == path) else {
         return false;
     };
@@ -925,7 +922,7 @@ pub async fn renew_active_bot(
     );
     anyhow::ensure!(valid_bot_instance(instance), "invalid active-bot instance");
     let generation = {
-        let lease = db.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = db.lease_state.lock();
         lease
             .generation
             .filter(|generation| *generation > 0 && lease.owner.as_deref() == Some(instance))
@@ -981,7 +978,7 @@ pub async fn renew_active_bot_during_backup_maintenance(
 ) -> Result<bool> {
     anyhow::ensure!(valid_bot_instance(instance), "invalid active-bot instance");
     let generation = {
-        let lease = db.lease_state.lock().unwrap_or_else(|e| e.into_inner());
+        let lease = db.lease_state.lock();
         lease
             .generation
             .filter(|generation| *generation > 0 && lease.owner.as_deref() == Some(instance))

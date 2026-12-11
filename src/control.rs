@@ -6,13 +6,13 @@
 //! database token.
 
 use anyhow::{Context as _, Result};
+use parking_lot::Mutex;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db::{ControlOp, ControlReply};
@@ -532,9 +532,7 @@ pub fn open_frame(
     if !valid_request_id(&wire.request_id) {
         anyhow::bail!("write failed");
     }
-    let mut guard = nonces
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = nonces.lock();
     if !guard.accept(&wire.nonce, wire.expires_ms, now_ms()) {
         anyhow::bail!("write failed");
     }

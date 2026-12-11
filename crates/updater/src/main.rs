@@ -291,7 +291,7 @@ enum ChildLiveness {
 struct ChildExitWatch {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
-    bound: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
+    bound: std::sync::Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
 }
 
 impl Drop for ChildExitWatch {
@@ -299,9 +299,7 @@ impl Drop for ChildExitWatch {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        if let Ok(mut slot) = self.bound.lock()
-            && let Some(serve) = slot.take()
-        {
+        if let Some(serve) = self.bound.lock().take() {
             serve.abort();
         }
     }
@@ -641,7 +639,7 @@ async fn watch_child_health(
     pid: u32,
     bind: String,
     cancel: tokio::sync::oneshot::Receiver<()>,
-    bound: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
+    bound: std::sync::Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
 ) {
     watch_child_health_from(pid, bind, cancel, bound, true).await
 }
@@ -652,7 +650,7 @@ async fn watch_child_health_from(
     pid: u32,
     bind: String,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
-    bound: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
+    bound: std::sync::Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<Result<()>>>>>,
     prefer_pidfd: bool,
 ) {
     let mut pidfd = if prefer_pidfd {
@@ -703,7 +701,7 @@ async fn watch_child_health_from(
                 )
                 .await
                 {
-                    *bound.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(serve);
+                    *bound.lock() = Some(serve);
                 }
                 return;
             }
@@ -1574,7 +1572,7 @@ impl Supervisor {
             return;
         };
         let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
-        let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let bound = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let slot = std::sync::Arc::clone(&bound);
         #[cfg(test)]
         let handoff = self.health_handoff.take();
@@ -1602,11 +1600,7 @@ impl Supervisor {
         if let Some(task) = watch.task.take() {
             let _ = task.await;
         }
-        let serve = watch
-            .bound
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        let serve = watch.bound.lock().take();
         drop(watch);
         if let Some(serve) = serve {
             if self.health.is_none() {

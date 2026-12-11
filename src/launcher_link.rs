@@ -7,8 +7,8 @@
 
 use crate::control::{self, NonceWindow};
 use crate::db::{ControlReply, UpdateControl};
+use parking_lot::Mutex;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// Serve the launcher link on `bind`. A missing secret or a refused bind only

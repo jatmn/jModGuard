@@ -1275,6 +1275,7 @@ dependencies = [
  "jmodguard-updater",
  "libc",
  "libsql",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "rand 0.10.4",
  "reqwest 0.13.5",
@@ -1342,6 +1343,7 @@ name = "jmodguard-runtime"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "parking_lot 0.13.0",
  "serde",
  "tokio",
  "tracing",
@@ -1359,6 +1361,7 @@ dependencies = [
  "jmodguard",
  "jmodguard-bot",
  "libc",
+ "parking_lot 0.13.0",
  "rand 0.10.4",
  "reqwest 0.13.5",
  "ring",

@@ -194,7 +194,7 @@ mod store_access {
 
         fn schema_verification_slot(
             &self,
-        ) -> std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>
+        ) -> std::sync::Arc<parking_lot::Mutex<Option<crate::db_compat::SchemaVerification>>>
         {
             self.tx.schema_verification_slot()
         }
@@ -313,7 +313,7 @@ mod store_access {
 
         fn schema_verification_slot(
             &self,
-        ) -> std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>
+        ) -> std::sync::Arc<parking_lot::Mutex<Option<crate::db_compat::SchemaVerification>>>
         {
             self.tx.schema_verification_slot()
         }
@@ -780,11 +780,11 @@ fn verify_identity_row(
 }
 
 fn clear_identity_memo_for_versions(
-    slot: &std::sync::Arc<std::sync::Mutex<Option<crate::db_compat::SchemaVerification>>>,
+    slot: &std::sync::Arc<parking_lot::Mutex<Option<crate::db_compat::SchemaVerification>>>,
     probe_schema_version: i64,
     probe_user_version: i64,
 ) {
-    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = slot.lock();
     if matches!(
         guard.as_ref(),
         Some(memo) if memo.schema_version == probe_schema_version
@@ -816,10 +816,7 @@ fn verify_identity_version(
     const CATALOG_SQL: &str = "SELECT (SELECT user_version FROM pragma_user_version), (SELECT schema_version FROM pragma_schema_version), json_group_array(json_array(type,name)) FROM sqlite_master";
 
     let slot = conn.schema_verification_slot();
-    let cached = slot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let cached = slot.lock().clone();
     let expected_store_id = expected.id().as_str();
     let expected_dedicated = owner(expected);
 
@@ -848,7 +845,7 @@ fn verify_identity_version(
             }
             Ok((schema_version, user_version, ..)) => (schema_version, user_version),
             Err(error) if is_missing_schema_object_error(&error) => {
-                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *slot.lock() = None;
                 conn.query_row(PROBE_SQL, (), |r| Ok((r.get(0)?, r.get(1)?)))?
             }
             Err(error) => return Err(error),
@@ -1005,13 +1002,12 @@ fn verify_identity_version(
             );
         }
         verify_identity_row(conn, expected_store_id, expected_dedicated)?;
-        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(crate::db_compat::SchemaVerification {
-                schema_version,
-                user_version: wanted,
-                store_id: expected_store_id.to_owned(),
-                dedicated_guild_id: expected_dedicated,
-            });
+        *slot.lock() = Some(crate::db_compat::SchemaVerification {
+            schema_version,
+            user_version: wanted,
+            store_id: expected_store_id.to_owned(),
+            dedicated_guild_id: expected_dedicated,
+        });
         Ok(())
     })();
     if full.is_err() {

@@ -508,7 +508,7 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
     if db.is_remote() && !db.is_read_only() {
         let write_deadline = db.capture_write_deadline();
         #[cfg(test)]
-        let after_due_read = db.after_advised_due_read.lock().unwrap().take();
+        let after_due_read = db.after_advised_due_read.lock().take();
         let result = db
             .with_conn_before(write_deadline, move |conn| {
                 claim_advised_bot_action_bounded(
@@ -526,7 +526,7 @@ pub async fn claim_advised_bot_action(db: &Db, now: i64) -> Result<Option<BotAct
             // the original captured write deadline.
             Err(ref error) if crate::db_compat::is_database_busy(error) => {
                 #[cfg(test)]
-                if let Some(hook) = db.after_advised_busy.lock().unwrap().take() {
+                if let Some(hook) = db.after_advised_busy.lock().take() {
                     hook();
                 }
                 return db

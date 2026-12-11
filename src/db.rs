@@ -6,11 +6,12 @@
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(debug_assertions)]
@@ -767,8 +768,7 @@ impl Db {
             let armed_term = {
                 let lease = this
                     .lease_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    .lock();
                 lease
                     .owner
                     .clone()
@@ -860,110 +860,68 @@ impl Db {
 
     /// Record the owner and generation taken by `claim_active_bot`.
     pub(super) fn arm_writer_term(&self, owner: &str, generation: i64) {
-        let mut state = self
-            .lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lease_state.lock();
         state.owner = Some(owner.to_owned());
         state.generation = Some(generation);
     }
 
     /// Generation armed by the latest claim on this pool. `None` until a claim.
     pub fn leased_generation(&self) -> Option<i64> {
-        self.lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
+        self.lease_state.lock().generation
     }
 
     /// Guild pools snapshot this core pool's generation at checkout.
     pub(super) fn follow_writer_generation(&self, core: &Db) {
-        *self
-            .connections
-            .generation_source
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&core.lease_state));
+        *self.connections.generation_source.lock() = Some(Arc::clone(&core.lease_state));
     }
 
     /// Short fence for bot-launcher update-control writes. It does not use the
     /// application writer lease, so it still works while the bot process is stopped.
     pub fn arm_launcher_fence(&self, instance: &str) {
-        *self
-            .launcher_fence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(instance.to_owned());
+        *self.launcher_fence.lock() = Some(instance.to_owned());
     }
 
     pub fn launcher_instance(&self) -> Option<String> {
-        self.launcher_fence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.launcher_fence.lock().clone()
     }
 
     #[cfg(test)]
     pub(crate) fn clear_lease_owner(&self) {
-        let mut state = self
-            .lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lease_state.lock();
         state.owner = None;
         state.generation = None;
     }
 
     pub(crate) fn leased_owner(&self) -> Option<String> {
-        self.lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .owner
-            .clone()
+        self.lease_state.lock().owner.clone()
     }
 
     pub(crate) fn restore_lease_owner(&self, owner: Option<String>) {
-        self.lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .owner = owner;
+        self.lease_state.lock().owner = owner;
     }
 
     pub(crate) fn install_commit_lease_probe(&self, probe: crate::db_compat::CommitLeaseProbe) {
-        *self
-            .connections
-            .commit_lease_probe
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
+        *self.connections.commit_lease_probe.lock() = Some(probe);
     }
 
     #[cfg(test)]
     pub(crate) fn arm_before_final_lease_reread(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_final_lease_reread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+        *self.before_final_lease_reread.lock() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
     pub(crate) fn take_before_final_lease_reread(&self) -> Option<BeforeFinalLeaseHook> {
-        self.before_final_lease_reread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        self.before_final_lease_reread.lock().take()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_during_leased_guild_commit(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .during_leased_guild_commit
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+        *self.during_leased_guild_commit.lock() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
     fn take_during_leased_guild_commit(&self) -> Option<Box<dyn FnOnce() + Send>> {
-        self.during_leased_guild_commit
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        self.during_leased_guild_commit.lock().take()
     }
 }
 
@@ -1016,11 +974,7 @@ struct ConnectionLease {
 
 impl ConnectionLease {
     fn checkout(pool: Arc<ConnectionPool>) -> Result<Self> {
-        let connection = pool
-            .idle
-            .lock()
-            .map_err(|_| anyhow::anyhow!("database connection pool lock poisoned"))?
-            .pop();
+        let connection = pool.idle.lock().pop();
         let mut connection = match connection {
             Some(connection) => connection,
             None => {
@@ -1045,36 +999,14 @@ impl ConnectionLease {
             // it may contain writes whose outcome cannot safely be replayed.
             connection.reset_remote_stream()?;
         }
-        let owner = pool
-            .lease_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .owner
-            .clone();
+        let owner = pool.lease_state.lock().owner.clone();
         connection.set_expected_lease_owner(owner);
-        let source = pool
-            .generation_source
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let generation = source.and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .generation
-        });
+        let source = pool.generation_source.lock().clone();
+        let generation = source.and_then(|state| state.lock().generation);
         connection.set_expected_writer_generation(generation);
-        let launcher = pool
-            .launcher_fence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let launcher = pool.launcher_fence.lock().clone();
         connection.set_expected_launcher(launcher);
-        let probe = pool
-            .commit_lease_probe
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let probe = pool.commit_lease_probe.lock().clone();
         connection.set_commit_lease_probe(probe);
         connection.set_guild_store(pool.guild_store);
         Ok(Self {
@@ -1128,12 +1060,7 @@ impl Drop for ConnectionLease {
             }
             LeasedConnection::Returned => return,
         };
-        match self.pool.idle.lock() {
-            Ok(mut idle) => idle.push(connection),
-            Err(_) => {
-                tracing::error!("database connection pool lock poisoned while returning lease")
-            }
-        }
+        self.pool.idle.lock().push(connection);
     }
 }
 
@@ -1531,18 +1458,12 @@ impl Db {
     /// primary-routed fallback must still satisfy the process's durable floor.
     #[cfg(debug_assertions)]
     pub fn test_inject_next_config_snapshot(&self, snapshot: (u64, String, ConfigParts)) {
-        *self
-            .test_config_snapshot
-            .lock()
-            .expect("test config snapshot lock poisoned") = Some(snapshot);
+        *self.test_config_snapshot.lock() = Some(snapshot);
     }
 
     #[cfg(debug_assertions)]
     pub(super) fn take_test_config_snapshot(&self) -> Option<(u64, String, ConfigParts)> {
-        self.test_config_snapshot
-            .lock()
-            .expect("test config snapshot lock poisoned")
-            .take()
+        self.test_config_snapshot.lock().take()
     }
 
     /// Retries `open_with` for both processes: incomplete schema, a local
@@ -1888,9 +1809,7 @@ impl Db {
         let _caller = CallerCancel::arm(Arc::clone(&watch));
         spawn_db_blocking(move || {
             let _caller = crate::db_compat::enter_caller_abandon(watch);
-            let mut slot = slot
-                .lock()
-                .map_err(|_| anyhow::anyhow!("lease connection lock poisoned"))?;
+            let mut slot = slot.lock();
             let result = (|| {
                 if slot.is_none() {
                     let connection = Connection::from_database(database, runtime)?;

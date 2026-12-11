@@ -3,11 +3,12 @@
 use crate::state::BotState;
 use jmodguard::control::{self, NonceWindow};
 use jmodguard::db::{self, ControlReply};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const QUEUE: usize = 8;
@@ -122,9 +123,7 @@ fn remember(
     reply: &ControlReply,
     now: impl FnOnce() -> Instant,
 ) {
-    let mut guard = results
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = results.lock();
     if is_not_the_writer(reply) {
         guard.remove(request_id);
         return;
@@ -143,9 +142,7 @@ fn remember(
 }
 
 fn lookup_reply(results: &Results, request_id: &str, actor_user_id: i64) -> ControlReply {
-    let mut guard = results
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = results.lock();
     evict_results(&mut guard, Instant::now());
     match lookup_cached(&guard, request_id, actor_user_id) {
         RequestLookup::Ready(done) => done,
@@ -158,10 +155,7 @@ fn lookup_reply(results: &Results, request_id: &str, actor_user_id: i64) -> Cont
 }
 
 fn forget(results: &Results, request_id: &str) {
-    results
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(request_id);
+    results.lock().remove(request_id);
 }
 
 pub fn spawn(app: Arc<BotState>) -> anyhow::Result<Option<std::net::SocketAddr>> {
@@ -473,9 +467,7 @@ fn handle(
         return;
     }
     {
-        let mut guard = results
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = results.lock();
         // Preserve mutation replay lookup before eviction. Lookup-only requests
         // evict first, and never reserve or enqueue missing work.
         let cached = lookup_cached(&guard, &request_id, actor_user_id);
@@ -592,7 +584,7 @@ mod tests {
         let results = Arc::new(Mutex::new(HashMap::new()));
         let now = tokio::time::Instant::now().into_std();
         {
-            let mut guard = results.lock().unwrap();
+            let mut guard = results.lock();
             guard.insert(
                 "old-ready".into(),
                 StoredReply {
@@ -622,7 +614,7 @@ mod tests {
             },
             || now,
         );
-        let guard = results.lock().unwrap();
+        let guard = results.lock();
         assert!(
             !guard.contains_key("old-ready"),
             "a finished result older than two frame lifetimes is evicted"
@@ -637,7 +629,7 @@ mod tests {
         ));
         drop(guard);
 
-        let mut guard = results.lock().unwrap();
+        let mut guard = results.lock();
         guard.clear();
         for index in 0..RESULT_CAP - 1 {
             guard.insert(

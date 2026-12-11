@@ -2288,7 +2288,7 @@ mod tests {
     async fn legacy_writer_preserves_manual_readback_and_scheduled_webui_admission() {
         use jmodguard::control::{NonceWindow, open_frame};
         use jmodguard::db::{SqlExecutor, params};
-        use std::sync::Mutex;
+        use parking_lot::Mutex;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (writer, path) = purge_test_app();

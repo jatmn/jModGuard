@@ -1825,7 +1825,7 @@ async fn ready_failure_of_another_release_leaves_complete_upgrade() {
 /// Records the contract log lines below. With `every_warning`, it also records
 /// every WARN or ERROR, and prefixes each line with its level.
 struct ContractWarnings {
-    logs: Arc<std::sync::Mutex<Vec<String>>>,
+    logs: Arc<parking_lot::Mutex<Vec<String>>>,
     every_warning: bool,
 }
 
@@ -1859,7 +1859,7 @@ impl tracing::Subscriber for ContractWarnings {
             if self.every_warning {
                 message = format!("{level} {message}");
             }
-            self.logs.lock().expect("warning log").push(message);
+            self.logs.lock().push(message);
         }
     }
 
@@ -1900,14 +1900,14 @@ async fn capture_logs<T>(
     every_warning: bool,
     future: impl std::future::Future<Output = T>,
 ) -> (T, Vec<String>) {
-    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let guard = tracing::subscriber::set_default(ContractWarnings {
         logs: Arc::clone(&logs),
         every_warning,
     });
     let value = future.await;
     drop(guard);
-    (value, logs.lock().expect("warning log").clone())
+    (value, logs.lock().clone())
 }
 
 async fn open_launcher_db(root: &Path) -> (Db, UpdateControl) {
@@ -5090,7 +5090,7 @@ async fn child_exit_without_pidfd_still_binds_health() {
         .unwrap();
     let pid = child.id();
     let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
-    let bound = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let bound = std::sync::Arc::new(parking_lot::Mutex::new(None));
     let slot = std::sync::Arc::clone(&bound);
     let watch = tokio::spawn(async move {
         watch_child_health_from(pid, addr.to_string(), cancel_rx, slot, false).await;
@@ -5112,7 +5112,7 @@ async fn child_exit_without_pidfd_still_binds_health() {
         ChildLiveness::Reaped
     ));
     drop(cancel);
-    let serve = bound.lock().unwrap().take();
+    let serve = bound.lock().take();
     if let Some(serve) = serve {
         serve.abort();
         let _ = serve.await;
@@ -6172,8 +6172,8 @@ fn store_reservations(dir: &std::path::Path, rows: &[Reservation]) {
 
 fn with_reservations_in<T>(dir: &std::path::Path, body: impl FnOnce(&std::path::Path) -> T) -> T {
     // flock is per process on Linux, so threads in this process also need a mutex.
-    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _gate = GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    static GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _gate = GATE.lock();
     prepare_reservation_dir(dir);
     let lock = open_reservation_lock(&dir.join("lock")).unwrap_or_else(|error| panic!("{error}"));
     lock_reservations(&lock);
@@ -7181,7 +7181,7 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     // the ordinary readiness reason before the auth hold is established.
     bot.idle().await.unwrap();
     assert!(bot.health.is_none());
-    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let logs = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let guard = tracing::subscriber::set_default(ContractWarnings {
         logs: Arc::clone(&logs),
         every_warning: false,
@@ -7213,7 +7213,7 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
         assert!(bot.running.is_none(), "held bot must never be restored");
     }
     assert_eq!(
-        *logs.lock().unwrap(),
+        *logs.lock(),
         ["discord token rejected; bot held, fix token and restart container"]
     );
     // Advance the policy clock to its deadline instead of waiting 30 minutes.
@@ -7231,7 +7231,7 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
         Duration::from_secs(3600)
     );
     assert_eq!(
-        *logs.lock().unwrap(),
+        *logs.lock(),
         [
             "discord token rejected; bot held, fix token and restart container",
             "retrying bot after discord token rejection hold",
@@ -7260,7 +7260,6 @@ async fn rejected_token_child_is_held_with_liveness_and_no_restart() {
     assert!(bot.restart.auth_retry_at.is_none());
     assert_eq!(
         logs.lock()
-            .unwrap()
             .iter()
             .filter(|line| line.as_str() == "retrying bot after discord token rejection hold")
             .count(),
@@ -10491,7 +10490,7 @@ fn older_boot_writer() -> OlderBootWriter {
     let stop_flag = std::sync::Arc::clone(&stop);
     listener.set_nonblocking(true).unwrap();
     let thread = std::thread::spawn(move || {
-        let nonces = std::sync::Mutex::new(jmodguard::control::NonceWindow::new());
+        let nonces = parking_lot::Mutex::new(jmodguard::control::NonceWindow::new());
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {

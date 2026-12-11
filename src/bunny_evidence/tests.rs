@@ -3,10 +3,10 @@ use crate::db::guild_stores::*;
 use crate::db::{Db, GuildEnrollment};
 use crate::db_compat::Connection;
 use hyper::service::service_fn;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -191,10 +191,10 @@ async fn respond(
     let path = request.uri().path().to_owned();
     assert!(request.uri().query().is_none());
     let method = request.method().clone();
-    remote.lock().unwrap().requests += 1;
+    remote.lock().requests += 1;
     if path == "/evidence-test/jmodguard-evidence-identity" {
         assert_eq!(method, Method::GET);
-        let state = remote.lock().unwrap();
+        let state = remote.lock();
         return Ok(if state.marker_redirect {
             Response::builder()
                 .status(302)
@@ -216,7 +216,7 @@ async fn respond(
             .map_err(std::io::Error::other)?
             .to_vec();
         let (delay, status, drop_put, changed) = {
-            let mut state = remote.lock().unwrap();
+            let mut state = remote.lock();
             state.puts += 1;
             state.last_checksum = checksum;
             (
@@ -232,13 +232,13 @@ async fn respond(
             // Provider-side work may outlive the HTTP connection after client timeout.
             tokio::spawn(async move {
                 delay.notified().await;
-                state.lock().unwrap().objects.insert(path, bytes);
+                state.lock().objects.insert(path, bytes);
                 changed.notify_one();
             })
             .await
             .unwrap();
         } else {
-            remote.lock().unwrap().objects.insert(path, bytes);
+            remote.lock().objects.insert(path, bytes);
             changed.notify_one();
         }
         if drop_put {
@@ -249,7 +249,7 @@ async fn respond(
             .body(Body::empty())
             .unwrap());
     }
-    let mut state = remote.lock().unwrap();
+    let mut state = remote.lock();
     if method == Method::DELETE {
         state.deletes += 1;
         if !state.keep_deleted {
@@ -280,7 +280,7 @@ async fn real_http_capture_hash_cleanup_and_retry_preserve_other_objects() {
         EvidenceState::Available
     );
     assert_eq!(
-        f.remote.lock().unwrap().last_checksum,
+        f.remote.lock().last_checksum,
         "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
     );
     let two = f.upload();
@@ -308,7 +308,7 @@ async fn real_http_capture_hash_cleanup_and_retry_preserve_other_objects() {
         .unwrap();
     assert!(f.backend.cleanup(f.db.clone(), a.clone()).await.unwrap());
     assert!(!f.backend.cleanup(f.db.clone(), a).await.unwrap());
-    assert_eq!(f.remote.lock().unwrap().objects.len(), 1);
+    assert_eq!(f.remote.lock().objects.len(), 1);
     f.backend.cleanup(f.db.clone(), b).await.unwrap();
     f.db.close_membership(f.scope.clone()).await.unwrap();
     assert_eq!(
@@ -329,7 +329,7 @@ async fn real_http_capture_hash_cleanup_and_retry_preserve_other_objects() {
 #[tokio::test]
 async fn accepted_upload_recovers_verification_and_failed_settlement_without_reupload() {
     let f = Fixture::new().await;
-    f.remote.lock().unwrap().fail_get = true;
+    f.remote.lock().fail_get = true;
     let upload = f.upload();
     let t = upload.target.clone();
     assert!(
@@ -339,7 +339,7 @@ async fn accepted_upload_recovers_verification_and_failed_settlement_without_reu
             .is_err()
     );
     assert_eq!(f.job(&t).await.state, EvidenceState::Capturing);
-    f.remote.lock().unwrap().fail_get = false;
+    f.remote.lock().fail_get = false;
     assert!(
         f.db.settle_evidence_capture(
             t.scope.clone(),
@@ -376,7 +376,7 @@ async fn accepted_upload_recovers_verification_and_failed_settlement_without_reu
             .to_string()
             .contains("existing reservation")
     );
-    assert_eq!(f.remote.lock().unwrap().puts, 1);
+    assert_eq!(f.remote.lock().puts, 1);
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn lost_acceptance_receipt_never_promotes_matching_remote_bytes() {
     );
     raw.execute_batch_bounded("DROP TRIGGER fail_accept", 64 * 1024 * 1024)
         .unwrap();
-    assert_eq!(f.remote.lock().unwrap().objects.len(), 1);
+    assert_eq!(f.remote.lock().objects.len(), 1);
     assert!(f.backend.reconcile(f.db.clone(), t.clone()).await.is_err());
     f.remove().await;
     assert!(f.backend.cleanup(f.db.clone(), t.clone()).await.is_err());
@@ -409,7 +409,7 @@ async fn lost_acceptance_receipt_never_promotes_matching_remote_bytes() {
         .is_err()
     );
     assert_eq!(f.job(&t).await.state, EvidenceState::Capturing);
-    assert_eq!(f.remote.lock().unwrap().deletes, 0);
+    assert_eq!(f.remote.lock().deletes, 0);
 }
 
 #[tokio::test]
@@ -417,7 +417,7 @@ async fn timed_out_put_cannot_be_erased_before_a_late_write() {
     let mut f = Fixture::new().await;
     f.backend.limits.request_timeout = Duration::from_millis(100);
     let release = Arc::new(Notify::new());
-    f.remote.lock().unwrap().delay_put = Some(release.clone());
+    f.remote.lock().delay_put = Some(release.clone());
     let upload = f.upload();
     let t = upload.target.clone();
     assert!(
@@ -426,15 +426,15 @@ async fn timed_out_put_cannot_be_erased_before_a_late_write() {
             .await
             .is_err()
     );
-    assert_eq!(f.remote.lock().unwrap().puts, 1);
-    assert!(f.remote.lock().unwrap().objects.is_empty()); // An early 404 would be misleading.
+    assert_eq!(f.remote.lock().puts, 1);
+    assert!(f.remote.lock().objects.is_empty()); // An early 404 would be misleading.
     f.remove().await;
     assert!(f.backend.reconcile(f.db.clone(), t.clone()).await.is_err());
     assert!(f.backend.cleanup(f.db.clone(), t.clone()).await.is_err());
-    let changed = f.remote.lock().unwrap().changed.clone();
+    let changed = f.remote.lock().changed.clone();
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while f.remote.lock().unwrap().objects.is_empty() {
+        while f.remote.lock().objects.is_empty() {
             changed.notified().await;
         }
     })
@@ -442,26 +442,26 @@ async fn timed_out_put_cannot_be_erased_before_a_late_write() {
     .unwrap();
     assert_eq!(f.job(&t).await.state, EvidenceState::Capturing);
     assert!(f.backend.cleanup(f.db.clone(), t).await.is_err());
-    assert_eq!(f.remote.lock().unwrap().deletes, 0);
+    assert_eq!(f.remote.lock().deletes, 0);
 }
 
 #[tokio::test]
 async fn cancellation_keeps_started_transfer_alive_and_independent_cleanup_blocked() {
     let f = Fixture::new().await;
     let release = Arc::new(Notify::new());
-    f.remote.lock().unwrap().delay_put = Some(release.clone());
+    f.remote.lock().delay_put = Some(release.clone());
     let upload = f.upload();
     let t = upload.target.clone();
     let backend = f.backend.clone();
     let db = f.db.clone();
-    let changed = f.remote.lock().unwrap().changed.clone();
+    let changed = f.remote.lock().changed.clone();
     let task = tokio::spawn(async move {
         backend
             .capture(db, upload, Cursor::new(b"abc".to_vec()))
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while f.remote.lock().unwrap().puts == 0 {
+        while f.remote.lock().puts == 0 {
             changed.notified().await;
         }
     })
@@ -504,14 +504,14 @@ async fn invalid_source_marker_or_binding_never_sends_an_unauthorized_put() {
                 .is_none()
         );
     }
-    f.remote.lock().unwrap().marker = "foreign".into();
+    f.remote.lock().marker = "foreign".into();
     assert!(
         f.backend
             .capture(f.db.clone(), f.upload(), Cursor::new(b"abc".to_vec()))
             .await
             .is_err()
     );
-    f.remote.lock().unwrap().marker_redirect = true;
+    f.remote.lock().marker_redirect = true;
     assert!(
         f.backend
             .capture(f.db.clone(), f.upload(), Cursor::new(b"abc".to_vec()))
@@ -520,7 +520,7 @@ async fn invalid_source_marker_or_binding_never_sends_an_unauthorized_put() {
             .to_string()
             .contains("marker unavailable")
     );
-    assert_eq!(f.remote.lock().unwrap().puts, 0);
+    assert_eq!(f.remote.lock().puts, 0);
     for host in [
         "localhost",
         "storage.bunnycdn.com.evil.test",
@@ -549,7 +549,7 @@ async fn invalid_source_marker_or_binding_never_sends_an_unauthorized_put() {
 #[tokio::test]
 async fn corrupt_object_failed_absence_and_changed_binding_stay_pending() {
     let f = Fixture::new().await;
-    f.remote.lock().unwrap().fail_get = true;
+    f.remote.lock().fail_get = true;
     let upload = f.upload();
     let t = upload.target.clone();
     assert!(
@@ -559,7 +559,7 @@ async fn corrupt_object_failed_absence_and_changed_binding_stay_pending() {
             .is_err()
     );
     {
-        let mut state = f.remote.lock().unwrap();
+        let mut state = f.remote.lock();
         state.fail_get = false;
         *state.objects.values_mut().next().unwrap() = b"xyz".to_vec();
     }
@@ -575,10 +575,10 @@ async fn corrupt_object_failed_absence_and_changed_binding_stay_pending() {
             .contains("binding changed")
     );
     f.remove().await;
-    f.remote.lock().unwrap().keep_deleted = true;
+    f.remote.lock().keep_deleted = true;
     assert!(f.backend.cleanup(f.db.clone(), t.clone()).await.is_err());
     assert_eq!(f.job(&t).await.state, EvidenceState::CleanupPending);
-    f.remote.lock().unwrap().keep_deleted = false;
+    f.remote.lock().keep_deleted = false;
     assert!(f.backend.cleanup(f.db.clone(), t).await.unwrap());
 }
 
@@ -592,7 +592,7 @@ async fn failed_or_redirected_put_is_not_retried_or_settled() {
         StatusCode::INTERNAL_SERVER_ERROR,
     ] {
         let f = Fixture::new().await;
-        f.remote.lock().unwrap().put_status = Some(status);
+        f.remote.lock().put_status = Some(status);
         let upload = f.upload();
         let t = upload.target.clone();
         let error = f
@@ -603,10 +603,10 @@ async fn failed_or_redirected_put_is_not_retried_or_settled() {
         assert!(!format!("{error:?}").contains("test-secret"));
         assert!(f.backend.reconcile(f.db.clone(), t.clone()).await.is_err());
         assert_eq!(f.job(&t).await.state, EvidenceState::Capturing);
-        assert_eq!(f.remote.lock().unwrap().puts, 1);
+        assert_eq!(f.remote.lock().puts, 1);
     }
     let f = Fixture::new().await;
-    f.remote.lock().unwrap().drop_put = true;
+    f.remote.lock().drop_put = true;
     let upload = f.upload();
     let t = upload.target.clone();
     assert!(
@@ -616,7 +616,7 @@ async fn failed_or_redirected_put_is_not_retried_or_settled() {
             .is_err()
     );
     assert!(f.backend.reconcile(f.db.clone(), t).await.is_err());
-    assert_eq!(f.remote.lock().unwrap().puts, 1);
+    assert_eq!(f.remote.lock().puts, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -719,7 +719,7 @@ async fn remote_bunny_journal_recovers_commits() {
             .await
             .is_err()
     );
-    assert!(f.remote.lock().unwrap().objects.is_empty());
+    assert!(f.remote.lock().objects.is_empty());
 }
 
 struct MeasuredSource {
@@ -794,7 +794,7 @@ async fn independent_captures_of_one_identity_send_only_one_put() {
         independent.capture(f.db.clone(), two, Cursor::new(b"abc".to_vec()))
     );
     assert_ne!(a.is_ok(), b.is_ok());
-    assert_eq!(f.remote.lock().unwrap().puts, 1);
+    assert_eq!(f.remote.lock().puts, 1);
     assert_eq!(f.job(&t).await.state, EvidenceState::Available);
 }
 
@@ -817,13 +817,13 @@ async fn downloads_require_original_binding_marker_and_live_available_job() {
             .read_available(&f.db, &target, &available.job, &available.sha256)
     };
     assert_eq!(read().await.unwrap(), b"abc");
-    let marker = f.remote.lock().unwrap().marker.clone();
-    f.remote.lock().unwrap().marker = "wrong resource".into();
+    let marker = f.remote.lock().marker.clone();
+    f.remote.lock().marker = "wrong resource".into();
     assert!(read().await.is_err());
-    f.remote.lock().unwrap().marker = marker;
+    f.remote.lock().marker = marker;
     let mut moved = f.backend.clone();
     moved.base.push_str("different/");
-    let before = f.remote.lock().unwrap().requests;
+    let before = f.remote.lock().requests;
     assert!(
         moved
             .read_available(&f.db, &target, &available.job, &available.sha256)
@@ -831,7 +831,7 @@ async fn downloads_require_original_binding_marker_and_live_available_job() {
             .is_err()
     );
     assert_eq!(
-        f.remote.lock().unwrap().requests,
+        f.remote.lock().requests,
         before,
         "wrong binding rejected before HTTP"
     );

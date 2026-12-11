@@ -47,14 +47,22 @@ chmod +x "$bin_dir/cargo"
 mkdir -p \
   "$template/scripts" \
   "$template/src" \
+  "$template/tests" \
   "$template/crates/api/src/web" \
-  "$template/crates/bot/src"
+  "$template/crates/bot/src" \
+  "$template/crates/runtime" \
+  "$template/crates/updater" \
+  "$template/crates/integration-tests"
 
 for rel in \
   scripts/check-service-boundaries.sh \
   Cargo.toml \
+  clippy.toml \
   crates/api/Cargo.toml \
   crates/bot/Cargo.toml \
+  crates/runtime/Cargo.toml \
+  crates/updater/Cargo.toml \
+  crates/integration-tests/Cargo.toml \
   crates/api/clippy.toml \
   crates/bot/clippy.toml \
   crates/api/src/web/mod.rs \
@@ -207,4 +215,15 @@ grep -Fv 'allow_attributes' "$project/Cargo.toml" >"$project/Cargo.toml.tmp"
 mv "$project/Cargo.toml.tmp" "$project/Cargo.toml"
 expect_reject 'missing workspace allow_attributes' 'Cargo.toml: missing allow_attributes in [workspace.lints.clippy]'
 
-echo 'check-service-boundaries-test: 16 negative canaries and clean baseline verified'
+# 17. Removing std::sync::Mutex from root clippy.toml must fail.
+seed_project
+grep -Fv 'std::sync::Mutex' "$project/clippy.toml" >"$project/clippy.toml.tmp"
+mv "$project/clippy.toml.tmp" "$project/clippy.toml"
+expect_reject 'missing root clippy.toml std::sync::Mutex' 'clippy.toml must declare disallowed-types:std::sync::Mutex'
+
+# 18. Suppressing disallowed_types in core src/ must fail.
+seed_project
+printf '#[expect(clippy::disallowed_types, reason = "bypass")]\npub fn bypass() {}\n' >"$project/src/lib.rs"
+expect_reject 'disallowed_types suppression in core src' 'Unexpected Clippy boundary-lint suppression (disallowed_types) in src/lib.rs:1'
+
+echo 'check-service-boundaries-test: 18 negative canaries and clean baseline verified'

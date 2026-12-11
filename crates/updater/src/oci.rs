@@ -4,6 +4,8 @@ use crate::{http_client_builder, signature};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use jmodguard::db::ComponentRelease;
+#[cfg(test)]
+use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH};
 use ring::digest::{Context as DigestContext, SHA256, digest};
 use serde::Deserialize;
@@ -12,7 +14,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -330,7 +332,7 @@ impl Registry {
     fn signature_now(&self) -> chrono::DateTime<Utc> {
         #[cfg(test)]
         if let Some(clock) = &self.signature_clock {
-            return *clock.lock().unwrap();
+            return *clock.lock();
         }
         Utc::now()
     }
