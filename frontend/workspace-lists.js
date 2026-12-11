@@ -55,8 +55,8 @@ import {
 /**
  * @typedef {{
  *   key: string | number | null | undefined,
- *   icon: string,
- *   intent: string,
+ *   icon: keyof typeof import("./icons.js").ICON_PATHS,
+ *   intent: import("./icons.js").IconIntent,
  *   title: string,
  *   detail?: string | null,
  *   note?: string | null,

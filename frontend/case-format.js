@@ -6,8 +6,10 @@
 /** @typedef {import("./api-types.d.ts").CaseAction} CaseAction */
 /** @typedef {import("./api-types.d.ts").CaseOutcome} CaseOutcome */
 /** @typedef {import("./api-types.d.ts").CaseSourceKind} CaseSourceKind */
-/** @typedef {{ label: string, badge: string, icon: string }} CaseActionStyle */
-/** @typedef {{ label: string, badge: string, icon: string, intent: string, result: string }} CaseOutcomeStyle */
+/** @typedef {keyof typeof import("./icons.js").ICON_PATHS} CaseIconName */
+/** @typedef {import("./icons.js").IconIntent} CaseIconIntent */
+/** @typedef {{ label: string, badge: string, icon: CaseIconName }} CaseActionStyle */
+/** @typedef {{ label: string, badge: string, icon: CaseIconName, intent: CaseIconIntent, result: string }} CaseOutcomeStyle */
 /** @typedef {{ display_name?: string | null, username?: string | null }} DirectoryNameEntry */
 
 /** @param {boolean | null | undefined} cleanupPending */

@@ -60,6 +60,7 @@
     "../../frontend/deletions-ui.js",
     "../../frontend/enrollment-ui.js",
     "../../frontend/moderation-lists-ui.js",
+    "../../frontend/cases-ui.js",
     "../webui/mantine.js"
   ]
 }
