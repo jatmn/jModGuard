@@ -3321,8 +3321,6 @@ function TriggerSentence({ fields, values, onValue }) {
   );
 }
 
-// Role and channel names come from the bot's latest snapshot of this server
-// (POST /api/guilds/{id}/server-names); user names from the Members directory.
 // Shared Exceptions section: who and where the rule never checks.
 function RuleExceptions({ rule, names, rememberUser, onChange, pending }) {
   return h(

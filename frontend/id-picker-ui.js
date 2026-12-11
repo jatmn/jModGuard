@@ -15,7 +15,9 @@ const h = React.createElement;
  * @typedef {import("./api-types.d.ts").MediaPresetChannelKind} MediaPresetChannelKind
  * @typedef {import("./api-types.d.ts").MemberListResponseWire} MemberListResponseWire
  * @typedef {import("./api-types.d.ts").MemberProfileWire} MemberProfileWire
+ * @typedef {import("./api-types.d.ts").MemberStatusFilter} MemberStatusFilter
  * @typedef {import("./api-types.d.ts").OnboardingTrapSetupWire} OnboardingTrapSetupWire
+ * @typedef {import("./api-types.d.ts").ServerChannelKind} ServerChannelKind
  * @typedef {import("./api-types.d.ts").ServerChannelNameWire} ServerChannelNameWire
  * @typedef {import("./api-types.d.ts").ServerNamesResponseWire} ServerNamesResponseWire
  * @typedef {import("./api-types.d.ts").ServerRoleNameWire} ServerRoleNameWire
@@ -123,6 +125,8 @@ export function createIdPicker(deps) {
     toast,
   } = deps;
 
+  // Role and channel names come from the bot's latest snapshot of this server
+  // (POST /api/guilds/{id}/server-names); user names from the Members directory.
   // Global rules have no server, so their pickers take IDs only.
   /**
    * @param {readonly string[]} userIds
@@ -250,8 +254,8 @@ export function createIdPicker(deps) {
    *   single?: boolean,
    *   idLabel?: string,
    *   draft?: boolean,
-   *   memberStatus?: string,
-   *   channelKinds?: readonly string[] | null,
+   *   memberStatus?: MemberStatusFilter,
+   *   channelKinds?: readonly MediaPresetChannelKind[] | null,
    * }} props
    */
   function IdPicker({
@@ -349,7 +353,11 @@ export function createIdPicker(deps) {
     const roleOptions = kind === "role" ? names.roles.filter((r) => r.id !== getGuildId()) : [];
     const channelOptions =
       kind === "channel"
-        ? names.channels.filter((c) => (channelKinds ? channelKinds.includes(c.kind) : c.kind !== "category"))
+        ? names.channels.filter((c) =>
+            channelKinds
+              ? /** @type {readonly ServerChannelKind[]} */ (channelKinds).includes(c.kind)
+              : c.kind !== "category",
+          )
         : [];
     const optionCount = kind === "role" ? roleOptions.length : channelOptions.length;
     const useSelect = channelKinds !== null || (kind !== "user" && names.status === "loaded" && optionCount > 0);
