@@ -1473,12 +1473,11 @@ async fn member_rejoin_delivers_when_indexed_case_exceeds_read_budget() {
         GuildId::new(GUILD as u64),
         "member_rejoin",
         vars,
-        None,
-        Admission::Immediate,
         || true,
-        false,
-        Some(&user),
-        None,
+        AuditEmitOptions {
+            rejoin_enrich_user: Some(&user),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(delivery, Delivery::Sent);
@@ -3253,12 +3252,11 @@ async fn ban_report_returns_late_audit_for_its_stored_row() {
         GuildId::new(789),
         "member_ban",
         templates::user_vars(123, "username", "Display"),
-        Some(observation),
-        Admission::Immediate,
         || true,
-        false,
-        None,
-        None,
+        AuditEmitOptions {
+            observation: Some(observation),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(delivery, Delivery::Sent);
@@ -4498,13 +4496,15 @@ async fn bulk_text_fallback_delivers_every_part_after_attachment_forbidden() {
     let fallback = deliver_bulk_text_fallback_parts(
         &f.app,
         &http,
-        destination,
-        rest_target,
-        "{details}",
-        &display,
-        &transcript,
-        Duration::from_secs(30),
-        f.app.start,
+        &BulkDeliveryRequest {
+            destination,
+            rest_target,
+            template: "{details}",
+            display: &display,
+            transcript: &transcript,
+            deadline: Duration::from_secs(30),
+            started: f.app.start,
+        },
         recovery,
         None,
     )

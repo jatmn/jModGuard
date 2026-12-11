@@ -179,13 +179,15 @@ impl Cleanup<'_> {
         complete_prepared_automod_delete(
             app,
             sink,
-            self.subject.0,
-            channel,
-            message,
             &prepared,
-            &self.rule_id,
-            &self.rule_name,
-            &self.reason,
+            AutomodDeleteContext {
+                guild_id: self.subject.0,
+                channel,
+                message,
+                rule_id: &self.rule_id,
+                rule_name: &self.rule_name,
+                reason: &self.reason,
+            },
         )
         .await;
     }
@@ -206,12 +208,14 @@ impl Cleanup<'_> {
             emit_reconciled_automod_delete(
                 app,
                 sink,
-                guild,
-                channel,
-                message,
-                &settlement.rule_id,
-                &settlement.rule_name,
-                &settlement.reason,
+                AutomodDeleteContext {
+                    guild_id: guild,
+                    channel,
+                    message,
+                    rule_id: &settlement.rule_id,
+                    rule_name: &settlement.rule_name,
+                    reason: &settlement.reason,
+                },
                 settlement.retained.as_ref(),
                 settlement.fallback_to_bulk,
             )
@@ -1275,12 +1279,12 @@ impl PendingIncident {
                     GuildId::new(guild),
                     "automod_delete",
                     vars,
-                    None,
-                    Admission::WaitForShutdown,
                     || true,
-                    false,
-                    None,
-                    Some(attempt),
+                    AuditEmitOptions {
+                        admission: Admission::WaitForShutdown,
+                        log_attempt: Some(attempt),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .0 == Delivery::Sent
@@ -1402,12 +1406,14 @@ impl IndividualCleanup<'_> {
         } else {
             automod_delete_report(
                 app,
-                guild,
-                channel,
-                id,
-                self.rule_id,
-                self.rule,
-                self.reason,
+                AutomodDeleteContext {
+                    guild_id: guild.get(),
+                    channel: channel.get(),
+                    message: id.get(),
+                    rule_id: self.rule_id,
+                    rule_name: self.rule,
+                    reason: self.reason,
+                },
                 retained.as_ref(),
             )
         };
@@ -1431,12 +1437,12 @@ impl IndividualCleanup<'_> {
             guild,
             event,
             report.vars,
-            None,
-            Admission::WaitForShutdown,
             || true,
-            false,
-            None,
-            Some(attempt),
+            AuditEmitOptions {
+                admission: Admission::WaitForShutdown,
+                log_attempt: Some(attempt),
+                ..Default::default()
+            },
         )
         .await;
         if dispatch == LogDispatch::MayHaveSent && delivery != Delivery::Sent {
