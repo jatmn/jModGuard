@@ -1711,6 +1711,26 @@ pub(crate) async fn emit_to(
     emit_to_if(app, sink, guild_id, event, vars, || true).await
 }
 
+struct AuditEmitOptions<'a> {
+    observation: Option<MemberAuditObservation>,
+    admission: Admission,
+    after_rate_limit: bool,
+    rejoin_enrich_user: Option<&'a serenity::model::user::User>,
+    log_attempt: Option<crate::discord::LogAttempt<'a>>,
+}
+
+impl Default for AuditEmitOptions<'_> {
+    fn default() -> Self {
+        Self {
+            observation: None,
+            admission: Admission::Immediate,
+            after_rate_limit: false,
+            rejoin_enrich_user: None,
+            log_attempt: None,
+        }
+    }
+}
+
 pub(crate) async fn emit_to_if(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
@@ -1725,12 +1745,8 @@ pub(crate) async fn emit_to_if(
         guild_id,
         event,
         vars,
-        None,
-        Admission::Immediate,
         commit,
-        false,
-        None,
-        None,
+        AuditEmitOptions::default(),
     )
     .await
     .0
@@ -1758,15 +1774,14 @@ async fn emit_cleanup_summary(
         guild,
         "automod_delete",
         vars,
-        None,
-        Admission::Immediate,
         || true,
-        false,
-        None,
-        Some(crate::discord::LogAttempt::new(
-            dispatch,
-            Some((&app.db, journal)),
-        )),
+        AuditEmitOptions {
+            log_attempt: Some(crate::discord::LogAttempt::new(
+                dispatch,
+                Some((&app.db, journal)),
+            )),
+            ..Default::default()
+        },
     )
     .await;
     match (delivery, *dispatch) {
@@ -1793,12 +1808,11 @@ pub(crate) async fn emit_to_if_after_rate_limit(
         guild_id,
         event,
         vars,
-        None,
-        Admission::Immediate,
         commit,
-        true,
-        None,
-        None,
+        AuditEmitOptions {
+            after_rate_limit: true,
+            ..Default::default()
+        },
     )
     .await
     .0
@@ -1819,31 +1833,33 @@ async fn emit_to_observed(
         guild_id,
         event,
         vars,
-        observation,
-        admission,
         || true,
-        false,
-        None,
-        None,
+        AuditEmitOptions {
+            observation,
+            admission,
+            ..Default::default()
+        },
     )
     .await
     .0
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn emit_to_observed_with_audit(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
     guild_id: GuildId,
     event: &str,
     mut vars: BTreeMap<String, String>,
-    observation: Option<MemberAuditObservation>,
-    admission: Admission,
     commit: impl Fn() -> bool + Sync,
-    after_rate_limit: bool,
-    rejoin_enrich_user: Option<&serenity::model::user::User>,
-    mut log_attempt: Option<crate::discord::LogAttempt<'_>>,
+    options: AuditEmitOptions<'_>,
 ) -> (Delivery, Option<BTreeMap<String, String>>) {
+    let AuditEmitOptions {
+        observation,
+        admission,
+        after_rate_limit,
+        rejoin_enrich_user,
+        mut log_attempt,
+    } = options;
     // Gateway callers register before their DB awaits. Direct callers register
     // here, before admission/config/filter exits can discard the observation.
     let observation = observation.or_else(|| {
@@ -3046,28 +3062,31 @@ struct TextFallbackDelivery {
     recovery: crate::discord::RecoveryEpoch,
 }
 
-#[expect(clippy::too_many_arguments)]
+struct BulkDeliveryRequest<'a> {
+    destination: ChannelId,
+    rest_target: crate::discord::DiscordRestTarget,
+    template: &'a str,
+    display: &'a BTreeMap<String, String>,
+    transcript: &'a BulkTranscript,
+    deadline: Duration,
+    started: Instant,
+}
+
 async fn deliver_bulk_text_fallback_parts(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
-    destination: ChannelId,
-    rest_target: crate::discord::DiscordRestTarget,
-    template: &str,
-    display: &BTreeMap<String, String>,
-    transcript: &BulkTranscript,
-    deadline: Duration,
-    started: Instant,
+    request: &BulkDeliveryRequest<'_>,
     mut failure_recovery: crate::discord::RecoveryEpoch,
     mut attempt: Option<&mut crate::discord::LogAttempt<'_>>,
 ) -> TextFallbackDelivery {
     use crate::automod_delete_marks::BulkDeliveryOutcome;
-    let parts = fallback_bulk_parts(template, display, transcript);
+    let parts = fallback_bulk_parts(request.template, request.display, request.transcript);
     let part_count = parts.len();
     let mut parts_sent = 0usize;
     let mut terminal_error = None;
     let mut ambiguous = false;
     for details in parts {
-        let left = deadline.saturating_sub(started.elapsed());
+        let left = request.deadline.saturating_sub(request.started.elapsed());
         if left.is_zero() {
             // Nothing is in flight. Parts already accepted are still a partial delivery.
             ambiguous = parts_sent > 0;
@@ -3075,11 +3094,11 @@ async fn deliver_bulk_text_fallback_parts(
         }
         failure_recovery = app
             .remembered_discord_targets
-            .capture_recovery_epoch(rest_target);
+            .capture_recovery_epoch(request.rest_target);
         match send_bulk_message(
             app,
             sink,
-            destination,
+            request.destination,
             log_message(
                 "message_bulk_delete",
                 "{details}",
@@ -3122,33 +3141,26 @@ async fn deliver_bulk_text_fallback_parts(
 /// Send one bulk transcript. A definite attachment 403 uses the bounded
 /// plain-text chunks. A timeout, cancellation, or partial fallback is ambiguous
 /// and must not be retried or followed by a deferred replay.
-#[expect(clippy::too_many_arguments)]
 async fn deliver_attached_bulk(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
-    destination: ChannelId,
-    rest_target: crate::discord::DiscordRestTarget,
-    template: &str,
-    display: &BTreeMap<String, String>,
-    transcript: &BulkTranscript,
-    deadline: Duration,
-    started: Instant,
+    request: &BulkDeliveryRequest<'_>,
     mut attempt: Option<&mut crate::discord::LogAttempt<'_>>,
 ) -> crate::automod_delete_marks::BulkDeliveryOutcome {
     use crate::automod_delete_marks::BulkDeliveryOutcome;
-    let message = log_message("message_bulk_delete", template, display);
-    let attachment = CreateAttachment::bytes(transcript.finish(), "deleted-messages.txt");
+    let message = log_message("message_bulk_delete", request.template, request.display);
+    let attachment = CreateAttachment::bytes(request.transcript.finish(), "deleted-messages.txt");
     let mut terminal_error: Option<serenity::Error> = None;
     let mut failure_recovery = app
         .remembered_discord_targets
-        .capture_recovery_epoch(rest_target);
+        .capture_recovery_epoch(request.rest_target);
     let outcome = match send_bulk_message(
         app,
         sink,
-        destination,
+        request.destination,
         message,
         Some(attachment),
-        deadline.saturating_sub(started.elapsed()),
+        request.deadline.saturating_sub(request.started.elapsed()),
         attempt.as_deref_mut(),
     )
     .await
@@ -3162,20 +3174,9 @@ async fn deliver_attached_bulk(
                     .is_some_and(attachment_permission_denied)
             {
                 // Attach Files may be absent while Send Messages still works.
-                let fallback = deliver_bulk_text_fallback_parts(
-                    app,
-                    sink,
-                    destination,
-                    rest_target,
-                    template,
-                    display,
-                    transcript,
-                    deadline,
-                    started,
-                    failure_recovery,
-                    attempt,
-                )
-                .await;
+                let fallback =
+                    deliver_bulk_text_fallback_parts(app, sink, request, failure_recovery, attempt)
+                        .await;
                 failure_recovery = fallback.recovery;
                 terminal_error = fallback.terminal_error;
                 fallback.outcome
@@ -3192,7 +3193,7 @@ async fn deliver_attached_bulk(
     finish_bulk_channel_delivery(
         app,
         failure_recovery,
-        rest_target,
+        request.rest_target,
         matches!(outcome, BulkDeliveryOutcome::Delivered),
         terminal_error.as_ref(),
     );
@@ -3257,12 +3258,14 @@ pub(crate) async fn settle_bulk_delivery(
             emit_reconciled_automod_delete(
                 app,
                 sink,
-                guild.get(),
-                channel.get(),
-                item.message,
-                &settlement.rule_id,
-                &settlement.rule_name,
-                &settlement.reason,
+                AutomodDeleteContext {
+                    guild_id: guild.get(),
+                    channel: channel.get(),
+                    message: item.message,
+                    rule_id: &settlement.rule_id,
+                    rule_name: &settlement.rule_name,
+                    reason: &settlement.reason,
+                },
                 settlement.retained.as_ref(),
                 settlement.fallback_to_bulk,
             )
@@ -3468,13 +3471,15 @@ async fn emit_retained_bulk_with_journal(
     deliver_attached_bulk(
         app,
         sink,
-        destination,
-        rest_target,
-        template,
-        &display,
-        &transcript,
-        deadline,
-        started,
+        &BulkDeliveryRequest {
+            destination,
+            rest_target,
+            template,
+            display: &display,
+            transcript: &transcript,
+            deadline,
+            started,
+        },
         attempt.as_mut(),
     )
     .await
@@ -3656,22 +3661,58 @@ pub(crate) fn message_delete_report_peek(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn automod_delete_report(
-    app: &BotState,
+#[derive(Clone, Copy)]
+struct MessageLocation {
     guild_id: GuildId,
     channel: ChannelId,
     id: MessageId,
-    rule_id: &str,
-    rule_name: &str,
-    reason: &str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutomodDeleteContext<'a> {
+    pub(crate) guild_id: u64,
+    pub(crate) channel: u64,
+    pub(crate) message: u64,
+    pub(crate) rule_id: &'a str,
+    pub(crate) rule_name: &'a str,
+    pub(crate) reason: &'a str,
+}
+
+pub(crate) struct OwnedAutomodDeleteContext {
+    pub(crate) guild_id: u64,
+    pub(crate) channel: u64,
+    pub(crate) message: u64,
+    pub(crate) rule_id: String,
+    pub(crate) rule_name: String,
+    pub(crate) reason: String,
+}
+
+impl OwnedAutomodDeleteContext {
+    fn as_ref(&self) -> AutomodDeleteContext<'_> {
+        AutomodDeleteContext {
+            guild_id: self.guild_id,
+            channel: self.channel,
+            message: self.message,
+            rule_id: &self.rule_id,
+            rule_name: &self.rule_name,
+            reason: &self.reason,
+        }
+    }
+}
+
+pub(crate) fn automod_delete_report(
+    app: &BotState,
+    ctx: AutomodDeleteContext<'_>,
     retained: Option<&MessageSnapshot>,
 ) -> MessageReport {
+    let guild_id = GuildId::new(ctx.guild_id);
+    let channel = ChannelId::new(ctx.channel);
+    let id = MessageId::new(ctx.message);
     let mut vars = message_vars(guild_id, channel, id);
     apply_delete_snippet(app, guild_id, channel, id, &mut vars, false);
-    vars.insert("rule_id".into(), rule_id.to_owned());
-    vars.insert("rule".into(), rule_name.to_owned());
-    vars.insert("reason".into(), reason.to_owned());
+    vars.insert("rule_id".into(), ctx.rule_id.to_owned());
+    vars.insert("rule".into(), ctx.rule_name.to_owned());
+    vars.insert("reason".into(), ctx.reason.to_owned());
     let mut report = MessageReport {
         guild_id,
         event: "automod_delete",
@@ -3797,26 +3838,30 @@ pub(crate) async fn emit_replayed_plain_delete(
         app,
         sink,
         &cfg,
-        guild_id,
-        channel,
-        id,
+        MessageLocation {
+            guild_id,
+            channel,
+            id,
+        },
         retained,
         Admission::Immediate,
     )
     .await;
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn emit_failure_bulk(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
     cfg: &crate::state::CachedGuildConfig,
-    guild_id: GuildId,
-    channel: ChannelId,
-    id: MessageId,
+    location: MessageLocation,
     retained: Option<&MessageSnapshot>,
     admission: Admission,
 ) {
+    let MessageLocation {
+        guild_id,
+        channel,
+        id,
+    } = location;
     // Channel exclusion and a remembered-unavailable destination suppress the
     // report. A user filter still sends a count without that author's text.
     if bulk_log_suppressed(app, cfg, guild_id.get(), channel) {
@@ -3898,13 +3943,15 @@ async fn emit_failure_bulk(
     deliver_attached_bulk(
         app,
         sink,
-        destination,
-        rest_target,
-        template,
-        &vars,
-        &transcript,
-        deadline,
-        started,
+        &BulkDeliveryRequest {
+            destination,
+            rest_target,
+            template,
+            display: &vars,
+            transcript: &transcript,
+            deadline,
+            started,
+        },
         None,
     )
     .await;
@@ -3974,7 +4021,16 @@ pub(crate) fn place_bulk_delete(
             rule_name,
             reason,
         } => automod_delete_report(
-            app, guild_id, channel, id, &rule_id, &rule_name, &reason, retained,
+            app,
+            AutomodDeleteContext {
+                guild_id: guild_id.get(),
+                channel: channel.get(),
+                message: id.get(),
+                rule_id: &rule_id,
+                rule_name: &rule_name,
+                reason: &reason,
+            },
+            retained,
         ),
         GatewayDeleteObservation::PendingAutomod => {
             return BulkDeletePlacement {
@@ -4028,7 +4084,16 @@ fn classify_observed_delete(
             rule_name,
             reason,
         } => automod_delete_report(
-            app, guild_id, channel, id, &rule_id, &rule_name, &reason, retained,
+            app,
+            AutomodDeleteContext {
+                guild_id: guild_id.get(),
+                channel: channel.get(),
+                message: id.get(),
+                rule_id: &rule_id,
+                rule_name: &rule_name,
+                reason: &reason,
+            },
+            retained,
         ),
         GatewayDeleteObservation::PendingAutomod | GatewayDeleteObservation::Suppressed => {
             return None;
@@ -4043,28 +4108,17 @@ fn classify_observed_delete(
 
 /// After REST confirms an automod delete that already produced a plain gateway
 /// `message_delete`, emit the dedicated `automod_delete` report.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn emit_reconciled_automod_delete(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
-    rule_id: &str,
-    rule_name: &str,
-    reason: &str,
+    ctx: AutomodDeleteContext<'_>,
     retained: Option<&MessageSnapshot>,
     fallback_to_bulk: bool,
 ) {
     emit_reconciled_automod_delete_with(
         app,
         sink,
-        guild_id,
-        channel,
-        message,
-        rule_id,
-        rule_name,
-        reason,
+        ctx,
         retained,
         fallback_to_bulk,
         Admission::Immediate,
@@ -4073,24 +4127,18 @@ pub(crate) async fn emit_reconciled_automod_delete(
     .await;
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn emit_reconciled_automod_delete_with(
     app: &std::sync::Arc<BotState>,
     sink: &impl LogDelivery,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
-    rule_id: &str,
-    rule_name: &str,
-    reason: &str,
+    ctx: AutomodDeleteContext<'_>,
     retained: Option<&MessageSnapshot>,
     fallback_to_bulk: bool,
     admission: Admission,
     expiry_clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
 ) {
-    let retained = settle_automod_retained(app, guild_id, channel, message, retained);
+    let retained = settle_automod_retained(app, ctx.guild_id, ctx.channel, ctx.message, retained);
     if fallback_to_bulk
-        && let Ok(cfg) = app.configs.get(&app.db, guild_id).await
+        && let Ok(cfg) = app.configs.get(&app.db, ctx.guild_id).await
         && channel_for(&cfg, "automod_delete").is_none()
     {
         if channel_for(&cfg, "message_bulk_delete").is_some() {
@@ -4098,9 +4146,11 @@ async fn emit_reconciled_automod_delete_with(
                 app,
                 sink,
                 &cfg,
-                GuildId::new(guild_id),
-                ChannelId::new(channel),
-                MessageId::new(message),
+                MessageLocation {
+                    guild_id: GuildId::new(ctx.guild_id),
+                    channel: ChannelId::new(ctx.channel),
+                    id: MessageId::new(ctx.message),
+                },
                 retained.as_ref(),
                 admission,
             )
@@ -4125,16 +4175,7 @@ async fn emit_reconciled_automod_delete_with(
         retained,
         expiry_clock().timestamp_millis(),
     );
-    let report = automod_delete_report(
-        app,
-        GuildId::new(guild_id),
-        ChannelId::new(channel),
-        MessageId::new(message),
-        rule_id,
-        rule_name,
-        reason,
-        retained.as_ref(),
-    );
+    let report = automod_delete_report(app, ctx, retained.as_ref());
     emit_to_observed(
         app,
         sink,
@@ -4151,16 +4192,10 @@ async fn emit_reconciled_automod_delete_with(
 /// Delivery or bounded waiting capacity is reserved before the spawn.
 /// Report-slot pressure does not apply; a queued report expires if no delivery
 /// slot becomes available within the configured timeout.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn spawn_reconciled_automod_delete(
     app: std::sync::Arc<BotState>,
     sink: std::sync::Arc<impl LogDelivery + Send + 'static>,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
-    rule_id: String,
-    rule_name: String,
-    reason: String,
+    ctx: OwnedAutomodDeleteContext,
     retained: Option<db::guild_data::MessageSnapshot>,
     fallback_to_bulk: bool,
 ) {
@@ -4174,12 +4209,7 @@ pub(crate) fn spawn_reconciled_automod_delete(
         emit_reconciled_automod_delete_with(
             &app,
             sink.as_ref(),
-            guild_id,
-            channel,
-            message,
-            &rule_id,
-            &rule_name,
-            &reason,
+            ctx.as_ref(),
             retained.as_ref(),
             fallback_to_bulk,
             Admission::Held(Instant::now()),
@@ -4192,17 +4222,11 @@ pub(crate) fn spawn_reconciled_automod_delete(
 /// REST succeeded. Stored marks reconcile through the placement owner. A delete
 /// with an overflow row emits `automod_delete` itself when an individual
 /// route exists. A delete with no correlation row leaves reporting to the gateway.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn complete_prepared_automod_delete(
     app: &Arc<BotState>,
     sink: &impl LogDelivery,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
     prepared: &crate::automod_delete_marks::PreparedAutomodDelete,
-    rule_id: &str,
-    rule_name: &str,
-    reason: &str,
+    ctx: AutomodDeleteContext<'_>,
 ) {
     let needs_route = matches!(
         prepared.disposition,
@@ -4210,7 +4234,7 @@ pub(crate) async fn complete_prepared_automod_delete(
             | crate::automod_delete_marks::DeleteDisposition::Untracked
     );
     let (individual_route, bulk_route) = if needs_route {
-        let cfg = app.configs.get(&app.db, guild_id).await.ok();
+        let cfg = app.configs.get(&app.db, ctx.guild_id).await.ok();
         (
             cfg.as_ref()
                 .is_some_and(|cfg| channel_for(cfg, "automod_delete").is_some()),
@@ -4221,27 +4245,29 @@ pub(crate) async fn complete_prepared_automod_delete(
         (false, false)
     };
     let Some(settlement) = app.automod_delete_marks.confirm_prepared(
-        guild_id,
-        channel,
-        message,
+        ctx.guild_id,
+        ctx.channel,
+        ctx.message,
         prepared,
         individual_route,
         bulk_route,
-        rule_id,
-        rule_name,
-        reason,
+        ctx.rule_id,
+        ctx.rule_name,
+        ctx.reason,
     ) else {
         return;
     };
     emit_reconciled_automod_delete(
         app,
         sink,
-        guild_id,
-        channel,
-        message,
-        &settlement.rule_id,
-        &settlement.rule_name,
-        &settlement.reason,
+        AutomodDeleteContext {
+            guild_id: ctx.guild_id,
+            channel: ctx.channel,
+            message: ctx.message,
+            rule_id: &settlement.rule_id,
+            rule_name: &settlement.rule_name,
+            reason: &settlement.reason,
+        },
         settlement.retained.as_ref(),
         settlement.fallback_to_bulk,
     )
@@ -4250,17 +4276,11 @@ pub(crate) async fn complete_prepared_automod_delete(
 
 /// Same settlement as [`complete_prepared_automod_delete`], but the Discord send
 /// is spawned so enforcement does not wait on it.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn spawn_prepared_automod_delete(
     app: Arc<BotState>,
     sink: Arc<impl LogDelivery + Send + 'static>,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
     prepared: crate::automod_delete_marks::PreparedAutomodDelete,
-    rule_id: String,
-    rule_name: String,
-    reason: String,
+    ctx: OwnedAutomodDeleteContext,
 ) {
     let needs_route = matches!(
         prepared.disposition,
@@ -4268,7 +4288,7 @@ pub(crate) async fn spawn_prepared_automod_delete(
             | crate::automod_delete_marks::DeleteDisposition::Untracked
     );
     let (individual_route, bulk_route) = if needs_route {
-        let cfg = app.configs.get(&app.db, guild_id).await.ok();
+        let cfg = app.configs.get(&app.db, ctx.guild_id).await.ok();
         (
             cfg.as_ref()
                 .is_some_and(|cfg| channel_for(cfg, "automod_delete").is_some()),
@@ -4279,49 +4299,65 @@ pub(crate) async fn spawn_prepared_automod_delete(
         (false, false)
     };
     let Some(settlement) = app.automod_delete_marks.confirm_prepared(
-        guild_id,
-        channel,
-        message,
+        ctx.guild_id,
+        ctx.channel,
+        ctx.message,
         &prepared,
         individual_route,
         bulk_route,
-        &rule_id,
-        &rule_name,
-        &reason,
+        &ctx.rule_id,
+        &ctx.rule_name,
+        &ctx.reason,
     ) else {
         return;
     };
     spawn_reconciled_automod_delete(
         app,
         sink,
-        guild_id,
-        channel,
-        message,
-        settlement.rule_id,
-        settlement.rule_name,
-        settlement.reason,
+        OwnedAutomodDeleteContext {
+            guild_id: ctx.guild_id,
+            channel: ctx.channel,
+            message: ctx.message,
+            rule_id: settlement.rule_id,
+            rule_name: settlement.rule_name,
+            reason: settlement.reason,
+        },
         settlement.retained,
         settlement.fallback_to_bulk,
     );
 }
 
+/// Parameters for [`emit_mod_action`].
+pub struct ModActionLog<'a> {
+    pub action: &'a str,
+    pub target_id: u64,
+    pub target_name: &'a str,
+    pub target_display: &'a str,
+    pub actor_id: u64,
+    pub actor_name: &'a str,
+    pub source_channel_id: u64,
+    pub reason: &'a str,
+}
+
 /// Emits a mod-action event with actor context (used by command behaviors).
-#[expect(clippy::too_many_arguments)]
 pub async fn emit_mod_action(
     app: &Arc<BotState>,
     enrollment: Option<db::GuildEnrollment>,
     ctx: &Context,
     guild_id: GuildId,
     mut vars: BTreeMap<String, String>,
-    action: &str,
-    target_id: u64,
-    target_name: &str,
-    target_display: &str,
-    actor_id: u64,
-    actor_name: &str,
-    source_channel_id: u64,
-    reason: &str,
+    details: ModActionLog<'_>,
 ) {
+    let ModActionLog {
+        action,
+        target_id,
+        target_name,
+        target_display,
+        actor_id,
+        actor_name,
+        source_channel_id,
+        reason,
+    } = details;
     if !app.activation.may_record() {
         return;
     }
@@ -4400,16 +4436,16 @@ pub(crate) async fn emit_member_event_to(
         guild_id,
         event,
         vars,
-        observation,
-        Admission::Immediate,
         || true,
-        false,
-        if event == "member_rejoin" {
-            Some(user)
-        } else {
-            None
+        AuditEmitOptions {
+            observation,
+            rejoin_enrich_user: if event == "member_rejoin" {
+                Some(user)
+            } else {
+                None
+            },
+            ..Default::default()
         },
-        None,
     )
     .await
 }
@@ -4433,12 +4469,8 @@ pub(crate) async fn emit_verified_member_departure(
         guild_id,
         "member_leave",
         vars,
-        None,
-        Admission::Immediate,
         || true,
-        false,
-        None,
-        None,
+        AuditEmitOptions::default(),
     )
     .await;
 }

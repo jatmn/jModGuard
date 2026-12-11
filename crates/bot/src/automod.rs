@@ -1070,19 +1070,30 @@ pub(crate) async fn automod_try_delete_message(
                     logging::spawn_prepared_automod_delete(
                         Arc::clone(app),
                         Arc::clone(sweep.log_http),
-                        guild_id,
-                        channel,
-                        message,
                         prepared,
-                        rule_id.to_owned(),
-                        rule_name.to_owned(),
-                        reason.to_owned(),
+                        logging::OwnedAutomodDeleteContext {
+                            guild_id,
+                            channel,
+                            message,
+                            rule_id: rule_id.to_owned(),
+                            rule_name: rule_name.to_owned(),
+                            reason: reason.to_owned(),
+                        },
                     )
                     .await;
                 } else {
                     logging::complete_prepared_automod_delete(
-                        app, http, guild_id, channel, message, &prepared, rule_id, rule_name,
-                        reason,
+                        app,
+                        http,
+                        &prepared,
+                        logging::AutomodDeleteContext {
+                            guild_id,
+                            channel,
+                            message,
+                            rule_id,
+                            rule_name,
+                            reason,
+                        },
                     )
                     .await;
                 }
@@ -1111,12 +1122,14 @@ pub(crate) async fn automod_try_delete_message(
                 logging::emit_reconciled_automod_delete(
                     app,
                     http,
-                    guild_id,
-                    channel,
-                    message,
-                    &settlement.rule_id,
-                    &settlement.rule_name,
-                    &settlement.reason,
+                    logging::AutomodDeleteContext {
+                        guild_id,
+                        channel,
+                        message,
+                        rule_id: &settlement.rule_id,
+                        rule_name: &settlement.rule_name,
+                        reason: &settlement.reason,
+                    },
                     settlement.retained.as_ref(),
                     settlement.fallback_to_bulk,
                 )
@@ -1169,12 +1182,14 @@ pub(crate) async fn automod_try_delete_message(
                 logging::emit_reconciled_automod_delete(
                     app,
                     http,
-                    guild_id,
-                    channel,
-                    message,
-                    &settlement.rule_id,
-                    &settlement.rule_name,
-                    &settlement.reason,
+                    logging::AutomodDeleteContext {
+                        guild_id,
+                        channel,
+                        message,
+                        rule_id: &settlement.rule_id,
+                        rule_name: &settlement.rule_name,
+                        reason: &settlement.reason,
+                    },
                     settlement.retained.as_ref(),
                     settlement.fallback_to_bulk,
                 )
@@ -1190,12 +1205,14 @@ pub(crate) async fn automod_try_delete_message(
                     logging::emit_reconciled_automod_delete(
                         app,
                         http,
-                        guild_id,
-                        channel,
-                        message,
-                        &settlement.rule_id,
-                        &settlement.rule_name,
-                        &settlement.reason,
+                        logging::AutomodDeleteContext {
+                            guild_id,
+                            channel,
+                            message,
+                            rule_id: &settlement.rule_id,
+                            rule_name: &settlement.rule_name,
+                            reason: &settlement.reason,
+                        },
                         settlement.retained.as_ref(),
                         settlement.fallback_to_bulk,
                     )

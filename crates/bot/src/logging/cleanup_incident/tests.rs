@@ -94,13 +94,15 @@ impl Fixture {
             complete_prepared_automod_delete(
                 &self.app,
                 &self.sink,
-                GUILD,
-                channel,
-                message,
                 &prepared,
-                "image_spam",
-                "Exact image spam",
-                "same image",
+                AutomodDeleteContext {
+                    guild_id: GUILD,
+                    channel,
+                    message,
+                    rule_id: "image_spam",
+                    rule_name: "Exact image spam",
+                    reason: "same image",
+                },
             )
             .await;
         }

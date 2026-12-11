@@ -424,12 +424,14 @@ fn spawn_reconciled_settlement(
     crate::logging::spawn_reconciled_automod_delete(
         Arc::clone(app),
         Arc::clone(http),
-        guild,
-        channel,
-        message,
-        settlement.rule_id,
-        settlement.rule_name,
-        settlement.reason,
+        crate::logging::OwnedAutomodDeleteContext {
+            guild_id: guild,
+            channel,
+            message,
+            rule_id: settlement.rule_id,
+            rule_name: settlement.rule_name,
+            reason: settlement.reason,
+        },
         settlement.retained,
         settlement.fallback_to_bulk,
     );
@@ -696,13 +698,15 @@ async fn punish_proven_match(
                     crate::logging::spawn_prepared_automod_delete(
                         std::sync::Arc::clone(app),
                         Arc::clone(&http),
-                        found.guild,
-                        *channel,
-                        *message,
                         prepared,
-                        rule.to_owned(),
-                        name.to_owned(),
-                        found.reason.clone(),
+                        crate::logging::OwnedAutomodDeleteContext {
+                            guild_id: found.guild,
+                            channel: *channel,
+                            message: *message,
+                            rule_id: rule.to_owned(),
+                            rule_name: name.to_owned(),
+                            reason: found.reason.clone(),
+                        },
                     )
                     .await;
                 }

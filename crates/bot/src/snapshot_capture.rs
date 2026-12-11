@@ -5959,12 +5959,14 @@ mod tests {
         logging::emit_reconciled_automod_delete(
             &app,
             &sink,
-            789,
-            456,
-            blocked,
-            &settlement.rule_id,
-            &settlement.rule_name,
-            &settlement.reason,
+            logging::AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: blocked,
+                rule_id: &settlement.rule_id,
+                rule_name: &settlement.rule_name,
+                reason: &settlement.reason,
+            },
             settlement.retained.as_ref(),
             settlement.fallback_to_bulk,
         )

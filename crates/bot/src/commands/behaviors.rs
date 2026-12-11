@@ -1730,14 +1730,16 @@ async fn log_mod(
         env.ctx,
         env.guild_id,
         vars.clone(),
-        action,
-        target.get(),
-        target_name,
-        target_name,
-        env.actor.get(),
-        env.actor_member.display_name(),
-        env.channel_id.get(),
-        &reason,
+        logging::ModActionLog {
+            action,
+            target_id: target.get(),
+            target_name,
+            target_display: target_name,
+            actor_id: env.actor.get(),
+            actor_name: env.actor_member.display_name(),
+            source_channel_id: env.channel_id.get(),
+            reason: &reason,
+        },
     )
     .await;
 }

@@ -321,12 +321,14 @@ async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
     emit_reconciled_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
-        &reconcile.rule_id,
-        &reconcile.rule_name,
-        &reconcile.reason,
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: &reconcile.rule_id,
+            rule_name: &reconcile.rule_name,
+            reason: &reconcile.reason,
+        },
         reconcile.retained.as_ref(),
         false,
     )
@@ -384,12 +386,14 @@ async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
     emit_reconciled_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
-        &reconcile.rule_id,
-        &reconcile.rule_name,
-        &reconcile.reason,
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: &reconcile.rule_id,
+            rule_name: &reconcile.rule_name,
+            reason: &reconcile.reason,
+        },
         reconcile.retained.as_ref(),
         false,
     )
@@ -526,12 +530,14 @@ async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
     emit_reconciled_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
-        &reconcile.rule_id,
-        &reconcile.rule_name,
-        &reconcile.reason,
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: &reconcile.rule_id,
+            rule_name: &reconcile.rule_name,
+            reason: &reconcile.reason,
+        },
         reconcile.retained.as_ref(),
         false,
     )
@@ -639,12 +645,14 @@ fn automod_delete_report_peeks_snippet_identity() {
     remember_message(&f.app, 789, 456, 123, Some(42), Some("hello"), None);
     let automod = automod_delete_report(
         &f.app,
-        GuildId::new(789),
-        ChannelId::new(456),
-        MessageId::new(123),
-        "badword",
-        "Bad words",
-        "",
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
         None,
     );
     assert_eq!(automod.vars["user_id"], "42");
@@ -745,12 +753,14 @@ async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
     emit_reconciled_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
-        &reconcile.rule_id,
-        &reconcile.rule_name,
-        &reconcile.reason,
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: &reconcile.rule_id,
+            rule_name: &reconcile.rule_name,
+            reason: &reconcile.reason,
+        },
         reconcile.retained.as_ref(),
         false,
     )
@@ -894,12 +904,14 @@ async fn external_bulk_during_pending_delete_timeout_stays_a_plain_delete() {
         emit_reconciled_automod_delete(
             &f.app,
             &sink,
-            789,
-            456,
-            123,
-            &settlement.rule_id,
-            &settlement.rule_name,
-            &settlement.reason,
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 123,
+                rule_id: &settlement.rule_id,
+                rule_name: &settlement.rule_name,
+                reason: &settlement.reason,
+            },
             settlement.retained.as_ref(),
             settlement.fallback_to_bulk,
         )
@@ -913,12 +925,14 @@ async fn external_bulk_during_pending_delete_timeout_stays_a_plain_delete() {
             emit_reconciled_automod_delete(
                 &f.app,
                 &sink,
-                789,
-                456,
-                123,
-                &settlement.rule_id,
-                &settlement.rule_name,
-                &settlement.reason,
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: &settlement.rule_id,
+                    rule_name: &settlement.rule_name,
+                    reason: &settlement.reason,
+                },
                 settlement.retained.as_ref(),
                 settlement.fallback_to_bulk,
             )
@@ -1064,12 +1078,14 @@ async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     emit_reconciled_automod_delete(
         &f.app,
         sink.as_ref(),
-        789,
-        456,
-        123,
-        "badword",
-        "Bad words",
-        "",
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
         None,
         false,
     )
@@ -1077,12 +1093,14 @@ async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     spawn_reconciled_automod_delete(
         Arc::clone(&f.app),
         Arc::clone(&sink),
-        789,
-        456,
-        124,
-        "badword".into(),
-        "Bad words".into(),
-        String::new(),
+        OwnedAutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 124,
+            rule_id: "badword".into(),
+            rule_name: "Bad words".into(),
+            reason: String::new(),
+        },
         None,
         false,
     );
@@ -1243,12 +1261,14 @@ async fn account_pending_bulk(
             emit_reconciled_automod_delete(
                 &f.app,
                 &sink,
-                789,
-                456,
-                123,
-                &settlement.rule_id,
-                &settlement.rule_name,
-                &settlement.reason,
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: &settlement.rule_id,
+                    rule_name: &settlement.rule_name,
+                    reason: &settlement.reason,
+                },
                 settlement.retained.as_ref(),
                 false,
             )
@@ -1285,12 +1305,14 @@ async fn account_pending_bulk(
                 emit_reconciled_automod_delete(
                     &f.app,
                     &sink,
-                    789,
-                    456,
-                    123,
-                    &settlement.rule_id,
-                    &settlement.rule_name,
-                    &settlement.reason,
+                    AutomodDeleteContext {
+                        guild_id: 789,
+                        channel: 456,
+                        message: 123,
+                        rule_id: &settlement.rule_id,
+                        rule_name: &settlement.rule_name,
+                        reason: &settlement.reason,
+                    },
                     settlement.retained.as_ref(),
                     false,
                 )
@@ -1982,12 +2004,14 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
         spawn_reconciled_automod_delete(
             Arc::clone(&f.app),
             Arc::clone(&sink),
-            789,
-            456,
-            message,
-            "badword".into(),
-            "Bad words".into(),
-            String::new(),
+            OwnedAutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message,
+                rule_id: "badword".into(),
+                rule_name: "Bad words".into(),
+                reason: String::new(),
+            },
             Some(sample_retained("queued-snapshot")),
             false,
         );
@@ -2069,13 +2093,15 @@ async fn saturated_delete_emits_automod_delete_on_the_dedicated_channel() {
     complete_prepared_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        gateway_first,
         &prepared,
-        "badword",
-        "Bad words",
-        "",
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: gateway_first,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     )
     .await;
     let bodies = sink_bodies(&sink);
@@ -2116,13 +2142,15 @@ async fn saturated_delete_emits_automod_delete_on_the_dedicated_channel() {
     complete_prepared_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        rest_first,
         &prepared,
-        "repeat_text",
-        "Repeated text",
-        "",
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: rest_first,
+            rule_id: "repeat_text",
+            rule_name: "Repeated text",
+            reason: "",
+        },
     )
     .await;
     assert!(
@@ -2312,13 +2340,15 @@ async fn deferred_bulk_only_success_reports_when_the_send_fails() {
     complete_prepared_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
         &prepared,
-        "badword",
-        "Bad words",
-        "",
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     )
     .await;
     assert!(
@@ -2420,13 +2450,15 @@ async fn overlapping_saturated_attempts_share_one_report() {
             complete_prepared_automod_delete(
                 &f.app,
                 &sink,
-                789,
-                456,
-                message,
                 &second,
-                "badword",
-                "Bad words",
-                "",
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
             )
             .await;
             let removal =
@@ -2461,13 +2493,15 @@ async fn overlapping_saturated_attempts_share_one_report() {
             complete_prepared_automod_delete(
                 &f.app,
                 &sink,
-                789,
-                456,
-                message,
                 &second,
-                "badword",
-                "Bad words",
-                "",
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
             )
             .await;
         }
@@ -2550,13 +2584,15 @@ async fn freed_live_slot_keeps_a_successful_overflow_owner() {
         complete_prepared_automod_delete(
             &f.app,
             &sink,
-            789,
-            456,
-            message,
             &first,
-            "badword",
-            "Bad words",
-            "",
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "",
+            },
         )
         .await;
         let freed = f.app.automod_delete_marks.remove_unconfirmed(
@@ -2756,12 +2792,14 @@ async fn peeled_delete_uses_bulk_when_the_individual_route_disappears() {
     emit_reconciled_automod_delete(
         &f.app,
         &sink,
-        789,
-        456,
-        123,
-        &settlement.rule_id,
-        &settlement.rule_name,
-        &settlement.reason,
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: &settlement.rule_id,
+            rule_name: &settlement.rule_name,
+            reason: &settlement.reason,
+        },
         settlement.retained.as_ref(),
         settlement.fallback_to_bulk,
     )
@@ -2817,13 +2855,15 @@ async fn single_gateway_success_uses_bulk_only_route() {
         complete_prepared_automod_delete(
             &f.app,
             &sink,
-            789,
-            456,
-            50_000,
             &prepared,
-            "badword",
-            "Bad words",
-            "blocked term",
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 50_000,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "blocked term",
+            },
         )
         .await;
         let messages = sink.messages.lock();
@@ -2857,26 +2897,30 @@ async fn prepared_success_confirms_before_delivery_admission() {
             spawn_prepared_automod_delete(
                 Arc::clone(&f.app),
                 Arc::clone(&sink),
-                789,
-                456,
-                123,
                 prepared,
-                "badword".into(),
-                "Bad words".into(),
-                "blocked term".into(),
+                OwnedAutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: "badword".into(),
+                    rule_name: "Bad words".into(),
+                    reason: "blocked term".into(),
+                },
             )
             .await;
         } else {
             complete_prepared_automod_delete(
                 &f.app,
                 sink.as_ref(),
-                789,
-                456,
-                123,
                 &prepared,
-                "badword",
-                "Bad words",
-                "blocked term",
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "blocked term",
+                },
             )
             .await;
         }
@@ -2936,13 +2980,15 @@ async fn full_mark_maps_leave_only_the_gateway_report() {
         complete_prepared_automod_delete(
             &f.app,
             &sink,
-            789,
-            456,
-            message,
             &prepared,
-            "badword",
-            "Bad words",
-            "blocked term",
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "blocked term",
+            },
         )
         .await;
         if !gateway_first {
@@ -2979,12 +3025,14 @@ async fn queued_bulk_fallback_rechecks_configuration() {
                     emit_reconciled_automod_delete(
                         &f.app,
                         &sink,
-                        789,
-                        456,
-                        123,
-                        "badword",
-                        "Bad words",
-                        "",
+                        AutomodDeleteContext {
+                            guild_id: 789,
+                            channel: 456,
+                            message: 123,
+                            rule_id: "badword",
+                            rule_name: "Bad words",
+                            reason: "",
+                        },
                         Some(&retained),
                         true,
                     )
@@ -3095,12 +3143,14 @@ async fn queued_individual_delete_drops_expired_snapshot() {
                 emit_reconciled_automod_delete_with(
                     &f.app,
                     &sink,
-                    789,
-                    456,
-                    123,
-                    "badword",
-                    "Bad words",
-                    "",
+                    AutomodDeleteContext {
+                        guild_id: 789,
+                        channel: 456,
+                        message: 123,
+                        rule_id: "badword",
+                        rule_name: "Bad words",
+                        reason: "",
+                    },
                     Some(&retained),
                     false,
                     Admission::Immediate,
@@ -3173,12 +3223,14 @@ async fn queued_prebuilt_report_drops_expired_fields() {
             retained.attachments_supplied = true;
             let mut report = automod_delete_report(
                 &f.app,
-                GuildId::new(789),
-                ChannelId::new(456),
-                MessageId::new(123),
-                "badword",
-                "Bad words",
-                "",
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
                 None,
             );
             if edit {
