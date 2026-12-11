@@ -5316,11 +5316,15 @@ async function seedTheme(browser, theme) {
   return script;
 }
 
-test('browser Back and Forward restore workspace pages, servers and case links', { timeout: 90000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not available' : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'WebUI not built' : null;
+async function withBuiltFirefox(t, startServer, { defaultFontSize } = {}) {
+  const missing = !firefoxBinary ? 'Firefox is not on PATH'
+    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))
+      ? 'dist/frontend is not built (npm run build --prefix tools/webui)'
+      : null;
   if (missing) {
     assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);
-    return t.skip(missing);
+    t.skip(missing);
+    return null;
   }
   const domEvent = globalThis.Event;
   globalThis.Event = NodeEvent;
@@ -5330,11 +5334,17 @@ test('browser Back and Forward restore workspace pages, servers and case links',
     if (server) await new Promise(resolve => server.close(resolve));
     globalThis.Event = domEvent;
   });
+  server = await startServer();
+  browser = await launchFirefox(defaultFontSize);
+  return { server, browser, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+test('browser Back and Forward restore workspace pages, servers and case links', { timeout: 90000 }, async t => {
   const guilds = [
     { id: '200000000000000002', name: 'First server' },
     { id: '200000000000000003', name: 'Second server' },
   ];
-  server = await serveBuiltApp(() => false, guilds, {}, (url, json, res) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json, res) => {
     if (url.pathname === '/before-workspace') {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<title>Before workspace</title>');
@@ -5349,9 +5359,9 @@ test('browser Back and Forward restore workspace pages, servers and case links',
       return false;
     }
     return true;
-  });
-  browser = await launchFirefox();
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  }));
+  if (!session) return;
+  const { browser, origin } = session;
   const open = url => browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
   const read = async expression => {
     const result = await browser.send('script.evaluate', {
@@ -5478,21 +5488,9 @@ test('browser Back and Forward restore workspace pages, servers and case links',
 });
 
 test('a fragment-only preview stays read-only on the round trip through Administration', { timeout: 60000 }, async t => {
-  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
-    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
-    return t.skip('Firefox or the built WebUI is unavailable');
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
   const preview = 'fixture-preview';
   const calls = [];
-  server = await serveBuiltApp(() => false, undefined, {}, (url, json, _res, req) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json, _res, req) => {
     if (url.pathname !== '/api/me' && url.pathname !== '/api/updates') return false;
     const token = req.headers['x-jmodguard-preview'];
     const previewActive = token === preview;
@@ -5507,13 +5505,12 @@ test('a fragment-only preview stays read-only on the round trip through Administ
       });
     }
     return true;
-  });
-  browser = await launchFirefox();
+  }));
+  if (!session) return;
+  const { browser, origin } = session;
   await browser.send('script.addPreloadScript', {
     functionDeclaration: '() => Object.defineProperty(window, "sessionStorage", { get() { throw new Error("storage disabled"); } })',
   });
-  const address = server.address();
-  const origin = `http://${address.address}:${address.port}`;
   const open = url => browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
   const read = async (selector, resultExpression) => {
     const { result } = await browser.send('script.evaluate', {
@@ -5628,31 +5625,18 @@ const workspaceNavigationLayoutProbe = `(async () => {
 })()`;
 
 test('workspace navigation and desktop rail stay in view while a tall page scrolls', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let preview = false, server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
+  let preview = false;
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: `2000000000000000${String(i + 10)}`, name: `Guild ${i + 1}` }));
-  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => preview, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
       ...ANALYTICS_CONFIG,
       rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
     });
     return true;
-  });
-  browser = await launchFirefox();
+  }));
+  if (!session) return;
+  const { server, browser } = session;
   const within = (box, top, bottom, label) =>
     assert.ok(box && box.top >= top - 0.5 && box.bottom <= bottom + 0.5, `${label} ${JSON.stringify(box)} outside ${top}-${bottom}`);
 
@@ -5708,21 +5692,6 @@ test('workspace navigation and desktop rail stay in view while a tall page scrol
 const ROOT_UI_SCALE = 1.0625;
 
 test('server rail enlarges icons, toggles via keyboard, persists across reload, and expands cleanly on desktop and mobile', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser rail check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
   const guilds = [
     { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
     { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
@@ -5733,15 +5702,16 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       enrollment_status: i % 2 === 0 ? 'set_up' : 'pending',
     })),
   ];
-  server = await serveBuiltApp(() => false, guilds, {}, (url, json) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
       ...ANALYTICS_CONFIG,
       rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: false, params: {}, actions: [] } }],
     });
     return true;
-  });
-  browser = await launchFirefox();
+  }));
+  if (!session) return;
+  const { server, browser } = session;
   const evalJson = async expression => {
     const res = await browser.send('script.evaluate', { expression, target: { context: browser.context }, awaitPromise: true });
     assert.equal(res.type, 'success', res.exceptionDetails?.text);
@@ -5962,28 +5932,18 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
 });
 
 test('wrapped navigation leaves content and picker options reachable at enlarged text', { timeout: 90000 }, async t => {
-  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
-    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
-    return t.skip('Firefox or the built WebUI is unavailable');
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser, preview = false;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
+  let preview = false;
   const guilds = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 10), name: `Server ${i + 1}` }));
-  server = await serveBuiltApp(() => preview, guilds, {}, (url, json) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => preview, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
       ...ANALYTICS_CONFIG,
       rules: [{ rule_id: 'spam', name: 'Spam filter', effective: { enabled: true, dry_run: true, params: {}, actions: [] } }],
     });
     return true;
-  });
-  browser = await launchFirefox(24);
+  }), { defaultFontSize: 24 });
+  if (!session) return;
+  const { server, browser } = session;
   for (const [width, height, checkPicker, previewMode = false] of [
     [320, 640, false], [360, 640, true], [844, 390, false], [780, 275, true], [720, 275, true, true],
   ]) {
@@ -6219,24 +6179,10 @@ const densityProbe = `(async () => {
 })()`;
 
 test('dashboard density fits 1280x800 and keeps 24px targets in both themes', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
   // The stub configuration has no rules, commands or log channels, so Getting started is shown too.
-  server = await serveBuiltApp(() => false);
-  browser = await launchFirefox();
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
+  if (!session) return;
+  const { server, browser } = session;
   const url = `http://127.0.0.1:${server.address().port}/`;
   for (const theme of ['light', 'dark']) {
     const preload = await seedTheme(browser, theme);
@@ -6306,27 +6252,13 @@ const switcherProbe = `(async () => {
 })()`;
 
 test('open server switcher keeps long names inside the list with an ellipsis', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
   const longName = 'Charlie has a very long server name that cannot fit in the sidebar';
-  server = await serveBuiltApp(() => false, [
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, [
     { id: '200000000000000002', name: longName, icon: null, manage: true, access: 'manage' },
     { id: '200000000000000003', name: 'Bravo', icon: null, manage: true, access: 'manage' },
-  ]);
-  browser = await launchFirefox();
+  ]));
+  if (!session) return;
+  const { server, browser } = session;
   for (const [width, height] of [[1280, 800], [390, 800]]) {
     const name = `${width}x${height}`;
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
@@ -6396,23 +6328,9 @@ const analyticsLayoutProbe = `(async () => {
 })()`;
 
 test('Mantine metrics, Automod actions, and editor focus work in the built workspace', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  server = await serveBuiltApp(() => false);
-  browser = await launchFirefox();
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
+  if (!session) return;
+  const { server, browser } = session;
   await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
   const { result } = await browser.send('script.evaluate', { expression: `(async () => {
     async function element(selector) {
@@ -6461,23 +6379,9 @@ test('Mantine metrics, Automod actions, and editor focus work in the built works
 });
 
 test('analytics dashboard shows enforcement and membership above the fold in both themes without wrapping numbers', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  server = await serveBuiltApp(() => false);
-  browser = await launchFirefox();
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false));
+  if (!session) return;
+  const { server, browser } = session;
   const url = `http://127.0.0.1:${server.address().port}/`;
   const bars = new Set();
   for (const theme of ['light', 'dark']) {
@@ -6582,19 +6486,7 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
   { defaultFontSize: 48, heatmapOnly: true, widths: [1280, 320] },
   { defaultFontSize: 64, resourceOnly: true, widths: [308, 319, 320, 321, 417, 418, 419, 420] },
 ]) test(`${heatmapOnly ? 'heatmap cells and labels' : 'chart plots and labels'} fit with a ${defaultFontSize}px browser default font`, { timeout: 120000 }, async t => {
-  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
-    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
-    return t.skip('Firefox or the built WebUI is unavailable');
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  server = await serveBuiltApp(() => false, undefined, {}, (url, json) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
     const days = Number(url.searchParams.get('days')) || 30;
     if (url.pathname === '/api/owner/resources') json(resourceSnapshot());
     else if (url.pathname === platformMembersPath) json(platformSnapshot().members);
@@ -6609,8 +6501,9 @@ for (const { defaultFontSize, heatmapOnly, resourceOnly, widths } of [
     else if (url.pathname === '/api/database-usage') json(usageOverview([usageDatabase(), usageDatabase({ id: 'shared', kind: 'guild' })]));
     else return false;
     return true;
-  });
-  browser = await launchFirefox(defaultFontSize);
+  }), { defaultFontSize });
+  if (!session) return;
+  const { server, browser } = session;
   const evaluate = async (expression) => {
     const result = await browser.send('script.evaluate', {
       expression, target: { context: browser.context }, awaitPromise: true,
@@ -6841,24 +6734,10 @@ const memberHelpProbe = `(async () => {
 })()`;
 
 test('Members partial-import explanation opens inside narrow screens', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  server = await serveBuiltApp(() => false, undefined,
-    { status: 'running', phase: 'members', run_id: 'one', progress_revision: 2, processed: 42, total_estimate: 100, percent: 42, as_of: 1790000000000 });
-  browser = await launchFirefox();
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined,
+    { status: 'running', phase: 'members', run_id: 'one', progress_revision: 2, processed: 42, total_estimate: 100, percent: 42, as_of: 1790000000000 }));
+  if (!session) return;
+  const { server, browser } = session;
   const url = `http://127.0.0.1:${server.address().port}/`;
   for (const width of [320, 390, 1280]) {
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height: 800 } });
@@ -6897,27 +6776,12 @@ const caseFileProbe = `(async () => {
 })()`;
 
 test('the last case of a full page opens on screen and its file stacks on narrow screens', { timeout: 180000 }, async t => {
-  const missing = !firefoxBinary ? 'Firefox is not on PATH'
-    : !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url)) ? 'dist/frontend is not built (npm run build --prefix tools/webui)' : null;
-  if (missing) {
-    assert.ok(!process.env.CI, `${missing}; CI requires this browser layout check`);
-    t.skip(missing);
-    return;
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
   const ids = Array.from({ length: 50 }, (_, i) => (i + 1).toString(16).padStart(32, '0'));
   const names = { '300000000000000001': { display_name: 'Spammy', username: 'spammer' }, '300000000000000002': { display_name: 'Kit Mod', username: 'kit.mod' } };
   const summary = { action: 'ban', outcome: 'succeeded', subject_id: '300000000000000001', actor_id: '300000000000000002', occurred_at_ms: 1790000000000 };
   // A 1x1 PNG: the evidence preview recognises it by its signature.
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
-  server = await serveBuiltApp(() => false, undefined, {}, (url, json, res) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json, res) => {
     if (url.pathname.endsWith('/cases')) return json({ cases: ids, names, can_delete: true, summaries: Object.fromEntries(ids.map(id => [id, summary])) }), true;
     if (/\/evidence\/[0-9a-f]{32}$/.test(url.pathname)) { res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.end(png); return true; }
     if (url.pathname.endsWith('/evidence')) return json({ evidence: [{ id: 'e'.repeat(32), bytes: png.length, channel_id: '400', message_id: '500', attachment_id: '600' }] }), true;
@@ -6925,8 +6789,9 @@ test('the last case of a full page opens on screen and its file stacks on narrow
     if (/\/cases\/[0-9a-f]{32}$/.test(url.pathname)) return json({ case: { ...summary, source: { application: { operation_id: 'd'.repeat(32) } }, reason: 'Phishing link',
       evidence: { text: [{ channel_id: '400', message_id: '500', author_id: '300000000000000001', occurred_at_ms: 1789999990000, text: 'free nitro' }] } }, can_delete: true, names }), true;
     return false;
-  });
-  browser = await launchFirefox();
+  }));
+  if (!session) return;
+  const { server, browser } = session;
   const url = `http://127.0.0.1:${server.address().port}/`;
   for (const [width, height] of [[1280, 800], [390, 800]]) {
     await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width, height } });
@@ -7167,37 +7032,40 @@ function markdownPreview(text) {
   return {h, panel: h.document.querySelector('.template-preview .log-embed-description')};
 }
 
-for (const [name, input, selector, expected] of [
-  ['heading 1', '# One', 'h1', 'One'],
-  ['heading 2', '## Two', 'h2', 'Two'],
-  ['heading 3', '### Three', 'h3', 'Three'],
-  ['subtext', '-# Small **note**', 'small strong', 'note'],
-  ['subtext links', '-# [Docs](https://example.test)', 'small a[href="https://example.test"]', 'Docs'],
-  ['single-line quotes', '> **quoted**\n> second\nafter', 'blockquote strong', 'quoted'],
-  ['multiline quotes', '>>> first\nsecond\n**third**', 'blockquote strong', 'third'],
-  ['bullet lists', '- first\n* **second**', 'ul > li strong', 'second'],
-  ['numbered lists', '3. first\n4. **second**', 'ol[start="3"] > li strong', 'second'],
-  ['underline', '__under__', 'u', 'under'],
-  ['strikethrough', '~~gone~~', 's', 'gone'],
-  ['bold', '**bold**', 'strong', 'bold'],
-  ['star italics', '*italic*', 'em', 'italic'],
-  ['underscore italics', '_italic_', 'em', 'italic'],
-  ['bold italics', '***both***', 'strong em', 'both'],
-  ['nested emphasis and code', '__**bold `**literal**` end**__', 'u strong code', '**literal**'],
-  ['bold inside italics', '*italic **bold** italic*', 'em > strong', 'bold'],
-  ['italics closing with bold', '**bold *italic***', 'strong > em', 'italic'],
-  ['underline inside underscore italics', '_italic __under__ italic_', 'em > u', 'under'],
-  ['multiple-backtick code', '``literal `tick``', 'code', 'literal `tick'],
-  ['spoilers', '||secret **bold**||', 'details summary', 'Spoiler'],
-  ['inline code', '`**literal** <b>`', 'code', '**literal** <b>'],
-  ['fenced code', '```js\n**literal** <b>\n```', 'pre code', '**literal** <b>'],
-  ['masked links', '[**Docs**](https://example.test/a?x=1&y=2)', 'a strong', 'Docs'],
-]) {
-  test(`Markdown preview renders ${name}`, () => {
-    const {panel} = markdownPreview(input);
-    assert.equal(panel.querySelector(selector)?.textContent, expected);
-  });
-}
+test('Markdown preview renders supported block and inline formatting', () => {
+  const h = harness();
+  for (const [name, input, selector, expected] of [
+    ['heading 1', '# One', 'h1', 'One'],
+    ['heading 2', '## Two', 'h2', 'Two'],
+    ['heading 3', '### Three', 'h3', 'Three'],
+    ['subtext', '-# Small **note**', 'small strong', 'note'],
+    ['subtext links', '-# [Docs](https://example.test)', 'small a[href="https://example.test"]', 'Docs'],
+    ['single-line quotes', '> **quoted**\n> second\nafter', 'blockquote strong', 'quoted'],
+    ['multiline quotes', '>>> first\nsecond\n**third**', 'blockquote strong', 'third'],
+    ['bullet lists', '- first\n* **second**', 'ul > li strong', 'second'],
+    ['numbered lists', '3. first\n4. **second**', 'ol[start="3"] > li strong', 'second'],
+    ['underline', '__under__', 'u', 'under'],
+    ['strikethrough', '~~gone~~', 's', 'gone'],
+    ['bold', '**bold**', 'strong', 'bold'],
+    ['star italics', '*italic*', 'em', 'italic'],
+    ['underscore italics', '_italic_', 'em', 'italic'],
+    ['bold italics', '***both***', 'strong em', 'both'],
+    ['nested emphasis and code', '__**bold `**literal**` end**__', 'u strong code', '**literal**'],
+    ['bold inside italics', '*italic **bold** italic*', 'em > strong', 'bold'],
+    ['italics closing with bold', '**bold *italic***', 'strong > em', 'italic'],
+    ['underline inside underscore italics', '_italic __under__ italic_', 'em > u', 'under'],
+    ['multiple-backtick code', '``literal `tick``', 'code', 'literal `tick'],
+    ['spoilers', '||secret **bold**||', 'details summary', 'Spoiler'],
+    ['inline code', '`**literal** <b>`', 'code', '**literal** <b>'],
+    ['fenced code', '```js\n**literal** <b>\n```', 'pre code', '**literal** <b>'],
+    ['masked links', '[**Docs**](https://example.test/a?x=1&y=2)', 'a strong', 'Docs'],
+  ]) {
+    h.app.state.config = {templates: [{event: 'automod', effective: input}]};
+    h.app.navigate('templates');
+    const panel = h.document.querySelector('.template-preview .log-embed-description');
+    assert.equal(panel.querySelector(selector)?.textContent, expected, name);
+  }
+});
 
 test('Markdown preview keeps escaping, code and unsafe URLs inert', () => {
   const input = String.raw`\# literal
@@ -18864,19 +18732,7 @@ test('overhauled Sentinel pages render pageHeader, SentinelCard, and .sf-list wi
 });
 
 test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast in Light and Dark themes in Firefox', { timeout: 60000 }, async t => {
-  if (!firefoxBinary || !fs.existsSync(new URL('../dist/frontend/app.js', import.meta.url))) {
-    assert.ok(!process.env.CI, 'CI requires Firefox and the built WebUI');
-    return t.skip('Firefox or the built WebUI is unavailable');
-  }
-  const domEvent = globalThis.Event;
-  globalThis.Event = NodeEvent;
-  let server, browser;
-  t.after(async () => {
-    await browser?.close();
-    if (server) await new Promise(resolve => server.close(resolve));
-    globalThis.Event = domEvent;
-  });
-  server = await serveBuiltApp(() => false, undefined, {}, (url, json) => {
+  const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, undefined, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
     json({
       enrollment_id: 'e1',
@@ -18889,8 +18745,9 @@ test('in-app confirmation modal dismisses on Escape and keeps Sentinel contrast 
       templates: [],
     });
     return true;
-  });
-  browser = await launchFirefox();
+  }));
+  if (!session) return;
+  const { server, browser } = session;
   await browser.send('browsingContext.navigate', { context: browser.context, url: `http://127.0.0.1:${server.address().port}/`, wait: 'complete' });
 
   const evalRes = await browser.send('script.evaluate', {
