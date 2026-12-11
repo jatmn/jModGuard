@@ -10,6 +10,7 @@ const esbuild = createRequire(new URL("../tools/webui/package.json", import.meta
  *   fileSuffix: string,
  *   exportName: string,
  *   hookName: string,
+ *   mode?: "observe" | "wrap",
  * }} ExportTestHook
  */
 
@@ -108,17 +109,22 @@ function createTestRuntimePlugin(runtime, testHooks) {
           const matching = testHooks.filter((hook) => normalized.endsWith(hook.fileSuffix));
           if (matching.length === 0) return null;
           let contents = fs.readFileSync(args.path, "utf8");
-          for (const { exportName, hookName } of matching) {
+          for (const { exportName, hookName, mode = "observe" } of matching) {
             const needle = `export function ${exportName}(`;
             if (!contents.includes(needle)) {
               throw new Error(`frontend-test-loader: expected "${needle}" in ${normalized}`);
             }
             contents = contents.replace(needle, `function __jmgOrig_${exportName}(`);
             contents +=
-              `\nexport function ${exportName}(...args) {\n` +
-              `  __jmgTestHooks.${hookName}?.(...args);\n` +
-              `  return __jmgOrig_${exportName}(...args);\n` +
-              `}\n`;
+              mode === "wrap"
+                ? `\nexport function ${exportName}(...args) {\n` +
+                  `  if (__jmgTestHooks.${hookName}) return __jmgTestHooks.${hookName}(__jmgOrig_${exportName}, ...args);\n` +
+                  `  return __jmgOrig_${exportName}(...args);\n` +
+                  `}\n`
+                : `\nexport function ${exportName}(...args) {\n` +
+                  `  __jmgTestHooks.${hookName}?.(...args);\n` +
+                  `  return __jmgOrig_${exportName}(...args);\n` +
+                  `}\n`;
           }
           return {
             contents,

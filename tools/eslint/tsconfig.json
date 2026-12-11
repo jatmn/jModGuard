@@ -55,6 +55,7 @@
     "../../frontend/config-patch.js",
     "../../frontend/read-cache.js",
     "../../frontend/workspace-lists.js",
+    "../../frontend/ui-primitives.js",
     "../webui/mantine.js"
   ]
 }
