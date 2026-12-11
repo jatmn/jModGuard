@@ -311,18 +311,18 @@ async fn invoke(
             ..Discord::default()
         };
     }
-    let env = CmdEnv::new(
+    let env = CmdEnv {
         app,
-        &fixture.ctx,
-        command,
-        GuildId::new(10),
-        ChannelId::new(1),
-        actor.user.id,
-        actor,
-        Args::new(&format!("{target} 5 reason")),
+        ctx: &fixture.ctx,
+        cmd: command,
+        guild_id: GuildId::new(10),
+        channel_id: ChannelId::new(1),
+        actor: actor.user.id,
+        actor_member: actor,
+        args: Args::new(&format!("{target} 5 reason")),
         dm,
-        None,
-    );
+        source_message: None,
+    };
     let outcome = run(&env).await;
     let requests = std::mem::take(&mut fixture.discord.lock().requests);
     (outcome, requests)

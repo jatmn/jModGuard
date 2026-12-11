@@ -324,14 +324,16 @@ async fn run_with_clock(
                     let recorded = continue_present_command_ban(
                         env.app,
                         enrollment.clone(),
-                        target.get() as i64,
-                        target_user.known_name.as_deref(),
-                        target_user.global_name.as_deref(),
-                        env.actor.get() as i64,
-                        &env.actor_member.user.name,
-                        &reason,
-                        discord_reason.as_deref(),
-                        captured,
+                        PresentCommandBan {
+                            target: target.get() as i64,
+                            known_name: target_user.known_name.as_deref(),
+                            global_name: target_user.global_name.as_deref(),
+                            actor: env.actor.get() as i64,
+                            actor_name: &env.actor_member.user.name,
+                            reason: &reason,
+                            discord_reason: discord_reason.as_deref(),
+                            captured,
+                        },
                     )
                     .await?;
                     expiry_ban = recorded.expiry_ban;
@@ -487,11 +489,13 @@ async fn run_with_clock(
                     env,
                     enrollment.clone(),
                     &vars,
-                    "ban",
-                    target,
-                    &target_user.name,
-                    &reason,
-                    dm_outcome,
+                    ModLogEntry {
+                        action: "ban",
+                        target,
+                        target_name: &target_user.name,
+                        reason: &reason,
+                        dm: dm_outcome,
+                    },
                 )
                 .await;
             }
@@ -567,11 +571,13 @@ async fn run_with_clock(
                 env,
                 enrollment,
                 &vars,
-                "softban",
-                target,
-                &target_user.name,
-                &reason,
-                None,
+                ModLogEntry {
+                    action: "softban",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &reason,
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -661,11 +667,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "unban",
-                target,
-                &target_user.name,
-                &reason,
-                None,
+                ModLogEntry {
+                    action: "unban",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &reason,
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -734,11 +742,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "kick",
-                target,
-                &target_user.name,
-                &reason,
-                dm_outcome,
+                ModLogEntry {
+                    action: "kick",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &reason,
+                    dm: dm_outcome,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -842,11 +852,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "timeout",
-                target,
-                &target_user.name,
-                &reason,
-                None,
+                ModLogEntry {
+                    action: "timeout",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &reason,
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -914,11 +926,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "warn",
-                target,
-                &target_user.name,
-                &reason,
-                None,
+                ModLogEntry {
+                    action: "warn",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &reason,
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -986,11 +1000,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "warnclear",
-                target,
-                &target_user.name,
-                &n.to_string(),
-                None,
+                ModLogEntry {
+                    action: "warnclear",
+                    target,
+                    target_name: &target_user.name,
+                    reason: &n.to_string(),
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -1161,11 +1177,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "purge",
-                env.actor,
-                "messages",
-                &format!("{n} deleted"),
-                None,
+                ModLogEntry {
+                    action: "purge",
+                    target: env.actor,
+                    target_name: "messages",
+                    reason: &format!("{n} deleted"),
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -1238,11 +1256,13 @@ async fn run_with_clock(
                 env,
                 enrollment.clone(),
                 &vars,
-                "slowmode",
-                env.actor,
-                "channel",
-                &duration,
-                None,
+                ModLogEntry {
+                    action: "slowmode",
+                    target: env.actor,
+                    target_name: "channel",
+                    reason: &duration,
+                    dm: None,
+                },
             )
             .await;
             Ok(BehaviorOutcome {
@@ -1578,19 +1598,32 @@ async fn target_and_reason(
     Ok((target, reason))
 }
 
-#[expect(clippy::too_many_arguments)]
+pub(crate) struct PresentCommandBan<'a> {
+    pub(crate) target: i64,
+    pub(crate) known_name: Option<&'a str>,
+    pub(crate) global_name: Option<&'a str>,
+    pub(crate) actor: i64,
+    pub(crate) actor_name: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) discord_reason: Option<&'a str>,
+    pub(crate) captured: Option<Option<i64>>,
+}
+
 pub(crate) async fn continue_present_command_ban(
     app: &crate::state::BotState,
     enrollment: Option<db::GuildEnrollment>,
-    target: i64,
-    known_name: Option<&str>,
-    global_name: Option<&str>,
-    actor: i64,
-    actor_name: &str,
-    reason: &str,
-    discord_reason: Option<&str>,
-    captured: Option<Option<i64>>,
+    ban: PresentCommandBan<'_>,
 ) -> Result<db::CommandBanRecord> {
+    let PresentCommandBan {
+        target,
+        known_name,
+        global_name,
+        actor,
+        actor_name,
+        reason,
+        discord_reason,
+        captured,
+    } = ban;
     let subject = u64::try_from(target).unwrap_or(0);
     crate::cases::settle_present_application_ban(app, enrollment.clone(), subject, discord_reason)
         .await;
@@ -1705,17 +1738,27 @@ fn say_target_and_text(args: &Args, invocation: ChannelId) -> Result<(ChannelId,
     Ok((target, text.to_string()))
 }
 
-#[expect(clippy::too_many_arguments)]
+struct ModLogEntry<'a> {
+    action: &'a str,
+    target: serenity::model::id::UserId,
+    target_name: &'a str,
+    reason: &'a str,
+    dm: Option<mod_reason_dm::ModReasonDmOutcome>,
+}
+
 async fn log_mod(
     env: &CmdEnv<'_>,
     enrollment: Option<db::GuildEnrollment>,
     vars: &std::collections::BTreeMap<String, String>,
-    action: &str,
-    target: serenity::model::id::UserId,
-    target_name: &str,
-    reason: &str,
-    dm: Option<mod_reason_dm::ModReasonDmOutcome>,
+    entry: ModLogEntry<'_>,
 ) {
+    let ModLogEntry {
+        action,
+        target,
+        target_name,
+        reason,
+        dm,
+    } = entry;
     let reason = match dm {
         Some(mod_reason_dm::ModReasonDmOutcome::Cancelled) | None => reason.to_string(),
         Some(outcome) => format!(
@@ -2817,18 +2860,18 @@ mod tests {
             db::upsert_rule(&app.db, 10, id, &previous).await.unwrap();
             app.invalidate_configs();
             let version = db::get_config_version(&app.db).await.unwrap();
-            let mut env = CmdEnv::new(
-                &app,
-                &ctx,
-                &command,
+            let mut env = CmdEnv {
+                app: &app,
+                ctx: &ctx,
+                cmd: &command,
                 guild_id,
-                ChannelId::new(2),
+                channel_id: ChannelId::new(2),
                 actor,
-                member.clone(),
-                Args::new(&args),
-                false,
-                None,
-            );
+                actor_member: member.clone(),
+                args: Args::new(&args),
+                dm: false,
+                source_message: None,
+            };
             let denial = run_rule(&env, "list")
                 .await
                 .err()
@@ -3061,14 +3104,16 @@ mod tests {
             continue_present_command_ban(
                 &app,
                 Some(enrollment.clone()),
-                99,
-                Some("target"),
-                None,
-                42,
-                "mod",
-                "raid",
-                None,
-                None,
+                PresentCommandBan {
+                    target: 99,
+                    known_name: Some("target"),
+                    global_name: None,
+                    actor: 42,
+                    actor_name: "mod",
+                    reason: "raid",
+                    discord_reason: None,
+                    captured: None,
+                },
             )
             .await
             .unwrap();

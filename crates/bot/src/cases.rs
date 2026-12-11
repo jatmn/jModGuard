@@ -1346,14 +1346,16 @@ mod tests {
             crate::commands::behaviors::continue_present_command_ban(
                 &successor,
                 Some(enrollment.clone()),
-                99,
-                Some("target"),
-                None,
-                42,
-                "mod",
-                "raid",
-                Some(&discord_reason),
-                None,
+                crate::commands::behaviors::PresentCommandBan {
+                    target: 99,
+                    known_name: Some("target"),
+                    global_name: None,
+                    actor: 42,
+                    actor_name: "mod",
+                    reason: "raid",
+                    discord_reason: Some(&discord_reason),
+                    captured: None,
+                },
             )
             .await
             .unwrap()

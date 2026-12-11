@@ -121,18 +121,18 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
         let config = app.configs.get(&app.db, 10).await.unwrap();
         let command = config.commands.get("purge").expect("purge is shipped");
         let count = page.len().to_string();
-        let env = CmdEnv::new(
+        let env = CmdEnv {
             app,
-            &ctx,
-            command,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            actor,
-            Args::new(&count),
-            false,
-            None,
-        );
+            ctx: &ctx,
+            cmd: command,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: actor,
+            args: Args::new(&count),
+            dm: false,
+            source_message: None,
+        };
         let outcome = run(&env).await.unwrap();
         server.abort();
         let _ = server.await;

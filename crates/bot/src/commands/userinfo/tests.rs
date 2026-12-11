@@ -292,10 +292,12 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         &app,
         http.as_ref(),
         &cache,
-        &userinfo,
-        GuildId::new(10),
-        ChannelId::new(2),
-        UserId::new(7),
+        super::super::OutcomeContext {
+            cmd: &userinfo,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(2),
+            actor_id: UserId::new(7),
+        },
         outcome,
         None,
     )
@@ -310,10 +312,12 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         &app,
         http.as_ref(),
         &cache,
-        &say,
-        GuildId::new(10),
-        ChannelId::new(2),
-        UserId::new(7),
+        super::super::OutcomeContext {
+            cmd: &say,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(2),
+            actor_id: UserId::new(7),
+        },
         super::super::BehaviorOutcome {
             response: Some(format!("{USER_MENTION} @everyone")),
             vars: std::collections::BTreeMap::new(),
@@ -2333,18 +2337,18 @@ async fn assert_command_reports(
     let mut actor = target_member(10, 7, Some("Moderator"));
     actor.user.name = "Moderator".into();
     for invocation in 1..=invocations {
-        let env = crate::commands::CmdEnv::new(
-            &app,
-            &ctx,
-            &cmd,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            actor.clone(),
-            Args::new(args),
-            false,
-            None,
-        );
+        let env = crate::commands::CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: &cmd,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: actor.clone(),
+            args: Args::new(args),
+            dm: false,
+            source_message: None,
+        };
         let outcome = crate::commands::behaviors::run(&env).await.unwrap();
         assert_eq!(
             outcome.vars["user"], "Moderator",
@@ -2354,10 +2358,12 @@ async fn assert_command_reports(
             &app,
             ctx.http.as_ref(),
             &ctx.cache,
-            &cmd,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
+            crate::commands::OutcomeContext {
+                cmd: &cmd,
+                guild_id: GuildId::new(10),
+                channel_id: ChannelId::new(1),
+                actor_id: UserId::new(7),
+            },
             outcome,
         )
         .await;
@@ -2564,18 +2570,18 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
         cmd.name = "custom-plan".into();
         cmd.permission = permission.into();
         cmd.behavior = Behavior::Plan { steps: vec![step] };
-        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv::new(
-            &app,
-            &ctx,
-            &cmd,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            target_member(10, 7, None),
-            Args::new(args),
-            false,
-            None,
-        ))
+        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: &cmd,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: target_member(10, 7, None),
+            args: Args::new(args),
+            dm: false,
+            source_message: None,
+        })
         .await;
         if let Some(error) = expected_error {
             assert_eq!(
@@ -2747,18 +2753,18 @@ async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
         let (http, requests, server) =
             capturing_proxy_with(true, false, None, messages, None).await;
         let ctx = test_context(Arc::new(Cache::new()), Arc::new(http)).await;
-        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv::new(
-            &app,
-            &ctx,
-            &cmd,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            target_member(10, 7, None),
-            Args::new(count),
-            false,
-            None,
-        ))
+        let outcome = crate::commands::behaviors::run(&crate::commands::CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: &cmd,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: target_member(10, 7, None),
+            args: Args::new(count),
+            dm: false,
+            source_message: None,
+        })
         .await
         .unwrap();
         assert_eq!(outcome.vars["count"], ids.len().to_string());
@@ -4134,10 +4140,12 @@ async fn stats_prefix_and_slash_require_system_admin_and_approved_server() {
         &fx.app,
         fx.http.as_ref(),
         &fx.cache,
-        &stats,
-        GuildId::new(StatsDispatch::GUILD),
-        ChannelId::new(2),
-        UserId::new(StatsDispatch::ACTOR),
+        super::super::OutcomeContext {
+            cmd: &stats,
+            guild_id: GuildId::new(StatsDispatch::GUILD),
+            channel_id: ChannelId::new(2),
+            actor_id: UserId::new(StatsDispatch::ACTOR),
+        },
         outcome,
         Some(&access),
     )

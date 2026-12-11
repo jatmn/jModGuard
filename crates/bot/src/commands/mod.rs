@@ -660,35 +660,6 @@ pub struct CmdEnv<'a> {
     pub source_message: Option<serenity::model::id::MessageId>,
 }
 
-impl<'a> CmdEnv<'a> {
-    #[expect(clippy::too_many_arguments)]
-    pub fn new(
-        app: &'a Arc<BotState>,
-        ctx: &'a Context,
-        cmd: &'a CommandDef,
-        guild_id: GuildId,
-        channel_id: serenity::model::id::ChannelId,
-        actor: serenity::model::id::UserId,
-        actor_member: serenity::model::guild::Member,
-        args: Args,
-        dm: bool,
-        source_message: Option<serenity::model::id::MessageId>,
-    ) -> Self {
-        Self {
-            app,
-            ctx,
-            cmd,
-            guild_id,
-            channel_id,
-            actor,
-            actor_member,
-            args,
-            dm,
-            source_message,
-        }
-    }
-}
-
 pub(super) async fn refuse_fenced_discord_mutation(env: &CmdEnv<'_>) -> Result<()> {
     if db::guild_stores::guild_is_write_fenced(&env.app.db, env.guild_id.get() as i64).await? {
         return Err(db::guild_stores::GuildWriteFenced.into());
@@ -815,10 +786,12 @@ pub async fn handle_prefix(
             msg.channel_id,
             http,
             guild_id.get(),
-            name,
-            prefix,
-            raw_args,
-            body,
+            UnknownCommandInput {
+                name,
+                prefix,
+                raw_args,
+                body,
+            },
         )
         .await;
         return Ok(false);
@@ -905,18 +878,18 @@ pub async fn handle_prefix(
     } else {
         None
     };
-    let env = CmdEnv::new(
+    let env = CmdEnv {
         app,
         ctx,
-        &cmd,
+        cmd: &cmd,
         guild_id,
-        msg.channel_id,
-        msg.author.id,
-        member,
+        channel_id: msg.channel_id,
+        actor: msg.author.id,
+        actor_member: member,
         args,
         dm,
-        Some(msg.id),
-    );
+        source_message: Some(msg.id),
+    };
     tracing::info!(
         "command `{}` invoked by {} in guild {} (channel {})",
         cmd.name,
@@ -970,10 +943,12 @@ pub async fn handle_prefix(
         app,
         http,
         cache,
-        &cmd,
-        guild_id,
-        msg.channel_id,
-        msg.author.id,
+        OutcomeContext {
+            cmd: &cmd,
+            guild_id,
+            channel_id: msg.channel_id,
+            actor_id: msg.author.id,
+        },
         outcome,
         status.as_ref(),
     )
@@ -981,17 +956,26 @@ pub async fn handle_prefix(
     Ok(true)
 }
 
-#[expect(clippy::too_many_arguments)]
+struct UnknownCommandInput<'a> {
+    name: &'a str,
+    prefix: &'a str,
+    raw_args: &'a str,
+    body: &'a str,
+}
+
 async fn prefix_unknown_command_reply(
     app: &Arc<BotState>,
     channel_id: serenity::model::id::ChannelId,
     http: &serenity::http::Http,
     guild_id: u64,
-    name: &str,
-    prefix: &str,
-    raw_args: &str,
-    body: &str,
+    input: UnknownCommandInput<'_>,
 ) {
+    let UnknownCommandInput {
+        name,
+        prefix,
+        raw_args,
+        body,
+    } = input;
     if raw_args.is_empty() && body.chars().count() <= 32 {
         let reply = format!("Unknown command `{name}`. Use `{prefix}help` to list commands.");
         if raced_channel_say(app, channel_id, http, guild_id, reply).await == RacedWrite::Cutoff {
@@ -1446,18 +1430,18 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
     }
 
     let (arg_parts, dm) = options_to_args_with_dm(&cmd, &slash.options);
-    let env = CmdEnv::new(
+    let env = CmdEnv {
         app,
         ctx,
-        &cmd,
+        cmd: &cmd,
         guild_id,
-        slash.channel_id,
-        actor_id,
-        member,
-        Args::from_parts(arg_parts),
+        channel_id: slash.channel_id,
+        actor: actor_id,
+        actor_member: member,
+        args: Args::from_parts(arg_parts),
         dm,
-        None,
-    );
+        source_message: None,
+    };
     match behaviors::run_with_userinfo_identity(
         &env,
         userinfo_identity,
@@ -1496,10 +1480,12 @@ pub async fn handle_interaction(app: &Arc<BotState>, ctx: &Context, interaction:
                     app,
                     &ctx.http,
                     &ctx.cache,
-                    &cmd,
-                    guild_id,
-                    slash.channel_id,
-                    actor_id,
+                    OutcomeContext {
+                        cmd: &cmd,
+                        guild_id,
+                        channel_id: slash.channel_id,
+                        actor_id,
+                    },
                     outcome,
                 )
                 .await;
@@ -2441,15 +2427,19 @@ async fn raced_status_dm(
     RacedWrite::Finished
 }
 
-#[expect(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct OutcomeContext<'a> {
+    cmd: &'a CommandDef,
+    guild_id: GuildId,
+    channel_id: ChannelId,
+    actor_id: serenity::model::id::UserId,
+}
+
 async fn send_outcome(
     app: &Arc<BotState>,
     http: &serenity::http::Http,
     cache: &serenity::cache::Cache,
-    cmd: &CommandDef,
-    guild_id: GuildId,
-    channel_id: serenity::model::id::ChannelId,
-    actor_id: serenity::model::id::UserId,
+    ctx: OutcomeContext<'_>,
     mut outcome: BehaviorOutcome,
     status: Option<&StatusAccess<'_>>,
 ) {
@@ -2459,17 +2449,17 @@ async fn send_outcome(
     {
         embed.description = format!("{source}\n{}", embed.description);
     }
-    let write = match prefix_messages(cmd, &outcome, source.as_deref()) {
-        Some((message, fallback)) if cmd.behavior.is_system_admin_only() => {
+    let write = match prefix_messages(ctx.cmd, &outcome, source.as_deref()) {
+        Some((message, fallback)) if ctx.cmd.behavior.is_system_admin_only() => {
             let Some(access) = status else { return };
             raced_status_dm(http, access, message, fallback).await
         }
         Some((message, fallback)) => {
             raced_channel_message(
                 app,
-                channel_id,
+                ctx.channel_id,
                 http,
-                guild_id.get(),
+                ctx.guild_id.get(),
                 message,
                 fallback,
                 None,
@@ -2481,23 +2471,22 @@ async fn send_outcome(
     if write == RacedWrite::Cutoff {
         return;
     }
-    log_outcome(
-        app, http, cache, cmd, guild_id, channel_id, actor_id, outcome,
-    )
-    .await;
+    log_outcome(app, http, cache, ctx, outcome).await;
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn log_outcome(
     app: &Arc<BotState>,
     http: &serenity::http::Http,
     cache: &serenity::cache::Cache,
-    cmd: &CommandDef,
-    guild_id: GuildId,
-    source_channel_id: ChannelId,
-    actor_id: serenity::model::id::UserId,
+    ctx: OutcomeContext<'_>,
     outcome: BehaviorOutcome,
 ) {
+    let OutcomeContext {
+        cmd,
+        guild_id,
+        channel_id: source_channel_id,
+        actor_id,
+    } = ctx;
     if cmd.log_event.is_empty() || outcome.emitted_log_events.contains(&cmd.log_event) {
         return;
     }
@@ -4910,10 +4899,12 @@ mod tests {
             app,
             http.as_ref(),
             &cache,
-            &cmd,
-            GuildId::new(1),
-            ChannelId::new(2),
-            UserId::new(3),
+            OutcomeContext {
+                cmd: &cmd,
+                guild_id: GuildId::new(1),
+                channel_id: ChannelId::new(2),
+                actor_id: UserId::new(3),
+            },
             outcome(None, false),
             None,
         )
@@ -4966,10 +4957,12 @@ mod tests {
                 app,
                 http.as_ref(),
                 &cache,
-                &cmd,
-                slash.guild_id,
-                slash.channel_id,
-                slash.actor,
+                OutcomeContext {
+                    cmd: &cmd,
+                    guild_id: slash.guild_id,
+                    channel_id: slash.channel_id,
+                    actor_id: slash.actor,
+                },
                 outcome,
             )
             .await;
@@ -5014,10 +5007,12 @@ mod tests {
                     ChannelId::new(20),
                     http.as_ref(),
                     10,
-                    "nosuch",
-                    "!",
-                    "",
-                    "nosuch",
+                    UnknownCommandInput {
+                        name: "nosuch",
+                        prefix: "!",
+                        raw_args: "",
+                        body: "nosuch",
+                    },
                 )
                 .await
             }

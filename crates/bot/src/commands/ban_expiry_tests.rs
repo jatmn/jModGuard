@@ -185,18 +185,18 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             .unwrap();
         let config = app.configs.get(&app.db, 10).await.unwrap();
         let command = config.commands.get("ban").expect("ban is shipped");
-        let env = CmdEnv::new(
-            &app,
-            &ctx,
-            command,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            actor,
-            Args::new("91 --minutes 60 spam"),
-            false,
-            None,
-        );
+        let env = CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: command,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: actor,
+            args: Args::new("91 --minutes 60 spam"),
+            dm: false,
+            source_message: None,
+        };
         const NOW_SECS: i64 = 1_700_000_000;
         let outcome = run_with_clock(&env, None, None, || {
             chrono::DateTime::from_timestamp(NOW_SECS, 0).unwrap()
