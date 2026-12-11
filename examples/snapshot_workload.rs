@@ -33,11 +33,9 @@ async fn main() -> anyhow::Result<()> {
         let system: u64 = fields.next()?.parse().ok()?;
         user.checked_add(system)
     }
-    #[expect(clippy::too_many_arguments)]
-    async fn report(
-        store: &GuildDataStore,
-        scope_label: &str,
-        phase: &str,
+    struct ReportMetrics<'a> {
+        scope_label: &'a str,
+        phase: &'a str,
         elapsed_ms: u128,
         attempted: usize,
         creates: usize,
@@ -46,12 +44,31 @@ async fn main() -> anyhow::Result<()> {
         refused: usize,
         unavailable: usize,
         pressure_evicted: usize,
-        timings: &mut [u128],
-        retention_ages_ms: &mut [u128],
+        timings: &'a mut [u128],
+        retention_ages_ms: &'a mut [u128],
         cleanup_rows: usize,
         rss_start: Option<u64>,
         cpu_start: Option<u64>,
-    ) -> anyhow::Result<()> {
+    }
+
+    async fn report(store: &GuildDataStore, metrics: ReportMetrics<'_>) -> anyhow::Result<()> {
+        let ReportMetrics {
+            scope_label,
+            phase,
+            elapsed_ms,
+            attempted,
+            creates,
+            edits,
+            deletes,
+            refused,
+            unavailable,
+            pressure_evicted,
+            timings,
+            retention_ages_ms,
+            cleanup_rows,
+            rss_start,
+            cpu_start,
+        } = metrics;
         let measured_at = std::time::Instant::now();
         let usage = store.measure_usage(true).await?;
         let overview_ms = measured_at.elapsed().as_millis();
@@ -233,21 +250,23 @@ async fn main() -> anyhow::Result<()> {
         let elapsed_ms = started.elapsed().as_millis();
         report(
             &store,
-            scope_label,
-            &format!("paced_{rate}_events_per_sec"),
-            elapsed_ms,
-            rate * seconds,
-            creates,
-            edits,
-            deletes,
-            refused,
-            unavailable,
-            pressure_evicted,
-            &mut timings,
-            &mut retention_ages_ms,
-            0,
-            rss_start,
-            cpu_start,
+            ReportMetrics {
+                scope_label,
+                phase: &format!("paced_{rate}_events_per_sec"),
+                elapsed_ms,
+                attempted: rate * seconds,
+                creates,
+                edits,
+                deletes,
+                refused,
+                unavailable,
+                pressure_evicted,
+                timings: &mut timings,
+                retention_ages_ms: &mut retention_ages_ms,
+                cleanup_rows: 0,
+                rss_start,
+                cpu_start,
+            },
         )
         .await?;
     }
@@ -293,21 +312,23 @@ async fn main() -> anyhow::Result<()> {
     }
     report(
         &store,
-        scope_label,
-        "large_record_burst",
-        burst_start.elapsed().as_millis(),
-        64,
-        burst_accepted,
-        0,
-        0,
-        burst_refused,
-        0,
-        burst_evicted,
-        &mut burst_timings,
-        &mut no_retention_ages,
-        0,
-        rss_start,
-        cpu_start,
+        ReportMetrics {
+            scope_label,
+            phase: "large_record_burst",
+            elapsed_ms: burst_start.elapsed().as_millis(),
+            attempted: 64,
+            creates: burst_accepted,
+            edits: 0,
+            deletes: 0,
+            refused: burst_refused,
+            unavailable: 0,
+            pressure_evicted: burst_evicted,
+            timings: &mut burst_timings,
+            retention_ages_ms: &mut no_retention_ages,
+            cleanup_rows: 0,
+            rss_start,
+            cpu_start,
+        },
     )
     .await?;
 
@@ -345,21 +366,23 @@ async fn main() -> anyhow::Result<()> {
     }
     report(
         &store,
-        scope_label,
-        "evict_and_reuse_10x100",
-        reuse_start.elapsed().as_millis(),
-        evicted * 2,
-        reuse_accepted,
-        0,
-        evicted,
-        reuse_refused,
-        0,
-        reuse_pressure_evicted,
-        &mut reuse_timings,
-        &mut no_retention_ages,
-        evicted,
-        rss_start,
-        cpu_start,
+        ReportMetrics {
+            scope_label,
+            phase: "evict_and_reuse_10x100",
+            elapsed_ms: reuse_start.elapsed().as_millis(),
+            attempted: evicted * 2,
+            creates: reuse_accepted,
+            edits: 0,
+            deletes: evicted,
+            refused: reuse_refused,
+            unavailable: 0,
+            pressure_evicted: reuse_pressure_evicted,
+            timings: &mut reuse_timings,
+            retention_ages_ms: &mut no_retention_ages,
+            cleanup_rows: evicted,
+            rss_start,
+            cpu_start,
+        },
     )
     .await?;
 
@@ -387,21 +410,23 @@ async fn main() -> anyhow::Result<()> {
     );
     report(
         &store,
-        scope_label,
-        "expiry_clock_plus_24h",
-        expiry_start.elapsed().as_millis(),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        &mut expiry_timings,
-        &mut no_retention_ages,
-        expired,
-        rss_start,
-        cpu_start,
+        ReportMetrics {
+            scope_label,
+            phase: "expiry_clock_plus_24h",
+            elapsed_ms: expiry_start.elapsed().as_millis(),
+            attempted: 0,
+            creates: 0,
+            edits: 0,
+            deletes: 0,
+            refused: 0,
+            unavailable: 0,
+            pressure_evicted: 0,
+            timings: &mut expiry_timings,
+            retention_ages_ms: &mut no_retention_ages,
+            cleanup_rows: expired,
+            rss_start,
+            cpu_start,
+        },
     )
     .await?;
     Ok(())

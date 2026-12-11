@@ -970,18 +970,6 @@ pub enum GatewayBanWrite {
     Recorded { row_id: i64 },
 }
 
-/// Insert an active ban row for this dispatch.
-///
-/// [`BanRecord::Retry`] returns `None` and writes nothing when an active row already has
-/// the same guild, user, reason, and moderator, even when `occurred_at` is `None`.
-/// [`BanRecord::Fresh`] replaces that stale active mirror and inserts a new row.
-/// `created_at` stays the timestamp of the insert and is not the dispatch identity. A
-/// different reason replaces the stale active row. An ended row does not block the
-/// insert. An active row whose `operation_id` is this attempt is the gateway echo of
-/// this same ban; the command fills that row instead of inserting another. An older
-/// active row with any other id, including none, is ended and kept as history. `Some`
-/// means a row was inserted or filled and the caller may publish. `None` means do not
-/// publish.
 /// Subject, moderator, and reason metadata for enrolled ban recording.
 pub struct EnrolledBanInput<'a> {
     pub user_id: i64,
@@ -1020,6 +1008,18 @@ pub(super) struct GatewayBanConnInput<'a> {
     pub(super) delivery_id: Option<&'a str>,
 }
 
+/// Insert an active ban row for this dispatch.
+///
+/// [`BanRecord::Retry`] returns `None` and writes nothing when an active row already has
+/// the same guild, user, reason, and moderator, even when `occurred_at` is `None`.
+/// [`BanRecord::Fresh`] replaces that stale active mirror and inserts a new row.
+/// `created_at` stays the timestamp of the insert and is not the dispatch identity. A
+/// different reason replaces the stale active row. An ended row does not block the
+/// insert. An active row whose `operation_id` is this attempt is the gateway echo of
+/// this same ban; the command fills that row instead of inserting another. An older
+/// active row with any other id, including none, is ended and kept as history. `Some`
+/// means a row was inserted or filled and the caller may publish. `None` means do not
+/// publish.
 pub async fn record_enrolled_ban_if_absent(
     db: &Db,
     enrollment: Option<GuildEnrollment>,
