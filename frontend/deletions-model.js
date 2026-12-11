@@ -8,7 +8,7 @@
 /** @typedef {import("./api-types.d.ts").ErasureCounts} ErasureCounts */
 /** @typedef {import("./api-types.d.ts").DeletionRequest} DeletionRequest */
 
-/** @type {readonly (readonly [VerificationMethod, string])[]} */
+/** @type {readonly [readonly [VerificationMethod, string], ...(readonly [VerificationMethod, string])[]]} */
 export const DELETION_METHODS = [
   ["discord_dm", "A direct message from that account"],
   ["server_message", "A message from that account in this server"],
