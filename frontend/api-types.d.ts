@@ -347,7 +347,7 @@ export interface CaseHistoryDataWire {
   readonly actor_id: string | null;
   readonly recorded_at_ms: number;
   readonly body: CaseHistoryBodyWire;
-  readonly actor_removed?: boolean;
+  readonly actor_removed?: true;
 }
 
 export interface DirectoryNameEntryWire {

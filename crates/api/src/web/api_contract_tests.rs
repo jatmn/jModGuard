@@ -2467,8 +2467,12 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
         .as_array()
         .expect("verification_methods array")
     {
-        let _: VerifyBody =
+        let parsed: VerifyBody =
             serde_json::from_value(json!({ "method": method })).expect("VerifyBody accepts method");
+        assert_eq!(
+            serde_json::to_value(parsed.method).expect("re-serialize VerificationMethod"),
+            *method
+        );
     }
 
     for payload in expected["bot_actions"]["sample_action_payloads"]

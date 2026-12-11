@@ -123,11 +123,13 @@ import {
  * @template T
  * @typedef {T extends string
  *   ? string
- *   : T extends readonly (infer U)[]
- *     ? readonly WidenStrings<U>[]
- *     : T extends object
- *       ? { readonly [K in keyof T]: WidenStrings<T[K]> }
- *       : T} WidenStrings
+ *   : T extends boolean
+ *     ? boolean
+ *     : T extends readonly (infer U)[]
+ *       ? readonly WidenStrings<U>[]
+ *       : T extends object
+ *         ? { readonly [K in keyof T]: WidenStrings<T[K]> }
+ *         : T} WidenStrings
  */
 
 /**
@@ -825,7 +827,7 @@ test("deletions wire contract matches frontend deletions-model and api-types.d.t
   assert.ok(sample_guild_list_response.retention.completed_days > 0);
   assert.equal(sample_request_response.request.request_id, "fedcba9876543210fedcba9876543210");
   assert.equal(sample_step_responses.length, 2);
-  assert.ok(sample_step_responses[0]?.request !== null);
+  assert.equal(sample_step_responses[0]?.request?.request_id, "fedcba9876543210fedcba9876543210");
   assert.equal(sample_step_responses[1]?.request, null);
   assert.equal(sample_preview_response.subject_id, "123456789012345678");
   assert.equal(sample_preview_response.core.active_bans, 1);
