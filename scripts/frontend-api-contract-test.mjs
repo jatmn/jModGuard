@@ -42,6 +42,7 @@ import {
   planStepPhrase,
   summarizeCommandBehavior,
 } from "../frontend/command-model.js";
+import { applyConfigMutationPatch } from "../frontend/config-patch.js";
 import {
   BUNNY_COST_SERVICES,
   bunnyCpuAverageText,
@@ -1253,6 +1254,7 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
     automod_velocity_max_messages,
     event_types,
     activity_log_events,
+    nickname_reconcile_states,
     default_settings,
     sample_settings_override,
     sample_rule,
@@ -1260,6 +1262,27 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
     sample_plan_steps,
     sample_builtin_command,
     sample_plan_command,
+    sample_ok_response,
+    sample_guild_config,
+    sample_update_settings_response,
+    sample_rule_detail_response,
+    sample_rule_mutation_responses,
+    sample_add_badword_responses,
+    sample_delete_badword_response,
+    sample_command_list_response,
+    sample_command_detail_response,
+    sample_create_command_response,
+    sample_template_list_response,
+    sample_template_detail_response,
+    sample_template_mutation_response,
+    sample_log_filter_response,
+    sample_log_channel_list_response,
+    sample_log_channel_detail_response,
+    sample_copy_config_response,
+    sample_test_badwords_response,
+    sample_test_regex_response,
+    sample_guild_stats_responses,
+    sample_guild_analytics_response,
   } = fixtures.config;
 
   assertMatchesUnion(rule_ids, BUILTIN_RULE_ID_UNION, "BuiltinRuleId union must match Rust RULE_IDS");
@@ -1376,6 +1399,72 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
   assert.match(
     commandSummaryText(sample_plan_command, names, default_settings.prefix),
     /^!welcome <user>: .*gives @Moderators.*Logs Plan executed\.$/,
+  );
+
+  assert.deepEqual([...nickname_reconcile_states], ["pending", "dormant", "terminal", "future_state"]);
+  assert.equal(sample_ok_response.ok, true);
+  assert.equal(sample_guild_config.config_revision, "rev_cfg_01");
+  assert.equal("bot_name" in (sample_guild_config.settings_override ?? {}), false);
+  assert.equal(sample_guild_config.badwords[0]?.guild_id, "9007199254740993");
+  assert.equal("error" in (sample_guild_config.badwords[0] ?? {}), false);
+  assert.equal(sample_guild_config.badwords[1]?.valid, false);
+  assert.equal(sample_guild_config.badwords[1]?.error, "invalid regex");
+  assert.equal(sample_guild_config.known_spam[0]?.id, "9007199254740995");
+  assert.equal(sample_guild_config.known_spam[0]?.guild_id, "9007199254740993");
+  assert.equal(sample_guild_config.templates[0]?.event, "automod_delete");
+  assert.ok((sample_guild_config.templates[0]?.cleanup_variables.length ?? 0) > 0);
+  assert.equal(sample_rule_detail_response.effective.name, sample_rule.name);
+  assert.equal(sample_rule_mutation_responses[0]?.config_patch?.cleared_guild_override, true);
+  assert.equal("config_patch" in (sample_rule_mutation_responses[1] ?? {}), false);
+  assert.equal(sample_command_list_response.guild[0]?.[0], "ban");
+  assert.equal(sample_command_detail_response.effective?.name, "ban");
+  assert.equal(sample_create_command_response.name, "welcome");
+  assert.equal(sample_template_list_response.guild[0]?.[0], "automod_delete");
+  assert.equal(sample_template_detail_response.effective, "Custom AutoMod alert for {user}");
+  assert.equal(sample_log_filter_response.ignore.users[0], "123456789012345678");
+  assert.equal(sample_log_channel_list_response.guild[0]?.channel_id, "345678901234567890");
+  assert.equal(sample_log_channel_detail_response.effective, "345678901234567890");
+  assert.equal(sample_copy_config_response.skipped_badwords, 1);
+  assert.equal(sample_test_badwords_response.matches[0]?.source, "guild");
+  assert.equal(sample_test_regex_response.normalized_match, true);
+  assert.equal(sample_guild_stats_responses[0]?.cases, 15);
+  assert.equal("cases" in (sample_guild_stats_responses[1] ?? {}), false);
+  assert.equal(sample_guild_analytics_response.moderators[0]?.moderator_id, "9007199254740993");
+  assert.equal(sample_guild_analytics_response.moderators[0]?.name, "Moderator");
+  assert.equal("name" in (sample_guild_analytics_response.moderators[1] ?? {}), false);
+
+  // Feed live Rust-serialized config + mutation patches directly into frontend config-patch reducer.
+  const mutableConfig = /** @type {import("../frontend/config-patch.js").MutableGuildConfig} */ (
+    JSON.parse(JSON.stringify(sample_guild_config))
+  );
+  assert.equal(applyConfigMutationPatch(mutableConfig, sample_update_settings_response.config_patch), false);
+  assert.equal(
+    applyConfigMutationPatch(mutableConfig, {
+      ...sample_update_settings_response.config_patch,
+      sync_nickname: false,
+    }),
+    true,
+  );
+  assert.equal(mutableConfig.settings?.prefix, "?");
+  assert.equal(mutableConfig.settings?.bot_name, "Sentinel");
+  assert.equal(
+    applyConfigMutationPatch(mutableConfig, sample_rule_mutation_responses[0]?.config_patch),
+    true,
+  );
+  const [singleBadwordAdd, manyBadwordAdd] = sample_add_badword_responses;
+  assert.ok(singleBadwordAdd && "id" in singleBadwordAdd);
+  assert.equal(applyConfigMutationPatch(mutableConfig, singleBadwordAdd.config_patch), true);
+  assert.ok(manyBadwordAdd && !("id" in manyBadwordAdd));
+  assert.equal(applyConfigMutationPatch(mutableConfig, manyBadwordAdd.config_patch), false);
+  assert.equal(applyConfigMutationPatch(mutableConfig, sample_delete_badword_response.config_patch), true);
+  assert.equal(
+    (mutableConfig.badwords ?? []).some((row) => row.id === sample_delete_badword_response.config_patch.id),
+    false,
+  );
+  assert.equal(applyConfigMutationPatch(mutableConfig, sample_template_mutation_response.config_patch), true);
+  assert.equal(
+    mutableConfig.templates?.[0]?.effective,
+    "Updated AutoMod alert for {user}",
   );
 });
 
@@ -1560,6 +1649,7 @@ test("members and bans wire contracts match frontend members-model and api-types
     sample_ban,
     sample_moderator,
     sample_reason_edit,
+    sample_bans_response,
   } = fixtures.bans;
 
   assertMatchesUnion(
@@ -1656,10 +1746,15 @@ test("members and bans wire contracts match frontend members-model and api-types
     banReceiptText({ ...fixtures.bot_actions.sample_action, state: "succeeded", outcome: "banned" }),
     "Banned in Discord.",
   );
+  assert.equal(sample_bans_response.bans[0]?.user_id, sample_ban.user_id);
+  assert.equal(sample_bans_response.names["123456789012345678"]?.display_name, "Alice");
+  assert.equal(sample_bans_response.total, 1);
+  assert.equal(sample_bans_response.next_cursor, "cursor_bans_02");
+  assert.equal(sample_bans_response.moderators[0]?.id, sample_moderator.id);
 });
 
 test("audit and bunny costs wire contracts match frontend models and api-types.d.ts", () => {
-  const { extra_event_types, sample_event } = fixtures.audit;
+  const { extra_event_types, sample_event, sample_events_responses } = fixtures.audit;
   const {
     services,
     current_statuses,
@@ -1687,6 +1782,14 @@ test("audit and bunny costs wire contracts match frontend models and api-types.d
   // Live Rust EventRow wire payload works directly with audit-model helpers.
   assert.equal(sample_event.guild_id, "9007199254740993");
   assert.equal(sample_event.user_id, "123456789012345678");
+  assert.equal(sample_events_responses.length, 2);
+  const [legacyEvents, pagedEvents] = sample_events_responses;
+  assert.ok(Array.isArray(legacyEvents));
+  assert.equal(legacyEvents[0]?.id, sample_event.id);
+  assert.ok(pagedEvents && !Array.isArray(pagedEvents) && "events" in pagedEvents);
+  assert.equal(pagedEvents.events[0]?.id, sample_event.id);
+  assert.equal(pagedEvents.names["123456789012345678"]?.display_name, "Alice");
+  assert.equal(pagedEvents.next_cursor, "cursor_events_02");
   assert.equal(sample_event.actor_id, "234567890123456789");
   assert.deepEqual(auditEventSummary(sample_event), {
     text: "Ban reason changed from “Spam links” to “Phishing links in #general”",

@@ -1111,7 +1111,44 @@
       "guild_id": "9007199254740993",
       "id": 101,
       "user_id": "123456789012345678"
-    }
+    },
+    "sample_events_responses": [
+      [
+        {
+          "actor_id": "234567890123456789",
+          "created_at": "2026-02-20T00:05:00Z",
+          "data": "{\"ban_id\":42,\"previous_reason\":\"Spam links\",\"reason\":\"Phishing links in #general\"}",
+          "event_type": "ban_reason_edit",
+          "guild_id": "9007199254740993",
+          "id": 101,
+          "user_id": "123456789012345678"
+        }
+      ],
+      {
+        "events": [
+          {
+            "actor_id": "234567890123456789",
+            "created_at": "2026-02-20T00:05:00Z",
+            "data": "{\"ban_id\":42,\"previous_reason\":\"Spam links\",\"reason\":\"Phishing links in #general\"}",
+            "event_type": "ban_reason_edit",
+            "guild_id": "9007199254740993",
+            "id": 101,
+            "user_id": "123456789012345678"
+          }
+        ],
+        "names": {
+          "123456789012345678": {
+            "display_name": "Alice",
+            "username": "alice"
+          },
+          "9007199254740993": {
+            "display_name": "Moderator",
+            "username": null
+          }
+        },
+        "next_cursor": "cursor_events_02"
+      }
+    ]
   },
   "bans": {
     "event_sorts": [
@@ -1134,6 +1171,43 @@
       "user_display_name": "Spammer",
       "user_id": "123456789012345678",
       "user_name": "spammer"
+    },
+    "sample_bans_response": {
+      "bans": [
+        {
+          "active": true,
+          "created_at": "2026-02-20T00:00:00Z",
+          "edited_reason": "Phishing links in #general",
+          "guild_id": "9007199254740993",
+          "id": 42,
+          "moderator_id": "234567890123456789",
+          "moderator_name": "Moderator",
+          "reason": "Spam links",
+          "reason_edited_at": "2026-02-20T00:05:00Z",
+          "reason_edited_by": "345678901234567890",
+          "user_display_name": "Spammer",
+          "user_id": "123456789012345678",
+          "user_name": "spammer"
+        }
+      ],
+      "moderators": [
+        {
+          "id": "234567890123456789",
+          "name": "Moderator"
+        }
+      ],
+      "names": {
+        "123456789012345678": {
+          "display_name": "Alice",
+          "username": "alice"
+        },
+        "9007199254740993": {
+          "display_name": "Moderator",
+          "username": null
+        }
+      },
+      "next_cursor": "cursor_bans_02",
+      "total": 1
     },
     "sample_moderator": {
       "id": "234567890123456789",
@@ -1689,6 +1763,12 @@
       "plan_executed",
       "system"
     ],
+    "nickname_reconcile_states": [
+      "pending",
+      "dormant",
+      "terminal",
+      "future_state"
+    ],
     "rule_ids": [
       "mention_spam",
       "attachment_flood",
@@ -1700,6 +1780,35 @@
       "account_age",
       "onboarding_bot_trap",
       "known_spam"
+    ],
+    "sample_add_badword_responses": [
+      {
+        "config_patch": {
+          "kind": "badword",
+          "operation": "add",
+          "value": {
+            "guild_id": "9007199254740993",
+            "id": 41,
+            "note": "Phishing keyword",
+            "pattern": "(?i)\\bscam\\b",
+            "valid": true,
+            "word": "scam"
+          }
+        },
+        "id": 41,
+        "ok": true
+      },
+      {
+        "config_patch": {
+          "ids": [
+            42,
+            43
+          ],
+          "kind": "badword",
+          "operation": "add_many"
+        },
+        "ok": true
+      }
     ],
     "sample_behaviors": [
       {
@@ -1847,6 +1956,784 @@
         "123456789012345678"
       ],
       "usage": "!ban <user> [reason]"
+    },
+    "sample_command_detail_response": {
+      "effective": {
+        "aliases": [
+          "b"
+        ],
+        "behavior": {
+          "kind": "ban",
+          "params": {
+            "default_reason": "Rule violation",
+            "delete_days": 1
+          }
+        },
+        "builtin_override": true,
+        "category": "moderation",
+        "channels": [
+          "345678901234567890"
+        ],
+        "cooldown_secs": 5,
+        "description": "Ban a user",
+        "enabled": true,
+        "grant_roles": [
+          "9007199254740993"
+        ],
+        "log_event": "member_ban",
+        "name": "ban",
+        "permission": "mod",
+        "response": "Banned {target}",
+        "roles": [
+          "123456789012345678"
+        ],
+        "usage": "!ban <user> [reason]"
+      },
+      "global": null,
+      "guild_override": {
+        "aliases": [
+          "b"
+        ],
+        "behavior": {
+          "kind": "ban",
+          "params": {
+            "default_reason": "Rule violation",
+            "delete_days": 1
+          }
+        },
+        "builtin_override": true,
+        "category": "moderation",
+        "channels": [
+          "345678901234567890"
+        ],
+        "cooldown_secs": 5,
+        "description": "Ban a user",
+        "enabled": true,
+        "grant_roles": [
+          "9007199254740993"
+        ],
+        "log_event": "member_ban",
+        "name": "ban",
+        "permission": "mod",
+        "response": "Banned {target}",
+        "roles": [
+          "123456789012345678"
+        ],
+        "usage": "!ban <user> [reason]"
+      }
+    },
+    "sample_command_list_response": {
+      "commands": [
+        {
+          "builtin": true,
+          "default": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "effective": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "global": null,
+          "guild_override": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "min_permission": "mod",
+          "name": "ban",
+          "scope": "guild",
+          "system_admin_only": false
+        }
+      ],
+      "global": [
+        [
+          "welcome",
+          {
+            "aliases": [],
+            "behavior": {
+              "kind": "plan",
+              "params": {
+                "steps": [
+                  {
+                    "template": "Done {target}",
+                    "type": "reply"
+                  },
+                  {
+                    "template": "Heads up {target}",
+                    "type": "dm"
+                  },
+                  {
+                    "event": "plan_executed",
+                    "template": "Logged {target}",
+                    "type": "log"
+                  },
+                  {
+                    "role_id": "9007199254740993",
+                    "type": "add_role"
+                  },
+                  {
+                    "role_id": "9007199254740993",
+                    "type": "remove_role"
+                  },
+                  {
+                    "minutes": 15,
+                    "type": "timeout"
+                  },
+                  {
+                    "type": "kick"
+                  },
+                  {
+                    "delete_days": 1,
+                    "type": "ban"
+                  },
+                  {
+                    "type": "delete_command_message"
+                  },
+                  {
+                    "emoji": "ok",
+                    "type": "react"
+                  },
+                  {
+                    "secs": 5,
+                    "type": "wait"
+                  }
+                ]
+              }
+            },
+            "category": "custom",
+            "channels": [],
+            "cooldown_secs": 0,
+            "description": "Runs an action plan",
+            "enabled": true,
+            "log_event": "plan_executed",
+            "name": "welcome",
+            "permission": "everyone",
+            "response": "",
+            "roles": [],
+            "usage": "!welcome <user>"
+          }
+        ]
+      ],
+      "guild": [
+        [
+          "ban",
+          {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          }
+        ]
+      ]
+    },
+    "sample_copy_config_response": {
+      "copied": [
+        "settings",
+        "rules"
+      ],
+      "nickname_applied": true,
+      "nickname_error": null,
+      "nickname_queued": false,
+      "ok": true,
+      "skipped_badwords": 1,
+      "skipped_logchannels": false
+    },
+    "sample_create_command_response": {
+      "name": "welcome",
+      "ok": true
+    },
+    "sample_delete_badword_response": {
+      "config_patch": {
+        "id": 41,
+        "kind": "badword",
+        "operation": "delete"
+      },
+      "ok": true
+    },
+    "sample_guild_analytics_response": {
+      "heatmap": [
+        [
+          1,
+          14,
+          5
+        ]
+      ],
+      "members": {
+        "banned": 3,
+        "coverage": "uncertain",
+        "current": 120,
+        "gap_at": 1739999400000,
+        "known": 125,
+        "next_attempt_at": 1740000600000,
+        "reconciliation_reason": "bot restarted",
+        "status_reason": "awaiting scheduled reconciliation"
+      },
+      "mod_action_kinds": [
+        {
+          "count": 2,
+          "key": "ban"
+        }
+      ],
+      "moderators": [
+        {
+          "count": 3,
+          "moderator_id": "9007199254740993",
+          "name": "Moderator"
+        },
+        {
+          "count": 1,
+          "moderator_id": "234567890123456789"
+        }
+      ],
+      "previous": {
+        "automod": 3,
+        "bans": 1,
+        "joins": 8,
+        "leaves": 2,
+        "mod_actions": 2,
+        "timeouts": 0,
+        "warns": 2
+      },
+      "series": [
+        {
+          "automod": 5,
+          "bans": 2,
+          "day": "2026-02-20",
+          "joins": 12,
+          "leaves": 3,
+          "mod_actions": 3,
+          "timeouts": 1,
+          "warns": 4
+        }
+      ],
+      "top_rules": [
+        {
+          "count": 5,
+          "key": "mention_spam"
+        }
+      ],
+      "window_days": 30
+    },
+    "sample_guild_config": {
+      "badwords": [
+        {
+          "guild_id": "9007199254740993",
+          "id": 41,
+          "note": "Phishing keyword",
+          "pattern": "(?i)\\bscam\\b",
+          "valid": true,
+          "word": "scam"
+        },
+        {
+          "error": "invalid regex",
+          "guild_id": "9007199254740993",
+          "id": 42,
+          "note": null,
+          "pattern": "[unclosed",
+          "valid": false,
+          "word": null
+        }
+      ],
+      "commands": [
+        {
+          "builtin": true,
+          "default": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "effective": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "global": null,
+          "guild_override": {
+            "aliases": [
+              "b"
+            ],
+            "behavior": {
+              "kind": "ban",
+              "params": {
+                "default_reason": "Rule violation",
+                "delete_days": 1
+              }
+            },
+            "builtin_override": true,
+            "category": "moderation",
+            "channels": [
+              "345678901234567890"
+            ],
+            "cooldown_secs": 5,
+            "description": "Ban a user",
+            "enabled": true,
+            "grant_roles": [
+              "9007199254740993"
+            ],
+            "log_event": "member_ban",
+            "name": "ban",
+            "permission": "mod",
+            "response": "Banned {target}",
+            "roles": [
+              "123456789012345678"
+            ],
+            "usage": "!ban <user> [reason]"
+          },
+          "min_permission": "mod",
+          "name": "ban",
+          "scope": "guild",
+          "system_admin_only": false
+        }
+      ],
+      "config_revision": "rev_cfg_01",
+      "enrollment_id": "enr_01",
+      "event_types": [
+        "member_join",
+        "member_leave",
+        "member_ban",
+        "member_unban",
+        "member_kick",
+        "message_edit",
+        "message_delete",
+        "message_bulk_delete",
+        "automod",
+        "mod_action",
+        "timeout_add",
+        "timeout_remove",
+        "plan_executed",
+        "system"
+      ],
+      "global_settings": {
+        "bot_name": "",
+        "prefix": "!"
+      },
+      "global_settings_override": null,
+      "known_bad_images": [
+        {
+          "actor": "9007199254740993",
+          "added_at": "2026-02-20T00:00:00Z",
+          "added_via": "dashboard",
+          "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "note": "Known spam banner"
+        }
+      ],
+      "known_spam": [
+        {
+          "guild_id": "9007199254740993",
+          "id": "9007199254740995",
+          "kind": "domain",
+          "note": "Phishing domain",
+          "value": "spam.example"
+        }
+      ],
+      "log_channels": [
+        {
+          "effective": "345678901234567890",
+          "event": "member_ban",
+          "global": null,
+          "guild_override": "345678901234567890",
+          "ignore": {
+            "channels": [
+              "345678901234567890"
+            ],
+            "users": [
+              "123456789012345678"
+            ]
+          }
+        }
+      ],
+      "nickname_reconcile": {
+        "attempt_count": 1,
+        "last_error": null,
+        "last_error_at": null,
+        "last_error_code": null,
+        "next_attempt_at": 1740000070,
+        "state": "pending"
+      },
+      "rule_ids": [
+        "mention_spam",
+        "attachment_flood",
+        "repeat_text",
+        "new_member_url",
+        "badword",
+        "invite",
+        "velocity",
+        "account_age",
+        "onboarding_bot_trap",
+        "known_spam"
+      ],
+      "rules": [
+        {
+          "description": "Limits mass mentions",
+          "effective": {
+            "actions": [
+              {
+                "action": "warn",
+                "at": 1,
+                "delete_days": 0,
+                "duration_minutes": 0,
+                "purge_last_hour": false,
+                "reason": "Too many mentions"
+              },
+              {
+                "action": "timeout",
+                "at": 3,
+                "delete_days": 0,
+                "duration_minutes": 10,
+                "purge_last_hour": false,
+                "reason": "Repeated mention spam"
+              }
+            ],
+            "description": "Limits mass mentions",
+            "dry_run": false,
+            "enabled": true,
+            "include_channels": [
+              "345678901234567890"
+            ],
+            "log_automod": true,
+            "name": "Mention spam",
+            "open_case": true,
+            "params": {
+              "max_mentions_in_window": 5,
+              "window_secs": 10
+            },
+            "skip_moderators": true,
+            "whitelist_channels": [
+              "123456789012345678"
+            ],
+            "whitelist_roles": [
+              "9007199254740993"
+            ],
+            "whitelist_users": [
+              "234567890123456789"
+            ]
+          },
+          "global": {
+            "actions": [
+              {
+                "action": "warn",
+                "at": 1,
+                "delete_days": 0,
+                "duration_minutes": 0,
+                "purge_last_hour": false,
+                "reason": "Too many mentions"
+              },
+              {
+                "action": "timeout",
+                "at": 3,
+                "delete_days": 0,
+                "duration_minutes": 10,
+                "purge_last_hour": false,
+                "reason": "Repeated mention spam"
+              }
+            ],
+            "description": "Limits mass mentions",
+            "dry_run": false,
+            "enabled": true,
+            "include_channels": [
+              "345678901234567890"
+            ],
+            "log_automod": true,
+            "name": "Mention spam",
+            "open_case": true,
+            "params": {
+              "max_mentions_in_window": 5,
+              "window_secs": 10
+            },
+            "skip_moderators": true,
+            "whitelist_channels": [
+              "123456789012345678"
+            ],
+            "whitelist_roles": [
+              "9007199254740993"
+            ],
+            "whitelist_users": [
+              "234567890123456789"
+            ]
+          },
+          "guild_override": {
+            "actions": [
+              {
+                "action": "warn",
+                "at": 1,
+                "delete_days": 0,
+                "duration_minutes": 0,
+                "purge_last_hour": false,
+                "reason": "Too many mentions"
+              },
+              {
+                "action": "timeout",
+                "at": 3,
+                "delete_days": 0,
+                "duration_minutes": 10,
+                "purge_last_hour": false,
+                "reason": "Repeated mention spam"
+              }
+            ],
+            "description": "Limits mass mentions",
+            "dry_run": false,
+            "enabled": true,
+            "include_channels": [
+              "345678901234567890"
+            ],
+            "log_automod": true,
+            "name": "Mention spam",
+            "open_case": true,
+            "params": {
+              "max_mentions_in_window": 5,
+              "window_secs": 10
+            },
+            "skip_moderators": true,
+            "whitelist_channels": [
+              "123456789012345678"
+            ],
+            "whitelist_roles": [
+              "9007199254740993"
+            ],
+            "whitelist_users": [
+              "234567890123456789"
+            ]
+          },
+          "name": "Mention spam",
+          "rule_id": "mention_spam"
+        }
+      ],
+      "settings": {
+        "bot_name": "",
+        "prefix": "!"
+      },
+      "settings_override": {
+        "prefix": "?"
+      },
+      "templates": [
+        {
+          "cleanup_variables": [
+            "cleanup_action",
+            "cleanup_total",
+            "cleanup_channels",
+            "cleanup_first",
+            "cleanup_last",
+            "cleanup_sample",
+            "cleanup_evidence",
+            "cleanup_failures",
+            "cleanup_source_channels"
+          ],
+          "effective": "Custom AutoMod alert for {user}",
+          "embed_style": {
+            "action_colors": {},
+            "color": 16737894,
+            "removal_color": null,
+            "title": "Automod message deleted"
+          },
+          "event": "automod_delete",
+          "global": "AutoMod deleted {user} in {channel}",
+          "guild_override": "Custom AutoMod alert for {user}",
+          "preview_emoji": {
+            "actions": {},
+            "labels": {},
+            "title": "🛡️"
+          },
+          "shipped": "AutoMod deleted {user} in {channel}"
+        }
+      ]
+    },
+    "sample_guild_stats_responses": [
+      {
+        "bans": 3,
+        "cases": 15,
+        "events": 120,
+        "warns": 14
+      },
+      {
+        "bans": 3,
+        "events": 120,
+        "warns": 14
+      }
+    ],
+    "sample_log_channel_detail_response": {
+      "effective": "345678901234567890",
+      "global": null,
+      "guild_override": "345678901234567890"
+    },
+    "sample_log_channel_list_response": {
+      "global": [],
+      "guild": [
+        {
+          "channel_id": "345678901234567890",
+          "event": "member_ban"
+        }
+      ]
+    },
+    "sample_log_filter_response": {
+      "ignore": {
+        "channels": [
+          "345678901234567890"
+        ],
+        "users": [
+          "123456789012345678"
+        ]
+      }
+    },
+    "sample_ok_response": {
+      "ok": true
     },
     "sample_plan_command": {
       "aliases": [],
@@ -2000,10 +2887,273 @@
         "234567890123456789"
       ]
     },
+    "sample_rule_detail_response": {
+      "effective": {
+        "actions": [
+          {
+            "action": "warn",
+            "at": 1,
+            "delete_days": 0,
+            "duration_minutes": 0,
+            "purge_last_hour": false,
+            "reason": "Too many mentions"
+          },
+          {
+            "action": "timeout",
+            "at": 3,
+            "delete_days": 0,
+            "duration_minutes": 10,
+            "purge_last_hour": false,
+            "reason": "Repeated mention spam"
+          }
+        ],
+        "description": "Limits mass mentions",
+        "dry_run": false,
+        "enabled": true,
+        "include_channels": [
+          "345678901234567890"
+        ],
+        "log_automod": true,
+        "name": "Mention spam",
+        "open_case": true,
+        "params": {
+          "max_mentions_in_window": 5,
+          "window_secs": 10
+        },
+        "skip_moderators": true,
+        "whitelist_channels": [
+          "123456789012345678"
+        ],
+        "whitelist_roles": [
+          "9007199254740993"
+        ],
+        "whitelist_users": [
+          "234567890123456789"
+        ]
+      },
+      "global": {
+        "actions": [
+          {
+            "action": "warn",
+            "at": 1,
+            "delete_days": 0,
+            "duration_minutes": 0,
+            "purge_last_hour": false,
+            "reason": "Too many mentions"
+          },
+          {
+            "action": "timeout",
+            "at": 3,
+            "delete_days": 0,
+            "duration_minutes": 10,
+            "purge_last_hour": false,
+            "reason": "Repeated mention spam"
+          }
+        ],
+        "description": "Limits mass mentions",
+        "dry_run": false,
+        "enabled": true,
+        "include_channels": [
+          "345678901234567890"
+        ],
+        "log_automod": true,
+        "name": "Mention spam",
+        "open_case": true,
+        "params": {
+          "max_mentions_in_window": 5,
+          "window_secs": 10
+        },
+        "skip_moderators": true,
+        "whitelist_channels": [
+          "123456789012345678"
+        ],
+        "whitelist_roles": [
+          "9007199254740993"
+        ],
+        "whitelist_users": [
+          "234567890123456789"
+        ]
+      },
+      "guild_override": {
+        "actions": [
+          {
+            "action": "warn",
+            "at": 1,
+            "delete_days": 0,
+            "duration_minutes": 0,
+            "purge_last_hour": false,
+            "reason": "Too many mentions"
+          },
+          {
+            "action": "timeout",
+            "at": 3,
+            "delete_days": 0,
+            "duration_minutes": 10,
+            "purge_last_hour": false,
+            "reason": "Repeated mention spam"
+          }
+        ],
+        "description": "Limits mass mentions",
+        "dry_run": false,
+        "enabled": true,
+        "include_channels": [
+          "345678901234567890"
+        ],
+        "log_automod": true,
+        "name": "Mention spam",
+        "open_case": true,
+        "params": {
+          "max_mentions_in_window": 5,
+          "window_secs": 10
+        },
+        "skip_moderators": true,
+        "whitelist_channels": [
+          "123456789012345678"
+        ],
+        "whitelist_roles": [
+          "9007199254740993"
+        ],
+        "whitelist_users": [
+          "234567890123456789"
+        ]
+      }
+    },
+    "sample_rule_mutation_responses": [
+      {
+        "config_patch": {
+          "cleared_guild_override": true,
+          "id": "mention_spam",
+          "kind": "rule",
+          "scope": "guild",
+          "value": {
+            "actions": [
+              {
+                "action": "warn",
+                "at": 1,
+                "delete_days": 0,
+                "duration_minutes": 0,
+                "purge_last_hour": false,
+                "reason": "Too many mentions"
+              },
+              {
+                "action": "timeout",
+                "at": 3,
+                "delete_days": 0,
+                "duration_minutes": 10,
+                "purge_last_hour": false,
+                "reason": "Repeated mention spam"
+              }
+            ],
+            "description": "Limits mass mentions",
+            "dry_run": false,
+            "enabled": true,
+            "include_channels": [
+              "345678901234567890"
+            ],
+            "log_automod": true,
+            "name": "Mention spam",
+            "open_case": true,
+            "params": {
+              "max_mentions_in_window": 5,
+              "window_secs": 10
+            },
+            "skip_moderators": true,
+            "whitelist_channels": [
+              "123456789012345678"
+            ],
+            "whitelist_roles": [
+              "9007199254740993"
+            ],
+            "whitelist_users": [
+              "234567890123456789"
+            ]
+          }
+        },
+        "ok": true
+      },
+      {
+        "ok": true
+      }
+    ],
     "sample_settings_override": {
       "bot_name": "Sentinel",
       "prefix": "?",
       "retention_days": 14
+    },
+    "sample_template_detail_response": {
+      "effective": "Custom AutoMod alert for {user}",
+      "global": "Banned {user}",
+      "guild_override": "Custom AutoMod alert for {user}"
+    },
+    "sample_template_list_response": {
+      "global": [
+        [
+          "member_ban",
+          "Banned {user}"
+        ]
+      ],
+      "guild": [
+        [
+          "automod_delete",
+          "Custom AutoMod alert for {user}"
+        ]
+      ]
+    },
+    "sample_template_mutation_response": {
+      "config_patch": {
+        "event": "automod_delete",
+        "kind": "template",
+        "scope": "guild",
+        "value": "Updated AutoMod alert for {user}"
+      },
+      "ok": true
+    },
+    "sample_test_badwords_response": {
+      "invalid_patterns": 1,
+      "matched": true,
+      "matches": [
+        {
+          "label": "scam",
+          "source": "guild"
+        }
+      ]
+    },
+    "sample_test_regex_response": {
+      "normalized_match": true,
+      "normalized_sample": "scam",
+      "raw_match": false
+    },
+    "sample_update_settings_response": {
+      "config_patch": {
+        "bot_name": "Sentinel",
+        "bot_name_present": true,
+        "kind": "settings",
+        "nickname_reconcile": {
+          "attempt_count": 1,
+          "last_error": null,
+          "last_error_at": null,
+          "last_error_code": null,
+          "next_attempt_at": 1740000070,
+          "state": "pending"
+        },
+        "prefix": "?",
+        "prefix_present": true,
+        "scope": "guild",
+        "settings": {
+          "bot_name": "Sentinel",
+          "prefix": "?"
+        },
+        "sync_nickname": true
+      },
+      "nickname_applied": true,
+      "nickname_error": null,
+      "nickname_queued": false,
+      "ok": true,
+      "settings": {
+        "bot_name": "Sentinel",
+        "prefix": "?"
+      },
+      "unchanged": false
     }
   },
   "database_usage": {

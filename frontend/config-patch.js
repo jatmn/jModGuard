@@ -10,10 +10,12 @@ import { isCustomRuleId } from "./rule-model.js";
 /**
  * @typedef {{
  *   id: number,
- *   guild_id?: number,
+ *   guild_id?: string,
  *   pattern?: string,
  *   note?: string | null,
- *   status?: string,
+ *   word?: string | null,
+ *   valid?: boolean,
+ *   error?: string,
  * }} BadwordRow
  */
 
@@ -120,7 +122,7 @@ import { isCustomRuleId } from "./rule-model.js";
  *   kind: "badword",
  *   operation: "add" | "add_many" | "delete",
  *   value?: BadwordRow,
- *   ids?: number[],
+ *   ids?: readonly number[],
  *   id?: number,
  * }} BadwordConfigPatch
  */

@@ -1,7 +1,18 @@
 use super::access_roles::{
     AccessRoleWire, AccessRolesBody, AccessRolesRead, AccessRolesResponse, AccessRolesSaveResponse,
 };
-use super::api::{BanBody, BanReasonBody, BansQuery, EventsQuery};
+use super::api::{
+    AddBadwordResponse, BadwordAddConfigPatch, BadwordAddManyConfigPatch, BadwordDeleteConfigPatch,
+    BadwordMatchItem, BanBody, BanReasonBody, BansQuery, BansResponse, CommandConfigRow,
+    CommandDetailResponse, CommandListResponse, CopyConfigResponse, CreateCommandResponse,
+    DeleteBadwordResponse, EventsQuery, EventsResponse, GuildAnalyticsModerator,
+    GuildAnalyticsResponse, GuildConfigResponse, GuildStatsResponse, LogChannelConfigRow,
+    LogChannelDetailResponse, LogChannelEntry, LogChannelListResponse, LogFilterResponse,
+    NicknameReconcilePatch, OkResponse, RuleConfigPatch, RuleConfigRow, RuleDetailResponse,
+    RuleMutationResponse, SettingsConfigPatch, SettingsOverrideWire, SettingsWire,
+    TemplateConfigPatch, TemplateDetailResponse, TemplateListResponse, TemplateMutationResponse,
+    TestBadwordsResponse, TestRegexResponse, UpdateSettingsResponse, template_wire,
+};
 use super::backups::{
     ApplyRestoreRequest, BackupArtifactRecord, BackupConfiguredStore, BackupDeploymentInfo,
     BackupJobResponse, BackupJobSnapshot, BackupRestoreCancelResponse,
@@ -67,16 +78,17 @@ use crate::db::guild_data::{
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
-    BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BanListModerator,
-    BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
-    BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
-    CoreErasurePreview, EventListSort, EventRow, GuildActivityTotals, GuildEnrollment,
-    LauncherCompatibility, ManagedServerAdmin, ManagedServerStatus, OwnerServerRow,
-    PlatformAnalytics, PreviousTotals, ServerAdminError, ServerAdminGrant, ServerAdminRequest,
-    ServerEnrollmentRemoval, ServerEnrollmentRequest, ServerEnrollmentReviewQueue,
-    ServerEnrollmentStatus, ServiceUpgrade, SystemAdminGrant, SystemLogDestinationRow,
-    UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL,
-    UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
+    BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BadwordView,
+    BanListModerator, BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected,
+    BootMismatchRecord, BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease,
+    ComponentUpdate, CoreErasurePreview, EventListSort, EventRow, GuildActivityTotals,
+    GuildEnrollment, KnownBadImage, LauncherCompatibility, LogFilter, ManagedServerAdmin,
+    ManagedServerStatus, NicknameReconcileState, NicknameReconcileStatus, OwnerServerRow,
+    PlatformAnalytics, PreviousTotals, RankedCount, ServerAdminError, ServerAdminGrant,
+    ServerAdminRequest, ServerEnrollmentRemoval, ServerEnrollmentRequest,
+    ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade, Stats, SystemAdminGrant,
+    SystemLogDestinationRow, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
+    UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
@@ -762,6 +774,62 @@ fn all_owner_create_responses(active_request: &DeletionRequest) -> Vec<OwnerCrea
                 guilds: vec![err_plain.clone()],
             }),
             OwnerCreateResponse::Unreadable { .. } => None,
+        },
+    )
+}
+
+fn all_nickname_reconcile_states() -> Vec<NicknameReconcileState> {
+    collect_chain(NicknameReconcileState::Pending, |state| match state {
+        NicknameReconcileState::Pending => Some(NicknameReconcileState::Dormant),
+        NicknameReconcileState::Dormant => Some(NicknameReconcileState::Terminal),
+        NicknameReconcileState::Terminal => Some(NicknameReconcileState::Unrecognized(
+            "future_state".to_owned(),
+        )),
+        NicknameReconcileState::Unrecognized(_) => None,
+    })
+}
+
+fn all_add_badword_responses(sample_badword: &BadwordView) -> Vec<AddBadwordResponse> {
+    let single_badword = sample_badword.clone();
+    collect_chain(
+        AddBadwordResponse::Single {
+            ok: true,
+            id: single_badword.id,
+            config_patch: BadwordAddConfigPatch {
+                kind: "badword",
+                operation: "add",
+                value: single_badword,
+            },
+        },
+        |resp| match resp {
+            AddBadwordResponse::Single { .. } => Some(AddBadwordResponse::Many {
+                ok: true,
+                config_patch: BadwordAddManyConfigPatch {
+                    kind: "badword",
+                    operation: "add_many",
+                    ids: vec![42, 43],
+                },
+            }),
+            AddBadwordResponse::Many { .. } => None,
+        },
+    )
+}
+
+fn all_events_responses(
+    sample_event: &EventRow,
+    names: &BTreeMap<String, DirectoryNameEntry>,
+) -> Vec<EventsResponse> {
+    let event = sample_event.clone();
+    let names = names.clone();
+    collect_chain(
+        EventsResponse::Legacy(vec![event.clone()]),
+        move |resp| match resp {
+            EventsResponse::Legacy(_) => Some(EventsResponse::Paged {
+                events: vec![event.clone()],
+                names: names.clone(),
+                next_cursor: Some("cursor_events_02".to_owned()),
+            }),
+            EventsResponse::Paged { .. } => None,
         },
     )
 }
@@ -1958,6 +2026,298 @@ async fn build_live_contract_fixtures() -> Value {
     };
     let sample_deletion_retention = deletions::retention();
 
+    let sample_valid_badword = BadwordView {
+        id: 41,
+        guild_id: 9_007_199_254_740_993,
+        pattern: "(?i)\\bscam\\b".to_owned(),
+        note: Some("Phishing keyword".to_owned()),
+        word: Some("scam".to_owned()),
+        valid: true,
+        error: None,
+    };
+    let sample_invalid_badword = BadwordView {
+        id: 42,
+        guild_id: 9_007_199_254_740_993,
+        pattern: "[unclosed".to_owned(),
+        note: None,
+        word: None,
+        valid: false,
+        error: Some("invalid regex".to_owned()),
+    };
+    let sample_known_bad_image = KnownBadImage {
+        hash: "a".repeat(64),
+        added_at: "2026-02-20T00:00:00Z".to_owned(),
+        added_via: "dashboard".to_owned(),
+        actor: "9007199254740993".to_owned(),
+        note: Some("Known spam banner".to_owned()),
+    };
+    let sample_known_spam_entry = jmodguard::known_spam::Entry {
+        id: 9_007_199_254_740_995,
+        guild_id: 9_007_199_254_740_993,
+        kind: "domain".to_owned(),
+        value: "spam.example".to_owned(),
+        note: Some("Phishing domain".to_owned()),
+    };
+    let sample_rule_row = RuleConfigRow {
+        rule_id: "mention_spam".to_owned(),
+        name: sample_rule.name.clone(),
+        description: sample_rule.description.clone(),
+        effective: sample_rule.clone(),
+        guild_override: Some(sample_rule.clone()),
+        global: Some(sample_rule.clone()),
+    };
+    let sample_command_row = CommandConfigRow {
+        name: sample_builtin_command.name.clone(),
+        scope: "guild",
+        effective: sample_builtin_command.clone(),
+        guild_override: Some(sample_builtin_command.clone()),
+        global: None,
+        default: Some(sample_builtin_command.clone()),
+        builtin: true,
+        system_admin_only: false,
+        min_permission: Some("mod".to_owned()),
+    };
+    let sample_template_row = template_wire(
+        "automod_delete",
+        "AutoMod deleted {user} in {channel}",
+        Some("Custom AutoMod alert for {user}".to_owned()),
+        None,
+    );
+    let sample_log_filter = LogFilter {
+        users: vec!["123456789012345678".to_owned()],
+        channels: vec!["345678901234567890".to_owned()],
+    };
+    let sample_log_channel_row = LogChannelConfigRow {
+        event: "member_ban",
+        effective: "345678901234567890".to_owned(),
+        guild_override: Some("345678901234567890".to_owned()),
+        global: None,
+        ignore: sample_log_filter.clone(),
+    };
+    let sample_settings_wire = SettingsWire::from(&GuildSettings::default());
+    let sample_guild_config = GuildConfigResponse {
+        enrollment_id: Some("enr_01".to_owned()),
+        config_revision: "rev_cfg_01".to_owned(),
+        settings: sample_settings_wire.clone(),
+        settings_override: Some(SettingsOverrideWire {
+            prefix: Some("?".to_owned()),
+            bot_name: None,
+        }),
+        global_settings: sample_settings_wire.clone(),
+        global_settings_override: None,
+        nickname_reconcile: Some(NicknameReconcileStatus {
+            state: NicknameReconcileState::Pending,
+            attempt_count: 1,
+            next_attempt_at: sample_now_secs + 60,
+            last_error_code: None,
+            last_error: None,
+            last_error_at: None,
+        }),
+        rules: vec![sample_rule_row],
+        badwords: vec![sample_valid_badword.clone(), sample_invalid_badword],
+        known_bad_images: vec![sample_known_bad_image],
+        known_spam: vec![sample_known_spam_entry],
+        commands: vec![sample_command_row.clone()],
+        templates: vec![sample_template_row],
+        log_channels: vec![sample_log_channel_row],
+        event_types: &EVENT_TYPES,
+        rule_ids: &RULE_IDS,
+    };
+    let sample_update_settings_response = UpdateSettingsResponse {
+        ok: true,
+        unchanged: false,
+        settings: SettingsWire {
+            prefix: "?".to_owned(),
+            bot_name: "Sentinel".to_owned(),
+        },
+        nickname_applied: Some(true),
+        nickname_queued: false,
+        nickname_error: None,
+        config_patch: SettingsConfigPatch {
+            kind: "settings",
+            scope: "guild",
+            settings: SettingsWire {
+                prefix: "?".to_owned(),
+                bot_name: "Sentinel".to_owned(),
+            },
+            prefix_present: true,
+            prefix: Some(Some("?".to_owned())),
+            bot_name_present: true,
+            bot_name: Some(Some("Sentinel".to_owned())),
+            sync_nickname: true,
+            nickname_reconcile: Some(NicknameReconcilePatch {
+                state: "pending",
+                attempt_count: 1,
+                next_attempt_at: sample_now_secs + 60,
+                last_error_code: None,
+                last_error: None,
+                last_error_at: None,
+            }),
+        },
+    };
+    let sample_guild_stats = Stats {
+        events: 120,
+        warns: 14,
+        bans: 3,
+    };
+    let config_fixtures = json!({
+        "rule_ids": RULE_IDS,
+        "automod_window_max_secs": AUTOMOD_WINDOW_MAX_SECS,
+        "automod_velocity_max_messages": AUTOMOD_VELOCITY_MAX_MESSAGES,
+        "event_types": EVENT_TYPES,
+        "activity_log_events": ACTIVITY_LOG_EVENTS,
+        "nickname_reconcile_states": all_nickname_reconcile_states(),
+        "default_settings": GuildSettings::default(),
+        "sample_settings_override": sample_settings_override,
+        "sample_rule": sample_rule,
+        "sample_behaviors": sample_behaviors,
+        "sample_plan_steps": sample_plan_steps,
+        "sample_builtin_command": sample_builtin_command,
+        "sample_plan_command": sample_plan_command,
+        "sample_ok_response": OkResponse { ok: true },
+        "sample_guild_config": sample_guild_config,
+        "sample_update_settings_response": sample_update_settings_response,
+        "sample_rule_detail_response": RuleDetailResponse {
+            effective: sample_rule.clone(),
+            guild_override: Some(sample_rule.clone()),
+            global: Some(sample_rule.clone()),
+        },
+        "sample_rule_mutation_responses": vec![
+            RuleMutationResponse {
+                ok: true,
+                config_patch: Some(RuleConfigPatch {
+                    kind: "rule",
+                    id: "mention_spam".to_owned(),
+                    scope: "guild",
+                    value: Some(sample_rule.clone()),
+                    cleared_guild_override: Some(true),
+                }),
+            },
+            RuleMutationResponse {
+                ok: true,
+                config_patch: None,
+            },
+        ],
+        "sample_add_badword_responses": all_add_badword_responses(&sample_valid_badword),
+        "sample_delete_badword_response": DeleteBadwordResponse {
+            ok: true,
+            config_patch: BadwordDeleteConfigPatch {
+                kind: "badword",
+                operation: "delete",
+                id: sample_valid_badword.id,
+            },
+        },
+        "sample_command_list_response": CommandListResponse {
+            guild: vec![("ban".to_owned(), sample_builtin_command.clone())],
+            global: vec![("welcome".to_owned(), sample_plan_command.clone())],
+            commands: vec![sample_command_row],
+        },
+        "sample_command_detail_response": CommandDetailResponse {
+            effective: Some(sample_builtin_command.clone()),
+            guild_override: Some(sample_builtin_command.clone()),
+            global: None,
+        },
+        "sample_create_command_response": CreateCommandResponse {
+            ok: true,
+            name: "welcome".to_owned(),
+        },
+        "sample_template_list_response": TemplateListResponse {
+            guild: vec![(
+                "automod_delete".to_owned(),
+                "Custom AutoMod alert for {user}".to_owned(),
+            )],
+            global: vec![("member_ban".to_owned(), "Banned {user}".to_owned())],
+        },
+        "sample_template_detail_response": TemplateDetailResponse {
+            effective: Some("Custom AutoMod alert for {user}".to_owned()),
+            guild_override: Some("Custom AutoMod alert for {user}".to_owned()),
+            global: Some("Banned {user}".to_owned()),
+        },
+        "sample_template_mutation_response": TemplateMutationResponse {
+            ok: true,
+            config_patch: TemplateConfigPatch {
+                kind: "template",
+                event: "automod_delete".to_owned(),
+                scope: "guild",
+                value: Some("Updated AutoMod alert for {user}".to_owned()),
+            },
+        },
+        "sample_log_filter_response": LogFilterResponse {
+            ignore: sample_log_filter,
+        },
+        "sample_log_channel_list_response": LogChannelListResponse {
+            guild: vec![LogChannelEntry {
+                event: "member_ban".to_owned(),
+                channel_id: "345678901234567890".to_owned(),
+            }],
+            global: Vec::new(),
+        },
+        "sample_log_channel_detail_response": LogChannelDetailResponse {
+            effective: Some("345678901234567890".to_owned()),
+            guild_override: Some("345678901234567890".to_owned()),
+            global: None,
+        },
+        "sample_copy_config_response": CopyConfigResponse {
+            ok: true,
+            copied: vec!["settings".to_owned(), "rules".to_owned()],
+            skipped_badwords: 1,
+            skipped_logchannels: false,
+            nickname_applied: Some(true),
+            nickname_queued: false,
+            nickname_error: None,
+        },
+        "sample_test_badwords_response": TestBadwordsResponse {
+            matched: true,
+            matches: vec![BadwordMatchItem {
+                label: "scam".to_owned(),
+                source: "guild",
+            }],
+            invalid_patterns: 1,
+        },
+        "sample_test_regex_response": TestRegexResponse {
+            raw_match: false,
+            normalized_match: true,
+            normalized_sample: "scam".to_owned(),
+        },
+        "sample_guild_stats_responses": vec![
+            GuildStatsResponse {
+                stats: sample_guild_stats.clone(),
+                cases: Some(15),
+            },
+            GuildStatsResponse {
+                stats: sample_guild_stats,
+                cases: None,
+            },
+        ],
+        "sample_guild_analytics_response": GuildAnalyticsResponse {
+            window_days: 30,
+            series: sample_platform_analytics.series.clone(),
+            previous: sample_platform_analytics.previous.clone(),
+            top_rules: vec![RankedCount {
+                key: "mention_spam".to_owned(),
+                count: 5,
+            }],
+            mod_action_kinds: vec![RankedCount {
+                key: "ban".to_owned(),
+                count: 2,
+            }],
+            moderators: vec![
+                GuildAnalyticsModerator {
+                    moderator_id: 9_007_199_254_740_993,
+                    count: 3,
+                    name: Some("Moderator".to_owned()),
+                },
+                GuildAnalyticsModerator {
+                    moderator_id: 234_567_890_123_456_789,
+                    count: 1,
+                    name: None,
+                },
+            ],
+            heatmap: vec![[1, 14, 5]],
+            members: Some(sample_directory_totals.clone()),
+        },
+    });
+
     let sample_members_responses = all_platform_members_responses(now_ms);
     let sample_complete_members = sample_members_responses
         .iter()
@@ -2089,7 +2449,7 @@ async fn build_live_contract_fixtures() -> Value {
             },
             "sample_history_response": CaseHistoryResponse {
                 history: sample_case_history_items,
-                names: sample_case_names,
+                names: sample_case_names.clone(),
             },
             "sample_note_response": CaseNoteResponse {
                 result: "created".to_owned(),
@@ -2136,7 +2496,7 @@ async fn build_live_contract_fixtures() -> Value {
         "platform_analytics": {
             "ranges": ANALYTICS_RANGES,
             "directory_coverages": all_directory_coverages(),
-            "sample_analytics": sample_platform_analytics,
+            "sample_analytics": sample_platform_analytics.clone(),
             "sample_members_responses": sample_members_responses,
             "sample_analytics_with_members": PlatformAnalyticsResponse {
                 core: sample_platform_analytics.clone(),
@@ -2147,20 +2507,7 @@ async fn build_live_contract_fixtures() -> Value {
                 members: None,
             },
         },
-        "config": {
-            "rule_ids": RULE_IDS,
-            "automod_window_max_secs": AUTOMOD_WINDOW_MAX_SECS,
-            "automod_velocity_max_messages": AUTOMOD_VELOCITY_MAX_MESSAGES,
-            "event_types": EVENT_TYPES,
-            "activity_log_events": ACTIVITY_LOG_EVENTS,
-            "default_settings": GuildSettings::default(),
-            "sample_settings_override": sample_settings_override,
-            "sample_rule": sample_rule,
-            "sample_behaviors": sample_behaviors,
-            "sample_plan_steps": sample_plan_steps,
-            "sample_builtin_command": sample_builtin_command,
-            "sample_plan_command": sample_plan_command,
-        },
+        "config": config_fixtures,
         "administration": {
             "now_secs": sample_now_secs,
             "update_components": UPDATE_COMPONENTS,
@@ -2233,10 +2580,18 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_ban": sample_ban_row,
             "sample_moderator": sample_ban_moderator,
             "sample_reason_edit": sample_ban_reason_edit,
+            "sample_bans_response": BansResponse {
+                bans: vec![sample_ban_row.clone()],
+                names: sample_case_names.clone(),
+                total: Some(1),
+                next_cursor: Some("cursor_bans_02".to_owned()),
+                moderators: vec![sample_ban_moderator.clone()],
+            },
         },
         "audit": {
             "extra_event_types": AUDIT_EXTRA_EVENT_TYPES,
             "sample_event": sample_audit_event,
+            "sample_events_responses": all_events_responses(&sample_audit_event, &sample_case_names),
         },
         "bunny_costs": {
             "services": all_bunny_services(),
@@ -3434,5 +3789,53 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
             .get("request_id")
             .is_none(),
         "None request_id on OwnerGuildOutcome::Err must stay omitted"
+    );
+
+    // Core guild api.rs wire invariants (skip_serializing_if + string snowflakes).
+    assert!(
+        actual["config"]["sample_guild_config"]["settings_override"]
+            .get("bot_name")
+            .is_none(),
+        "None bot_name on SettingsOverrideWire must stay omitted"
+    );
+    assert!(
+        actual["config"]["sample_guild_config"]["badwords"][0]
+            .get("error")
+            .is_none(),
+        "None error on valid BadwordView must stay omitted"
+    );
+    assert_eq!(
+        actual["config"]["sample_guild_config"]["badwords"][0]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert_eq!(
+        actual["config"]["sample_guild_config"]["known_spam"][0]["id"],
+        Value::String("9007199254740995".to_owned())
+    );
+    assert_eq!(
+        actual["config"]["sample_guild_config"]["known_spam"][0]["guild_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert!(
+        actual["config"]["sample_rule_mutation_responses"][1]
+            .get("config_patch")
+            .is_none(),
+        "None config_patch on RuleMutationResponse must stay omitted"
+    );
+    assert!(
+        actual["config"]["sample_guild_stats_responses"][1]
+            .get("cases")
+            .is_none(),
+        "None cases on GuildStatsResponse must stay omitted"
+    );
+    assert_eq!(
+        actual["config"]["sample_guild_analytics_response"]["moderators"][0]["moderator_id"],
+        Value::String("9007199254740993".to_owned())
+    );
+    assert!(
+        actual["config"]["sample_guild_analytics_response"]["moderators"][1]
+            .get("name")
+            .is_none(),
+        "None name on GuildAnalyticsModerator must stay omitted"
     );
 }
