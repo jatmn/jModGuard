@@ -405,7 +405,7 @@ function ListPageSize({ controls }) {
 /**
  * @param {{
  *   controls: ListControlsHandle,
- *   UserPicker: import("react").ComponentType<Record<string, unknown>>,
+ *   UserPicker?: import("react").ComponentType<Record<string, unknown>>,
  *   userPickerProps?: Record<string, unknown>,
  *   filterOptions?: Record<string, Record<string, ListFilterOption>>,
  * }} props
@@ -465,6 +465,7 @@ export function ListControls({ controls, UserPicker, userPickerProps, filterOpti
   return h("div", { className: "list-filters", "data-no-draft": true, role: "group", "aria-label": config.filterLabel },
     ...config.filters.map(({ key, label, options, kind, idLabel, render, placeholder, emptyLabel }) => {
       if (kind === "user") {
+        if (!UserPicker) throw new Error(`ListControls filter "${key}" requires UserPicker`);
         const currentValue = filters[key];
         const ids = currentValue ? [currentValue] : [];
         return h(UserPicker, {

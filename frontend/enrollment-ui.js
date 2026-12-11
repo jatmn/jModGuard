@@ -1171,9 +1171,10 @@ export function createEnrollmentTabs(deps) {
    *   refresh: () => void,
    *   limit: string,
    *   setLimitDraft: (value: string | null) => void,
+   *   "aria-rowindex"?: number,
    * }} props
    */
-  function ServerAdminRow({ admin, refresh, limit, setLimitDraft }) {
+  function ServerAdminRow({ admin, refresh, limit, setLimitDraft, "aria-rowindex": ariaRowIndex }) {
     const limitValue = parseEnrollmentLimit(limit);
     const validLimit = limitValue !== null;
     const path = `/api/server-admins/${admin.user_id}`;
@@ -1194,7 +1195,7 @@ export function createEnrollmentTabs(deps) {
       toast(message, "success");
       refresh();
     };
-    return h(Table.Tr, null,
+    return h(Table.Tr, { "aria-rowindex": ariaRowIndex },
       h(Table.Th, { scope: "row", className: "mono" }, admin.user_id),
       h(Table.Td, null, !Array.isArray(admin.guilds) ? "Server details unavailable"
         : admin.guilds.length ? h("ul", { className: "sf-inline-list" }, admin.guilds.map((guild) => {
