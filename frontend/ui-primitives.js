@@ -490,7 +490,7 @@ const TABLE_WINDOW_SIZE = 100;
 /**
  * @template T
  * @typedef {{
- *   rows: T[],
+ *   rows: readonly T[],
  *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
  *   canMove?: () => boolean | PromiseLike<boolean>,
  *   table: React.ComponentProps<typeof Table> & { headings: Array<string | React.ReactNode> },
@@ -499,13 +499,18 @@ const TABLE_WINDOW_SIZE = 100;
 
 /**
  * @template T
- * @param {React.ComponentProps<typeof Table> & {
+ * @typedef {React.ComponentProps<typeof Table> & {
  *   headings: Array<string | React.ReactNode>,
- *   rows: T[] | null | undefined,
+ *   rows: readonly T[] | null | undefined,
  *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
  *   fallback?: React.ReactNode,
  *   canMove?: () => boolean | PromiseLike<boolean>,
- * }} props
+ * }} PagedTableProps
+ */
+
+/**
+ * @template T
+ * @param {PagedTableProps<T>} props
  */
 export function PagedTable({ rows, renderRow, fallback, canMove, ...table }) {
   if (rows && rows.length >= 500) {
@@ -514,6 +519,19 @@ export function PagedTable({ rows, renderRow, fallback, canMove, ...table }) {
     return h(WindowComponent, { rows, renderRow, canMove, table });
   }
   return h(DataTable, table, rows?.map(renderRow) ?? fallback);
+}
+
+/**
+ * Typed wrapper around generic `PagedTable` so `React.createElement` preserves
+ * the row type parameter `T` across `rows` and `renderRow`.
+ *
+ * @template T
+ * @param {PagedTableProps<T>} props
+ */
+export function renderPagedTable(props) {
+  /** @type {React.ComponentType<PagedTableProps<T>>} */
+  const TableComponent = PagedTable;
+  return h(TableComponent, props);
 }
 
 /**
