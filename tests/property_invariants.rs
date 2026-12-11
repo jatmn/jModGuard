@@ -63,8 +63,9 @@ impl Rng {
 
 /// Deterministic counterexample shrinker for property-based tests.
 ///
-/// Candidates must be strictly smaller than `self` in a well-founded order so
-/// greedy shrinking always terminates, even without the safety step budget.
+/// Candidates must strictly decrease a well-founded complexity measure (for
+/// example, `(v.unsigned_abs(), u8::from(v < 0))` for signed integers, and
+/// byte-length / scalar value for strings) so greedy shrinking terminates.
 trait Shrink: Clone + Debug {
     fn shrink(&self) -> Vec<Self>;
 }
@@ -283,11 +284,16 @@ struct PropertyFailure<T> {
     minimal_input: T,
     minimal_error: String,
     shrink_steps: usize,
+    shrink_exhausted: bool,
 }
 
-const MAX_SHRINK_STEPS: usize = 512;
+const MAX_SHRINK_STEPS: usize = 4096;
 
-fn shrink_counterexample<T, F>(initial: T, initial_error: String, check: &F) -> (T, String, usize)
+fn shrink_counterexample<T, F>(
+    initial: T,
+    initial_error: String,
+    check: &F,
+) -> (T, String, usize, bool)
 where
     T: Shrink,
     F: Fn(&T) -> Result<(), String>,
@@ -295,10 +301,15 @@ where
     let mut best = initial;
     let mut best_error = initial_error;
     let mut steps = 0;
-    while steps < MAX_SHRINK_STEPS {
+    let mut exhausted = false;
+    loop {
         let mut improved = false;
         for candidate in best.shrink() {
             if let Err(err) = check(&candidate) {
+                if steps >= MAX_SHRINK_STEPS {
+                    exhausted = true;
+                    break;
+                }
                 best = candidate;
                 best_error = err;
                 steps += 1;
@@ -306,11 +317,11 @@ where
                 break;
             }
         }
-        if !improved {
+        if !improved || exhausted {
             break;
         }
     }
-    (best, best_error, steps)
+    (best, best_error, steps, exhausted)
 }
 
 fn run_property<T, G, F>(
@@ -328,7 +339,7 @@ where
     for case in 0..cases {
         let input = generate(&mut rng, case);
         if let Err(original_error) = check(&input) {
-            let (minimal_input, minimal_error, shrink_steps) =
+            let (minimal_input, minimal_error, shrink_steps, shrink_exhausted) =
                 shrink_counterexample(input.clone(), original_error.clone(), &check);
             return Err(PropertyFailure {
                 seed,
@@ -338,6 +349,7 @@ where
                 minimal_input,
                 minimal_error,
                 shrink_steps,
+                shrink_exhausted,
             });
         }
     }
@@ -355,21 +367,33 @@ fn check_property<T, G, F>(
     G: FnMut(&mut Rng, usize) -> T,
     F: Fn(&T) -> Result<(), String>,
 {
-    let seed = std::env::var("JMODGUARD_PROP_SEED")
-        .ok()
-        .and_then(|raw| {
-            raw.strip_prefix("0x")
-                .map_or_else(|| raw.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
-        })
-        .unwrap_or(default_seed);
-    let cases = std::env::var("JMODGUARD_PROP_CASES")
-        .ok()
-        .and_then(|raw| raw.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_cases);
+    let seed = match std::env::var("JMODGUARD_PROP_SEED") {
+        Ok(raw) => raw
+            .strip_prefix("0x")
+            .map_or_else(|| raw.parse(), |hex| u64::from_str_radix(hex, 16))
+            .unwrap_or_else(|err| panic!("invalid JMODGUARD_PROP_SEED={raw:?}: {err}")),
+        Err(std::env::VarError::NotPresent) => default_seed,
+        Err(err) => panic!("invalid JMODGUARD_PROP_SEED: {err}"),
+    };
+    let cases = match std::env::var("JMODGUARD_PROP_CASES") {
+        Ok(raw) => {
+            let parsed: usize = raw
+                .parse()
+                .unwrap_or_else(|err| panic!("invalid JMODGUARD_PROP_CASES={raw:?}: {err}"));
+            assert!(parsed > 0, "JMODGUARD_PROP_CASES must be > 0");
+            parsed
+        }
+        Err(std::env::VarError::NotPresent) => default_cases,
+        Err(err) => panic!("invalid JMODGUARD_PROP_CASES: {err}"),
+    };
     if let Err(failure) = run_property(seed, cases, generate, check) {
+        let label = if failure.shrink_exhausted {
+            "shrunk input (shrink budget exhausted; not locally minimal)"
+        } else {
+            "minimal input"
+        };
         panic!(
-            "property `{name}` failed (seed=0x{:x}, case={}, shrink_steps={})\n  minimal input: {:?}\n  minimal error: {}\n  original input: {:?}\n  original error: {}",
+            "property `{name}` failed (seed=0x{:x}, case={}, shrink_steps={})\n  {label}: {:?}\n  shrunk error: {}\n  original input: {:?}\n  original error: {}",
             failure.seed,
             failure.case,
             failure.shrink_steps,
@@ -460,9 +484,39 @@ fn prop_normalize_compact_equivalence_and_idempotence() {
                     || ZERO_WIDTH.contains(&c)),
                 "normalize_compact retained forbidden chars on {input:?} -> {compact:?}"
             );
+            // Non-vacuity: every ASCII letter in `input` must survive as lowercase in both outputs.
+            for ch in input.chars().filter(char::is_ascii_alphabetic) {
+                let lower = ch.to_ascii_lowercase();
+                prop_ensure!(
+                    lenient.contains(lower) && compact.contains(lower),
+                    "normalization dropped ASCII letter {lower:?} from {input:?} -> lenient={lenient:?}, compact={compact:?}"
+                );
+            }
             Ok(())
         },
     );
+}
+
+#[derive(Clone, Debug)]
+struct AsciiWord {
+    value: String,
+    min_len: usize,
+}
+
+impl Shrink for AsciiWord {
+    fn shrink(&self) -> Vec<Self> {
+        self.value
+            .shrink()
+            .into_iter()
+            .filter(|cand| {
+                cand.len() >= self.min_len && cand.bytes().all(|b| b.is_ascii_lowercase())
+            })
+            .map(|value| Self {
+                value,
+                min_len: self.min_len,
+            })
+            .collect()
+    }
 }
 
 #[test]
@@ -471,11 +525,12 @@ fn prop_literal_badword_roundtrip_and_obfuscated_matching() {
         "literal_badword_roundtrip_and_obfuscated_matching",
         0x2002,
         256,
-        |rng, _| gen_ascii_word(rng, 3, 12),
+        |rng, _| AsciiWord {
+            value: gen_ascii_word(rng, 3, 12),
+            min_len: 3,
+        },
         |word| {
-            if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
-                return Ok(());
-            }
+            let word = &word.value;
             let pat = literal_badword_pattern(word)
                 .map_err(|err| format!("expected valid ASCII word pattern for {word:?}: {err}"))?;
             prop_ensure_eq!(
@@ -505,12 +560,43 @@ fn prop_literal_badword_roundtrip_and_obfuscated_matching() {
 }
 
 #[derive(Clone, Debug)]
+enum KnownSpamSample {
+    Random(String),
+    UrlInContext { prefix: String, suffix: String },
+    ExactPhrase,
+}
+
+impl Shrink for KnownSpamSample {
+    fn shrink(&self) -> Vec<Self> {
+        match self {
+            Self::Random(s) => s.shrink().into_iter().map(Self::Random).collect(),
+            Self::UrlInContext { prefix, suffix } => {
+                let mut out = Vec::new();
+                for p in prefix.shrink() {
+                    out.push(Self::UrlInContext {
+                        prefix: p,
+                        suffix: suffix.clone(),
+                    });
+                }
+                for s in suffix.shrink() {
+                    out.push(Self::UrlInContext {
+                        prefix: prefix.clone(),
+                        suffix: s,
+                    });
+                }
+                out
+            }
+            Self::ExactPhrase => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct KnownSpamInput {
-    host_label: String,
-    path: String,
-    phrase: String,
-    sample: String,
-    must_match: bool,
+    host_label: AsciiWord,
+    path: AsciiWord,
+    phrase: AsciiWord,
+    sample: KnownSpamSample,
 }
 
 impl Shrink for KnownSpamInput {
@@ -519,18 +605,26 @@ impl Shrink for KnownSpamInput {
         for sample in self.sample.shrink() {
             out.push(Self {
                 sample,
-                must_match: false,
+                ..self.clone()
+            });
+        }
+        for host_label in self.host_label.shrink() {
+            out.push(Self {
+                host_label,
+                ..self.clone()
+            });
+        }
+        for path in self.path.shrink() {
+            out.push(Self {
+                path,
                 ..self.clone()
             });
         }
         for phrase in self.phrase.shrink() {
-            if phrase.len() >= 4 && phrase.bytes().all(|b| b.is_ascii_lowercase()) {
-                out.push(Self {
-                    phrase,
-                    must_match: false,
-                    ..self.clone()
-                });
-            }
+            out.push(Self {
+                phrase,
+                ..self.clone()
+            });
         }
         out
     }
@@ -543,51 +637,73 @@ fn prop_known_spam_lazy_equals_eager_and_never_upgrades_malformed_schemes() {
         0x3003,
         256,
         |rng, case| {
-            let host_label = gen_ascii_word(rng, 3, 8);
-            let host = format!("{host_label}.example");
-            let path = gen_ascii_word(rng, 2, 6);
-            let phrase = gen_ascii_word(rng, 4, 10);
-            let (sample, must_match) = match case % 4 {
-                0 => (gen_string(rng, 40), false),
-                1 => (format!("check https://{host}/{path}extra now"), true),
-                2 => (phrase.clone(), true),
-                _ => (
-                    format!("{} https://{host}/{path}x", gen_string(rng, 12)),
-                    true,
-                ),
+            let host_label = AsciiWord {
+                value: gen_ascii_word(rng, 3, 8),
+                min_len: 3,
+            };
+            let path = AsciiWord {
+                value: gen_ascii_word(rng, 2, 6),
+                min_len: 2,
+            };
+            let phrase = AsciiWord {
+                value: gen_ascii_word(rng, 4, 10),
+                min_len: 4,
+            };
+            let sample = match case % 4 {
+                0 => KnownSpamSample::Random(gen_string(rng, 40)),
+                1 => KnownSpamSample::UrlInContext {
+                    prefix: "check ".to_owned(),
+                    suffix: "extra now".to_owned(),
+                },
+                2 => KnownSpamSample::ExactPhrase,
+                _ => KnownSpamSample::UrlInContext {
+                    prefix: format!("{} ", gen_string(rng, 12)),
+                    suffix: "x".to_owned(),
+                },
             };
             KnownSpamInput {
                 host_label,
                 path,
                 phrase,
                 sample,
-                must_match,
             }
         },
         |input| {
-            let host = format!("{}.example", input.host_label);
+            let host = format!("{}.example", input.host_label.value);
             let rows = vec![
-                Entry::new("sample", &input.phrase, None)
+                Entry::new("sample", &input.phrase.value, None)
                     .map_err(|err| format!("valid sample entry failed: {err}"))?,
-                Entry::new("url", &format!("https://{host}/{}*", input.path), None)
-                    .map_err(|err| format!("valid url entry failed: {err}"))?,
+                Entry::new(
+                    "url",
+                    &format!("https://{host}/{}*", input.path.value),
+                    None,
+                )
+                .map_err(|err| format!("valid url entry failed: {err}"))?,
             ];
             let compiled = CompiledList::new(&rows);
 
-            let norm = normalize_lenient(&input.sample);
+            let (sample, must_match) = match &input.sample {
+                KnownSpamSample::Random(s) => (s.clone(), false),
+                KnownSpamSample::UrlInContext { prefix, suffix } => (
+                    format!("{prefix}https://{host}/{}{suffix}", input.path.value),
+                    true,
+                ),
+                KnownSpamSample::ExactPhrase => (input.phrase.value.clone(), true),
+            };
+            let norm = normalize_lenient(&sample);
             let compact = compact_normalized(&norm);
-            let eager = compiled.matches(&input.sample);
-            let forms = compiled.matches_forms(&input.sample, &norm, &compact);
-            let lazy = compiled.matches_lazy_forms(&input.sample, || &norm, || &compact);
-            if input.must_match {
-                prop_ensure!(eager, "expected positive match on {:?}", input.sample);
+            let eager = compiled.matches(&sample);
+            let forms = compiled.matches_forms(&sample, &norm, &compact);
+            let lazy = compiled.matches_lazy_forms(&sample, || &norm, || &compact);
+            if must_match {
+                prop_ensure!(eager, "expected positive match on {sample:?}");
             }
-            prop_ensure_eq!(eager, forms, "eager != forms on {:?}", input.sample);
-            prop_ensure_eq!(eager, lazy, "eager != lazy on {:?}", input.sample);
+            prop_ensure_eq!(eager, forms, "eager != forms on {sample:?}");
+            prop_ensure_eq!(eager, lazy, "eager != lazy on {sample:?}");
 
             // Zero-width chars inside the scheme prefix must never turn a malformed
             // scheme into an HTTP(S) URL match.
-            let malformed = format!("ht\u{200B}tps://{host}/{}x", input.path);
+            let malformed = format!("ht\u{200B}tps://{host}/{}x", input.path.value);
             prop_ensure!(
                 !compiled.matches(&malformed),
                 "malformed zero-width scheme matched {malformed:?}"
@@ -675,11 +791,8 @@ fn prop_ban_reason_preserves_tag_and_discord_length_limit() {
         256,
         |rng, _| {
             let reason = gen_string(rng, 700);
-            let tag_seed = if rng.bool() {
-                Some(rng.next_u64())
-            } else {
-                None
-            };
+            let raw_id = rng.next_u64();
+            let tag_seed = if rng.bool() { Some(raw_id) } else { None };
             (reason, tag_seed)
         },
         |(reason, tag_seed)| {
@@ -691,6 +804,16 @@ fn prop_ban_reason_preserves_tag_and_discord_length_limit() {
                 out.chars().count() <= 512,
                 "discord_reason exceeded 512 scalars (got {})",
                 out.chars().count()
+            );
+            let tag_prefix_len = if tag.is_some() { 27 } else { 0 };
+            let expected_body: String = without_tag(reason)
+                .chars()
+                .take(512 - tag_prefix_len)
+                .collect();
+            prop_ensure_eq!(
+                without_tag(&out),
+                expected_body.as_str(),
+                "without_tag(discord_reason) drifted from expected clipped reason"
             );
             if let Some(expected_tag) = &tag {
                 prop_ensure_eq!(
@@ -726,6 +849,30 @@ impl Shrink for CustomRuleScopeInput {
         for content in self.content.shrink() {
             out.push(Self {
                 content,
+                ..self.clone()
+            });
+        }
+        for author in self.author.shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                author,
+                ..self.clone()
+            });
+        }
+        for channel in self.channel.shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                channel,
+                ..self.clone()
+            });
+        }
+        for role0 in self.roles[0].shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                roles: [role0, self.roles[1]],
+                ..self.clone()
+            });
+        }
+        for role1 in self.roles[1].shrink().into_iter().filter(|&id| id >= 1) {
+            out.push(Self {
+                roles: [self.roles[0], role1],
                 ..self.clone()
             });
         }
@@ -2041,12 +2188,12 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
         ("s", 1),
     ];
 
-    let parse_canonical_duration = |formatted: &str| -> u64 {
+    let parse_canonical_duration = |formatted: &str| -> Result<u64, String> {
         if formatted == "0s" {
-            return 0;
+            return Ok(0);
         }
         let tokens: Vec<&str> = formatted.split(' ').collect();
-        assert!(!tokens.is_empty(), "empty duration string");
+        prop_ensure!(!tokens.is_empty(), "empty duration string");
         let mut total = 0_u128;
         let mut prev_unit_idx: Option<usize> = None;
         for (pos, token) in tokens.iter().enumerate() {
@@ -2055,19 +2202,20 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
                 .enumerate()
                 .find(|(_, (u, _))| {
                     token.ends_with(u)
+                        && !token[..token.len() - u.len()].is_empty()
                         && token[..token.len() - u.len()]
                             .bytes()
                             .all(|b| b.is_ascii_digit())
                 })
-                .unwrap_or_else(|| panic!("invalid duration token {token:?} in {formatted:?}"));
+                .ok_or_else(|| format!("invalid duration token {token:?} in {formatted:?}"))?;
             let count: u64 = token[..token.len() - unit.len()]
                 .parse()
-                .expect("numeric count");
+                .map_err(|err| format!("non-numeric duration count in {token:?}: {err}"))?;
             if pos == 0 || pos + 1 == tokens.len() {
-                assert!(count > 0, "leading or trailing zero unit in {formatted:?}");
+                prop_ensure!(count > 0, "leading or trailing zero unit in {formatted:?}");
             }
             if let Some(prev) = prev_unit_idx {
-                assert_eq!(
+                prop_ensure_eq!(
                     idx,
                     prev + 1,
                     "units must be contiguous descending in {formatted:?}"
@@ -2076,7 +2224,8 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
             prev_unit_idx = Some(idx);
             total += u128::from(count) * u128::from(*weight);
         }
-        u64::try_from(total).expect("duration sum fits u64")
+        u64::try_from(total)
+            .map_err(|err| format!("duration sum overflow for {formatted:?}: {err}"))
     };
 
     let boundaries = [
@@ -2125,7 +2274,7 @@ fn prop_duration_formatting_bijection_and_template_boundaries() {
                 "compact duration diverged for {secs}"
             );
             prop_ensure_eq!(
-                parse_canonical_duration(&formatted),
+                parse_canonical_duration(&formatted)?,
                 secs,
                 "duration roundtrip failed for {secs} -> {formatted:?}"
             );
@@ -2222,4 +2371,7 @@ fn shrinker_minimizes_strings_numbers_vecs_and_tuples() {
     .expect_err("synthetic negative i64 property must fail");
     assert_eq!(neg_failure.minimal_input, -13_i64);
     assert!(neg_failure.shrink_steps > 0);
+    assert!(!neg_failure.shrink_exhausted);
+    assert!(!str_failure.shrink_exhausted);
+    assert!(!tuple_failure.shrink_exhausted);
 }
