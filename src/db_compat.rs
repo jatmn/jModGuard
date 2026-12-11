@@ -4625,4 +4625,311 @@ mod tests {
             "a caller leaving must not be treated as a dead stream"
         );
     }
+
+    #[test]
+    fn smt_db_remote_commit_stream_state_and_cleanup_partition() {
+        // Conformance with tests/models/db-remote-commit.smt2:
+        // 1. StreamState bitmask monotonicity across all 4 states x 3 error classes.
+        let all_states = [
+            (StreamState::Open, false, false),
+            (StreamState::ClientInterrupted, true, false),
+            (StreamState::ProviderClosed, false, true),
+            (StreamState::InterruptedAndClosed, true, true),
+        ];
+        let timeout_err =
+            database_operation_timed_out("commit transaction", Duration::from_secs(5));
+        let stream_lost_err = anyhow::anyhow!(
+            "Hrana: `cursor error`: `error at step 0: (error code: TRANSACTION_TIMEOUT) `Transaction timed out``"
+        );
+        let ordinary_err = anyhow::anyhow!("database is locked");
+        let errors = [
+            (&timeout_err, true, false),
+            (&stream_lost_err, false, true),
+            (&ordinary_err, false, false),
+        ];
+
+        for &(initial, ci_before, pc_before) in &all_states {
+            for &(err, err_timeout, err_stream_lost) in &errors {
+                let stream = TransactionStream(AtomicU8::new(initial as u8));
+                stream.note_error(err);
+                let after = stream.state();
+                let ci_after = matches!(
+                    after,
+                    StreamState::ClientInterrupted | StreamState::InterruptedAndClosed
+                );
+                let pc_after = matches!(
+                    after,
+                    StreamState::ProviderClosed | StreamState::InterruptedAndClosed
+                );
+                assert_eq!(ci_after, ci_before || err_timeout);
+                assert_eq!(pc_after, pc_before || (!err_timeout && err_stream_lost));
+                assert!(
+                    !ci_before || ci_after,
+                    "ClientInterrupted bit must be monotonic"
+                );
+                assert!(
+                    !pc_before || pc_after,
+                    "ProviderClosed bit must be monotonic"
+                );
+                assert_eq!(stream.provider_closed(), pc_after);
+            }
+        }
+
+        // 2. Cleanup predicate + real Transaction::drop dispatch across
+        //    (is_remote, StreamState, WriteState, has_read_deadline).
+        let clock = ManualClock::new();
+        let now = clock.now();
+        for is_remote in [false, true] {
+            for &(state, ci_after, pc_after) in &all_states {
+                for write_state in [
+                    WriteState::Snapshot,
+                    WriteState::Unprepared,
+                    WriteState::Prepared,
+                ] {
+                    for has_read_deadline in [false, true] {
+                        let conn = Connection::open(":memory:").unwrap();
+                        conn.execute_batch_bounded("CREATE TABLE t(x INTEGER)", 2_000_000)
+                            .unwrap();
+                        let mut tx = conn.transaction_immediate().unwrap();
+                        tx.execute_unchecked("INSERT INTO t(x) VALUES(1)", ())
+                            .unwrap();
+                        tx.runtime.operation_timeout = is_remote.then_some(Duration::from_secs(5));
+                        tx.stream = Arc::new(TransactionStream(AtomicU8::new(state as u8)));
+                        tx.write_state = write_state;
+                        tx.read_deadline =
+                            has_read_deadline.then_some(now + Duration::from_secs(5));
+
+                        let allows_write = write_state.allows_write();
+                        let expected_prompt = is_remote
+                            && ci_after
+                            && !pc_after
+                            && (allows_write || has_read_deadline);
+                        assert_eq!(tx.remote_write_needs_prompt_release(), expected_prompt);
+                        assert_eq!(tx.stream.provider_closed(), pc_after);
+
+                        // Drop WITHOUT resetting remote/stream state so Transaction::drop
+                        // executes the real dispatch branch.
+                        drop(tx);
+                        if pc_after {
+                            // ProviderClosed always taints the connection without issuing ROLLBACK.
+                            assert!(
+                                conn.is_tainted(),
+                                "ProviderClosed drop must taint connection"
+                            );
+                        } else {
+                            // Non-closed drop runs bounded/prompt/plain ROLLBACK and leaves the
+                            // uncommitted write rolled back with an untainted connection.
+                            assert!(
+                                !conn.is_tainted(),
+                                "clean rollback drop must not taint connection"
+                            );
+                            let rows: i64 = conn
+                                .query_row("SELECT COUNT(*) FROM t", (), |r| Ok(r.get(0)?))
+                                .unwrap();
+                            assert_eq!(
+                                rows, 0,
+                                "dropped transaction must roll back uncommitted row"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smt_db_capacity_reservation_reclaim_monotonicity_both_regimes() {
+        // Conformance with tests/models/db-capacity-reservation.smt2:
+        // Proofs #1 (normal rebase), #4 (reclaim when start > growth_stop),
+        // and #5 (reclaim when start <= growth_stop).
+        struct TempDb(std::path::PathBuf);
+        impl Drop for TempDb {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm"] {
+                    let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+                }
+            }
+        }
+        let temp = TempDb(std::env::temp_dir().join(format!(
+            "jmodguard_smt_capacity_{:032x}.db",
+            rand::random::<u128>()
+        )));
+        let mut conn = Connection::open(&temp.0).unwrap();
+        conn.execute_batch_bounded(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB);
+             INSERT INTO meta(key, value) VALUES('seed', zeroblob(40000));",
+            2_000_000,
+        )
+        .unwrap();
+        let base_bytes = crate::capacity::sample(&conn).unwrap().allocated_bytes;
+
+        // Proof #1: normal rebase branch admits when actual + add <= growth_stop
+        // even though initial + reserved + add > growth_stop, and commits <= growth_stop.
+        let growth_stop = base_bytes + 32_768;
+        let reclaim_stop = growth_stop + 131_072;
+        conn.set_test_capacity_limits(growth_stop, reclaim_stop);
+        {
+            let tx = conn.transaction_immediate().unwrap();
+            // Reserve 28 KiB (initial + 28 KiB <= growth_stop), write nothing, then
+            // request another 16 KiB so cumulative (44 KiB) exceeds growth_stop while
+            // rebased (actual + 16 KiB <= growth_stop) succeeds.
+            tx.reserve_growth(28_672).unwrap();
+            tx.reserve_growth(16_384).unwrap();
+            tx.execute_unchecked(
+                "INSERT INTO meta(key, value) VALUES('small', ?1)",
+                params![vec![1_u8; 256]],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert!(crate::capacity::sample(&conn).unwrap().allocated_bytes <= growth_stop);
+        }
+
+        // Proof #5: start_bytes <= growth_stop — reclaim transaction that increases
+        // allocation above growth_stop (even while <= reclaim_stop) is rejected.
+        let start_below = crate::capacity::sample(&conn).unwrap().allocated_bytes;
+        let growth_below = start_below + 8_192;
+        let reclaim_below = start_below + 262_144;
+        conn.set_test_capacity_limits(growth_below, reclaim_below);
+        {
+            let mut tx = conn.transaction_primary_write().unwrap();
+            tx.prepare_reclaim().unwrap();
+            tx.reserve_growth_limit(131_072, reclaim_below).unwrap();
+            tx.execute_unchecked(
+                "INSERT INTO meta(key, value) VALUES('grow_below', ?1)",
+                params![vec![2_u8; 80_000]],
+            )
+            .unwrap();
+            let err = tx.commit().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("maintenance transaction increased allocation above growth stop"),
+                "expected reclaim monotonicity rejection when start <= growth_stop, got: {err:#}"
+            );
+        }
+
+        // Proof #4: start_bytes > growth_stop — reclaim transaction that increases
+        // allocation above start_bytes (while still <= reclaim_stop) is rejected,
+        // whereas keeping final <= start_bytes commits cleanly.
+        let start_above = crate::capacity::sample(&conn).unwrap().allocated_bytes;
+        let growth_above = start_above - 4_096;
+        let reclaim_above = start_above + 262_144;
+        conn.set_test_capacity_limits(growth_above, reclaim_above);
+        {
+            let mut tx = conn.transaction_primary_write().unwrap();
+            tx.prepare_reclaim().unwrap();
+            tx.reserve_growth_limit(131_072, reclaim_above).unwrap();
+            tx.execute_unchecked(
+                "INSERT INTO meta(key, value) VALUES('grow_above', ?1)",
+                params![vec![3_u8; 80_000]],
+            )
+            .unwrap();
+            let err = tx.commit().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("maintenance transaction increased allocation above growth stop"),
+                "expected reclaim monotonicity rejection when start > growth_stop, got: {err:#}"
+            );
+        }
+        {
+            let mut tx = conn.transaction_primary_write().unwrap();
+            tx.prepare_reclaim().unwrap();
+            tx.execute_reclaim_bounded("DELETE FROM meta WHERE key='seed'", (), 4096)
+                .unwrap();
+            tx.commit().unwrap();
+            assert!(crate::capacity::sample(&conn).unwrap().allocated_bytes <= start_above);
+        }
+    }
+
+    #[test]
+    fn smt_read_templates_and_deadlines_cache_and_budget_conservation() {
+        // Conformance with tests/models/read-templates-and-deadlines.smt2:
+        // 1. Standalone SqlKindCache preserves cap <= 512, evicts oldest entries
+        //    in strict FIFO order, and matches live sql_kind(sql) for every
+        //    retained slot; production cached_sql_kind rejects invalid SQL
+        //    without caching it.
+        let mut cache = SqlKindCache::new();
+        let overflow = 64_usize;
+        let total = SQL_KIND_CACHE_CAPACITY + overflow;
+        let mut inserted = Vec::with_capacity(total);
+        for i in 0..total {
+            let sql = match i % 4 {
+                0 => format!("SELECT {i}"),
+                1 => format!("INSERT INTO t(x) VALUES({i})"),
+                2 => format!("CREATE TABLE t_{i}(x INTEGER)"),
+                _ => format!("PRAGMA table_info(t_{i})"),
+            };
+            let parsed = sql_kind(&sql).expect("valid SQL must parse");
+            cache.insert(&sql, parsed);
+            inserted.push((sql.clone(), parsed));
+            assert!(cache.entries.len() <= SQL_KIND_CACHE_CAPACITY);
+            assert_eq!(cache.entries.len(), cache.order.len());
+            assert_eq!(cache.get(&sql), Some(parsed));
+        }
+        assert_eq!(cache.entries.len(), SQL_KIND_CACHE_CAPACITY);
+        for (evicted_sql, _) in &inserted[..overflow] {
+            assert_eq!(
+                cache.get(evicted_sql),
+                None,
+                "FIFO eviction must remove oldest entry {evicted_sql}"
+            );
+        }
+        for (retained_sql, expected_kind) in &inserted[overflow..] {
+            assert_eq!(cache.get(retained_sql), Some(*expected_kind));
+            assert_eq!(
+                sql_kind(retained_sql).expect("cached SQL must stay valid"),
+                *expected_kind
+            );
+        }
+
+        // Production cache path must reject invalid/multi-statement SQL without inserting it.
+        for bad_sql in [
+            "SELECT 1; DELETE FROM smt_bad_cache_probe",
+            "SELECT FROM WHERE smt_syntax_error",
+            "   ",
+        ] {
+            assert!(cached_sql_kind(bad_sql).is_err());
+            assert_eq!(SQL_KIND_CACHE.read().get(bad_sql), None);
+        }
+
+        // 2. Splitting a fixed write deadline across read -> promotion -> write
+        //    never creates additional time: once the original deadline expires,
+        //    end_capture_read() rejects promotion instead of resetting the budget.
+        let clock = ManualClock::new();
+        let runtime = DbRuntime::with_operation_timeout(Some(Duration::from_secs(10))).unwrap();
+        *runtime.manual_clock.lock().unwrap() = Some(Arc::clone(&clock));
+        let budget = Duration::from_secs(10);
+        let deadline = clock.now() + budget;
+
+        let conn = Connection::open(":memory:").unwrap();
+        let mut tx = conn.transaction_immediate().unwrap();
+        tx.runtime = runtime.clone();
+        tx.write_deadline = Some(deadline);
+        tx.read_deadline = Some(deadline);
+
+        // Before budget is spent (spent = 6s < 10s), remaining == 4s and promotion succeeds.
+        clock.advance(Duration::from_secs(6));
+        let remaining = runtime
+            .remaining_until("promote capture transaction", deadline)
+            .unwrap();
+        assert_eq!(remaining, Duration::from_secs(4));
+        tx.end_capture_read().unwrap();
+        assert!(tx.read_deadline.is_none());
+        assert_eq!(tx.write_deadline, Some(deadline));
+
+        // After another 4s (total spent + elapsed == 10s == budget), the kept
+        // original deadline is exhausted and end_capture_read() rejects promotion.
+        clock.advance(Duration::from_secs(4));
+        assert!(
+            runtime
+                .remaining_until("post-promotion write", tx.write_deadline.unwrap())
+                .is_err()
+        );
+        let err = tx.end_capture_read().unwrap_err();
+        assert!(
+            is_database_operation_timeout(&err),
+            "expired promotion must fail with timeout: {err:#}"
+        );
+        tx.runtime.operation_timeout = None;
+        drop(tx);
+    }
 }

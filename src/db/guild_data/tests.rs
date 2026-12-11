@@ -2,7 +2,7 @@ use super::*;
 use crate::db::guild_stores::*;
 use crate::db_compat::OptionalExtension;
 
-struct Fixture {
+pub(super) struct Fixture {
     catalog: Db,
     catalog_path: PathBuf,
     store_path: PathBuf,
@@ -39,7 +39,7 @@ impl Drop for Fixture {
         clean(&self.store_path);
     }
 }
-async fn bound_guild_fixture() -> (Fixture, GuildDataStore, GuildDataScope) {
+pub(super) async fn bound_guild_fixture() -> (Fixture, GuildDataStore, GuildDataScope) {
     let f = Fixture::new();
     let (reg, store) = f.shared_store().await;
     let placement = f.placement(&reg, 10).await;
