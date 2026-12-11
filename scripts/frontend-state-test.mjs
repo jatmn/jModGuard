@@ -3,6 +3,7 @@ import assert from './frontend-test-assert.mjs';
 import fs from 'node:fs';
 import { test as nodeTest, afterEach, after } from 'node:test';
 import vm from 'node:vm';
+import { deletionResultText } from '../frontend/deletions-model.js';
 
 const shardSpec = process.env.JMODGUARD_TEST_SHARD ?? '';
 let shardIndex = 1;
@@ -63,7 +64,7 @@ const appBundle = await bundleFrontendEntry({
   ],
   footer: `
 __jmgOut.value = {
-  app: {confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
+  app: {confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
   WebuiTheme,
   setMainView: () => ui.set({ view: "main-view" }),
   renderRoot: () => root.render(h(App)),
@@ -17401,8 +17402,7 @@ test('a moderation-only server opens Deletions and walks a request through verif
 });
 
 test('the private deletion result names counts but never the requester', () => {
-  const { app } = harness();
-  const text = app.deletionResultText({
+  const text = deletionResultText({
     request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
     result: { directory_entries: 1, message_snapshots: 4, cases_redacted: 2, retained_active_bans: 1 },
   }, 'First');
@@ -17551,8 +17551,7 @@ test('a partly finished fleet request confirms only previewed servers and keeps 
 });
 
 test('a zero-removal result with a retained ban does not claim nothing was stored', () => {
-  const { app } = harness();
-  const text = app.deletionResultText({
+  const text = deletionResultText({
     request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
     result: { retained_active_bans: 1 },
   }, 'First');
