@@ -478,28 +478,28 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
             "tests/models/automod-evaluation.smt2",
             &[(
                 "crates/bot/src/automod.rs",
-                "fn smt_automod_evaluation_invite_mentions_and_reservation_conservation(",
+                "smt_automod_evaluation_invite_mentions_and_reservation_conservation",
             )],
         ),
         (
             "tests/models/case-pagination.smt2",
             &[(
                 "tests/smt_conformance.rs",
-                "fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix(",
+                "smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix",
             )],
         ),
         (
             "tests/models/db-capacity-reservation.smt2",
             &[(
                 "src/db_compat.rs",
-                "fn smt_db_capacity_reservation_reclaim_monotonicity_both_regimes(",
+                "smt_db_capacity_reservation_reclaim_monotonicity_both_regimes",
             )],
         ),
         (
             "tests/models/db-remote-commit.smt2",
             &[(
                 "src/db_compat.rs",
-                "fn smt_db_remote_commit_stream_state_and_cleanup_partition(",
+                "smt_db_remote_commit_stream_state_and_cleanup_partition",
             )],
         ),
         (
@@ -507,11 +507,11 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
             &[
                 (
                     "crates/updater/src/signature.rs",
-                    "fn smt_erasure_and_updater_fences_signature_expiry_and_base_checks(",
+                    "smt_erasure_and_updater_fences_signature_expiry_and_base_checks",
                 ),
                 (
                     "src/db/tenant_lifecycle.rs",
-                    "fn smt_erasure_directory_and_placement_fences_conformance(",
+                    "smt_erasure_directory_and_placement_fences_conformance",
                 ),
             ],
         ),
@@ -519,14 +519,14 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
             "tests/models/member-directory-cleanup.smt2",
             &[(
                 "src/db/guild_data/member_directory.rs",
-                "fn smt_member_directory_cleanup_sql_and_rust_next_step_conformance(",
+                "smt_member_directory_cleanup_sql_and_rust_next_step_conformance",
             )],
         ),
         (
             "tests/models/read-templates-and-deadlines.smt2",
             &[(
                 "src/db_compat.rs",
-                "fn smt_read_templates_and_deadlines_cache_and_budget_conservation(",
+                "smt_read_templates_and_deadlines_cache_and_budget_conservation",
             )],
         ),
     ];
@@ -538,18 +538,70 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
         "every tests/models/*.smt2 model must register an executable Rust conformance test anchor"
     );
 
+    // Verify each anchor is a real un-commented, un-ignored `#[test]` / `#[tokio::test]`
+    // function item (never matching comments, string literals, or this registry table).
+    fn has_active_test_fn(source: &str, fn_name: &str) -> bool {
+        let sync_decl = format!("fn {fn_name}(");
+        let async_decl = format!("async fn {fn_name}(");
+        let mut saw_test_attr = false;
+        let mut saw_disabling_attr = false;
+        for raw_line in source.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("#[") {
+                if line == "#[test]" || line.starts_with("#[tokio::test") {
+                    saw_test_attr = true;
+                } else if line.starts_with("#[ignore") || line.starts_with("#[cfg(") {
+                    saw_disabling_attr = true;
+                }
+                continue;
+            }
+            if saw_test_attr
+                && !saw_disabling_attr
+                && (line.starts_with(&sync_decl) || line.starts_with(&async_decl))
+            {
+                return true;
+            }
+            saw_test_attr = false;
+            saw_disabling_attr = false;
+        }
+        false
+    }
+
+    // Negative self-checks: comments, registry strings, missing #[test], #[ignore],
+    // and #[cfg(...)] must NOT satisfy `has_active_test_fn`.
+    assert!(!has_active_test_fn(
+        "// #[test]\n// fn fake_test() {}",
+        "fake_test"
+    ));
+    assert!(!has_active_test_fn(
+        "const X: &str = \"fn fake_test(\";",
+        "fake_test"
+    ));
+    assert!(!has_active_test_fn("fn fake_test() {}", "fake_test"));
+    assert!(!has_active_test_fn(
+        "#[test]\n#[ignore]\nfn fake_test() {}",
+        "fake_test"
+    ));
+    assert!(!has_active_test_fn(
+        "#[test]\n#[cfg(feature = \"never\")]\nfn fake_test() {}",
+        "fake_test"
+    ));
+
     for (model, tests) in anchors {
         assert!(
             !tests.is_empty(),
             "{model} must have at least one test anchor"
         );
-        for (rel_path, fn_sig) in *tests {
+        for (rel_path, fn_name) in *tests {
             let source = std::fs::read_to_string(root.join(rel_path)).unwrap_or_else(|e| {
                 panic!("missing conformance test file {rel_path} for {model}: {e}")
             });
             assert!(
-                source.contains(fn_sig),
-                "missing conformance test `{fn_sig}` in {rel_path} for {model}"
+                has_active_test_fn(&source, fn_name),
+                "missing active #[test]/#[tokio::test] function `{fn_name}` in {rel_path} for {model}"
             );
         }
     }

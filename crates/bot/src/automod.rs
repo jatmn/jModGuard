@@ -9138,20 +9138,22 @@ mod tests {
                     reason: "Mentions".into(),
                 }];
                 let engine = AutomodEngine::new();
-                let user_id = 200 + idx as u64;
+                let channel_id = 200 + idx as u64;
                 if prior > 0 {
-                    // Seed prior mentions in sub-threshold chunks of 1 so each prior
-                    // message stays <= max_total (unless prior > max_total, where we
-                    // release any strike-1 reservation before testing the zero-mention message).
+                    // Seed prior mentions in 1-mention steps. `msg(...)` uses guild_id=1,
+                    // author_id=42. Only when `prior > max_total` does seeding fire strike 1,
+                    // so release that exact (1, 42) strike-1 reservation before probing `curr = 0`.
                     for step in 0..prior {
-                        let mut seed = msg(user_id, "seed", 0, false, false);
+                        let mut seed = msg(channel_id, "seed", 0, false, false);
                         seed.message_id = (step + 1) as u64;
                         seed.role_mentions = 1;
                         let _ = engine.evaluate(&cfg, &seed);
                     }
-                    engine.release_fired(1, user_id, "mention_spam", false, 1);
+                    if prior > max_total {
+                        engine.release_fired(1, 42, "mention_spam", false, 1);
+                    }
                 }
-                let mut probe = msg(user_id, "probe", 0, false, false);
+                let mut probe = msg(channel_id, "probe", 0, false, false);
                 probe.message_id = 1_000;
                 probe.role_mentions = curr;
                 let verdict = engine.evaluate(&cfg, &probe);
@@ -9162,31 +9164,41 @@ mod tests {
                 );
                 if expected_trigger {
                     assert_eq!(verdict.unwrap().rule_id, "mention_spam");
+                } else if prior > max_total && curr == 0 {
+                    // Prove the strike-1 reservation was genuinely available (not masking a bug):
+                    // a follow-up positive mention must immediately trigger mention_spam.
+                    let mut positive_follow_up = msg(channel_id, "follow-up", 0, false, false);
+                    positive_follow_up.message_id = 1_001;
+                    positive_follow_up.role_mentions = 1;
+                    assert_eq!(
+                        engine
+                            .evaluate(&cfg, &positive_follow_up)
+                            .map(|p| p.rule_id),
+                        Some("mention_spam".to_owned()),
+                        "released reservation must still allow a positive mention to trigger"
+                    );
                 }
             }
         }
 
         // 3. Threshold reservation conservation across all combinations of
         //    (r1_matches, r2_matches, r2_beats_r1, external_wins):
-        //    - At most 1 built-in reservation is retained after evaluate().
-        //    - Strictly the winning built-in rule's reservation is retained.
-        //    - When an external rule (live known_spam) wins, 0 built-in reservations remain.
+        //    - Uses a custom rule (`channel_content` with `attachments: true`, action `ban`)
+        //      as the external winner so built-in rules evaluate and reserve BEFORE
+        //      external arbitration displaces them.
+        //    - Inspects `engine.state` directly so observing r1 cannot perturb r2.
+        const CUSTOM_RULE_ID: &str = "custom:0123456789abcdef";
         for r1_matches in [false, true] {
             for r2_matches in [false, true] {
                 for r2_beats_r1 in [false, true] {
                     for external_wins in [false, true] {
                         let mut cfg = default_automod_config();
                         for (id, rule) in &mut cfg.rules {
-                            rule.enabled =
-                                matches!(id.as_str(), "mention_spam" | "badword" | "known_spam");
+                            rule.enabled = matches!(id.as_str(), "mention_spam" | "badword");
                         }
                         cfg.regexes =
                             vec![jmodguard::normalize::compile_user_regex("scamword").unwrap()]
                                 .into();
-                        cfg.known_spam = jmodguard::known_spam::CompiledList::new(&[
-                            jmodguard::known_spam::Entry::new("url", "known-spam.example/*", None)
-                                .unwrap(),
-                        ]);
                         let mention = cfg.rules.get_mut("mention_spam").unwrap();
                         mention.params["max_mentions_in_window"] = serde_json::json!(1);
                         mention.actions = vec![crate::types::ActionDef {
@@ -9206,24 +9218,43 @@ mod tests {
                             purge_last_hour: false,
                             reason: "R2".into(),
                         }];
-                        // Note: live known_spam emits a ban action, which beats both warn and kick.
+                        cfg.rules.insert(
+                            CUSTOM_RULE_ID.to_owned(),
+                            crate::types::RuleDef {
+                                name: "Custom ban".into(),
+                                description: "Displaces built-in warn/kick".into(),
+                                enabled: true,
+                                dry_run: false,
+                                params: serde_json::json!({
+                                    "kind": "channel_content",
+                                    "attachments": true
+                                }),
+                                actions: vec![crate::types::ActionDef {
+                                    at: 1,
+                                    action: "ban".into(),
+                                    duration_minutes: 0,
+                                    delete_days: 0,
+                                    purge_last_hour: false,
+                                    reason: "Custom external winner".into(),
+                                }],
+                                whitelist_roles: Vec::new(),
+                                whitelist_channels: Vec::new(),
+                                whitelist_users: Vec::new(),
+                                skip_moderators: false,
+                                include_channels: Vec::new(),
+                                log_automod: true,
+                                open_case: true,
+                            },
+                        );
 
                         let engine = AutomodEngine::new();
-                        let mut parts = Vec::new();
-                        if r2_matches {
-                            parts.push("scamword");
-                        }
-                        if external_wins {
-                            parts.push("https://known-spam.example/drop");
-                        }
-                        let content = if parts.is_empty() {
-                            "clean".to_owned()
-                        } else {
-                            parts.join(" ")
-                        };
-                        let mut first = msg(500, &content, 0, false, false);
+                        let channel_id = 500_u64;
+                        let content = if r2_matches { "scamword" } else { "clean" };
+                        let mut first = msg(channel_id, content, 0, false, false);
+                        let (guild_id, author_id) = (first.guild_id, first.author_id);
                         first.message_id = 1;
                         first.role_mentions = if r1_matches { 2 } else { 0 };
+                        first.attachment_count = if external_wins { 1 } else { 0 };
                         let first_winner = engine.evaluate(&cfg, &first);
 
                         let expected_r1_reserved =
@@ -9237,7 +9268,7 @@ mod tests {
                         if external_wins {
                             assert_eq!(
                                 first_winner.as_ref().map(|p| p.rule_id.as_str()),
-                                Some("known_spam")
+                                Some(CUSTOM_RULE_ID)
                             );
                         } else if expected_r1_reserved {
                             assert_eq!(
@@ -9253,16 +9284,19 @@ mod tests {
                             assert!(first_winner.is_none());
                         }
 
-                        // Probe r1 (mention_spam) and r2 (badword) individually to observe
-                        // which strike-1 reservations are actually held in the engine.
-                        let mut probe_r1 = msg(500, "clean", 0, false, false);
-                        probe_r1.message_id = 2;
-                        probe_r1.role_mentions = 2;
-                        let r1_was_reserved = engine.evaluate(&cfg, &probe_r1).is_none();
-
-                        let mut probe_r2 = msg(500, "scamword", 0, false, false);
-                        probe_r2.message_id = 3;
-                        let r2_was_reserved = engine.evaluate(&cfg, &probe_r2).is_none();
+                        // Inspect held reservations directly without mutating engine state.
+                        let is_reserved = |rule_id: &'static str| -> bool {
+                            engine
+                                .state
+                                .get(&(guild_id, author_id))
+                                .is_some_and(|bucket| {
+                                    bucket.rules.get(&(rule_id, false)).is_some_and(|st| {
+                                        st.fired.state(1) != super::ThresholdState::Available
+                                    })
+                                })
+                        };
+                        let r1_was_reserved = is_reserved("mention_spam");
+                        let r2_was_reserved = is_reserved("badword");
 
                         assert_eq!(
                             r1_was_reserved, expected_r1_reserved,
