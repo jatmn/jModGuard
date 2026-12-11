@@ -8,8 +8,9 @@
 
 use crate::state::BotState;
 use jmodguard::db;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -32,10 +33,8 @@ pub struct AccessMarks {
 }
 
 impl AccessMarks {
-    fn pending(&self) -> std::sync::MutexGuard<'_, Pending> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock()
     }
 
     /// Every member's access in `guild` may have changed (roles or owner).

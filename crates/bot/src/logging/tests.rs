@@ -64,7 +64,7 @@ use crate::config::BotProcessConfig;
 use crate::db::Db;
 use crate::db::SqlExecutor;
 use crate::state::BotState;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 #[test]
 fn bulk_transcript_reports_omissions_within_attachment_limit() {
@@ -522,7 +522,7 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
         .await,
         Delivery::Sent
     );
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     let edit_text = log_text(&messages[0].1);
     assert!(edit_text.contains("before text") && edit_text.contains("after text"));
     let second_text = log_text(&messages[1].1);
@@ -1315,7 +1315,7 @@ async fn cutoff_drops_configured_log_delivery() {
         .await,
         Delivery::Dropped
     );
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
 }
 
 impl Drop for Fixture {
@@ -1385,14 +1385,13 @@ async fn persisted_event_filter_blocks_matching_reports_only() {
         .await,
         Delivery::Sent
     );
-    assert_eq!(sink.messages.lock().unwrap().len(), 2);
+    assert_eq!(sink.messages.lock().len(), 2);
 }
 #[serenity::async_trait]
 impl LogDelivery for Sink {
     async fn send(&self, channel: ChannelId, message: CreateMessage) -> anyhow::Result<()> {
         self.messages
             .lock()
-            .unwrap()
             .push((channel, serde_json::to_value(message)?));
         Ok(())
     }
@@ -1483,7 +1482,7 @@ async fn member_rejoin_delivers_when_indexed_case_exceeds_read_budget() {
     )
     .await;
     assert_eq!(delivery, Delivery::Sent);
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 1);
     let content = log_text(&messages[0].1);
     assert!(
@@ -1586,7 +1585,7 @@ async fn system_logs_require_an_approved_current_membership() {
         .unwrap();
     assert_ne!(enrollment, replacement);
     assert_eq!(emit(789).await, Delivery::Unconfigured);
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, ChannelId::new(456));
 }
@@ -1676,7 +1675,7 @@ async fn system_logs_pause_until_the_guild_fence_clears() {
         Some(enrollment)
     );
     assert_eq!(emit().await, Delivery::Unconfigured);
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -1793,7 +1792,7 @@ async fn graceful_shutdown_notice_uses_system_route_and_compact_uptime() {
         .await,
         Delivery::Unconfigured
     );
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, ChannelId::new(456));
     let rendered = log_text(&messages[0].1);
@@ -1830,7 +1829,7 @@ async fn graceful_shutdown_emits_notices_before_cutoff() {
     })
     .await;
     assert!(!f.app.activation.may_record());
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -1852,7 +1851,7 @@ async fn lease_loss_cutoff_emits_no_shutdown_notices() {
     )
     .await;
     assert_eq!(sent, 0);
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     assert!(!f.app.activation.may_record());
 }
 
@@ -1878,10 +1877,10 @@ async fn shutdown_notice_waits_for_busy_log_delivery_capacity() {
     let first_poll =
         std::future::poll_fn(|cx| std::task::Poll::Ready(notice.as_mut().poll(cx))).await;
     assert!(first_poll.is_pending());
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     drop(permit);
     assert_eq!(notice.await, Delivery::Sent);
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].0, ChannelId::new(456));
     assert!(log_text(&messages[0].1).contains(&format!(
@@ -1910,7 +1909,7 @@ async fn shutdown_phase_attempts_all_guilds_with_shared_send_capacity() {
     )
     .await;
     assert_eq!(sent, 4);
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 4);
     for channel in 889..893 {
         assert!(
@@ -2016,7 +2015,7 @@ async fn shutdown_stops_pending_start_notices_before_sending_stop() {
     tokio::task::yield_now().await;
     assert!(!late_task_ran.load(std::sync::atomic::Ordering::SeqCst));
 
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(messages.len(), 1);
     assert!(log_text(&messages[0].1).contains("Bot shutting down"));
 }
@@ -2071,7 +2070,7 @@ async fn configured_routine_delivery_needs_no_history_tables_and_keeps_guild_rou
         .await,
         Delivery::Sent
     );
-    let sent = sink.messages.lock().unwrap();
+    let sent = sink.messages.lock();
     assert_eq!(
         sent.iter().map(|(ch, _)| ch.get()).collect::<Vec<_>>(),
         [456, 457, 456]
@@ -2106,7 +2105,7 @@ async fn disabled_reports_and_expired_admission_do_not_send() {
         Delivery::Dropped
     );
     drop(permit);
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     assert_eq!(
         f.app
             .log_delivery_failures
@@ -2149,7 +2148,7 @@ async fn full_log_delivery_wait_queue_drops_and_counts_the_next_report() {
     })
     .await;
     assert_eq!(delivery, Delivery::Dropped);
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     assert_eq!(
         f.app
             .log_delivery_failures
@@ -2196,7 +2195,7 @@ async fn slow_delivery_expires_and_releases_capacity_without_retry() {
         .await,
         Delivery::Sent
     );
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[test]
@@ -2788,7 +2787,7 @@ async fn member_reports_render_audit_context_and_apply_actor_filters() {
             Delivery::Sent
         );
     }
-    for (_, message) in sink.sink.messages.lock().unwrap().iter() {
+    for (_, message) in sink.sink.messages.lock().iter() {
         let text = log_text(message);
         assert!(text.contains("moderator (<@777>)"));
         assert!(text.contains("**Reason:** spam"));
@@ -2818,7 +2817,7 @@ async fn member_reports_render_audit_context_and_apply_actor_filters() {
         .await,
         Delivery::Unconfigured
     );
-    assert_eq!(sink.sink.messages.lock().unwrap().len(), 2);
+    assert_eq!(sink.sink.messages.lock().len(), 2);
 }
 
 #[tokio::test]
@@ -3178,7 +3177,7 @@ async fn check_gateway_ban_audit_sequence(reports: bool, owned_by_bot: bool, fir
 }
 
 fn assert_ban_reports(sink: &RepeatedAuditSink, reports: bool, actor: &str, reason: &str) {
-    let messages = sink.sink.messages.lock().unwrap();
+    let messages = sink.sink.messages.lock();
     assert_eq!(messages.len(), usize::from(reports));
     if let Some((_, message)) = messages.first() {
         let text = log_text(message);
@@ -3227,7 +3226,7 @@ async fn gateway_ban_reuses_claimed_audit_for_report() {
         Delivery::Sent
     );
     assert_eq!(sink.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert!(log_text(&sink.sink.messages.lock().unwrap()[0].1).contains("moderator (<@777>)"));
+    assert!(log_text(&sink.sink.messages.lock()[0].1).contains("moderator (<@777>)"));
 }
 
 #[tokio::test]
@@ -3289,7 +3288,7 @@ async fn inaccessible_audit_renders_explicit_fallback_for_both_events() {
             Delivery::Sent
         );
     }
-    for (_, message) in sink.messages.lock().unwrap().iter() {
+    for (_, message) in sink.messages.lock().iter() {
         let text = log_text(message);
         assert!(text.contains("**Moderator:** unavailable"));
         assert!(text.contains("**Reason:** unavailable"));
@@ -3468,7 +3467,7 @@ async fn late_audit_is_retried_but_disabled_reports_do_not_lookup() {
         Delivery::Sent
     );
     assert_eq!(sink.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
-    assert!(log_text(&sink.sink.messages.lock().unwrap()[0].1).contains("**Reason:** spam"));
+    assert!(log_text(&sink.sink.messages.lock()[0].1).contains("**Reason:** spam"));
 }
 
 #[tokio::test]
@@ -3517,7 +3516,7 @@ async fn audit_lookup_stops_after_three_empty_reads_and_sends_fallback() {
             3,
             "{event}: unresolved audit context must stop after three reads"
         );
-        let sent = sink.sink.messages.lock().unwrap();
+        let sent = sink.sink.messages.lock();
         assert_eq!(sent.len(), 1, "{event}");
         let report = log_text(&sent[0].1);
         assert!(
@@ -3565,7 +3564,6 @@ impl LogDelivery for RepeatedAuditSink {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.responses
             .lock()
-            .unwrap()
             .pop_front()
             .ok_or_else(|| anyhow::anyhow!("no response"))
     }
@@ -3623,12 +3621,12 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
             tokio::time::resume();
             assert_eq!(first, previous);
             assert_eq!(second, Delivery::Sent);
-            let messages = sink.sink.messages.lock().unwrap();
+            let messages = sink.sink.messages.lock();
             let last = log_text(&messages.last().unwrap().1);
             assert!(last.contains("**Moderator:** <@888>"), "{last}");
             assert!(last.contains("**Reason:** current action"), "{last}");
             assert!(!last.contains("previous action"));
-            assert!(sink.responses.lock().unwrap().is_empty());
+            assert!(sink.responses.lock().is_empty());
         }
     }
 }
@@ -3801,7 +3799,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
                 emit_with_paused_clock(&f, &sink, event, vars).await,
                 Delivery::Sent
             );
-            let messages = sink.sink.messages.lock().unwrap();
+            let messages = sink.sink.messages.lock();
             let text = log_text(&messages[0].1);
             assert!(
                 text.contains("**Moderator:** <@888>"),
@@ -3812,7 +3810,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
                 "{event}/{mode}: {text}"
             );
             assert!(!text.contains("previous action"));
-            assert!(sink.responses.lock().unwrap().is_empty());
+            assert!(sink.responses.lock().is_empty());
         }
     }
 }
@@ -3943,7 +3941,7 @@ async fn readable_leave_preview_and_supplied_edit_timestamp_reach_discord() {
         Delivery::Sent
     );
     let cfg = f.app.configs.get(&f.app.db, 789).await.unwrap();
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     assert_eq!(
         log_text(&messages[0].1),
         "Member left\n\n**User:** elgringo1092 · <@553144871846805504> (`553144871846805504`)\n**User ID:** `553144871846805504`\n**Time in server:** `Unavailable`\n**Joined at:** `Unavailable`\n**Left at:** `Sep 22, 2026 • 18:02:22 UTC`"
@@ -4649,7 +4647,7 @@ async fn replay_attachment_proxy_signalling(
                     return;
                 };
                 let attachment = request_names_transcript(&request);
-                saved.lock().unwrap().push(request);
+                saved.lock().push(request);
                 signal.notify_one();
                 match mode {
                     ReplayAttachmentProxy::Hang => std::future::pending::<()>().await,
@@ -4785,7 +4783,7 @@ async fn replayed_bulk_attachment_forbidden_delivers_plain_text() {
     let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Forbidden).await;
     let before = f.app.log_delivery_failures.load(Ordering::Relaxed);
     replay_failed_automod_bulk(&f, &http).await;
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     assert_eq!(
         seen.len(),
         2,
@@ -4869,7 +4867,7 @@ async fn replayed_filtered_bulk_attachment_fallback_omits_retained_text() {
     prepare_replayed_automod_bulk(&f, Some(r#"{"users":["42"],"channels":[]}"#)).await;
     let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Forbidden).await;
     replay_failed_automod_bulk(&f, &http).await;
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(
         seen.iter()
@@ -4892,8 +4890,8 @@ async fn replayed_bulk_attachment_timeout_or_cancel_or_server_error_is_not_resen
     let (http, requests, server) = replay_attachment_proxy(ReplayAttachmentProxy::Hang).await;
     let before = f.app.log_delivery_failures.load(Ordering::Relaxed);
     replay_failed_automod_bulk(&f, &http).await;
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert!(request_names_transcript(&requests.lock().unwrap()[0]));
+    assert_eq!(requests.lock().len(), 1);
+    assert!(request_names_transcript(&requests.lock()[0]));
     assert!(f.app.log_delivery_failures.load(Ordering::Relaxed) > before);
     server.abort();
 
@@ -4909,7 +4907,7 @@ async fn replayed_bulk_attachment_timeout_or_cancel_or_server_error_is_not_resen
     replay_failed_automod_bulk(&f, &http).await;
     watcher.abort();
     assert_eq!(
-        requests.lock().unwrap().len(),
+        requests.lock().len(),
         1,
         "cancellation must not send the plain-text fallback"
     );
@@ -4920,7 +4918,7 @@ async fn replayed_bulk_attachment_timeout_or_cancel_or_server_error_is_not_resen
     let (http, requests, server) =
         replay_attachment_proxy(ReplayAttachmentProxy::ServerError).await;
     replay_failed_automod_bulk(&f, &http).await;
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().len(), 1);
     server.abort();
 }
 
@@ -4967,7 +4965,7 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
         &removal,
     )
     .await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     let retained = replay_snapshot("bulk fallback body");
     let mut transcript = BulkTranscript::new(1);
     transcript.keep_pending_automod(MessageId::new(123));
@@ -4982,7 +4980,7 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
     .await;
     assert_eq!(outcome, BulkDeliveryOutcome::Ambiguous);
     assert_eq!(
-        requests.lock().unwrap().len(),
+        requests.lock().len(),
         1,
         "the timed-out attempt still handed the transcript to Discord"
     );
@@ -4996,9 +4994,9 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
     )
     .await;
     assert!(
-        sink.messages.lock().unwrap().is_empty(),
+        sink.messages.lock().is_empty(),
         "ambiguous timeout must not resend the deferred replay: {:?}",
-        sink.messages.lock().unwrap()
+        sink.messages.lock()
     );
     server.abort();
 
@@ -5020,7 +5018,7 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
         &removal,
     )
     .await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     let retained = replay_snapshot("bulk fallback body");
     let mut transcript = BulkTranscript::new(1);
     transcript.keep_pending_automod(MessageId::new(123));
@@ -5034,7 +5032,7 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
     )
     .await;
     assert_eq!(outcome, BulkDeliveryOutcome::Failed);
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().len(), 1);
     settle_bulk_delivery(
         &f.app,
         &sink,
@@ -5047,7 +5045,6 @@ async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
     let bodies: Vec<String> = sink
         .messages
         .lock()
-        .unwrap()
         .iter()
         .map(|(channel, body)| format!("{channel} {body}"))
         .collect();
@@ -5094,10 +5091,10 @@ async fn sequenced_bulk_proxy(
                 let Some(request) = read_proxied_request(&mut stream).await else {
                     return;
                 };
-                saved.lock().unwrap().push(request);
+                saved.lock().push(request);
                 counter.fetch_add(1, Ordering::SeqCst);
                 let reply = {
-                    let mut pending = replies.lock().unwrap();
+                    let mut pending = replies.lock();
                     if pending.is_empty() {
                         SequencedProxyReply::Status {
                             status: 500,
@@ -5165,7 +5162,7 @@ async fn defer_inflight_bulk_only(f: &Fixture) -> Sink {
         &removal,
     )
     .await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     sink
 }
 
@@ -5220,12 +5217,12 @@ async fn truncated_success_body_stays_ambiguous_for_attachment_fallback_and_coun
     .await;
     assert_eq!(outcome, BulkDeliveryOutcome::Ambiguous);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(request_names_transcript(&requests.lock().unwrap()[0]));
+    assert!(request_names_transcript(&requests.lock()[0]));
     settle_pending_bulk(&f, &sink, outcome).await;
     assert!(
-        sink.messages.lock().unwrap().is_empty(),
+        sink.messages.lock().is_empty(),
         "a truncated success released the deferred replay: {:?}",
-        sink.messages.lock().unwrap()
+        sink.messages.lock()
     );
     server.abort();
 
@@ -5263,7 +5260,7 @@ async fn truncated_success_body_stays_ambiguous_for_attachment_fallback_and_coun
         "the first text part's read error must not send another part"
     );
     settle_pending_bulk(&f, &sink, outcome).await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     server.abort();
 
     let f = Fixture::with_timeout(30);
@@ -5294,11 +5291,11 @@ async fn truncated_success_body_stays_ambiguous_for_attachment_fallback_and_coun
     assert_eq!(outcome, BulkDeliveryOutcome::Ambiguous);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
-        !request_names_transcript(&requests.lock().unwrap()[0]),
+        !request_names_transcript(&requests.lock()[0]),
         "the filtered send attached the transcript"
     );
     settle_pending_bulk(&f, &sink, outcome).await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     server.abort();
 
     let f = Fixture::with_timeout(30);
@@ -5328,7 +5325,6 @@ async fn truncated_success_body_stays_ambiguous_for_attachment_fallback_and_coun
     let bodies: Vec<String> = sink
         .messages
         .lock()
-        .unwrap()
         .iter()
         .map(|(channel, body)| format!("{channel} {body}"))
         .collect();
@@ -5367,7 +5363,7 @@ async fn partly_sent_bulk_text_fallback_stays_ambiguous_after_rejection() {
     assert_eq!(outcome, BulkDeliveryOutcome::Ambiguous);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     {
-        let requests = requests.lock().unwrap();
+        let requests = requests.lock();
         assert!(request_names_transcript(&requests[0]));
         assert!(
             requests[1..]
@@ -5376,7 +5372,7 @@ async fn partly_sent_bulk_text_fallback_stays_ambiguous_after_rejection() {
         );
     }
     settle_pending_bulk(&f, &sink, outcome).await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     server.abort();
 }
 
@@ -5440,7 +5436,7 @@ pub(super) async fn scripted_discord_proxy(
             }
             counter.fetch_add(1, Ordering::SeqCst);
             let reply = {
-                let mut pending = replies.lock().unwrap();
+                let mut pending = replies.lock();
                 if pending.is_empty() {
                     ScriptedHttpReply {
                         status: 500,
@@ -6956,7 +6952,7 @@ async fn routine_report_retries_slot_admission_and_expires_within_its_deadline()
             tokio::time::resume();
         }
     }
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -6995,7 +6991,7 @@ async fn queued_bulk_transcript_expires_before_attachment_and_text_fallback() {
     expiry_clock.store(expired.expires_at_ms, Ordering::SeqCst);
     drop(held);
     let outcome = send.await;
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     server.abort();
     let _ = server.await;
     assert_eq!(outcome, BulkDeliveryOutcome::Delivered);
@@ -7036,7 +7032,7 @@ async fn delivery_renders_custom_template_as_description_with_event_accent_and_c
         .await,
         Delivery::Sent
     );
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     let payload = &messages[0].1;
     assert_eq!(payload["embeds"][0]["title"], "Message deleted");
     assert_eq!(
@@ -7088,7 +7084,7 @@ async fn message_edit_template_without_channel_skips_the_source_channel_lookup()
     )
     .await;
     server.abort();
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     assert_eq!(edit_source_channel_gets(&seen), 0, "{seen:?}");
     assert_eq!(delivery, Delivery::Sent);
     assert_eq!(seen.len(), 1, "{seen:?}");
@@ -7137,7 +7133,7 @@ async fn message_edit_blocked_destination_skips_the_source_lookup_even_if_it_rec
         .await,
         Delivery::Failed
     );
-    let first = request_text(&requests.lock().unwrap());
+    let first = request_text(&requests.lock());
     assert_eq!(edit_source_channel_gets(&first), 1, "{first:?}");
     assert_eq!(first.len(), 2, "{first:?}");
     let delivery = emit_to(
@@ -7148,7 +7144,7 @@ async fn message_edit_blocked_destination_skips_the_source_lookup_even_if_it_rec
         uncached_edit_source_vars(),
     )
     .await;
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     assert_eq!(
         edit_source_channel_gets(&seen[first.len()..]),
         0,
@@ -7171,7 +7167,7 @@ async fn message_edit_blocked_destination_skips_the_source_lookup_even_if_it_rec
         )
         .await;
     server.abort();
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     let after_recovery = &seen[first.len()..];
     assert_eq!(edit_source_channel_gets(after_recovery), 0, "{seen:?}");
     assert_eq!(delivery, Delivery::Sent);
@@ -7213,7 +7209,7 @@ async fn message_edit_template_with_channel_still_resolves_the_source_name() {
         Delivery::Sent
     );
     server.abort();
-    let seen = request_text(&requests.lock().unwrap());
+    let seen = request_text(&requests.lock());
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert_eq!(edit_source_channel_gets(&seen[..1]), 1, "{seen:?}");
     assert!(
@@ -7321,7 +7317,7 @@ async fn bounded_report_embeds() -> Vec<serde_json::Value> {
         emit_to(&f.app, &sink, guild, "automod", custom).await,
         Delivery::Sent
     );
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     messages
         .iter()
         .map(|(_, payload)| payload.clone())

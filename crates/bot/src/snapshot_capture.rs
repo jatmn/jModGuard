@@ -3414,7 +3414,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(requests.lock().unwrap().is_empty());
+        assert!(requests.lock().is_empty());
 
         drop(writer);
         let saved = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3446,7 +3446,7 @@ mod tests {
         assert!(cleanup_worker.await.unwrap_err().is_cancelled());
         drop(cleanup);
         drop((app, healthy_store, store));
-        assert!(requests.lock().unwrap().is_empty());
+        assert!(requests.lock().is_empty());
 
         let restarted = BotState::new(Default::default(), db::Db::open(&path, 1).unwrap()).unwrap();
         restarted.activation.mark_lock_held(true);
@@ -3481,7 +3481,6 @@ mod tests {
         assert_eq!(
             requests
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|body| body.starts_with("POST "))
                 .count(),
@@ -3875,7 +3874,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingSink {
-        messages: std::sync::Mutex<Vec<String>>,
+        messages: parking_lot::Mutex<Vec<String>>,
     }
 
     #[serenity::async_trait]
@@ -3887,7 +3886,6 @@ mod tests {
         ) -> anyhow::Result<()> {
             self.messages
                 .lock()
-                .unwrap()
                 .push(format!("{channel} {}", serde_json::to_value(message)?));
             Ok(())
         }
@@ -3964,7 +3962,7 @@ mod tests {
             .await;
 
         {
-            let requests = bodies.lock().unwrap();
+            let requests = bodies.lock();
             let [request] = requests.as_slice() else {
                 panic!("expected only the leave log POST, got {requests:?}");
             };
@@ -4307,13 +4305,13 @@ mod tests {
     }
 
     async fn wait_for_body(
-        bodies: &std::sync::Mutex<Vec<String>>,
+        bodies: &parking_lot::Mutex<Vec<String>>,
         what: &str,
         matches: impl Fn(&str) -> bool,
     ) -> String {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let sent = bodies.lock().unwrap().clone();
+            let sent = bodies.lock().clone();
             if let Some(body) = sent.iter().find(|body| matches(body)) {
                 return body.clone();
             }
@@ -4490,7 +4488,7 @@ mod tests {
             .await
             .unwrap();
         server.abort();
-        let requests = bodies.lock().unwrap();
+        let requests = bodies.lock();
         let reports: Vec<_> = requests
             .iter()
             .filter(|body| body.starts_with("POST ") && body.contains("Message edited"))
@@ -5316,7 +5314,7 @@ mod tests {
             .acquire_many_owned(32)
             .await
             .unwrap();
-        let requests = bodies.lock().unwrap();
+        let requests = bodies.lock();
         let reports: Vec<_> = requests
             .iter()
             .filter(|body| body.starts_with("POST ") && body.contains("Message edited"))
@@ -5564,7 +5562,7 @@ mod tests {
             &removal,
         )
         .await;
-        let messages = sink.messages.lock().unwrap();
+        let messages = sink.messages.lock();
         assert_eq!(messages.len(), 1, "{messages:?}");
         drop(held);
         drop(app);
@@ -5621,13 +5619,13 @@ mod tests {
 
     async fn recording_delete_proxy() -> (
         Arc<serenity::http::Http>,
-        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bodies = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&bodies);
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -5671,7 +5669,6 @@ mod tests {
                 }
                 recorded
                     .lock()
-                    .unwrap()
                     .push(String::from_utf8_lossy(&request).into_owned());
                 let (status, body) = if archived_thread {
                     (
@@ -5754,7 +5751,7 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let sent = bodies.lock().unwrap().clone();
+            let sent = bodies.lock().clone();
             if sent.iter().any(|body| {
                 body.contains("Bad words") && body.contains("123") && body.contains("901")
             }) {
@@ -5867,7 +5864,7 @@ mod tests {
             &removal,
         )
         .await;
-        let messages = sink.messages.lock().unwrap();
+        let messages = sink.messages.lock();
         assert_eq!(
             messages.len(),
             1,
@@ -5973,9 +5970,9 @@ mod tests {
         )
         .await;
         assert!(
-            sink.messages.lock().unwrap().is_empty(),
+            sink.messages.lock().is_empty(),
             "bulk-only success has no individual destination: {:?}",
-            sink.messages.lock().unwrap()
+            sink.messages.lock()
         );
         let still = blocked + 1;
         app.automod_delete_marks
@@ -6410,7 +6407,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while requests
                 .lock()
-                .unwrap()
                 .iter()
                 .filter(|request| request.starts_with("PUT "))
                 .count()

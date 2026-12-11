@@ -7,8 +7,9 @@
 
 use crate::db::{self, Db};
 use crate::{set_process_ready, shutdown_signal};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -256,13 +257,13 @@ impl Activation {
     ) {
         let (entered, paused) = tokio::sync::oneshot::channel();
         let (resume, release) = tokio::sync::oneshot::channel();
-        *self.recovery_read_pause.lock().unwrap() = Some(RecoveryReadPause { entered, release });
+        *self.recovery_read_pause.lock() = Some(RecoveryReadPause { entered, release });
         (paused, resume)
     }
 
     #[cfg(test)]
     pub(crate) async fn wait_for_recovery_read_release(&self) {
-        let pause = self.recovery_read_pause.lock().unwrap().take();
+        let pause = self.recovery_read_pause.lock().take();
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
             let _ = pause.release.await;
@@ -299,22 +300,13 @@ impl Activation {
 
     #[cfg(test)]
     pub fn renewal_loop_stopped_at(&self) -> Option<Instant> {
-        *self
-            .renewal_loop_stopped_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self.renewal_loop_stopped_at.lock()
     }
 
     #[cfg(test)]
     pub fn set_lease_window(&self, ttl: Duration, margin: Duration) {
-        *self
-            .lease_ttl
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ttl;
-        *self
-            .lease_margin
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = margin;
+        *self.lease_ttl.lock() = ttl;
+        *self.lease_margin.lock() = margin;
     }
 
     pub fn instance(&self) -> &str {
@@ -425,10 +417,7 @@ impl Activation {
     }
 
     pub fn mark_lock_held(&self, held: bool) {
-        self.authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .ownership = if held {
+        self.authority.lock().ownership = if held {
             LeaseOwnership::Held
         } else {
             LeaseOwnership::Waiting
@@ -436,11 +425,7 @@ impl Activation {
     }
 
     fn lease_held(&self) -> bool {
-        self.authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .ownership
-            == LeaseOwnership::Held
+        self.authority.lock().ownership == LeaseOwnership::Held
     }
 
     fn recording_cut_off(&self) -> bool {
@@ -483,10 +468,7 @@ impl Activation {
     fn lease_ttl(&self) -> Duration {
         #[cfg(test)]
         {
-            *self
-                .lease_ttl
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            *self.lease_ttl.lock()
         }
         #[cfg(not(test))]
         {
@@ -497,10 +479,7 @@ impl Activation {
     fn lease_margin(&self) -> Duration {
         #[cfg(test)]
         {
-            *self
-                .lease_margin
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            *self.lease_margin.lock()
         }
         #[cfg(not(test))]
         {
@@ -515,11 +494,7 @@ impl Activation {
     }
 
     fn authority_deadline(&self) -> Option<Instant> {
-        self.authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .horizon
-            .deadline()
+        self.authority.lock().horizon.deadline()
     }
 
     /// A successful claim starts at `requested_at`, which is captured before the
@@ -530,18 +505,11 @@ impl Activation {
         }
         let window = self.lease_ttl().saturating_sub(self.lease_margin());
         let deadline = requested_at.checked_add(window).unwrap_or(requested_at);
-        self.authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .horizon = AuthorityHorizon::ConfirmedUntil(deadline);
+        self.authority.lock().horizon = AuthorityHorizon::ConfirmedUntil(deadline);
     }
 
     fn authority_current(&self) -> bool {
-        self.authority
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .horizon
-            .is_current()
+        self.authority.lock().horizon.is_current()
     }
 }
 
@@ -700,7 +668,7 @@ fn renewal_loop(
                     if fault {
                         #[cfg(test)]
                         {
-                            let delay = *activation.renewal_fault_delay.lock().unwrap();
+                            let delay = *activation.renewal_fault_delay.lock();
                             tokio::time::sleep(delay).await;
                         }
                         Err(anyhow::anyhow!("active-bot lease renewal failed: connection reset"))
@@ -815,8 +783,7 @@ fn renewal_loop(
         {
             *activation
                 .renewal_loop_stopped_at
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+                .lock() = Some(Instant::now());
         }
         if !activation.is_shutting_down() {
             // Cut off Discord work before exiting, even if the task ended after
@@ -936,7 +903,7 @@ pub async fn claim_writer_lease(
     let _renewal = spawn_renewal(db.clone(), Arc::clone(activation), tenant.cloned());
     #[cfg(test)]
     {
-        let delay = *activation.startup_delay.lock().unwrap();
+        let delay = *activation.startup_delay.lock();
         tokio::time::sleep(delay).await;
     }
     if db.leased_generation() != previous
@@ -1242,7 +1209,7 @@ mod tests {
             let activation = Activation::new();
             assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
             let before = activation.authority_deadline();
-            *activation.renewal_fault_delay.lock().unwrap() = Duration::from_millis(10);
+            *activation.renewal_fault_delay.lock() = Duration::from_millis(10);
             activation.fail_next_renewal();
             let log = CapturedLog::default();
             tokio::time::pause();
@@ -1360,7 +1327,7 @@ mod tests {
             .unwrap()
         };
         let before_row = read_lease();
-        *activation.renewal_fault_delay.lock().unwrap() = Duration::from_secs(3);
+        *activation.renewal_fault_delay.lock() = Duration::from_secs(3);
         activation.fail_next_renewal();
         let began = Instant::now();
         let renewal = spawn_renewal(db.clone(), Arc::clone(&activation), None);
@@ -1401,7 +1368,7 @@ mod tests {
         assert!(wait_for_writer_lock(&db, &activation).await.unwrap());
         let window = Duration::from_secs(10);
         let deadline = Instant::now() + window;
-        activation.authority.lock().unwrap().horizon = AuthorityHorizon::ConfirmedUntil(deadline);
+        activation.authority.lock().horizon = AuthorityHorizon::ConfirmedUntil(deadline);
         activation.fail_next_renewal();
         let retrying = Arc::clone(&activation);
         let faults = tokio::spawn(async move {
@@ -1664,7 +1631,7 @@ mod tests {
         activation.set_lease_window(Duration::from_secs(20), LEASE_SAFETY_MARGIN);
         // Startup work outlasts this deliberately shorter 15s authority window.
         // Keep the real cadence so concurrent DB tests cannot exhaust a tiny TTL.
-        *activation.startup_delay.lock().unwrap() = Duration::from_secs(16);
+        *activation.startup_delay.lock() = Duration::from_secs(16);
         let started = Instant::now();
         assert!(
             claim_writer_lease("", &db, &activation, Some(&tenant))
@@ -1811,7 +1778,6 @@ mod tests {
             EXIT_CODE.store(code, Ordering::Release);
             let path = LEASE_CHECK_DB
                 .lock()
-                .unwrap()
                 .as_ref()
                 .expect("lease check path")
                 .clone();
@@ -1825,7 +1791,7 @@ mod tests {
             );
         }
         let (path, db) = temp_db("lease-release-exit");
-        *LEASE_CHECK_DB.lock().unwrap() = Some(path.clone());
+        *LEASE_CHECK_DB.lock() = Some(path.clone());
         let mut activation = Activation::new();
         activation.set_lease_window(Duration::from_secs(4), Duration::from_secs(1));
         Arc::get_mut(&mut activation).unwrap().exit_hook = lost_lease_exit_hook;
@@ -1883,7 +1849,7 @@ mod tests {
             .unwrap(),
             "replacement must claim as soon as the lost holder releases its row"
         );
-        *LEASE_CHECK_DB.lock().unwrap() = None;
+        *LEASE_CHECK_DB.lock() = None;
         drop(db);
         cleanup(&path);
     }

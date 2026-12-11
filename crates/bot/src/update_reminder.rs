@@ -76,17 +76,15 @@ mod tests {
         Body, Request, Response, Server,
         service::{make_service_fn, service_fn},
     };
-    use std::{
-        convert::Infallible,
-        sync::{Arc, Mutex},
-    };
+    use parking_lot::Mutex;
+    use std::{convert::Infallible, sync::Arc};
 
     #[derive(Clone, Default)]
     struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogCapture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            self.0.lock().extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
@@ -118,7 +116,7 @@ mod tests {
                         let body: serde_json::Value = serde_json::from_slice(
                             &hyper::body::to_bytes(request.into_body()).await.unwrap(),
                         ).unwrap();
-                        captured.lock().unwrap().push((path.clone(), body));
+                        captured.lock().push((path.clone(), body));
                         let (status, body) = if path.ends_with("/users/@me/channels") {
                             (200, serde_json::json!({"id":"555", "type":1, "recipients":[{"id":"91","username":"admin","discriminator":0}]}))
                         } else if dm_fails {
@@ -174,10 +172,7 @@ mod tests {
             .await
             .unwrap();
         send_pending(&app, &http).await;
-        assert!(
-            requests.lock().unwrap().is_empty(),
-            "queued is not completed"
-        );
+        assert!(requests.lock().is_empty(), "queued is not completed");
         if update_succeeds {
             db::record_component_running(
                 &app.db,
@@ -209,11 +204,11 @@ mod tests {
         app.activation.mark_lock_held(true);
         send_pending(&app, &http).await;
         if dm_fails {
-            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let output = String::from_utf8(logs.0.lock().clone()).unwrap();
             assert!(output.contains("container image reminder DM failed"));
         }
         if update_succeeds {
-            let calls = requests.lock().unwrap();
+            let calls = requests.lock();
             assert_eq!(calls.len(), 2);
             assert_eq!(calls[0].1["recipient_id"], "91");
             assert!(calls[1].0.ends_with("/channels/555/messages"));
@@ -227,7 +222,7 @@ mod tests {
                 serde_json::json!([])
             );
         } else {
-            assert!(requests.lock().unwrap().is_empty());
+            assert!(requests.lock().is_empty());
         }
         let state = db::component_update(&app.db, component).await.unwrap();
         if update_succeeds {
@@ -242,10 +237,7 @@ mod tests {
             assert!(state.installed.is_none());
         }
         send_pending(&app, &http).await;
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            if update_succeeds { 2 } else { 0 }
-        );
+        assert_eq!(requests.lock().len(), if update_succeeds { 2 } else { 0 });
         server.abort();
         let _ = server.await;
         drop(app);

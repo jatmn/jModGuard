@@ -534,6 +534,8 @@ require_clippy_entries crates/bot/clippy.toml \
   'setting:allow-expect-in-tests=true' \
   'disallowed-types:jmodguard::db::enrollments::ConfigurationScope' \
   'disallowed-types:jmodguard::db::enrollments::ConfigurationWriteScope' \
+  'disallowed-types:std::sync::Mutex' \
+  'disallowed-types:std::sync::RwLock' \
   'disallowed-methods:jmodguard::db::settings::patch_enrolled_settings' \
   'disallowed-methods:jmodguard::db::configuration::copy_enrolled_guild_config' \
   'disallowed-methods:jmodguard::db::configuration::upsert_enrolled_rule' \

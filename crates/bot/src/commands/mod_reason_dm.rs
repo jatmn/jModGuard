@@ -590,10 +590,11 @@ mod tests {
 
     #[tokio::test]
     async fn kick_reason_dm_opens_channel_before_member_removal() {
+        use parking_lot::Mutex;
         use serenity::model::event::GuildCreateEvent;
         use serenity::model::guild::{Guild, Member};
         use serenity::model::id::{ChannelId, GuildId, UserId};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const GUILD: u64 = 10;
@@ -633,7 +634,7 @@ mod tests {
                 } else {
                     "other"
                 };
-                seq.lock().unwrap().push(label);
+                seq.lock().push(label);
                 let (status, body) = if label == "dm_open" {
                     (200, FIXTURE_PRIVATE_CHANNEL_JSON)
                 } else if label == "dm_say" {
@@ -721,7 +722,7 @@ mod tests {
             .expect("kick should succeed against fixture proxy");
         server.abort();
 
-        let order = sequence.lock().unwrap().clone();
+        let order = sequence.lock().clone();
         let dm_open = order.iter().position(|step| *step == "dm_open");
         let dm_say = order.iter().position(|step| *step == "dm_say");
         let kick_step = order.iter().position(|step| *step == "kick");
@@ -741,10 +742,11 @@ mod tests {
 
     #[tokio::test]
     async fn kick_reason_dm_then_kick_403_sends_followup_and_error_includes_dm_clause() {
+        use parking_lot::Mutex;
         use serenity::model::event::GuildCreateEvent;
         use serenity::model::guild::{Guild, Member};
         use serenity::model::id::{ChannelId, GuildId, UserId};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const GUILD: u64 = 10;
@@ -792,7 +794,6 @@ mod tests {
                         .unwrap_or(request.len());
                     captured
                         .lock()
-                        .unwrap()
                         .push(String::from_utf8_lossy(&request[body_start..]).to_string());
                 }
                 let (status, body) = if label == "dm_open" {
@@ -889,7 +890,7 @@ mod tests {
             "operator error must include DM status: {error_text}"
         );
 
-        let messages = bodies.lock().unwrap().clone();
+        let messages = bodies.lock().clone();
         assert!(
             messages
                 .iter()

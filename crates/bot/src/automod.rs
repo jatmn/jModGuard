@@ -2729,10 +2729,10 @@ mod tests {
     use super::{AutomodEngine, MsgCtx, PendingAction, execute_pending_with};
 
     #[derive(Clone)]
-    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct CapturedLog(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
     impl std::io::Write for CapturedLog {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            self.0.lock().write(bytes)
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -2740,7 +2740,7 @@ mod tests {
     }
 
     fn captured_log_dispatch() -> (CapturedLog, tracing::Dispatch) {
-        let log = CapturedLog(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let log = CapturedLog(std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())));
         let writer = log.clone();
         let subscriber = tracing::Dispatch::new(
             tracing_subscriber::fmt()
@@ -4607,7 +4607,7 @@ mod tests {
             Some((method, path))
         }
 
-        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -4633,10 +4633,7 @@ mod tests {
                 let Some((method, path)) = read_request(&mut stream) else {
                     continue;
                 };
-                server_lines
-                    .lock()
-                    .unwrap()
-                    .push(format!("{method} {path}"));
+                server_lines.lock().push(format!("{method} {path}"));
                 let response =
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(response.as_bytes());
@@ -4811,7 +4808,7 @@ mod tests {
         .await;
         drop(stop_guard);
         let _ = server.join();
-        let seen = lines.lock().unwrap().clone();
+        let seen = lines.lock().clone();
         assert!(
             seen.iter().any(|line| {
                 line.starts_with("DELETE ") && line.contains(&format!("/messages/{MESSAGE}"))
@@ -4827,7 +4824,7 @@ mod tests {
                 .all(|line| !(line.starts_with("DELETE ") && line.contains("/members/"))),
             "unknown mention permission must not kick: {seen:?}"
         );
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         assert!(
             output.contains("WARN")
                 && output.contains(jmodguard::custom_rules::UNKNOWN_MENTION_PERMISSION_WARNING),
@@ -4922,7 +4919,7 @@ mod tests {
             Some((parts.next()?.to_string(), parts.next()?.to_string()))
         }
 
-        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lines = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -4944,10 +4941,7 @@ mod tests {
                         let Some((method, path)) = read_request(&mut stream) else {
                             continue;
                         };
-                        server_lines
-                            .lock()
-                            .unwrap()
-                            .push(format!("{method} {path}"));
+                        server_lines.lock().push(format!("{method} {path}"));
                         let response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(response.as_bytes());
                         let _ = stream.flush();
@@ -5040,8 +5034,8 @@ mod tests {
         .await;
         drop(stop_guard);
         let _ = server.join();
-        let seen = lines.lock().unwrap().clone();
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let seen = lines.lock().clone();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         drop(app);
         let _ = std::fs::remove_file(&path);
         crate::tenant::remove_sidecars(&path);
@@ -5278,7 +5272,7 @@ mod tests {
                             method,
                             path,
                             entered: tokio::sync::Notify::new(),
-                            release: std::sync::Mutex::new(Some(release_rx)),
+                            release: parking_lot::Mutex::new(Some(release_rx)),
                         }),
                         ..Default::default()
                     })
@@ -5449,7 +5443,7 @@ mod tests {
                 method,
                 path: "/api/v10/guilds/10/bans/99",
                 entered: tokio::sync::Notify::new(),
-                release: std::sync::Mutex::new(Some(release_rx)),
+                release: parking_lot::Mutex::new(Some(release_rx)),
             }),
             ..Default::default()
         });
@@ -5616,7 +5610,7 @@ mod tests {
                         method: "PUT",
                         path: "/api/v10/guilds/10/bans/99",
                         entered: tokio::sync::Notify::new(),
-                        release: std::sync::Mutex::new(Some(release_rx)),
+                        release: parking_lot::Mutex::new(Some(release_rx)),
                     }),
                     ..Default::default()
                 });
@@ -6103,7 +6097,7 @@ mod tests {
                     );
                     execute().await;
                     assert_eq!(
-                        stub.lines.lock().unwrap().as_slice(),
+                        stub.lines.lock().as_slice(),
                         request.as_slice(),
                         "{action} with {kind} after {scope}"
                     );
@@ -6214,7 +6208,7 @@ mod tests {
                     method,
                     path,
                     entered: tokio::sync::Notify::new(),
-                    release: std::sync::Mutex::new(Some(release_rx)),
+                    release: parking_lot::Mutex::new(Some(release_rx)),
                 }),
                 member: Some(member),
                 ..Default::default()
@@ -6283,13 +6277,13 @@ mod tests {
         method: &'static str,
         path: &'static str,
         entered: tokio::sync::Notify,
-        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        release: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl DiscordRequestGate {
         fn wait_if_selected(&self, method: &str, path: &str) {
             if method == self.method && path == self.path {
-                let release = self.release.lock().unwrap().take();
+                let release = self.release.lock().take();
                 if let Some(release) = release {
                     self.entered.notify_one();
                     let _ = release.blocking_recv();
@@ -6302,8 +6296,8 @@ mod tests {
     struct ReplyRequests {
         gate: Option<DiscordRequestGate>,
         member: Option<serenity::model::guild::Member>,
-        posts: std::sync::Mutex<Vec<serde_json::Value>>,
-        logs: std::sync::Mutex<Vec<serde_json::Value>>,
+        posts: parking_lot::Mutex<Vec<serde_json::Value>>,
+        logs: parking_lot::Mutex<Vec<serde_json::Value>>,
         sent_at: std::sync::OnceLock<Instant>,
         deleted_at: std::sync::OnceLock<Instant>,
         deleted: tokio::sync::Notify,
@@ -6364,7 +6358,7 @@ mod tests {
                     method: "DELETE",
                     path: DELETE,
                     entered: tokio::sync::Notify::new(),
-                    release: std::sync::Mutex::new(Some(release_rx)),
+                    release: parking_lot::Mutex::new(Some(release_rx)),
                 }),
                 ..Default::default()
             });
@@ -6433,7 +6427,7 @@ mod tests {
                 }
                 assert!(execution.await);
             }
-            let observed = requests.posts.lock().unwrap().clone();
+            let observed = requests.posts.lock().clone();
             if edit == BeforeDispatch
                 && observed
                     .first()
@@ -6784,7 +6778,7 @@ mod tests {
                 method,
                 path,
                 entered: tokio::sync::Notify::new(),
-                release: std::sync::Mutex::new(Some(release_rx)),
+                release: parking_lot::Mutex::new(Some(release_rx)),
             }),
             ..Default::default()
         });
@@ -6892,7 +6886,7 @@ mod tests {
         };
         assert_eq!(seen, expected);
         {
-            let logs = requests.logs.lock().unwrap();
+            let logs = requests.logs.lock();
             if matches!(wait, DiscordWait::Delete | DiscordWait::DeleteAfterLog) {
                 assert_eq!(logs.len(), 1);
                 let fields = logs[0]["embeds"][0]["fields"].as_array().unwrap();
@@ -7012,7 +7006,7 @@ mod tests {
             );
         }
         {
-            let posts = replies.posts.lock().unwrap();
+            let posts = replies.posts.lock();
             assert_eq!(posts.len(), 1);
             assert_eq!(
                 posts[0]["content"],
@@ -7127,7 +7121,7 @@ mod tests {
                 "POST /api/v10/channels/90/messages",
             ]
         );
-        let logs = replies.logs.lock().unwrap();
+        let logs = replies.logs.lock();
         assert_eq!(logs.len(), 4);
         let field = |index: usize, name: &str| {
             logs[index]["embeds"][0]["fields"]
@@ -7161,7 +7155,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(replies.posts.lock().unwrap().len(), 2);
+        assert_eq!(replies.posts.lock().len(), 2);
         drop(app);
         let _ = std::fs::remove_file(&path);
         crate::tenant::remove_sidecars(&path);
@@ -7170,8 +7164,8 @@ mod tests {
     struct DiscordStub {
         http: std::sync::Arc<serenity::http::Http>,
         cache: serenity::cache::Cache,
-        lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        ban_reasons: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        lines: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        ban_reasons: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
     }
@@ -7186,7 +7180,7 @@ mod tests {
             if let Some(server) = self.server.take() {
                 let _ = server.join();
             }
-            self.lines.lock().unwrap().clone()
+            self.lines.lock().clone()
         }
     }
 
@@ -7197,8 +7191,8 @@ mod tests {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
 
-            let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let ban_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let lines = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let ban_reasons = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let server_reasons = Arc::clone(&ban_reasons);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
@@ -7214,14 +7208,14 @@ mod tests {
                             let Some(request) = read_http_request(&mut stream) else {
                                 continue;
                             };
-                            server_lines.lock().unwrap().push(request.summary());
+                            server_lines.lock().push(request.summary());
                             if let Some(gate) =
                                 replies.as_ref().and_then(|fixture| fixture.gate.as_ref())
                             {
                                 gate.wait_if_selected(&request.method, &request.path);
                             }
                             if request.method == "PUT" && request.path.contains("/bans/") {
-                                server_reasons.lock().unwrap().push(request.reason);
+                                server_reasons.lock().push(request.reason);
                             }
                             if let Some(replies) = &replies
                                 && request.method == "DELETE"
@@ -7237,7 +7231,6 @@ mod tests {
                                 replies
                                     .logs
                                     .lock()
-                                    .unwrap()
                                     .push(serde_json::from_str(&request.body).unwrap());
                             }
                             let response = if request.method == "GET"
@@ -7255,7 +7248,7 @@ mod tests {
                                 && request.path == "/api/v10/channels/70/messages"
                             {
                                 let _ = replies.sent_at.set(Instant::now());
-                                let mut posts = replies.posts.lock().unwrap();
+                                let mut posts = replies.posts.lock();
                                 posts.push(serde_json::from_str(&request.body).unwrap());
                                 let id = 80 + posts.len();
                                 let body = serde_json::json!({
@@ -7624,7 +7617,7 @@ mod tests {
                 Some("GET /api/v10/guilds/10/members/99")
             );
         }
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         let deletes = seen
             .iter()
             .filter(|line| line.starts_with("DELETE ") && line.contains("/messages/42"))
@@ -7662,7 +7655,7 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            let reports = requests.logs.lock().unwrap();
+            let reports = requests.logs.lock();
             assert_eq!(reports.len(), 1);
             let fields = reports[0]["embeds"][0]["fields"].as_array().unwrap();
             let field = |name| {
@@ -7970,7 +7963,7 @@ mod tests {
         .with_subscriber(subscriber)
         .await;
         let seen = stub.finish();
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         assert!(
             seen.iter().all(|line| !line.contains("/bans/")),
             "a deleted dry-run custom rule must not ban: {seen:?}"
@@ -8029,7 +8022,7 @@ mod tests {
         .with_subscriber(subscriber)
         .await;
         let seen = stub.finish();
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         assert!(
             seen.iter().all(|line| !line.contains("/bans/")),
             "a failed custom-rule config read must not ban: {seen:?}"
@@ -8185,7 +8178,7 @@ mod tests {
         assert_ne!(tag.as_str(), copied_tag);
         assert_eq!(case.reason.as_deref(), Some("r".repeat(512).as_str()));
         {
-            let sent = sent_reasons.lock().unwrap();
+            let sent = sent_reasons.lock();
             assert_eq!(sent.len(), 1);
             assert_eq!(
                 sent[0],
@@ -8634,7 +8627,7 @@ mod tests {
         app.poll_config_version().await.unwrap();
         app.invalidate_configs();
 
-        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let bodies = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -8687,7 +8680,6 @@ mod tests {
                 }
                 server_bodies
                     .lock()
-                    .unwrap()
                     .push(String::from_utf8_lossy(&buf).into_owned());
                 let _ = stream.write_all(
                     b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -8744,7 +8736,7 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect(addr);
         let _ = server.join();
-        let logged = bodies.lock().unwrap().clone();
+        let logged = bodies.lock().clone();
         assert!(
             logged.iter().any(|body| body.contains("Message deleted")),
             "cancelled delete must replay plain message_delete, got {logged:?}"

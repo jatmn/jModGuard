@@ -5084,10 +5084,10 @@ mod tests {
         use std::io::Write;
 
         #[derive(Clone)]
-        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
         impl Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
+                self.0.lock().extend_from_slice(bytes);
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -5095,7 +5095,7 @@ mod tests {
             }
         }
 
-        let output = Capture(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let output = Capture(Arc::new(parking_lot::Mutex::new(Vec::new())));
         let writer = output.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -5140,7 +5140,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!result);
-        let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let logs = String::from_utf8(output.0.lock().clone()).unwrap();
         assert!(
             logs.contains("prefix check"),
             "must exercise the diagnostic"
@@ -5155,10 +5155,10 @@ mod tests {
         use std::thread;
 
         #[derive(Clone)]
-        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct Capture(Arc<parking_lot::Mutex<Vec<u8>>>);
         impl Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
+                self.0.lock().extend_from_slice(bytes);
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -5224,7 +5224,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let output = Capture(Arc::new(std::sync::Mutex::new(Vec::new())));
+            let output = Capture(Arc::new(parking_lot::Mutex::new(Vec::new())));
             let writer = output.clone();
             let subscriber = tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::DEBUG)
@@ -5234,7 +5234,7 @@ mod tests {
                 .finish();
             let _guard = tracing::subscriber::set_default(subscriber);
             for round in 0..ROUNDS {
-                output.0.lock().unwrap().clear();
+                output.0.lock().clear();
                 let mut msg = serenity::model::channel::Message::default();
                 msg.content = "SENTINEL_PRIVATE_MESSAGE".into();
                 msg.guild_id = Some(GuildId::new(10));
@@ -5250,7 +5250,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(!result);
-                let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+                let logs = String::from_utf8(output.0.lock().clone()).unwrap();
                 assert!(
                     logs.contains("prefix check"),
                     "round {round} missed the diagnostic"

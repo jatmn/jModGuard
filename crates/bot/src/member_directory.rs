@@ -243,13 +243,12 @@ pub(crate) enum MarkerSave {
 pub async fn begin_ban_attempt(app: &BotState, guild_id: u64, user_id: u64) -> PendingBan {
     let operation_id = db::guild_data::CaseId::new().as_str().to_owned();
     let user_key = user_id as i64;
-    let located = std::sync::Mutex::new(None);
+    let located = parking_lot::Mutex::new(None);
     let save = async {
         let (store, scope) = live(app, guild_id)
             .await
             .context("member directory scope unavailable")?;
-        *located.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some((store.clone(), scope.clone()));
+        *located.lock() = Some((store.clone(), scope.clone()));
         store
             .begin_member_ban_attempt(
                 scope,
@@ -272,9 +271,7 @@ pub async fn begin_ban_attempt(app: &BotState, guild_id: u64, user_id: u64) -> P
         guild_id,
         user_id: user_key,
         operation_id,
-        located: located
-            .into_inner()
-            .unwrap_or_else(|error| error.into_inner()),
+        located: located.into_inner(),
         save,
     }
 }

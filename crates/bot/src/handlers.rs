@@ -5187,12 +5187,12 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         let at_exit = Arc::new(tokio::sync::Notify::new());
         // Dropping the sender releases this and every later exit handoff.
         let (release_exit, exit_released) = std::sync::mpsc::channel::<()>();
-        let exit_released = std::sync::Mutex::new(exit_released);
+        let exit_released = parking_lot::Mutex::new(exit_released);
         app.set_member_sync_rate_limit_persist_exit_hook(Some(Arc::new({
             let at_exit = Arc::clone(&at_exit);
             move || {
                 at_exit.notify_one();
-                let _ = exit_released.lock().unwrap().recv();
+                let _ = exit_released.lock().recv();
             }
         })));
         handler

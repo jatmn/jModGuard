@@ -137,7 +137,7 @@ struct MockDiscord {
     valid_channel: bool,
     outcome: Outcome,
     calls: AtomicUsize,
-    unbans: std::sync::Mutex<Vec<(i64, i64, String)>>,
+    unbans: parking_lot::Mutex<Vec<(i64, i64, String)>>,
     checks: AtomicUsize,
     slow_authorization: bool,
     slow_unban: bool,
@@ -154,7 +154,7 @@ impl Default for MockDiscord {
             valid_channel: true,
             outcome: Outcome::succeeded("unbanned"),
             calls: AtomicUsize::new(0),
-            unbans: std::sync::Mutex::new(Vec::new()),
+            unbans: parking_lot::Mutex::new(Vec::new()),
             checks: AtomicUsize::new(0),
             slow_authorization: false,
             slow_unban: false,
@@ -202,10 +202,7 @@ impl DiscordActions for MockDiscord {
         Ok(self.valid_channel)
     }
     async fn unban(&self, guild: i64, user: i64, reason: &str) -> Outcome {
-        self.unbans
-            .lock()
-            .unwrap()
-            .push((guild, user, reason.to_owned()));
+        self.unbans.lock().push((guild, user, reason.to_owned()));
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.slow_unban {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -1722,15 +1719,16 @@ async fn rejected_completion_reports_outcome_without_overwriting_or_resending() 
         );
         return;
     }
+    use parking_lot::Mutex;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use tracing::instrument::WithSubscriber;
 
     #[derive(Clone)]
     struct CapturedLog(Arc<Mutex<Vec<u8>>>);
     impl Write for CapturedLog {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            self.0.lock().write(bytes)
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -1772,7 +1770,7 @@ async fn rejected_completion_reports_outcome_without_overwriting_or_resending() 
             .finish(),
     );
     for action in [unban(99), log_channel(Some(123))] {
-        log.0.lock().unwrap().clear();
+        log.0.lock().clear();
         let f = Fixture::new();
         let remote = matches!(action, Action::Unban { .. });
         // Keep the retired receipt until the placed-guild erasure worker runs.
@@ -1797,7 +1795,7 @@ async fn rejected_completion_reports_outcome_without_overwriting_or_resending() 
             .with_subscriber(subscriber.clone())
             .await
             .unwrap();
-        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(log.0.lock().clone()).unwrap();
         assert!(
             output.contains("bot action completion rejected"),
             "{output}"
@@ -2240,7 +2238,7 @@ async fn scheduler_combines_idle_checks_and_runs_actions_before_expiries() {
             .into_iter()
             .chain(expiry_due.then_some((GUILD, EXPIRY_USER, "Ban duration expired".into())))
             .collect();
-        assert_eq!(*discord.unbans.lock().unwrap(), expected);
+        assert_eq!(*discord.unbans.lock(), expected);
         if let Some(action) = action {
             assert_eq!(
                 f.persisted_status(&action).await,
@@ -2286,7 +2284,7 @@ async fn scheduler_checks_ban_expiry_after_an_advised_claim_timeout() {
 
         assert_eq!(f.persisted_status(&action).await, ("pending".into(), None));
         assert_eq!(
-            *discord.unbans.lock().unwrap(),
+            *discord.unbans.lock(),
             [(GUILD, EXPIRY_USER, "Ban duration expired".into())]
         );
         assert!(
@@ -2496,7 +2494,7 @@ async fn scheduler_revalidates_stale_hits_and_falls_back_on_an_advisory_error() 
         .await
         .unwrap();
     assert_eq!(
-        *discord.unbans.lock().unwrap(),
+        *discord.unbans.lock(),
         [
             (GUILD, ACTION_USER, "test reason".into()),
             (GUILD, EXPIRY_USER, "Ban duration expired".into()),
@@ -2537,7 +2535,7 @@ async fn timed_ban_dispatches_only_when_due_and_marks_unbanned() {
         .unwrap();
     assert_eq!(discord.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        *discord.unbans.lock().unwrap(),
+        *discord.unbans.lock(),
         vec![(10, 20, "Ban duration expired".into())]
     );
     let bans = db::list_bans(&f.db, 10, 10).await.unwrap();
@@ -2642,7 +2640,7 @@ async fn timed_ban_dispatch_rejects_rearmed_cancelled_replaced_and_blocked_claim
             .await
             .unwrap();
         assert_eq!(discord.calls.load(Ordering::SeqCst), 0, "{change}");
-        assert!(discord.unbans.lock().unwrap().is_empty(), "{change}");
+        assert!(discord.unbans.lock().is_empty(), "{change}");
 
         // Skipping stale work must leave the replacement state intact, and a
         // blocked claim leaves the ban for moderator follow-up.
@@ -2672,8 +2670,8 @@ async fn timed_ban_dispatch_rejects_rearmed_cancelled_replaced_and_blocked_claim
 struct PerGuildMembership {
     joined: std::collections::HashMap<i64, Option<i64>>,
     hang: bool,
-    checks: std::sync::Mutex<Vec<i64>>,
-    unbans: std::sync::Mutex<Vec<(i64, i64)>>,
+    checks: parking_lot::Mutex<Vec<i64>>,
+    unbans: parking_lot::Mutex<Vec<(i64, i64)>>,
 }
 #[serenity::async_trait]
 impl DiscordActions for PerGuildMembership {
@@ -2681,7 +2679,7 @@ impl DiscordActions for PerGuildMembership {
         panic!("expiry has no queued job")
     }
     async fn guild_joined_at_ns(&self, guild: i64) -> Result<Option<i64>> {
-        self.checks.lock().unwrap().push(guild);
+        self.checks.lock().push(guild);
         match self.joined.get(&guild) {
             Some(joined) => Ok(*joined),
             None if self.hang => std::future::pending().await,
@@ -2695,7 +2693,7 @@ impl DiscordActions for PerGuildMembership {
         panic!("expiry has no log channel")
     }
     async fn unban(&self, guild: i64, user: i64, _: &str) -> Outcome {
-        self.unbans.lock().unwrap().push((guild, user));
+        self.unbans.lock().push((guild, user));
         Outcome::succeeded("unbanned")
     }
 }
@@ -2722,7 +2720,7 @@ async fn timed_ban_expiry_defers_until_live_membership_is_confirmed() {
     expire_bans(&f.db, None, &discord, 103, &limits)
         .await
         .unwrap();
-    assert_eq!(*discord.unbans.lock().unwrap(), vec![(11, 20)]);
+    assert_eq!(*discord.unbans.lock(), vec![(11, 20)]);
     for guild in [10, 12, 13] {
         assert!(db::list_bans(&f.db, guild, 10).await.unwrap()[0].active);
     }
@@ -2733,7 +2731,7 @@ async fn timed_ban_expiry_defers_until_live_membership_is_confirmed() {
         .await
         .unwrap();
     assert_eq!(
-        *discord.unbans.lock().unwrap(),
+        *discord.unbans.lock(),
         [10, 12, 13]
             .map(|guild| (guild, 20, "Ban duration expired".to_owned()))
             .to_vec()
@@ -2774,14 +2772,10 @@ async fn timed_ban_expiry_skips_an_unavailable_guild_without_starving_later_guil
             .unwrap();
         // One failed check skips guild 10 for the rest of the poll and until
         // its retry time.
-        let checks = std::mem::take(&mut *discord.checks.lock().unwrap());
+        let checks = std::mem::take(&mut *discord.checks.lock());
         let expected = if poll == 0 { vec![10, 11] } else { vec![] };
         assert_eq!(checks, expected, "poll {poll}");
-        assert_eq!(
-            *discord.unbans.lock().unwrap(),
-            vec![(11, 30)],
-            "poll {poll}"
-        );
+        assert_eq!(*discord.unbans.lock(), vec![(11, 30)], "poll {poll}");
     }
     let bans = db::list_bans(&f.db, 10, 10).await.unwrap();
     assert_eq!(
@@ -2803,7 +2797,6 @@ async fn timed_ban_expiry_skips_an_unavailable_guild_without_starving_later_guil
     let mut lifted: Vec<_> = discord
         .unbans
         .lock()
-        .unwrap()
         .iter()
         .map(|(guild, user, _)| (*guild, *user))
         .collect();
@@ -2850,15 +2843,15 @@ async fn timed_ban_expiry_retry_delay_keeps_failing_guilds_from_starving_later_g
         expire_bans(&f.db, Some(&app), &discord, now, &limits)
             .await
             .unwrap();
-        std::mem::take(&mut *discord.checks.lock().unwrap())
+        std::mem::take(&mut *discord.checks.lock())
     };
 
     // The failing guilds spend the first poll's whole batch.
     assert_eq!(poll(200).await, failing);
-    assert!(discord.unbans.lock().unwrap().is_empty());
+    assert!(discord.unbans.lock().is_empty());
     // The next poll skips them until their saved retry time.
     assert_eq!(poll(215).await, vec![healthy]);
-    assert_eq!(*discord.unbans.lock().unwrap(), vec![(healthy, 20)]);
+    assert_eq!(*discord.unbans.lock(), vec![(healthy, 20)]);
     let transactions = probe.transactions();
     assert!(poll(259).await.is_empty());
     assert_eq!(
@@ -2890,7 +2883,6 @@ async fn timed_ban_expiry_retry_delay_keeps_failing_guilds_from_starving_later_g
         discord
             .unbans
             .lock()
-            .unwrap()
             .iter()
             .map(|(guild, _, _)| *guild)
             .collect::<Vec<_>>(),
@@ -2947,11 +2939,8 @@ async fn slow_failed_checks_then_a_healthy_guild(
     expire_bans(&f.db, Some(&app), &discord, clock(), &limits)
         .await
         .unwrap();
-    assert_eq!(
-        std::mem::take(&mut *discord.checks.lock().unwrap()),
-        failing
-    );
-    assert!(discord.unbans.lock().unwrap().is_empty());
+    assert_eq!(std::mem::take(&mut *discord.checks.lock()), failing);
+    assert!(discord.unbans.lock().is_empty());
     assert_eq!(clock(), 200 + i64::from(limits.batch_size) * timeout);
 
     // The next poll reaches the healthy guild even though the slow failures
@@ -2960,9 +2949,9 @@ async fn slow_failed_checks_then_a_healthy_guild(
     expire_bans(&f.db, Some(&app), &discord, second, &limits)
         .await
         .unwrap();
-    let checks = std::mem::take(&mut *discord.checks.lock().unwrap());
+    let checks = std::mem::take(&mut *discord.checks.lock());
     assert_eq!(checks.first(), Some(&healthy));
-    assert_eq!(*discord.unbans.lock().unwrap(), vec![(healthy, 20)]);
+    assert_eq!(*discord.unbans.lock(), vec![(healthy, 20)]);
     (app, failing, timeout, second, checks)
 }
 
@@ -3048,7 +3037,7 @@ async fn timed_ban_expiry_retries_cannot_fill_every_poll() {
             expire_bans(&f.db, Some(&app), discord, now, &limits)
                 .await
                 .unwrap();
-            if discord.unbans.lock().unwrap().contains(&(guild, 20)) {
+            if discord.unbans.lock().contains(&(guild, 20)) {
                 return Some(now);
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -3062,7 +3051,7 @@ async fn timed_ban_expiry_retries_cannot_fill_every_poll() {
         unbans: Default::default(),
     };
     assert_eq!(run(&discord, steady, healthy).await, None);
-    let checks = std::mem::take(&mut *discord.checks.lock().unwrap());
+    let checks = std::mem::take(&mut *discord.checks.lock());
     // Every failing guild kept being retried.
     for guild in &failing {
         assert!(checks.contains(guild), "guild {guild} never checked");
@@ -3255,7 +3244,7 @@ async fn timed_ban_expiry_passes_stale_retries_in_one_read_and_drops_them() {
             .await
             .unwrap();
         (
-            std::mem::take(&mut *discord.checks.lock().unwrap()),
+            std::mem::take(&mut *discord.checks.lock()),
             EXPIRY_SELECTIONS.get(),
         )
     };
@@ -3264,10 +3253,7 @@ async fn timed_ban_expiry_passes_stale_retries_in_one_read_and_drops_them() {
     // due ban: one read passes over every stale entry, and the full batch
     // still drops them.
     assert_eq!(poll(200).await, (vec![fresh, retried], 2));
-    assert_eq!(
-        *discord.unbans.lock().unwrap(),
-        vec![(fresh, 20), (retried, 20)]
-    );
+    assert_eq!(*discord.unbans.lock(), vec![(fresh, 20), (retried, 20)]);
     assert_eq!(app.expiry_check_retries.due(200), vec![failing]);
     // The later retry follows on the next poll and keeps its backoff.
     assert_eq!(poll(201).await, (vec![failing], 2));
@@ -3508,7 +3494,7 @@ async fn timed_ban_expiry_repairs_a_missed_rejoin_without_unbanning() {
 async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
     struct SlotProbe<'a> {
         app: &'a crate::state::BotState,
-        slot_free_during_unban: std::sync::Mutex<Vec<bool>>,
+        slot_free_during_unban: parking_lot::Mutex<Vec<bool>>,
     }
     #[serenity::async_trait]
     impl DiscordActions for SlotProbe<'_> {
@@ -3532,7 +3518,7 @@ async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
                 user as u64,
             )
             .is_ok();
-            self.slot_free_during_unban.lock().unwrap().push(free);
+            self.slot_free_during_unban.lock().push(free);
             Outcome::succeeded("unbanned")
         }
     }
@@ -3559,7 +3545,7 @@ async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
     expire_bans(&f.db, Some(&app), &discord, 100, &limits)
         .await
         .unwrap();
-    assert!(discord.slot_free_during_unban.lock().unwrap().is_empty());
+    assert!(discord.slot_free_during_unban.lock().is_empty());
     assert!(
         db::next_expired_ban(&f.db, 100, Vec::new(), Vec::new(), Vec::new())
             .await
@@ -3571,7 +3557,7 @@ async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
     expire_bans(&f.db, Some(&app), &discord, 100, &limits)
         .await
         .unwrap();
-    assert_eq!(*discord.slot_free_during_unban.lock().unwrap(), vec![false]);
+    assert_eq!(*discord.slot_free_during_unban.lock(), vec![false]);
     assert!(!db::list_bans(&f.db, 10, 10).await.unwrap()[0].active);
     // The slot is released after dispatch.
     drop(crate::member_directory::begin_command_ban_in_progress(&app, 10, 20).unwrap());
@@ -3579,7 +3565,7 @@ async fn timed_ban_expiry_holds_the_command_ban_slot_through_dispatch() {
 
 struct OwnerLeaveDiscord {
     membership: bool,
-    leaves: std::sync::Mutex<Vec<i64>>,
+    leaves: parking_lot::Mutex<Vec<i64>>,
     outcome: Outcome,
     checks: AtomicUsize,
 }
@@ -3604,7 +3590,7 @@ impl DiscordActions for OwnerLeaveDiscord {
         panic!("not an unban")
     }
     async fn leave_guild(&self, guild: i64) -> Outcome {
-        self.leaves.lock().unwrap().push(guild);
+        self.leaves.lock().push(guild);
         self.outcome
     }
 }
@@ -3631,14 +3617,14 @@ async fn owner_leave_dispatches_without_an_actor_membership_check() {
         let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
         let discord = OwnerLeaveDiscord {
             membership: true,
-            leaves: std::sync::Mutex::new(Vec::new()),
+            leaves: parking_lot::Mutex::new(Vec::new()),
             outcome,
             checks: AtomicUsize::new(0),
         };
         execute(&f.db, &discord, &claim, &WorkerLimits::default())
             .await
             .unwrap();
-        assert_eq!(*discord.leaves.lock().unwrap(), vec![10]);
+        assert_eq!(*discord.leaves.lock(), vec![10]);
         assert_eq!(
             discord.checks.load(Ordering::SeqCst),
             0,
@@ -3664,7 +3650,7 @@ async fn confirmed_owner_leave_retires_that_membership_after_recording_the_recei
         let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
         let discord = OwnerLeaveDiscord {
             membership: true,
-            leaves: std::sync::Mutex::new(Vec::new()),
+            leaves: parking_lot::Mutex::new(Vec::new()),
             outcome,
             checks: AtomicUsize::new(0),
         };
@@ -3720,7 +3706,7 @@ async fn run_confirmed_owner_leave(f: &Fixture) -> (BotAction, bool) {
     };
     let discord = OwnerLeaveDiscord {
         membership: true,
-        leaves: std::sync::Mutex::new(Vec::new()),
+        leaves: parking_lot::Mutex::new(Vec::new()),
         outcome: Outcome::succeeded("left_guild"),
         checks: AtomicUsize::new(0),
     };
@@ -3761,7 +3747,7 @@ async fn confirmed_owner_leave_keeps_its_receipt_when_retirement_keeps_failing()
     reject_enrollment_writes(&f.db).await;
     let discord = OwnerLeaveDiscord {
         membership: true,
-        leaves: std::sync::Mutex::new(Vec::new()),
+        leaves: parking_lot::Mutex::new(Vec::new()),
         outcome: Outcome::succeeded("left_guild"),
         checks: AtomicUsize::new(0),
     };
@@ -3770,7 +3756,7 @@ async fn confirmed_owner_leave_keeps_its_receipt_when_retirement_keeps_failing()
     execute(&f.db, &discord, &claim, &WorkerLimits::default())
         .await
         .unwrap();
-    assert_eq!(*discord.leaves.lock().unwrap(), vec![10]);
+    assert_eq!(*discord.leaves.lock(), vec![10]);
     let (state, code) = f.persisted_status(&job).await;
     assert_eq!(
         (state.as_str(), code.as_deref()),
@@ -3801,7 +3787,7 @@ async fn confirmed_owner_leave_retires_its_membership_when_the_receipt_fails() {
     .unwrap();
     let discord = OwnerLeaveDiscord {
         membership: true,
-        leaves: std::sync::Mutex::new(Vec::new()),
+        leaves: parking_lot::Mutex::new(Vec::new()),
         outcome: Outcome::succeeded("left_guild"),
         checks: AtomicUsize::new(0),
     };
@@ -3832,7 +3818,7 @@ async fn confirmed_owner_leave_retires_its_membership_when_the_receipt_fails() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(*discord.leaves.lock().unwrap(), vec![10]);
+    assert_eq!(*discord.leaves.lock(), vec![10]);
 }
 
 #[tokio::test]
@@ -3842,7 +3828,7 @@ async fn owner_leave_requires_the_captured_membership() {
     let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
     let discord = OwnerLeaveDiscord {
         membership: false,
-        leaves: std::sync::Mutex::new(Vec::new()),
+        leaves: parking_lot::Mutex::new(Vec::new()),
         outcome: Outcome::succeeded("left_guild"),
         checks: AtomicUsize::new(0),
     };
@@ -3850,7 +3836,7 @@ async fn owner_leave_requires_the_captured_membership() {
         .await
         .unwrap();
     assert!(
-        discord.leaves.lock().unwrap().is_empty(),
+        discord.leaves.lock().is_empty(),
         "a changed membership must never dispatch a departure"
     );
     let (state, code) = f.persisted_status(&job).await;
@@ -3874,10 +3860,10 @@ struct BanDiscord {
     authorized: bool,
     refusal: Result<Option<&'static str>, ()>,
     outcome: Outcome,
-    bans: std::sync::Mutex<Vec<(i64, i64, u8, String)>>,
+    bans: parking_lot::Mutex<Vec<(i64, i64, u8, String)>>,
     race: Option<(Db, BotAction, Vec<BanRace>)>,
     /// Gateway deliveries `race` left to save or apply after completion.
-    pending: std::sync::Mutex<Vec<LateDelivery>>,
+    pending: parking_lot::Mutex<Vec<LateDelivery>>,
 }
 impl Default for BanDiscord {
     fn default() -> Self {
@@ -3885,9 +3871,9 @@ impl Default for BanDiscord {
             authorized: true,
             refusal: Ok(None),
             outcome: Outcome::succeeded("banned"),
-            bans: std::sync::Mutex::new(Vec::new()),
+            bans: parking_lot::Mutex::new(Vec::new()),
             race: None,
-            pending: std::sync::Mutex::new(Vec::new()),
+            pending: parking_lot::Mutex::new(Vec::new()),
         }
     }
 }
@@ -3915,13 +3901,12 @@ impl DiscordActions for BanDiscord {
     async fn ban(&self, guild: i64, user: i64, days: u8, reason: &str) -> Outcome {
         self.bans
             .lock()
-            .unwrap()
             .push((guild, user, days, reason.to_owned()));
         if let Some((db, job, race)) = &self.race {
             for (n, write) in race.iter().enumerate() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 if let Some(saved) = write.run(db, job, n).await {
-                    self.pending.lock().unwrap().push(saved);
+                    self.pending.lock().push(saved);
                 }
             }
         }
@@ -3981,7 +3966,7 @@ async fn queued_ban_records_row_case_and_audit_only_after_discord_confirms() {
             .unwrap();
 
         assert_eq!(
-            *discord.bans.lock().unwrap(),
+            *discord.bans.lock(),
             vec![(10, 99, 1, "raid account".to_owned())],
             "{label}: Discord create-ban with the audit reason and deletion window"
         );
@@ -4110,7 +4095,7 @@ async fn queued_ban_refusals_and_permission_failures_never_call_discord() {
             .await
             .unwrap();
 
-        assert!(discord.bans.lock().unwrap().is_empty(), "{label}");
+        assert!(discord.bans.lock().is_empty(), "{label}");
         let status = f.status(&job).await;
         assert_eq!(status.state, "failed", "{label}");
         assert_eq!(status.outcome.as_deref(), Some(code), "{label}");
@@ -4434,7 +4419,7 @@ async fn queued_ban_completion_keeps_a_later_unban_or_ban() {
             drain(&f.db, &discord, &WorkerLimits::default())
                 .await
                 .unwrap();
-            let mut pending = std::mem::take(&mut *discord.pending.lock().unwrap());
+            let mut pending = std::mem::take(&mut *discord.pending.lock());
             if reverse_projection {
                 pending.reverse();
             }
@@ -4557,7 +4542,7 @@ async fn queued_ban_completion_keeps_its_own_echo_current_with_its_deadline() {
             .await
             .unwrap();
         // An earlier saved unban still cannot end this newer echo when applied.
-        let pending = std::mem::take(&mut *discord.pending.lock().unwrap());
+        let pending = std::mem::take(&mut *discord.pending.lock());
         for late in pending {
             late.apply(&f.db).await;
         }
@@ -4601,7 +4586,7 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
     /// present, as the command does, whenever it can take the user's ban slot.
     struct CommandDuringBan<'a> {
         app: &'a crate::state::BotState,
-        command_ran: std::sync::Mutex<Vec<bool>>,
+        command_ran: parking_lot::Mutex<Vec<bool>>,
     }
     #[serenity::async_trait]
     impl DiscordActions for CommandDuringBan<'_> {
@@ -4649,7 +4634,7 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
                 }
                 Err(_) => false,
             };
-            self.command_ran.lock().unwrap().push(ran);
+            self.command_ran.lock().push(ran);
             Outcome::succeeded("banned")
         }
     }
@@ -4671,7 +4656,7 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
         .await
         .unwrap();
     drop(command);
-    assert!(discord.command_ran.lock().unwrap().is_empty());
+    assert!(discord.command_ran.lock().is_empty());
     let status = f.status(&refused).await;
     assert_eq!(
         (status.state.as_str(), status.outcome.as_deref()),
@@ -4686,7 +4671,7 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
     drain_with_state(&app, &discord, &WorkerLimits::default())
         .await
         .unwrap();
-    assert_eq!(*discord.command_ran.lock().unwrap(), vec![false]);
+    assert_eq!(*discord.command_ran.lock(), vec![false]);
     assert_eq!(f.status(&job).await.state, "succeeded");
     let rows = db::list_bans(&f.db, 10, 10).await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -4720,7 +4705,7 @@ async fn queued_ban_late_echo_recovers_after_receipt_pruning_and_never_replays()
         .unwrap();
     assert_eq!(f.status(&job).await.state, "succeeded");
     assert!(!db::list_bans(&f.db, 10, 10).await.unwrap()[0].active);
-    let pending = std::mem::take(&mut *discord.pending.lock().unwrap());
+    let pending = std::mem::take(&mut *discord.pending.lock());
     let LateDelivery::Observed(echo) = pending.into_iter().next().unwrap() else {
         panic!("expected unsaved echo")
     };
@@ -4819,7 +4804,7 @@ async fn queued_ban_late_echo_preserves_a_consumed_deadline_and_its_dispatch() {
             .unwrap()
             .unwrap();
         assert!(db::claim_expired_ban(&f.db, &claimed).await.unwrap());
-        let late = std::mem::take(&mut *ban_discord.pending.lock().unwrap())
+        let late = std::mem::take(&mut *ban_discord.pending.lock())
             .pop()
             .unwrap();
         let discord = MockDiscord {
@@ -5040,11 +5025,12 @@ fn ban_refusal_follows_the_ban_command_and_discord_role_hierarchy() {
 async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
     use hyper::service::{make_service_fn, service_fn};
     use hyper::{Body, Method, Request, Response, Server};
+    use parking_lot::Mutex;
     use serde_json::{json, to_value};
     use serenity::model::guild::{Guild, Member, Role};
     use serenity::model::id::RoleId;
     use std::convert::Infallible;
-    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    use std::sync::{Arc, atomic::AtomicBool};
 
     let f = Fixture::new();
     let joined_at = serenity::model::Timestamp::parse("2026-01-01T00:00:00Z").unwrap();
@@ -5111,7 +5097,6 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
                 let path = request.uri().path();
                 captured_requests
                     .lock()
-                    .unwrap()
                     .push((request.method().clone(), path.to_owned()));
                 let (status, body) = match (request.method(), path) {
                     (&Method::GET, "/api/v10/guilds/10") => (200, replies[0].clone()),
@@ -5125,7 +5110,6 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
                             // The second models a demotion during hierarchy lookup.
                             let bot_reads = captured_requests
                                 .lock()
-                                .unwrap()
                                 .iter()
                                 .filter(|(method, path)| {
                                     *method == Method::GET && path == "/api/v10/guilds/10/members/7"
@@ -5267,7 +5251,7 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
             (expected.state, Some(expected.code)),
             "{label}"
         );
-        let recorded = std::mem::take(&mut *requests.lock().unwrap());
+        let recorded = std::mem::take(&mut *requests.lock());
         for path in ["/api/v10/guilds/10", "/api/v10/guilds/10/members/42"] {
             assert_eq!(
                 recorded
@@ -5308,7 +5292,7 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
         .await
         .unwrap();
     assert_eq!(f.status(&expired).await.state, "expired");
-    assert!(requests.lock().unwrap().is_empty());
+    assert!(requests.lock().is_empty());
     assert!(db::list_bans(&f.db, 10, 10).await.unwrap().is_empty());
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
