@@ -1437,7 +1437,9 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
   const mutableConfig = /** @type {import("../frontend/config-patch.js").MutableGuildConfig} */ (
     JSON.parse(JSON.stringify(sample_guild_config))
   );
+  const beforeRejectedSettings = structuredClone(mutableConfig);
   assert.equal(applyConfigMutationPatch(mutableConfig, sample_update_settings_response.config_patch), false);
+  assert.deepEqual(mutableConfig, beforeRejectedSettings);
   assert.equal(
     applyConfigMutationPatch(mutableConfig, {
       ...sample_update_settings_response.config_patch,
@@ -1447,20 +1449,37 @@ test("config rules, commands, behaviors, plan steps, and settings match frontend
   );
   assert.equal(mutableConfig.settings?.prefix, "?");
   assert.equal(mutableConfig.settings?.bot_name, "Sentinel");
+
+  const rulePatch = sample_rule_mutation_responses[0]?.config_patch;
+  assert.ok(rulePatch);
+  assert.ok(mutableConfig.rules?.[0]);
+  mutableConfig.rules[0].guild_override = null;
+  mutableConfig.rules[0].effective = { ...mutableConfig.rules[0].effective, dry_run: true };
+  assert.equal(applyConfigMutationPatch(mutableConfig, rulePatch), true);
+  assert.deepEqual(mutableConfig.rules[0]?.guild_override, rulePatch.value);
+  assert.equal(mutableConfig.rules[0]?.effective.dry_run, false);
   assert.equal(
-    applyConfigMutationPatch(mutableConfig, sample_rule_mutation_responses[0]?.config_patch),
+    applyConfigMutationPatch(mutableConfig, {
+      ...rulePatch,
+      scope: "global",
+    }),
     true,
   );
+  assert.equal(mutableConfig.rules[0]?.guild_override, null);
+
   const [singleBadwordAdd, manyBadwordAdd] = sample_add_badword_responses;
   assert.ok(singleBadwordAdd && "id" in singleBadwordAdd);
-  assert.equal(applyConfigMutationPatch(mutableConfig, singleBadwordAdd.config_patch), true);
   assert.ok(manyBadwordAdd && !("id" in manyBadwordAdd));
+  const beforeRejectedBadwords = structuredClone(mutableConfig);
   assert.equal(applyConfigMutationPatch(mutableConfig, manyBadwordAdd.config_patch), false);
+  assert.deepEqual(mutableConfig, beforeRejectedBadwords);
+  assert.deepEqual(mutableConfig.badwords?.map((row) => row.id), [41, 42]);
   assert.equal(applyConfigMutationPatch(mutableConfig, sample_delete_badword_response.config_patch), true);
-  assert.equal(
-    (mutableConfig.badwords ?? []).some((row) => row.id === sample_delete_badword_response.config_patch.id),
-    false,
-  );
+  assert.deepEqual(mutableConfig.badwords?.map((row) => row.id), [42]);
+  assert.equal(applyConfigMutationPatch(mutableConfig, singleBadwordAdd.config_patch), true);
+  assert.deepEqual(mutableConfig.badwords?.map((row) => row.id), [42, 41]);
+  assert.equal(mutableConfig.badwords?.[1]?.guild_id, "9007199254740993");
+
   assert.equal(applyConfigMutationPatch(mutableConfig, sample_template_mutation_response.config_patch), true);
   assert.equal(
     mutableConfig.templates?.[0]?.effective,
