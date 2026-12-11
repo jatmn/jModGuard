@@ -17,8 +17,7 @@ import {
   parseRetryAfterMs,
   saveFailureState,
 } from "./api-client.js";
-import { parseLogFilterId, parseSnowflake } from "./snowflake.js";
-import { templateEmbedPreview } from "./template-preview.js";
+import { parseSnowflake } from "./snowflake.js";
 import {
   CHANNEL_REPLY_DEFAULT,
   CUSTOM_RULE_ACTIONS,
@@ -61,15 +60,8 @@ import {
   roleShown,
   summarizeCommandBehavior,
 } from "./command-model.js";
-import { previewMarkdown } from "./markdown-preview.js";
 import { formatMemberDirectoryBadge } from "./members-model.js";
 import { GUILD_ACCESS_RANK } from "./enrollment-model.js";
-import {
-  TEMPLATE_RENDERING_NOTES,
-  TEMPLATE_VARIABLES,
-  TEMPLATE_VARIABLE_GROUPS,
-  templateEventVariables,
-} from "./template-variables.js";
 import {
   WORKSPACE_FIELDS,
   WORKSPACE_HUBS,
@@ -109,6 +101,7 @@ import { createMembersTab } from "./members-ui.js";
 import { createModerationListTabs } from "./moderation-lists-ui.js";
 import { createOwnerOpsTabs } from "./owner-ops-ui.js";
 import { createSettingsTab } from "./settings-ui.js";
+import { createTemplatesAndLogsTabs } from "./templates-and-logs-ui.js";
 import {
   BusyContext,
   DataTable,
@@ -126,8 +119,6 @@ import {
   ServerIcon,
   afterAllowed,
   emptyPanel,
-  eventHeading,
-  eventLabel,
   field,
   helpTooltip,
   pageHeader,
@@ -817,6 +808,34 @@ const { tabSettings } = createSettingsTab({
   reloadAfter,
   reportApiError,
   selectedGuild,
+  toast,
+  ui,
+});
+
+const { tabTemplates, tabLogChannels } = createTemplatesAndLogsTabs({
+  ActionButton,
+  FieldInput,
+  api,
+  apiRead,
+  applyQueuedLogChannel,
+  canEditSettings,
+  canLeave,
+  draftBaseline,
+  getConfig: () => state.config,
+  getFieldTextarea: () => FieldTextarea,
+  getGuildId: () => state.guildId,
+  getTab: () => state.tab,
+  getWorkbenchView,
+  loadConfig,
+  patchWorkbenchView,
+  pauseLogChannelPolls,
+  reconcileQueuedLogChannel,
+  reloadAfter,
+  renderTab,
+  resumeLogChannelPolls,
+  scheduleLogChannelReconcile,
+  scopeSelect,
+  submitBotAction,
   toast,
   ui,
 });
@@ -5513,503 +5532,6 @@ function CommandEditor({ record: c }) {
             h("pre", { className: "mono raw-behavior", "aria-label": "Behavior as edited in this form (read-only)" }, JSON.stringify(data.behavior, null, 2)),
           )
         : null,
-    ),
-  );
-}
-
-function tabTemplates() {
-  return h(
-    "div",
-    {},
-    pageHeader(
-      "Event templates",
-      "Customize the messages sent to your log channels. Edit a template, review the sample, then save it for the selected scope.",
-    ),
-    h(
-      "details",
-      { className: "reference-panel" },
-      h("summary", {}, "Template variables"),
-      h(
-        "p",
-        { className: "muted" },
-        "Variables are swapped for real details when the bot posts. Each template lists the ones its event has; click one to add it. A variable marked ? isn't always filled in; point at it to see what shows instead.",
-      ),
-      ...TEMPLATE_VARIABLE_GROUPS.map(([group, label]) =>
-        h(
-          "div",
-          { key: group, className: "template-variable-group" },
-          h("h3", {}, label),
-          h(
-            Table,
-            null,
-            h(Table.Thead, {}, h(Table.Tr, {}, h(Table.Th, {}, "Variable"), h(Table.Th, {}, "What it is"), h(Table.Th, {}, "Example"))),
-            h(
-              Table.Tbody,
-              {},
-              ...TEMPLATE_VARIABLES.filter((v) => v.group === group).map((v) =>
-                h(
-                  Table.Tr,
-                  { key: v.name },
-                  h(Table.Td, {}, h("code", {}, `{${v.name}}`)),
-                  h(Table.Td, {}, v.meaning),
-                  h(Table.Td, {}, h("code", {}, v.example)),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-      h(
-        "details",
-        { className: "template-rendering-notes" },
-        h("summary", {}, "How rendering works"),
-        h("ul", {}, ...TEMPLATE_RENDERING_NOTES.map((note) => h("li", { key: note }, note))),
-      ),
-    ),
-    ...state.config.templates.map((t) => h(TemplateCard, { key: t.event, record: t })),
-  );
-}
-
-// Adds a variable at the editor's cursor through the same draft path as typing.
-function insertTemplateVariable(textarea, draftKey, group, defaultValue, name) {
-  const snapshot = ui.getSnapshot();
-  const current = textarea.value;
-  const start = textarea.selectionStart ?? current.length;
-  const end = textarea.selectionEnd ?? start;
-  const token = `{${name}}`;
-  const value = current.slice(0, start) + token + current.slice(end);
-  const baseline = draftBaseline(snapshot, draftKey, defaultValue, true);
-  const next = { ...snapshot.drafts };
-  if (value === baseline) delete next[draftKey];
-  else next[draftKey] = { value, group };
-  // Render the new text first: React writing the controlled value moves the caret to the end.
-  flushSync(() => ui.set({ drafts: next, edits: Object.keys(next).length > 0 ? "dirty" : "clean" }));
-  textarea.focus();
-  textarea.setSelectionRange(start + token.length, start + token.length);
-}
-
-function TemplateVariableChips({ event, textRef, draftKey, group, defaultValue }) {
-  const working = useContext(BusyContext);
-  return h(
-    "div",
-    { className: "template-variables", role: "group", "aria-label": "Insert a variable" },
-    h("span", { className: "muted" }, "Insert:"),
-    ...templateEventVariables(event).map((v) =>
-      h(
-        Button,
-        {
-          key: v.name,
-          type: "button",
-          size: "xs",
-          variant: "default",
-          className: `template-var-chip${v.gap ? " template-var-optional" : ""}`,
-          disabled: working,
-          title: v.gap ? `${v.meaning}. Not always filled in: ${v.gap}` : v.meaning,
-          onClick: () => insertTemplateVariable(textRef.current, draftKey, group, defaultValue, v.name),
-        },
-        `{${v.name}}`,
-        v.gap ? h("span", { className: "template-var-mark", "aria-hidden": "true" }, "?") : null,
-      ),
-    ),
-  );
-}
-
-function logPreviewText(text) {
-  return previewMarkdown(text, h);
-}
-
-function LogEmbedPreview({ embed }) {
-  return h("div", {
-    className: "log-embed",
-    style: { borderLeftColor: `#${embed.color.toString(16).padStart(6, "0")}` },
-  },
-  h("strong", { className: "log-embed-title" }, embed.title),
-  embed.description ? h("div", { className: "log-embed-description discord-markdown" }, logPreviewText(embed.description)) : null,
-  ...embed.fields.map((field, key) => h("div", { className: "log-embed-field", key },
-    h("strong", {}, field.name), h("div", { className: "discord-markdown" }, logPreviewText(field.value)),
-  )));
-}
-
-function TemplatePreview({ record: t }) {
-  const template = useStore(ui, ({ drafts }) => drafts[`template:${t.event}:text`]?.value ?? t.effective);
-  const keys = [];
-  let open = -1;
-  for (let i = 0; i < template.length; i++) {
-    const ch = template[i];
-    if (ch === "{") {
-      open = i;
-    } else if (ch === "}" && open !== -1) {
-      keys.push(template.slice(open + 1, i));
-      open = -1;
-    }
-  }
-  const cleanupVariables = t.cleanup_variables ?? [];
-  const groupedCleanup = keys.some(key => cleanupVariables.includes(key));
-  // {emoji} stays with the preview's own emoji rule.
-  const samples = Object.fromEntries(TEMPLATE_VARIABLES
-    .filter(v => v.name !== "emoji" && (groupedCleanup || v.group !== "cleanup"))
-    .map(v => [v.name, v.example]));
-  samples.action = t.event === "role_change" ? "updated" : "ban";
-  samples.notice = t.event === "thread_create" ? "created" : "Prior moderation";
-  if (groupedCleanup) {
-    const supplied = new Set(["mention", "user_id", "rule", "rule_id", "guild", "time", "event", "emoji", ...cleanupVariables]);
-    samples.event = t.event;
-    for (const name of keys) {
-      if (!supplied.has(name)) samples[name] = "unavailable for grouped cleanup";
-    }
-  }
-  const preview = templateEmbedPreview(t, template, samples);
-  return h(
-    "div",
-    { className: "template-preview" },
-    h("strong", {}, groupedCleanup ? "Grouped cleanup preview" : "Preview"),
-    groupedCleanup && h("p", { className: "muted" }, "Individual notices use the built-in layout."),
-    h(LogEmbedPreview, { embed: preview }),
-  );
-}
-
-function TemplateCard({ record: t }) {
-  const textRef = useRef(null);
-  const text = h(FieldTextarea, {
-    ref: textRef,
-    draftKey: `template:${t.event}:text`,
-    className: "mono template-input",
-    rows: 8,
-    spellCheck: false,
-    defaultValue: t.effective,
-  });
-  const scopeSelRef = useRef(null);
-  const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", true, `template:${t.event}:scope`);
-  return h(
-    DraftCard,
-    { group: `template:${t.event}`, className: "template-card" },
-    h(
-      "div",
-      { className: "sf-card-body" },
-      eventHeading(t.event),
-      h(
-        "div",
-        { className: "template-workspace" },
-        canEditSettings() && h(
-          "div",
-          { className: "template-editor" },
-          field("Message template", text),
-          h(TemplateVariableChips, {
-            event: t.event,
-            textRef,
-            draftKey: `template:${t.event}:text`,
-            group: `template:${t.event}`,
-            defaultValue: t.effective,
-          }),
-        ),
-        h(TemplatePreview, { record: t }),
-      ),
-      canEditSettings() && h(
-        "div",
-        { className: "editor-footer" },
-        field("Save to", scopeSel),
-        h(
-          "div",
-          { className: "row" },
-          h(
-            ActionButton,
-            {
-              variant: "filled", size: "sm",
-              onClick: async () => {
-                await reloadAfter(
-                  () =>
-                    api(`/api/guilds/${state.guildId}/templates/${t.event}`, "PUT", {
-                      scope: scopeSelRef.current.value,
-                      template: textRef.current.value,
-                    }),
-                  () => toast("Template saved", "success"),
-                );
-              },
-            },
-            "Save",
-          ),
-          h(
-            ActionButton,
-            {
-              size: "sm",
-              onClick: async () => {
-                await reloadAfter(
-                  () =>
-                    api(`/api/guilds/${state.guildId}/templates/${t.event}`, "DELETE", { scope: "guild" }),
-                  () => toast("Reset", "success"),
-                );
-              },
-            },
-            "Reset to global",
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-function tabLogChannels() {
-  const guildId = state.guildId;
-  const enrollmentId = state.config?.enrollment_id ?? null;
-  const channels = state.config.log_channels.filter((lc) => lc.event !== "system");
-  const resolveEvent = (saved) => (saved === "all" || channels.some((lc) => lc.event === saved) ? saved : "all");
-  const [selectedEvent, setSelectedEventState] = useState(() => resolveEvent(getWorkbenchView(guildId, enrollmentId).logs.event));
-  useEffect(() => {
-    setSelectedEventState(resolveEvent(getWorkbenchView(guildId, enrollmentId).logs.event));
-  }, [guildId, enrollmentId]);
-  const setSelectedEvent = (event) => {
-    patchWorkbenchView(guildId, enrollmentId, "logs", { event });
-    setSelectedEventState(event);
-  };
-  const activeEvent = resolveEvent(selectedEvent);
-  useEffect(() => {
-    const visibility = () => {
-      pauseLogChannelPolls(document.visibilityState !== "visible");
-      resumeLogChannelPolls();
-    };
-    document.addEventListener("visibilitychange", visibility);
-    resumeLogChannelPolls();
-    return () => {
-      document.removeEventListener("visibilitychange", visibility);
-      pauseLogChannelPolls(state.tab !== "logchannels" || state.guildId !== guildId ||
-        state.config?.enrollment_id !== enrollmentId);
-    };
-  }, [guildId, enrollmentId]);
-  const routedCount = channels.filter((lc) => lc.effective && String(lc.effective) !== "0").length;
-  const visible = activeEvent === "all" ? channels : channels.filter((lc) => lc.event === activeEvent);
-  return h(
-    "div",
-    {},
-    pageHeader(
-      "Log channels",
-      "Pick a channel in this server for each kind of event report.",
-      h(
-        ActionButton,
-        {
-          variant: "default",
-          size: "sm",
-          onClick: async () => {
-            if (!(await canLeave())) return;
-            if (await loadConfig()) renderTab();
-          },
-        },
-        "Refresh configuration",
-      ),
-    ),
-    h(GoodToKnow, {
-      items: [
-        "Paste a channel ID, #mention or channel link.",
-        "A change shows as queued until the bot handles it or it expires. It then updates by itself.",
-        "Bot actions shows the full result of each change.",
-      ],
-    }),
-    h(
-      "div",
-      { className: channels.length > 0 ? "sf-workbench sf-workbench-logs" : "" },
-      channels.length > 0 && h(
-        SentinelCard,
-        { component: "nav", className: "sf-log-nav", "aria-label": "Log event streams" },
-        h(
-          ActionButton,
-          {
-            component: UnstyledButton,
-            type: "button",
-            className: `sf-log-nav-btn${activeEvent === "all" ? " sf-log-nav-active" : ""}`,
-            "aria-pressed": activeEvent === "all" ? "true" : "false",
-            onClick: () => setSelectedEvent("all"),
-          },
-          h("span", null, "All streams"),
-          h("span", { className: "sf-log-nav-dest mono" }, `${routedCount}/${channels.length}`),
-        ),
-        ...channels.map((lc) => {
-          const routed = lc.effective && String(lc.effective) !== "0";
-          const active = activeEvent === lc.event;
-          return h(
-            ActionButton,
-            {
-              component: UnstyledButton,
-              key: lc.event,
-              type: "button",
-              className: `sf-log-nav-btn${active ? " sf-log-nav-active" : ""}`,
-              "aria-pressed": active ? "true" : "false",
-              onClick: () => setSelectedEvent(lc.event),
-            },
-            h("span", null, eventLabel(lc.event)),
-            h("span", { className: "sf-log-nav-dest mono" }, lc.pending_action ? "queued" : routed ? String(lc.effective) : "Unset"),
-          );
-        }),
-      ),
-      h(
-        "div",
-        { className: "sf-wb-list" },
-        ...visible.map((lc) => h(LogChannelCard, { key: lc.event, lc })),
-      ),
-    ),
-  );
-}
-
-function LogChannelCard({ lc }) {
-  const guildId = state.guildId;
-  const enrollmentId = state.config.enrollment_id;
-  const inputRef = useRef(null);
-  const input = h(FieldInput, {
-    ref: inputRef,
-    draftKey: `log:${lc.event}:channel`,
-    type: "text",
-    defaultValue: lc.effective && String(lc.effective) !== "0" ? String(lc.effective) : "",
-    placeholder: "Channel ID, #mention or link",
-  });
-  const ignoredUsersRef = useRef(null);
-  const ignoredUsers = h(FieldTextarea, {
-    ref: ignoredUsersRef,
-    draftKey: `log:${lc.event}:users`,
-    placeholder: "One Discord user or bot ID per line",
-    rows: 2,
-    defaultValue: (lc.ignore?.users || []).join("\n"),
-  });
-  const ignoredChannelsRef = useRef(null);
-  const ignoredChannels = h(FieldTextarea, {
-    ref: ignoredChannelsRef,
-    draftKey: `log:${lc.event}:channels`,
-    placeholder: "One source channel ID per line",
-    rows: 2,
-    defaultValue: (lc.ignore?.channels || []).join("\n"),
-  });
-  const scopeSelRef = useRef(null);
-  const scopeSel = scopeSelect(scopeSelRef, "This server", "Global", false);
-  if (!canEditSettings()) return h(SentinelCard, { className: "log-channel-card" },
-    h("div", { className: "sf-card-body" },
-      eventHeading(lc.event),
-      h("p", null, `Destination channel: ${input.props.defaultValue || "Not set"}`),
-      h("p", null, `Ignored users or bots: ${(lc.ignore?.users || []).join(", ") || "None"}`),
-      h("p", null, `Ignored source channels: ${(lc.ignore?.channels || []).join(", ") || "None"}`),
-    ),
-  );
-  return h(
-    DraftCard,
-    { group: `log:${lc.event}`, className: "log-channel-card" },
-    h(
-      "div",
-      { className: "sf-card-body" },
-      h(
-        "div",
-        { className: "row title-row" },
-        eventHeading(lc.event),
-        lc.pending_action
-          ? h(
-              Badge,
-              { component: "span", className: "badge badge-warning" },
-              ["pending", "claimed", "running"].includes(lc.pending_action.state)
-                ? "queued"
-                : lc.pending_action.state,
-            )
-          : null,
-      ),
-      h(
-        "div",
-        { className: "routing-fields" },
-        field("Destination channel", input),
-        field("Applies to", scopeSel),
-        h(
-          "div",
-          { className: "row routing-actions" },
-          h(
-            ActionButton,
-            {
-              variant: "filled", size: "sm",
-              savedFields: [`log:${lc.event}:channel`],
-              onClick: async () => {
-                const v = parseSnowflake(inputRef.current.value);
-                if (!v) return toast("Enter a Discord channel ID, <#id> mention, or channel URL", "error");
-                const job = await submitBotAction(`/api/guilds/${guildId}/logchannels/${lc.event}`, "PUT", {
-                  scope: scopeSelRef.current.value,
-                  channel_id: v,
-                });
-                if (applyQueuedLogChannel(job)) {
-                  renderTab();
-                  if (["pending", "claimed", "running"].includes(job.state)) scheduleLogChannelReconcile(job);
-                  else if (job.state !== "succeeded") await reconcileQueuedLogChannel(job);
-                }
-              },
-            },
-            "Set",
-          ),
-          h(
-            ActionButton,
-            {
-              size: "sm",
-              savedFields: [`log:${lc.event}:channel`],
-              onClick: async () => {
-                const job = await submitBotAction(
-                  `/api/guilds/${guildId}/logchannels/${lc.event}`,
-                  "DELETE",
-                  {
-                    scope: scopeSelRef.current.value,
-                  },
-                );
-                if (applyQueuedLogChannel(job)) {
-                  renderTab();
-                  if (["pending", "claimed", "running"].includes(job.state)) scheduleLogChannelReconcile(job);
-                  else if (job.state !== "succeeded") await reconcileQueuedLogChannel(job);
-                }
-              },
-            },
-            "Clear",
-          ),
-        ),
-      ),
-      h(
-        "div",
-        { className: "log-ignore-section" },
-        h("h4", {}, "Event ignores"),
-        h(
-          "p",
-          { className: "field-help" },
-          "Skip reports involving these users or source channels. Leave empty to report all.",
-        ),
-        h(
-          "div",
-          { className: "ignore-fields" },
-          field("Ignore user or bot IDs", ignoredUsers),
-          field("Ignore source channel IDs", ignoredChannels),
-        ),
-        h(
-          ActionButton,
-          {
-            size: "sm",
-            savedFields: [`log:${lc.event}:users`, `log:${lc.event}:channels`],
-            onClick: async () => {
-              const users = ignoredUsersRef.current.value
-                .split(/\r?\n|,/)
-                .map((id) => id.trim())
-                .filter(Boolean)
-                .map((id) => parseLogFilterId(id, "user"));
-              if (users.some((id) => !id)) return toast("Enter valid Discord user or bot IDs", "error");
-              const channels = ignoredChannelsRef.current.value
-                .split(/\r?\n|,/)
-                .map((id) => id.trim())
-                .filter(Boolean)
-                .map((id) => parseLogFilterId(id, "channel"));
-              if (channels.some((id) => !id))
-                return toast("Enter a valid source channel ID, <#id> mention, or channel URL", "error");
-              const saved = await api(`/api/guilds/${guildId}/logfilters/${lc.event}`, "PUT", {
-                users,
-                channels,
-              }, undefined, async () => {
-                const config = await apiRead(`/api/guilds/${guildId}/config`);
-                if (config.enrollment_id !== enrollmentId) {
-                  throw new Error("Bot membership changed. Reload and review this server before saving again.");
-                }
-                return { ignore: config.log_channels.find(row => row.event === lc.event).ignore };
-              });
-              lc.ignore = saved.ignore;
-              toast("Ignore list saved", "success");
-              renderTab();
-            },
-          },
-          "Save ignores",
-        ),
-      ),
     ),
   );
 }

@@ -64,6 +64,7 @@
     "../../frontend/members-ui.js",
     "../../frontend/dashboard-ui.js",
     "../../frontend/settings-ui.js",
+    "../../frontend/templates-and-logs-ui.js",
     "../webui/mantine.js"
   ]
 }
