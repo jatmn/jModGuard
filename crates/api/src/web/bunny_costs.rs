@@ -3,8 +3,9 @@
 
 mod client;
 
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike as _, Days as CalendarDays, Months, NaiveDate, Utc};
@@ -333,9 +334,7 @@ pub(super) struct Cache(RwLock<CacheState>);
 
 impl Cache {
     fn set_state(&self, new_state: CacheState) {
-        if let Ok(mut state) = self.0.write() {
-            *state = new_state;
-        }
+        *self.0.write() = new_state;
     }
 
     fn enable(&self, config: &Config) {
@@ -361,20 +360,17 @@ impl Cache {
     }
 
     fn publish(&self, service: Service, feed: &Feed) {
-        if let Ok(mut cache) = self.0.write()
-            && let CacheState::Configured(services) = &mut *cache
+        let feed = feed.clone();
+        let mut cache = self.0.write();
+        if let CacheState::Configured(services) = &mut *cache
             && let Some(slot) = services.get_mut(&service)
         {
-            *slot = feed.clone();
+            *slot = feed;
         }
     }
 
     pub(super) fn view(&self, now: DateTime<Utc>) -> Provider {
-        let Ok(cache) = self.0.read() else {
-            return Provider::Unavailable {
-                reason: "collector_cache_unavailable",
-            };
-        };
+        let cache = self.0.read();
         let feeds = match &*cache {
             CacheState::NotConfigured => return Provider::default(),
             CacheState::Unavailable(reason) => return Provider::Unavailable { reason },

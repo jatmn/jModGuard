@@ -8,11 +8,11 @@ use axum::{
 use chrono::TimeZone as _;
 use jmodguard::config::ApiProcessConfig;
 use jmodguard::db::{Db, SqlExecutor as _, params};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     path::PathBuf,
-    sync::Mutex,
 };
 use tracing::instrument::WithSubscriber as _;
 
@@ -115,7 +115,7 @@ async fn mock_reply(
         .query()
         .is_some_and(|query| query.ends_with("granularity=Daily"));
     let (status, delay, charts, monthly_cost, allocated_volume_gb, traffic, storage, cdn_stats) = {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock();
         state.requests.push(uri.clone());
         let (status, charts) = if hourly {
             (
@@ -308,14 +308,14 @@ async fn cdn_statistics_use_the_exact_scoped_query_and_price_total_bandwidth() {
     let mut idle: Value = serde_json::from_str(CDN_STATS).unwrap();
     idle["TotalBandwidthUsed"] = json!(0);
     idle["Error5xxChart"] = Value::Null;
-    mock.state.lock().unwrap().cdn_stats = Some(idle);
+    mock.state.lock().cdn_stats = Some(idle);
     let data = collect(&client, &cfg.sources[0], window, false)
         .await
         .unwrap();
     assert_eq!(data.month_to_date, Some(0.0));
     assert_eq!(data.cdn.unwrap().usage.errors[2], None);
 
-    let requests = &mock.state.lock().unwrap().requests;
+    let requests = &mock.state.lock().requests;
     assert_eq!(requests.len(), 2);
     for request in requests {
         assert_eq!(request.path(), "/statistics");
@@ -367,7 +367,7 @@ async fn allowed_routes_keep_identifier_case_and_send_required_query_windows() {
         }
     }
 
-    let requests = &mock.state.lock().unwrap().requests;
+    let requests = &mock.state.lock().requests;
     assert_eq!(requests.len(), 8);
     for uri in requests {
         let url = reqwest::Url::parse(&format!("http://localhost{uri}")).unwrap();
@@ -401,7 +401,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
     let mock = Mock::start().await;
     let hourly = include_str!("fixtures/magic_containers_hourly_representative.json");
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         state.charts = Some(serde_json::from_str(hourly).unwrap());
         state.monthly_cost = Some(2.38);
         state.allocated_volume_gb = Some(6.0);
@@ -470,7 +470,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
     );
 
     let daily = include_str!("fixtures/magic_containers_daily_representative.json");
-    mock.state.lock().unwrap().charts = Some(serde_json::from_str(daily).unwrap());
+    mock.state.lock().charts = Some(serde_json::from_str(daily).unwrap());
     let daily = collect(&client, source, window, true).await.unwrap();
     assert_eq!(
         daily.days.len(),
@@ -487,7 +487,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
     assert!(daily.cpu_hourly_averages.is_none());
     assert!(daily.allocated_volume_cost.is_none());
     assert!((daily.month_to_date.unwrap() - 0.0302).abs() < 1e-12);
-    let requests = &mock.state.lock().unwrap().requests;
+    let requests = &mock.state.lock().requests;
     let chart_queries: Vec<_> = requests.iter().filter_map(Uri::query).collect();
     assert_eq!(chart_queries.len(), 2);
     for (query, granularity) in chart_queries.iter().zip(["Hourly", "Daily"]) {
@@ -499,7 +499,7 @@ async fn magic_container_chart_fixtures_price_closed_hourly_and_daily_buckets() 
 async fn magic_container_reconstructed_total_compares_to_summary_projection() {
     let mock = Mock::start().await;
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         let hourly = include_str!("fixtures/magic_containers_hourly_representative.json");
         state.charts = Some(serde_json::from_str(hourly).unwrap());
         state.allocated_volume_gb = Some(6.0);
@@ -517,7 +517,7 @@ async fn magic_container_reconstructed_total_compares_to_summary_projection() {
     // and $0.60 × 24.5 / 720 of allocated volume.
     let expected_total = 0.033_041_666_666_666_67;
     for (monthly_cost, matches) in [(expected_total, true), (2.38, false)] {
-        mock.state.lock().unwrap().monthly_cost = Some(monthly_cost);
+        mock.state.lock().monthly_cost = Some(monthly_cost);
         let data = collect(&client, &cfg.sources[0], window, false)
             .await
             .unwrap();
@@ -533,7 +533,7 @@ async fn magic_container_reconstructed_total_compares_to_summary_projection() {
 async fn magic_container_cpu_counts_the_utc_midnight_bucket_only_after_it_closes() {
     let mock = Mock::start().await;
     let charts = include_str!("fixtures/magic_containers_hourly_representative.json");
-    mock.state.lock().unwrap().charts = Some(serde_json::from_str(charts).unwrap());
+    mock.state.lock().charts = Some(serde_json::from_str(charts).unwrap());
     let client = mock.client(Duration::from_secs(2));
     let cfg = config();
     let source = &cfg.sources[0];
@@ -577,7 +577,7 @@ async fn magic_container_cpu_range_uses_pods_from_the_latest_hour() {
     let mock = Mock::start().await;
     let earlier = "2026-11-17T10:00:00Z";
     let latest = "2026-11-17T11:00:00Z";
-    mock.state.lock().unwrap().charts = Some(json!({
+    mock.state.lock().charts = Some(json!({
         "cpuUsageSplitChart": {
             "pod-example-a": {"chart": {earlier: 0.95, latest: 0.98}},
             "pod-example-b": {"chart": {latest: 1.04}},
@@ -628,7 +628,7 @@ async fn magic_container_estimates_apply_regional_egress_rates() {
         "placeholder-asia": {"region": "asia", "chart": {date: 1_000_000_000}},
         "placeholder-af": {"region": "Africa", "chart": {date: 1_000_000_000}},
     });
-    mock.state.lock().unwrap().traffic = Some(priced.clone());
+    mock.state.lock().traffic = Some(priced.clone());
     let close_enough = |actual: f64, expected: f64| assert!((actual - expected).abs() < 1e-10);
     let current = collect(&client, source, window, false).await.unwrap();
     let costs = current.days[&day];
@@ -654,7 +654,7 @@ async fn magic_container_estimates_apply_regional_egress_rates() {
     idle["placeholder-unmapped-idle"] =
         json!({"region": "placeholder-unpriced", "chart": {date: 0}});
     idle["placeholder-regionless-idle"] = json!({"chart": {date: 0}});
-    mock.state.lock().unwrap().traffic = Some(idle);
+    mock.state.lock().traffic = Some(idle);
     for (window, historical) in [(window, false), (historical, true)] {
         let data = collect(&client, source, window, historical).await.unwrap();
         assert!(!data.egress_rate_unknown());
@@ -666,7 +666,7 @@ async fn magic_container_estimates_apply_regional_egress_rates() {
     unpriced["placeholder-unknown"] =
         json!({"region": "placeholder-unpriced", "chart": {date: 1_000_000_000}});
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         state.traffic = Some(unpriced);
         state.allocated_volume_gb = Some(6.0);
     }
@@ -705,7 +705,7 @@ struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Log {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.0.lock().extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -736,7 +736,7 @@ async fn provider_errors_and_timeouts_are_bounded_and_redacted() {
         };
         assert!(source.key.is_sensitive());
         for code in [301, 400, 401, 403, 404, 429, 500, 503] {
-            mock.state.lock().unwrap().status = Some(StatusCode::from_u16(code).unwrap());
+            mock.state.lock().status = Some(StatusCode::from_u16(code).unwrap());
             let failure = client
                 .mc_summary(source, window, &mut MonthData::default())
                 .await
@@ -744,7 +744,7 @@ async fn provider_errors_and_timeouts_are_bounded_and_redacted() {
             assert_eq!(failure, Failure::Http(code));
             warn(source.service, failure);
         }
-        mock.state.lock().unwrap().delay = Duration::from_secs(1);
+        mock.state.lock().delay = Duration::from_secs(1);
         let short = mock.client(Duration::from_millis(50));
         let failure = short
             .mc_summary(source, window, &mut MonthData::default())
@@ -755,7 +755,7 @@ async fn provider_errors_and_timeouts_are_bounded_and_redacted() {
     }
     .with_subscriber(subscriber)
     .await;
-    let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let logs = String::from_utf8(log.0.lock().clone()).unwrap();
     assert!(logs.contains("Http(403)"));
     assert!(logs.contains("Timeout"));
     assert!(!logs.contains(KEY));
@@ -854,7 +854,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
     };
     async {
         let client = mock.client(Duration::from_secs(2));
-        mock.state.lock().unwrap().status = Some(StatusCode::FORBIDDEN);
+        mock.state.lock().status = Some(StatusCode::FORBIDDEN);
         assert_eq!(
             refresh(&app, &client, source, &mut feed, now).await,
             Err(Failure::Http(403))
@@ -865,7 +865,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
         assert!(unavailable["provider"]["cdn"]["last_updated_secs"].is_null());
         assert!(unavailable["provider"].get("cdn_usage").is_none());
 
-        mock.state.lock().unwrap().status = None;
+        mock.state.lock().status = None;
         refresh(&app, &client, source, &mut feed, now)
             .await
             .unwrap();
@@ -903,7 +903,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
         );
 
         {
-            let cache = app.bunny_costs.0.read().unwrap();
+            let cache = app.bunny_costs.0.read();
             let CacheState::Configured(feeds) = &*cache else {
                 panic!("CDN collector did not start");
             };
@@ -931,7 +931,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
             (StatusCode::OK, Duration::from_secs(1), Failure::Timeout),
         ] {
             {
-                let mut state = mock.state.lock().unwrap();
+                let mut state = mock.state.lock();
                 state.status = Some(status);
                 state.delay = delay;
             }
@@ -957,7 +957,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
     .with_subscriber(subscriber)
     .await;
 
-    let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let logs = String::from_utf8(log.0.lock().clone()).unwrap();
     assert_clean(&logs);
     assert!(!logs.contains("pullZone="));
     assert!(!logs.contains("reflected request"));
@@ -989,7 +989,7 @@ async fn cdn_refresh_persists_scoped_data_and_keeps_last_good_values_on_failure(
     // A successful refresh without pricing still commits usage through the
     // bot writer, including when it replaces an earlier priced snapshot.
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         state.status = None;
         state.delay = Duration::ZERO;
     }
@@ -1025,7 +1025,7 @@ async fn magic_container_volume_is_a_partial_subtotal_before_the_first_hour_clos
 
     let mock = Mock::start().await;
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         let hourly = include_str!("fixtures/magic_containers_hourly_representative.json");
         state.charts = Some(serde_json::from_str(hourly).unwrap());
         state.allocated_volume_gb = Some(6.0);
@@ -1040,7 +1040,7 @@ async fn magic_container_volume_is_a_partial_subtotal_before_the_first_hour_clos
     refresh_current(&app, &client, source, &mut feed, now)
         .await
         .unwrap();
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 1);
+    assert_eq!(mock.state.lock().requests.len(), 1);
     let data = &feed.months[&month].data;
     assert!(data.days.is_empty());
     let volume = data.allocated_volume_cost.unwrap();
@@ -1124,7 +1124,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
     assert_eq!(report["magic_breakdown"]["volume"], Value::Null);
     assert!(report["magic_cpu_hourly_averages"].is_null());
     assert_eq!(report["history"][0]["magic_containers"]["usd"], 0.1875);
-    assert!(mock.state.lock().unwrap().requests.is_empty());
+    assert!(mock.state.lock().requests.is_empty());
 
     save(
         &app,
@@ -1140,7 +1140,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
 
     let day = "2026-11-01T00:00:00Z";
     let hour = "2026-11-17T00:00:00Z";
-    mock.state.lock().unwrap().charts = Some(json!({
+    mock.state.lock().charts = Some(json!({
         "cpuUsageSplitChart": {"pod-example": {"chart": {day: 0.25, hour: 0.5}}},
         "ramUsageSplitChart": {"pod-example": {"chart": {day: 268_435_456}}},
         "trafficSplitChart": {},
@@ -1153,7 +1153,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
     refresh_current(&app, &client, source, &mut feed, now)
         .await
         .unwrap();
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 3);
+    assert_eq!(mock.state.lock().requests.len(), 3);
     let report = serde_json::to_value(app.bunny_costs.view(now)).unwrap();
     assert_eq!(report["magic_cpu_hourly_averages"]["min"], 0.04);
     assert_eq!(report["magic_cpu_hourly_averages"]["max"], 0.04);
@@ -1205,7 +1205,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
     assert!(!saved.complete);
 
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         state.charts.as_mut().unwrap()["ramUsageSplitChart"]["pod-example"]["chart"][hour] =
             json!(67_108_864);
     }
@@ -1228,7 +1228,7 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
     assert_eq!(closed.days[&cpu_day].hourly_cpu_cost, Some(0.0008));
     assert!(closed.days[&cpu_day].complete);
     assert!((closed.month_to_date.unwrap() - 0.4458).abs() < 1e-12);
-    let requests = &mock.state.lock().unwrap().requests;
+    let requests = &mock.state.lock().requests;
     assert_eq!(requests.len(), 5);
     assert!(requests[3..].iter().all(|request| {
         request
@@ -1238,16 +1238,17 @@ async fn stored_magic_costs_discard_legacy_charges_and_fill_in_verified_cpu() {
 }
 
 #[test]
-fn bunny_cache_failure_does_not_claim_missing_credentials() {
+fn bunny_cache_writer_panic_preserves_configured_state_without_poisoning() {
     let cache = Cache::default();
-    let result = std::panic::catch_unwind(|| {
-        let _write = cache.0.write().unwrap();
+    cache.enable(&config());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _write = cache.0.write();
         panic!("fixture cache failure");
-    });
+    }));
     assert!(result.is_err());
     assert_eq!(
-        serde_json::to_value(cache.view(instant())).unwrap(),
-        json!({"status": "unavailable", "reason": "collector_cache_unavailable"})
+        serde_json::to_value(cache.view(instant())).unwrap()["status"],
+        json!("configured")
     );
 }
 
@@ -1555,7 +1556,7 @@ async fn changed_resource_id_keeps_earlier_months_and_marks_the_switch() {
     )
     .await
     .unwrap();
-    assert!(mock.state.lock().unwrap().requests.is_empty());
+    assert!(mock.state.lock().requests.is_empty());
 
     let report = owner_response_at(&app, now).await;
     let provider = &report["provider"];
@@ -1766,13 +1767,13 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
     // the same month partial. A retired zone without traffic does not.
     for (bandwidth, partial) in [(None, true), (Some(0), false)] {
         let (_file, app) = fresh_app();
-        mock.state.lock().unwrap().cdn_stats = bandwidth.map(|bytes| {
+        mock.state.lock().cdn_stats = bandwidth.map(|bytes| {
             let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
             stats["TotalBandwidthUsed"] = json!(bytes);
             stats
         });
         save_month(&app, &zone("000043", None).sources[0], previous).await;
-        mock.state.lock().unwrap().cdn_stats = None;
+        mock.state.lock().cdn_stats = None;
         let priced_zone = zone("000044", Some("standard"));
         save_month(&app, &priced_zone.sources[0], previous).await;
         assert_eq!(history(&app, &priced_zone).await, priced(false, partial));
@@ -1820,14 +1821,14 @@ async fn cdn_zone_changes_keep_saved_pricing_and_count_respelled_ids_once() {
         let (_file, app) = fresh_app();
         for (fetched, (id, window)) in (0..).zip(saves) {
             let source = &zone(id, Some("standard")).sources[0];
-            mock.state.lock().unwrap().cdn_stats = (case == 2 && *id == CDN_ZONE).then(|| {
+            mock.state.lock().cdn_stats = (case == 2 && *id == CDN_ZONE).then(|| {
                 let mut stats: Value = serde_json::from_str(CDN_STATS).unwrap();
                 stats["TotalBandwidthUsed"] =
                     json!(stats["TotalBandwidthUsed"].as_u64().unwrap() * 2);
                 stats
             });
             let data = collect(&client, source, *window, true).await.unwrap();
-            mock.state.lock().unwrap().cdn_stats = None;
+            mock.state.lock().cdn_stats = None;
             save(
                 &app,
                 source,
@@ -1967,7 +1968,7 @@ async fn magic_close_out_and_backfill_preserve_completed_usage_days() {
 
     // A later daily chart covers both dates, with lower RAM and no egress.
     let mock = Mock::start().await;
-    mock.state.lock().unwrap().charts = Some(json!({
+    mock.state.lock().charts = Some(json!({
         "ramUsageSplitChart": {"placeholder-pod": {"chart": {
             (midnight(month).to_rfc3339()): 67_108_864,
             (midnight(provisional_day).to_rfc3339()): 67_108_864
@@ -2137,7 +2138,7 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     let mock = Mock::start().await;
     let client = mock.client(Duration::from_secs(2));
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         let mut daily = magic_daily_charts(month, gap.pred_opt().unwrap());
         daily["ramUsageSplitChart"]["daily-pod"]["chart"]
             .as_object_mut()
@@ -2172,7 +2173,7 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     assert_eq!(row.data.days.len(), 31);
     assert!(row.data.cpu_hourly_averages.is_none());
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         let hourly = state.requests[1].query().unwrap();
         assert!(hourly.contains("fromDate=2026-10-27T00%3A00%3A00"));
         assert!(hourly.ends_with("granularity=Hourly"));
@@ -2197,7 +2198,7 @@ async fn magic_backfill_leaves_cpu_only_day_incomplete_until_daily_observed() {
     backfill(&app, &client, source, &mut feed, later)
         .await
         .unwrap();
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 3);
+    assert_eq!(mock.state.lock().requests.len(), 3);
 }
 
 #[tokio::test]
@@ -2245,7 +2246,7 @@ async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit(
     let mock = Mock::start().await;
     let client = mock.client(Duration::from_secs(2));
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         state.charts = Some(magic_daily_charts(older, last));
         state.hourly_status = Some(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -2274,7 +2275,7 @@ async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit(
     assert_eq!((day.ram, day.hourly_cpu_cost), (0.0075, None));
     assert_eq!(row.days[&month.with_day(30).unwrap()].egress, 0.01);
     {
-        let mut state = mock.state.lock().unwrap();
+        let mut state = mock.state.lock();
         assert_eq!(state.requests.len(), 3);
         state.hourly_status = None;
         state.hourly_charts = Some(magic_hourly_history_charts());
@@ -2301,7 +2302,7 @@ async fn magic_backfill_saves_daily_history_and_retries_hourly_after_rate_limit(
             .await
             .unwrap();
     assert_eq!(persisted[0].data.days[&last].hourly_cpu_cost, Some(0.02));
-    let state = mock.state.lock().unwrap();
+    let state = mock.state.lock();
     assert_eq!(state.requests.len(), 4);
     assert!(
         state.requests[3]
@@ -2408,11 +2409,11 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
     // The response omits the already recorded first and last days.
     let new_day = last_month.succ_opt().unwrap();
     let bytes = 31_000_000_000;
-    mock.state.lock().unwrap().storage = Some([(new_day, bytes)].into());
+    mock.state.lock().storage = Some([(new_day, bytes)].into());
     backfill(&app, &client, source, &mut feed, now)
         .await
         .unwrap();
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 2);
+    assert_eq!(mock.state.lock().requests.len(), 2);
     let partial = &feed.months[&last_month].data;
     assert!(!partial.closed && partial.partial);
     assert!((partial.month_to_date.unwrap() - 0.385).abs() < 1e-10);
@@ -2436,11 +2437,11 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
         serde_json::to_value(restarted.bunny_costs.view(now)).unwrap(),
         expected
     );
-    assert_eq!(mock.state.lock().unwrap().requests.len(), 2);
+    assert_eq!(mock.state.lock().requests.len(), 2);
 
     // A later result covers the remaining days, including the previously
     // provisional last day, and tries to replace the already completed first day.
-    mock.state.lock().unwrap().storage = Some(
+    mock.state.lock().storage = Some(
         last_month
             .iter_days()
             .take_while(|day| *day <= last_day)
@@ -2458,7 +2459,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
         .await
         .unwrap();
     assert_eq!(
-        mock.state.lock().unwrap().requests.len(),
+        mock.state.lock().requests.len(),
         3,
         "completed and retention-truncated months are settled"
     );
@@ -2468,7 +2469,7 @@ async fn close_out_preserves_saved_days_and_retries_gaps_after_restart() {
         false
     );
 
-    mock.state.lock().unwrap().status = Some(StatusCode::FORBIDDEN);
+    mock.state.lock().status = Some(StatusCode::FORBIDDEN);
     let later = now + chrono::TimeDelta::hours(7);
     let error = refresh_current(&restarted, &client, source, &mut feed, later)
         .await

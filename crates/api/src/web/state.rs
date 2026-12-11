@@ -55,7 +55,7 @@ pub(super) enum AnalyticsLoadResult {
 }
 
 type AnalyticsLoads =
-    std::sync::Mutex<HashMap<AnalyticsCacheKey, watch::Sender<Option<AnalyticsLoadResult>>>>;
+    parking_lot::Mutex<HashMap<AnalyticsCacheKey, watch::Sender<Option<AnalyticsLoadResult>>>>;
 
 pub(super) enum AnalyticsLoad<'a> {
     Leader(AnalyticsLoadGuard<'a>),
@@ -88,10 +88,7 @@ impl AnalyticsLoadGuard<'_> {
 
     fn take_sender(&mut self) -> Option<watch::Sender<Option<AnalyticsLoadResult>>> {
         let key = self.key.take()?;
-        self.loads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key)
+        self.loads.lock().remove(key)
     }
 }
 
@@ -107,18 +104,18 @@ impl Drop for AnalyticsLoadGuard<'_> {
 /// a lookup, and a different membership never shares an entry.
 #[derive(Default)]
 pub struct AnalyticsCache {
-    entries: std::sync::Mutex<std::collections::HashMap<AnalyticsCacheKey, (Instant, Bytes)>>,
+    entries: parking_lot::Mutex<std::collections::HashMap<AnalyticsCacheKey, (Instant, Bytes)>>,
     loads: AnalyticsLoads,
 }
 
 impl AnalyticsCache {
     #[cfg(test)]
     pub(super) fn expire_for_test(&self, key: &AnalyticsCacheKey) {
-        self.entries.lock().unwrap().get_mut(key).unwrap().0 -= ANALYTICS_CACHE_TTL;
+        self.entries.lock().get_mut(key).unwrap().0 -= ANALYTICS_CACHE_TTL;
     }
 
     pub fn get(&self, key: &AnalyticsCacheKey, now: Instant) -> Option<Bytes> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self.entries.lock();
         entries
             .get(key)
             .filter(|(at, _)| now.saturating_duration_since(*at) < ANALYTICS_CACHE_TTL)
@@ -126,7 +123,7 @@ impl AnalyticsCache {
     }
 
     pub(super) fn join_load<'a>(&'a self, key: &'a AnalyticsCacheKey) -> AnalyticsLoad<'a> {
-        let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loads = self.loads.lock();
         if let Some(sender) = loads.get(key) {
             return AnalyticsLoad::Follower(sender.subscribe());
         }
@@ -143,7 +140,7 @@ impl AnalyticsCache {
     }
 
     pub fn put(&self, key: AnalyticsCacheKey, body: Bytes, now: Instant) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock();
         if entries.len() >= ANALYTICS_CACHE_MAX && !entries.contains_key(&key) {
             entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < ANALYTICS_CACHE_TTL);
             // Admitting a new key costs only the oldest fresh summary.
@@ -160,7 +157,7 @@ impl AnalyticsCache {
     }
 
     pub fn prune(&self, now: Instant) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.lock();
         entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < ANALYTICS_CACHE_TTL);
         if entries.capacity() > entries.len().saturating_mul(4).max(32) {
             entries.shrink_to_fit();
@@ -194,7 +191,7 @@ mod analytics_cache_tests {
             AnalyticsLoad::Independent
         ));
         drop(leaders);
-        assert!(cache.loads.lock().unwrap().is_empty());
+        assert!(cache.loads.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -226,9 +223,9 @@ mod analytics_cache_tests {
         }
         let new = Bytes::from_static(br#""new""#);
         cache.put(key(5, 90), new.clone(), later);
-        assert!(cache.entries.lock().unwrap().len() <= ANALYTICS_CACHE_MAX);
+        assert!(cache.entries.lock().len() <= ANALYTICS_CACHE_MAX);
         assert_eq!(cache.get(&key(5, 90), later), Some(new));
-        assert!(!cache.entries.lock().unwrap().contains_key(&key(1, 7)));
+        assert!(!cache.entries.lock().contains_key(&key(1, 7)));
         assert_eq!(held.as_ref(), b"7", "eviction keeps active responses valid");
     }
 
@@ -259,7 +256,7 @@ mod analytics_cache_tests {
         cache.put(keys[0].clone(), replaced.clone(), now);
         assert_eq!(cache.get(&keys[0], now), Some(replaced));
         assert_eq!(hits(&cache, &keys[1..], now), ANALYTICS_CACHE_MAX - 1);
-        assert_eq!(cache.entries.lock().unwrap().len(), ANALYTICS_CACHE_MAX);
+        assert_eq!(cache.entries.lock().len(), ANALYTICS_CACHE_MAX);
     }
 
     #[tokio::test(start_paused = true)]
@@ -272,7 +269,7 @@ mod analytics_cache_tests {
         assert_eq!(cache.get(&new, now), Some(Bytes::from_static(b"new")));
         assert_eq!(hits(&cache, &keys, now), ANALYTICS_CACHE_MAX - 1);
         assert_eq!(cache.get(&keys[0], now), None, "the oldest summary leaves");
-        assert_eq!(cache.entries.lock().unwrap().len(), ANALYTICS_CACHE_MAX);
+        assert_eq!(cache.entries.lock().len(), ANALYTICS_CACHE_MAX);
     }
 
     #[tokio::test(start_paused = true)]
@@ -285,7 +282,7 @@ mod analytics_cache_tests {
         cache.put(new.clone(), Bytes::from_static(b"new"), now);
         assert_eq!(cache.get(&new, now), Some(Bytes::from_static(b"new")));
         assert_eq!(hits(&cache, &keys[2..], now), ANALYTICS_CACHE_MAX - 2);
-        let entries = cache.entries.lock().unwrap();
+        let entries = cache.entries.lock();
         assert_eq!(entries.len(), ANALYTICS_CACHE_MAX - 1);
         assert!(!entries.contains_key(&keys[0]) && !entries.contains_key(&keys[1]));
     }
@@ -311,12 +308,12 @@ pub struct ApiState {
     // within the tombstone lifetime. This must share the session store's lifetime:
     // if a persistent store is added, persist tombstones there or clear it on startup.
     pub(super) retired_auth_sessions: DashMap<tower_sessions::session::Id, Instant>,
-    pub(super) auth_sessions_swept_at: std::sync::Mutex<Option<Instant>>,
+    pub(super) auth_sessions_swept_at: parking_lot::Mutex<Option<Instant>>,
     pub(super) user_cache: DisplayCache<DiscordUser>,
     /// Discord role IDs per (user, guild) for Web UI access roles. Each slot is
     /// filled by one request at a time, expires after `MEMBER_ROLES_TTL` and is
     /// dropped early by a newer gateway access mark for that user or guild.
-    pub(super) member_roles: std::sync::Mutex<MemberRolesCache>,
+    pub(super) member_roles: parking_lot::Mutex<MemberRolesCache>,
     pub preview: DashMap<String, crate::web::preview::PreviewGrant>,
     pub usage_cache: crate::web::usage::UsageCache,
     pub backups: crate::web::backups::BackupManager,
@@ -325,10 +322,10 @@ pub struct ApiState {
     pub analytics_cache: AnalyticsCache,
     config_observation: tokio::sync::Mutex<ConfigObservation>,
     /// Replaces the in-memory session store for one `web::router` build.
-    session_store: std::sync::Mutex<Option<tower_sessions::MemoryStore>>,
+    session_store: parking_lot::Mutex<Option<tower_sessions::MemoryStore>>,
     /// Live production session store handle for periodic expired-session eviction.
-    active_session_store: std::sync::Mutex<Option<super::resources::EvictingSessionStore>>,
-    caches_swept_at: std::sync::Mutex<Option<Instant>>,
+    active_session_store: parking_lot::Mutex<Option<super::resources::EvictingSessionStore>>,
+    caches_swept_at: parking_lot::Mutex<Option<Instant>>,
 }
 
 fn open_writer_link(cfg: &ApiProcessConfig) -> Option<jmodguard::control::WriterLink> {
@@ -378,9 +375,9 @@ impl ApiState {
             guild_cache: DisplayCache::guild_lists(),
             auth_sessions: DashMap::with_shard_amount(8),
             retired_auth_sessions: DashMap::with_shard_amount(8),
-            auth_sessions_swept_at: std::sync::Mutex::new(None),
+            auth_sessions_swept_at: parking_lot::Mutex::new(None),
             user_cache: DisplayCache::profiles(),
-            member_roles: std::sync::Mutex::new(std::collections::HashMap::new()),
+            member_roles: parking_lot::Mutex::new(std::collections::HashMap::new()),
             preview: DashMap::with_shard_amount(8),
             usage_cache: crate::web::usage::UsageCache::default(),
             backups: crate::web::backups::BackupManager::default(),
@@ -388,17 +385,14 @@ impl ApiState {
             resource_cache: crate::web::resources::ResourceCache::default(),
             analytics_cache: AnalyticsCache::default(),
             config_observation: tokio::sync::Mutex::new(ConfigObservation::from_primary(primed)),
-            session_store: std::sync::Mutex::new(None),
-            active_session_store: std::sync::Mutex::new(None),
-            caches_swept_at: std::sync::Mutex::new(None),
+            session_store: parking_lot::Mutex::new(None),
+            active_session_store: parking_lot::Mutex::new(None),
+            caches_swept_at: parking_lot::Mutex::new(None),
         }))
     }
 
     pub(crate) fn set_active_session_store(&self, store: super::resources::EvictingSessionStore) {
-        *self
-            .active_session_store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        *self.active_session_store.lock() = Some(store);
     }
 
     /// Periodically reclaims expired sessions and bounded in-memory caches so
@@ -406,7 +400,7 @@ impl ApiState {
     pub async fn sweep_caches(&self) {
         let now = Instant::now();
         {
-            let Ok(mut swept_at) = self.caches_swept_at.try_lock() else {
+            let Some(mut swept_at) = self.caches_swept_at.try_lock() else {
                 return;
             };
             if swept_at.is_some_and(|at| {
@@ -426,10 +420,7 @@ impl ApiState {
             self.auth_sessions.shrink_to_fit();
         }
         {
-            let mut roles = self
-                .member_roles
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut roles = self.member_roles.lock();
             roles.retain(|_, slot| {
                 if Arc::strong_count(slot) != 1 {
                     return true;
@@ -449,11 +440,7 @@ impl ApiState {
         super::preview::prune_expired_in(self, now);
         self.usage_cache.prune().await;
         self.oauth.prune_cooldowns();
-        let store = self
-            .active_session_store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let store = self.active_session_store.lock().clone();
         if let Some(store) = store {
             store.evict_expired();
         }
@@ -463,7 +450,7 @@ impl ApiState {
     /// Inactivity uses the same bound as the session cookie. A request owning an
     /// Arc (including one queued on the mutex) cannot lose its single-flight owner.
     pub(super) fn sweep_auth_sessions(&self, now: Instant) {
-        let Ok(mut swept_at) = self.auth_sessions_swept_at.try_lock() else {
+        let Some(mut swept_at) = self.auth_sessions_swept_at.try_lock() else {
             return;
         };
         if swept_at.is_some_and(|at| {
@@ -524,17 +511,11 @@ impl ApiState {
 
     /// Use this store for the next `web::router` build. Production leaves it empty.
     pub fn install_session_store(&self, store: tower_sessions::MemoryStore) {
-        *self
-            .session_store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        *self.session_store.lock() = Some(store);
     }
 
     pub(crate) fn take_session_store(&self) -> Option<tower_sessions::MemoryStore> {
-        self.session_store
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        self.session_store.lock().take()
     }
 
     /// API requests load config from the DB directly; no compiled bot cache is

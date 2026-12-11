@@ -3107,10 +3107,7 @@ async fn member_roles(
     let slot = {
         // Serialize admission/eviction, never network I/O. Do not evict slots
         // held by another request, including requests waiting on the same key.
-        let mut cache = app
-            .member_roles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = app.member_roles.lock();
         if let Some(slot) = cache.get(&(user_id, guild_id)) {
             Arc::clone(slot)
         } else {

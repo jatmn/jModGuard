@@ -890,13 +890,7 @@ async fn session_load_counts_toward_active_sessions() {
     };
     inner.create(&mut record).await.unwrap();
     // Other routers in this process also track sessions. Read only this fixture's ID.
-    let tracked_expiry = || {
-        tracked_sessions()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&record.id)
-            .copied()
-    };
+    let tracked_expiry = || tracked_sessions().lock().get(&record.id).copied();
     assert_eq!(tracked_expiry(), None);
     assert!(store.load(&record.id).await.unwrap().is_some());
     assert_eq!(tracked_expiry(), Some(record.expiry_date));

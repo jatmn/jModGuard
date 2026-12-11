@@ -18,11 +18,12 @@ use jmodguard::db::{self, ResourceRecords};
 use jmodguard::resources::{
     self, HOUR_SECS, MINUTE_SECS, ProcessStatus, Rollup, RollupBuilder, latency_quantile_ms,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower_sessions::cookie::time;
 use tower_sessions::session::{Id, Record};
@@ -604,9 +605,7 @@ impl Default for EvictingSessionStore {
 impl EvictingSessionStore {
     pub fn new() -> Self {
         let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let mut stores = native_session_stores()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stores = native_session_stores().lock();
         stores.retain(|weak| weak.strong_count() > 0);
         stores.push(Arc::downgrade(&sessions));
         Self { sessions }
@@ -617,10 +616,7 @@ impl EvictingSessionStore {
     }
 
     pub(crate) fn evict_expired_at(&self, now: time::OffsetDateTime) -> usize {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sessions = self.sessions.lock();
         let before = sessions.len();
         sessions.retain(|_, record| record.expiry_date > now);
         let removed = before.saturating_sub(sessions.len());
@@ -631,10 +627,7 @@ impl EvictingSessionStore {
     }
 
     pub(crate) fn load_at(&self, id: &Id, now: time::OffsetDateTime) -> Option<Record> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sessions = self.sessions.lock();
         match sessions.get(id) {
             Some(record) if record.expiry_date > now => Some(record.clone()),
             Some(_) => {
@@ -649,10 +642,7 @@ impl EvictingSessionStore {
 #[async_trait::async_trait]
 impl SessionStore for EvictingSessionStore {
     async fn create(&self, record: &mut Record) -> session_store::Result<()> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sessions = self.sessions.lock();
         while sessions.contains_key(&record.id) {
             record.id = Id::default();
         }
@@ -661,10 +651,7 @@ impl SessionStore for EvictingSessionStore {
     }
 
     async fn save(&self, record: &Record) -> session_store::Result<()> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sessions = self.sessions.lock();
         sessions.insert(record.id, record.clone());
         Ok(())
     }
@@ -674,10 +661,7 @@ impl SessionStore for EvictingSessionStore {
     }
 
     async fn delete(&self, id: &Id) -> session_store::Result<()> {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut sessions = self.sessions.lock();
         sessions.remove(id);
         Ok(())
     }
@@ -687,17 +671,13 @@ impl SessionStore for EvictingSessionStore {
 fn active_sessions() -> usize {
     let now = time::OffsetDateTime::now_utc();
     let native_count = {
-        let mut stores = native_session_stores()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stores = native_session_stores().lock();
         let mut count = 0usize;
         stores.retain(|weak| {
             let Some(store) = weak.upgrade() else {
                 return false;
             };
-            let sessions = store
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sessions = store.lock();
             count = count.saturating_add(
                 sessions
                     .values()
@@ -708,16 +688,12 @@ fn active_sessions() -> usize {
         });
         count
     };
-    let tracked = tracked_sessions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tracked = tracked_sessions().lock();
     native_count.saturating_add(tracked.values().filter(|expiry| **expiry > now).count())
 }
 
 fn track_session(record: &Record) {
-    let mut sessions = tracked_sessions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut sessions = tracked_sessions().lock();
     if sessions.len() >= MAX_TRACKED_SESSIONS {
         let now = time::OffsetDateTime::now_utc();
         sessions.retain(|_, expiry| *expiry > now);
@@ -728,10 +704,7 @@ fn track_session(record: &Record) {
 }
 
 fn forget_session(id: &Id) {
-    tracked_sessions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(id);
+    tracked_sessions().lock().remove(id);
 }
 
 /// Wrapper for externally supplied `MemoryStore` instances (used by test

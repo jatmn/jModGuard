@@ -1268,14 +1268,14 @@ async fn scheduled_install_respects_active_lease_without_skip_set() {
     cleanup(&path);
 }
 
-fn writer_db(bot: &Arc<std::sync::Mutex<Option<Arc<jmodguard_bot::state::BotState>>>>) -> Db {
-    bot.lock().unwrap().as_ref().expect("bot writer").db.clone()
+fn writer_db(bot: &Arc<parking_lot::Mutex<Option<Arc<jmodguard_bot::state::BotState>>>>) -> Db {
+    bot.lock().as_ref().expect("bot writer").db.clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn background_check_skips_install_after_failed_renew() {
     let (bot, app, path, _enrollment) = linked_writer("bg-renew-fail").await;
-    let bot_slot = Arc::new(std::sync::Mutex::new(Some(bot)));
+    let bot_slot = Arc::new(parking_lot::Mutex::new(Some(bot)));
     let db = writer_db(&bot_slot);
     app.commit(db::ControlOp::SetUpdatePolicy {
         component: "bot".into(),
@@ -1671,7 +1671,7 @@ async fn held_moderation_past_expiry_returns_request_expired_and_a_fresh_submit_
 }
 
 #[derive(Clone, Default)]
-struct LogLevels(Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+struct LogLevels(Arc<parking_lot::Mutex<Vec<tracing::Level>>>);
 
 impl tracing::Subscriber for LogLevels {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -1684,7 +1684,7 @@ impl tracing::Subscriber for LogLevels {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         if event.metadata().target() == "jmodguard_api::web::updates" {
-            self.0.lock().unwrap().push(*event.metadata().level());
+            self.0.lock().push(*event.metadata().level());
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
@@ -1722,7 +1722,7 @@ async fn startup_release_check_waiting_is_info_but_failed_checks_warn() {
         } else {
             tracing::Level::WARN
         };
-        assert_eq!(*capture.0.lock().unwrap(), vec![expected; 3]);
+        assert_eq!(*capture.0.lock(), vec![expected; 3]);
         for component in ["bot", "api", "webui"] {
             assert!(
                 db::component_update(&bot.db, component)

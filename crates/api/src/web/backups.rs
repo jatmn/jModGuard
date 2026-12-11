@@ -183,8 +183,8 @@ struct ManagerInner {
 pub struct BackupManager {
     root: PathBuf,
     maintenance_active: AtomicBool,
-    size_cap_override: std::sync::Mutex<Option<u64>>,
-    inner: std::sync::Mutex<ManagerInner>,
+    size_cap_override: parking_lot::Mutex<Option<u64>>,
+    inner: parking_lot::Mutex<ManagerInner>,
     reconcile_lock: tokio::sync::Mutex<()>,
     job_notify: tokio::sync::Notify,
 }
@@ -205,8 +205,8 @@ impl Default for BackupManager {
         Self {
             root,
             maintenance_active: AtomicBool::new(false),
-            size_cap_override: std::sync::Mutex::new(None),
-            inner: std::sync::Mutex::new(ManagerInner::default()),
+            size_cap_override: parking_lot::Mutex::new(None),
+            inner: parking_lot::Mutex::new(ManagerInner::default()),
             reconcile_lock: tokio::sync::Mutex::new(()),
             job_notify: tokio::sync::Notify::new(),
         }
@@ -230,21 +230,17 @@ impl BackupManager {
 
     #[cfg(test)]
     pub fn set_size_cap_override_for_test(&self, cap: Option<u64>) {
-        *self
-            .size_cap_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = cap;
+        *self.size_cap_override.lock() = cap;
     }
 
     fn effective_size_cap(&self, configured_stores: usize) -> u64 {
         self.size_cap_override
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .unwrap_or_else(|| deployment_archive_size_cap(configured_stores))
     }
 
     fn register_artifact(&self, record: BackupArtifactRecord, storage: ArtifactStorage) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock();
         let id = record.id.clone();
         while inner.artifact_order.len() >= MAX_ARTIFACTS {
             // Prefer evicting oldest manual exports before pre-restore backups.
@@ -272,7 +268,7 @@ impl BackupManager {
     }
 
     fn record_job(&self, job: BackupJobSnapshot) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock();
         let id = job.id.clone();
         if !inner.jobs.contains_key(&id) {
             while inner.job_order.len() >= MAX_JOBS {
@@ -286,7 +282,7 @@ impl BackupManager {
     }
 
     fn update_job(&self, id: &str, update: impl FnOnce(&mut BackupJobSnapshot)) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock();
         if let Some(job) = inner.jobs.get_mut(id) {
             update(job);
         }
@@ -301,13 +297,7 @@ impl BackupManager {
             let notified = self.job_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let current = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .jobs
-                .get(id)
-                .cloned();
+            let current = self.inner.lock().jobs.get(id).cloned();
             match current {
                 Some(job) if job.state != "running" => return Some(job),
                 None => return None,
@@ -544,13 +534,7 @@ async fn fail_restore_preview(
 /// a delayed status response can never clear maintenance for a newer restore.
 async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
     let _reconcile_guard = app.backups.reconcile_lock.lock().await;
-    let pending = app
-        .backups
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_bot_restore
-        .clone();
+    let pending = app.backups.inner.lock().pending_bot_restore.clone();
     let Some((api_job_id, bot_job_id, actor_i64)) = pending else {
         return;
     };
@@ -569,7 +553,6 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .pending_bot_restore
         .as_ref()
         .is_some_and(|(cur_api, cur_bot, _)| cur_api == &api_job_id && cur_bot == &bot_job_id);
@@ -599,11 +582,7 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
                 .await;
         }
         let finished_at = chrono::Utc::now().timestamp();
-        app.backups
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_bot_restore = None;
+        app.backups.inner.lock().pending_bot_restore = None;
         app.backups.set_maintenance_active(false);
         app.backups.update_job(&api_job_id, |job| {
             job.state = "failed".to_owned();
@@ -619,11 +598,7 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
     if matches!(state, "succeeded" | "failed" | "recovery_required") {
         let pre_record = register_pre_restore_from_poll(app, &poll);
         let finished_at = chrono::Utc::now().timestamp();
-        app.backups
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_bot_restore = None;
+        app.backups.inner.lock().pending_bot_restore = None;
         match state {
             "succeeded" => {
                 app.tenant.clear_handle_cache().await;
@@ -757,7 +732,7 @@ pub async fn overview(
         .await
         .unwrap_or_default();
     let (active_job, recent_jobs, artifacts) = {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         BackupManager::prune_expired_previews(&mut inner, Instant::now());
         let active = inner
             .active_job
@@ -832,7 +807,6 @@ pub async fn start_export(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .rates
         .check(RateBucket::Export, Instant::now())
     {
@@ -859,7 +833,7 @@ pub async fn start_export(
     let job_id = format!("export-{:016x}", rand::random::<u64>());
     let now_unix = chrono::Utc::now().timestamp();
     {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         if inner.active_job.is_some() {
             return Err(json_error(
                 StatusCode::CONFLICT,
@@ -902,12 +876,7 @@ impl Drop for ActiveJobGuard {
         if self.clear_maintenance {
             self.app.backups.set_maintenance_active(false);
         }
-        self.app
-            .backups
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_job = None;
+        self.app.backups.inner.lock().active_job = None;
     }
 }
 
@@ -1120,11 +1089,7 @@ async fn run_export_job(
         }
     }
 
-    app.backups
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_job = None;
+    app.backups.inner.lock().active_job = None;
 }
 
 /// `POST /api/owner/backups/jobs/{id}` — Poll an export or restore job.
@@ -1140,7 +1105,6 @@ pub async fn poll_job(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .jobs
         .get(&id)
         .cloned()
@@ -1188,14 +1152,13 @@ pub async fn download(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .rates
         .check(RateBucket::Download, Instant::now())
     {
         return Err(rate_limited(retry));
     }
     let (record, storage) = {
-        let inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = app.backups.inner.lock();
         let entry = inner
             .artifacts
             .get(&id)
@@ -1354,7 +1317,6 @@ pub async fn restore_preview(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .rates
         .check(RateBucket::RestorePreview, Instant::now())
     {
@@ -1490,7 +1452,7 @@ pub async fn restore_preview(
     }
 
     {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         BackupManager::prune_expired_previews(&mut inner, Instant::now());
         while inner.previews.len() >= MAX_PREVIEWS {
             if let Some(oldest) = inner
@@ -1555,14 +1517,13 @@ pub async fn restore_unlock(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .rates
         .check(RateBucket::RestorePreview, Instant::now())
     {
         return Err(rate_limited(retry));
     }
     let (staged_path, archive_sha256) = {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         BackupManager::prune_expired_previews(&mut inner, Instant::now());
         let entry = inner
             .previews
@@ -1642,7 +1603,7 @@ pub async fn restore_unlock(
     .await;
 
     {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         if let Some(entry) = inner.previews.get_mut(&input.preview_id) {
             entry.password = Some(password);
             entry.preview = Some(preview.clone());
@@ -1672,7 +1633,7 @@ pub async fn restore_cancel(
 ) -> JsonReply<BackupRestoreCancelResponse> {
     let actor = authorize(&app, &session, &headers).await?;
     let removed = {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         let owned = inner
             .previews
             .get(&input.preview_id)
@@ -1737,7 +1698,6 @@ pub async fn restore_apply(
         .backups
         .inner
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .rates
         .check(RateBucket::RestoreApply, Instant::now())
     {
@@ -1751,7 +1711,7 @@ pub async fn restore_apply(
     }
 
     let staged = {
-        let mut inner = app.backups.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = app.backups.inner.lock();
         BackupManager::prune_expired_previews(&mut inner, Instant::now());
         if inner.active_job.is_some() {
             return Err(json_error(
@@ -2211,11 +2171,8 @@ async fn run_restore_via_bot_writer(
 
     // Register pending bot restore so if polling times out, later status/overview
     // calls reconcile terminal completion once the writer link recovers.
-    app.backups
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_bot_restore = Some((job_id.to_owned(), bot_job_id.clone(), actor_i64));
+    app.backups.inner.lock().pending_bot_restore =
+        Some((job_id.to_owned(), bot_job_id.clone(), actor_i64));
 
     // Poll bot writer job until confirmed terminal state. Retry transient poll
     // failures rather than lifting maintenance while the bot is still applying.
@@ -2257,11 +2214,7 @@ async fn run_restore_via_bot_writer(
 
         if state == "not_started" {
             // Writer authoritatively confirmed the apply request never reached it.
-            app.backups
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_bot_restore = None;
+            app.backups.inner.lock().pending_bot_restore = None;
             let _ = app
                 .commit_actor(actor_i64, ControlOp::BackupStageAbort { session_id })
                 .await;
@@ -2274,11 +2227,7 @@ async fn run_restore_via_bot_writer(
         }
 
         if matches!(state, "succeeded" | "failed" | "recovery_required") {
-            app.backups
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_bot_restore = None;
+            app.backups.inner.lock().pending_bot_restore = None;
             let pre_record = register_pre_restore_from_poll(app, &poll);
             let err_msg = poll["error"]
                 .as_str()

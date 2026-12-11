@@ -32,13 +32,13 @@ pub struct OAuthClient {
     pub redirect_uri: String,
     http: reqwest::Client,
     /// Route cooldown map. Shared so a dropped request can still store the body wait.
-    pub(crate) guild_list: std::sync::Arc<std::sync::Mutex<GuildListGate>>,
+    pub(crate) guild_list: std::sync::Arc<parking_lot::Mutex<GuildListGate>>,
     /// One in-flight `/users/@me/guilds` lookup per user. Waiters receive the leader's result.
-    guild_flights: std::sync::Arc<std::sync::Mutex<HashMap<String, GuildFlightSender>>>,
+    guild_flights: std::sync::Arc<parking_lot::Mutex<HashMap<String, GuildFlightSender>>>,
     /// Core database used to keep Retry-After across process restarts. Empty in tests
     /// that do not open a database.
-    retry_db: std::sync::Mutex<Option<crate::db::Db>>,
-    writer: std::sync::Mutex<Option<jmodguard::control::WriterLink>>,
+    retry_db: parking_lot::Mutex<Option<crate::db::Db>>,
+    writer: parking_lot::Mutex<Option<jmodguard::control::WriterLink>>,
     #[cfg(test)]
     pub guilds_endpoint: Option<String>,
     #[cfg(test)]
@@ -806,10 +806,7 @@ impl OAuthClient {
     }
 
     pub(super) fn route_remaining(&self, key: &str) -> Option<Duration> {
-        let mut gate = self
-            .guild_list
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = self.guild_list.lock();
         let global = gate.remaining("global");
         let route = if key == "global" {
             None
@@ -831,27 +828,21 @@ impl OAuthClient {
     pub(super) fn guild_refresh_now(&self) -> Instant {
         #[cfg(test)]
         {
-            self.guild_list
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .now()
+            self.guild_list.lock().now()
         }
         #[cfg(not(test))]
         Instant::now()
     }
 
     fn hold_for_body(&self, user_key: &str) -> (Instant, i64) {
-        let mut gate = self
-            .guild_list
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = self.guild_list.lock();
         gate.await_body(user_key);
         (gate.now(), gate.now_ms())
     }
 
     #[cfg(test)]
     pub(super) fn set_test_time(&self, now: Instant, now_ms: i64) {
-        self.guild_list.lock().unwrap().fixed_time = Some((now, now_ms));
+        self.guild_list.lock().fixed_time = Some((now, now_ms));
     }
 
     #[cfg(test)]
@@ -865,7 +856,7 @@ impl OAuthClient {
     async fn wait_for_429_headers(&self, key: &str, budget: Duration) {
         tokio::time::timeout(budget, async {
             loop {
-                let waiting = self.guild_list.lock().unwrap().cooldowns.get(key)
+                let waiting = self.guild_list.lock().cooldowns.get(key)
                     == Some(&RouteCooldown::Explicit429(Cooldown::AwaitingBody));
                 if waiting {
                     break;
@@ -878,10 +869,7 @@ impl OAuthClient {
     }
 
     fn begin_flight(&self, user_key: &str) -> FlightJoin {
-        let mut flights = self
-            .guild_flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut flights = self.guild_flights.lock();
         if let Some(sender) = flights.get(user_key) {
             return FlightJoin::Follow(sender.subscribe());
         }
@@ -935,16 +923,8 @@ impl OAuthClient {
         let headers = response.headers().clone();
         let key = key.to_owned();
         let gate = std::sync::Arc::clone(&self.guild_list);
-        let db = self
-            .retry_db
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let db = self.retry_db.lock().clone();
+        let writer = self.writer.lock().clone();
         // Finish recording and logging the response even if its browser
         // request is dropped (including the member discovery time budget).
         use tracing::instrument::WithSubscriber as _;
@@ -979,17 +959,13 @@ impl OAuthClient {
                     rate_limit_reset_after = ?reset_after,
                     "Discord rate limited webui authentication"
                 );
-                let durable = gate
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record_429(&key, global, received, received_ms, retry_after);
+                let durable =
+                    gate.lock()
+                        .record_429(&key, global, received, received_ms, retry_after);
                 if durable && let Some(db) = db {
                     Self::persist_deadlines(&gate, db, writer).await;
                 }
-                let now = gate
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .now();
+                let now = gate.lock().now();
                 retry_after
                     .unwrap_or(Duration::from_secs(1))
                     .saturating_sub(now.saturating_duration_since(received))
@@ -1005,10 +981,7 @@ impl OAuthClient {
         let Some(retry_after) = bucket_reset_after(headers) else {
             return;
         };
-        let mut gate = self
-            .guild_list
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = self.guild_list.lock();
         // A depleted bucket can pace this process. Only explicit 429 waits
         // become durable or supersede a cooldown already in effect.
         if gate.remaining(key).is_none() {
@@ -1019,10 +992,7 @@ impl OAuthClient {
     }
 
     pub(crate) fn restore_deadlines(&self, deadlines: std::collections::BTreeMap<String, i64>) {
-        let mut gate = self
-            .guild_list
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = self.guild_list.lock();
         let now_ms = gate.now_ms();
         let now = gate.now();
         for (key, millis) in deadlines {
@@ -1040,30 +1010,21 @@ impl OAuthClient {
     }
 
     pub(crate) fn attach_writer(&self, link: jmodguard::control::WriterLink) {
-        *self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(link);
+        *self.writer.lock() = Some(link);
     }
 
     pub(crate) fn attach_retry_store(&self, db: crate::db::Db) {
-        *self
-            .retry_db
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(db);
+        *self.retry_db.lock() = Some(db);
     }
 
     async fn persist_deadlines(
-        gate: &std::sync::Mutex<GuildListGate>,
+        gate: &parking_lot::Mutex<GuildListGate>,
         db: crate::db::Db,
         writer: Option<jmodguard::control::WriterLink>,
     ) {
         // The API pool bounds the write when the local database is busy.
         for _ in 0..4 {
-            let snapshot = gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .durable_snapshot();
+            let snapshot = gate.lock().durable_snapshot();
             let Ok(json) = serde_json::to_string(&snapshot.deadlines) else {
                 return;
             };
@@ -1105,10 +1066,7 @@ impl OAuthClient {
                 }
                 Ok(DeadlinePersistence::Recorded) => {}
             }
-            let current = gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .generation;
+            let current = gate.lock().generation;
             if current == snapshot.generation {
                 return;
             }
@@ -1136,7 +1094,7 @@ enum FlightJoin {
 struct FlightGuard {
     key: String,
     sender: GuildFlightSender,
-    flights: std::sync::Arc<std::sync::Mutex<HashMap<String, GuildFlightSender>>>,
+    flights: std::sync::Arc<parking_lot::Mutex<HashMap<String, GuildFlightSender>>>,
     progress: FlightProgress,
 }
 
@@ -1160,10 +1118,7 @@ impl Drop for FlightGuard {
                     SharedGuildOutcome::Failed("guild list lookup ended before a result".into()),
                 )));
         }
-        let mut flights = self
-            .flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut flights = self.flights.lock();
         flights.remove(&self.key);
     }
 }
@@ -1315,10 +1270,7 @@ impl OAuthClient {
     }
 
     pub(super) fn prune_cooldowns(&self) {
-        let mut gate = self
-            .guild_list
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut gate = self.guild_list.lock();
         let now = gate.now();
         gate.cooldowns
             .retain(|_, cooldown| match cooldown.deadline() {
@@ -1348,14 +1300,14 @@ impl OAuthClient {
             client_secret: cfg.web.oauth_client_secret.clone(),
             redirect_uri: format!("{}/oauth/callback", cfg.web.base_url.trim_end_matches('/')),
             http,
-            guild_list: std::sync::Arc::new(std::sync::Mutex::new(
+            guild_list: std::sync::Arc::new(parking_lot::Mutex::new(
                 super::oauth::GuildListGate::new(),
             )),
-            guild_flights: std::sync::Arc::new(std::sync::Mutex::new(
+            guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            retry_db: std::sync::Mutex::new(None),
-            writer: std::sync::Mutex::new(None),
+            retry_db: parking_lot::Mutex::new(None),
+            writer: parking_lot::Mutex::new(None),
             #[cfg(test)]
             guilds_endpoint: None,
             #[cfg(test)]
@@ -1509,10 +1461,10 @@ mod tests {
             client_secret: String::new(),
             redirect_uri: String::new(),
             http: http_client_builder().build().unwrap(),
-            guild_list: std::sync::Arc::new(std::sync::Mutex::new(GuildListGate::new())),
-            guild_flights: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            retry_db: std::sync::Mutex::new(None),
-            writer: std::sync::Mutex::new(None),
+            guild_list: std::sync::Arc::new(parking_lot::Mutex::new(GuildListGate::new())),
+            guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            retry_db: parking_lot::Mutex::new(None),
+            writer: parking_lot::Mutex::new(None),
             guilds_endpoint: Some(format!("http://{address}/guilds")),
             token_endpoint: None,
             me_endpoint: None,
@@ -1560,10 +1512,10 @@ mod tests {
             client_secret: String::new(),
             redirect_uri: String::new(),
             http: http_client_builder().build().unwrap(),
-            guild_list: std::sync::Arc::new(std::sync::Mutex::new(GuildListGate::new())),
-            guild_flights: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            retry_db: std::sync::Mutex::new(None),
-            writer: std::sync::Mutex::new(None),
+            guild_list: std::sync::Arc::new(parking_lot::Mutex::new(GuildListGate::new())),
+            guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            retry_db: parking_lot::Mutex::new(None),
+            writer: parking_lot::Mutex::new(None),
             guilds_endpoint: Some(format!("http://{address}/guilds")),
             token_endpoint: None,
             me_endpoint: None,
@@ -1621,10 +1573,10 @@ mod tests {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap(),
-            guild_list: std::sync::Arc::new(std::sync::Mutex::new(GuildListGate::new())),
-            guild_flights: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            retry_db: std::sync::Mutex::new(None),
-            writer: std::sync::Mutex::new(None),
+            guild_list: std::sync::Arc::new(parking_lot::Mutex::new(GuildListGate::new())),
+            guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            retry_db: parking_lot::Mutex::new(None),
+            writer: parking_lot::Mutex::new(None),
             guilds_endpoint: Some(format!("http://{address}/guilds")),
             token_endpoint: None,
             me_endpoint: None,
@@ -1715,10 +1667,10 @@ mod tests {
             client_secret: String::new(),
             redirect_uri: String::new(),
             http,
-            guild_list: std::sync::Arc::new(std::sync::Mutex::new(GuildListGate::new())),
-            guild_flights: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
-            retry_db: std::sync::Mutex::new(None),
-            writer: std::sync::Mutex::new(None),
+            guild_list: std::sync::Arc::new(parking_lot::Mutex::new(GuildListGate::new())),
+            guild_flights: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            retry_db: parking_lot::Mutex::new(None),
+            writer: parking_lot::Mutex::new(None),
             guilds_endpoint,
             token_endpoint,
             me_endpoint,
@@ -2087,7 +2039,7 @@ mod tests {
         let received_ms = TEST_RECEIVED_MS;
         let short = Duration::from_secs(2);
         let long = Duration::from_secs(10);
-        let mut gate = client.guild_list.lock().unwrap();
+        let mut gate = client.guild_list.lock();
         assert!(gate.deadlines_ms.is_empty());
         assert!(gate.record_429(key, false, received, received_ms, Some(short)));
         assert!(gate.remaining(key).unwrap() <= short);

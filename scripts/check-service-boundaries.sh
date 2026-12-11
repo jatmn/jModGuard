@@ -501,6 +501,8 @@ require_clippy_entries clippy.toml \
 require_clippy_entries crates/api/clippy.toml \
   'setting:allow-unwrap-in-tests=true' \
   'setting:allow-expect-in-tests=true' \
+  'disallowed-types:std::sync::Mutex' \
+  'disallowed-types:std::sync::RwLock' \
   'disallowed-methods:jmodguard::db::enrollments::enroll_guild' \
   'disallowed-methods:jmodguard::db::enrollments::retire_guild_enrollment' \
   'disallowed-methods:jmodguard::db::bot_actions::enqueue_bot_action' \
