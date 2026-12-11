@@ -46,7 +46,7 @@ export function DraftCard({ group, children, ...props }) {
 }
 
 /**
- * @param {React.ComponentProps<typeof Switch>} props
+ * @param {React.ComponentProps<typeof Switch> & { "data-no-draft"?: boolean }} props
  */
 export function FieldSwitch(props) {
   const working = useContext(BusyContext);

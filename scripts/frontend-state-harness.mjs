@@ -58,6 +58,11 @@ const appBundle = await bundleFrontendEntry({
   ],
   footer: `
 import {
+  COMMAND_BEHAVIORS as __jmgCommandBehaviors,
+  PLAN_STEP_LABELS as __jmgPlanStepLabels,
+  planStepFor as __jmgPlanStepFor,
+} from "./command-model.js";
+import {
   ListControls as __jmgListControls,
   ListEmptyRow as __jmgListEmptyRow,
   ListSortHeading as __jmgListSortHeading,
@@ -65,7 +70,7 @@ import {
 } from "./list-controls.js";
 import { splitIds as __jmgSplitIds } from "./snowflake.js";
 __jmgOut.value = {
-  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListEmptyRow: __jmgListEmptyRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds: __jmgSplitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
+  app: {confirmUi, ListControls: __jmgListControls, ListSortHeading: __jmgListSortHeading, ListEmptyRow: __jmgListEmptyRow, useListControls: __jmgUseListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds: __jmgSplitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS: __jmgCommandBehaviors, PLAN_STEP_LABELS: __jmgPlanStepLabels, planStepFor: __jmgPlanStepFor},
   WebuiTheme,
   setMainView: () => ui.set({ view: "main-view" }),
   renderRoot: () => root.render(h(App)),
