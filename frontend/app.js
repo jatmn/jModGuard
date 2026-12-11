@@ -4742,8 +4742,6 @@ async function reloadAfter(work, onSuccess, capturedGuild) {
   renderTab();
 }
 
-// Dashboard and analytics helpers live in ./workspace-model.js.
-
 // Getting started is complete when the loaded configuration already has at least
 const MODERATION_COUNTS_HELP =
   "Moderation records exclude routine history and older plan summaries whose action type was not recorded. Those summaries remain in the Audit Log.";

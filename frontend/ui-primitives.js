@@ -62,12 +62,12 @@ export function FieldCheckbox(props) {
 }
 
 /**
- * @param {boolean | Promise<boolean>} result
+ * @param {boolean | PromiseLike<boolean>} result
  * @param {() => void} next
- * @returns {boolean | Promise<boolean>}
+ * @returns {boolean | PromiseLike<boolean>}
  */
 export function afterAllowed(result, next) {
-  if (result && typeof result === "object" && typeof result.then === "function") {
+  if (typeof result !== "boolean" && result && typeof result.then === "function") {
     return result.then((ok) => {
       if (ok) next();
       return ok;
@@ -445,17 +445,27 @@ const TABLE_WINDOW_SIZE = 100;
 
 /**
  * @template T
+ * @typedef {{
+ *   rows: T[],
+ *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
+ *   canMove?: () => boolean | PromiseLike<boolean>,
+ *   table: React.ComponentProps<typeof Table> & { headings: Array<string | React.ReactNode> },
+ * }} TableWindowProps
+ */
+
+/**
+ * @template T
  * @param {React.ComponentProps<typeof Table> & {
  *   headings: Array<string | React.ReactNode>,
  *   rows: T[] | null | undefined,
  *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
  *   fallback?: React.ReactNode,
- *   canMove?: () => boolean | Promise<boolean>,
+ *   canMove?: () => boolean | PromiseLike<boolean>,
  * }} props
  */
 export function PagedTable({ rows, renderRow, fallback, canMove, ...table }) {
   if (rows && rows.length >= 500) {
-    /** @type {React.ComponentType<{ rows: T[], renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>, canMove?: () => boolean | Promise<boolean>, table: React.ComponentProps<typeof Table> & { headings: Array<string | React.ReactNode> } }>} */
+    /** @type {React.ComponentType<TableWindowProps<T>>} */
     const WindowComponent = TableWindow;
     return h(WindowComponent, { rows, renderRow, canMove, table });
   }
@@ -464,12 +474,7 @@ export function PagedTable({ rows, renderRow, fallback, canMove, ...table }) {
 
 /**
  * @template T
- * @param {{
- *   rows: T[],
- *   renderRow: (row: T, index: number) => React.ReactElement<Record<string, unknown>>,
- *   canMove?: () => boolean | Promise<boolean>,
- *   table: React.ComponentProps<typeof Table> & { headings: Array<string | React.ReactNode> },
- * }} props
+ * @param {TableWindowProps<T>} props
  */
 function TableWindow({ rows, renderRow, canMove = () => true, table }) {
   const [requestedOffset, setOffset] = useState(0);
