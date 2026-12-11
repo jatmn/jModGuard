@@ -372,6 +372,12 @@ export interface DatabaseUsageRecordWire {
   readonly external_evidence_storage: DatabaseUsageProviderBytes;
 }
 
+export interface DatabaseUsageOverviewResponseWire {
+  readonly databases: readonly DatabaseUsageRecordWire[];
+  readonly catalog_status: string;
+  readonly generated_at: number;
+}
+
 export type DirectoryCoverage =
   | "complete"
   | "not_started"
@@ -422,6 +428,41 @@ export interface PlatformAnalytics {
   readonly previous: PreviousTotals;
   readonly servers: number;
   readonly guilds: readonly GuildActivityTotals[];
+}
+
+export interface PlatformGuildMembersWire {
+  readonly current: number;
+  readonly coverage: DirectoryCoverage;
+  readonly reconciliation_reason: string | null;
+  readonly gap_at: number | null;
+  readonly status_reason: string | null;
+  readonly next_attempt_at: number | null;
+}
+
+export interface PlatformMembersCountedWire {
+  readonly servers: number;
+  readonly current: number;
+  readonly banned: number;
+  readonly known: number;
+  readonly guilds_counted: number;
+  readonly guilds_unavailable: number;
+  readonly guilds_incomplete: number;
+  readonly by_guild: Readonly<Record<string, PlatformGuildMembersWire>>;
+  readonly snapshot_guild_ids?: readonly string[];
+}
+
+export type PlatformMembersResponseWire =
+  | {
+      readonly status: "unavailable";
+      readonly servers?: number;
+      readonly guilds_unavailable?: number;
+      readonly snapshot_guild_ids?: readonly string[];
+    }
+  | ({ readonly status: "complete" } & PlatformMembersCountedWire)
+  | ({ readonly status: "partial" } & PlatformMembersCountedWire);
+
+export interface PlatformAnalyticsResponseWire extends PlatformAnalytics {
+  readonly members?: PlatformMembersResponseWire;
 }
 
 export type BuiltinRuleId =
@@ -728,6 +769,25 @@ export interface UpdatesSnapshotWire {
   readonly queued?: boolean;
 }
 
+export interface UpdateInstallQueuedResponseWire {
+  readonly queued: boolean;
+  readonly component: UpdateComponentName;
+  readonly digest: string;
+}
+
+export interface RecoveryStatusResponseWire {
+  readonly operation: ServiceUpgradeWire | null;
+  readonly boot_mismatches: Readonly<Partial<Record<UpdateComponentName, BootMismatchRecordWire>>>;
+  readonly launchers: Readonly<Partial<Record<UpdateComponentName, LauncherStatusWire>>>;
+  readonly components: readonly ComponentUpdateWire[];
+  readonly core_schema: number;
+  readonly apply_enabled: boolean;
+}
+
+export interface RecoveryOperationResponseWire {
+  readonly operation: ServiceUpgradeWire;
+}
+
 export type BackupAuditAction =
   | "export_created"
   | "export_downloaded"
@@ -863,6 +923,36 @@ export interface BackupPreviewWire {
   readonly warnings: readonly string[];
 }
 
+export interface BackupJobResponseWire {
+  readonly job: BackupJobSnapshotWire;
+}
+
+export type BackupRestorePreviewResponseWire =
+  | {
+      readonly preview_id: string;
+      readonly encrypted: boolean;
+      readonly needs_password: boolean;
+      readonly archive_sha256: string;
+      readonly archive_bytes: number;
+    }
+  | {
+      readonly preview_id: string;
+      readonly encrypted: boolean;
+      readonly needs_password: boolean;
+      readonly preview: BackupPreviewWire;
+    };
+
+export interface BackupRestoreUnlockResponseWire {
+  readonly preview_id: string;
+  readonly encrypted: boolean;
+  readonly needs_password: boolean;
+  readonly preview: BackupPreviewWire;
+}
+
+export interface BackupRestoreCancelResponseWire {
+  readonly cancelled: boolean;
+}
+
 export type MemberStatusFilter = "current" | "banned" | "previously_banned" | "all";
 
 export type MemberSort = "name" | "user_id" | "joined" | "status";
@@ -891,6 +981,12 @@ export interface MemberProfileWire {
   readonly departed_at_ms: number | null;
   readonly observed_at_ms: number;
   readonly revision: number;
+}
+
+export interface MemberListResponseWire {
+  readonly members: readonly MemberProfileWire[];
+  readonly next_cursor: string | null;
+  readonly total: number | null;
 }
 
 export interface DirectoryTotalsWire {
@@ -1184,6 +1280,10 @@ export interface MeResponseWire {
   readonly preview: MePreviewWire | null;
 }
 
+export interface LogoutResponseWire {
+  readonly return_to: string;
+}
+
 export interface AccessRoleWire {
   readonly role_id: string;
   readonly level: AccessLevel;
@@ -1371,6 +1471,31 @@ export interface PreviewExitResponseWire {
   readonly ok: boolean;
 }
 
+export interface PublicLegalDetailsWire {
+  readonly operator_name: string | null;
+  readonly privacy_contact: string | null;
+  readonly deletion_instructions: string | null;
+  readonly subprocessors: readonly string[];
+  readonly jurisdiction: string | null;
+  readonly effective_date: string | null;
+}
+
+export interface OwnerServerRowWire {
+  readonly guild_id: string;
+  readonly enrollment_id: string;
+  readonly joined_at_ns: string;
+  readonly active: boolean;
+  readonly name: string | null;
+  readonly icon_hash: string | null;
+  readonly member_count: number | null;
+  readonly added_by: string | null;
+  readonly added_by_name: string | null;
+}
+
+export interface DirectoryOverviewResponseWire {
+  readonly servers: readonly OwnerServerRowWire[];
+}
+
 export type MediaPresetChannelKind = "text" | "announcement" | "voice" | "stage";
 
 export type ServerChannelKind =
@@ -1465,11 +1590,15 @@ export interface ApiContractFixtures {
     readonly policies: readonly DatabaseStorePolicy[];
     readonly sample_measured_guild: DatabaseUsageRecordWire;
     readonly sample_unavailable_core: DatabaseUsageRecordWire;
+    readonly sample_overview: DatabaseUsageOverviewResponseWire;
   };
   readonly platform_analytics: {
     readonly ranges: readonly number[];
     readonly directory_coverages: readonly DirectoryCoverage[];
     readonly sample_analytics: PlatformAnalytics;
+    readonly sample_members_responses: readonly PlatformMembersResponseWire[];
+    readonly sample_analytics_with_members: PlatformAnalyticsResponseWire;
+    readonly sample_analytics_without_members: PlatformAnalyticsResponseWire;
   };
   readonly config: {
     readonly rule_ids: readonly BuiltinRuleId[];
@@ -1498,12 +1627,19 @@ export interface ApiContractFixtures {
     readonly sample_boot_mismatch: BootMismatchRecordWire;
     readonly sample_service_upgrade: ServiceUpgradeWire;
     readonly sample_updates_snapshot: UpdatesSnapshotWire;
+    readonly sample_update_install_queued: UpdateInstallQueuedResponseWire;
+    readonly sample_recovery_status: RecoveryStatusResponseWire;
+    readonly sample_recovery_operation: RecoveryOperationResponseWire;
     readonly backup_audit_actions: readonly BackupAuditAction[];
     readonly backup_audit_outcomes: readonly BackupAuditOutcome[];
     readonly sample_backup_artifact: BackupArtifactRecordWire;
     readonly sample_backup_job: BackupJobSnapshotWire;
+    readonly sample_backup_job_response: BackupJobResponseWire;
     readonly sample_backup_audit: BackupAuditEntryWire;
     readonly sample_backup_preview: BackupPreviewWire;
+    readonly sample_backup_restore_previews: readonly BackupRestorePreviewResponseWire[];
+    readonly sample_backup_restore_unlock: BackupRestoreUnlockResponseWire;
+    readonly sample_backup_restore_cancel: BackupRestoreCancelResponseWire;
     readonly sample_backups_overview: BackupsOverviewWire;
   };
   readonly members: {
@@ -1513,6 +1649,7 @@ export interface ApiContractFixtures {
     readonly sync_phases: readonly MemberSyncPhase[];
     readonly sync_states: readonly MemberSyncState[];
     readonly sample_profile: MemberProfileWire;
+    readonly sample_list_response: MemberListResponseWire;
     readonly sample_directory_totals: DirectoryTotalsWire;
     readonly sample_clean_directory_totals: DirectoryTotalsWire;
     readonly sample_history_page: MemberHistoryPageWire;
@@ -1542,6 +1679,7 @@ export interface ApiContractFixtures {
     readonly access_levels: readonly AccessLevel[];
     readonly preview_profiles: readonly PreviewProfile[];
     readonly sample_me: MeResponseWire;
+    readonly sample_logout: LogoutResponseWire;
     readonly sample_access_roles: AccessRolesResponseWire;
     readonly sample_access_roles_without_delete: AccessRolesResponseWire;
     readonly sample_access_roles_save: AccessRolesSaveResponseWire;
@@ -1582,6 +1720,8 @@ export interface ApiContractFixtures {
     readonly sample_preview_launch_body: PreviewLaunchBodyWire;
     readonly sample_preview_launch: PreviewLaunchResponseWire;
     readonly sample_preview_exit: PreviewExitResponseWire;
+    readonly sample_legal: PublicLegalDetailsWire;
+    readonly sample_directory_overview: DirectoryOverviewResponseWire;
   };
   readonly server_names: {
     readonly channel_kinds: readonly ServerChannelKind[];

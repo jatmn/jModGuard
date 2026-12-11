@@ -98,7 +98,7 @@ pub async fn overview(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaveBody {
-    request_id: String,
+    pub(super) request_id: String,
 }
 
 fn enrollment_changed() -> (StatusCode, Json<Value>) {
