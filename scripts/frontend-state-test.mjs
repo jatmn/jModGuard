@@ -17402,15 +17402,18 @@ test('a moderation-only server opens Deletions and walks a request through verif
 });
 
 test('the private deletion result names counts but never the requester', () => {
-  const text = deletionResultText({
-    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: null, completed_at_ms: Date.UTC(2026, 10, 30),
+  const sample = {
+    request_id: 'abcdef0123456789abcdef0123456789', state: 'complete', subject_id: '123456789012345678', completed_at_ms: Date.UTC(2026, 10, 30),
     result: { directory_entries: 1, message_snapshots: 4, cases_redacted: 2, retained_active_bans: 1 },
-  }, 'First');
+  };
+  const text = deletionResultText(sample, 'First');
   assert.match(text, /reference ABCDEF01/);
   assert.match(text, /1 member-directory entries, 4 saved message snapshots, 2 moderation cases edited/);
   assert.match(text, /active ban keeps only your Discord ID/);
   assert.match(text, /were not changed/);
+  assert.doesNotMatch(text, /123456789012345678/, 'non-null requester ID must not leak into the result');
   assert.doesNotMatch(text, /\d{15,}/, 'no Discord ID in the result');
+  assert.equal(deletionResultText({ ...sample, subject_id: null }, 'First'), text);
 });
 
 test('View as keeps Deletions read-only', async () => {

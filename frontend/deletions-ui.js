@@ -182,7 +182,7 @@ function DeletionPreview({ preview }) {
  */
 function DeletionRequestControls({ request, call, onPreview, preview, where, deps }) {
   const { ActionButton, FieldSelect, confirmAction, isPreview, toast } = deps;
-  const [method, setMethod] = useState(/** @type {string} */ (DELETION_METHODS[0]?.[0] ?? "discord_dm"));
+  const [method, setMethod] = useState(/** @type {string} */ (DELETION_METHODS[0][0]));
   if (isPreview()) return h("span", { className: "muted" }, "Read-only preview");
   const id = request.request_id;
   const cancel = h(ActionButton, {
@@ -304,16 +304,21 @@ function DeletionIntro({ retention, operator }) {
  * @returns {DeletionApiError | null}
  */
 function ownerStepFailures(response) {
-  const failed = (response?.guilds || []).filter(
-    /** @type {(guild: { readonly error?: string, readonly code?: string } | { readonly ok: unknown }) => guild is { readonly error: string, readonly code?: string }} */ (
-      (guild) => "error" in guild && Boolean(guild.error)
-    ),
-  );
-  const firstFailed = failed[0];
-  if (!firstFailed) return null;
+  /** @type {string[]} */
+  const messages = [];
+  /** @type {string[]} */
+  const codes = [];
+  for (const guild of response?.guilds || []) {
+    if ("error" in guild && typeof guild.error === "string" && guild.error.length > 0) {
+      messages.push(guild.error);
+      if (typeof guild.code === "string" && guild.code.length > 0) codes.push(guild.code);
+    }
+  }
+  const firstMessage = messages[0];
+  if (!firstMessage) return null;
   /** @type {DeletionApiError} */
-  const error = new Error(`${failed.length} server(s) did not accept this step: ${firstFailed.error}`);
-  error.codes = failed.map((guild) => guild.code).filter(/** @type {(code: string | undefined) => code is string} */ ((code) => Boolean(code)));
+  const error = new Error(`${messages.length} server(s) did not accept this step: ${firstMessage}`);
+  error.codes = codes;
   return error;
 }
 
@@ -408,10 +413,15 @@ function aggregateOwnerPreview(guilds, covered, subjectId) {
 }
 
 /** @param {unknown} error */
+function errorCodeOf(error) {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : null;
+}
+
+/** @param {unknown} error */
 function isDeletionConflict(error) {
   if (!error || typeof error !== "object") return false;
-  const err = /** @type {DeletionApiError} */ (error);
-  return err.code === "deletion_conflict" || Boolean(err.codes?.includes("deletion_conflict"));
+  if (errorCodeOf(error) === "deletion_conflict") return true;
+  return "codes" in error && Array.isArray(error.codes) && error.codes.includes("deletion_conflict");
 }
 
 /**
@@ -452,7 +462,7 @@ export function createDeletionTabs(deps) {
       try {
         await send(`/api/guilds/${guildId}/deletions/${newDeletionRequestId()}`, "PUT", { subject_id: id });
       } catch (error) {
-        if (error && typeof error === "object" && /** @type {DeletionApiError} */ (error).code === "deletion_duplicate") {
+        if (errorCodeOf(error) === "deletion_duplicate") {
           throw new Error("This account already has an unfinished request below.");
         }
         throw error;
@@ -570,14 +580,15 @@ export function createDeletionTabs(deps) {
       try {
         await recordIn(requestId, id);
       } catch (error) {
-        const err = /** @type {DeletionApiError} */ (error);
-        if (isDeletionConflict(err)) {
-          setPendingCreate(null);
-          err.message = `Request ${deletionReference(requestId)} can no longer take more servers for this account. Select Record request again to start a new request.`;
-        } else {
-          err.message = `${err.message} Select Record request again to finish request ${deletionReference(requestId)}.`;
+        if (error instanceof Error) {
+          if (isDeletionConflict(error)) {
+            setPendingCreate(null);
+            error.message = `Request ${deletionReference(requestId)} can no longer take more servers for this account. Select Record request again to start a new request.`;
+          } else {
+            error.message = `${error.message} Select Record request again to finish request ${deletionReference(requestId)}.`;
+          }
         }
-        throw err;
+        throw error;
       }
       setPendingCreate(null);
       setSubject("");
@@ -599,7 +610,7 @@ export function createDeletionTabs(deps) {
         setPreviews((current) => ({ ...current, [id]: undefined }));
         throw failed;
       }
-      const okGuilds = guilds.filter(/** @type {(guild: OwnerPreviewOutcomeWire) => guild is { readonly guild_id: string, readonly ok: DeletionPreviewResponseWire }} */ ((guild) => "ok" in guild && Boolean(guild.ok)));
+      const okGuilds = guilds.filter((guild) => "ok" in guild);
       const covered = okGuilds.map((guild) => guild.guild_id);
       if (!covered.length) {
         setPreviews((current) => ({ ...current, [id]: undefined }));
@@ -714,7 +725,8 @@ export function createDeletionTabs(deps) {
                   // The whole request finished when its last server did.
                   const finished = rows
                     .map((row) => row.completed_at_ms)
-                    .filter(/** @type {(ms: number | null) => ms is number} */ ((ms) => typeof ms === "number" && Number.isFinite(ms)));
+                    .filter((ms) => typeof ms === "number")
+                    .filter(Number.isFinite);
                   /** @type {DeletionRequest} */
                   const total = {
                     ...lead,
@@ -740,11 +752,10 @@ export function createDeletionTabs(deps) {
                           try {
                             await recordIn(group.request_id, leadSubjectId);
                           } catch (error) {
-                            const err = /** @type {DeletionApiError} */ (error);
-                            if (isDeletionConflict(err)) {
-                              err.message = "This request can no longer take more servers. Record a new request to cover them.";
+                            if (error instanceof Error && isDeletionConflict(error)) {
+                              error.message = "This request can no longer take more servers. Record a new request to cover them.";
                             }
-                            throw err;
+                            throw error;
                           }
                           toast("Request recorded in the missing servers", "success");
                         },
