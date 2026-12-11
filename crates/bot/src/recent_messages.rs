@@ -126,19 +126,27 @@ impl RecentMessages {
     }
 }
 
+pub(crate) struct BanSweep {
+    pub(crate) author: u64,
+    pub(crate) seconds: u32,
+    pub(crate) sweep_at_ms: i64,
+}
+
 /// A successful ban supplies Discord's server-side deletion window. Sweep any
 /// remaining tracked messages for the same enrollment without fetching history.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn sweep_after_ban<F: Future<Output = bool> + Send>(
     app: &std::sync::Arc<BotState>,
     http: &Http,
     enrollment: &GuildEnrollment,
-    author: u64,
-    seconds: u32,
-    sweep_at_ms: i64,
+    sweep: BanSweep,
     cleanup: Option<&crate::logging::Cleanup<'_>>,
     still_admitted: impl Fn() -> F + Sync,
 ) -> usize {
+    let BanSweep {
+        author,
+        seconds,
+        sweep_at_ms,
+    } = sweep;
     if seconds == 0 {
         return 0;
     }
@@ -147,9 +155,11 @@ pub(crate) async fn sweep_after_ban<F: Future<Output = bool> + Send>(
         app,
         http,
         enrollment,
-        author,
-        cutoff..=sweep_at_ms,
-        TrackedDelete::BanPurge,
+        TrackedMessageSweep {
+            author,
+            window_ms: cutoff..=sweep_at_ms,
+            delete: TrackedDelete::BanPurge,
+        },
         cleanup,
         still_admitted,
     )
@@ -166,19 +176,27 @@ pub(crate) enum TrackedDelete<'a> {
     },
 }
 
+pub(crate) struct TrackedMessageSweep<'a> {
+    pub(crate) author: u64,
+    pub(crate) window_ms: RangeInclusive<i64>,
+    pub(crate) delete: TrackedDelete<'a>,
+}
+
 /// Delete only identities already observed through the Gateway. Admission can
 /// be refreshed before each request, within the same deadline as the sweep.
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn sweep_tracked_messages<F: Future<Output = bool> + Send>(
     app: &std::sync::Arc<BotState>,
     http: &Http,
     enrollment: &GuildEnrollment,
-    author: u64,
-    window_ms: RangeInclusive<i64>,
-    delete: TrackedDelete<'_>,
+    sweep: TrackedMessageSweep<'_>,
     cleanup: Option<&crate::logging::Cleanup<'_>>,
     still_admitted: impl Fn() -> F + Sync,
 ) -> usize {
+    let TrackedMessageSweep {
+        author,
+        window_ms,
+        delete,
+    } = sweep;
     let guild = enrollment.guild_id as u64;
     if !app.activation.may_record()
         || crate::db::guild_stores::guild_is_write_fenced(&app.db, enrollment.guild_id)

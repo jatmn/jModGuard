@@ -2296,13 +2296,15 @@ async fn run(app: Arc<BotState>, mut receiver: mpsc::Receiver<Work>) {
                                 for (id, cached) in chunk.iter().zip(cached_chunk) {
                                     peeled_reports.extend(record_unread_bulk_member(
                                         &app,
-                                        *guild,
-                                        *channel,
-                                        *id,
-                                        cached.as_ref(),
+                                        UnreadBulkMember {
+                                            guild: *guild,
+                                            channel: *channel,
+                                            id: *id,
+                                            cached: cached.as_ref(),
+                                            automod_individual,
+                                            ignored_authors: &ignored_authors,
+                                        },
                                         &mut transcript,
-                                        automod_individual,
-                                        &ignored_authors,
                                     ));
                                 }
                             } else {
@@ -2649,19 +2651,30 @@ fn bulk_ignored_authors(config: Option<&crate::state::CachedGuildConfig>) -> Has
         .unwrap_or_default()
 }
 
-/// A bulk member the guild store could not read. A memory-cache row is
-/// recorded like a retained row; without one the member stays storage unknown.
-#[expect(clippy::too_many_arguments)]
-fn record_unread_bulk_member(
-    app: &Arc<BotState>,
+struct UnreadBulkMember<'a> {
     guild: GuildId,
     channel: ChannelId,
     id: MessageId,
-    cached: Option<&MessageSnapshot>,
-    transcript: &mut logging::BulkTranscript,
+    cached: Option<&'a MessageSnapshot>,
     automod_individual: bool,
-    ignored_authors: &HashSet<i64>,
+    ignored_authors: &'a HashSet<i64>,
+}
+
+/// A bulk member the guild store could not read. A memory-cache row is
+/// recorded like a retained row; without one the member stays storage unknown.
+fn record_unread_bulk_member(
+    app: &Arc<BotState>,
+    member: UnreadBulkMember<'_>,
+    transcript: &mut logging::BulkTranscript,
 ) -> Option<MessageReport> {
+    let UnreadBulkMember {
+        guild,
+        channel,
+        id,
+        cached,
+        automod_individual,
+        ignored_authors,
+    } = member;
     let Some(row) = cached else {
         return peel_automod_bulk_chunk(app, guild, channel, &[id], transcript, automod_individual)
             .pop();
@@ -2723,13 +2736,15 @@ async fn submit_peeled_bulk_deletes_admitted(
     for (id, cached) in ids.iter().zip(&cached) {
         peeled.extend(record_unread_bulk_member(
             app,
-            guild,
-            channel,
-            *id,
-            cached.as_ref(),
+            UnreadBulkMember {
+                guild,
+                channel,
+                id: *id,
+                cached: cached.as_ref(),
+                automod_individual,
+                ignored_authors: &ignored_authors,
+            },
             &mut transcript,
-            automod_individual,
-            &ignored_authors,
         ));
     }
     // This task already holds the report permit. Emit peeled automod reports

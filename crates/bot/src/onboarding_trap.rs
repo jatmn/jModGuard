@@ -527,13 +527,15 @@ async fn check_event(app: &Arc<BotState>, http: &Arc<Http>, cache: &Cache, event
                             app,
                             http,
                             &enrollment,
-                            event.user.id.get(),
-                            cutoff..=started_at_ms,
-                            crate::recent_messages::TrackedDelete::Onboarding {
-                                rule_id: RULE_ID,
-                                rule_name: &rule.name,
-                                reason: &reason,
-                                log_http: http,
+                            crate::recent_messages::TrackedMessageSweep {
+                                author: event.user.id.get(),
+                                window_ms: cutoff..=started_at_ms,
+                                delete: crate::recent_messages::TrackedDelete::Onboarding {
+                                    rule_id: RULE_ID,
+                                    rule_name: &rule.name,
+                                    reason: &reason,
+                                    log_http: http,
+                                },
                             },
                             cleanup.as_ref(),
                             || async {

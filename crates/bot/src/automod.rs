@@ -2662,9 +2662,12 @@ async fn execute_live<'a>(
                                                 app,
                                                 http,
                                                 enrollment,
-                                                target.id.get(),
-                                                purge_seconds,
-                                                chrono::Utc::now().timestamp_millis(),
+                                                crate::recent_messages::BanSweep {
+                                                    author: target.id.get(),
+                                                    seconds: purge_seconds,
+                                                    sweep_at_ms: chrono::Utc::now()
+                                                        .timestamp_millis(),
+                                                },
                                                 cleanup.as_ref(),
                                                 message_rule_is_current,
                                             )
