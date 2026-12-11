@@ -14,6 +14,7 @@ import { bundleFrontendEntry } from "./frontend-test-loader.mjs";
 
 const adminBundle = await bundleFrontendEntry({
   entryPath: path.resolve(import.meta.dirname, "../frontend/administration.js"),
+  runtime: { React, mantine },
   footer: "Object.assign(globalThis, { ui, refresh, request, uptime, scheduleRefresh });",
 });
 const NOW_SECONDS = 1800000000;

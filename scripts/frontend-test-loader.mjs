@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { build } from "../tools/webui/node_modules/esbuild/lib/main.js";
+
+/** @type {typeof import("esbuild")} */
+const esbuild = createRequire(new URL("../tools/webui/package.json", import.meta.url))("esbuild");
 
 /**
  * @typedef {{
@@ -12,48 +15,38 @@ import { build } from "../tools/webui/node_modules/esbuild/lib/main.js";
 
 /**
  * @typedef {{
+ *   React: Record<string, unknown>,
+ *   mantine: Record<string, unknown>,
+ *   createRoot?: unknown,
+ *   flushSync?: unknown,
+ * }} FrontendTestRuntime
+ */
+
+/**
+ * @typedef {{
  *   entryPath: string,
+ *   runtime: FrontendTestRuntime,
  *   stripExact?: string,
  *   footer?: string,
  *   testHooks?: ExportTestHook[],
  * }} BundleFrontendEntryOptions
  */
 
-const REACT_NAMED_EXPORTS = [
-  "Fragment",
-  "createContext",
-  "useCallback",
-  "useContext",
-  "useEffect",
-  "useId",
-  "useLayoutEffect",
-  "useMemo",
-  "useRef",
-  "useState",
-  "useSyncExternalStore",
-];
+const VALID_EXPORT_ID = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const RESERVED_EXPORT_IDS = new Set(["default", "__esModule", "then"]);
 
-const MANTINE_NAMED_EXPORTS = [
-  "ActionIcon",
-  "Badge",
-  "Box",
-  "Button",
-  "Checkbox",
-  "FocusTrap",
-  "MantineProvider",
-  "Modal",
-  "NativeSelect",
-  "Notifications",
-  "Paper",
-  "Progress",
-  "Switch",
-  "Table",
-  "TextInput",
-  "Textarea",
-  "Tooltip",
-  "UnstyledButton",
-  "notifications",
-];
+/**
+ * Derive valid ES named-export identifiers from a live module namespace object
+ * so synthetic test shims stay automatically aligned with React and Mantine.
+ *
+ * @param {Record<string, unknown>} target
+ * @returns {string[]}
+ */
+function namedExportsOf(target) {
+  return Object.keys(target)
+    .filter((key) => VALID_EXPORT_ID.test(key) && !RESERVED_EXPORT_IDS.has(key))
+    .sort();
+}
 
 /**
  * Build an esbuild plugin that maps React, ReactDOM, and Mantine imports onto
@@ -61,10 +54,13 @@ const MANTINE_NAMED_EXPORTS = [
  * Mantine instance while still resolving every `frontend/*.js` module with real
  * ES module semantics (no regex stripping of imports/exports).
  *
+ * @param {FrontendTestRuntime} runtime
  * @param {ExportTestHook[]} testHooks
  * @returns {import("esbuild").Plugin}
  */
-function createTestRuntimePlugin(testHooks) {
+function createTestRuntimePlugin(runtime, testHooks) {
+  const reactExports = namedExportsOf(runtime.React);
+  const mantineExports = namedExportsOf(runtime.mantine);
   return {
     name: "jmodguard-frontend-test-runtime",
     setup(pluginBuild) {
@@ -82,7 +78,7 @@ function createTestRuntimePlugin(testHooks) {
             contents:
               `const R = __jmgRuntime.React;\n` +
               `export default R;\n` +
-              `export const { ${REACT_NAMED_EXPORTS.join(", ")} } = R;\n`,
+              `export const { ${reactExports.join(", ")} } = R;\n`,
             loader: "js",
           };
         }
@@ -101,7 +97,7 @@ function createTestRuntimePlugin(testHooks) {
         return {
           contents:
             `const M = __jmgRuntime.mantine;\n` +
-            `export const { ${MANTINE_NAMED_EXPORTS.join(", ")} } = M;\n`,
+            `export const { ${mantineExports.join(", ")} } = M;\n`,
           loader: "js",
         };
       });
@@ -145,6 +141,7 @@ function createTestRuntimePlugin(testHooks) {
  */
 export async function bundleFrontendEntry({
   entryPath,
+  runtime,
   stripExact,
   footer = "",
   testHooks = [],
@@ -157,7 +154,7 @@ export async function bundleFrontendEntry({
     }
     source = source.replace(stripExact, "\n");
   }
-  const result = await build({
+  const result = await esbuild.build({
     stdin: {
       contents: footer ? `${source}\n${footer}\n` : source,
       resolveDir: path.dirname(absEntry),
@@ -168,7 +165,7 @@ export async function bundleFrontendEntry({
     format: "iife",
     platform: "browser",
     target: "es2022",
-    plugins: [createTestRuntimePlugin(testHooks)],
+    plugins: [createTestRuntimePlugin(runtime, testHooks)],
   });
   const output = result.outputFiles?.[0];
   if (!output) {
@@ -182,15 +179,16 @@ export async function bundleFrontendEntry({
  *
  * @param {string} modulePath
  * @param {string[]} exportNames
+ * @param {FrontendTestRuntime} runtime
  * @returns {Promise<string>}
  */
-export async function bundleFrontendExports(modulePath, exportNames) {
+export async function bundleFrontendExports(modulePath, exportNames, runtime) {
   const absModule = path.resolve(modulePath);
   const relImport = `./${path.basename(absModule)}`;
   const entry =
     `import { ${exportNames.join(", ")} } from ${JSON.stringify(relImport)};\n` +
     `Object.assign(__jmgExports, { ${exportNames.join(", ")} });\n`;
-  const result = await build({
+  const result = await esbuild.build({
     stdin: {
       contents: entry,
       resolveDir: path.dirname(absModule),
@@ -201,7 +199,7 @@ export async function bundleFrontendExports(modulePath, exportNames) {
     format: "iife",
     platform: "browser",
     target: "es2022",
-    plugins: [createTestRuntimePlugin([])],
+    plugins: [createTestRuntimePlugin(runtime, [])],
   });
   const output = result.outputFiles?.[0];
   if (!output) {

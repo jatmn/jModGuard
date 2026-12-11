@@ -51,8 +51,10 @@ const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.
 const { config: transitionConfig } = (await import('../tools/webui/node_modules/react-transition-group/cjs/index.js')).default;
 transitionConfig.disabled = true;
 const mantine = await import('../tools/webui/mantine.js');
+const baseRuntime = { React, mantine };
 const appBundle = await bundleFrontendEntry({
   entryPath: fileURLToPath(new URL('../frontend/app.js', import.meta.url)),
+  runtime: baseRuntime,
   stripExact: '\ncapturePreviewToken();\nroot.render(h(App));\ninit();\n',
   testHooks: [
     { fileSuffix: 'frontend/enrollment-model.js', exportName: 'rankedManagedServerPage', hookName: 'onManagedServerRanking' },
@@ -95,6 +97,7 @@ const createFrontendApp = new Function(
 const chartHelpersBundle = await bundleFrontendExports(
   fileURLToPath(new URL('../frontend/charts.js', import.meta.url)),
   ['formatCount', 'formatExact', 'formatDelta', 'niceTicks', 'dayTickIndices', 'heatLevel', 'layoutTicks', 'horizontalTicks', 'KpiTile', 'RangeSelector'],
+  baseRuntime,
 );
 const createChartHelpers = new Function(
   '__jmgRuntime',
@@ -103,6 +106,7 @@ const createChartHelpers = new Function(
 const iconSetBundle = await bundleFrontendExports(
   fileURLToPath(new URL('../frontend/icons.js', import.meta.url)),
   ['ICON_PATHS', 'ICON_INTENTS', 'ACTION_ICONS', 'NAV_ICONS', 'DASHBOARD_ICONS'],
+  baseRuntime,
 );
 const createIconSet = new Function(
   '__jmgRuntime',
