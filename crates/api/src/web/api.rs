@@ -155,7 +155,7 @@ pub struct GuildConfigResponse {
 
 /// One Templates-page row. Editor text and labels stay emoji-free; `preview_emoji`
 /// carries the shared map entries the Discord preview applies like the bot does.
-fn template_wire(
+pub(super) fn template_wire(
     event: &str,
     def: &str,
     guild_row: Option<String>,
@@ -1610,24 +1610,24 @@ pub struct GuildStatsResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct GuildAnalyticsModerator {
+pub(super) struct GuildAnalyticsModerator {
     #[serde(serialize_with = "crate::ids::ser_i64_str")]
-    moderator_id: i64,
-    count: i64,
+    pub(super) moderator_id: i64,
+    pub(super) count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub(super) name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct GuildAnalyticsResponse {
-    window_days: i64,
-    series: Vec<db::AnalyticsPoint>,
-    previous: db::PreviousTotals,
-    top_rules: Vec<db::RankedCount>,
-    mod_action_kinds: Vec<db::RankedCount>,
-    moderators: Vec<GuildAnalyticsModerator>,
-    heatmap: Vec<[i64; 3]>,
-    members: Option<db::guild_data::DirectoryTotals>,
+pub(super) struct GuildAnalyticsResponse {
+    pub(super) window_days: i64,
+    pub(super) series: Vec<db::AnalyticsPoint>,
+    pub(super) previous: db::PreviousTotals,
+    pub(super) top_rules: Vec<db::RankedCount>,
+    pub(super) mod_action_kinds: Vec<db::RankedCount>,
+    pub(super) moderators: Vec<GuildAnalyticsModerator>,
+    pub(super) heatmap: Vec<[i64; 3]>,
+    pub(super) members: Option<db::guild_data::DirectoryTotals>,
 }
 
 #[derive(Deserialize)]

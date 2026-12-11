@@ -786,6 +786,336 @@ export interface CommandDefWire {
   readonly builtin_override?: boolean;
 }
 
+export interface SettingsWire {
+  readonly prefix: string;
+  readonly bot_name: string;
+}
+
+export interface SettingsOverrideWire {
+  readonly prefix?: string;
+  readonly bot_name?: string;
+}
+
+export interface OkResponseWire {
+  readonly ok: boolean;
+}
+
+export type NicknameReconcileStateWire = "pending" | "dormant" | "terminal" | (string & {});
+
+export interface NicknameReconcileStatusWire {
+  readonly state: NicknameReconcileStateWire;
+  readonly attempt_count: number;
+  readonly next_attempt_at: number;
+  readonly last_error_code: string | null;
+  readonly last_error: string | null;
+  readonly last_error_at: number | null;
+}
+
+export interface RuleConfigRowWire {
+  readonly rule_id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly effective: RuleDefWire;
+  readonly guild_override: RuleDefWire | null;
+  readonly global: RuleDefWire | null;
+}
+
+export interface BadwordViewWire {
+  readonly id: number;
+  readonly guild_id: string;
+  readonly pattern: string;
+  readonly note: string | null;
+  readonly word: string | null;
+  readonly valid: boolean;
+  readonly error?: string;
+}
+
+export interface KnownBadImageWire {
+  readonly hash: string;
+  readonly added_at: string;
+  readonly added_via: string;
+  readonly actor: string;
+  readonly note: string | null;
+}
+
+export interface KnownSpamEntryWire {
+  readonly id: string;
+  readonly guild_id: string;
+  readonly kind: string;
+  readonly value: string;
+  readonly note: string | null;
+}
+
+export interface CommandConfigRowWire {
+  readonly name: string;
+  readonly scope: string;
+  readonly effective: CommandDefWire;
+  readonly guild_override: CommandDefWire | null;
+  readonly global: CommandDefWire | null;
+  readonly default: CommandDefWire | null;
+  readonly builtin: boolean;
+  readonly system_admin_only: boolean;
+  readonly min_permission: string | null;
+}
+
+export interface LogEmbedStyleWire {
+  readonly title: string;
+  readonly color: number;
+  readonly action_colors: Readonly<Record<string, number>>;
+  readonly removal_color: number | null;
+}
+
+export interface PreviewEmojiWire {
+  readonly title: string | null;
+  readonly actions: Readonly<Record<string, string>>;
+  readonly labels: Readonly<Record<string, string>>;
+}
+
+export interface TemplateConfigRowWire {
+  readonly event: string;
+  readonly shipped: string;
+  readonly embed_style: LogEmbedStyleWire;
+  readonly effective: string;
+  readonly guild_override: string | null;
+  readonly global: string;
+  readonly preview_emoji: PreviewEmojiWire;
+  readonly cleanup_variables: readonly string[];
+}
+
+export interface LogFilterWire {
+  readonly users: readonly string[];
+  readonly channels: readonly string[];
+}
+
+export interface LogChannelConfigRowWire {
+  readonly event: string;
+  readonly effective: string;
+  readonly guild_override: string | null;
+  readonly global: string | null;
+  readonly ignore: LogFilterWire;
+}
+
+export interface GuildConfigResponseWire {
+  readonly enrollment_id: string | null;
+  readonly config_revision: string;
+  readonly settings: SettingsWire;
+  readonly settings_override: SettingsOverrideWire | null;
+  readonly global_settings: SettingsWire;
+  readonly global_settings_override: SettingsOverrideWire | null;
+  readonly nickname_reconcile: NicknameReconcileStatusWire | null;
+  readonly rules: readonly RuleConfigRowWire[];
+  readonly badwords: readonly BadwordViewWire[];
+  readonly known_bad_images: readonly KnownBadImageWire[];
+  readonly known_spam: readonly KnownSpamEntryWire[];
+  readonly commands: readonly CommandConfigRowWire[];
+  readonly templates: readonly TemplateConfigRowWire[];
+  readonly log_channels: readonly LogChannelConfigRowWire[];
+  readonly event_types: readonly CoreLogEventType[];
+  readonly rule_ids: readonly BuiltinRuleId[];
+}
+
+export interface NicknameReconcilePatchWire {
+  readonly state: string;
+  readonly attempt_count: number;
+  readonly next_attempt_at: number;
+  readonly last_error_code: string | null;
+  readonly last_error: string | null;
+  readonly last_error_at: number | null;
+}
+
+export type ConfigScopeWire = "global" | "guild";
+
+export interface SettingsConfigPatchWire {
+  readonly kind: "settings";
+  readonly scope: ConfigScopeWire;
+  readonly settings: SettingsWire;
+  readonly prefix_present: boolean;
+  readonly prefix: string | null;
+  readonly bot_name_present: boolean;
+  readonly bot_name: string | null;
+  readonly sync_nickname: boolean;
+  readonly nickname_reconcile: NicknameReconcilePatchWire | null;
+}
+
+export interface UpdateSettingsResponseWire {
+  readonly ok: boolean;
+  readonly unchanged: boolean;
+  readonly settings: SettingsWire;
+  readonly nickname_applied: boolean | null;
+  readonly nickname_queued: boolean;
+  readonly nickname_error: string | null;
+  readonly config_patch: SettingsConfigPatchWire;
+}
+
+export interface RuleDetailResponseWire {
+  readonly effective: RuleDefWire;
+  readonly guild_override: RuleDefWire | null;
+  readonly global: RuleDefWire | null;
+}
+
+export interface RuleConfigPatchWire {
+  readonly kind: "rule";
+  readonly id: string;
+  readonly scope: ConfigScopeWire;
+  readonly value: RuleDefWire | null;
+  readonly cleared_guild_override?: boolean;
+}
+
+export interface RuleMutationResponseWire {
+  readonly ok: boolean;
+  readonly config_patch?: RuleConfigPatchWire;
+}
+
+export interface BadwordAddConfigPatchWire {
+  readonly kind: "badword";
+  readonly operation: "add";
+  readonly value: BadwordViewWire;
+}
+
+export interface BadwordAddManyConfigPatchWire {
+  readonly kind: "badword";
+  readonly operation: "add_many";
+  readonly ids: readonly number[];
+}
+
+export type AddBadwordResponseWire =
+  | {
+      readonly ok: boolean;
+      readonly id: number;
+      readonly config_patch: BadwordAddConfigPatchWire;
+    }
+  | {
+      readonly ok: boolean;
+      readonly config_patch: BadwordAddManyConfigPatchWire;
+    };
+
+export interface BadwordDeleteConfigPatchWire {
+  readonly kind: "badword";
+  readonly operation: "delete";
+  readonly id: number;
+}
+
+export interface DeleteBadwordResponseWire {
+  readonly ok: boolean;
+  readonly config_patch: BadwordDeleteConfigPatchWire;
+}
+
+export interface CommandListResponseWire {
+  readonly guild: readonly (readonly [string, CommandDefWire])[];
+  readonly global: readonly (readonly [string, CommandDefWire])[];
+  readonly commands: readonly CommandConfigRowWire[];
+}
+
+export interface CommandDetailResponseWire {
+  readonly effective: CommandDefWire | null;
+  readonly guild_override: CommandDefWire | null;
+  readonly global: CommandDefWire | null;
+}
+
+export interface CreateCommandResponseWire {
+  readonly ok: boolean;
+  readonly name: string;
+}
+
+export interface TemplateListResponseWire {
+  readonly guild: readonly (readonly [string, string])[];
+  readonly global: readonly (readonly [string, string])[];
+}
+
+export interface TemplateDetailResponseWire {
+  readonly effective: string | null;
+  readonly guild_override: string | null;
+  readonly global: string | null;
+}
+
+export interface TemplateConfigPatchWire {
+  readonly kind: "template";
+  readonly event: string;
+  readonly scope: ConfigScopeWire;
+  readonly value: string | null;
+}
+
+export interface TemplateMutationResponseWire {
+  readonly ok: boolean;
+  readonly config_patch: TemplateConfigPatchWire;
+}
+
+export interface LogFilterResponseWire {
+  readonly ignore: LogFilterWire;
+}
+
+export interface LogChannelEntryWire {
+  readonly event: string;
+  readonly channel_id: string;
+}
+
+export interface LogChannelListResponseWire {
+  readonly guild: readonly LogChannelEntryWire[];
+  readonly global: readonly LogChannelEntryWire[];
+}
+
+export interface LogChannelDetailResponseWire {
+  readonly effective: string | null;
+  readonly guild_override: string | null;
+  readonly global: string | null;
+}
+
+export interface CopyConfigResponseWire {
+  readonly ok: boolean;
+  readonly copied: readonly string[];
+  readonly skipped_badwords: number;
+  readonly skipped_logchannels: boolean;
+  readonly nickname_applied: boolean | null;
+  readonly nickname_queued: boolean;
+  readonly nickname_error: string | null;
+}
+
+export interface BadwordMatchItemWire {
+  readonly label: string;
+  readonly source: string;
+}
+
+export interface TestBadwordsResponseWire {
+  readonly matched: boolean;
+  readonly matches: readonly BadwordMatchItemWire[];
+  readonly invalid_patterns: number;
+}
+
+export interface TestRegexResponseWire {
+  readonly raw_match: boolean;
+  readonly normalized_match: boolean;
+  readonly normalized_sample: string;
+}
+
+export interface GuildStatsResponseWire {
+  readonly events: number;
+  readonly warns: number;
+  readonly bans: number;
+  readonly cases?: number;
+}
+
+export interface RankedCountWire {
+  readonly key: string;
+  readonly count: number;
+}
+
+export interface GuildAnalyticsModeratorWire {
+  readonly moderator_id: string;
+  readonly count: number;
+  readonly name?: string;
+}
+
+export interface GuildAnalyticsResponseWire {
+  readonly window_days: number;
+  readonly series: readonly AnalyticsPoint[];
+  readonly previous: PreviousTotals;
+  readonly top_rules: readonly RankedCountWire[];
+  readonly mod_action_kinds: readonly RankedCountWire[];
+  readonly moderators: readonly GuildAnalyticsModeratorWire[];
+  readonly heatmap: readonly (readonly [number, number, number])[];
+  readonly members: DirectoryTotalsWire | null;
+}
+
 export type UpdateComponentName = "api" | "bot" | "webui";
 
 export type UpdateChannel = "latest" | "stable" | "nightly";
@@ -1283,6 +1613,14 @@ export interface BanReasonEditWire {
   readonly reason: string;
 }
 
+export interface BansResponseWire {
+  readonly bans: readonly BanRowWire[];
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
+  readonly total: number | null;
+  readonly next_cursor: string | null;
+  readonly moderators: readonly BanListModeratorWire[];
+}
+
 export type AuditExtraEventType =
   | "ban_reason_edit"
   | "command_enabled"
@@ -1304,6 +1642,14 @@ export interface EventRowWire {
   readonly data: string | null;
   readonly created_at: string;
 }
+
+export type EventsResponseWire =
+  | readonly EventRowWire[]
+  | {
+      readonly events: readonly EventRowWire[];
+      readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
+      readonly next_cursor: string | null;
+    };
 
 export type BunnyService =
   | "magic_containers"
@@ -1802,6 +2148,7 @@ export interface ApiContractFixtures {
     readonly automod_velocity_max_messages: number;
     readonly event_types: readonly CoreLogEventType[];
     readonly activity_log_events: readonly ActivityLogEventType[];
+    readonly nickname_reconcile_states: readonly NicknameReconcileStateWire[];
     readonly default_settings: GuildSettingsWire;
     readonly sample_settings_override: GuildSettingsOverrideWire;
     readonly sample_rule: RuleDefWire;
@@ -1809,6 +2156,27 @@ export interface ApiContractFixtures {
     readonly sample_plan_steps: readonly PlanStepWire[];
     readonly sample_builtin_command: CommandDefWire;
     readonly sample_plan_command: CommandDefWire;
+    readonly sample_ok_response: OkResponseWire;
+    readonly sample_guild_config: GuildConfigResponseWire;
+    readonly sample_update_settings_response: UpdateSettingsResponseWire;
+    readonly sample_rule_detail_response: RuleDetailResponseWire;
+    readonly sample_rule_mutation_responses: readonly RuleMutationResponseWire[];
+    readonly sample_add_badword_responses: readonly AddBadwordResponseWire[];
+    readonly sample_delete_badword_response: DeleteBadwordResponseWire;
+    readonly sample_command_list_response: CommandListResponseWire;
+    readonly sample_command_detail_response: CommandDetailResponseWire;
+    readonly sample_create_command_response: CreateCommandResponseWire;
+    readonly sample_template_list_response: TemplateListResponseWire;
+    readonly sample_template_detail_response: TemplateDetailResponseWire;
+    readonly sample_template_mutation_response: TemplateMutationResponseWire;
+    readonly sample_log_filter_response: LogFilterResponseWire;
+    readonly sample_log_channel_list_response: LogChannelListResponseWire;
+    readonly sample_log_channel_detail_response: LogChannelDetailResponseWire;
+    readonly sample_copy_config_response: CopyConfigResponseWire;
+    readonly sample_test_badwords_response: TestBadwordsResponseWire;
+    readonly sample_test_regex_response: TestRegexResponseWire;
+    readonly sample_guild_stats_responses: readonly GuildStatsResponseWire[];
+    readonly sample_guild_analytics_response: GuildAnalyticsResponseWire;
   };
   readonly administration: {
     readonly now_secs: number;
@@ -1858,10 +2226,12 @@ export interface ApiContractFixtures {
     readonly sample_ban: BanRowWire;
     readonly sample_moderator: BanListModeratorWire;
     readonly sample_reason_edit: BanReasonEditWire;
+    readonly sample_bans_response: BansResponseWire;
   };
   readonly audit: {
     readonly extra_event_types: readonly AuditExtraEventType[];
     readonly sample_event: EventRowWire;
+    readonly sample_events_responses: readonly EventsResponseWire[];
   };
   readonly bunny_costs: {
     readonly services: readonly BunnyService[];

@@ -6,16 +6,9 @@
 import { isCustomRuleId } from "./rule-model.js";
 
 /** @typedef {import("./api-types.d.ts").RuleDefWire} RuleDefWire */
+/** @typedef {import("./api-types.d.ts").BadwordViewWire} BadwordViewWire */
 
-/**
- * @typedef {{
- *   id: number,
- *   guild_id?: number,
- *   pattern?: string,
- *   note?: string | null,
- *   status?: string,
- * }} BadwordRow
- */
+/** @typedef {Partial<BadwordViewWire> & Pick<BadwordViewWire, "id">} BadwordRow */
 
 /**
  * @typedef {{
@@ -120,7 +113,7 @@ import { isCustomRuleId } from "./rule-model.js";
  *   kind: "badword",
  *   operation: "add" | "add_many" | "delete",
  *   value?: BadwordRow,
- *   ids?: number[],
+ *   ids?: readonly number[],
  *   id?: number,
  * }} BadwordConfigPatch
  */
