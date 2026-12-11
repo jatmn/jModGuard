@@ -390,11 +390,14 @@ export function createTemplatesAndLogsTabs(deps) {
                 variant: "filled",
                 size: "sm",
                 onClick: async () => {
+                  const scopeEl = scopeSelRef.current;
+                  const textEl = textRef.current;
+                  if (!scopeEl || !textEl) return;
                   await reloadAfter(
                     () =>
                       api(`/api/guilds/${getGuildId()}/templates/${t.event}`, "PUT", {
-                        scope: scopeSelRef.current?.value ?? "guild",
-                        template: textRef.current?.value ?? "",
+                        scope: scopeEl.value,
+                        template: textEl.value,
                       }),
                     () => toast("Template saved", "success"),
                   );
@@ -560,13 +563,16 @@ export function createTemplatesAndLogsTabs(deps) {
                 size: "sm",
                 savedFields: [`log:${lc.event}:channel`],
                 onClick: async () => {
-                  const v = parseSnowflake(inputRef.current?.value ?? "");
+                  const inputEl = inputRef.current;
+                  const scopeEl = scopeSelRef.current;
+                  if (!inputEl || !scopeEl) return;
+                  const v = parseSnowflake(inputEl.value);
                   if (!v) {
                     toast("Enter a Discord channel ID, <#id> mention, or channel URL", "error");
                     return;
                   }
                   const job = await submitBotAction(`/api/guilds/${guildId}/logchannels/${lc.event}`, "PUT", {
-                    scope: scopeSelRef.current?.value ?? "guild",
+                    scope: scopeEl.value,
                     channel_id: v,
                   });
                   if (applyQueuedLogChannel(job)) {
@@ -584,11 +590,13 @@ export function createTemplatesAndLogsTabs(deps) {
                 size: "sm",
                 savedFields: [`log:${lc.event}:channel`],
                 onClick: async () => {
+                  const scopeEl = scopeSelRef.current;
+                  if (!scopeEl) return;
                   const job = await submitBotAction(
                     `/api/guilds/${guildId}/logchannels/${lc.event}`,
                     "DELETE",
                     {
-                      scope: scopeSelRef.current?.value ?? "guild",
+                      scope: scopeEl.value,
                     },
                   );
                   if (applyQueuedLogChannel(job)) {
@@ -623,7 +631,10 @@ export function createTemplatesAndLogsTabs(deps) {
               size: "sm",
               savedFields: [`log:${lc.event}:users`, `log:${lc.event}:channels`],
               onClick: async () => {
-                const users = (ignoredUsersRef.current?.value ?? "")
+                const usersEl = ignoredUsersRef.current;
+                const channelsEl = ignoredChannelsRef.current;
+                if (!usersEl || !channelsEl) return;
+                const users = usersEl.value
                   .split(/\r?\n|,/)
                   .map((id) => id.trim())
                   .filter(Boolean)
@@ -632,7 +643,7 @@ export function createTemplatesAndLogsTabs(deps) {
                   toast("Enter valid Discord user or bot IDs", "error");
                   return;
                 }
-                const channels = (ignoredChannelsRef.current?.value ?? "")
+                const channels = channelsEl.value
                   .split(/\r?\n|,/)
                   .map((id) => id.trim())
                   .filter(Boolean)
@@ -650,12 +661,11 @@ export function createTemplatesAndLogsTabs(deps) {
                     if (config.enrollment_id !== enrollmentId) {
                       throw new Error("Bot membership changed. Reload and review this server before saving again.");
                     }
-                    return {
-                      ignore: config.log_channels.find((row) => row.event === lc.event)?.ignore ?? {
-                        users: [],
-                        channels: [],
-                      },
-                    };
+                    const row = config.log_channels.find((entry) => entry.event === lc.event);
+                    if (!row?.ignore) {
+                      throw new Error("Could not confirm current ignore list. Reload and review this server before saving again.");
+                    }
+                    return { ignore: row.ignore };
                   })
                 );
                 lc.ignore = saved.ignore;
