@@ -4619,14 +4619,16 @@ async fn queued_ban_holds_the_command_ban_slot_through_dispatch_and_completion()
                     crate::commands::behaviors::continue_present_command_ban(
                         self.app,
                         enrollment,
-                        user,
-                        Some("raider"),
-                        None,
-                        7,
-                        "moderator",
-                        "command ban",
-                        None,
-                        None,
+                        crate::commands::behaviors::PresentCommandBan {
+                            target: user,
+                            known_name: Some("raider"),
+                            global_name: None,
+                            actor: 7,
+                            actor_name: "moderator",
+                            reason: "command ban",
+                            discord_reason: None,
+                            captured: None,
+                        },
                     )
                     .await
                     .unwrap();

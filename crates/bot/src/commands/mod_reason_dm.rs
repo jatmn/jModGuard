@@ -705,18 +705,18 @@ mod tests {
             .guild(GuildId::new(GUILD))
             .and_then(|g| g.members.get(&UserId::new(MOD)).cloned())
             .expect("mod member");
-        let env = crate::commands::CmdEnv::new(
-            &app,
-            &ctx,
-            &kick,
-            GuildId::new(GUILD),
-            ChannelId::new(1),
-            UserId::new(MOD),
-            actor,
-            crate::commands::Args::new(&TARGET.to_string()),
-            true,
-            None,
-        );
+        let env = crate::commands::CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: &kick,
+            guild_id: GuildId::new(GUILD),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(MOD),
+            actor_member: actor,
+            args: crate::commands::Args::new(&TARGET.to_string()),
+            dm: true,
+            source_message: None,
+        };
         crate::commands::behaviors::run(&env)
             .await
             .expect("kick should succeed against fixture proxy");
@@ -868,18 +868,18 @@ mod tests {
             .guild(GuildId::new(GUILD))
             .and_then(|g| g.members.get(&UserId::new(MOD)).cloned())
             .expect("mod member");
-        let env = crate::commands::CmdEnv::new(
-            &app,
-            &ctx,
-            &kick,
-            GuildId::new(GUILD),
-            ChannelId::new(1),
-            UserId::new(MOD),
-            actor,
-            crate::commands::Args::new(&TARGET.to_string()),
-            true,
-            None,
-        );
+        let env = crate::commands::CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: &kick,
+            guild_id: GuildId::new(GUILD),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(MOD),
+            actor_member: actor,
+            args: crate::commands::Args::new(&TARGET.to_string()),
+            dm: true,
+            source_message: None,
+        };
         let error = match crate::commands::behaviors::run(&env).await {
             Ok(_) => panic!("kick must fail when Discord returns 403"),
             Err(error) => error,

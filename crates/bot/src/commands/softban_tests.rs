@@ -102,18 +102,18 @@ async fn softban_deletes_recent_messages_then_unbans_and_reports_failures() {
         assert_eq!(spec[1].name, "reason");
         assert!(!spec[1].required);
         let args = if unban_status == 403 { "91" } else { "91 spam" };
-        let env = CmdEnv::new(
-            &app,
-            &ctx,
-            command,
-            GuildId::new(10),
-            ChannelId::new(1),
-            UserId::new(7),
-            actor,
-            Args::new(args),
-            false,
-            None,
-        );
+        let env = CmdEnv {
+            app: &app,
+            ctx: &ctx,
+            cmd: command,
+            guild_id: GuildId::new(10),
+            channel_id: ChannelId::new(1),
+            actor: UserId::new(7),
+            actor_member: actor,
+            args: Args::new(args),
+            dm: false,
+            source_message: None,
+        };
         let outcome = run(&env).await;
         server.abort();
         let _ = server.await;

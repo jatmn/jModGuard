@@ -244,17 +244,29 @@ pub(crate) fn receive_unban(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
+pub(crate) struct GatewayBanAuditObservation {
+    pub(crate) guild: u64,
+    pub(crate) user: u64,
+    pub(crate) entry_id: i64,
+    pub(crate) attribution: db::GatewayBanAuditAttribution,
+    pub(crate) case_reason: Option<String>,
+    pub(crate) joined: Option<i64>,
+    pub(crate) enrollment: Option<db::GuildEnrollment>,
+}
+
 pub(crate) fn receive_audit(
     app: Arc<BotState>,
-    guild: u64,
-    user: u64,
-    entry_id: i64,
-    attribution: db::GatewayBanAuditAttribution,
-    case_reason: Option<String>,
-    joined: Option<i64>,
-    enrollment: Option<db::GuildEnrollment>,
+    observation: GatewayBanAuditObservation,
 ) -> tokio::task::JoinHandle<Result<()>> {
+    let GatewayBanAuditObservation {
+        guild,
+        user,
+        entry_id,
+        attribution,
+        case_reason,
+        joined,
+        enrollment,
+    } = observation;
     tokio::spawn(async move {
         let observed =
             chrono::DateTime::from_timestamp_millis((entry_id >> 22) + 1_420_070_400_000)
@@ -705,26 +717,30 @@ mod tests {
         };
         receive_audit(
             Arc::clone(&app),
-            10,
-            55,
-            entry_id,
-            attribution.clone(),
-            Some(attribution.reason.clone()),
-            Some(100),
-            Some(scope.clone()),
+            GatewayBanAuditObservation {
+                guild: 10,
+                user: 55,
+                entry_id,
+                attribution: attribution.clone(),
+                case_reason: Some(attribution.reason.clone()),
+                joined: Some(100),
+                enrollment: Some(scope.clone()),
+            },
         )
         .await
         .unwrap()
         .unwrap();
         receive_audit(
             Arc::clone(&app),
-            10,
-            55,
-            entry_id,
-            attribution.clone(),
-            Some(attribution.reason.clone()),
-            Some(100),
-            Some(scope.clone()),
+            GatewayBanAuditObservation {
+                guild: 10,
+                user: 55,
+                entry_id,
+                attribution: attribution.clone(),
+                case_reason: Some(attribution.reason.clone()),
+                joined: Some(100),
+                enrollment: Some(scope.clone()),
+            },
         )
         .await
         .unwrap()
@@ -1044,13 +1060,15 @@ mod tests {
             };
             receive_audit(
                 Arc::clone(&app),
-                10,
-                55,
-                entry_id,
-                attribution.clone(),
-                Some(attribution.reason.clone()),
-                Some(100),
-                Some(scope.clone()),
+                GatewayBanAuditObservation {
+                    guild: 10,
+                    user: 55,
+                    entry_id,
+                    attribution: attribution.clone(),
+                    case_reason: Some(attribution.reason.clone()),
+                    joined: Some(100),
+                    enrollment: Some(scope.clone()),
+                },
             )
             .await
             .unwrap()
@@ -1238,17 +1256,19 @@ mod tests {
             .unwrap();
         receive_audit(
             Arc::clone(&app),
-            10,
-            55,
-            entry_id,
-            db::GatewayBanAuditAttribution {
-                moderator_id: 77,
-                moderator_name: None,
-                reason: "No reason provided".into(),
+            GatewayBanAuditObservation {
+                guild: 10,
+                user: 55,
+                entry_id,
+                attribution: db::GatewayBanAuditAttribution {
+                    moderator_id: 77,
+                    moderator_name: None,
+                    reason: "No reason provided".into(),
+                },
+                case_reason: None,
+                joined: Some(100),
+                enrollment: Some(scope.clone()),
             },
-            None,
-            Some(100),
-            Some(scope.clone()),
         )
         .await
         .unwrap()

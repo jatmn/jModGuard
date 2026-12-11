@@ -3340,18 +3340,18 @@ async fn onboarding_trap_bot_and_dashboard_saves_compare_the_same_base() {
         let payload =
             serde_json::json!({"scope":"guild","data":dashboard,"expected":before}).to_string();
         dashboard.params["role_id"] = before.params["role_id"].clone();
-        let env = CmdEnv::new(
-            &bot,
-            &ctx,
-            &command,
+        let env = CmdEnv {
+            app: &bot,
+            ctx: &ctx,
+            cmd: &command,
             guild_id,
-            ChannelId::new(2),
+            channel_id: ChannelId::new(2),
             actor,
-            member.clone(),
-            Args::new(&args),
-            false,
-            None,
-        );
+            actor_member: member.clone(),
+            args: Args::new(&args),
+            dm: false,
+            source_message: None,
+        };
         let command_save = behaviors::run(&env);
         tokio::pin!(command_save);
         let original_version = db::get_config_version(&bot.db).await.unwrap();

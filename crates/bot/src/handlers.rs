@@ -1272,26 +1272,28 @@ impl EventHandler for Handler {
                 };
                 let persistence = crate::gateway_ban_persistence::receive_audit(
                     Arc::clone(&self.app),
-                    guild,
-                    user,
-                    entry_id,
-                    db::GatewayBanAuditAttribution {
-                        moderator_id: entry.user_id.get() as i64,
-                        moderator_name,
-                        reason: entry
+                    crate::gateway_ban_persistence::GatewayBanAuditObservation {
+                        guild,
+                        user,
+                        entry_id,
+                        attribution: db::GatewayBanAuditAttribution {
+                            moderator_id: entry.user_id.get() as i64,
+                            moderator_name,
+                            reason: entry
+                                .reason
+                                .as_deref()
+                                .map(jmodguard::ban_reason::without_tag)
+                                .filter(|reason| !reason.trim().is_empty())
+                                .unwrap_or("No reason provided")
+                                .to_owned(),
+                        },
+                        case_reason: entry
                             .reason
-                            .as_deref()
-                            .map(jmodguard::ban_reason::without_tag)
-                            .filter(|reason| !reason.trim().is_empty())
-                            .unwrap_or("No reason provided")
-                            .to_owned(),
+                            .as_ref()
+                            .map(|reason| jmodguard::ban_reason::without_tag(reason).to_owned()),
+                        joined,
+                        enrollment: None,
                     },
-                    entry
-                        .reason
-                        .as_ref()
-                        .map(|reason| jmodguard::ban_reason::without_tag(reason).to_owned()),
-                    joined,
-                    None,
                 );
                 match persistence.await {
                     Ok(Ok(())) => {}
