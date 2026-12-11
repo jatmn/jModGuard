@@ -243,12 +243,14 @@ pub(crate) async fn sweep_tracked_messages<F: Future<Output = bool> + Send>(
             let outcome = crate::automod::automod_try_delete_message(
                 app,
                 http,
-                guild,
-                channel,
-                message,
-                rule_id,
-                rule_name,
-                reason,
+                crate::logging::AutomodDeleteContext {
+                    guild_id: guild,
+                    channel,
+                    message,
+                    rule_id,
+                    rule_name,
+                    reason,
+                },
                 cleanup,
                 Some(crate::automod::SweepDeleteDispatch {
                     deadline,
