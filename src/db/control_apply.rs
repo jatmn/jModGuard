@@ -1762,12 +1762,14 @@ async fn apply_control_inner(
                 store
                     .create_deletion_request_at(
                         scope,
-                        origin,
-                        request_id.try_into()?,
-                        subject_id,
-                        actor_id,
-                        now,
-                        recorded_at,
+                        crate::db::guild_data::NewDeletionRequest {
+                            origin,
+                            id: request_id.try_into()?,
+                            subject: subject_id,
+                            actor: actor_id,
+                            now_ms: now,
+                            recorded_at_ms: recorded_at,
+                        },
                     )
                     .await
                     .map_err(as_enrollment)?,
@@ -1790,12 +1792,14 @@ async fn apply_control_inner(
                 tenant
                     .step_deletion_request(
                         enrollment,
-                        origin,
-                        request_id.try_into()?,
-                        step,
-                        actor_id,
-                        now,
-                        expect_subject,
+                        crate::tenant::DeletionStepInput {
+                            origin,
+                            id: request_id.try_into()?,
+                            step,
+                            actor: actor_id,
+                            now_ms: now,
+                            expect_subject,
+                        },
                     )
                     .await
                     .map_err(as_enrollment)?,

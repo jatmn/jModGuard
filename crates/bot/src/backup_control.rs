@@ -4,8 +4,8 @@
 use crate::state::BotState;
 use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
-    ExportArtifactSummary, RestorePhase, apply_restore_to_deployment, base64_decode, base64_encode,
-    deployment_archive_size_cap, persistent_recovery_dir,
+    ExportArtifactSummary, RestoreOptions, RestorePhase, apply_restore_to_deployment,
+    base64_decode, base64_encode, deployment_archive_size_cap, persistent_recovery_dir,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -472,14 +472,17 @@ async fn run_bot_restore_job(
     let result = apply_restore_to_deployment(
         &app.db,
         &app.tenant,
-        &staged_path,
-        &pre_restore_path,
-        password.as_deref(),
-        &app.cfg.bot.default_prefix,
-        app.cfg
-            .bot
-            .retention_days
-            .unwrap_or_else(|| jmodguard::types::GuildSettings::default().retention_days),
+        RestoreOptions {
+            archive_path: &staged_path,
+            pre_restore_path: &pre_restore_path,
+            password: password.as_deref(),
+            default_prefix: &app.cfg.bot.default_prefix,
+            retention_days: app
+                .cfg
+                .bot
+                .retention_days
+                .unwrap_or_else(|| jmodguard::types::GuildSettings::default().retention_days),
+        },
         |phase, msg| {
             let phase_str = match phase {
                 RestorePhase::Validating => "validating",

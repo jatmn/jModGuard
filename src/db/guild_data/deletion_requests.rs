@@ -635,6 +635,16 @@ fn live_evidence_count(
     )
 }
 
+/// Parameters for [`GuildDataStore::create_deletion_request_at`].
+pub struct NewDeletionRequest {
+    pub origin: DeletionOrigin,
+    pub id: DeletionRequestId,
+    pub subject: i64,
+    pub actor: i64,
+    pub now_ms: i64,
+    pub recorded_at_ms: Option<i64>,
+}
+
 impl GuildDataStore {
     /// Record a new request in the `verifying` state. Retrying the same ID and
     /// subject returns the stored request.
@@ -647,8 +657,18 @@ impl GuildDataStore {
         actor: i64,
         now_ms: i64,
     ) -> Result<DeletionRequest> {
-        self.create_deletion_request_at(scope, origin, id, subject, actor, now_ms, None)
-            .await
+        self.create_deletion_request_at(
+            scope,
+            NewDeletionRequest {
+                origin,
+                id,
+                subject,
+                actor,
+                now_ms,
+                recorded_at_ms: None,
+            },
+        )
+        .await
     }
 
     /// Like `create_deletion_request`, but the row records `recorded_at_ms` as
@@ -656,17 +676,19 @@ impl GuildDataStore {
     /// row with the same start time, including rows added later to servers the
     /// first attempt missed, so the request keeps one participation cutoff and
     /// one unconfirmed-retention deadline whichever rows remain readable.
-    #[expect(clippy::too_many_arguments)]
     pub async fn create_deletion_request_at(
         &self,
         scope: GuildDataScope,
-        origin: DeletionOrigin,
-        id: DeletionRequestId,
-        subject: i64,
-        actor: i64,
-        now_ms: i64,
-        recorded_at_ms: Option<i64>,
+        request: NewDeletionRequest,
     ) -> Result<DeletionRequest> {
+        let NewDeletionRequest {
+            origin,
+            id,
+            subject,
+            actor,
+            now_ms,
+            recorded_at_ms,
+        } = request;
         self.check_target(&scope.placement)?;
         let recorded_at_ms = recorded_at_ms.unwrap_or(now_ms);
         anyhow::ensure!(

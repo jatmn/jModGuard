@@ -868,6 +868,22 @@ pub enum RestorePhase {
     Complete,
 }
 
+/// Parameters for [`apply_restore_to_deployment`].
+pub struct RestoreOptions<'a> {
+    pub archive_path: &'a Path,
+    pub pre_restore_path: &'a Path,
+    pub password: Option<&'a str>,
+    pub default_prefix: &'a str,
+    pub retention_days: u32,
+}
+
+struct ArchiveApplyConfig<'a> {
+    archive_path: &'a Path,
+    password: Option<&'a str>,
+    default_prefix: &'a str,
+    retention_days: u32,
+}
+
 /// Apply a verified archive to the live deployment during maintenance:
 /// 1. Re-validates the archive and compatibility before any live mutation.
 /// 2. Snapshots live `backup_audit_log` rows and live evidence keys.
@@ -880,20 +896,22 @@ pub enum RestorePhase {
 /// 6. On ANY failure after the pre-restore backup, automatically replays the
 ///    verified pre-restore backup and re-bootstraps, returning typed status
 ///    that always preserves the verified pre-restore backup summary.
-#[expect(clippy::too_many_arguments)]
 pub async fn apply_restore_to_deployment<F>(
     core: &Db,
     tenant: &TenantRuntime,
-    archive_path: &Path,
-    pre_restore_path: &Path,
-    password: Option<&str>,
-    default_prefix: &str,
-    retention_days: u32,
+    options: RestoreOptions<'_>,
     mut on_phase: F,
 ) -> std::result::Result<RestoreApplyOutcome, RestoreApplyError>
 where
     F: FnMut(RestorePhase, &str),
 {
+    let RestoreOptions {
+        archive_path,
+        pre_restore_path,
+        password,
+        default_prefix,
+        retention_days,
+    } = options;
     if core.is_read_only() {
         return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
             "cannot apply restore directly on a read-only database handle"
@@ -987,10 +1005,12 @@ where
     let apply_result = apply_archive_contents(
         core,
         tenant,
-        archive_path,
-        password,
-        default_prefix,
-        retention_days,
+        ArchiveApplyConfig {
+            archive_path,
+            password,
+            default_prefix,
+            retention_days,
+        },
         &preserved_audit,
         &mut written_evidence_keys,
         &mut on_phase,
@@ -1054,10 +1074,12 @@ where
             let rollback_result = apply_archive_contents(
                 core,
                 tenant,
-                pre_restore_path,
-                None,
-                default_prefix,
-                retention_days,
+                ArchiveApplyConfig {
+                    archive_path: pre_restore_path,
+                    password: None,
+                    default_prefix,
+                    retention_days,
+                },
                 &preserved_audit,
                 &mut rollback_keys,
                 &mut |_, _| {},
@@ -1414,10 +1436,12 @@ pub async fn recover_interrupted_restore_on_startup(
     apply_archive_contents(
         core,
         tenant,
-        &journal.pre_restore_path,
-        None,
-        default_prefix,
-        retention_days,
+        ArchiveApplyConfig {
+            archive_path: &journal.pre_restore_path,
+            password: None,
+            default_prefix,
+            retention_days,
+        },
         &[],
         &mut written,
         &mut |_, _| {},
@@ -1445,14 +1469,10 @@ pub async fn recover_interrupted_restore_on_startup(
     Ok(true)
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn apply_archive_contents<F>(
     core: &Db,
     tenant: &TenantRuntime,
-    archive_path: &Path,
-    password: Option<&str>,
-    default_prefix: &str,
-    retention_days: u32,
+    config: ArchiveApplyConfig<'_>,
     preserved_audit: &[crate::db::BackupAuditEntry],
     written_evidence_keys: &mut Vec<String>,
     on_phase: &mut F,
@@ -1460,6 +1480,12 @@ async fn apply_archive_contents<F>(
 where
     F: FnMut(RestorePhase, &str),
 {
+    let ArchiveApplyConfig {
+        archive_path,
+        password,
+        default_prefix,
+        retention_days,
+    } = config;
     let file = File::open(archive_path)
         .with_context(|| format!("failed to open archive {}", archive_path.display()))?;
     let mut reader =

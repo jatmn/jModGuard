@@ -215,12 +215,14 @@ async fn smt_case_pagination_total_order_redacted_cursor_and_ban_reason_prefix()
     store
         .create_deletion_request_at(
             scope.clone(),
-            DeletionOrigin::Guild,
-            req_id.clone(),
-            redacted_subject_id,
-            actor,
-            now_ms,
-            None,
+            jmodguard::db::guild_data::NewDeletionRequest {
+                origin: DeletionOrigin::Guild,
+                id: req_id.clone(),
+                subject: redacted_subject_id,
+                actor,
+                now_ms,
+                recorded_at_ms: None,
+            },
         )
         .await
         .expect("create deletion request");

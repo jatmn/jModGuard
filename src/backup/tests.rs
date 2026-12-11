@@ -287,11 +287,13 @@ async fn round_trip_preserves_schema_triggers_indexes_blobs_autoincrement_withou
     let outcome = apply_restore_to_deployment(
         &core,
         &tenant,
-        &archive_path,
-        &pre_restore_path,
-        None,
-        "!",
-        30,
+        RestoreOptions {
+            archive_path: &archive_path,
+            pre_restore_path: &pre_restore_path,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
         |_, _| {},
     )
     .await
@@ -569,10 +571,20 @@ async fn cross_version_older_archive_migrates_forward_while_newer_and_foreign_ar
 
     // Apply restores and runs normal core (33 -> 36) + guild (24 -> 25) migrations!
     let pre = dir.join("pre-cross.jmgbak");
-    let outcome =
-        apply_restore_to_deployment(&core, &tenant, &old_archive, &pre, None, "!", 30, |_, _| {})
-            .await
-            .unwrap();
+    let outcome = apply_restore_to_deployment(
+        &core,
+        &tenant,
+        RestoreOptions {
+            archive_path: &old_archive,
+            pre_restore_path: &pre,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
+        |_, _| {},
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.restored_core_version, CORE_SCHEMA_VERSION);
     assert_eq!(
         outcome.restored_guild_versions.get(store_id.as_str()),
@@ -634,11 +646,13 @@ async fn cross_version_older_archive_migrates_forward_while_newer_and_foreign_ar
         apply_restore_to_deployment(
             &core,
             &tenant,
-            &newer_archive,
-            &dir.join("never-created.jmgbak"),
-            None,
-            "!",
-            30,
+            RestoreOptions {
+                archive_path: &newer_archive,
+                pre_restore_path: &dir.join("never-created.jmgbak"),
+                password: None,
+                default_prefix: "!",
+                retention_days: 30,
+            },
             |_, _| {},
         )
         .await
@@ -893,11 +907,13 @@ async fn mid_apply_failure_rolls_back_and_leaves_live_db_and_evidence_untouched(
     let err = apply_restore_to_deployment(
         &core,
         &tenant,
-        &failing_archive,
-        &pre_path,
-        None,
-        "!",
-        30,
+        RestoreOptions {
+            archive_path: &failing_archive,
+            pre_restore_path: &pre_path,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
         |_, _| {},
     )
     .await
@@ -1064,11 +1080,13 @@ async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_
     let outcome = apply_restore_to_deployment(
         &core,
         &tenant,
-        &older_archive,
-        &pre_path,
-        None,
-        "!",
-        30,
+        RestoreOptions {
+            archive_path: &older_archive,
+            pre_restore_path: &pre_path,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
         |_, _| {},
     )
     .await
@@ -1283,9 +1301,20 @@ async fn restore_replay_keeps_meta_lease_and_fence_live_against_competing_writer
 
     // Run full restore replay + post-restore bootstrap.
     let pre = dir.join("pre-lease.jmgbak");
-    apply_restore_to_deployment(&core, &tenant, &archive, &pre, None, "!", 30, |_, _| {})
-        .await
-        .unwrap();
+    apply_restore_to_deployment(
+        &core,
+        &tenant,
+        RestoreOptions {
+            archive_path: &archive,
+            pre_restore_path: &pre,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     // Owner A retains the exact same generation and space-delimited lease in `meta`!
     assert_eq!(core.leased_generation(), Some(gen_a));
@@ -1352,9 +1381,20 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
     // Restore the high-epoch archive onto the generation-1 destination -> must succeed
     // and stamp guild_writer_epoch to the destination's live generation (1)!
     let pre = dir.join("pre-high-epoch.jmgbak");
-    apply_restore_to_deployment(&core, &tenant, &archive, &pre, None, "!", 30, |_, _| {})
-        .await
-        .unwrap();
+    apply_restore_to_deployment(
+        &core,
+        &tenant,
+        RestoreOptions {
+            archive_path: &archive,
+            pre_restore_path: &pre,
+            password: None,
+            default_prefix: "!",
+            retention_days: 30,
+        },
+        |_, _| {},
+    )
+    .await
+    .unwrap();
 
     let (store_raw, _) = tenant
         .open_store_raw_for_backup(&store_id, true)

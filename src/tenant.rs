@@ -1896,7 +1896,7 @@ fn start_evidence_id_retry(
 }
 
 mod user_erasure;
-pub use user_erasure::{ErasureAttention, USER_ERASURE_ATTEMPTS};
+pub use user_erasure::{DeletionStepInput, ErasureAttention, USER_ERASURE_ATTEMPTS};
 
 #[cfg(test)]
 mod tests;
