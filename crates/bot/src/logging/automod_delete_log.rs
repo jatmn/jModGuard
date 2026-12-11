@@ -135,15 +135,16 @@ async fn confirmed_mark_emits_automod_delete_not_plain_delete() {
             .automod_delete_marks
             .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &delete_attempt,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     );
     let report = observed_delete_report(
         &f.app,
@@ -184,15 +185,16 @@ async fn automod_delete_channel_falls_back_to_message_delete() {
         .automod_delete_marks
         .prepare_delete(789, 456, 123, "invite", "Invites", "");
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &delete_attempt,
-        false,
-        false,
-        "invite",
-        "Invites",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "invite",
+            rule_name: "Invites",
+            reason: "",
+        },
     );
     let report = observed_delete_report(
         &f.app,
@@ -244,15 +246,16 @@ async fn double_emit_path_consumes_mark_once() {
             .automod_delete_marks
             .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &delete_attempt,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     );
     let first = observed_delete_report(
         &f.app,
@@ -302,15 +305,16 @@ async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
             .contains(789, 456, 123)
     );
     let reconcile = f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &delete_attempt,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     );
     assert_eq!(
         reconcile.as_ref().map(|s| s.rule_id.as_str()),
@@ -371,15 +375,16 @@ async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
         .app
         .automod_delete_marks
         .confirm_prepared(
-            789,
-            456,
-            123,
             &delete_attempt,
-            false,
-            false,
-            "repeated_text",
-            "Repeated text",
-            "",
+            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 123,
+                rule_id: "repeated_text",
+                rule_name: "Repeated text",
+                reason: "",
+            },
         )
         .expect("spam reconcile");
     let sink = Sink::default();
@@ -448,15 +453,16 @@ async fn automod_delete_fallback_inherits_message_delete_ignore_filter() {
             .automod_delete_marks
             .prepare_delete(789, 456, 123, "badword", "Bad words", "");
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &delete_attempt,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     );
     let mut report = observed_delete_report(
         &f.app,
@@ -516,15 +522,16 @@ async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
         .app
         .automod_delete_marks
         .confirm_prepared(
-            789,
-            456,
-            123,
             &delete_attempt,
-            false,
-            false,
-            "badword",
-            "Bad words",
-            "",
+            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 123,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "",
+            },
         )
         .unwrap();
     emit_reconciled_automod_delete(
@@ -567,15 +574,16 @@ async fn bulk_mix_splits_automod_from_plain_ids() {
             .automod_delete_marks
             .prepare_delete(789, 456, 10, "badword", "Bad words", "");
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        10,
         &delete_attempt,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 10,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "",
+        },
     );
     let automod = observed_delete_report(
         &f.app,
@@ -738,15 +746,16 @@ async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
         .app
         .automod_delete_marks
         .confirm_prepared(
-            789,
-            456,
-            123,
             &delete_attempt,
-            false,
-            false,
-            "badword",
-            "Bad words",
-            "",
+            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 123,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "",
+            },
         )
         .unwrap();
     let sink = Sink::default();
@@ -839,15 +848,16 @@ async fn saved_pre_pr_automod_delete_template_renders_reason() {
         "blocked term",
     );
     f.app.automod_delete_marks.confirm_prepared(
-        789,
-        456,
-        123,
         &prepared,
-        false,
-        false,
-        "badword",
-        "Bad words",
-        "blocked term",
+        crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+        AutomodDeleteContext {
+            guild_id: 789,
+            channel: 456,
+            message: 123,
+            rule_id: "badword",
+            rule_name: "Bad words",
+            reason: "blocked term",
+        },
     );
     let report = observed_delete_report(
         &f.app,
@@ -1247,15 +1257,16 @@ async fn account_pending_bulk(
                 .app
                 .automod_delete_marks
                 .confirm_prepared(
-                    789,
-                    456,
-                    123,
                     &attempt,
-                    false,
-                    false,
-                    "badword",
-                    "Bad words",
-                    "",
+                    crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+                    AutomodDeleteContext {
+                        guild_id: 789,
+                        channel: 456,
+                        message: 123,
+                        rule_id: "badword",
+                        rule_name: "Bad words",
+                        reason: "",
+                    },
                 )
                 .expect("gateway observation settles on success");
             emit_reconciled_automod_delete(
@@ -2225,15 +2236,16 @@ async fn bulk_owner_does_not_emit_again_when_an_individual_route_appears() {
         f.app
             .automod_delete_marks
             .confirm_prepared(
-                789,
-                456,
-                123,
                 &attempt,
-                false,
-                false,
-                "badword",
-                "Bad words",
-                ""
+                crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
             )
             .is_none(),
         "a delivered bulk transcript must keep the only report"
@@ -2274,15 +2286,16 @@ async fn inflight_bulk_releases_one_automod_report_only_if_the_send_fails() {
         f.app
             .automod_delete_marks
             .confirm_prepared(
-                789,
-                456,
-                123,
                 &attempt,
-                false,
-                false,
-                "badword",
-                "Bad words",
-                ""
+                crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+                AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: 123,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
             )
             .is_none()
     );
@@ -2776,15 +2789,16 @@ async fn peeled_delete_uses_bulk_when_the_individual_route_disappears() {
         .app
         .automod_delete_marks
         .confirm_prepared(
-            789,
-            456,
-            123,
             &attempt,
-            false,
-            false,
-            "badword",
-            "Bad words",
-            "",
+            crate::automod_delete_marks::AutomodDeleteRoutes::default(),
+            AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 123,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "",
+            },
         )
         .expect("peeled delete still settles");
     assert!(settlement.fallback_to_bulk);

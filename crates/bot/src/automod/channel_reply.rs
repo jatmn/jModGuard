@@ -21,6 +21,14 @@ const MAX_PENDING_DELETES: usize = 4096;
 
 type ReplyKey = (GuildId, ChannelId, UserId);
 
+pub(super) struct ChannelReplyRequest<'a> {
+    pub(super) guild: GuildId,
+    pub(super) channel: ChannelId,
+    pub(super) user: UserId,
+    pub(super) template: &'a str,
+    pub(super) delete_after_seconds: u64,
+}
+
 pub(super) struct Replies {
     cooldowns: Mutex<HashMap<ReplyKey, Instant>>,
     deletes: Arc<Semaphore>,
@@ -57,17 +65,19 @@ impl Replies {
         true
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) async fn send(
         &self,
         activation: &Arc<Activation>,
         http: &Arc<Http>,
-        guild: GuildId,
-        channel: ChannelId,
-        user: UserId,
-        template: &str,
-        delete_after_seconds: u64,
+        request: ChannelReplyRequest<'_>,
     ) -> Option<CaseOutcome> {
+        let ChannelReplyRequest {
+            guild,
+            channel,
+            user,
+            template,
+            delete_after_seconds,
+        } = request;
         if !activation.may_record() {
             return None;
         }

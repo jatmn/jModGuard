@@ -3269,15 +3269,19 @@ mod tests {
             app.automod_delete_marks
                 .prepare_delete(789, 456, 10, "badword", "Bad words", "");
         app.automod_delete_marks.confirm_prepared(
-            789,
-            456,
-            10,
             &delete_attempt,
-            false,
-            false,
-            "badword",
-            "Bad words",
-            "",
+            crate::automod_delete_marks::AutomodDeleteRoutes {
+                individual: false,
+                bulk: false,
+            },
+            logging::AutomodDeleteContext {
+                guild_id: 789,
+                channel: 456,
+                message: 10,
+                rule_id: "badword",
+                rule_name: "Bad words",
+                reason: "",
+            },
         );
         store.close_membership(scope.clone()).await.unwrap();
         let now = app.snapshots.started_at_ms;
@@ -5728,15 +5732,19 @@ mod tests {
         assert!(
             app.automod_delete_marks
                 .confirm_prepared(
-                    789,
-                    456,
-                    123,
                     &confirmed,
-                    false,
-                    false,
-                    "badword",
-                    "Bad words",
-                    ""
+                    crate::automod_delete_marks::AutomodDeleteRoutes {
+                        individual: false,
+                        bulk: false,
+                    },
+                    logging::AutomodDeleteContext {
+                        guild_id: 789,
+                        channel: 456,
+                        message: 123,
+                        rule_id: "badword",
+                        rule_name: "Bad words",
+                        reason: "",
+                    },
                 )
                 .is_none()
         );
@@ -5923,15 +5931,19 @@ mod tests {
             assert!(
                 app.automod_delete_marks
                     .confirm_prepared(
-                        789,
-                        456,
-                        message,
                         &attempt,
-                        false,
-                        false,
-                        "badword",
-                        "Bad words",
-                        ""
+                        crate::automod_delete_marks::AutomodDeleteRoutes {
+                            individual: false,
+                            bulk: false,
+                        },
+                        logging::AutomodDeleteContext {
+                            guild_id: 789,
+                            channel: 456,
+                            message,
+                            rule_id: "badword",
+                            rule_name: "Bad words",
+                            reason: "",
+                        },
                     )
                     .is_none(),
                 "ambiguous bulk already owns the report for {message}"
@@ -5960,15 +5972,19 @@ mod tests {
         let settlement = app
             .automod_delete_marks
             .confirm_prepared(
-                789,
-                456,
-                blocked,
                 &blocked_attempt,
-                false,
-                false,
-                "badword",
-                "Bad words",
-                "",
+                crate::automod_delete_marks::AutomodDeleteRoutes {
+                    individual: false,
+                    bulk: false,
+                },
+                logging::AutomodDeleteContext {
+                    guild_id: 789,
+                    channel: 456,
+                    message: blocked,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
             )
             .expect("an unreserved mark settles on confirmation");
         logging::emit_reconciled_automod_delete(

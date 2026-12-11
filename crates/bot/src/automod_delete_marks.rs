@@ -491,6 +491,12 @@ impl WallClock {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AutomodDeleteRoutes {
+    pub(crate) individual: bool,
+    pub(crate) bulk: bool,
+}
+
 impl AutomodDeleteMarks {
     fn mark_key(guild: u64, channel: u64, message: u64, attempt: AutomodDeleteAttempt) -> MarkKey {
         (guild, channel, message, attempt.0)
@@ -840,20 +846,25 @@ impl AutomodDeleteMarks {
         Some(GatewayDeleteObservation::PendingAutomod)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn settle_unmarked(
         &mut self,
-        guild: u64,
-        channel: u64,
-        message: u64,
         attempt: AutomodDeleteAttempt,
-        rule_id: &str,
-        rule_name: &str,
-        reason: &str,
-        individual_route: bool,
-        bulk_route: bool,
+        routes: AutomodDeleteRoutes,
+        ctx: crate::logging::AutomodDeleteContext<'_>,
         now: Instant,
     ) -> Option<AutomodSettlement> {
+        let crate::logging::AutomodDeleteContext {
+            guild_id: guild,
+            channel,
+            message,
+            rule_id,
+            rule_name,
+            reason,
+        } = ctx;
+        let AutomodDeleteRoutes {
+            individual: individual_route,
+            bulk: bulk_route,
+        } = routes;
         self.prune(now);
         let target = Self::message_target(guild, channel, message);
         let row = self.unmarked.get(&target)?;
@@ -1171,20 +1182,32 @@ impl AutomodDeleteMarks {
         rule_name: &str,
         now: Instant,
     ) -> AutomodDeleteAttempt {
-        self.insert_attempt(guild, channel, message, rule_id, rule_name, "", now)
+        self.insert_attempt(
+            crate::logging::AutomodDeleteContext {
+                guild_id: guild,
+                channel,
+                message,
+                rule_id,
+                rule_name,
+                reason: "",
+            },
+            now,
+        )
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn insert_attempt(
         &mut self,
-        guild: u64,
-        channel: u64,
-        message: u64,
-        rule_id: &str,
-        rule_name: &str,
-        reason: &str,
+        ctx: crate::logging::AutomodDeleteContext<'_>,
         now: Instant,
     ) -> AutomodDeleteAttempt {
+        let crate::logging::AutomodDeleteContext {
+            guild_id: guild,
+            channel,
+            message,
+            rule_id,
+            rule_name,
+            reason,
+        } = ctx;
         self.prune(now);
         let attempt = AutomodDeleteAttempt(self.next_attempt);
         self.next_attempt += 1;
@@ -1986,12 +2009,14 @@ impl AutomodDeleteMarkAccess {
     ) -> PreparedAutomodDelete {
         let mut marks = self.inner.lock();
         let attempt = marks.insert_attempt(
-            guild,
-            channel,
-            message,
-            rule_id,
-            rule_name,
-            reason,
+            crate::logging::AutomodDeleteContext {
+                guild_id: guild,
+                channel,
+                message,
+                rule_id,
+                rule_name,
+                reason,
+            },
             Instant::now(),
         );
         let key = AutomodDeleteMarks::mark_key(guild, channel, message, attempt);
@@ -2012,22 +2037,27 @@ impl AutomodDeleteMarkAccess {
     }
 
     /// Settle a prepared delete after REST success.
-    #[expect(clippy::too_many_arguments)]
-    /// `individual_route` is `automod_delete` or its `message_delete` fallback.
-    /// `bulk_route` is `message_bulk_delete`. Stored marks ignore those flags
+    /// `routes.individual` is `automod_delete` or its `message_delete` fallback.
+    /// `routes.bulk` is `message_bulk_delete`. Stored marks ignore those flags
     /// and use the placement owner recorded earlier.
     pub(crate) fn confirm_prepared(
         &self,
-        guild: u64,
-        channel: u64,
-        message: u64,
         prepared: &PreparedAutomodDelete,
-        individual_route: bool,
-        bulk_route: bool,
-        rule_id: &str,
-        rule_name: &str,
-        reason: &str,
+        routes: AutomodDeleteRoutes,
+        ctx: crate::logging::AutomodDeleteContext<'_>,
     ) -> Option<AutomodSettlement> {
+        let crate::logging::AutomodDeleteContext {
+            guild_id: guild,
+            channel,
+            message,
+            rule_id,
+            rule_name,
+            reason,
+        } = ctx;
+        let AutomodDeleteRoutes {
+            individual: individual_route,
+            bulk: bulk_route,
+        } = routes;
         let mut marks = self.inner.lock();
         let now = Instant::now();
         match prepared.disposition {
@@ -2035,15 +2065,19 @@ impl AutomodDeleteMarkAccess {
                 marks.confirm(guild, channel, message, prepared.attempt, now)
             }
             DeleteDisposition::Unmarked => marks.settle_unmarked(
-                guild,
-                channel,
-                message,
                 prepared.attempt,
-                rule_id,
-                rule_name,
-                reason,
-                individual_route,
-                bulk_route,
+                AutomodDeleteRoutes {
+                    individual: individual_route,
+                    bulk: bulk_route,
+                },
+                crate::logging::AutomodDeleteContext {
+                    guild_id: guild,
+                    channel,
+                    message,
+                    rule_id,
+                    rule_name,
+                    reason,
+                },
                 now,
             ),
             // No identity can suppress a gateway echo at this capacity. Keep
@@ -3343,15 +3377,19 @@ mod tests {
         );
         let settlement = marks
             .settle_unmarked(
-                1,
-                2,
-                message,
                 attempt,
-                "badword",
-                "Bad words",
-                "",
-                true,
-                true,
+                AutomodDeleteRoutes {
+                    individual: true,
+                    bulk: true,
+                },
+                crate::logging::AutomodDeleteContext {
+                    guild_id: 1,
+                    channel: 2,
+                    message,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
                 now,
             )
             .expect("saturated success still carries the rule");
@@ -3387,15 +3425,19 @@ mod tests {
 
         let settlement = marks
             .settle_unmarked(
-                1,
-                2,
-                message,
                 second,
-                "badword",
-                "Bad words",
-                "",
-                true,
-                true,
+                AutomodDeleteRoutes {
+                    individual: true,
+                    bulk: true,
+                },
+                crate::logging::AutomodDeleteContext {
+                    guild_id: 1,
+                    channel: 2,
+                    message,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
                 now,
             )
             .expect("the later success owns the only report");
@@ -3419,15 +3461,19 @@ mod tests {
         assert_eq!(early.action, UnconfirmedMarkRemoval::Removed);
         let settlement = marks
             .settle_unmarked(
-                1,
-                2,
-                message,
                 second,
-                "badword",
-                "Bad words",
-                "",
-                true,
-                true,
+                AutomodDeleteRoutes {
+                    individual: true,
+                    bulk: true,
+                },
+                crate::logging::AutomodDeleteContext {
+                    guild_id: 1,
+                    channel: 2,
+                    message,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "",
+                },
                 now,
             )
             .expect("the surviving attempt still reports once");
@@ -3474,15 +3520,19 @@ mod tests {
         assert_eq!(removal.action, UnconfirmedMarkRemoval::Removed);
         let settlement = marks
             .settle_unmarked(
-                1,
-                2,
-                message,
                 second,
-                "repeat_text",
-                "Repeated text",
-                "",
-                true,
-                false,
+                AutomodDeleteRoutes {
+                    individual: true,
+                    bulk: false,
+                },
+                crate::logging::AutomodDeleteContext {
+                    guild_id: 1,
+                    channel: 2,
+                    message,
+                    rule_id: "repeat_text",
+                    rule_name: "Repeated text",
+                    reason: "",
+                },
                 now,
             )
             .expect("the successful overflow attempt still reports once");
@@ -3519,15 +3569,19 @@ mod tests {
                 assert!(
                     marks
                         .settle_unmarked(
-                            1,
-                            2,
-                            message,
                             attempt,
-                            "badword",
-                            "Bad words",
-                            "",
-                            true,
-                            false,
+                            AutomodDeleteRoutes {
+                                individual: true,
+                                bulk: false,
+                            },
+                            crate::logging::AutomodDeleteContext {
+                                guild_id: 1,
+                                channel: 2,
+                                message,
+                                rule_id: "badword",
+                                rule_name: "Bad words",
+                                reason: "",
+                            },
                             batch_at,
                         )
                         .is_some()
@@ -3591,16 +3645,20 @@ mod tests {
         assert!(
             marks
                 .settle_unmarked(
-                    1,
-                    2,
-                    message,
                     attempt,
-                    "badword",
-                    "Bad words",
-                    "",
-                    false,
-                    true,
-                    now
+                    AutomodDeleteRoutes {
+                        individual: false,
+                        bulk: true,
+                    },
+                    crate::logging::AutomodDeleteContext {
+                        guild_id: 1,
+                        channel: 2,
+                        message,
+                        rule_id: "badword",
+                        rule_name: "Bad words",
+                        reason: "",
+                    },
+                    now,
                 )
                 .is_none()
         );

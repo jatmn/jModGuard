@@ -4245,15 +4245,12 @@ pub(crate) async fn complete_prepared_automod_delete(
         (false, false)
     };
     let Some(settlement) = app.automod_delete_marks.confirm_prepared(
-        ctx.guild_id,
-        ctx.channel,
-        ctx.message,
         prepared,
-        individual_route,
-        bulk_route,
-        ctx.rule_id,
-        ctx.rule_name,
-        ctx.reason,
+        crate::automod_delete_marks::AutomodDeleteRoutes {
+            individual: individual_route,
+            bulk: bulk_route,
+        },
+        ctx,
     ) else {
         return;
     };
@@ -4299,15 +4296,12 @@ pub(crate) async fn spawn_prepared_automod_delete(
         (false, false)
     };
     let Some(settlement) = app.automod_delete_marks.confirm_prepared(
-        ctx.guild_id,
-        ctx.channel,
-        ctx.message,
         &prepared,
-        individual_route,
-        bulk_route,
-        &ctx.rule_id,
-        &ctx.rule_name,
-        &ctx.reason,
+        crate::automod_delete_marks::AutomodDeleteRoutes {
+            individual: individual_route,
+            bulk: bulk_route,
+        },
+        ctx.as_ref(),
     ) else {
         return;
     };

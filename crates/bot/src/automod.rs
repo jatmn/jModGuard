@@ -962,22 +962,25 @@ pub(crate) struct SweepDeleteDispatch<'a> {
 pub(crate) type SweepDeleteRefresh<'a> =
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> + Sync + 'a;
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) async fn automod_try_delete_message(
     app: &std::sync::Arc<BotState>,
     http: &serenity::http::Http,
-    guild_id: u64,
-    channel: u64,
-    message: u64,
-    rule_id: &str,
-    rule_name: &str,
-    reason: &str,
+    ctx: logging::AutomodDeleteContext<'_>,
     cleanup: Option<&logging::Cleanup<'_>>,
     sweep_dispatch: Option<SweepDeleteDispatch<'_>>,
 ) -> Option<CaseOutcome> {
     use crate::discord::{
         DeleteDispatch, DiscordCall, delete_before_dispatch_deadline, race_discord_call,
     };
+
+    let logging::AutomodDeleteContext {
+        guild_id,
+        channel,
+        message,
+        rule_id,
+        rule_name,
+        reason,
+    } = ctx;
 
     let target = automod_delete_target(guild_id, channel);
     if app
@@ -1458,9 +1461,11 @@ pub(crate) async fn execute_pending_with(
         app,
         http,
         cache,
-        guild_id,
-        target.id,
-        provided_member,
+        RuleMemberTarget {
+            guild_id,
+            user_id: target.id,
+            provided: provided_member,
+        },
         settings,
         enforces,
     )
@@ -1552,21 +1557,23 @@ pub(crate) async fn execute_pending_with(
             app,
             http,
             cache,
-            guild_id,
-            target,
-            provided_member.as_ref(),
-            msg_id,
-            msg_channel,
-            pending,
-            action,
-            settings,
-            enrollment.clone(),
-            vars,
-            &reason,
-            preset_dispatch.as_ref(),
-            config_unknown,
-            !explicit_log && settings.log_automod,
-            settings.open_case,
+            LiveExecutionContext {
+                guild_id,
+                target,
+                provided_member: provided_member.as_ref(),
+                msg_id,
+                msg_channel,
+                pending,
+                rule: action,
+                settings,
+                enrollment: enrollment.clone(),
+                vars,
+                reason: &reason,
+                preset_dispatch: preset_dispatch.as_ref(),
+                config_unknown,
+                log_automod: !explicit_log && settings.log_automod,
+                open_case: settings.open_case,
+            },
         )
         .await;
         if explicit_log_pending {
@@ -1862,18 +1869,27 @@ enum RuleExemption {
     Unknown(&'static str),
 }
 
-#[expect(clippy::too_many_arguments)]
+struct RuleMemberTarget {
+    guild_id: GuildId,
+    user_id: UserId,
+    provided: Option<Member>,
+}
+
 async fn resolve_rule_member(
     app: &BotState,
     http: &serenity::http::Http,
     cache: &serenity::cache::Cache,
-    guild_id: GuildId,
-    user_id: UserId,
-    provided: Option<Member>,
+    target: RuleMemberTarget,
     settings: &RuleDef,
     enforces: bool,
 ) -> Result<Option<Member>, RuleExemption> {
     use crate::commands::{ModeratorStatus, PermLevel, permission_level};
+
+    let RuleMemberTarget {
+        guild_id,
+        user_id,
+        provided,
+    } = target;
 
     if !settings.skip_moderators && settings.whitelist_roles.is_empty() {
         return Ok(provided);
@@ -1989,28 +2005,48 @@ async fn resolve_rule_member(
     }
 }
 
+struct LiveExecutionContext<'a> {
+    guild_id: GuildId,
+    target: &'a serenity::model::user::User,
+    provided_member: Option<&'a Member>,
+    msg_id: Option<u64>,
+    msg_channel: Option<u64>,
+    pending: &'a PendingAction,
+    rule: &'a ActionDef,
+    settings: &'a RuleDef,
+    enrollment: Option<db::GuildEnrollment>,
+    vars: std::collections::BTreeMap<String, String>,
+    reason: &'a str,
+    preset_dispatch: Option<&'a ConfigDispatch>,
+    config_unknown: bool,
+    log_automod: bool,
+    open_case: bool,
+}
+
 /// The enforcement path of [`execute_pending_with`], after the dry-run decision.
-#[expect(clippy::too_many_arguments)]
 async fn execute_live<'a>(
     app: &Arc<BotState>,
     http: &Arc<serenity::http::Http>,
     cache: &serenity::cache::Cache,
-    guild_id: GuildId,
-    target: &serenity::model::user::User,
-    provided_member: Option<&Member>,
-    msg_id: Option<u64>,
-    msg_channel: Option<u64>,
-    pending: &PendingAction,
-    rule: &'a ActionDef,
-    settings: &RuleDef,
-    enrollment: Option<db::GuildEnrollment>,
-    mut vars: std::collections::BTreeMap<String, String>,
-    reason: &str,
-    preset_dispatch: Option<&ConfigDispatch>,
-    config_unknown: bool,
-    log_automod: bool,
-    open_case: bool,
+    ctx: LiveExecutionContext<'a>,
 ) -> Option<(&'a str, CaseOutcome)> {
+    let LiveExecutionContext {
+        guild_id,
+        target,
+        provided_member,
+        msg_id,
+        msg_channel,
+        pending,
+        rule,
+        settings,
+        enrollment,
+        mut vars,
+        reason,
+        preset_dispatch,
+        config_unknown,
+        log_automod,
+        open_case,
+    } = ctx;
     let warning = if config_unknown {
         Some("kick, ban, and message deletion withheld because rule configuration is unavailable")
     } else if pending.mention_permission_unknown {
@@ -2072,12 +2108,14 @@ async fn execute_live<'a>(
             automod_try_delete_message(
                 app,
                 http,
-                guild_id.get(),
-                ch,
-                id,
-                pending.rule_id.as_str(),
-                pending.rule_name.as_str(),
-                reason,
+                logging::AutomodDeleteContext {
+                    guild_id: guild_id.get(),
+                    channel: ch,
+                    message: id,
+                    rule_id: pending.rule_id.as_str(),
+                    rule_name: pending.rule_name.as_str(),
+                    reason,
+                },
                 None,
                 None,
             )
@@ -2161,12 +2199,14 @@ async fn execute_live<'a>(
                 automod_try_delete_message(
                     app,
                     http,
-                    guild_id.get(),
-                    ch,
-                    id,
-                    pending.rule_id.as_str(),
-                    pending.rule_name.as_str(),
-                    reason,
+                    logging::AutomodDeleteContext {
+                        guild_id: guild_id.get(),
+                        channel: ch,
+                        message: id,
+                        rule_id: pending.rule_id.as_str(),
+                        rule_name: pending.rule_name.as_str(),
+                        reason,
+                    },
                     kick_cleanup.as_ref(),
                     None,
                 )
@@ -2187,11 +2227,13 @@ async fn execute_live<'a>(
                     .send(
                         &app.activation,
                         http,
-                        guild_id,
-                        ChannelId::new(channel),
-                        target.id,
-                        template,
-                        delete_after,
+                        channel_reply::ChannelReplyRequest {
+                            guild: guild_id,
+                            channel: ChannelId::new(channel),
+                            user: target.id,
+                            template,
+                            delete_after_seconds: delete_after,
+                        },
                     )
                     .await
             } else {
@@ -6625,21 +6667,23 @@ mod tests {
             &app,
             &stub.http,
             &stub.cache,
-            GuildId::new(10),
-            &user,
-            Some(&member),
-            Some(42),
-            Some(70),
-            &pending,
-            &settings.actions[0],
-            settings,
-            Some(enrollment),
-            Default::default(),
-            "r",
-            Some(&dispatch),
-            false,
-            false,
-            false,
+            super::LiveExecutionContext {
+                guild_id: GuildId::new(10),
+                target: &user,
+                provided_member: Some(&member),
+                msg_id: Some(42),
+                msg_channel: Some(70),
+                pending: &pending,
+                rule: &settings.actions[0],
+                settings,
+                enrollment: Some(enrollment),
+                vars: Default::default(),
+                reason: "r",
+                preset_dispatch: Some(&dispatch),
+                config_unknown: false,
+                log_automod: false,
+                open_case: false,
+            },
         )
         .await;
         let seen = stub.finish();
@@ -8585,12 +8629,14 @@ mod tests {
             super::automod_try_delete_message(
                 &task_app,
                 &http,
-                10,
-                70,
-                42,
-                "badword",
-                "Bad words",
-                "blocked term",
+                crate::logging::AutomodDeleteContext {
+                    guild_id: 10,
+                    channel: 70,
+                    message: 42,
+                    rule_id: "badword",
+                    rule_name: "Bad words",
+                    reason: "blocked term",
+                },
                 None,
                 None,
             )
@@ -8726,12 +8772,14 @@ mod tests {
                     automod_try_delete_message(
                         &task_app,
                         &http,
-                        10,
-                        70,
-                        42,
-                        "badword",
-                        "Bad words",
-                        "blocked term",
+                        crate::logging::AutomodDeleteContext {
+                            guild_id: 10,
+                            channel: 70,
+                            message: 42,
+                            rule_id: "badword",
+                            rule_name: "Bad words",
+                            reason: "blocked term",
+                        },
                         None,
                         None,
                     )
