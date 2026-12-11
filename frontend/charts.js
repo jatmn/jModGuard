@@ -143,7 +143,7 @@ function tickVariants(layout, tick) {
  * @param {readonly PlacedTick[]} [reserved]
  * @returns {PlacedTick[]}
  */
-function layoutTicks(layout, labels, maxRows, reserved = []) {
+export function layoutTicks(layout, labels, maxRows, reserved = []) {
   const { gap } = layout;
   const placed = [...reserved];
   const rows = Array.from({ length: maxRows }, (_, row) => reserved.filter((tick) => tick.row === row));
@@ -217,7 +217,7 @@ function renderHorizontalTicks(ticks, { y, axisY, origin = 0, className = "an-ax
  * @param {readonly TickInput[]} labels
  * @param {{ y: number, axisY: number, origin?: number, className?: string, fontSize?: string, rowStep?: number }} options
  */
-function horizontalTicks(layout, labels, options) {
+export function horizontalTicks(layout, labels, options) {
   return renderHorizontalTicks(horizontalTickLayout(layout, labels), options);
 }
 

@@ -35,7 +35,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { JSDOM } from '../tools/webui/node_modules/jsdom/lib/api.js';
-import React, { useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef, createContext, useContext, useId } from '../tools/webui/node_modules/react/index.js';
+import React from '../tools/webui/node_modules/react/index.js';
+import { fileURLToPath } from 'node:url';
+import { previewMarkdown } from '../frontend/markdown-preview.js';
+import { clipEmbedText, templateEmbedPreview } from '../frontend/template-preview.js';
+import { bundleFrontendEntry, bundleFrontendExports } from './frontend-test-loader.mjs';
 
 
 // Keep the host implementations before the harness installs jsdom globals and its fixture clock.
@@ -47,89 +51,62 @@ const { flushSync } = await import('../tools/webui/node_modules/react-dom/index.
 const { config: transitionConfig } = (await import('../tools/webui/node_modules/react-transition-group/cjs/index.js')).default;
 transitionConfig.disabled = true;
 const mantine = await import('../tools/webui/mantine.js');
-const extractedModules = {
-  ...(await import('../frontend/api-client.js')),
-  ...(await import('../frontend/format-numbers.js')),
-  ...(await import('../frontend/snowflake.js')),
-  ...(await import('../frontend/resource-format.js')),
-  ...(await import('../frontend/deletions-model.js')),
-  ...(await import('../frontend/usage-model.js')),
-  ...(await import('../frontend/platform-model.js')),
-  ...(await import('../frontend/template-preview.js')),
-  ...(await import('../frontend/case-format.js')),
-  ...(await import('../frontend/rule-model.js')),
-  ...(await import('../frontend/command-model.js')),
-  ...(await import('../frontend/markdown-preview.js')),
-  ...(await import('../frontend/members-model.js')),
-  ...(await import('../frontend/audit-model.js')),
-  ...(await import('../frontend/costs-model.js')),
-  ...(await import('../frontend/enrollment-model.js')),
-  ...(await import('../frontend/template-variables.js')),
-  ...(await import('../frontend/workspace-model.js')),
-  ...(await import('../frontend/config-patch.js')),
-  ...(await import('../frontend/read-cache.js')),
-  ...(await import('../frontend/workspace-lists.js')),
-};
-const extractedEntries = Object.entries(extractedModules);
-const extractedParamNames = extractedEntries.map(([name]) => name);
-const extractedParamValues = extractedEntries.map(([, value]) => value);
-const stateSource = fs.readFileSync(new URL("../frontend/state.js", import.meta.url), "utf8")
-  .replace(/^import .*;$/gm, "").replaceAll("export function", "function");
-const appearanceSource = fs.readFileSync(new URL('../frontend/appearance.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replaceAll('export function', 'function');
-const chartsSource = fs.readFileSync(new URL('../frontend/charts.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replace(/^export \{[^}]*\} from .*;$/gm, '').replace(/^const h = React\.createElement;$/m, '')
-  .replaceAll('export const', 'const').replaceAll('export function', 'function');
-const iconsSource = fs.readFileSync(new URL('../frontend/icons.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replaceAll('export const', 'const').replaceAll('export function', 'function');
-const listControlsSource = fs.readFileSync(new URL('../frontend/list-controls.js', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replace(/^const h = React\.createElement;$/m, '').replace(/^export /gm, '');
-const noAutofillSource = fs.readFileSync(new URL('../frontend/no-autofill.js', import.meta.url), 'utf8')
-  .replace('export function', 'function');
-const source = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf8')
-  .replace(/^import[\s\S]*?;$/gm, '').replace(/\ncapturePreviewToken\(\);\nroot.render\(h\(App\)\);\ninit\(\);\n/, '\n');
-const mantineEntries = Object.entries(mantine);
-const mantineParamNames = mantineEntries.map(([name]) => name);
-const mantineParamValues = mantineEntries.map(([, value]) => value);
+const appBundle = await bundleFrontendEntry({
+  entryPath: fileURLToPath(new URL('../frontend/app.js', import.meta.url)),
+  stripExact: '\ncapturePreviewToken();\nroot.render(h(App));\ninit();\n',
+  testHooks: [
+    { fileSuffix: 'frontend/enrollment-model.js', exportName: 'rankedManagedServerPage', hookName: 'onManagedServerRanking' },
+    { fileSuffix: 'frontend/charts.js', exportName: 'ResourceChart', hookName: 'onResourceChartRender' },
+  ],
+  footer: `
+__jmgOut.value = {
+  app: {confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
+  WebuiTheme,
+  setMainView: () => ui.set({ view: "main-view" }),
+  renderRoot: () => root.render(h(App)),
+  instrumentDraftRenders: (count) => {
+    const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
+    FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
+    FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
+    ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
+  },
+  instrumentMemberRowRenders: (count) => {
+    const original = PagedTable;
+    PagedTable = ({ renderRow, ...props }) => h(original, {
+      ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
+    });
+  },
+  instrumentManagedServerRankings: (observe) => {
+    __jmgTestHooks.onManagedServerRanking = observe;
+  },
+  instrumentResourceChartRenders: (count) => {
+    __jmgTestHooks.onResourceChartRender = count;
+  },
+};`,
+});
 const createFrontendApp = new Function(
   'document', 'window', 'location', 'history',
-  'React', 'useSyncExternalStore', 'useState', 'useEffect', 'useLayoutEffect', 'useRef',
-  'createContext', 'useContext', 'useId', 'createRoot', 'flushSync',
-  ...mantineParamNames,
-  ...extractedParamNames,
+  '__jmgRuntime', '__jmgTestHooks',
   'fetch', 'console', 'AbortController', 'URLSearchParams', 'URL', 'Blob', 'Event', 'Date', 'JSON',
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
   'confirm', 'alert', 'prompt', 'crypto', 'navigator',
-  `${stateSource}\n${appearanceSource}\n${chartsSource}\n${iconsSource}\n${noAutofillSource}\n${listControlsSource}\n${source}\nreturn {
-    app: {confirmUi, ListControls, ListSortHeading, ListEmptyRow, useListControls, state, api, init, logout, toast, downloadPrivate, submitBotAction, applyQueuedLogChannel, reconcileQueuedLogChannel, scheduleLogChannelReconcile, actionReconcileDelays, tabActions, tabBans, tabKnownBadImages, tabKnownSpam, tabMembers, tabCases, tabTemplates, tabLogChannels, tabAnalytics, restoreWorkspace, persistWorkspace, workspaceKey, loadConfig, applyConfigPatch, handleEvent, tabDashboard, tabSettings, renderTab, ruleCard, spamConfigured, editRule, editCommand, currentDrafts, navigate, capturePreviewToken, currentPreviewToken, returnFromPreview, parseSnowflake, splitIds, handleAuthLoss, markDirty, isDirty: () => (ui.getSnapshot().edits === "dirty"), resetDirty: () => { ui.set({ edits: "clean" }); }, isBusy: () => (ui.getSnapshot().activity === "busy"), OwnerTools, TabOwnerServers, TabDeletions, TabOwnerDeletions, deletionResultText, buildCustomRuleSaveBody, newCustomRuleDraft, isCustomRuleId, COMMAND_BEHAVIORS, PLAN_STEP_LABELS, planStepFor},
-    WebuiTheme,
-    setMainView: () => ui.set({ view: "main-view" }),
-    renderRoot: () => root.render(h(App)),
-    instrumentDraftRenders: (count) => {
-      const originalTextarea = FieldTextarea, originalSelect = FieldSelect, originalServerPicker = ServerPicker;
-      FieldTextarea = (props) => { count(props.draftKey); return originalTextarea(props); };
-      FieldSelect = (props) => { count(props.draftKey); return originalSelect(props); };
-      ServerPicker = (props) => { count('sidebar'); return originalServerPicker(props); };
-    },
-    instrumentMemberRowRenders: (count) => {
-      const original = PagedTable;
-      PagedTable = ({ renderRow, ...props }) => h(original, {
-        ...props, renderRow: renderRow && ((...args) => { count(); return renderRow(...args); }),
-      });
-    },
-    instrumentManagedServerRankings: (observe) => {
-      const rank = rankedManagedServerPage;
-      rankedManagedServerPage = (...args) => { observe(); return rank(...args); };
-    },
-    instrumentResourceChartRenders: (count) => {
-      const original = ResourceChart;
-      ResourceChart = (props) => { count(); return original(props); };
-    },
-  };`,
+  `const __jmgOut = { value: null };\n${appBundle}\nreturn __jmgOut.value;`,
+);
+const chartHelpersBundle = await bundleFrontendExports(
+  fileURLToPath(new URL('../frontend/charts.js', import.meta.url)),
+  ['formatCount', 'formatExact', 'formatDelta', 'niceTicks', 'dayTickIndices', 'heatLevel', 'layoutTicks', 'horizontalTicks', 'KpiTile', 'RangeSelector'],
 );
 const createChartHelpers = new Function(
-  'React', 'useState', 'h', 'formatExact', 'formatCount', 'formatDelta',
-  `${chartsSource}\nreturn { formatCount, formatExact, formatDelta, niceTicks, dayTickIndices, heatLevel, layoutTicks, horizontalTicks, KpiTile, RangeSelector };`,
+  '__jmgRuntime',
+  `const __jmgExports = {};\n${chartHelpersBundle}\nreturn __jmgExports;`,
+);
+const iconSetBundle = await bundleFrontendExports(
+  fileURLToPath(new URL('../frontend/icons.js', import.meta.url)),
+  ['ICON_PATHS', 'ICON_INTENTS', 'ACTION_ICONS', 'NAV_ICONS', 'DASHBOARD_ICONS'],
+);
+const createIconSet = new Function(
+  '__jmgRuntime',
+  `const __jmgExports = {};\n${iconSetBundle}\nreturn __jmgExports;`,
 );
 const pages = [];
 after(() => bootDom.window.close());
@@ -250,12 +227,11 @@ function harness(fetchImpl = async () => {}, storage = new Map(), session = new 
   };
   const history = { state: null, pushState: writeHistory, replaceState: writeHistory };
   const json = { parse: JSON.parse, stringify: JSON.stringify };
+  const runtime = { React, createRoot, flushSync, mantine };
+  const testHooks = {};
   const instance = createFrontendApp(
     document, appWindow, location, history,
-    React, useSyncExternalStore, useState, useEffect, useLayoutEffect, useRef,
-    createContext, useContext, useId, createRoot, flushSync,
-    ...mantineParamValues,
-    ...extractedParamValues,
+    runtime, testHooks,
     fetchImpl, console, AbortController, URLSearchParams, win.URL, win.Blob, win.Event, TestDate, json,
     timerApi.setTimeout, timerApi.clearTimeout, timerApi.setInterval, timerApi.clearInterval,
     () => { throw new Error('native confirm() must not be called'); },
@@ -1444,14 +1420,7 @@ function analyticsSummary(days = 30, overrides = {}) {
 const kpi = (panel, label) => [...panel.querySelectorAll('.an-kpi')].find((tile) => tile.querySelector('.an-kpi-label').textContent === label);
 const kpiValue = (panel, label) => kpi(panel, label).querySelector('.an-kpi-value').textContent;
 function chartHelpers() {
-  return createChartHelpers(
-    React,
-    useState,
-    React.createElement,
-    extractedModules.formatExact,
-    extractedModules.formatCount,
-    extractedModules.formatDelta,
-  );
+  return createChartHelpers({ React, mantine });
 }
 
 test('analytics opens with a one-line header, range selector and info tip, then fills every panel progressively', async () => {
@@ -7188,8 +7157,8 @@ function previewParser(maxWork = Infinity) {
       },
     });
   };
-  const render = input => extractedModules.previewMarkdown(trackText(input), trackedH);
-  const plain = input => extractedModules.previewMarkdown(input, React.createElement);
+  const render = input => previewMarkdown(trackText(input), trackedH);
+  const plain = input => previewMarkdown(input, React.createElement);
   return {render, plain, work: () => work};
 }
 
@@ -11533,7 +11502,7 @@ test('template preview shows embed color, title and fields, then live custom des
 });
 
 test('embed preview applies dynamic action/removal accents and aggregate field limits', () => {
-  const preview = extractedModules.templateEmbedPreview;
+  const preview = templateEmbedPreview;
   assert.equal(preview({embed_style: {title: 'Log event', color: 0xffb347}}, 'Unknown {constructor} {__proto__} {missing}', {}).description, 'Unknown {constructor} {__proto__} {missing}');
   const record = {
     shipped: 'Role changed\n\n**Action:** {action}',
@@ -11555,7 +11524,7 @@ test('embed preview applies dynamic action/removal accents and aggregate field l
 });
 
 test('Discord preview matches the bot renderer for every template type, including emoji', () => {
-  const preview = extractedModules.templateEmbedPreview;
+  const preview = templateEmbedPreview;
   // Golden cases written by the API test template_preview_cases_match_the_bot_renderer.
   const golden = JSON.parse(fs.readFileSync(new URL('../crates/api/src/web/template_preview_cases.json', import.meta.url), 'utf8'));
   const cases = golden.cases.map(c => ({...c, vars: {...golden.vars, action: c.action}}));
@@ -11583,7 +11552,7 @@ test('Discord preview matches the bot renderer for every template type, includin
 });
 
 test('Discord preview clipping never splits an emoji sequence', () => {
-  const clip = extractedModules.clipEmbedText;
+  const clip = clipEmbedText;
   for (const text of ['\u{1F9D1}\u200d\u2696\ufe0f Moderator', '\u2139\ufe0f Details', '\u23f1\ufe0f Timeout added', '\u{1F5D1}\ufe0f x']) {
     const lead = text.split(' ')[0];
     for (let limit = 0; limit <= text.length + 1; limit++) {
@@ -12346,7 +12315,7 @@ test('access-role fields stay locked until a delayed save acknowledgement settle
 
 // #588: one shared SVG icon set, one fixed color per meaning, on every row/record action
 // and navigation item. The colors themselves are contrast-tested in frontend-contrast-test.mjs.
-const iconSet = vm.runInContext(`${iconsSource}\n({ ICON_PATHS, ICON_INTENTS, ACTION_ICONS, NAV_ICONS, DASHBOARD_ICONS })`, vm.createContext({ React }));
+const iconSet = createIconSet({ React, mantine });
 const iconAction = (root, label) => findNode(root, n => n.localName === 'button' && n.getAttribute('aria-label') === label);
 function assertIconAction(button, action, label) {
   assert.ok(button, `missing ${label} action`);
