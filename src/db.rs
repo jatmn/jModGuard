@@ -1810,22 +1810,22 @@ impl Db {
         spawn_db_blocking(move || {
             let _caller = crate::db_compat::enter_caller_abandon(watch);
             let mut slot = slot.lock();
-            let result = (|| {
-                if slot.is_none() {
+            // Take the connection out before use so both errors and panics
+            // discard it rather than leaving a dirty connection in the slot.
+            let mut connection = match slot.take() {
+                Some(connection) => connection,
+                None => {
                     let connection = Connection::from_database(database, runtime)?;
                     configure_connection(&connection, remote, 2_000, false)?;
-                    *slot = Some(connection);
+                    connection
                 }
-                let connection = slot.as_mut().expect("lease connection initialized");
-                if remote {
-                    connection.reset_remote_stream()?;
-                }
-                f(connection)
-            })();
-            if result.is_err() {
-                *slot = None;
+            };
+            if remote {
+                connection.reset_remote_stream()?;
             }
-            result
+            let value = f(&mut connection)?;
+            *slot = Some(connection);
+            Ok(value)
         })
         .await
         .context("lease db task panicked")?
