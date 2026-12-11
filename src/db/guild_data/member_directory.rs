@@ -4728,3 +4728,260 @@ fn settle_reconcile_gap(tx: &impl MemberSqlWrites, scope: &GuildDataScope) -> Re
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod smt_conformance {
+    use super::*;
+    use crate::db::guild_data::tests::bound_guild_fixture;
+
+    #[tokio::test]
+    async fn smt_member_directory_cleanup_sql_and_rust_next_step_conformance() {
+        // Conformance with tests/models/member-directory-cleanup.smt2:
+        // Exhaustively verify SQL MEMBER_CLEANUP_CANDIDATE_SQL and Rust
+        // CleanupHistory::next_step across all 16 boolean combinations and
+        // boundary timestamps, plus all 7 protected-member exclusions.
+        let (_fixture, store, scope) = bound_guild_fixture().await;
+        let now_ms = 1_000_i64;
+
+        let mut uid_seq = 10_000_i64;
+        for history_ready in [false, true] {
+            let history = if history_ready {
+                CleanupHistory::Ready
+            } else {
+                CleanupHistory::Pending
+            };
+            for has_gap in [false, true] {
+                let gap_vals: &[Option<i64>] = if has_gap {
+                    &[Some(0), Some(100), Some(200)]
+                } else {
+                    &[None]
+                };
+                for &gap_at in gap_vals {
+                    for has_checked in [false, true] {
+                        let checked_vals: &[Option<i64>] = if has_checked {
+                            &[Some(0), Some(100), Some(200)]
+                        } else {
+                            &[None]
+                        };
+                        for &checked_at in checked_vals {
+                            for has_departed in [false, true] {
+                                let departed_vals: &[Option<i64>] = if has_departed {
+                                    &[Some(0), Some(100), Some(200)]
+                                } else {
+                                    &[None]
+                                };
+                                for &departed_at in departed_vals {
+                                    uid_seq += 1;
+                                    let user_id = uid_seq;
+                                    let step = history.next_step(gap_at, checked_at, departed_at);
+
+                                    // SMT proof #2: Pending history never reaches CheckBan.
+                                    if !history_ready {
+                                        assert!(
+                                            !matches!(step, CleanupStep::CheckBan),
+                                            "Pending history must never reach CheckBan"
+                                        );
+                                    }
+                                    // SMT proof #3: Ready history with a coverage gap and unchecked
+                                    // or checked < gap_at never reaches CheckBan.
+                                    if history_ready
+                                        && let Some(gap) = gap_at
+                                        && checked_at.is_none_or(|c| c < gap)
+                                    {
+                                        assert!(
+                                            !matches!(step, CleanupStep::CheckBan),
+                                            "Gap-uncovered row must never reach CheckBan"
+                                        );
+                                    }
+
+                                    // Execute live MEMBER_CLEANUP_CANDIDATE_SQL against SQLite for
+                                    // this exact row state (isolated table contents per case).
+                                    let sql_selected = {
+                                        let scope = scope.clone();
+                                        write_fenced_scope!(&store, scope, move |mut tx, scope| {
+                                            tx.ensure_mutation_receipt()?;
+                                            tx.execute_bounded(
+                                                "DELETE FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2",
+                                                params![scope.guild_id(), scope.enrollment.id.as_str()],
+                                                4096,
+                                            )?;
+                                            tx.member_execute(
+                                                "INSERT INTO guild_member_directory(
+                                                    guild_id, enrollment_id, user_id,
+                                                    is_current, is_banned, ever_banned,
+                                                    departed_at_ms, cleanup_after_ms,
+                                                    cleanup_member_checked_at_ms, observed_at_ms, revision
+                                                 ) VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5, ?6, ?7, 1)",
+                                                params![
+                                                    scope.guild_id(),
+                                                    scope.enrollment.id.as_str(),
+                                                    user_id,
+                                                    departed_at,
+                                                    now_ms,
+                                                    checked_at,
+                                                    now_ms
+                                                ],
+                                            )?;
+                                            let picked: Option<i64> = tx
+                                                .query_row(
+                                                    MEMBER_CLEANUP_CANDIDATE_SQL,
+                                                    params![
+                                                        scope.guild_id(),
+                                                        scope.enrollment.id.as_str(),
+                                                        now_ms,
+                                                        i64::from(history_ready),
+                                                        gap_at
+                                                    ],
+                                                    |r| Ok(r.get(0)?),
+                                                )
+                                                .optional()?;
+                                            tx.commit()?;
+                                            Ok(picked == Some(user_id))
+                                        })
+                                        .await
+                                        .unwrap()
+                                    };
+
+                                    // SMT proof #4 & counterexample #5: during Pending history,
+                                    // SQL selection is strictly equivalent to Rust CheckMember
+                                    // (never selecting WaitForHistory, never hiding CheckMember).
+                                    if !history_ready {
+                                        assert_eq!(
+                                            sql_selected,
+                                            matches!(step, CleanupStep::CheckMember(_)),
+                                            "SQL/Rust mismatch during Pending history for gap={gap_at:?}, checked={checked_at:?}, departed={departed_at:?}"
+                                        );
+                                    } else {
+                                        assert!(
+                                            sql_selected,
+                                            "Ready eligible row must be selected by SQL"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // SMT proof #1 & witness #6: every protected-member condition excludes the row in SQL.
+        let protected_cases = [
+            (
+                "is_current",
+                1_i64,
+                0_i64,
+                0_i64,
+                Some(now_ms),
+                false,
+                false,
+            ),
+            ("is_banned", 0, 1, 0, Some(now_ms), false, false),
+            ("ever_banned", 0, 0, 1, Some(now_ms), false, false),
+            ("missing_deadline", 0, 0, 0, None, false, false),
+            ("future_deadline", 0, 0, 0, Some(now_ms + 1), false, false),
+            ("pending_ban", 0, 0, 0, Some(now_ms), true, false),
+            ("target_check", 0, 0, 0, Some(now_ms), false, true),
+        ];
+        for (
+            label,
+            is_current,
+            is_banned,
+            ever_banned,
+            cleanup_after,
+            has_pending_ban,
+            has_target_check,
+        ) in protected_cases
+        {
+            uid_seq += 1;
+            let user_id = uid_seq;
+            let scope = scope.clone();
+            let picked: Option<i64> = write_fenced_scope!(&store, scope, move |mut tx, scope| {
+                tx.ensure_mutation_receipt()?;
+                tx.execute_bounded(
+                    "DELETE FROM guild_member_pending_bans WHERE guild_id=?1 AND enrollment_id=?2",
+                    params![scope.guild_id(), scope.enrollment.id.as_str()],
+                    4096,
+                )?;
+                tx.execute_bounded(
+                    "DELETE FROM guild_member_target_checks WHERE guild_id=?1 AND enrollment_id=?2",
+                    params![scope.guild_id(), scope.enrollment.id.as_str()],
+                    4096,
+                )?;
+                tx.execute_bounded(
+                    "DELETE FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2",
+                    params![scope.guild_id(), scope.enrollment.id.as_str()],
+                    4096,
+                )?;
+                tx.member_execute(
+                    "INSERT INTO guild_member_directory(
+                        guild_id, enrollment_id, user_id,
+                        is_current, is_banned, ever_banned,
+                        departed_at_ms, cleanup_after_ms,
+                        cleanup_member_checked_at_ms, observed_at_ms, revision
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, ?7, NULL, ?8, 1)",
+                    params![
+                        scope.guild_id(),
+                        scope.enrollment.id.as_str(),
+                        user_id,
+                        is_current,
+                        is_banned,
+                        ever_banned,
+                        cleanup_after,
+                        now_ms
+                    ],
+                )?;
+                if has_pending_ban {
+                    tx.member_execute(
+                        "INSERT INTO guild_member_pending_bans(
+                            guild_id, enrollment_id, user_id, operation_id, started_at_ms, retry_after_ms
+                         ) VALUES (?1, ?2, ?3, 'op_01', ?4, ?5)",
+                        params![
+                            scope.guild_id(),
+                            scope.enrollment.id.as_str(),
+                            user_id,
+                            now_ms,
+                            now_ms + 60_000
+                        ],
+                    )?;
+                }
+                if has_target_check {
+                    tx.member_execute(
+                        "INSERT INTO guild_member_target_checks(
+                            guild_id, enrollment_id, user_id, kind, reason,
+                            row_revision, expected_stay_id, requested_at_ms, next_attempt_at_ms
+                         ) VALUES (?1, ?2, ?3, 'member', 'cleanup', 1, NULL, ?4, ?5)",
+                        params![
+                            scope.guild_id(),
+                            scope.enrollment.id.as_str(),
+                            user_id,
+                            now_ms,
+                            now_ms + 60_000
+                        ],
+                    )?;
+                }
+                let picked: Option<i64> = tx
+                    .query_row(
+                        MEMBER_CLEANUP_CANDIDATE_SQL,
+                        params![
+                            scope.guild_id(),
+                            scope.enrollment.id.as_str(),
+                            now_ms,
+                            1_i64,
+                            Option::<i64>::None
+                        ],
+                        |r| Ok(r.get(0)?),
+                    )
+                    .optional()?;
+                tx.commit()?;
+                Ok(picked)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                picked, None,
+                "protected member ({label}) must never be selected by MEMBER_CLEANUP_CANDIDATE_SQL"
+            );
+        }
+    }
+}
