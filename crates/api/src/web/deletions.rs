@@ -23,22 +23,22 @@ const DAY_MS: i64 = 86_400_000;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
-    subject_id: String,
+    pub(super) subject_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyBody {
-    method: VerificationMethod,
+    pub(super) method: VerificationMethod,
 }
 
 /// The servers whose preview the owner saw; confirmation never reaches others.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerConfirmBody {
-    guilds: Vec<String>,
+    pub(super) guilds: Vec<String>,
     /// The account the previewed counts were for; only its rows are queued.
-    subject_id: String,
+    pub(super) subject_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,7 +150,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis().max(1)
 }
 
-fn retention() -> DeletionRetention {
+pub(super) fn retention() -> DeletionRetention {
     DeletionRetention {
         unconfirmed_days: UNCONFIRMED_RETENTION_MS / DAY_MS,
         completed_days: COMPLETED_RETENTION_MS / DAY_MS,

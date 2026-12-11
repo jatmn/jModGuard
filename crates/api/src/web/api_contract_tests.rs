@@ -9,8 +9,18 @@ use super::backups::{
     CancelRestoreRequest, ExportRequest, UnlockRequest,
 };
 use super::bunny_costs;
-use super::cases::CasePage;
-use super::deletions::VerifyBody;
+use super::cases::{
+    CaseDeleteRolesBody, CaseDeleteRolesResponse, CaseDeleteRolesRevisionResponse, CaseDetailPage,
+    CaseDetailResponse, CaseEvidenceItem, CaseEvidenceListResponse, CaseHistoryItem,
+    CaseHistoryResponse, CaseListResponse, CaseNoteResponse, CasePage, DirectoryNameEntry,
+    NoteBody, RemoveCaseResponse,
+};
+use super::deletions::{
+    self, CreateBody, DeletionPreviewResponse, DeletionRequestResponse, DeletionStepResponse,
+    GuildDeletionListResponse, HostedGuildInfo, OwnerConfirmBody, OwnerCreateResponse,
+    OwnerDeletionListResponse, OwnerGroupedDeletionRequest, OwnerGuildDeletionRequest,
+    OwnerGuildOutcome, OwnerGuildsResponse, VerifyBody,
+};
 use super::directory::{DirectoryOverviewResponse, LeaveBody};
 use super::legal::PublicDetails;
 use super::list_controls::{ListQuery, SortDirection};
@@ -47,25 +57,26 @@ use super::{
 use crate::bot_actions::{Action, MemberSyncOperation};
 use crate::config::LegalConfig;
 use crate::db::guild_data::{
-    AccessLevel, CaseAction, CaseData, CaseEvidence, CaseId, CaseOutcome, CaseRedaction, CaseSort,
-    CaseSource, CaseSourceKind, CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId,
-    DeletionState, DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview,
-    MEMBER_SYNC_STATES, MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort,
-    MemberStatusFilter, MemberSyncPhase, MemberSyncStatus, OnboardingTrapSetup,
-    SERVER_CHANNEL_KINDS, ServerChannelName, ServerNames, ServerRoleName, TextEvidence,
-    VerificationMethod,
+    AccessLevel, CaseAction, CaseData, CaseEvidence, CaseHistoryBody, CaseHistoryData, CaseId,
+    CaseOutcome, CaseReasonCorrection, CaseRedaction, CaseSort, CaseSource, CaseSourceKind,
+    CaseSummary, DeletionOrigin, DeletionRequest, DeletionRequestId, DeletionState,
+    DirectoryCoverage, DirectoryTotals, ErasureCounts, ErasurePreview, MEMBER_SYNC_STATES,
+    MemberHistoryEntry, MemberHistoryPage, MemberProfile, MemberSort, MemberStatusFilter,
+    MemberSyncPhase, MemberSyncStatus, OnboardingTrapSetup, SERVER_CHANNEL_KINDS,
+    ServerChannelName, ServerNames, ServerRoleName, TextEvidence, VerificationMethod,
 };
 use crate::db::{
     ANALYTICS_RANGES, AUDIT_EXTRA_EVENT_TYPES, AnalyticsPoint, BAN_REASON_EDIT_EVENT,
     BOT_ACTION_STATES, BackupAuditAction, BackupAuditEntry, BackupAuditOutcome, BanListModerator,
     BanListSort, BanListStatus, BanReasonEdit, BanRow, BootMismatchExpected, BootMismatchRecord,
     BotAction, CapacityRuntimeStatus, ComponentObservation, ComponentRelease, ComponentUpdate,
-    EventListSort, EventRow, GuildActivityTotals, GuildEnrollment, LauncherCompatibility,
-    ManagedServerAdmin, ManagedServerStatus, OwnerServerRow, PlatformAnalytics, PreviousTotals,
-    ServerAdminError, ServerAdminGrant, ServerAdminRequest, ServerEnrollmentRemoval,
-    ServerEnrollmentRequest, ServerEnrollmentReviewQueue, ServerEnrollmentStatus, ServiceUpgrade,
-    SystemAdminGrant, SystemLogDestinationRow, UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS,
-    UPDATE_CONTROL_PROTOCOL, UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
+    CoreErasurePreview, EventListSort, EventRow, GuildActivityTotals, GuildEnrollment,
+    LauncherCompatibility, ManagedServerAdmin, ManagedServerStatus, OwnerServerRow,
+    PlatformAnalytics, PreviousTotals, ServerAdminError, ServerAdminGrant, ServerAdminRequest,
+    ServerEnrollmentRemoval, ServerEnrollmentRequest, ServerEnrollmentReviewQueue,
+    ServerEnrollmentStatus, ServiceUpgrade, SystemAdminGrant, SystemLogDestinationRow,
+    UPDATE_CADENCES, UPDATE_CHANNELS, UPDATE_COMPONENTS, UPDATE_CONTROL_PROTOCOL,
+    UpgradeCompatibility, UpgradePhase, UpgradeProof, UpgradeService,
 };
 use axum::extract::Query;
 use axum::http::Uri;
@@ -683,6 +694,74 @@ fn all_backup_restore_preview_responses(
                 })
             }
             BackupRestorePreviewResponse::Plain { .. } => None,
+        },
+    )
+}
+
+fn all_case_reason_corrections() -> Vec<CaseReasonCorrection> {
+    collect_chain(CaseReasonCorrection::Clear, |correction| match correction {
+        CaseReasonCorrection::Clear => Some(CaseReasonCorrection::Set(
+            "Updated moderation reason".to_owned(),
+        )),
+        CaseReasonCorrection::Set(_) => None,
+    })
+}
+
+fn all_case_history_bodies() -> Vec<CaseHistoryBody> {
+    collect_chain(
+        CaseHistoryBody::Note {
+            text: "Reviewed evidence with moderation team.".to_owned(),
+        },
+        |body| match body {
+            CaseHistoryBody::Note { .. } => Some(CaseHistoryBody::Correction {
+                outcome: Some(CaseOutcome::Succeeded),
+                reason: Some(CaseReasonCorrection::Set("Confirmed spam wave".to_owned())),
+                explanation: "Clarified reason after review".to_owned(),
+            }),
+            CaseHistoryBody::Correction { .. } => Some(CaseHistoryBody::Policy {
+                rule_id: "mention_spam".to_owned(),
+                revision: "rev_01".to_owned(),
+                description: "Limits mass mentions".to_owned(),
+            }),
+            CaseHistoryBody::Policy { .. } => Some(CaseHistoryBody::Removed {}),
+            CaseHistoryBody::Removed {} => None,
+        },
+    )
+}
+
+fn all_owner_create_responses(active_request: &DeletionRequest) -> Vec<OwnerCreateResponse> {
+    let ok_outcome = OwnerGuildOutcome::Ok {
+        guild_id: "123456789012345678".to_owned(),
+        ok: Box::new(active_request.clone()),
+    };
+    let err_with_code = OwnerGuildOutcome::Err {
+        guild_id: "234567890123456789".to_owned(),
+        error: "An active deletion request already exists for this account.".to_owned(),
+        code: Some("deletion_request_active"),
+        request_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+    };
+    let err_plain = OwnerGuildOutcome::Err {
+        guild_id: "345678901234567890".to_owned(),
+        error: "guild database unavailable".to_owned(),
+        code: None,
+        request_id: None,
+    };
+    let request_id = active_request.request_id.as_str().to_owned();
+    collect_chain(
+        OwnerCreateResponse::Created {
+            request_id: request_id.clone(),
+            guilds: vec![ok_outcome.clone(), err_with_code.clone(), err_plain.clone()],
+        },
+        move |resp| match resp {
+            OwnerCreateResponse::Created { .. } => Some(OwnerCreateResponse::Unreadable {
+                error: "Some guild databases could not be inspected.".to_owned(),
+                code: "deletion_owner_stores_unreadable",
+                request_id: request_id.clone(),
+                written: false,
+                existing_guilds: vec!["123456789012345678".to_owned()],
+                guilds: vec![err_plain.clone()],
+            }),
+            OwnerCreateResponse::Unreadable { .. } => None,
         },
     )
 }
@@ -1834,6 +1913,51 @@ async fn build_live_contract_fixtures() -> Value {
         .map(|error| error.code())
         .collect();
 
+    let sample_case_names = BTreeMap::from([
+        (
+            "123456789012345678".to_owned(),
+            DirectoryNameEntry {
+                display_name: "Alice".to_owned(),
+                username: Some("alice".to_owned()),
+            },
+        ),
+        (
+            "9007199254740993".to_owned(),
+            DirectoryNameEntry {
+                display_name: "Moderator".to_owned(),
+                username: None,
+            },
+        ),
+    ]);
+    let sample_case_history_items: Vec<CaseHistoryItem> = all_case_history_bodies()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, body)| {
+            let removed = matches!(body, CaseHistoryBody::Removed {});
+            CaseHistoryItem {
+                id: format!("hist_{:02}", idx + 1),
+                sequence: (idx + 1).to_string(),
+                entry: CaseHistoryData {
+                    actor_id: (!removed).then_some(9_007_199_254_740_993),
+                    recorded_at_ms: now_ms + (idx as i64) * 1_000,
+                    body,
+                    actor_removed: removed,
+                },
+            }
+        })
+        .collect();
+    let sample_deletion_preview_response = DeletionPreviewResponse {
+        subject_id: "123456789012345678".to_owned(),
+        guild: sample_preview.clone(),
+        core: CoreErasurePreview {
+            warnings: 2,
+            bans: 1,
+            audit_log_entries: 4,
+            active_bans: 1,
+        },
+    };
+    let sample_deletion_retention = deletions::retention();
+
     let sample_members_responses = all_platform_members_responses(now_ms);
     let sample_complete_members = sample_members_responses
         .iter()
@@ -1849,6 +1973,72 @@ async fn build_live_contract_fixtures() -> Value {
             "sample_complete_request": complete_request,
             "sample_active_request": active_request,
             "sample_preview": sample_preview,
+            "sample_guild_list_response": GuildDeletionListResponse {
+                enrollment_id: "enr_01".to_owned(),
+                requests: vec![complete_request.clone(), active_request.clone()],
+                retention: sample_deletion_retention.clone(),
+            },
+            "sample_request_response": DeletionRequestResponse {
+                request: active_request.clone(),
+            },
+            "sample_step_responses": vec![
+                DeletionStepResponse {
+                    request: Some(active_request.clone()),
+                },
+                DeletionStepResponse { request: None },
+            ],
+            "sample_preview_response": sample_deletion_preview_response.clone(),
+            "sample_owner_list_response": OwnerDeletionListResponse {
+                requests: vec![OwnerGroupedDeletionRequest {
+                    request_id: active_request.request_id.as_str().to_owned(),
+                    guilds: vec![OwnerGuildDeletionRequest {
+                        guild_id: "123456789012345678".to_owned(),
+                        request: active_request.clone(),
+                    }],
+                    recovery_open: true,
+                }],
+                hosted_guilds: vec![HostedGuildInfo {
+                    guild_id: "123456789012345678".to_owned(),
+                    joined_at_ms: 1_739_000_000_000,
+                }],
+                unavailable_guilds: vec!["234567890123456789".to_owned()],
+                retention: sample_deletion_retention,
+            },
+            "sample_owner_create_responses": all_owner_create_responses(&active_request),
+            "sample_owner_step_response": OwnerGuildsResponse {
+                request_id: active_request.request_id.as_str().to_owned(),
+                guilds: vec![
+                    OwnerGuildOutcome::Ok {
+                        guild_id: "123456789012345678".to_owned(),
+                        ok: Box::new(Some(active_request.clone())),
+                    },
+                    OwnerGuildOutcome::Ok {
+                        guild_id: "234567890123456789".to_owned(),
+                        ok: Box::new(None),
+                    },
+                    OwnerGuildOutcome::Err {
+                        guild_id: "345678901234567890".to_owned(),
+                        error: "guild database unavailable".to_owned(),
+                        code: None,
+                        request_id: None,
+                    },
+                ],
+            },
+            "sample_owner_preview_response": OwnerGuildsResponse {
+                request_id: active_request.request_id.as_str().to_owned(),
+                guilds: vec![
+                    OwnerGuildOutcome::Ok {
+                        guild_id: "123456789012345678".to_owned(),
+                        ok: Box::new(sample_deletion_preview_response.clone()),
+                    },
+                    OwnerGuildOutcome::Err {
+                        guild_id: "345678901234567890".to_owned(),
+                        error: "guild database unavailable".to_owned(),
+                        code: Some("deletion_store_unavailable"),
+                        request_id: None,
+                    },
+                ],
+            },
         },
         "bot_actions": {
             "states": BOT_ACTION_STATES,
@@ -1874,11 +2064,60 @@ async fn build_live_contract_fixtures() -> Value {
             "outcomes": all_case_outcomes(),
             "source_kinds": all_case_source_kinds(),
             "sorts": all_case_sorts(),
+            "reason_corrections": all_case_reason_corrections(),
             "sample_sources": sample_case_sources,
             "sample_summary": sample_case_summary,
             "sample_redacted_summary": sample_redacted_summary,
             "sample_case": sample_case,
             "sample_redacted_case": sample_redacted_case,
+            "sample_list_response": CaseListResponse {
+                cases: vec!["0123456789abcdef0123456789abcdef".to_owned()],
+                summaries: BTreeMap::from([(
+                    "0123456789abcdef0123456789abcdef".to_owned(),
+                    sample_case_summary.clone(),
+                )]),
+                names: sample_case_names.clone(),
+                can_delete: true,
+                next_cursor: Some("cursor_cases_02".to_owned()),
+                total: Some(42),
+            },
+            "sample_detail_response": CaseDetailResponse {
+                id: "0123456789abcdef0123456789abcdef".to_owned(),
+                case: sample_case.clone(),
+                names: sample_case_names.clone(),
+                can_delete: true,
+            },
+            "sample_history_response": CaseHistoryResponse {
+                history: sample_case_history_items,
+                names: sample_case_names,
+            },
+            "sample_note_response": CaseNoteResponse {
+                result: "created".to_owned(),
+            },
+            "sample_remove_response": RemoveCaseResponse {
+                removed: true,
+                cleanup_pending: true,
+                discord_action_reversed: false,
+            },
+            "sample_evidence_list_response": CaseEvidenceListResponse {
+                evidence: vec![CaseEvidenceItem {
+                    id: "ev_01".to_owned(),
+                    bytes: 4_096,
+                    sha256: "a".repeat(64),
+                    channel_id: "345678901234567890".to_owned(),
+                    message_id: "456789012345678901".to_owned(),
+                    attachment_id: "567890123456789012".to_owned(),
+                }],
+            },
+            "sample_delete_roles_response": CaseDeleteRolesResponse {
+                roles: vec!["678901234567890123".to_owned()],
+                revision: "rev_case_del_01".to_owned(),
+                can_delete: true,
+                delegated_roles_require_member_scope: false,
+            },
+            "sample_delete_roles_revision_response": CaseDeleteRolesRevisionResponse {
+                revision: "rev_case_del_02".to_owned(),
+            },
         },
         "database_usage": {
             "now_ms": now_ms,
@@ -3102,5 +3341,94 @@ async fn api_contract_fixtures_match_live_rust_serializers() {
     assert_eq!(
         actual["system_ops"]["sample_legal"]["deletion_instructions"],
         Value::Null
+    );
+
+    // Cases & deletions response invariants and request-body deserializers.
+    assert!(
+        actual["cases"]["sample_history_response"]["history"][0]["entry"]
+            .get("actor_removed")
+            .is_none(),
+        "false actor_removed must stay omitted"
+    );
+    assert_eq!(
+        actual["cases"]["sample_history_response"]["history"][3]["entry"]["actor_removed"],
+        Value::Bool(true)
+    );
+    let remove_case: RemoveCaseResponse =
+        serde_json::from_value(expected["cases"]["sample_remove_response"].clone())
+            .expect("RemoveCaseResponse deserializes");
+    assert!(remove_case.removed);
+    assert!(remove_case.cleanup_pending);
+    assert!(!remove_case.discord_action_reversed);
+
+    let note_body: NoteBody = serde_json::from_value(json!({
+        "entry_id": "entry_01",
+        "text": "Investigated by moderator",
+    }))
+    .expect("NoteBody deserializes");
+    assert_eq!(note_body.entry_id, "entry_01");
+    assert_eq!(note_body.text, "Investigated by moderator");
+
+    let delete_roles_body: CaseDeleteRolesBody = serde_json::from_value(json!({
+        "roles": ["678901234567890123"],
+        "revision": "rev_case_del_01",
+    }))
+    .expect("CaseDeleteRolesBody deserializes");
+    assert_eq!(
+        delete_roles_body.roles,
+        vec!["678901234567890123".to_owned()]
+    );
+    assert_eq!(delete_roles_body.revision, "rev_case_del_01");
+
+    let case_detail_uri: Uri = "/api/guilds/1/cases/c1/history?after=seq_1&limit=25"
+        .parse()
+        .expect("valid case detail URI");
+    let Query(case_detail_page): Query<CaseDetailPage> =
+        Query::try_from_uri(&case_detail_uri).expect("Query<CaseDetailPage> parses");
+    assert_eq!(case_detail_page.after.as_deref(), Some("seq_1"));
+    assert_eq!(case_detail_page.limit, Some(25));
+
+    let create_body: CreateBody = serde_json::from_value(json!({
+        "subject_id": "123456789012345678",
+    }))
+    .expect("CreateBody deserializes");
+    assert_eq!(create_body.subject_id, "123456789012345678");
+    assert!(
+        serde_json::from_value::<CreateBody>(json!({
+            "subject_id": "123456789012345678",
+            "extra": true,
+        }))
+        .is_err(),
+        "CreateBody must reject unknown fields"
+    );
+
+    let owner_confirm: OwnerConfirmBody = serde_json::from_value(json!({
+        "guilds": ["123456789012345678"],
+        "subject_id": "9007199254740993",
+    }))
+    .expect("OwnerConfirmBody deserializes");
+    assert_eq!(owner_confirm.guilds, vec!["123456789012345678".to_owned()]);
+    assert_eq!(owner_confirm.subject_id, "9007199254740993");
+    assert!(
+        serde_json::from_value::<OwnerConfirmBody>(json!({
+            "guilds": ["123456789012345678"],
+            "subject_id": "9007199254740993",
+            "extra": 1,
+        }))
+        .is_err(),
+        "OwnerConfirmBody must reject unknown fields"
+    );
+
+    assert!(
+        actual["deletions"]["sample_owner_create_responses"][0]["guilds"][2]
+            .get("code")
+            .is_none(),
+        "None code on OwnerGuildOutcome::Err must stay omitted"
+    );
+    assert!(
+        actual["deletions"]["sample_owner_create_responses"][0]["guilds"][2]
+            .get("request_id")
+            .is_none(),
+        "None request_id on OwnerGuildOutcome::Err must stay omitted"
     );
 }

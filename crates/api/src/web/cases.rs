@@ -44,14 +44,14 @@ pub struct CasePage {
 
 #[derive(Deserialize)]
 pub struct CaseDetailPage {
-    after: Option<String>,
-    limit: Option<u32>,
+    pub(super) after: Option<String>,
+    pub(super) limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
 pub struct NoteBody {
-    entry_id: String,
-    text: String,
+    pub(super) entry_id: String,
+    pub(super) text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,8 +133,8 @@ pub struct CaseDeleteRolesRevisionResponse {
 
 #[derive(Deserialize)]
 pub struct CaseDeleteRolesBody {
-    roles: Vec<String>,
-    revision: String,
+    pub(super) roles: Vec<String>,
+    pub(super) revision: String,
 }
 
 async fn scoped(

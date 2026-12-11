@@ -58,6 +58,92 @@ export interface ErasurePreview {
   readonly moderation_in_progress: boolean;
 }
 
+export interface CoreErasurePreviewWire {
+  readonly warnings: number;
+  readonly bans: number;
+  readonly audit_log_entries: number;
+  readonly active_bans: number;
+}
+
+export interface DeletionRetentionWire {
+  readonly unconfirmed_days: number;
+  readonly completed_days: number;
+}
+
+export interface GuildDeletionListResponseWire {
+  readonly enrollment_id: string;
+  readonly requests: readonly DeletionRequest[];
+  readonly retention: DeletionRetentionWire;
+}
+
+export interface DeletionRequestResponseWire {
+  readonly request: DeletionRequest;
+}
+
+export interface DeletionStepResponseWire {
+  readonly request: DeletionRequest | null;
+}
+
+export interface DeletionPreviewResponseWire {
+  readonly subject_id: string;
+  readonly guild: ErasurePreview;
+  readonly core: CoreErasurePreviewWire;
+}
+
+export interface HostedGuildInfoWire {
+  readonly guild_id: string;
+  readonly joined_at_ms: number;
+}
+
+export interface OwnerGuildDeletionRequestWire {
+  readonly guild_id: string;
+  readonly request: DeletionRequest;
+}
+
+export interface OwnerGroupedDeletionRequestWire {
+  readonly request_id: string;
+  readonly guilds: readonly OwnerGuildDeletionRequestWire[];
+  readonly recovery_open: boolean;
+}
+
+export interface OwnerDeletionListResponseWire {
+  readonly requests: readonly OwnerGroupedDeletionRequestWire[];
+  readonly hosted_guilds: readonly HostedGuildInfoWire[];
+  readonly unavailable_guilds: readonly string[];
+  readonly retention: DeletionRetentionWire;
+}
+
+export type OwnerGuildOutcomeWire<T> =
+  | {
+      readonly guild_id: string;
+      readonly ok: T;
+    }
+  | {
+      readonly guild_id: string;
+      readonly error: string;
+      readonly code?: string;
+      readonly request_id?: string;
+    };
+
+export type OwnerCreateResponseWire =
+  | {
+      readonly request_id: string;
+      readonly guilds: readonly OwnerGuildOutcomeWire<DeletionRequest>[];
+    }
+  | {
+      readonly error: string;
+      readonly code: string;
+      readonly request_id: string;
+      readonly written: boolean;
+      readonly existing_guilds: readonly string[];
+      readonly guilds: readonly OwnerGuildOutcomeWire<DeletionRequest>[];
+    };
+
+export interface OwnerGuildsResponseWire<T> {
+  readonly request_id: string;
+  readonly guilds: readonly OwnerGuildOutcomeWire<T>[];
+}
+
 export type BotActionState =
   | "pending"
   | "claimed"
@@ -235,6 +321,99 @@ export interface CaseData {
   readonly reason: string | null;
   readonly evidence: CaseEvidence;
   readonly redacted?: CaseRedaction;
+}
+
+export type CaseReasonCorrectionWire = "clear" | { readonly set: string };
+
+export type CaseHistoryBodyWire =
+  | { readonly note: { readonly text: string } }
+  | {
+      readonly correction: {
+        readonly outcome: CaseOutcome | null;
+        readonly reason: CaseReasonCorrectionWire | null;
+        readonly explanation: string;
+      };
+    }
+  | {
+      readonly policy: {
+        readonly rule_id: string;
+        readonly revision: string;
+        readonly description: string;
+      };
+    }
+  | { readonly removed: Record<string, never> };
+
+export interface CaseHistoryDataWire {
+  readonly actor_id: string | null;
+  readonly recorded_at_ms: number;
+  readonly body: CaseHistoryBodyWire;
+  readonly actor_removed?: boolean;
+}
+
+export interface DirectoryNameEntryWire {
+  readonly display_name: string;
+  readonly username: string | null;
+}
+
+export interface CaseListResponseWire {
+  readonly cases: readonly string[];
+  readonly summaries: Readonly<Record<string, CaseSummary>>;
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
+  readonly can_delete: boolean;
+  readonly next_cursor: string | null;
+  readonly total: number | null;
+}
+
+export interface CaseDetailResponseWire {
+  readonly id: string;
+  readonly case: CaseData;
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
+  readonly can_delete: boolean;
+}
+
+export interface CaseHistoryItemWire {
+  readonly id: string;
+  readonly sequence: string;
+  readonly entry: CaseHistoryDataWire;
+}
+
+export interface CaseHistoryResponseWire {
+  readonly history: readonly CaseHistoryItemWire[];
+  readonly names: Readonly<Record<string, DirectoryNameEntryWire>>;
+}
+
+export interface CaseNoteResponseWire {
+  readonly result: string;
+}
+
+export interface RemoveCaseResponseWire {
+  readonly removed: boolean;
+  readonly cleanup_pending: boolean;
+  readonly discord_action_reversed: boolean;
+}
+
+export interface CaseEvidenceItemWire {
+  readonly id: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly channel_id: string;
+  readonly message_id: string;
+  readonly attachment_id: string;
+}
+
+export interface CaseEvidenceListResponseWire {
+  readonly evidence: readonly CaseEvidenceItemWire[];
+}
+
+export interface CaseDeleteRolesResponseWire {
+  readonly roles: readonly string[];
+  readonly revision: string;
+  readonly can_delete: boolean;
+  readonly delegated_roles_require_member_scope: boolean;
+}
+
+export interface CaseDeleteRolesRevisionResponseWire {
+  readonly revision: string;
 }
 
 export type DatabaseUsageKind = "core" | "guild";
@@ -1547,6 +1726,14 @@ export interface ApiContractFixtures {
     readonly sample_complete_request: DeletionRequest;
     readonly sample_active_request: DeletionRequest;
     readonly sample_preview: ErasurePreview;
+    readonly sample_guild_list_response: GuildDeletionListResponseWire;
+    readonly sample_request_response: DeletionRequestResponseWire;
+    readonly sample_step_responses: readonly DeletionStepResponseWire[];
+    readonly sample_preview_response: DeletionPreviewResponseWire;
+    readonly sample_owner_list_response: OwnerDeletionListResponseWire;
+    readonly sample_owner_create_responses: readonly OwnerCreateResponseWire[];
+    readonly sample_owner_step_response: OwnerGuildsResponseWire<DeletionRequest | null>;
+    readonly sample_owner_preview_response: OwnerGuildsResponseWire<DeletionPreviewResponseWire>;
   };
   readonly bot_actions: {
     readonly states: readonly BotActionState[];
@@ -1576,11 +1763,20 @@ export interface ApiContractFixtures {
     readonly outcomes: readonly CaseOutcome[];
     readonly source_kinds: readonly CaseSourceKind[];
     readonly sorts: readonly CaseSort[];
+    readonly reason_corrections: readonly CaseReasonCorrectionWire[];
     readonly sample_sources: readonly CaseSource[];
     readonly sample_summary: CaseSummary;
     readonly sample_redacted_summary: CaseSummary;
     readonly sample_case: CaseData;
     readonly sample_redacted_case: CaseData;
+    readonly sample_list_response: CaseListResponseWire;
+    readonly sample_detail_response: CaseDetailResponseWire;
+    readonly sample_history_response: CaseHistoryResponseWire;
+    readonly sample_note_response: CaseNoteResponseWire;
+    readonly sample_remove_response: RemoveCaseResponseWire;
+    readonly sample_evidence_list_response: CaseEvidenceListResponseWire;
+    readonly sample_delete_roles_response: CaseDeleteRolesResponseWire;
+    readonly sample_delete_roles_revision_response: CaseDeleteRolesRevisionResponseWire;
   };
   readonly database_usage: {
     readonly now_ms: number;
