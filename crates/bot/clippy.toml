@@ -10,6 +10,8 @@ allow-expect-in-tests = true
 disallowed-types = [
     { path = "jmodguard::db::enrollments::ConfigurationScope", reason = "captured configuration scopes are confined to the DB/API boundary" },
     { path = "jmodguard::db::enrollments::ConfigurationWriteScope", reason = "captured configuration write scopes are confined to the DB/API boundary" },
+    { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex (no lock poisoning, smaller, faster) or tokio::sync::Mutex when holding across .await" },
+    { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock (no lock poisoning, smaller, faster) or tokio::sync::RwLock when holding across .await" },
 ]
 
 disallowed-methods = [

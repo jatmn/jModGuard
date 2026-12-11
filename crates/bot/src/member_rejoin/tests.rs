@@ -10,12 +10,12 @@ use crate::db::guild_data::{
 use crate::logging::{Delivery, LogDelivery, emit_to};
 use crate::state::BotState;
 use jmodguard::db::SqlExecutor;
+use parking_lot::Mutex;
 use serenity::async_trait;
 use serenity::builder::CreateMessage;
 use serenity::model::id::{ChannelId, GuildId, UserId};
 use serenity::model::user::User;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 fn user(id: u64) -> User {
     let mut user = User::default();
@@ -370,8 +370,8 @@ async fn ninth_case_is_truncated_not_a_second_post() {
         .await,
         Delivery::Sent
     );
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
-    assert!(sink.messages.lock().unwrap()[0].1.contains("omitted"));
+    assert_eq!(sink.messages.lock().len(), 1);
+    assert!(sink.messages.lock()[0].1.contains("omitted"));
 }
 
 #[tokio::test]
@@ -404,7 +404,7 @@ async fn member_rejoin_falls_back_to_member_join_channel() {
         emit_to(&f.app, &sink, GuildId::new(789), "member_rejoin", vars).await,
         Delivery::Sent
     );
-    assert_eq!(sink.messages.lock().unwrap()[0].0, ChannelId::new(200));
+    assert_eq!(sink.messages.lock()[0].0, ChannelId::new(200));
 }
 
 #[tokio::test]
@@ -439,14 +439,14 @@ async fn delivered_rejoin_note_is_deduped_for_same_join_token() {
         .rejoin_note_deliveries
         .finish_attempt(GUILD, USER, STAY, sent);
     assert!(sent);
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
     assert!(
         !f.app
             .rejoin_note_deliveries
             .begin_attempt(GUILD, USER, STAY),
         "second join handler pass must not post again for the same stay"
     );
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[tokio::test]
@@ -601,7 +601,7 @@ async fn ignored_user_skips_member_rejoin_note() {
         emit_to(&f.app, &sink, GuildId::new(789), "member_rejoin", vars).await,
         Delivery::Unconfigured
     );
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
 }
 
 #[tokio::test]
@@ -733,8 +733,8 @@ async fn maybe_emit_defers_rejoin_enrichment_to_log_admission() {
         enrollment_statements() > before_admitted,
         "admitted rejoin delivery must enrich from the enrolled guild store"
     );
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
-    assert!(sink.messages.lock().unwrap()[0].1.contains("prior case"));
+    assert_eq!(sink.messages.lock().len(), 1);
+    assert!(sink.messages.lock()[0].1.contains("prior case"));
 }
 
 #[tokio::test]
@@ -974,7 +974,7 @@ async fn concurrent_guild_member_addition_does_not_double_post_rejoin_note() {
                     let body = hyper::body::to_bytes(body).await.unwrap();
                     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let call_index = {
-                        let mut calls = captured.lock().unwrap();
+                        let mut calls = captured.lock();
                         calls.push((parts.method, parts.uri.path().to_owned(), payload));
                         calls.len()
                     };
@@ -1033,7 +1033,7 @@ async fn concurrent_guild_member_addition_does_not_double_post_rejoin_note() {
         !pending_after,
         "settled rejoin delivery must clear durable receipt"
     );
-    let requests = requests.lock().unwrap();
+    let requests = requests.lock();
     assert_eq!(
         requests.len(),
         1,
@@ -1302,7 +1302,7 @@ async fn gateway_rejoin_retries_failed_log_before_clearing_receipt() {
                     let (parts, body) = request.into_parts();
                     let body = hyper::body::to_bytes(body).await.unwrap();
                     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let mut calls = captured.lock().unwrap();
+                    let mut calls = captured.lock();
                     calls.push((parts.method, parts.uri.path().to_owned(), payload));
                     let (status, body) = if calls.len() == 1 {
                         (400, r#"{"code":50035,"message":"Fixture rejected the log"}"#)
@@ -1343,7 +1343,7 @@ async fn gateway_rejoin_retries_failed_log_before_clearing_receipt() {
         "successful log delivery must clear the current stay's receipt"
     );
     assert!(!pending_after_duplicate.unwrap());
-    let requests = requests.lock().unwrap();
+    let requests = requests.lock();
     assert_eq!(
         requests.len(),
         2,
@@ -1408,7 +1408,7 @@ struct Sink {
 #[async_trait]
 impl LogDelivery for Sink {
     async fn send(&self, channel: ChannelId, message: CreateMessage) -> anyhow::Result<()> {
-        self.messages.lock().unwrap().push((
+        self.messages.lock().push((
             channel,
             crate::logging::tests::log_text(&serde_json::to_value(message)?),
         ));

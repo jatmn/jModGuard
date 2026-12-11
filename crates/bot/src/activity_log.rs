@@ -539,11 +539,12 @@ mod tests {
     use crate::logging::{Delivery, LogDelivery, emit_to};
     use crate::state::BotState;
     use crate::types::ACTIVITY_LOG_EVENTS;
+    use parking_lot::Mutex;
     use serenity::async_trait;
     use serenity::builder::CreateMessage;
     use serenity::model::id::{ChannelId, GuildId, RoleId};
     use std::str::FromStr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     const ROLE_ICON_A: &str = "f1eff024d9c85339c877985229ed8fec";
     const ROLE_ICON_B: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -1005,7 +1006,6 @@ mod tests {
         async fn send(&self, channel: ChannelId, message: CreateMessage) -> anyhow::Result<()> {
             self.messages
                 .lock()
-                .unwrap()
                 .push((channel, serde_json::to_value(message)?));
             Ok(())
         }
@@ -1053,7 +1053,7 @@ mod tests {
                 Delivery::Unconfigured,
                 "{event} is opt-in"
             );
-            assert!(sink.messages.lock().unwrap().is_empty(), "{event}");
+            assert!(sink.messages.lock().is_empty(), "{event}");
 
             if event == "member_rejoin" {
                 db::upsert_log_channel(&f.app.db, 789, "member_join", 457)
@@ -1065,8 +1065,8 @@ mod tests {
                     Delivery::Sent,
                     "{event} falls back to member_join"
                 );
-                assert_eq!(sink.messages.lock().unwrap()[0].0, ChannelId::new(457));
-                sink.messages.lock().unwrap().clear();
+                assert_eq!(sink.messages.lock()[0].0, ChannelId::new(457));
+                sink.messages.lock().clear();
                 db::delete_log_channel(&f.app.db, 789, "member_join")
                     .await
                     .unwrap();
@@ -1083,14 +1083,14 @@ mod tests {
                 "{event}"
             );
             {
-                let messages = sink.messages.lock().unwrap();
+                let messages = sink.messages.lock();
                 assert_eq!(messages.len(), 1, "{event}");
                 assert_eq!(messages[0].0, ChannelId::new(456));
                 let text = crate::logging::tests::log_text(&messages[0].1);
                 assert!(text.encode_utf16().count() <= 6000, "{event}");
                 assert!(!text.contains("message body"), "{event}");
             }
-            sink.messages.lock().unwrap().clear();
+            sink.messages.lock().clear();
 
             if report.vars.contains_key("user_id") {
                 set_filter(&f.app, event, Some(r#"{"users":["42"],"channels":[]}"#)).await;
@@ -1099,7 +1099,7 @@ mod tests {
                     Delivery::Unconfigured,
                     "{event} user ignore"
                 );
-                assert!(sink.messages.lock().unwrap().is_empty(), "{event}");
+                assert!(sink.messages.lock().is_empty(), "{event}");
             }
             if let Some(source) = report.vars.get("source_channel_id").cloned() {
                 let data = format!(r#"{{"users":[],"channels":["{source}"]}}"#);
@@ -1121,7 +1121,7 @@ mod tests {
             set_filter(&f.app, event, None).await;
             db::delete_log_channel(&f.app.db, 789, event).await.unwrap();
             f.app.invalidate_configs();
-            sink.messages.lock().unwrap().clear();
+            sink.messages.lock().clear();
         }
     }
 }

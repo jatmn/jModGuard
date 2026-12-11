@@ -40,7 +40,7 @@ const MEMBER_AUDIT_RETRY_DELAY: Duration = Duration::from_millis(500);
 const SHUTDOWN_NOTICE_PHASE: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
-type AutomodVarsCaptureSlot = Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>;
+type AutomodVarsCaptureSlot = Arc<parking_lot::Mutex<Vec<BTreeMap<String, String>>>>;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -1989,7 +1989,7 @@ async fn emit_to_observed_with_audit(
         #[cfg(test)]
         if event == "automod"
             && AUTOMOD_VARS_CAPTURE
-                .try_with(|cap| cap.lock().unwrap().push(vars.clone()))
+                .try_with(|cap| cap.lock().push(vars.clone()))
                 .is_ok()
         {
             return Ok(Delivery::Sent);
@@ -4495,15 +4495,16 @@ pub(crate) fn log_persistence_result<T>(
 #[cfg(test)]
 pub(crate) mod persistence_log_tests {
     use super::log_persistence_result;
+    use parking_lot::Mutex;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[derive(Clone, Default)]
     pub(crate) struct CapturedLog(pub(crate) Arc<Mutex<Vec<u8>>>);
 
     impl Write for CapturedLog {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            self.0.lock().write(bytes)
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -4532,7 +4533,7 @@ pub(crate) mod persistence_log_tests {
             )
         }
         pub(crate) fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            String::from_utf8(self.0.lock().clone()).unwrap()
         }
     }
 

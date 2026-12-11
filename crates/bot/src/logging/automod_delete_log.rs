@@ -76,7 +76,7 @@ impl Drop for CoreTemplate {
 
 #[derive(Default)]
 struct Sink {
-    messages: std::sync::Mutex<Vec<(ChannelId, serde_json::Value)>>,
+    messages: parking_lot::Mutex<Vec<(ChannelId, serde_json::Value)>>,
     sent: tokio::sync::Notify,
 }
 
@@ -85,7 +85,6 @@ impl LogDelivery for Sink {
     async fn send(&self, channel: ChannelId, message: CreateMessage) -> anyhow::Result<()> {
         self.messages
             .lock()
-            .unwrap()
             .push((channel, serde_json::to_value(message)?));
         self.sent.notify_one();
         Ok(())
@@ -161,7 +160,7 @@ async fn confirmed_mark_emits_automod_delete_not_plain_delete() {
         emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await,
         Delivery::Sent
     );
-    let body = sink.messages.lock().unwrap()[0].1.to_string();
+    let body = sink.messages.lock()[0].1.to_string();
     assert!(body.contains("Bad words"));
     let plain = observed_delete_report(
         &f.app,
@@ -205,7 +204,7 @@ async fn automod_delete_channel_falls_back_to_message_delete() {
     .expect("report");
     let sink = Sink::default();
     emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-    assert_eq!(sink.messages.lock().unwrap()[0].0, ChannelId::new(456));
+    assert_eq!(sink.messages.lock()[0].0, ChannelId::new(456));
 }
 
 #[tokio::test]
@@ -332,7 +331,7 @@ async fn gateway_delete_before_rest_confirm_reconciles_automod_delete() {
         false,
     )
     .await;
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
     assert!(
         !f.app
             .automod_delete_marks
@@ -395,9 +394,9 @@ async fn gateway_first_spam_delete_reconciles_with_only_automod_channel() {
         false,
     )
     .await;
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
     assert!(
-        sink.messages.lock().unwrap()[0]
+        sink.messages.lock()[0]
             .1
             .to_string()
             .contains("Repeated text")
@@ -467,7 +466,7 @@ async fn automod_delete_fallback_inherits_message_delete_ignore_filter() {
     let sink = Sink::default();
     let delivery = emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
     assert_eq!(delivery, Delivery::Unconfigured);
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
 }
 
 #[tokio::test]
@@ -537,7 +536,7 @@ async fn gateway_first_user_ignore_filters_plain_peek_and_reconciled_automod() {
         false,
     )
     .await;
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
 }
 
 #[test]
@@ -631,7 +630,7 @@ async fn rest_failure_replays_plain_delete_after_gateway_pending() {
         removal.retained.as_ref(),
     )
     .await;
-    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+    assert_eq!(sink.messages.lock().len(), 1);
 }
 
 #[test]
@@ -756,7 +755,7 @@ async fn deferred_settlement_reapplies_stashed_retained_snapshot() {
         false,
     )
     .await;
-    let body = sink.messages.lock().unwrap()[0].1.to_string();
+    let body = sink.messages.lock()[0].1.to_string();
     assert!(body.contains("kept through settlement"));
 }
 
@@ -800,7 +799,7 @@ async fn rest_failure_replay_uses_stashed_retained_snapshot() {
         removal.retained.as_ref(),
     )
     .await;
-    let body = sink.messages.lock().unwrap()[0].1.to_string();
+    let body = sink.messages.lock()[0].1.to_string();
     assert!(body.contains("plain replay body"));
 }
 
@@ -854,7 +853,7 @@ async fn saved_pre_pr_automod_delete_template_renders_reason() {
     );
     let sink = Sink::default();
     emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
-    let body = sink.messages.lock().unwrap()[0].1.to_string();
+    let body = sink.messages.lock()[0].1.to_string();
     assert!(body.contains("**Reason:** blocked term"), "{body}");
     assert!(!body.contains("{reason}"), "{body}");
 }
@@ -1001,7 +1000,7 @@ async fn uncertain_gateway_timeout_keeps_plain_delete_and_retained_text() {
         &removal,
     )
     .await;
-    let sent = sink.messages.lock().unwrap();
+    let sent = sink.messages.lock();
     assert_eq!(sent[0].0, ChannelId::new(902));
     let body = sent[0].1.to_string();
     assert!(body.contains("Message deleted"), "{body}");
@@ -1089,7 +1088,7 @@ async fn saturated_report_slots_still_log_reconciled_automod_delete() {
     );
     // Each send signals the sink, so wait for the spawned reconcile's message.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while sink.messages.lock().unwrap().len() < 2 {
+        while sink.messages.lock().len() < 2 {
             sink.sent.notified().await;
         }
     })
@@ -1319,7 +1318,7 @@ async fn account_pending_bulk(
         }
     }
     if outcome == BulkOutcome::Race {
-        let before = sink.messages.lock().unwrap().len();
+        let before = sink.messages.lock().len();
         f.app.snapshots.mark_deleted(
             GuildId::new(789),
             ChannelId::new(456),
@@ -1335,10 +1334,10 @@ async fn account_pending_bulk(
             later.is_empty(),
             "a later bulk must not log the same ids again"
         );
-        assert_eq!(sink.messages.lock().unwrap().len(), before);
+        assert_eq!(sink.messages.lock().len(), before);
     }
 
-    let messages = sink.messages.lock().unwrap();
+    let messages = sink.messages.lock();
     let bodies: Vec<String> = messages
         .iter()
         .map(|(channel, body)| format!("{} {}", channel, body))
@@ -1482,7 +1481,6 @@ async fn replay_bulk_only_rest_failure(
 fn sink_bodies(sink: &Sink) -> Vec<String> {
     sink.messages
         .lock()
-        .unwrap()
         .iter()
         .map(|(channel, body)| format!("{channel} {body}"))
         .collect()
@@ -1512,7 +1510,7 @@ async fn bulk_only_slot_saturation_replays_one_log_when_rest_fails() {
             assert!(removal.bulk_inflight);
             assert!(!removal.covered_by_bulk);
             assert!(
-                sink.messages.lock().unwrap().is_empty(),
+                sink.messages.lock().is_empty(),
                 "in-flight bulk must defer the fallback"
             );
             settle_bulk_delivery(
@@ -1590,7 +1588,7 @@ async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
         let sink = Sink::default();
         let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
         assert!(removal.bulk_inflight, "blocked={blocked}");
-        assert!(sink.messages.lock().unwrap().is_empty());
+        assert!(sink.messages.lock().is_empty());
         settle_bulk_delivery(
             &f.app,
             &sink,
@@ -1601,7 +1599,7 @@ async fn bulk_only_channel_or_blocked_bulk_suppresses_replay_when_rest_fails() {
         )
         .await;
         assert!(
-            sink.messages.lock().unwrap().is_empty(),
+            sink.messages.lock().is_empty(),
             "suppressed bulk fallback must not send: blocked={blocked} {:?}",
             sink_bodies(&sink)
         );
@@ -1631,7 +1629,7 @@ async fn bulk_only_author_filter_still_redacts_replay_when_rest_fails() {
     let sink = Sink::default();
     let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
     assert!(removal.bulk_inflight);
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     settle_bulk_delivery(
         &f.app,
         &sink,
@@ -1667,7 +1665,7 @@ async fn delivered_bulk_suppresses_the_rest_failure_replay() {
             let removal = replay_bulk_only_rest_failure(&f, attempt, &sink).await;
             assert!(removal.bulk_inflight);
             assert!(!removal.covered_by_bulk);
-            assert!(sink.messages.lock().unwrap().is_empty());
+            assert!(sink.messages.lock().is_empty());
         }
         settle_bulk_delivery(
             &f.app,
@@ -1684,7 +1682,7 @@ async fn delivered_bulk_suppresses_the_rest_failure_replay() {
             assert!(!removal.bulk_inflight);
         }
         assert!(
-            sink.messages.lock().unwrap().is_empty(),
+            sink.messages.lock().is_empty(),
             "a delivered bulk must not be logged again"
         );
     }
@@ -1771,7 +1769,7 @@ async fn bulk_reservation_stays_atomic_with_the_pending_observation() {
     )
     .await;
     assert!(
-        sink.messages.lock().unwrap().is_empty(),
+        sink.messages.lock().is_empty(),
         "in-flight bulk defers the fallback: {:?}",
         sink_bodies(&sink)
     );
@@ -1849,7 +1847,7 @@ async fn defer_then_expire(
     )
     .await;
     assert!(
-        sink.messages.lock().unwrap().is_empty(),
+        sink.messages.lock().is_empty(),
         "{channel_event} deferred replay sent early: {:?}",
         sink_bodies(&sink)
     );
@@ -1958,7 +1956,7 @@ async fn ambiguous_bulk_log_survives_ttl_without_a_second_report() {
     )
     .await;
     assert!(
-        sink.messages.lock().unwrap().is_empty(),
+        sink.messages.lock().is_empty(),
         "TTL dropped the ambiguous bulk row and a second report was emitted"
     );
     assert!(f.app.automod_delete_marks.bulk_log_contains(789, 456, 123));
@@ -1994,7 +1992,7 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
             false,
         );
     }
-    assert!(sink.messages.lock().unwrap().is_empty());
+    assert!(sink.messages.lock().is_empty());
     assert_eq!(
         f.app.log_delivery_failures.load(Ordering::Relaxed),
         2,
@@ -2009,13 +2007,13 @@ async fn saturated_delivery_slots_retry_a_bounded_number_of_reconciled_payloads(
     );
     drop(held);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while sink.messages.lock().unwrap().len() < 128 {
+        while sink.messages.lock().len() < 128 {
             sink.sent.notified().await;
         }
     })
     .await
     .expect("queued reports should send when delivery slots free");
-    let sent = sink.messages.lock().unwrap();
+    let sent = sink.messages.lock();
     assert_eq!(sent.len(), 128);
     assert_eq!(
         f.app.log_delivery_failures.load(Ordering::Relaxed),
@@ -2828,7 +2826,7 @@ async fn single_gateway_success_uses_bulk_only_route() {
             "blocked term",
         )
         .await;
-        let messages = sink.messages.lock().unwrap();
+        let messages = sink.messages.lock();
         assert_eq!(
             messages.len(),
             1,
@@ -2958,7 +2956,7 @@ async fn full_mark_maps_leave_only_the_gateway_report() {
             .unwrap();
             emit_to(&f.app, &sink, report.guild_id, report.event, report.vars).await;
         }
-        let sent = sink.messages.lock().unwrap();
+        let sent = sink.messages.lock();
         assert_eq!(sent.len(), 1, "full maps must not produce two reports");
         assert_eq!(sent[0].0, ChannelId::new(902));
     }

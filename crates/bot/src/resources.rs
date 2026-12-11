@@ -210,7 +210,7 @@ mod tests {
     };
     use jmodguard::config::{BotProcessConfig, ControlSecret};
     use jmodguard::read_link::{RESOURCE_READ_PATH, ResourceReadResponse};
-    use std::sync::Mutex;
+    use parking_lot::Mutex;
 
     #[tokio::test]
     async fn collection_retries_the_last_committed_api_cursor() {
@@ -235,7 +235,7 @@ mod tests {
                         });
                         hyper::body::to_bytes(req.into_body()).await?;
                         let first_collection = {
-                            let mut cursors = cursors.lock().unwrap();
+                            let mut cursors = cursors.lock();
                             cursors.push(cursor);
                             cursors.len() == 1
                         };
@@ -311,7 +311,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            *received.lock().unwrap(),
+            *received.lock(),
             [None, Some(FIRST), Some(FIRST), Some(LAST)],
             "the cursor sent on the wire must only advance after a commit"
         );

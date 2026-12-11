@@ -1,10 +1,11 @@
 use super::*;
 use crate::types::{CommandDef, PlanStep};
+use parking_lot::Mutex;
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member, Role};
 use serenity::model::id::{ApplicationId, GuildId, RoleId, UserId};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OWNER: u64 = 11;
@@ -140,7 +141,7 @@ async fn fixture_server(listener: tokio::net::TcpListener, discord: Arc<Mutex<Di
             .and_then(|id| id.parse::<u64>().ok())
             .unwrap_or(0);
         let (status, body) = {
-            let mut discord = discord.lock().unwrap();
+            let mut discord = discord.lock();
             if let Some((app, user)) = &discord.slot_probe {
                 let held =
                     crate::member_directory::begin_command_ban_in_progress(app, 10, *user).is_err();
@@ -303,7 +304,7 @@ async fn invoke(
     dm: bool,
 ) -> (Result<BehaviorOutcome>, Vec<String>) {
     {
-        let mut discord = fixture.discord.lock().unwrap();
+        let mut discord = fixture.discord.lock();
         let slot_probe = discord.slot_probe.take();
         *discord = Discord {
             slot_probe,
@@ -323,7 +324,7 @@ async fn invoke(
         None,
     );
     let outcome = run(&env).await;
-    let requests = std::mem::take(&mut fixture.discord.lock().unwrap().requests);
+    let requests = std::mem::take(&mut fixture.discord.lock().requests);
     (outcome, requests)
 }
 
@@ -501,7 +502,7 @@ async fn refused_ban_never_holds_the_shared_ban_slot() {
     let fixture = fixture(true).await;
     let (app, path) = app().await;
     let command = command(&app, "ban", &[]).await;
-    fixture.discord.lock().unwrap().slot_probe = Some((Arc::clone(&app), ABOVE));
+    fixture.discord.lock().slot_probe = Some((Arc::clone(&app), ABOVE));
     let (outcome, requests) = invoke(
         &fixture,
         &app,
@@ -512,7 +513,7 @@ async fn refused_ban_never_holds_the_shared_ban_slot() {
     )
     .await;
     let probe = {
-        let mut discord = fixture.discord.lock().unwrap();
+        let mut discord = fixture.discord.lock();
         discord.slot_probe = None;
         discord.slot_seen_held
     };

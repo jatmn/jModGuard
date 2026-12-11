@@ -1153,7 +1153,7 @@ async fn stopping_before_bulk_admission_leaves_the_delete_recoverable() {
     let (last, retry) = recover_cleanup_page(&restarted, &http, 0).await.unwrap();
     assert!(last.is_some() && !retry);
     server.abort();
-    let requests = requests.lock().unwrap();
+    let requests = requests.lock();
     assert_eq!(requests.len(), 2);
     let attachment = String::from_utf8_lossy(&requests[0]);
     assert!(attachment.contains("POST /api/v10/channels/30/messages"));

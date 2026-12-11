@@ -5,6 +5,7 @@
 
 use crate::db::guild_data::{OnboardingTrapSetup, ServerChannelName, ServerNames, ServerRoleName};
 use crate::state::BotState;
+use parking_lot::Mutex;
 use serenity::model::{
     channel::{ChannelType, GuildChannel, PermissionOverwrite, PermissionOverwriteType},
     guild::{Guild, Role},
@@ -13,7 +14,7 @@ use serenity::model::{
 };
 use serenity::prelude::Context;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 fn channel_kind(kind: ChannelType) -> Option<&'static str> {
     Some(match kind {
@@ -221,9 +222,7 @@ fn snapshot_for_refresh(
 
 /// True when this caller should start the refresh task for `guild_id`.
 fn enqueue_refresh(guild_id: u64, member: Option<UserId>) -> bool {
-    let mut running = REFRESHING
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut running = REFRESHING.lock();
     let (start, pending) = match running.entry(guild_id) {
         Entry::Occupied(entry) => (false, entry.into_mut()),
         Entry::Vacant(entry) => (true, entry.insert(None)),
@@ -247,9 +246,7 @@ fn enqueue_refresh(guild_id: u64, member: Option<UserId>) -> bool {
 
 /// Take the next batch, or release the guild when no changes remain.
 fn take_refresh(guild_id: u64) -> Option<PendingRefresh> {
-    let mut running = REFRESHING
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut running = REFRESHING.lock();
     let next = running.get_mut(&guild_id).and_then(Option::take);
     if next.is_none() {
         running.remove(&guild_id);

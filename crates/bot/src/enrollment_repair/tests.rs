@@ -1,5 +1,6 @@
 use super::*;
-use std::{collections::HashMap, sync::Mutex};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use tokio::time::Instant as TokioInstant;
 struct Fixture {
     db: Db,
@@ -55,12 +56,12 @@ impl Source {
 #[serenity::async_trait]
 impl MembershipSource for Source {
     async fn guilds_after(&self, after: Option<u64>, limit: u32) -> Result<Vec<u64>> {
-        self.calls.lock().unwrap().push((after, limit));
+        self.calls.lock().push((after, limit));
         anyhow::ensure!(!self.fail_page, "listing unavailable");
         Ok(self.page.clone())
     }
     async fn joined_at_ns(&self, guild: u64) -> Result<i64> {
-        self.member_calls.lock().unwrap().push(guild);
+        self.member_calls.lock().push(guild);
         if self.stall_member {
             return std::future::pending().await;
         }
@@ -91,8 +92,8 @@ async fn bounded_pages_repair_missing_joins_and_wait_between_sweeps() {
     assert_eq!(report.checked, 2);
     assert_eq!(report.confirmed, 2);
     assert!(!report.sweep_complete);
-    assert_eq!(*source.calls.lock().unwrap(), vec![(None, 2)]);
-    assert_eq!(*source.member_calls.lock().unwrap(), vec![10, 20]);
+    assert_eq!(*source.calls.lock(), vec![(None, 2)]);
+    assert_eq!(*source.member_calls.lock(), vec![10, 20]);
     assert_eq!(repair.cursor, SweepCursor::After(20));
     assert!(
         repair
@@ -104,7 +105,7 @@ async fn bounded_pages_repair_missing_joins_and_wait_between_sweeps() {
     tokio::time::sleep_until(repair.next.into()).await;
     let last = Source::new(vec![30]);
     let report = repair.step(&f.db, &f.tenant, &last).await.unwrap().unwrap();
-    assert_eq!(*last.calls.lock().unwrap(), vec![(Some(20), 2)]);
+    assert_eq!(*last.calls.lock(), vec![(Some(20), 2)]);
     assert!(report.sweep_complete);
     assert_eq!(repair.cursor, SweepCursor::Beginning);
     assert_eq!(
@@ -159,7 +160,7 @@ async fn invalid_pages_fail_before_any_observation_and_back_off() {
         repair.cursor = SweepCursor::After(5);
         let source = Source::new(page);
         assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
-        assert!(source.member_calls.lock().unwrap().is_empty());
+        assert!(source.member_calls.lock().is_empty());
         assert_eq!(repair.cursor, SweepCursor::After(5));
         assert!(
             repair
@@ -168,7 +169,7 @@ async fn invalid_pages_fail_before_any_observation_and_back_off() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(source.calls.lock().unwrap().len(), 1);
+        assert_eq!(source.calls.lock().len(), 1);
     }
 }
 
@@ -241,7 +242,7 @@ async fn timeouts_and_listing_failures_are_bounded_and_non_destructive() {
     source.fail_page = true;
     assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
     assert_eq!(repair.cursor, SweepCursor::Beginning);
-    assert!(source.member_calls.lock().unwrap().is_empty());
+    assert!(source.member_calls.lock().is_empty());
     source.fail_page = false;
     source.stall_member = true;
     tokio::time::sleep_until(repair.next.into()).await;
@@ -273,7 +274,7 @@ async fn database_failure_preserves_cursor_then_a_later_pass_repairs_the_join() 
     let source = Source::new(vec![10, 20]);
     assert!(repair.step(&f.db, &f.tenant, &source).await.is_err());
     assert_eq!(repair.cursor, SweepCursor::Beginning);
-    assert_eq!(source.member_calls.lock().unwrap().as_slice(), &[10]);
+    assert_eq!(source.member_calls.lock().as_slice(), &[10]);
     assert!(
         repair.next
             >= TokioInstant::now().into_std() + Duration::from_secs(u64::from(config().retry_secs))

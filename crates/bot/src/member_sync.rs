@@ -1906,7 +1906,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct LeaveSink(std::sync::Mutex<Vec<serde_json::Value>>);
+    struct LeaveSink(parking_lot::Mutex<Vec<serde_json::Value>>);
 
     #[serenity::async_trait]
     impl crate::logging::LogDelivery for LeaveSink {
@@ -1915,7 +1915,7 @@ mod tests {
             _channel: serenity::all::ChannelId,
             message: serenity::all::CreateMessage,
         ) -> anyhow::Result<()> {
-            self.0.lock().unwrap().push(serde_json::to_value(message)?);
+            self.0.lock().push(serde_json::to_value(message)?);
             Ok(())
         }
     }
@@ -2029,7 +2029,7 @@ mod tests {
                 present
             );
         }
-        let messages = std::mem::take(&mut *sink.0.lock().unwrap());
+        let messages = std::mem::take(&mut *sink.0.lock());
         drop((store, app));
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(

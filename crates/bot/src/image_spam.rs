@@ -6045,7 +6045,7 @@ mod tests {
         policy: Policy,
         channel: u64,
     ) -> BTreeMap<String, String> {
-        let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
             let permit = app.image_spam.try_acquire_job_slot();
             let ctx = delete_context(Arc::new(
@@ -6057,7 +6057,7 @@ mod tests {
             run_job(app, &ctx, job, policy, channel, permit).await;
         })
         .await;
-        let notices = capture.lock().unwrap().clone();
+        let notices = capture.lock().clone();
         assert_eq!(
             notices.len(),
             1,
@@ -6194,10 +6194,10 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+        struct CapturedLog(Arc<parking_lot::Mutex<Vec<u8>>>);
         impl std::io::Write for CapturedLog {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("log buffer").extend_from_slice(buf);
+                self.0.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -6209,7 +6209,7 @@ mod tests {
                 Self(Arc::clone(&self.0))
             }
         }
-        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let buffer = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let writer = CapturedLog(Arc::clone(&buffer));
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -6223,7 +6223,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             runtime.block_on(future);
         });
-        String::from_utf8(buffer.lock().expect("log buffer").clone()).unwrap()
+        String::from_utf8(buffer.lock().clone()).unwrap()
     }
 
     #[test]
@@ -7016,7 +7016,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         tracing::subscriber::with_default(subscriber, || {
             runtime.block_on(async {
                 let (app, policy, token) = image_run_job_test_app(Limits {
@@ -7053,7 +7053,7 @@ mod tests {
                 .await;
             });
         });
-        let notices = capture.lock().unwrap().clone();
+        let notices = capture.lock().clone();
         assert_eq!(notices.len(), 1, "a suppressed repeat must not emit again");
         assert_incomplete_automod(&notices[0], "Stopped at the author request budget");
         let output = String::from_utf8(buffer.lock().clone()).unwrap();
@@ -7731,13 +7731,13 @@ mod tests {
         for post in &mut second.posts {
             post.hashes = None;
         }
-        let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
             let permit = app.image_spam.try_acquire_job_slot();
             run_job(&app, &ctx, second, policy.clone(), 103, permit).await;
         })
         .await;
-        let notices = capture.lock().unwrap().clone();
+        let notices = capture.lock().clone();
         assert_eq!(notices.len(), 1, "the later incomplete check must emit");
         assert_incomplete_automod(&notices[0], "Stopped at the author request budget");
         assert!(
@@ -7751,14 +7751,14 @@ mod tests {
         for post in &mut third.posts {
             post.hashes = None;
         }
-        let repeat = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let repeat = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&repeat), async {
             let permit = app.image_spam.try_acquire_job_slot();
             run_job(&app, &ctx, third, policy, 104, permit).await;
         })
         .await;
         assert!(
-            repeat.lock().unwrap().is_empty(),
+            repeat.lock().is_empty(),
             "a delivered incomplete notice still suppresses the next one"
         );
     }
@@ -7786,14 +7786,14 @@ mod tests {
                 .build(),
         ))
         .await;
-        let missed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let missed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&missed), async {
             let permit = app.image_spam.try_acquire_job_slot();
             run_job(&app, &ctx, first, policy.clone(), 102, permit).await;
         })
         .await;
         assert!(
-            missed.lock().unwrap().is_empty(),
+            missed.lock().is_empty(),
             "an unconfigured automod channel must not count as sent"
         );
         assert!(
@@ -7818,13 +7818,13 @@ mod tests {
         for post in &mut second.posts {
             post.hashes = None;
         }
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&sent), async {
             let permit = app.image_spam.try_acquire_job_slot();
             run_job(&app, &ctx, second, policy, 302, permit).await;
         })
         .await;
-        let notices = sent.lock().unwrap().clone();
+        let notices = sent.lock().clone();
         assert_eq!(notices.len(), 1);
         assert_incomplete_automod(&notices[0], "Stopped at the author request budget");
     }
@@ -7842,7 +7842,7 @@ mod tests {
             .expect("follow-up job");
         clear_stored_hashes(&app.image_spam);
         rewrite_job_downloads_shared_pair(&mut followup, &fixture);
-        let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let ctx = delete_context(Arc::new(
             serenity::http::HttpBuilder::new("token")
                 .ratelimiter_disabled(true)
@@ -7857,7 +7857,7 @@ mod tests {
         for post in &app.image_spam.state.lock().guilds[&1].authors[&2].posts {
             assert!(post.hashes.is_some(), "downloads must store hashes");
         }
-        let notices = capture.lock().unwrap().clone();
+        let notices = capture.lock().clone();
         assert_eq!(
             notices.len(),
             1,
@@ -7960,7 +7960,7 @@ mod tests {
                 .build(),
         ))
         .await;
-        let capture = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let pause = crate::logging::AutomodEmitPause::new();
         let pause_for_spawn = Arc::clone(&pause);
         let capture_for_spawn = Arc::clone(&capture);
@@ -8011,7 +8011,7 @@ mod tests {
             assert!(!bucket.notice.is_incomplete());
             assert!(now < bucket.reported_until);
         }
-        let notices = capture.lock().unwrap().clone();
+        let notices = capture.lock().clone();
         assert_eq!(notices.len(), 1, "only the verified notice may be sent");
         let notice = automod_notice(&notices[0]);
         assert!(

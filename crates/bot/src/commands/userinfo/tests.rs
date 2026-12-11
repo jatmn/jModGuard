@@ -324,7 +324,7 @@ async fn userinfo_prefix_and_slash_replies_do_not_activate_mentions() {
         None,
     )
     .await;
-    let requests = captured.lock().unwrap().clone();
+    let requests = captured.lock().clone();
     assert_eq!(
         requests.len(),
         4,
@@ -386,7 +386,7 @@ fn message_fields(raw: &str) -> serde_json::Value {
 
 async fn capturing_proxy() -> (
     serenity::http::Http,
-    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<parking_lot::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
     capturing_proxy_for_commands(false).await
@@ -396,7 +396,7 @@ async fn capturing_proxy_for_commands(
     success: bool,
 ) -> (
     serenity::http::Http,
-    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<parking_lot::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
     capturing_proxy_with(success, false, None, Vec::new(), None).await
@@ -422,13 +422,13 @@ async fn capturing_proxy_with(
     status_dm: Option<Arc<StatusDmFixture>>,
 ) -> (
     serenity::http::Http,
-    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<parking_lot::Mutex<Vec<String>>>,
     tokio::task::JoinHandle<()>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let slot = Arc::clone(&captured);
     let server = tokio::spawn(async move {
         let mut banned = false;
@@ -579,7 +579,7 @@ async fn capturing_proxy_with(
             {
                 let _ = deleted.send(route.to_owned());
             }
-            slot.lock().unwrap().push(request);
+            slot.lock().push(request);
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -908,7 +908,7 @@ async fn rest_lookup_failure_still_renders_warns_and_cases() {
     assert!(body.contains("**⚠️ Warnings:** 1"));
     assert!(body.contains("`warning`"));
     assert!(!body.contains("Discord API error"));
-    let requested = requested.lock().unwrap().clone();
+    let requested = requested.lock().clone();
     assert!(
         requested.contains("/users/91"),
         "user lookup must hit the local proxy, got {requested:?}"
@@ -1135,7 +1135,7 @@ async fn omitted_user_argument_defaults_to_actor() {
         .unwrap();
     assert_eq!(other, UserId::new(91));
     assert!(
-        requested.lock().unwrap().is_empty(),
+        requested.lock().is_empty(),
         "resolving a cached or numeric user must not call Discord"
     );
     server.abort();
@@ -1252,7 +1252,7 @@ async fn integration_warn_and_case_rows() {
     assert!(body.contains("`ban`"));
     assert!(body.contains("`91`"));
     assert!(
-        requested.lock().unwrap().is_empty(),
+        requested.lock().is_empty(),
         "a cached member must not call Discord"
     );
     server.abort();
@@ -1369,13 +1369,13 @@ fn guild_create_voice_without_guild_id_is_not_rejected() {
 
 async fn rejecting_user_proxy() -> (
     serenity::http::Http,
-    Arc<std::sync::Mutex<String>>,
+    Arc<parking_lot::Mutex<String>>,
     tokio::task::JoinHandle<()>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let captured = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured = Arc::new(parking_lot::Mutex::new(String::new()));
     let slot = Arc::clone(&captured);
     let server = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -1391,7 +1391,7 @@ async fn rejecting_user_proxy() -> (
                     break;
                 }
             }
-            *slot.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+            *slot.lock() = String::from_utf8_lossy(&request).into_owned();
             let body = r#"{"code":10013,"message":"fixture"}"#;
             let response = format!(
                 "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2137,7 +2137,7 @@ async fn userinfo_prefix_and_slash_hide_private_threads_without_access() {
         .unwrap();
 
     let run = |label: &str| {
-        captured.lock().unwrap().clear();
+        captured.lock().clear();
         let prefix_label = format!("{label} prefix");
         let slash_label = format!("{label} slash");
         let app = Arc::clone(&app);
@@ -2248,8 +2248,8 @@ fn voice_line_from_content(content: &str) -> String {
         .to_string()
 }
 
-fn report_content(label: &str, captured: &Arc<std::sync::Mutex<Vec<String>>>) -> String {
-    let requests = std::mem::take(&mut *captured.lock().unwrap());
+fn report_content(label: &str, captured: &Arc<parking_lot::Mutex<Vec<String>>>) -> String {
+    let requests = std::mem::take(&mut *captured.lock());
     let report = requests
         .iter()
         .find(|raw| raw.contains("**🔊 Voice:**"))
@@ -2363,7 +2363,6 @@ async fn assert_command_reports(
         .await;
         let count = requests
             .lock()
-            .unwrap()
             .iter()
             .filter(|request| {
                 request.lines().next().unwrap().starts_with("POST ")
@@ -2378,7 +2377,6 @@ async fn assert_command_reports(
     }
     let payloads: Vec<serde_json::Value> = requests
         .lock()
-        .unwrap()
         .iter()
         .filter(|request| {
             request.lines().next().unwrap().starts_with("POST ")
@@ -2587,7 +2585,7 @@ async fn command_plan_requires_moderator_permission_and_a_target_where_applicabl
         } else {
             assert!(outcome.is_ok(), "{:?}", outcome.err());
         }
-        let captured = std::mem::take(&mut *requests.lock().unwrap());
+        let captured = std::mem::take(&mut *requests.lock());
         let writes: Vec<_> = captured
             .iter()
             .filter_map(|request| {
@@ -2764,7 +2762,7 @@ async fn command_purge_caps_the_fetch_and_deletes_the_returned_messages() {
         .await
         .unwrap();
         assert_eq!(outcome.vars["count"], ids.len().to_string());
-        let requests = requests.lock().unwrap();
+        let requests = requests.lock();
         assert_eq!(requests.len(), 2, "{requests:?}");
         let get = requests[0].lines().next().unwrap();
         let (path, query) = get
@@ -2943,7 +2941,7 @@ struct StatsDispatch {
     path: std::path::PathBuf,
     cache: Arc<Cache>,
     http: Arc<serenity::http::Http>,
-    captured: Arc<std::sync::Mutex<Vec<String>>>,
+    captured: Arc<parking_lot::Mutex<Vec<String>>>,
     deleted: tokio::sync::mpsc::UnboundedReceiver<String>,
     status_dm: Arc<StatusDmFixture>,
     server: tokio::task::JoinHandle<()>,
@@ -3215,7 +3213,7 @@ impl StatsDispatch {
     /// Reply bodies sent to Discord (non-empty content or embeds), in order,
     /// with the HTTP route; the slash defer callback is left out.
     fn replies(&self) -> Vec<(String, serde_json::Value)> {
-        std::mem::take(&mut *self.captured.lock().unwrap())
+        std::mem::take(&mut *self.captured.lock())
             .iter()
             .filter(|raw| raw.starts_with("POST ") || raw.starts_with("PATCH "))
             .map(|raw| {
@@ -3238,7 +3236,7 @@ impl StatsDispatch {
     }
 
     fn assert_slash_visibility(&self, ephemeral: bool) {
-        let requests = self.captured.lock().unwrap();
+        let requests = self.captured.lock();
         let callbacks: Vec<_> = requests
             .iter()
             .filter(|request| {
@@ -3348,7 +3346,6 @@ async fn userinfo_dispatch_uses_exact_invocation_identity_on_cold_cache() {
         let reads = fx
             .captured
             .lock()
-            .unwrap()
             .iter()
             .filter_map(|request| request.lines().next())
             .filter(|route| route.starts_with("GET ") && route.contains("/users/"))
@@ -3594,7 +3591,7 @@ async fn malformed_moderation_commands_send_usage_in_the_invocation_channel() {
         Arc::get_mut(&mut fx.cfg).unwrap().settings.prefix = input[..1].to_owned();
         fx.install(Permissions::MANAGE_GUILD);
         fx.prefix(input).await;
-        assert_eq!(fx.captured.lock().unwrap().len(), 1, "{input}");
+        assert_eq!(fx.captured.lock().len(), 1, "{input}");
         let replies = fx.replies();
         fx.finish();
 
@@ -3672,7 +3669,7 @@ async fn usage_review_rejects_zero_purge_without_fetching_messages() {
             fx.prefix("!purge 0").await;
         }
 
-        let valid_requests_only = fx.captured.lock().unwrap().iter().all(|raw| {
+        let valid_requests_only = fx.captured.lock().iter().all(|raw| {
             let route = raw.lines().next().unwrap_or_default();
             !route.starts_with("GET ") && !route.starts_with("DELETE ")
         });
@@ -3890,11 +3887,7 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
     )
     .await;
     assert!(
-        !fx.captured
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|raw| raw.starts_with("PUT ")),
+        !fx.captured.lock().iter().any(|raw| raw.starts_with("PUT ")),
         "an explicit target reached role assignment"
     );
     let denied = fx.sent("explicit target on self-service command");
@@ -3909,7 +3902,6 @@ async fn usage_followup_self_service_plans_only_advertise_usable_targets() {
     let writes: Vec<_> = fx
         .captured
         .lock()
-        .unwrap()
         .iter()
         .filter_map(|raw| {
             raw.lines()

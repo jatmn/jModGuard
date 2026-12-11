@@ -1,8 +1,9 @@
 use super::*;
+use parking_lot::Mutex;
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member};
 use serenity::model::id::{ApplicationId, GuildId, UserId};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Reads the active ban deadline the moment the moderation log is delivered,
@@ -113,12 +114,12 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
                             })
                             .await
                             .unwrap();
-                        seen_at_log.lock().unwrap().push(expires_at);
+                        seen_at_log.lock().push(expires_at);
                         (403, r#"{"code":50013,"message":"Missing Permissions"}"#)
                     } else {
                         (404, r#"{"code":0,"message":"Not Found"}"#)
                     };
-                    requests.lock().unwrap().push(line);
+                    requests.lock().push(line);
                     let response = format!(
                         "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -203,7 +204,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
         .await;
         server.abort();
         let _ = server.await;
-        let requests = requests.lock().unwrap().clone();
+        let requests = requests.lock().clone();
         if scenario == "unavailable" {
             assert!(
                 requests.iter().any(|line| line.starts_with("PUT ")),
@@ -237,7 +238,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             // A lift the mirror saw first leaves the Discord ban to be recorded
             // and logged, still without a deadline.
             let logged: &[Option<i64>] = if scenario == "lifted" { &[None] } else { &[] };
-            assert_eq!(*seen_at_log.lock().unwrap(), logged, "{requests:?}");
+            assert_eq!(*seen_at_log.lock(), logged, "{requests:?}");
         } else {
             outcome.unwrap_or_else(|error| panic!("ban failed: {error:#}; requests {requests:?}"));
         }
@@ -246,7 +247,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             assert_eq!(Some(active.0), observed);
             let deadline = active.1.expect("deadline saved on the observed ban");
             assert_eq!(deadline, NOW_SECS + 3600);
-            assert!(seen_at_log.lock().unwrap().is_empty(), "{requests:?}");
+            assert!(seen_at_log.lock().is_empty(), "{requests:?}");
         }
         if scenario == "lagging" {
             // The recorded ban was still the active row when the command
@@ -254,11 +255,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             assert_ne!(Some(active.0), observed);
             let deadline = active.1.expect("deadline saved on the re-recorded ban");
             assert_eq!(deadline, NOW_SECS + 3600);
-            assert_eq!(
-                *seen_at_log.lock().unwrap(),
-                [Some(deadline)],
-                "{requests:?}"
-            );
+            assert_eq!(*seen_at_log.lock(), [Some(deadline)], "{requests:?}");
         }
         if matches!(scenario, "recorded" | "replaced" | "lifted" | "lagging") {
             assert!(
@@ -284,7 +281,7 @@ async fn timed_ban_saves_its_deadline_before_moderation_log_delivery() {
             usize::from(!discord_has_ban),
             "{requests:?}"
         );
-        let seen = seen_at_log.lock().unwrap().clone();
+        let seen = seen_at_log.lock().clone();
         assert_eq!(seen.len(), 1, "one moderation log delivery: {requests:?}");
         let deadline = seen[0].expect("deadline saved before log delivery");
         assert_eq!(deadline, NOW_SECS + 3600);

@@ -10,11 +10,12 @@ use jmodguard::backup::{
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
 };
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_STAGED_SESSIONS: usize = 4;
@@ -82,7 +83,7 @@ impl BotBackupState {
     }
 
     fn register_artifact(&self, artifact_id: String, path: PathBuf, size: u64) {
-        let mut artifacts = self.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut artifacts = self.artifacts.lock();
         while artifacts.len() >= MAX_ARTIFACTS {
             if let Some(key) = artifacts.keys().next().cloned()
                 && let Some(old) = artifacts.remove(&key)
@@ -225,7 +226,7 @@ pub async fn handle_backup_control(
                 "staged backup exceeds deployment size cap"
             );
             let now = Instant::now();
-            let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staged = state.staged.lock();
             prune_expired_staged(&mut staged, now);
             ensure!(
                 staged.len() < MAX_STAGED_SESSIONS || staged.contains_key(&session_id),
@@ -262,7 +263,7 @@ pub async fn handle_backup_control(
         } => {
             ensure!(valid_id(&session_id), "invalid backup staging session id");
             let bytes = base64_decode(&data_b64).context("invalid base64 chunk")?;
-            let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staged = state.staged.lock();
             let entry = staged
                 .get_mut(&session_id)
                 .context("unknown backup staging session")?;
@@ -282,7 +283,7 @@ pub async fn handle_backup_control(
         }
         ControlOp::BackupStageAbort { session_id } => {
             ensure!(valid_id(&session_id), "invalid backup staging session id");
-            let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staged = state.staged.lock();
             if let Some(entry) = staged.remove(&session_id) {
                 let _ = std::fs::remove_file(entry.path);
             }
@@ -304,7 +305,7 @@ pub async fn handle_backup_control(
                 None => None,
             };
             let staged_path = {
-                let mut staged = state.staged.lock().unwrap_or_else(|e| e.into_inner());
+                let mut staged = state.staged.lock();
                 let entry = staged
                     .remove(&session_id)
                     .context("unknown backup staging session")?;
@@ -318,10 +319,7 @@ pub async fn handle_backup_control(
             // BackupStagePoll if the apply response frame itself is lost in transit.
             let job_id = format!("bot-restore-{session_id}");
             {
-                let mut active = state
-                    .active_restore
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut active = state.active_restore.lock();
                 ensure!(
                     active.is_none(),
                     "another database restore is already running"
@@ -329,7 +327,7 @@ pub async fn handle_backup_control(
                 *active = Some(job_id.clone());
             }
             {
-                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut jobs = state.jobs.lock();
                 jobs.insert(
                     job_id.clone(),
                     BotRestoreJob {
@@ -367,7 +365,7 @@ pub async fn handle_backup_control(
         }
         ControlOp::BackupStagePoll { job_id } => {
             ensure!(valid_id(&job_id), "invalid backup job id");
-            let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let jobs = state.jobs.lock();
             if let Some(job) = jobs.get(&job_id) {
                 return Ok(ControlReply::Unchanged {
                     body: serde_json::json!({
@@ -387,13 +385,9 @@ pub async fn handle_backup_control(
             // Authoritatively report when a deterministic `bot-restore-<session_id>`
             // apply request never reached the writer so the API can safely abort staging
             // and lift maintenance instead of staying gated forever.
-            let staged_waiting = job_id.strip_prefix("bot-restore-").is_some_and(|sid| {
-                state
-                    .staged
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(sid)
-            });
+            let staged_waiting = job_id
+                .strip_prefix("bot-restore-")
+                .is_some_and(|sid| state.staged.lock().contains_key(sid));
             Ok(ControlReply::Unchanged {
                 body: serde_json::json!({
                     "id": job_id,
@@ -411,7 +405,7 @@ pub async fn handle_backup_control(
         } => {
             ensure!(valid_id(&artifact_id), "invalid artifact id");
             let (path, size) = {
-                let artifacts = state.artifacts.lock().unwrap_or_else(|e| e.into_inner());
+                let artifacts = state.artifacts.lock();
                 let entry = artifacts
                     .get(&artifact_id)
                     .context("unknown pre-restore backup artifact")?;
@@ -448,11 +442,7 @@ impl Drop for BotMaintenanceGuard {
             jmodguard::set_process_ready(true);
             self.app.activation.set_backup_paused(false);
         }
-        *self
-            .state
-            .active_restore
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.state.active_restore.lock() = None;
     }
 }
 
@@ -500,7 +490,7 @@ async fn run_bot_restore_job(
                 RestorePhase::RollingBack => "rolling_back",
                 RestorePhase::Complete => "complete",
             };
-            let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = state.jobs.lock();
             if let Some(job) = jobs.get_mut(&job_id) {
                 job.phase = phase_str.to_owned();
                 job.message = msg.to_owned();
@@ -525,7 +515,7 @@ async fn run_bot_restore_job(
             if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
                 guard.keep_maintenance = true;
                 let msg = format!("{lease_err:#}");
-                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut jobs = state.jobs.lock();
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
@@ -570,7 +560,7 @@ async fn run_bot_restore_job(
                 },
             )
             .await;
-            let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = state.jobs.lock();
             if let Some(job) = jobs.get_mut(&job_id) {
                 job.state = "succeeded".to_owned();
                 job.phase = "complete".to_owned();
@@ -598,7 +588,7 @@ async fn run_bot_restore_job(
                 // Keep bot in maintenance / unready / restore_fence armed!
                 guard.keep_maintenance = true;
                 let _ = app.db.set_restore_fence(true).await;
-                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut jobs = state.jobs.lock();
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
@@ -615,7 +605,7 @@ async fn run_bot_restore_job(
                 app.invalidate_configs();
                 if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
                     guard.keep_maintenance = true;
-                    let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut jobs = state.jobs.lock();
                     if let Some(job) = jobs.get_mut(&job_id) {
                         job.state = "recovery_required".to_owned();
                         job.phase = "recovery_required".to_owned();
@@ -643,7 +633,7 @@ async fn run_bot_restore_job(
                     },
                 )
                 .await;
-                let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut jobs = state.jobs.lock();
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "failed".to_owned();
                     job.phase = "failed".to_owned();

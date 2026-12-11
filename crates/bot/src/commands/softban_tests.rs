@@ -1,8 +1,9 @@
 use super::*;
+use parking_lot::Mutex;
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member};
 use serenity::model::id::{ApplicationId, GuildId, UserId};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
@@ -45,7 +46,7 @@ async fn softban_deletes_recent_messages_then_unbans_and_reports_failures() {
                 } else {
                     unban_status
                 };
-                captured.lock().unwrap().push(request);
+                captured.lock().push(request);
                 let body = match status {
                     204 => "",
                     403 => r#"{"code":50013,"message":"Missing Permissions"}"#,
@@ -116,7 +117,7 @@ async fn softban_deletes_recent_messages_then_unbans_and_reports_failures() {
         let outcome = run(&env).await;
         server.abort();
         let _ = server.await;
-        let requests = requests.lock().unwrap().clone();
+        let requests = requests.lock().clone();
         assert_eq!(requests.len(), if ban_status == 204 { 2 } else { 1 });
         assert!(
             requests[0].starts_with("PUT /api/v10/guilds/10/bans/91?")

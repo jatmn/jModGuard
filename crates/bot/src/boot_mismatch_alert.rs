@@ -87,17 +87,15 @@ mod tests {
         Body, Request, Response, Server,
         service::{make_service_fn, service_fn},
     };
-    use std::{
-        convert::Infallible,
-        sync::{Arc, Mutex},
-    };
+    use parking_lot::Mutex;
+    use std::{convert::Infallible, sync::Arc};
 
     #[derive(Clone, Default)]
     struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogCapture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            self.0.lock().extend_from_slice(bytes);
             Ok(bytes.len())
         }
 
@@ -124,7 +122,7 @@ mod tests {
                             let body: serde_json::Value = serde_json::from_slice(
                                 &hyper::body::to_bytes(request.into_body()).await.unwrap(),
                             ).unwrap();
-                            captured.lock().unwrap().push((path, body));
+                            captured.lock().push((path, body));
                             let body = serde_json::json!({"id":"1","channel_id":"777","author":{"id":"7","username":"bot","discriminator":0},"content":"sent","timestamp":"2020-01-01T00:00:00+00:00","tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false,"type":0});
                             Ok::<_, Infallible>(Response::builder().status(200)
                                 .header("content-type", "application/json")
@@ -181,7 +179,7 @@ mod tests {
             .await
             .unwrap();
         send_pending(&app, &http).await;
-        assert!(calls.lock().unwrap().is_empty(), "no mismatch, no alert");
+        assert!(calls.lock().is_empty(), "no mismatch, no alert");
 
         let bot = record("bot", &"b".repeat(40), "registry unreachable");
         let api = record("api", "", "bad image signature");
@@ -193,7 +191,7 @@ mod tests {
             .unwrap();
         send_pending(&app, &http).await;
         {
-            let calls = calls.lock().unwrap();
+            let calls = calls.lock();
             assert_eq!(calls.len(), 2);
             for (path, body) in calls.iter() {
                 assert!(path.ends_with("/channels/777/messages"), "{path}");
@@ -221,7 +219,7 @@ mod tests {
         drop(app);
         let app = open(&path).await;
         send_pending(&app, &http).await;
-        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(calls.lock().len(), 2);
 
         // A different failure reason is a new mismatch state.
         let schema = record(
@@ -232,7 +230,7 @@ mod tests {
         db::record_boot_mismatch(&app.db, schema).await.unwrap();
         send_pending(&app, &http).await;
         {
-            let calls = calls.lock().unwrap();
+            let calls = calls.lock();
             assert_eq!(calls.len(), 3);
             assert!(calls[2].1["content"].as_str().unwrap().contains(
                 "Repair failed: registry unreachable; built-in application schema does not match the database"
@@ -242,10 +240,10 @@ mod tests {
         // Versions match again: the state clears, and a later recurrence alerts.
         db::clear_boot_mismatch(&app.db, "bot").await.unwrap();
         send_pending(&app, &http).await;
-        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert_eq!(calls.lock().len(), 3);
         db::record_boot_mismatch(&app.db, bot).await.unwrap();
         send_pending(&app, &http).await;
-        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert_eq!(calls.lock().len(), 4);
 
         server.abort();
         drop(app);
@@ -273,14 +271,14 @@ mod tests {
             .unwrap();
         send_pending(&app, &http).await;
         send_pending(&app, &http).await;
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = String::from_utf8(logs.0.lock().clone()).unwrap();
         assert_eq!(
             output.matches("no alert channel is set").count(),
             1,
             "{output}"
         );
         assert!(output.contains("registry download failed"), "{output}");
-        assert!(calls.lock().unwrap().is_empty());
+        assert!(calls.lock().is_empty());
         // The Administration page still reads the mismatch.
         assert!(
             db::read_boot_mismatch_map(&app.db)
@@ -294,7 +292,7 @@ mod tests {
             .unwrap();
         send_pending(&app, &http).await;
         send_pending(&app, &http).await;
-        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().len(), 1);
 
         server.abort();
         drop(app);

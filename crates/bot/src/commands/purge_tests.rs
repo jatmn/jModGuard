@@ -1,8 +1,9 @@
 use super::*;
+use parking_lot::Mutex;
 use serenity::model::event::GuildCreateEvent;
 use serenity::model::guild::{Guild, Member};
 use serenity::model::id::{ApplicationId, GuildId, UserId};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn message_json(id: u64, pinned: bool) -> serde_json::Value {
@@ -82,7 +83,7 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
                 } else {
                     (204, String::new())
                 };
-                captured.lock().unwrap().push(request);
+                captured.lock().push(request);
                 let response = format!(
                     "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -135,7 +136,7 @@ async fn purge_never_deletes_pinned_messages_from_the_fetched_page() {
         let outcome = run(&env).await.unwrap();
         server.abort();
         let _ = server.await;
-        let requests = requests.lock().unwrap().clone();
+        let requests = requests.lock().clone();
         // Purge lists one page; it never fetches older messages to replace pinned ones.
         assert_eq!(
             requests.iter().filter(|r| r.starts_with("GET ")).count(),
