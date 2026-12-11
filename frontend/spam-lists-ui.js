@@ -39,7 +39,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   readonly value: unknown,
- *   readonly group?: string,
+ *   readonly group?: string | null,
  *   readonly error?: string,
  * }} DraftEntry
  */
@@ -162,7 +162,7 @@ const h = React.createElement;
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
  *   currentDrafts: () => Record<string, DraftEntry>,
  *   editRule: (record: RuleConfigRowWire) => void,
- *   getConfig: () => GuildConfigResponseWire,
+ *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "rules" | "badwords" | "known_spam" | "known_bad_images">,
  *   getGuildId: () => string,
  *   getTab: () => string,
  *   handleEvent: (work: () => unknown, event?: unknown) => Promise<void>,

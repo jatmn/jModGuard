@@ -174,7 +174,7 @@ const h = React.createElement;
  *   names: ServerNamesDirectory,
  *   rememberUser?: (id: string, name: string) => void,
  *   onChange: () => void,
- *   pending: Set<unknown>,
+ *   pending: Set<import("./id-picker-ui.js").PendingIdFlushFn>,
  *   single?: boolean,
  * }} CommandsIdPickerProps
  */
@@ -194,8 +194,8 @@ const h = React.createElement;
  *   closeOverlay: () => void,
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
  *   editCommand: (record: CommandConfigRowWire | null) => void,
- *   flushPendingIds: (pending: Set<unknown>) => boolean,
- *   getConfig: () => GuildConfigResponseWire,
+ *   flushPendingIds: (pending: Set<import("./id-picker-ui.js").PendingIdFlushFn>) => boolean,
+ *   getConfig: () => Pick<GuildConfigResponseWire, "enrollment_id" | "settings" | "commands" | "event_types"> & { readonly log_channels?: readonly { readonly event: string }[] },
  *   getGuildId: () => string,
  *   getWorkbenchView: (guildId: string, enrollmentId: string | null) => CommandsWorkbenchViewState,
  *   handleEvent: (work: () => unknown, event?: unknown) => Promise<void>,
@@ -764,7 +764,7 @@ export function createCommandsTab(deps) {
    *   step: PlanStep,
    *   index: number,
    *   names: ServerNamesDirectory,
-   *   pending: Set<unknown>,
+   *   pending: Set<import("./id-picker-ui.js").PendingIdFlushFn>,
    *   onChange: () => void,
    *   remove: () => void,
    * }} props
@@ -957,7 +957,7 @@ export function createCommandsTab(deps) {
     const [, bump] = useState(0);
     const refresh = () => bump((n) => n + 1);
     const [names, rememberUser] = useServerNames([]);
-    const pending = useRef(new Set()).current;
+    const pending = useRef(/** @type {Set<import("./id-picker-ui.js").PendingIdFlushFn>} */ (new Set())).current;
     const scopeSelRef = useRef(/** @type {HTMLSelectElement | null} */ (null));
     // Built-ins take per-server overrides only (#623): their name and behavior kind stay
     // shipped, and their permission never drops below the shipped level.

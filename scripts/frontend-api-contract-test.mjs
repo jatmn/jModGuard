@@ -2164,7 +2164,7 @@ const STRICT_FAMILY_TS_OPTIONS = /** @type {const} */ ([
   "noImplicitThis",
   "useUnknownInCatchVariables",
 ]);
-const ALLOWED_UNCHECKED_FRONTEND_JS = /** @type {const} */ (["frontend/app.js"]);
+const ALLOWED_UNCHECKED_FRONTEND_JS = /** @type {const} */ ([]);
 const TS_SUPPRESSION_RE = /@ts-(?:ignore|nocheck|expect-error)\b/i;
 const TS_HARD_SUPPRESSION_RE = /@ts-(?:ignore|nocheck)\b/i;
 

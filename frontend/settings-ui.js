@@ -43,7 +43,7 @@ const h = React.createElement;
 /**
  * @typedef {{
  *   readonly value: unknown,
- *   readonly group?: string,
+ *   readonly group?: string | null,
  * }} DraftEntry
  */
 
@@ -136,7 +136,7 @@ const h = React.createElement;
  *   canManageServer: () => boolean,
  *   confirmAction: (message: string, options?: ConfirmActionOptions) => Promise<boolean>,
  *   currentDrafts: () => Record<string, DraftEntry>,
- *   getConfig: () => GuildConfigResponseWire,
+ *   getConfig: () => Omit<GuildConfigResponseWire, "log_channels">,
  *   getGuildId: () => string,
  *   getGuilds: () => readonly MeGuildWire[],
  *   handleEvent: (work: () => unknown, event?: unknown) => Promise<void>,

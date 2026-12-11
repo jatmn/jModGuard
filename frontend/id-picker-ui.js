@@ -29,7 +29,7 @@ const h = React.createElement;
  *   roles: readonly ServerRoleNameWire[],
  *   channels: readonly ServerChannelNameWire[],
  *   onboardingTrap?: OnboardingTrapSetupWire,
- *   mediaPresetChannelKinds: readonly MediaPresetChannelKind[],
+ *   mediaPresetChannelKinds?: readonly MediaPresetChannelKind[],
  *   users: Map<string, string>,
  * }} ServerNamesState
  */

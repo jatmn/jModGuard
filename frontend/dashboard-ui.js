@@ -61,7 +61,8 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {GuildConfigResponseWire & {
+ * @typedef {Omit<GuildConfigResponseWire, "log_channels"> & {
+ *   readonly log_channels?: readonly { readonly event?: string, readonly effective?: string | null }[],
  *   readonly guild_store_id?: string | number | null,
  *   readonly store_id?: string | number | null,
  * }} GuildConfigCompat
@@ -137,7 +138,7 @@ const h = React.createElement;
  *   isBotOwner: () => boolean,
  *   isPreview: () => boolean,
  *   memberDirectoryBadge: (directory: { coverage?: string | null } | null | undefined, guildId: string, importingLabel?: string) => MemberDirectoryBadge | null,
- *   navigate: (tab: string, destination?: string) => void,
+ *   navigate: (tab: string, destination?: URLSearchParams | null) => unknown,
  *   quickSetRuleMode: (record: RuleConfigRowWire, targetMode: "off" | "dry" | "on") => Promise<void>,
  *   selectedGuild: () => { name?: string | null } | null | undefined,
  *   tabAllowed: (tab: string) => boolean,

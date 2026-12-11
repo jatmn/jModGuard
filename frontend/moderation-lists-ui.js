@@ -98,17 +98,12 @@ const h = React.createElement;
  */
 
 /**
- * @typedef {{
- *   status: string,
- *   roles: unknown[],
- *   channels: unknown[],
- *   users: Map<string, string>,
- * }} PickerNamesState
+ * @typedef {import("./id-picker-ui.js").ServerNamesState} PickerNamesState
  */
 
 /**
  * @typedef {{
- *   kind: string,
+ *   kind: "role" | "channel" | "user",
  *   label: string,
  *   ids: string[],
  *   names: PickerNamesState,
@@ -160,11 +155,11 @@ const h = React.createElement;
  *   getGuildId: () => string,
  *   isBotOwner: () => boolean,
  *   markDirty: () => void,
- *   navigate: (tab: string, destination?: string | URLSearchParams) => void,
+ *   navigate: (tab: string, destination?: URLSearchParams | null) => unknown,
  *   openEditor: (editor: React.ReactElement) => void,
  *   runAfterLeave: (action: () => void) => boolean | Promise<boolean>,
- *   submitBotAction: (path: string, method: string, body: unknown) => Promise<BotActionRecord>,
- *   toast: (message: string, kind?: string) => void,
+ *   submitBotAction: (path: string, method: string, body: Record<string, unknown>) => Promise<BotActionRecord>,
+ *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   useApiRead: <T = unknown>(path: string | null) => ModerationReadResult<T>,
  *   useCachedApiRead: <T = unknown>(path: string | null, shape: string, options?: { listSize?: ListPageSizeValue, holdBackgroundResult?: boolean }) => ModerationReadResult<T>,
  * }} ModerationListsDeps

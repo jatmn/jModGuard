@@ -117,9 +117,9 @@ const h = React.createElement;
  *   getGuildId: () => string,
  *   getTab: () => string,
  *   isPreview: () => boolean,
- *   navigate: (tab: string, destination?: string | URLSearchParams) => void,
+ *   navigate: (tab: string, destination?: URLSearchParams | null) => unknown,
  *   registerAuthLossCleanup: (fn: () => void) => () => void,
- *   submitBotAction: (path: string, method: string, body: unknown) => Promise<BotActionRecord>,
+ *   submitBotAction: (path: string, method: string, body: Record<string, unknown>) => Promise<BotActionRecord>,
  *   takePendingMember: (guildId: string) => { guildId: string, userId: string } | null,
  * }} MembersDeps
  */

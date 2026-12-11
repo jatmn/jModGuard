@@ -116,7 +116,7 @@ const h = React.createElement;
  *   isBotOwner: () => boolean,
  *   isPreview: () => boolean,
  *   selectedGuild: () => { name?: string | null } | null | undefined,
- *   toast: (message: string, kind?: string) => void,
+ *   toast: (message: string, kind?: "info" | "success" | "error") => void,
  *   useApiRead: <T = unknown>(path: string | null) => ApiReadHookResult<T>,
  * }} DeletionsDeps
  */

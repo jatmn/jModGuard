@@ -19,8 +19,8 @@ import {
  * @typedef {{
  *   readonly id: string,
  *   readonly label: string,
- *   readonly icon: string,
- *   readonly intent: string,
+ *   readonly icon: import("./icons.js").IconName,
+ *   readonly intent: import("./icons.js").IconIntent,
  *   readonly tabs: readonly string[],
  * }} WorkspaceHub
  * @typedef {"off" | "dry" | "on"} QuickRuleMode

@@ -1,5 +1,5 @@
 import type {
-  ComponentPropsWithoutRef,
+  ComponentPropsWithRef,
   ComponentType,
   ElementType,
   ReactNode,
@@ -34,7 +34,7 @@ export { Notifications, notifications } from "@mantine/notifications";
 // own component prop checking.
 type PolymorphicCreateElementProps<DefaultEl extends ElementType, BaseProps> =
   BaseProps &
-  Omit<ComponentPropsWithoutRef<DefaultEl>, keyof BaseProps> & {
+  Omit<ComponentPropsWithRef<DefaultEl>, keyof BaseProps> & {
     component?: ElementType;
     href?: string;
     rel?: string;

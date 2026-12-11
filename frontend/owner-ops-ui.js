@@ -193,7 +193,7 @@ const h = React.createElement;
  *   apiRead: <T = unknown>(path: string, signal?: AbortSignal) => Promise<T>,
  *   useApiRead: <T = unknown>(path: string | null, options?: { retainData?: boolean }) => ApiReadHookResult<T>,
  *   isBotOwner: () => boolean,
- *   navigate: (tab: string, query?: string) => void,
+ *   navigate: (tab: string, destination?: URLSearchParams | null) => unknown,
  *   memberDirectoryBadge: (directory: { coverage?: string | null } | null | undefined, guildId: string, importingLabel?: string) => MemberDirectoryBadge | null,
  * }} OwnerOpsDeps
  */
