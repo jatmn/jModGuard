@@ -531,6 +531,27 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
                 "smt_read_templates_and_deadlines_cache_and_budget_conservation",
             )],
         ),
+        (
+            "tests/models/worker-lease-failover.smt2",
+            &[
+                (
+                    "src/db/guild_data/tests/worker_lease_failover.rs",
+                    "smt_worker_lease_failover_claim_renew_release_and_epoch_conformance",
+                ),
+                (
+                    "crates/bot/src/activation.rs",
+                    "smt_worker_lease_failover_local_window_ends_a_margin_before_the_stored_expiry",
+                ),
+                (
+                    "crates/bot/src/activation.rs",
+                    "slow_core_claim_renews_before_remaining_authority_expires",
+                ),
+                (
+                    "src/tenant/tests.rs",
+                    "smt_worker_lease_failover_deferred_epoch_retry_cannot_lower_the_epoch",
+                ),
+            ],
+        ),
     ];
 
     let mut anchored_models: Vec<String> = anchors.iter().map(|(m, _)| (*m).to_owned()).collect();
