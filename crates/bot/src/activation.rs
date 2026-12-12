@@ -1108,7 +1108,12 @@ mod tests {
             .and_then(|(_, expires)| expires.parse().ok())
             .expect("lease expiry");
         assert!(expiry >= read_floor + ttl_ms);
-        assert!(remaining <= window);
+        // The claim delay ran after the request, so it used up authority. On
+        // the paused Tokio clock alone: a window timed from completion fails.
+        assert!(
+            remaining + Duration::from_secs(1) <= window,
+            "{remaining:?} left; the one-second claim delay must count against {window:?}"
+        );
         // The deadline is the claim request plus the window. The request came
         // after `started`, so at most the elapsed time has been used up.
         assert!(
