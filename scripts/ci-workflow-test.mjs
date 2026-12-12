@@ -1761,11 +1761,13 @@ for (const match of mutantsWorkflow.matchAll(/^\s+(?:- )?uses: (\S+)/gm)) {
 assert.match(mutantsWorkflow, /^  schedule:\n    - cron: '[^']+'$/m, "mutants.yml must define a schedule");
 assert.match(mutantsWorkflow, /^  queue: max$/m, "mutants.yml must queue pending runs instead of replacing them");
 assert.match(mutantsWorkflow, /^          save-if: false$/m, "mutants.yml must not write to main's dependency cache");
-assert.match(mutantsWorkflow, /^          SCCACHE_GHA_RW_MODE: READ_ONLY$/m, "mutants.yml must not write to main's sccache");
+assert.doesNotMatch(yamlValues(mutantsWorkflow), /sccache|RUSTC_WRAPPER/, "mutants.yml must keep incremental compilation active without sccache");
+assert.match(mutantsWorkflow, /^          CARGO_INCREMENTAL: '1'$/m, "mutants.yml must enable incremental builds on the mutation step");
 assert.match(mutantsWorkflow, /^          CARGO_NET_OFFLINE: 'true'$/m, "mutants.yml must run mutation builds offline");
 assert.match(mutantsWorkflow, /^          overwrite: true$/m, "mutants.yml artifact upload must overwrite on shard reruns");
 assert.match(mutantsWorkflow, /sha256sum --check/, "mutants.yml must verify cargo-mutants tarball checksum");
-assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3\]$/m, "cargo-mutants shards must be 0-indexed (0..3)");
+assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\]$/m, "cargo-mutants shards must be 0-indexed (0..15)");
+assert.match(mutantsConfig, /^cap_lints = false$/m, ".cargo/mutants.toml must keep cap_lints = false to preserve restored dependency caches");
 const mutantsJob = mutantsWorkflow.match(/^  mutants:\n([\s\S]*)$/m)?.[1];
 assert.ok(mutantsJob, "missing mutants job");
 const mutantsJobEnv = mutantsJob.match(/^    env:\n((?:      [^\n]+\n)+)/m)?.[1] ?? "";
@@ -1779,6 +1781,9 @@ assert.match(fetchStep, /^        run: cargo fetch --locked$/m);
 const runMutantsStepBlock = mutantsJob.match(/^      - name: Run cargo-mutants shard\n([\s\S]*?)(?=^      - )/m)?.[1];
 assert.ok(runMutantsStepBlock, "missing Run cargo-mutants shard step");
 assert.doesNotMatch(runMutantsStepBlock, /GITHUB_TOKEN/, "mutation build/test step must not inherit GITHUB_TOKEN");
+const workflowShardTotal = runMutantsStepBlock.match(/^          SHARD_TOTAL: '(\d+)'$/m)?.[1];
+assert.equal(workflowShardTotal, "16", "workflow SHARD_TOTAL must match the 16-shard matrix");
+assert.match(mutantsWorkflow, new RegExp(`^          name: mutants-shard-\\$\\{\\{ matrix\\.shard_index \\}\\}-of-${workflowShardTotal}$`, "m"));
 assert.match(mutantsConfig, /^additional_cargo_args = \[.*"--locked".*\]$/m, ".cargo/mutants.toml must pass --locked");
 const examineBlock = mutantsConfig.match(/^examine_globs = \[([\s\S]*?)\]/m)?.[1];
 assert.ok(examineBlock, ".cargo/mutants.toml must define examine_globs");
@@ -1846,7 +1851,7 @@ exit "\${FAKE_RC:-0}"
         GITHUB_STEP_SUMMARY: summary,
         CARGO_LOG: cargoLog,
         SHARD_INDEX: "0",
-        SHARD_TOTAL: "4",
+        SHARD_TOTAL: workflowShardTotal,
         MUTANTS_FILE: "",
         FAIL_ON_MISSED: "false",
         ...extraEnv,
@@ -1864,7 +1869,18 @@ exit "\${FAKE_RC:-0}"
   const okRun = runMutantsStep({ FAKE_RC: "0" });
   assert.equal(okRun.status, 0, okRun.stderr);
   assert.match(okRun.summary, /\| Caught \| 2 \|/);
-  assert.ok(okRun.cargoArgs.includes("0/4"));
+  assert.deepEqual(okRun.cargoArgs, [
+    "mutants",
+    "--package",
+    "jmodguard",
+    "--in-place",
+    "--test-tool",
+    "nextest",
+    "--shard",
+    `0/${workflowShardTotal}`,
+    "--output",
+    path.join(mutantsDir, "mutants-report"),
+  ]);
 
   const directLayout = runMutantsStep({ FAKE_RC: "0", FAKE_LAYOUT: "direct" });
   assert.equal(directLayout.status, 0, directLayout.stderr);

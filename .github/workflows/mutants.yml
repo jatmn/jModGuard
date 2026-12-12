@@ -26,6 +26,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # Match ci.yml's workflow-level Cargo env so Swatinem/rust-cache restores
+  # main's shared dependency cache before Run cargo-mutants enables incremental.
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_BUILD_JOBS: '2'
@@ -37,7 +39,7 @@ env:
 
 jobs:
   mutants:
-    name: Mutants / shard ${{ matrix.shard_index }}/4
+    name: Mutants / shard ${{ matrix.shard_index }}/16
     if: >-
       (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
       github.repository == 'jatmn/jModGuard' &&
@@ -47,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_index: [0, 1, 2, 3]
+        shard_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
@@ -91,20 +93,17 @@ jobs:
           GIT_CONFIG_KEY_0: credential.helper
           GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
         run: cargo fetch --locked
-      - name: Cache Rust compiler outputs
-        timeout-minutes: 3
-        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.19.0
       - name: Run cargo-mutants shard
         env:
           CARGO_BUILD_JOBS: ${{ !github.event.repository.private && '4' || '2' }}
+          # Enable incremental compilation for workspace mutations after restoring
+          # dependencies; Cargo keeps registry dependencies unaffected while
+          # cutting per-mutant jmodguard rebuilds ~5x. Omit sccache because unique
+          # mutant hashes never hit the cache and sccache disables incremental.
+          CARGO_INCREMENTAL: '1'
           CARGO_NET_OFFLINE: 'true'
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: 'true'
-          SCCACHE_GHA_RW_MODE: READ_ONLY
           SHARD_INDEX: ${{ matrix.shard_index }}
-          SHARD_TOTAL: '4'
+          SHARD_TOTAL: '16'
           MUTANTS_FILE: ${{ inputs.file || '' }}
           FAIL_ON_MISSED: ${{ inputs.fail_on_missed || false }}
         run: |
@@ -200,7 +199,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-shard-${{ matrix.shard_index }}-of-4
+          name: mutants-shard-${{ matrix.shard_index }}-of-16
           path: ${{ runner.temp }}/mutants-report
           overwrite: true
           if-no-files-found: warn
