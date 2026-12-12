@@ -1246,6 +1246,17 @@ async fn startup_recovery_after_crash_with(
         ev_id.as_str()
     );
 
+    // The live writer generation guild stores are stamped with.
+    core.raw_database()
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('active_bot_generation', '5')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (),
+        )
+        .await
+        .unwrap();
     // Persist a verified pre-restore snapshot and durable pending-restore journal.
     let recovery_dir = persistent_recovery_dir(core.path(), &dir.path);
     let pre_path = recovery_dir.join("pre-restore-crash.jmgbak");
@@ -1460,6 +1471,24 @@ async fn startup_recovery_after_crash_with(
         Some("1"),
         "the journal must be removed while fenced"
     );
+    // The writer generation survives, even when `meta` had to be recreated.
+    let generation: Option<String> = libsql::Builder::new_local(&core_path)
+        .build()
+        .await
+        .unwrap()
+        .connect()
+        .unwrap()
+        .query(
+            "SELECT value FROM meta WHERE key = 'active_bot_generation'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .map(|row| row.get::<String>(0).unwrap());
+    assert_eq!(generation.as_deref(), Some("5"));
     assert_eq!(
         hooks.fence_at_core_rows.lock().as_deref(),
         Some("1"),

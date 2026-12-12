@@ -921,6 +921,44 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Before-open recovery recreated a missing core `meta`, so there is no live
+/// writer generation to keep. Take the one recorded in the pre-restore backup
+/// (the live value just before the restore): guild stores keep their writer
+/// epochs, and a bot that claimed generation 1 on an empty `meta` would be
+/// refused by any store already past it.
+async fn restore_archived_writer_generation(
+    conn: &libsql::Connection,
+    batch: &DbRowBatch,
+) -> Result<()> {
+    let (Some(key_idx), Some(value_idx)) = (
+        batch.columns.iter().position(|c| c == "key"),
+        batch.columns.iter().position(|c| c == "value"),
+    ) else {
+        return Ok(());
+    };
+    for row in &batch.rows {
+        if let (
+            Some(super::format::SqlTypedValue::Text(key)),
+            Some(super::format::SqlTypedValue::Text(value)),
+        ) = (row.get(key_idx), row.get(value_idx))
+            && key == "active_bot_generation"
+        {
+            tokio::time::timeout(
+                super::sql::BACKUP_OP_TIMEOUT,
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('active_bot_generation', ?1)
+                     ON CONFLICT(key) DO NOTHING",
+                    libsql::params![value.as_str()],
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("restoring active_bot_generation timed out"))?
+            .context("failed to restore active_bot_generation after recreating core meta")?;
+        }
+    }
+    Ok(())
+}
+
 /// Arm `meta.restore_fence` through a raw libSQL connection.
 async fn arm_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
     tokio::time::timeout(
@@ -1163,7 +1201,10 @@ where
     // Replay runs only behind the durable fence. It blocks receipt-gated writes
     // and the lease renewal CAS in every process until bootstrap clears it.
     // Callers arm it when they enter maintenance; refuse if that did not land.
-    match core.is_restore_fenced().await {
+    let fenced = tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.is_restore_fenced())
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("confirming restore_fence timed out")));
+    match fenced {
         Ok(true) => {}
         Ok(false) => {
             return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
@@ -1771,6 +1812,9 @@ pub async fn recover_interrupted_restore_before_open(
                 }
                 let batch: DbRowBatch = serde_json::from_slice(&payload)?;
                 restore_row_batch(&a.conn, a.remote, &batch).await?;
+                if core_meta_missing && a.schema.target == DbTarget::Core && batch.table == "meta" {
+                    restore_archived_writer_generation(&a.conn, &batch).await?;
+                }
             }
             TAG_DB_SEQUENCES => {
                 let a = active
