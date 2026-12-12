@@ -2001,29 +2001,35 @@ pub(super) fn heal_default_guild_settings_conn(
     let mut changed = 0usize;
 
     // 1) Global layer first — parent is config terminal defaults.
-    let global_raw: Option<String> = tx
+    let global_raw: Option<(String, bool)> = tx
         .query_row(
-            "SELECT settings FROM guild_settings WHERE guild_id = ?1",
+            "SELECT settings, EXISTS(SELECT 1 FROM guild_write_fences)
+             FROM guild_settings WHERE guild_id = ?1",
             params![GLOBAL_SCOPE],
-            |r| Ok(r.get(0)?),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(json) = global_raw {
-        match parse_settings_override_json(GLOBAL_SCOPE, &json) {
-            Some(ov) => {
-                let normalized = normalize_settings_override_for_scope(
+    if let Some((json, any_fenced)) = global_raw {
+        let stored = parse_settings_override_json(GLOBAL_SCOPE, &json);
+        let normalized = stored
+            .as_ref()
+            .map(|ov| {
+                normalize_settings_override_for_scope(
                     GLOBAL_SCOPE,
-                    heal_settings_override(&ov, defaults),
-                );
-                if normalized != ov {
-                    write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized)?;
-                    changed += 1;
-                }
+                    heal_settings_override(ov, defaults),
+                )
+            })
+            .unwrap_or_default();
+        if stored.as_ref() != Some(&normalized) {
+            // Even a guild without a settings row inherits the global layer.
+            // Defer dependent repairs too: normalizing against the old parent
+            // could discard an explicit guild nickname that matches it.
+            if any_fenced {
+                invalidate_settings_heal_checksum_conn(&tx)?;
+                return tx.commit();
             }
-            None => {
-                write_settings_override_conn(&tx, GLOBAL_SCOPE, &GuildSettingsOverride::default())?;
-                changed += 1;
-            }
+            write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized)?;
+            changed += 1;
         }
     }
 

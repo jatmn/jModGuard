@@ -275,6 +275,68 @@ fn replay_released_core(conn: &Connection, version: i64) {
 }
 
 #[test]
+fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
+    let file = CoreMigrationFile::new("fenced_global_repair");
+    drop(Db::open(file.path(), 2).unwrap());
+    let conn = Connection::open(file.path()).unwrap();
+    // Guild 10 inherits the legacy global nickname. Guild 20 explicitly
+    // chose the same name and must keep it after the global repair.
+    conn.execute_batch_bounded(
+        r#"INSERT INTO guild_store_catalog(store_id) VALUES(lower(hex(randomblob(16))));
+           UPDATE guild_settings SET settings='{"bot_name":"legacy"}' WHERE guild_id=0;
+           INSERT INTO guild_settings VALUES(20,'{"bot_name":"legacy"}');
+           INSERT INTO guild_write_fences
+             SELECT 10,lower(hex(randomblob(16))),'freeze',store_id,lower(hex(randomblob(16))),1
+             FROM guild_store_catalog;"#,
+        1024 * 1024,
+    )
+    .unwrap();
+    let inherited = effective_settings_conn(&conn, 10, &GuildSettings::default()).unwrap();
+    assert_eq!(inherited.bot_name, "legacy");
+    let db = Db::open(file.path(), 2).unwrap();
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 10)).unwrap(),
+        inherited
+    );
+    assert!(read_settings_override_conn(&conn, 10).unwrap().is_none());
+    assert_eq!(
+        read_settings_override_conn(&conn, GLOBAL_SCOPE)
+            .unwrap()
+            .unwrap()
+            .bot_name
+            .as_deref(),
+        Some("legacy")
+    );
+    assert!(
+        meta_string_conn(&conn, META_SETTINGS_HEAL_CHECKSUM)
+            .unwrap()
+            .is_none()
+    );
+    drop(db);
+
+    conn.execute_bounded(
+        "DELETE FROM guild_write_fences WHERE guild_id=10",
+        (),
+        65_536,
+    )
+    .unwrap();
+    let db = Db::open(file.path(), 2).unwrap();
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 10)).unwrap(),
+        GuildSettings::default()
+    );
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 20)).unwrap().bot_name,
+        "legacy"
+    );
+    assert!(
+        meta_string_conn(&conn, META_SETTINGS_HEAL_CHECKSUM)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn settings_move_fence_survives_upgrade_on_an_already_open_connection() {
     let file = CoreMigrationFile::new("settings_fence_upgrade");
     let old = Connection::open(file.path()).unwrap();

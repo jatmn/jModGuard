@@ -338,8 +338,11 @@ binaries and a pre-upgrade backup.
 Migration 0039 adds core triggers for settings inserts, updates and deletes
 and for nickname job creation and replacement. They honor existing move fences
 without rewriting rows. A worker can still acknowledge or record the outcome
-of a nickname edit already in flight. Startup skips repairs to frozen settings
-and retries them on the first bootstrap after the fence clears.
+of a nickname edit already in flight. Startup skips repairs to frozen guilds.
+If the global settings row needs repair, even a guild without its own row can
+inherit the change. In that case startup defers global and dependent guild
+repairs until the first bootstrap after all core move fences clear. With a
+clean global row, repairs for unfenced guilds continue normally.
 
 Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
 to core schema 39. The guild schema stays at 26. While a move is fenced,
