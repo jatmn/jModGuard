@@ -1739,4 +1739,115 @@ try {
 } finally {
   fs.rmSync(affectedDir, { recursive: true, force: true });
 }
+
+// Scheduled mutation-testing workflow contracts (.github/workflows/mutants.yml + .cargo/mutants.toml).
+const mutantsWorkflow = fs.readFileSync(path.join(root, ".github/workflows/mutants.yml"), "utf8");
+const mutantsConfig = fs.readFileSync(path.join(root, ".cargo/mutants.toml"), "utf8");
+assert.match(mutantsWorkflow, /^permissions:\n  contents: read$/m);
+assert.doesNotMatch(mutantsWorkflow, /(?:contents|packages|pull-requests|issues): write|secrets\.|pull_request_target|workflow_run|\bself-hosted\b|python3/);
+for (const match of mutantsWorkflow.matchAll(/^\s+(?:- )?uses: (\S+)/gm)) {
+  assert.match(match[1], /@[0-9a-f]{40}$/, `mutants.yml action must be SHA-pinned: ${match[1]}`);
+}
+assert.match(mutantsWorkflow, /^  schedule:\n    - cron: '[^']+'$/m, "mutants.yml must define a schedule");
+assert.match(mutantsWorkflow, /^          save-if: false$/m, "mutants.yml must not write to main's dependency cache");
+assert.match(mutantsWorkflow, /^          SCCACHE_GHA_RW_MODE: READ_ONLY$/m, "mutants.yml must not write to main's sccache");
+assert.match(mutantsWorkflow, /sha256sum --check/, "mutants.yml must verify cargo-mutants tarball checksum");
+assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3\]$/m, "cargo-mutants shards must be 0-indexed (0..3)");
+assert.match(mutantsConfig, /^additional_cargo_args = \[.*"--locked".*\]$/m, ".cargo/mutants.toml must pass --locked");
+const examineBlock = mutantsConfig.match(/^examine_globs = \[([\s\S]*?)\]/m)?.[1];
+assert.ok(examineBlock, ".cargo/mutants.toml must define examine_globs");
+const examineFiles = [...examineBlock.matchAll(/"([^"]+)"/g)].map(match => match[1]);
+assert.ok(examineFiles.length > 0, ".cargo/mutants.toml examine_globs must not be empty");
+for (const file of examineFiles) {
+  assert.ok(fs.existsSync(path.join(root, file)), `.cargo/mutants.toml examine_globs entry missing: ${file}`);
+}
+const mutantsJob = mutantsWorkflow.match(/^  mutants:\n([\s\S]*)$/m)?.[1];
+assert.ok(mutantsJob, "missing mutants job");
+assert.equal(condition(mutantsJob, {
+  github: { repository: "jatmn/jModGuard", event_name: "schedule", ref: "refs/heads/main", event: { repository: { private: false } } },
+}), true, "scheduled mutants run must execute on public repo");
+assert.equal(condition(mutantsJob, {
+  github: { repository: "jatmn/jModGuard", event_name: "schedule", ref: "refs/heads/main", event: { repository: { private: true } } },
+}), false, "scheduled mutants run must stay inactive on unenabled private repo");
+assert.equal(condition(mutantsJob, {
+  github: { repository: "jatmn/jModGuard", event_name: "workflow_dispatch", ref: "refs/heads/main",
+    actor: "jatmn", triggering_actor: "jatmn", actor_id: "12479882", event: { repository: { private: false } } },
+}), true, "owner dispatch on main must run mutants");
+assert.equal(condition(mutantsJob, {
+  github: { repository: "jatmn/jModGuard", event_name: "workflow_dispatch", ref: "refs/heads/main",
+    actor: "outsider", triggering_actor: "outsider", actor_id: "999", event: { repository: { private: false } } },
+}), false, "non-owner dispatch must be blocked");
+
+const runMutantsScript = stepScript(mutantsJob, "Run cargo-mutants shard");
+const mutantsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mutants-step-"));
+try {
+  const fakeBin = path.join(mutantsDir, "bin");
+  fs.mkdirSync(fakeBin);
+  const cargoLog = path.join(mutantsDir, "cargo-args.log");
+  fs.writeFileSync(path.join(fakeBin, "cargo"), `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$@" >"$CARGO_LOG"
+mkdir -p "$RUNNER_TEMP/mutants-report/mutants.out"
+printf 'caught-1\\ncaught-2\\n' >"$RUNNER_TEMP/mutants-report/mutants.out/caught.txt"
+if [ "\${FAKE_RC:-0}" -eq 2 ]; then
+  printf 'src/ban_reason.rs:42: replace == with !=\\n' >"$RUNNER_TEMP/mutants-report/mutants.out/missed.txt"
+fi
+exit "\${FAKE_RC:-0}"
+`, { mode: 0o755 });
+  const runMutantsStep = (extraEnv) => {
+    const summary = path.join(mutantsDir, `summary-${Math.random().toString(16).slice(2)}.md`);
+    fs.writeFileSync(summary, "");
+    fs.rmSync(cargoLog, { force: true });
+    fs.rmSync(path.join(mutantsDir, "mutants-report"), { recursive: true, force: true });
+    const res = spawnSync("bash", ["-euo", "pipefail", "-c", runMutantsScript], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        RUNNER_TEMP: mutantsDir,
+        GITHUB_STEP_SUMMARY: summary,
+        CARGO_LOG: cargoLog,
+        SHARD_INDEX: "0",
+        SHARD_TOTAL: "4",
+        MUTANTS_FILE: "",
+        FAIL_ON_MISSED: "false",
+        ...extraEnv,
+      },
+    });
+    return {
+      ...res,
+      summary: fs.readFileSync(summary, "utf8"),
+      cargoArgs: fs.existsSync(cargoLog) ? fs.readFileSync(cargoLog, "utf8").trim().split("\n") : [],
+    };
+  };
+  const okRun = runMutantsStep({ FAKE_RC: "0" });
+  assert.equal(okRun.status, 0, okRun.stderr);
+  assert.match(okRun.summary, /\| Caught \| 2 \|/);
+  assert.ok(okRun.cargoArgs.includes("0/4"));
+
+  const missedReport = runMutantsStep({ FAKE_RC: "2", FAIL_ON_MISSED: "false" });
+  assert.equal(missedReport.status, 0, "default scheduled run reports missed mutants without failing");
+  assert.match(missedReport.stdout, /::warning::.*found 1 missed mutant/);
+  assert.match(missedReport.summary, /src\/ban_reason\.rs:42: replace == with !=/);
+
+  const missedStrict = runMutantsStep({ FAKE_RC: "2", FAIL_ON_MISSED: "true" });
+  assert.equal(missedStrict.status, 2, "fail_on_missed=true must fail with exit code 2");
+
+  const baselineFail = runMutantsStep({ FAKE_RC: "4", FAIL_ON_MISSED: "false" });
+  assert.equal(baselineFail.status, 4, "baseline failure must always fail the job");
+
+  const focusedRun = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: "src/ban_reason.rs" });
+  assert.equal(focusedRun.status, 0, focusedRun.stderr);
+  assert.ok(focusedRun.cargoArgs.includes("--file") && focusedRun.cargoArgs.includes("src/ban_reason.rs"));
+  assert.ok(focusedRun.cargoArgs.includes("--re") && focusedRun.cargoArgs.includes("^src/ban_reason\\.rs:"));
+
+  for (const badFile of ["../Cargo.toml", "src//ban_reason.rs", "src/does_not_exist.rs", "--help"]) {
+    const rejected = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: badFile });
+    assert.equal(rejected.status, 1, `bad MUTANTS_FILE must fail: ${badFile}`);
+    assert.deepEqual(rejected.cargoArgs, [], `bad MUTANTS_FILE must not invoke cargo: ${badFile}`);
+  }
+} finally {
+  fs.rmSync(mutantsDir, { recursive: true, force: true });
+}
 console.log("ci-workflow-test: ok");

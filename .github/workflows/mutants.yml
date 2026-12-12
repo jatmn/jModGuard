@@ -1,0 +1,173 @@
+name: Mutation testing
+
+on:
+  schedule:
+    - cron: '37 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      file:
+        description: 'Optional jmodguard source file to focus on (e.g. src/ban_reason.rs); empty uses .cargo/mutants.toml'
+        required: false
+        default: ''
+        type: string
+      fail_on_missed:
+        description: 'Fail the job when any mutant survives (exit code 2)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_TEST_CODEGEN_UNITS: '16'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  mutants:
+    name: Mutants / shard ${{ matrix.shard_index }}/4
+    if: >-
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true') &&
+      github.repository == 'jatmn/jModGuard' &&
+      (github.event_name != 'workflow_dispatch' ||
+       (github.ref == 'refs/heads/main' && github.actor == 'jatmn' &&
+        github.triggering_actor == 'jatmn' && github.actor_id == '12479882'))
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: [0, 1, 2, 3]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: target
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure runner
+        env:
+          NEED_RUST: 'true'
+          NEED_NEXTEST: 'true'
+          NEED_Z3: 'false'
+        run: bash scripts/ci-setup.sh "$NEED_RUST"
+      - name: Install checksum-pinned cargo-mutants
+        run: |
+          archive="$RUNNER_TEMP/jmodguard/cargo-mutants.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 10 --max-time 60 --retry-max-time 120 \
+            https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$archive"
+          echo "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/jmodguard/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/jmodguard/bin" cargo-mutants
+          PATH="$RUNNER_TEMP/jmodguard/bin:$PATH" cargo mutants --version
+          echo "$RUNNER_TEMP/jmodguard/bin" >>"$GITHUB_PATH"
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          cache-targets: true
+          cache-bin: false
+          # Mutation builds must never overwrite main's shared dependency cache.
+          save-if: false
+      - name: Cache Rust compiler outputs
+        timeout-minutes: 3
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.19.0
+      - name: Run cargo-mutants shard
+        env:
+          CARGO_BUILD_JOBS: ${{ !github.event.repository.private && '4' || '2' }}
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'true'
+          SCCACHE_GHA_RW_MODE: READ_ONLY
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_TOTAL: '4'
+          MUTANTS_FILE: ${{ inputs.file || '' }}
+          FAIL_ON_MISSED: ${{ inputs.fail_on_missed || false }}
+        run: |
+          set -euo pipefail
+          out_base="$RUNNER_TEMP/mutants-report"
+          mkdir -p "$out_base"
+          args=(
+            --package jmodguard
+            --in-place
+            --test-tool nextest
+            --shard "${SHARD_INDEX}/${SHARD_TOTAL}"
+            --output "$out_base"
+          )
+          if [ -n "$MUTANTS_FILE" ]; then
+            if ! [[ "$MUTANTS_FILE" =~ ^src/[A-Za-z0-9_/-]+\.rs$ ]] || [[ "$MUTANTS_FILE" == *"//"* ]] || [ ! -f "$MUTANTS_FILE" ]; then
+              echo "::error::file input must be an existing jmodguard source path matching ^src/[A-Za-z0-9_/-]+\\.rs$ (got: $MUTANTS_FILE)"
+              exit 1
+            fi
+            escaped="${MUTANTS_FILE//./\\.}"
+            args+=(--file "$MUTANTS_FILE" --re "^${escaped}:")
+          fi
+
+          rc=0
+          cargo mutants "${args[@]}" || rc=$?
+
+          out_dir="$out_base/mutants.out"
+          count_lines() {
+            if [ -f "$1" ]; then
+              wc -l <"$1" | tr -d '[:space:]'
+            else
+              echo 0
+            fi
+          }
+          caught="$(count_lines "$out_dir/caught.txt")"
+          missed="$(count_lines "$out_dir/missed.txt")"
+          timeout="$(count_lines "$out_dir/timeout.txt")"
+          unviable="$(count_lines "$out_dir/unviable.txt")"
+
+          {
+            printf '### Mutation testing shard %s/%s\n\n' "$SHARD_INDEX" "$SHARD_TOTAL"
+            if [ -n "$MUTANTS_FILE" ]; then
+              printf 'File filter: `%s`\n\n' "$MUTANTS_FILE"
+            fi
+            printf '| Outcome | Count |\n|---|---:|\n'
+            printf '| Caught | %s |\n' "$caught"
+            printf '| Missed | %s |\n' "$missed"
+            printf '| Timeout | %s |\n' "$timeout"
+            printf '| Unviable | %s |\n' "$unviable"
+            printf '| Exit code | %s |\n\n' "$rc"
+            if [ "$missed" -gt 0 ] && [ -f "$out_dir/missed.txt" ]; then
+              printf '#### Missed mutants (first 50)\n\n```\n'
+              head -n 50 "$out_dir/missed.txt"
+              printf '```\n\n'
+            fi
+            if [ "$timeout" -gt 0 ] && [ -f "$out_dir/timeout.txt" ]; then
+              printf '#### Timed-out mutants (first 50)\n\n```\n'
+              head -n 50 "$out_dir/timeout.txt"
+              printf '```\n'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$rc" -eq 2 ] && [ "$FAIL_ON_MISSED" != "true" ]; then
+            echo "::warning::cargo-mutants shard ${SHARD_INDEX}/${SHARD_TOTAL} found ${missed} missed mutant(s); inspect the mutants.out artifact"
+            exit 0
+          fi
+          exit "$rc"
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard_index }}-of-4
+          path: ${{ runner.temp }}/mutants-report/mutants.out
+          if-no-files-found: warn
+          retention-days: 30
