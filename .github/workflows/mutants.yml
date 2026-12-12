@@ -19,8 +19,10 @@ on:
 permissions:
   contents: read
 
+# Queue scheduled and manual sweeps instead of dropping pending runs.
 concurrency:
   group: mutants-${{ github.ref }}
+  queue: max
   cancel-in-progress: false
 
 env:
@@ -50,7 +52,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: target
-      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,6 +82,15 @@ jobs:
           cache-bin: false
           # Mutation builds must never overwrite main's shared dependency cache.
           save-if: false
+      - name: Fetch Rust dependencies
+        env:
+          # Scope Git credentials strictly to `cargo fetch --locked` so build
+          # scripts and mutation tests never inherit GITHUB_TOKEN.
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'
+        run: cargo fetch --locked
       - name: Cache Rust compiler outputs
         timeout-minutes: 3
         uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -89,6 +99,7 @@ jobs:
       - name: Run cargo-mutants shard
         env:
           CARGO_BUILD_JOBS: ${{ !github.event.repository.private && '4' || '2' }}
+          CARGO_NET_OFFLINE: 'true'
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: 'true'
           SCCACHE_GHA_RW_MODE: READ_ONLY
@@ -99,6 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           out_base="$RUNNER_TEMP/mutants-report"
+          rm -rf "$out_base"
           mkdir -p "$out_base"
           args=(
             --package jmodguard
@@ -112,14 +124,31 @@ jobs:
               echo "::error::file input must be an existing jmodguard source path matching ^src/[A-Za-z0-9_/-]+\\.rs$ (got: $MUTANTS_FILE)"
               exit 1
             fi
-            escaped="${MUTANTS_FILE//./\\.}"
-            args+=(--file "$MUTANTS_FILE" --re "^${escaped}:")
+            focused_cfg="$RUNNER_TEMP/mutants-focused.toml"
+            awk '
+              /^examine_globs = \[/ { skipping = 1; next }
+              skipping && /^\]/ { skipping = 0; next }
+              !skipping { print }
+            ' .cargo/mutants.toml >"$focused_cfg"
+            printf 'examine_globs = ["%s"]\n' "$MUTANTS_FILE" >>"$focused_cfg"
+            args+=(--config "$focused_cfg")
           fi
 
           rc=0
           cargo mutants "${args[@]}" || rc=$?
 
-          out_dir="$out_base/mutants.out"
+          # cargo-mutants creates `mutants.out` under `--output`; support a direct
+          # report directory too and require `outcomes.json` on normal runs.
+          if [ -d "$out_base/mutants.out" ]; then
+            out_dir="$out_base/mutants.out"
+          else
+            out_dir="$out_base"
+          fi
+          if { [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; } && [ ! -f "$out_dir/outcomes.json" ]; then
+            echo "::error::cargo-mutants exited ${rc} without writing outcomes.json under ${out_base}"
+            exit 1
+          fi
+
           count_lines() {
             if [ -f "$1" ]; then
               wc -l <"$1" | tr -d '[:space:]'
@@ -155,11 +184,15 @@ jobs:
             fi
           } >>"$GITHUB_STEP_SUMMARY"
 
+          if [ "$missed" -gt 0 ]; then
+            echo "::warning::cargo-mutants shard ${SHARD_INDEX}/${SHARD_TOTAL} found ${missed} missed mutant(s); inspect the mutants-report artifact"
+          fi
           if [ "$rc" -eq 0 ]; then
             exit 0
           fi
+          # Surviving mutants (exit 2) warn by default unless fail_on_missed=true.
+          # Timeouts (exit 3), baseline failures (exit 4), and tool errors fail the job.
           if [ "$rc" -eq 2 ] && [ "$FAIL_ON_MISSED" != "true" ]; then
-            echo "::warning::cargo-mutants shard ${SHARD_INDEX}/${SHARD_TOTAL} found ${missed} missed mutant(s); inspect the mutants.out artifact"
             exit 0
           fi
           exit "$rc"
@@ -168,6 +201,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-shard-${{ matrix.shard_index }}-of-4
-          path: ${{ runner.temp }}/mutants-report/mutants.out
+          path: ${{ runner.temp }}/mutants-report
+          overwrite: true
           if-no-files-found: warn
           retention-days: 30

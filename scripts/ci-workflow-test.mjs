@@ -1749,10 +1749,26 @@ for (const match of mutantsWorkflow.matchAll(/^\s+(?:- )?uses: (\S+)/gm)) {
   assert.match(match[1], /@[0-9a-f]{40}$/, `mutants.yml action must be SHA-pinned: ${match[1]}`);
 }
 assert.match(mutantsWorkflow, /^  schedule:\n    - cron: '[^']+'$/m, "mutants.yml must define a schedule");
+assert.match(mutantsWorkflow, /^  queue: max$/m, "mutants.yml must queue pending runs instead of replacing them");
 assert.match(mutantsWorkflow, /^          save-if: false$/m, "mutants.yml must not write to main's dependency cache");
 assert.match(mutantsWorkflow, /^          SCCACHE_GHA_RW_MODE: READ_ONLY$/m, "mutants.yml must not write to main's sccache");
+assert.match(mutantsWorkflow, /^          CARGO_NET_OFFLINE: 'true'$/m, "mutants.yml must run mutation builds offline");
+assert.match(mutantsWorkflow, /^          overwrite: true$/m, "mutants.yml artifact upload must overwrite on shard reruns");
 assert.match(mutantsWorkflow, /sha256sum --check/, "mutants.yml must verify cargo-mutants tarball checksum");
 assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3\]$/m, "cargo-mutants shards must be 0-indexed (0..3)");
+const mutantsJob = mutantsWorkflow.match(/^  mutants:\n([\s\S]*)$/m)?.[1];
+assert.ok(mutantsJob, "missing mutants job");
+const mutantsJobEnv = mutantsJob.match(/^    env:\n((?:      [^\n]+\n)+)/m)?.[1] ?? "";
+assert.doesNotMatch(mutantsJobEnv, /GITHUB_TOKEN/, "job-level env must not expose GITHUB_TOKEN to build scripts/tests");
+const fetchStep = mutantsJob.match(/^      - name: Fetch Rust dependencies\n([\s\S]*?)(?=^      - )/m)?.[1];
+assert.ok(fetchStep, "missing Fetch Rust dependencies step");
+assert.match(fetchStep, /^          GITHUB_TOKEN: \$\{\{ github\.token \}\}$/m);
+assert.match(fetchStep, /^          GIT_CONFIG_COUNT: '1'$/m);
+assert.match(fetchStep, /^          GIT_CONFIG_KEY_0: credential\.helper$/m);
+assert.match(fetchStep, /^        run: cargo fetch --locked$/m);
+const runMutantsStepBlock = mutantsJob.match(/^      - name: Run cargo-mutants shard\n([\s\S]*?)(?=^      - )/m)?.[1];
+assert.ok(runMutantsStepBlock, "missing Run cargo-mutants shard step");
+assert.doesNotMatch(runMutantsStepBlock, /GITHUB_TOKEN/, "mutation build/test step must not inherit GITHUB_TOKEN");
 assert.match(mutantsConfig, /^additional_cargo_args = \[.*"--locked".*\]$/m, ".cargo/mutants.toml must pass --locked");
 const examineBlock = mutantsConfig.match(/^examine_globs = \[([\s\S]*?)\]/m)?.[1];
 assert.ok(examineBlock, ".cargo/mutants.toml must define examine_globs");
@@ -1761,8 +1777,6 @@ assert.ok(examineFiles.length > 0, ".cargo/mutants.toml examine_globs must not b
 for (const file of examineFiles) {
   assert.ok(fs.existsSync(path.join(root, file)), `.cargo/mutants.toml examine_globs entry missing: ${file}`);
 }
-const mutantsJob = mutantsWorkflow.match(/^  mutants:\n([\s\S]*)$/m)?.[1];
-assert.ok(mutantsJob, "missing mutants job");
 assert.equal(condition(mutantsJob, {
   github: { repository: "jatmn/jModGuard", event_name: "schedule", ref: "refs/heads/main", event: { repository: { private: false } } },
 }), true, "scheduled mutants run must execute on public repo");
@@ -1787,10 +1801,22 @@ try {
   fs.writeFileSync(path.join(fakeBin, "cargo"), `#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$@" >"$CARGO_LOG"
-mkdir -p "$RUNNER_TEMP/mutants-report/mutants.out"
-printf 'caught-1\\ncaught-2\\n' >"$RUNNER_TEMP/mutants-report/mutants.out/caught.txt"
-if [ "\${FAKE_RC:-0}" -eq 2 ]; then
-  printf 'src/ban_reason.rs:42: replace == with !=\\n' >"$RUNNER_TEMP/mutants-report/mutants.out/missed.txt"
+if [ "\${FAKE_OMIT_REPORT:-0}" = "1" ]; then
+  exit "\${FAKE_RC:-0}"
+fi
+if [ "\${FAKE_LAYOUT:-nested}" = "direct" ]; then
+  out="$RUNNER_TEMP/mutants-report"
+else
+  out="$RUNNER_TEMP/mutants-report/mutants.out"
+fi
+mkdir -p "$out"
+printf '{"outcomes":[]}\\n' >"$out/outcomes.json"
+printf 'caught-1\\ncaught-2\\n' >"$out/caught.txt"
+if [ "\${FAKE_RC:-0}" -eq 2 ] || [ "\${FAKE_RC:-0}" -eq 3 ]; then
+  printf 'src/ban_reason.rs:42: replace == with !=\\n' >"$out/missed.txt"
+fi
+if [ "\${FAKE_RC:-0}" -eq 3 ]; then
+  printf 'src/normalize.rs:10: timeout\\n' >"$out/timeout.txt"
 fi
 exit "\${FAKE_RC:-0}"
 `, { mode: 0o755 });
@@ -1799,6 +1825,7 @@ exit "\${FAKE_RC:-0}"
     fs.writeFileSync(summary, "");
     fs.rmSync(cargoLog, { force: true });
     fs.rmSync(path.join(mutantsDir, "mutants-report"), { recursive: true, force: true });
+    fs.rmSync(path.join(mutantsDir, "mutants-focused.toml"), { force: true });
     const res = spawnSync("bash", ["-euo", "pipefail", "-c", runMutantsScript], {
       cwd: root,
       encoding: "utf8",
@@ -1819,12 +1846,22 @@ exit "\${FAKE_RC:-0}"
       ...res,
       summary: fs.readFileSync(summary, "utf8"),
       cargoArgs: fs.existsSync(cargoLog) ? fs.readFileSync(cargoLog, "utf8").trim().split("\n") : [],
+      focusedConfig: fs.existsSync(path.join(mutantsDir, "mutants-focused.toml"))
+        ? fs.readFileSync(path.join(mutantsDir, "mutants-focused.toml"), "utf8")
+        : null,
     };
   };
   const okRun = runMutantsStep({ FAKE_RC: "0" });
   assert.equal(okRun.status, 0, okRun.stderr);
   assert.match(okRun.summary, /\| Caught \| 2 \|/);
   assert.ok(okRun.cargoArgs.includes("0/4"));
+
+  const directLayout = runMutantsStep({ FAKE_RC: "0", FAKE_LAYOUT: "direct" });
+  assert.equal(directLayout.status, 0, directLayout.stderr);
+  assert.match(directLayout.summary, /\| Caught \| 2 \|/);
+
+  const missingReport = runMutantsStep({ FAKE_RC: "0", FAKE_OMIT_REPORT: "1" });
+  assert.equal(missingReport.status, 1, "missing outcomes.json must fail closed instead of reporting zeroes");
 
   const missedReport = runMutantsStep({ FAKE_RC: "2", FAIL_ON_MISSED: "false" });
   assert.equal(missedReport.status, 0, "default scheduled run reports missed mutants without failing");
@@ -1834,13 +1871,20 @@ exit "\${FAKE_RC:-0}"
   const missedStrict = runMutantsStep({ FAKE_RC: "2", FAIL_ON_MISSED: "true" });
   assert.equal(missedStrict.status, 2, "fail_on_missed=true must fail with exit code 2");
 
+  const timeoutRun = runMutantsStep({ FAKE_RC: "3", FAIL_ON_MISSED: "false" });
+  assert.equal(timeoutRun.status, 3, "timed-out mutants must fail the shard");
+  assert.match(timeoutRun.stdout, /::warning::.*found 1 missed mutant/, "missed warning must still emit on exit 3");
+  assert.match(timeoutRun.summary, /src\/normalize\.rs:10: timeout/);
+
   const baselineFail = runMutantsStep({ FAKE_RC: "4", FAIL_ON_MISSED: "false" });
   assert.equal(baselineFail.status, 4, "baseline failure must always fail the job");
 
-  const focusedRun = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: "src/ban_reason.rs" });
+  const focusedRun = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: "src/templates.rs" });
   assert.equal(focusedRun.status, 0, focusedRun.stderr);
-  assert.ok(focusedRun.cargoArgs.includes("--file") && focusedRun.cargoArgs.includes("src/ban_reason.rs"));
-  assert.ok(focusedRun.cargoArgs.includes("--re") && focusedRun.cargoArgs.includes("^src/ban_reason\\.rs:"));
+  assert.ok(focusedRun.cargoArgs.includes("--config"), "focused run must pass --config");
+  assert.match(focusedRun.focusedConfig ?? "", /^additional_cargo_args = \["--locked"\]$/m);
+  assert.match(focusedRun.focusedConfig ?? "", /^examine_globs = \["src\/templates\.rs"\]$/m);
+  assert.doesNotMatch(focusedRun.focusedConfig ?? "", /src\/ban_reason\.rs/, "focused config must replace default examine_globs");
 
   for (const badFile of ["../Cargo.toml", "src//ban_reason.rs", "src/does_not_exist.rs", "--help"]) {
     const rejected = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: badFile });
