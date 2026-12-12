@@ -808,36 +808,39 @@ impl TenantRuntime {
         ) {
             return;
         }
-        let runtime = self.clone();
-        tokio::spawn(async move {
-            let mut attempt = 0_u32;
-            loop {
-                if runtime.core.leased_generation() != Some(generation) {
+        tokio::spawn(self.clone().retry_epoch_raise(generation));
+    }
+
+    /// Retry a deferred epoch raise until it lands, this process no longer
+    /// holds `generation`, or a newer stored epoch shows the lease was lost.
+    async fn retry_epoch_raise(self, generation: i64) {
+        let mut attempt = 0_u32;
+        loop {
+            if self.core.leased_generation() != Some(generation) {
+                return;
+            }
+            attempt = attempt.saturating_add(1);
+            let delay = crate::db::startup_backoff(
+                attempt,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30),
+            );
+            tokio::time::sleep(delay).await;
+            if self.core.leased_generation() != Some(generation) {
+                return;
+            }
+            match self.raise_writer_epochs(generation).await {
+                Ok(EpochRaise::Current) => return,
+                Ok(EpochRaise::Deferred) => {}
+                Err(error) if writer_lease_rejected(&error) => {
+                    tracing::warn!("guild writer epoch is newer; active bot lease is not held");
                     return;
                 }
-                attempt = attempt.saturating_add(1);
-                let delay = crate::db::startup_backoff(
-                    attempt,
-                    std::time::Duration::from_secs(1),
-                    std::time::Duration::from_secs(30),
-                );
-                tokio::time::sleep(delay).await;
-                if runtime.core.leased_generation() != Some(generation) {
-                    return;
-                }
-                match runtime.raise_writer_epochs(generation).await {
-                    Ok(EpochRaise::Current) => return,
-                    Ok(EpochRaise::Deferred) => {}
-                    Err(error) if writer_lease_rejected(&error) => {
-                        tracing::warn!("guild writer epoch is newer; active bot lease is not held");
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!("guild writer epoch raise deferred: {error:#}");
-                    }
+                Err(error) => {
+                    tracing::warn!("guild writer epoch raise deferred: {error:#}");
                 }
             }
-        });
+        }
     }
 
     /// Bind a Discord audit entry to an already-recorded application case.

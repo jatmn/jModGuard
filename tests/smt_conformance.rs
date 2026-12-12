@@ -546,6 +546,10 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
                     "crates/bot/src/activation.rs",
                     "slow_core_claim_renews_before_remaining_authority_expires",
                 ),
+                (
+                    "src/tenant/tests.rs",
+                    "smt_worker_lease_failover_deferred_epoch_retry_cannot_lower_the_epoch",
+                ),
             ],
         ),
     ];

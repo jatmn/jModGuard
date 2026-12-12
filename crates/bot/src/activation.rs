@@ -1088,12 +1088,15 @@ mod tests {
         let holder = Activation::new();
         *holder.claim_delay.lock() = Duration::from_secs(1);
         let read_floor = holder.now_ms();
+        let started = Instant::now();
         assert_eq!(
             poll_writer_lock(&db, &holder).await.unwrap(),
             WriterLockPoll::Ready
         );
+        // Measured on the paused Tokio clock that the claim delay advances.
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1), "the claim delay elapsed");
         let now_after = holder.now_ms();
-        assert!(now_after >= read_floor + 1_000, "the claim delay elapsed");
         let remaining = holder.authority_remaining().expect("claim sets a deadline");
         let row = db
             .with_conn(|conn| db::meta_string_conn(conn, "active_bot_lease"))
@@ -1107,10 +1110,9 @@ mod tests {
         assert!(expiry >= read_floor + ttl_ms);
         assert!(remaining <= window);
         // The deadline is the claim request plus the window. The request came
-        // after `read_floor`, so at most the elapsed time has been used up.
-        let elapsed = Duration::from_millis(u64::try_from(now_after - read_floor).unwrap());
+        // after `started`, so at most the elapsed time has been used up.
         assert!(
-            remaining + elapsed + Duration::from_millis(1) >= window,
+            remaining + elapsed >= window,
             "{remaining:?} left after {elapsed:?} of a {window:?} window"
         );
         let local_deadline = now_after + i64::try_from(remaining.as_millis()).unwrap();
