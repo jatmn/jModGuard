@@ -2,12 +2,13 @@
 
 - Architecture & dual-process design: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - CI routing, toolchains, and release gates: **[docs/CI.md](docs/CI.md)**
+- Manual dependency & base-image pin rationale: **[docs/DEPENDENCY-PINS.md](docs/DEPENDENCY-PINS.md)**
 - Contributor / agent commands: **[AGENTS.md](AGENTS.md)** and **[Makefile](Makefile)**
 - Upgrades: **[docs/UPGRADE.md](docs/UPGRADE.md)** · Optional Bunny.net deploy: **[docs/DEPLOY-BUNNY.md](docs/DEPLOY-BUNNY.md)**
 
 ## Local validation
 
-Run focused checks for the surface you edited before pushing, then let **CI passed** run the full affected matrix in parallel:
+Run focused checks for the surface you edited before pushing, record the commands and results in the PR, and let **CI passed** run the full affected matrix in parallel:
 
 ```bash
 make verify-fast      # fmt, service boundaries, pinned facts, shellcheck, cargo-deny
@@ -18,17 +19,18 @@ make check-frontend   # ESLint + strict TypeScript check + frontend suites
 make check-contracts  # workflow, flakes, selector, facts, Z3 SMT models, shellcheck
 ```
 
-- Inspect CI selection for paths: `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.
-- Run `make check-affected` (`bash scripts/ci-preflight.sh --affected`) only when reproducing a CI failure locally or when CI cannot run; run `bash scripts/ci-remote-database.sh` when changing remote SQL/transaction behavior and local libSQL container feedback is needed.
+- `--only` runs only the named group without affected consumers or boundary checks; inspect full CI selection for paths with `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.
+- After a follow-up edit (such as a review repair), rerun only checks for the touched code rather than re-running `--affected` or the full suite; never omit a distinct regression merely to lower the test count.
+- Use `make check-affected` (`bash scripts/ci-preflight.sh --affected`, or `--base origin/<base-branch>` for non-`main` PRs) only to reproduce a CI failure locally or when CI cannot run. Run `bash scripts/ci-remote-database.sh` when changing remote SQL/transaction behavior and local libSQL container feedback is needed.
 - Reserve full `bash scripts/ci-preflight.sh` for CI orchestration, toolchain, or workspace-wide build changes.
-- Optional worktree-local hooks (`bash scripts/install-git-hooks.sh`) check staged whitespace on commit and run `contracts` on push.
+- Optional worktree-local hooks (`bash scripts/install-git-hooks.sh`, or `bash scripts/install-git-hooks.sh --base origin/<base-branch>` for PRs whose base is not `main`) check staged whitespace on commit and run `contracts` on push.
 - Install `cargo-nextest` (`0.9.152`, matching `scripts/ci-setup.sh`) for fast parallel local Rust runs; preflight uses it automatically.
 - Keep secrets, production domains, and operator-specific promote steps out of this repository.
 
 ## Dependency updates
 
 - `.github/dependabot.yml` schedules weekly grouped minor/patch updates for Cargo and `tools/eslint` npm (major updates remain separate, up to five open version-update PRs per ecosystem). `bash scripts/dependabot-config-test.sh` guards this YAML and the operator-copy contract.
-- Manual dependency and base-image pins (the `libsql-sqlite3-parser` Git patch, vendored `tokio-tungstenite`, `rust-toolchain.toml`, and `Dockerfile.{bot,api}` digests) are tracked in [issue #668](https://github.com/jatmn/jModGuard/issues/668) and [docs/BUNNY-UPDATES.md](docs/BUNNY-UPDATES.md).
+- Manual Rust dependency pins, revisit triggers (including Chrono, Serenity/reqwest, `tokio-tungstenite`, `libsql-sqlite3-parser`, and `h2`), and Docker builder/runtime digest alignment live in **[docs/DEPENDENCY-PINS.md](docs/DEPENDENCY-PINS.md)** (and base-image rollout rules in **[docs/BUNNY-UPDATES.md](docs/BUNNY-UPDATES.md)**).
 - Dependabot version updates run as **Actions → Dependabot Updates** dynamic workflows (`dynamic/dependabot/dependabot-updates`), not `.github/workflows` files. A missing Insights update log does not mean the schedule is idle: if a job stays **queued** on a `dependabot` label and is **cancelled** at 24 hours, no runner matched.
 - Keep **Settings → Advanced Security → Dependabot on self-hosted runners** **disabled** so standard GitHub-hosted runners execute the job. This repository has no GitHub Actions self-hosted runners; CI uses standard GitHub-hosted runners. Keep Dependabot alerts and security updates enabled under **Settings → Advanced Security → Dependabot**.
 - The Cargo Git patch points back to this repository (not GitHub Packages); do not put tokens in YAML.
