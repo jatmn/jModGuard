@@ -106,6 +106,17 @@ struct HandleCache {
     map: HashMap<String, CachedHandle>,
 }
 
+/// Why a deferred epoch retry stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpochRetryEnd {
+    /// The raise landed in every reachable store.
+    Raised,
+    /// This process no longer holds the generation.
+    NotHeld,
+    /// A store holds a newer epoch, so the lease was lost.
+    NewerEpoch,
+}
+
 enum EpochRetryAdmission {
     Schedule,
     AlreadyScheduled,
@@ -812,12 +823,13 @@ impl TenantRuntime {
     }
 
     /// Retry a deferred epoch raise until it lands, this process no longer
-    /// holds `generation`, or a newer stored epoch shows the lease was lost.
-    async fn retry_epoch_raise(self, generation: i64) {
+    /// holds `generation`, or a newer stored epoch shows the lease was lost,
+    /// and report which.
+    async fn retry_epoch_raise(self, generation: i64) -> EpochRetryEnd {
         let mut attempt = 0_u32;
         loop {
             if self.core.leased_generation() != Some(generation) {
-                return;
+                return EpochRetryEnd::NotHeld;
             }
             attempt = attempt.saturating_add(1);
             let delay = crate::db::startup_backoff(
@@ -827,14 +839,14 @@ impl TenantRuntime {
             );
             tokio::time::sleep(delay).await;
             if self.core.leased_generation() != Some(generation) {
-                return;
+                return EpochRetryEnd::NotHeld;
             }
             match self.raise_writer_epochs(generation).await {
-                Ok(EpochRaise::Current) => return,
+                Ok(EpochRaise::Current) => return EpochRetryEnd::Raised,
                 Ok(EpochRaise::Deferred) => {}
                 Err(error) if writer_lease_rejected(&error) => {
                     tracing::warn!("guild writer epoch is newer; active bot lease is not held");
-                    return;
+                    return EpochRetryEnd::NewerEpoch;
                 }
                 Err(error) => {
                     tracing::warn!("guild writer epoch raise deferred: {error:#}");

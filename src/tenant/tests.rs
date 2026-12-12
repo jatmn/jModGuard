@@ -3547,12 +3547,14 @@ async fn smt_worker_lease_failover_deferred_epoch_retry_cannot_lower_the_epoch()
 
     put_core_lease(&f.db, format!("{old_owner} {new_at}")).await;
     assert_eq!(f.db.leased_generation(), Some(1));
-    tokio::time::timeout(
+    let end = tokio::time::timeout(
         std::time::Duration::from_secs(600),
         f.tenant.clone().retry_epoch_raise(1),
     )
     .await
     .expect("the retry stops once it sees the newer epoch");
+    // Only the raise attempt's newer-epoch rejection ends it this way.
+    assert_eq!(end, EpochRetryEnd::NewerEpoch);
 
     // A raise to 1 is refused only while the stored epoch is still above it.
     let error = old_handle.raise_writer_epoch(1).await.unwrap_err();
