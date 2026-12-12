@@ -110,6 +110,9 @@ pub struct Activation {
     exit_hook: fn(i32),
     #[cfg(test)]
     startup_delay: Mutex<Duration>,
+    /// Simulated time between a claim's request and its confirmed return.
+    #[cfg(test)]
+    claim_delay: Mutex<Duration>,
     #[cfg(test)]
     renewal_fault: AtomicBool,
     #[cfg(test)]
@@ -191,6 +194,8 @@ impl Activation {
             exit_hook: |_| {},
             #[cfg(test)]
             startup_delay: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            claim_delay: Mutex::new(Duration::ZERO),
             #[cfg(test)]
             renewal_fault: AtomicBool::new(false),
             #[cfg(test)]
@@ -522,6 +527,11 @@ pub async fn poll_writer_lock(db: &Db, activation: &Activation) -> anyhow::Resul
     let requested_at = Instant::now();
     let now_ms = activation.now_ms();
     if db::claim_active_bot(db, activation.instance(), now_ms, activation.refuse_flag()).await? {
+        #[cfg(test)]
+        {
+            let delay = *activation.claim_delay.lock();
+            tokio::time::sleep(delay).await;
+        }
         activation.note_authority(requested_at);
         activation.mark_lock_held(true);
         Ok(WriterLockPoll::Ready)
@@ -1061,11 +1071,12 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Conformance with tests/models/worker-lease-failover.smt2 (1): the local
-    /// window ends at least the safety margin before the stored expiry, so a
-    /// rival whose clock is within the margin cannot claim while this process
-    /// still acts. Renewal starts inside that window.
-    #[tokio::test]
+    /// Conformance with tests/models/worker-lease-failover.smt2 (1, 3): the local
+    /// window is timed from the claim request, so even a claim that returns a
+    /// second later ends at least the safety margin before the stored expiry.
+    /// A rival whose clock is within the margin cannot claim while this
+    /// process still acts.
+    #[tokio::test(start_paused = true)]
     async fn smt_worker_lease_failover_local_window_ends_a_margin_before_the_stored_expiry() {
         let ttl_ms = db::ACTIVE_BOT_LEASE_TTL_MS;
         let margin_ms = i64::try_from(LEASE_SAFETY_MARGIN.as_millis()).unwrap();
@@ -1075,12 +1086,14 @@ mod tests {
 
         let (path, db) = temp_db("smt_failover");
         let holder = Activation::new();
+        *holder.claim_delay.lock() = Duration::from_secs(1);
         let read_floor = holder.now_ms();
         assert_eq!(
             poll_writer_lock(&db, &holder).await.unwrap(),
             WriterLockPoll::Ready
         );
         let now_after = holder.now_ms();
+        assert!(now_after >= read_floor + 1_000, "the claim delay elapsed");
         let remaining = holder.authority_remaining().expect("claim sets a deadline");
         let row = db
             .with_conn(|conn| db::meta_string_conn(conn, "active_bot_lease"))

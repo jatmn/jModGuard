@@ -38,6 +38,8 @@ async fn smt_worker_lease_failover_claim_renew_release_and_epoch_conformance() {
     let f = Fixture::new();
     let reg = f.registration(StoreId::new(), StorePolicy::Shared).await;
     let placement = f.placement(&reg, 41).await;
+    let before_expiry = f.placement(&reg, 42).await;
+    let at_expiry = f.placement(&reg, 43).await;
     let old_core = Db::open(&f.catalog_path, 2).unwrap();
     let new_core = Db::open(&f.catalog_path, 2).unwrap();
     let old_store = GuildDataStore::initialize(f.options(), reg.clone())
@@ -50,14 +52,13 @@ async fn smt_worker_lease_failover_claim_renew_release_and_epoch_conformance() {
     let new_owner = "cd".repeat(16);
     let now = crate::control::now_ms();
     let far = now.saturating_add(10 * ACTIVE_BOT_LEASE_TTL_MS);
-    // The renewal deadline only has to lie ahead of the lease clock.
-    let clock = crate::db_compat::ManualClock::new();
-    old_core
-        .lease_runtime
-        .as_ref()
-        .unwrap_or(&old_core.runtime)
-        .install_manual_clock(Some(clock.clone()));
-    let deadline = clock.now().into_std() + std::time::Duration::from_secs(60);
+    // The old owner's commit re-read and renewal deadline use this clock.
+    let clock = crate::db_compat::ManualClock::with_epoch(Some(now));
+    old_core.runtime.install_manual_clock(Some(clock.clone()));
+    if let Some(lease_runtime) = old_core.lease_runtime.as_ref() {
+        lease_runtime.install_manual_clock(Some(clock.clone()));
+    }
+    let deadline = || clock.now().into_std() + std::time::Duration::from_secs(60);
 
     assert!(
         claim_active_bot(&old_core, &old_owner, now, refuse())
@@ -69,14 +70,14 @@ async fn smt_worker_lease_failover_claim_renew_release_and_epoch_conformance() {
 
     // (4) The newer renewal lands first; the late one matches but keeps its expiry.
     assert!(
-        renew_active_bot(&old_core, &old_owner, now + 10_000, deadline, refuse())
+        renew_active_bot(&old_core, &old_owner, now + 10_000, deadline(), refuse())
             .await
             .unwrap()
     );
     let renewed = expiry(&lease_row(&old_core).await);
     assert_eq!(renewed, now + 10_000 + ACTIVE_BOT_LEASE_TTL_MS);
     assert!(
-        renew_active_bot(&old_core, &old_owner, now + 2_000, deadline, refuse())
+        renew_active_bot(&old_core, &old_owner, now + 2_000, deadline(), refuse())
             .await
             .unwrap(),
         "a matching late renewal is a successful no-op"
@@ -85,6 +86,20 @@ async fn smt_worker_lease_failover_claim_renew_release_and_epoch_conformance() {
 
     // (6) One millisecond before the expiry the owner may commit and the rival
     // is blocked; at the expiry the owner's commit fails and the rival claims.
+    // The guild commits go through the real core re-read.
+    clock.advance(std::time::Duration::from_millis(
+        u64::try_from(renewed - 1 - now).unwrap(),
+    ));
+    old_store
+        .bind_initial_placement(before_expiry)
+        .await
+        .unwrap();
+    clock.advance(std::time::Duration::from_millis(1));
+    let error = old_store
+        .bind_initial_placement(at_expiry)
+        .await
+        .unwrap_err();
+    assert!(lease_rejected(&error), "{error:#}");
     let row = lease_row(&old_core).await;
     assert!(reject_active_bot_lease(Some(&row), &old_owner, || renewed - 1).is_ok());
     assert!(reject_active_bot_lease(Some(&row), &old_owner, || renewed).is_err());
@@ -103,13 +118,13 @@ async fn smt_worker_lease_failover_claim_renew_release_and_epoch_conformance() {
     // (7) The displaced owner cannot renew, even with a clock that finds its old
     // row unexpired, and not even with its own id written back into the row.
     assert!(
-        !renew_active_bot(&old_core, &old_owner, renewed - 1, deadline, refuse())
+        !renew_active_bot(&old_core, &old_owner, renewed - 1, deadline(), refuse())
             .await
             .unwrap()
     );
     write_core_lease(&new_core, Some(format!("{old_owner} {far}"))).await;
     assert!(
-        !renew_active_bot(&old_core, &old_owner, now, deadline, refuse())
+        !renew_active_bot(&old_core, &old_owner, now, deadline(), refuse())
             .await
             .unwrap(),
         "generation 2 fences the owner armed at generation 1"

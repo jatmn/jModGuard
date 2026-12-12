@@ -542,6 +542,10 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
                     "crates/bot/src/activation.rs",
                     "smt_worker_lease_failover_local_window_ends_a_margin_before_the_stored_expiry",
                 ),
+                (
+                    "crates/bot/src/activation.rs",
+                    "slow_core_claim_renews_before_remaining_authority_expires",
+                ),
             ],
         ),
     ];
