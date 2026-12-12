@@ -308,10 +308,24 @@ deployment backups from **Administration → Database backups** (`/administratio
   stores, and evidence are consistent without blocking ordinary read traffic.
   Restores validate checksums and schema compatibility, require a dry-run
   preview and exact typed confirmation, enter a maintenance window (pausing bot
-  writes/action queue and returning `503` on non-backup API routes), create and
+  writes/action queue and returning `503` on non-backup API routes), confirm the
+  durable restore fence is armed (a restore that cannot confirm it is refused
+  before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
-  automatically roll back to the pre-restore backup on any failure.
+  automatically roll back to the pre-restore backup on any failure. The
+  rollback re-arms the restore fence first. If it cannot, it does not replay
+  the pre-restore backup: it still tries to remove evidence objects the
+  restore added (a failed removal is logged and the object is left behind),
+  the live database keeps the restored content, and the restore journal is
+  marked `recovery_required`. The bot stays in maintenance and the next start
+  arms the fence and replays the pre-restore backup from the journal. If the
+  fence still cannot be armed, the restore job's error says so, because other
+  processes can write until that restart. If the journal cannot be removed
+  after a restore or a rollback, the job is not reported as a success and
+  stays in maintenance, because the next start would replay the pre-restore
+  backup over any later write. Startup recovery that cannot remove the
+  journal refuses to start.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.

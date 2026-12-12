@@ -590,13 +590,21 @@ async fn run_bot_restore_job(
             if recovery_required {
                 // Keep bot in maintenance / unready / restore_fence armed!
                 guard.keep_maintenance = true;
-                let _ = app.db.set_restore_fence(true).await;
+                let fence_note = match app.db.set_restore_fence(true).await {
+                    Ok(()) => "",
+                    Err(error) => {
+                        tracing::error!(
+                            "restore needs recovery and restore_fence could not be armed: {error:#}"
+                        );
+                        " The restore fence could not be armed, so other processes can still write until the bot restarts and recovers."
+                    }
+                };
                 let mut jobs = state.jobs.lock();
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
-                    job.message = "Restore and automatic rollback failed. Bot remains in maintenance mode; download the pre-restore backup for manual recovery.".to_owned();
-                    job.error = Some(msg);
+                    job.message = "Restore needs manual recovery (see the error). Bot remains in maintenance mode; download the pre-restore backup for manual recovery.".to_owned();
+                    job.error = Some(format!("{msg}{fence_note}"));
                     job.pre_restore_artifact_id = pre_id;
                     job.pre_restore_summary = pre_summary;
                 }

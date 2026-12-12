@@ -641,7 +641,7 @@ async fn reconcile_pending_bot_restore(app: &Arc<ApiState>) {
                 app.backups.update_job(&api_job_id, |job| {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
-                    job.message = "Restore and automatic rollback failed. Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
+                    job.message = "Restore needs manual recovery (see the error). Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
                     job.finished_at = Some(finished_at);
                     job.error = Some(err_msg);
                     job.pre_restore_artifact = pre_record;
@@ -1868,7 +1868,7 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
             app.backups.update_job(&job_id, |job| {
                 job.state = "recovery_required".to_owned();
                 job.phase = "recovery_required".to_owned();
-                job.message = "Restore and automatic rollback failed. Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
+                job.message = "Restore needs manual recovery (see the error). Maintenance mode remains active; download the pre-restore backup for manual recovery.".to_owned();
                 job.finished_at = Some(finished_at);
                 job.error = Some(message);
                 job.pre_restore_artifact = pre_restore;
@@ -2012,9 +2012,19 @@ async fn run_restore_directly(
                 rec
             });
             if recovery_required {
-                let _ = app.db.set_restore_fence(true).await;
+                let message = match app.db.set_restore_fence(true).await {
+                    Ok(()) => msg,
+                    Err(error) => {
+                        tracing::error!(
+                            "restore needs recovery and restore_fence could not be armed: {error:#}"
+                        );
+                        format!(
+                            "{msg} The restore fence could not be armed, so other processes can still write until the bot restarts and recovers."
+                        )
+                    }
+                };
                 RestoreJobOutcome::RecoveryRequired {
-                    message: msg,
+                    message,
                     pre_restore: pre_record,
                 }
             } else {
