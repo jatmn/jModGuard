@@ -53,36 +53,55 @@ pub(super) fn parent_settings_conn(
     Ok(resolve_settings(&None, &global, defaults))
 }
 
+/// Normalize ordinary materialized fields as usual. Only a move that
+/// prevents repairing a legacy global nickname makes that parent temporary.
+pub(super) fn normalize_settings_for_write(
+    conn: &impl SqlExecutor,
+    ov: &GuildSettingsOverride,
+    parent: &GuildSettings,
+) -> Result<GuildSettingsOverride> {
+    let mut normalized = normalize_settings_override_against_parent(ov, parent);
+    if !parent.bot_name.is_empty()
+        && ov.bot_name.as_ref() == Some(&parent.bot_name)
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fenced_inherited_settings WHERE path='$.bot_name')",
+            (),
+            |row| Ok(row.get::<bool>(0)?),
+        )?
+    {
+        normalized.bot_name.clone_from(&ov.bot_name);
+    }
+    Ok(normalized)
+}
+
 pub(super) fn write_settings_override_conn(
     conn: &impl SqlExecutor,
     guild_id: i64,
     override_: &GuildSettingsOverride,
 ) -> Result<()> {
     let override_ = normalize_settings_override_for_scope(guild_id, override_.clone());
-    if override_.is_empty() {
-        if guild_id != GLOBAL_SCOPE {
-            conn.execute_reclaim(
-                "DELETE FROM guild_settings WHERE guild_id = ?1",
-                params![guild_id],
-            )?;
-        } else {
-            // Global row should exist as an explicit layer; store `{}` rather than delete.
-            conn.execute_rows(
-                "INSERT INTO guild_settings (guild_id, settings) VALUES (?1, ?2)
-                 ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings",
-                params![guild_id, "{}"],
-                1,
-            )?;
-        }
+    if guild_id != GLOBAL_SCOPE && override_.is_empty() {
+        conn.execute_reclaim(
+            "DELETE FROM guild_settings WHERE guild_id = ?1",
+            params![guild_id],
+        )?;
         return Ok(());
     }
+    // Keep an explicit global layer even for an empty override. A conditional
+    // upsert reports a typed fence error without another primary round trip.
     let json = serde_json::to_string(&override_)?;
-    conn.execute_rows(
+    let sql = if guild_id == GLOBAL_SCOPE {
+        "INSERT INTO guild_settings (guild_id, settings)
+         SELECT ?1, ?2 WHERE NOT EXISTS (
+             SELECT 1 FROM fenced_inherited_settings
+             WHERE coalesce(global_value, terminal_value) IS NOT coalesce(json_extract(?2, path), terminal_value)
+         ) ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings"
+    } else {
         "INSERT INTO guild_settings (guild_id, settings) VALUES (?1, ?2)
-         ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings",
-        params![guild_id, json],
-        1,
-    )?;
+         ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings"
+    };
+    let written = conn.execute_rows(sql, params![guild_id, json], 1)?;
+    anyhow::ensure!(written == 1, super::guild_stores::GuildWriteFenced);
     Ok(())
 }
 
@@ -171,7 +190,7 @@ pub async fn preview_settings_after_copy(db: &Db, src: i64, dst: i64) -> Result<
             Some(ov) if !ov.is_empty() => {
                 // Normalize against the destination parent while preserving
                 // intentional hardcoded-default pins.
-                normalize_settings_override_against_parent(&ov, &dst_parent)
+                normalize_settings_for_write(conn, &ov, &dst_parent)?
             }
             _ => GuildSettingsOverride::default(),
         };
@@ -302,8 +321,13 @@ async fn patch_settings_inner(
     db.with_conn(move |conn| {
         let _write_guard = write_guard;
         let mut tx = conn.transaction_primary_write()?;
-        if let Some(scope) = &expected {
-            scope.verify_conn(&tx)?;
+        if let Some(scope) = expected {
+            if settings_changed || reconcile_nickname {
+                ConfigurationWriteScope::new(scope.clone(), scope)?.verify_conn(&tx)?;
+            } else {
+                // An empty patch is a membership-checked read, even during a move.
+                scope.verify_conn(&tx)?;
+            }
         } else if guild_id > 0 {
             super::guild_stores::refuse_fenced_write(&tx, guild_id)?;
         }
@@ -332,7 +356,7 @@ async fn patch_settings_inner(
         if let Some(r) = retention_days {
             ov.retention_days = r;
         }
-        let ov = normalize_settings_override_against_parent(&ov, &parent);
+        let ov = normalize_settings_for_write(&tx, &ov, &parent)?;
         if ov == current && !nickname_changed {
             let effective = effective_settings_conn(&tx, guild_id, &defaults)?;
             tx.finish_read()?;

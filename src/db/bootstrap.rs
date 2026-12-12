@@ -332,8 +332,8 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                 u64::try_from(bans)?
                     .saturating_mul(256)
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
-            } else if matches!(target, 28 | 29 | 31 | 33 | 36) {
-                // Empty tables and indexes need schema and root pages only.
+            } else if matches!(target, 28 | 29 | 31 | 33 | 36 | 39) {
+                // Triggers, empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {
                 // Historical migrations can copy existing rows and build indexes.
@@ -1070,15 +1070,36 @@ pub fn write_meta_string_conn(conn: &impl SqlExecutor, key: &str, value: &str) -
 
 pub(super) fn write_terminal_defaults_meta(
     conn: &Connection,
-    defaults: &GuildSettings,
-) -> Result<()> {
+    configured: &GuildSettings,
+) -> Result<GuildSettings> {
     let tx = conn.transaction_immediate()?;
+    let prev = meta_string_conn(&tx, META_TERMINAL_DEFAULTS)?;
+    let mut defaults = configured.clone();
+    // A changed process configuration can reach a frozen guild through both
+    // inheritance layers. Seed and heal against the values we actually publish.
+    if let Some(raw) = &prev
+        && let Ok(old) = terminal_defaults_from_json(raw)
+        && old != defaults
+    {
+        let (prefix, retention): (bool, bool) = tx.query_row(
+            "SELECT count(*) FILTER (WHERE path='$.prefix'),
+                    count(*) FILTER (WHERE path='$.retention_days')
+             FROM fenced_inherited_settings WHERE global_value IS NULL",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if prefix {
+            defaults.prefix = old.prefix;
+        }
+        if retention {
+            defaults.retention_days = old.retention_days;
+        }
+    }
     let json = serde_json::json!({
         "prefix": defaults.prefix,
         "retention_days": defaults.retention_days,
     });
     let json = json.to_string();
-    let prev = meta_string_conn(&tx, META_TERMINAL_DEFAULTS)?;
     write_meta_string_conn(&tx, META_TERMINAL_DEFAULTS, &json)?;
     // Bump only when an existing meta value changes (not first seed).
     if let Some(p) = prev
@@ -1087,7 +1108,7 @@ pub(super) fn write_terminal_defaults_meta(
         bump_config_version_conn(&tx)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(defaults)
 }
 
 pub(super) fn read_terminal_defaults_meta(
@@ -1553,12 +1574,7 @@ fn count_global_keys(
     )
 }
 
-pub(super) fn seed_globals_conn(
-    conn: &mut Connection,
-    default_prefix: &str,
-    retention_days: u32,
-    terminal: &GuildSettings,
-) -> Result<()> {
+pub(super) fn seed_globals_conn(conn: &mut Connection) -> Result<()> {
     if globals_seed_satisfied(conn)? {
         upgrade_legacy_kick_ban_usage_conn(conn)?;
         return Ok(());
@@ -1578,8 +1594,7 @@ pub(super) fn seed_globals_conn(
         }
     }
     drop(stmt);
-    let (body_sql, command_sql, markers) =
-        seed_globals_sql(default_prefix, retention_days, terminal, &tx, status_taken)?;
+    let (body_sql, command_sql, markers) = seed_globals_sql(&tx, status_taken)?;
     let before = total_changes(&tx)?;
     tx.execute_batch_bounded(&body_sql, seed_batch_growth(&body_sql))?;
     let after_body = total_changes(&tx)?;
@@ -1669,29 +1684,17 @@ fn velocity_dry_run_update_sql(guild_id: i64, data: &str) -> String {
 }
 
 fn seed_globals_sql(
-    default_prefix: &str,
-    retention_days: u32,
-    terminal: &GuildSettings,
     conn: &impl SqlExecutor,
     status_taken: bool,
 ) -> Result<(String, String, Vec<&'static str>)> {
     let mut body = String::new();
     let mut commands = String::new();
     let mut markers = Vec::new();
-    let seeded = GuildSettingsOverride {
-        prefix: Some(default_prefix.to_string()),
-        bot_name: None,
-        retention_days: Some(retention_days),
-    };
-    let global_settings = normalize_settings_override_against_parent(&seeded, terminal);
-    let json = if global_settings.is_empty() {
-        "{}".to_string()
-    } else {
-        serde_json::to_string(&global_settings)?
-    };
+    // Bootstrap has already published the terminal defaults. An empty
+    // global layer restores a missing row without changing any inheritance.
     body.push_str(&format!(
-        "INSERT OR IGNORE INTO guild_settings (guild_id, settings) VALUES ({GLOBAL_SCOPE}, {});\n",
-        sql_text(&json)
+        "INSERT INTO guild_settings (guild_id, settings) SELECT {GLOBAL_SCOPE}, '{{}}' \
+         WHERE NOT EXISTS (SELECT 1 FROM guild_settings WHERE guild_id={GLOBAL_SCOPE});\n"
     ));
     // Decide the install's velocity default before seeding a missing global
     // row: once an existing install upgraded, a reseeded row starts dry-run.
@@ -2009,20 +2012,26 @@ pub(super) fn heal_default_guild_settings_conn(
         )
         .optional()?;
     if let Some(json) = global_raw {
-        match parse_settings_override_json(GLOBAL_SCOPE, &json) {
-            Some(ov) => {
-                let normalized = normalize_settings_override_for_scope(
+        let stored = parse_settings_override_json(GLOBAL_SCOPE, &json);
+        let normalized = stored
+            .as_ref()
+            .map(|ov| {
+                normalize_settings_override_for_scope(
                     GLOBAL_SCOPE,
-                    heal_settings_override(&ov, defaults),
-                );
-                if normalized != ov {
-                    write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized)?;
-                    changed += 1;
+                    heal_settings_override(ov, defaults),
+                )
+            })
+            .unwrap_or_default();
+        if stored.as_ref() != Some(&normalized) {
+            // Use the same effective-field guard as live writes. A fence
+            // masking every affected field need not delay the repair.
+            match write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized) {
+                Ok(()) => changed += 1,
+                Err(err) if err.is::<super::guild_stores::GuildWriteFenced>() => {
+                    invalidate_settings_heal_checksum_conn(&tx)?;
+                    return tx.commit();
                 }
-            }
-            None => {
-                write_settings_override_conn(&tx, GLOBAL_SCOPE, &GuildSettingsOverride::default())?;
-                changed += 1;
+                Err(err) => return Err(err),
             }
         }
     }
@@ -2032,14 +2041,24 @@ pub(super) fn heal_default_guild_settings_conn(
         let global = read_settings_override_conn(&tx, GLOBAL_SCOPE)?;
         resolve_settings(&None, &global, defaults)
     };
-    let mut stmt =
-        tx.prepare("SELECT guild_id, settings FROM guild_settings WHERE guild_id != ?1")?;
-    let rows: Vec<(i64, String)> = stmt
-        .query_map(params![GLOBAL_SCOPE], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let mut stmt = tx.prepare(
+        "SELECT s.guild_id, s.settings, f.guild_id IS NOT NULL
+         FROM guild_settings s LEFT JOIN guild_write_fences f ON f.guild_id=s.guild_id
+         WHERE s.guild_id != ?1",
+    )?;
+    let rows: Vec<(i64, String, bool)> = stmt
+        .query_map(params![GLOBAL_SCOPE], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt);
 
-    for (guild_id, json) in rows {
+    let mut deferred = false;
+    for (guild_id, json, fenced) in rows {
+        if fenced {
+            deferred = true;
+            continue;
+        }
         match parse_settings_override_json(guild_id, &json) {
             Some(ov) => {
                 let normalized = heal_settings_override(&ov, &parent);
@@ -2065,8 +2084,14 @@ pub(super) fn heal_default_guild_settings_conn(
              bumped config_version)"
         );
     }
+    // The checksum only covers settings, so clearing a fence cannot invalidate it.
+    // Leave the repair pending for the first bootstrap after the move.
+    if deferred {
+        invalidate_settings_heal_checksum_conn(&tx)?;
+    }
     tx.commit()?;
-
-    refresh_settings_heal_checksum_conn(conn)?;
+    if !deferred {
+        refresh_settings_heal_checksum_conn(conn)?;
+    }
     Ok(())
 }

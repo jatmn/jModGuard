@@ -1464,6 +1464,9 @@ impl GuildDataStore {
     }
 
     /// Record the guild-local fence first, then the core fence row.
+    ///
+    /// Core schema 39 also guards settings and nickname enqueue statements
+    /// from connections opened before the upgrade. See docs/GUILD-STORES.md.
     pub async fn publish_guild_write_fence(
         &self,
         guild: i64,

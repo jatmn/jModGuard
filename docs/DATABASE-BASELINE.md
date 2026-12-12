@@ -42,10 +42,13 @@ modified or used to establish provider-specific behavior.
 Use a new local SQLite path or an empty remote libSQL database, with matching bot/API
 binaries. Start the bot to initialize it, then the API. Core migration
 `0023_baseline.sql` creates the v0.2.0 schema. Migrations 0024–0033 follow,
-then 0035 takes core schema 33 (v0.2.3) directly to 35.
-Guild stores start from `0016_baseline.sql` at schema version 17 and run migrations
-0017–0024 after it. Existing installations at or past those baseline versions
-resume from their recorded version. For a recognized earlier database, upgrade
+then 0035 takes core schema 33 (v0.2.3) directly to 35. Migrations 0036–0039
+bring the database to **core schema 39**.
+Guild stores start from `0016_baseline.sql` at schema version 17. Migrations
+0017–0025 bring them to **guild schema 26**.
+
+Existing installations at or past those baseline versions resume from their
+recorded version. For a recognized earlier database, upgrade
 to v0.2.0 first. Keep the family marker and version intact when upgrading.
 
 Keep a backup with the binaries/images that support its family and version. A backup from an unsupported
@@ -149,8 +152,8 @@ settings, selected cases, history, sources, evidence ownership, Bunny transfer
 progress, tenant settings, bounded latest-message snapshots and the bounded
 [member directory](MEMBERS.md). Initialize verifies and upgrades a matching earlier
 store atomically at bot startup. Ordinary opens require version 26. See
-[tenant runtime](TENANT-RUNTIME.md). Core is at schema 35. Each opener refuses
-the other family. No records are moved by startup.
+[tenant runtime](TENANT-RUNTIME.md) and the [core and guild schema versions](#setup-and-recovery-boundary).
+Each opener refuses the other family. No records are moved by startup.
 Guild migration 0009 adds bounded latest-message snapshots with fixed 24-hour expiry
 and store-level capture health. Guild migration 0010 adds the member directory,
 stays, case projection, sync state and immutable initial-seed completion.
@@ -329,3 +332,31 @@ can seek directly into a date range and paginate ties in row-ID order. The bot
 applies this index during the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
 to schema 38. The guild schema stays at 25. Rollback requires matching older
 binaries and a pre-upgrade backup.
+
+## Settings during guild moves
+
+Migration 0039 adds core triggers for settings inserts, updates and deletes
+and for nickname job creation and replacement. They honor existing move fences
+without rewriting rows. A worker can still acknowledge or record the outcome
+of a nickname edit already in flight.
+
+The `fenced_inherited_settings` view identifies global fields inherited by at
+least one frozen guild. Global writes cannot change those fields. A field
+overridden by every frozen guild remains editable. If a frozen guild also
+inherits the configured prefix or retention period through the global layer,
+startup keeps that field's stored default until a bootstrap after the fence
+clears.
+
+Startup seeds a missing global row with an empty override. If a stored
+settings row has a malformed field, all its fields inherit from the parent.
+Startup skips frozen guild rows and defers global repair only when the repair
+would change an inherited value for a frozen guild. It retries on the first
+bootstrap where the affected field is clear. While a move prevents removal
+of a legacy global nickname, patches and copies preserve a matching guild
+nickname. Outside that case, fields matching the parent normalize to inheritance.
+
+Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
+to core schema 39. The guild schema stays at 26. While a move is fenced,
+follow the [writer restrictions](GUILD-STORES.md#settings-writers-during-an-upgrade)
+and recover forward. Outside a move, rollback requires matching older binaries
+and a pre-upgrade backup.
