@@ -27,6 +27,8 @@ fn expiry(row: &str) -> i64 {
 /// Conformance with tests/models/worker-lease-failover.smt2:
 /// - (4) a delayed renewal from an earlier clock read keeps the later expiry
 /// - (6) the commit re-read and a rival claim split exactly at the expiry
+/// - (12, 13) the old row was never released, as after a crash, so the rival
+///   is blocked one millisecond before the expiry and claims at it
 /// - (7) a displaced owner's renewal never matches, even with its id back in
 ///   the row, because the fresh claim raised the generation
 /// - (8) once the replacement raises the guild epoch, the old generation's

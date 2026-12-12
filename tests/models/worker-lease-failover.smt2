@@ -208,16 +208,36 @@
 (check-sat)
 (pop)
 
-; 11. Graceful handoff does not wait for the TTL (sat). After a release the row
-;     is absent, so a replacement claims at once, before the old expiry; after a
-;     crash the row stays and item 1 holds until that expiry.
-(push)
+; Handoff after release vs crash. claim_active_bot sees the old row absent
+; after a release; after a crash the row stays until its expiry
+; (lease_blocks: foreign owner and expires > now).
 (declare-const released Bool)
 (declare-const old_expiry Int)
 (declare-const claim_at Int)
 (define-fun claimable ((now_ms Int)) Bool (or released (<= old_expiry now_ms)))
+
+; 11. Graceful handoff does not wait for the TTL (sat). After a release the row
+;     is absent, so a replacement claims at once, before the old expiry.
+(push)
 (assert released)
 (assert (< claim_at old_expiry))
+(assert (claimable claim_at))
+(check-sat)
+(pop)
+
+; 12. After a crash no claim succeeds before the old expiry (unsat).
+(push)
+(assert (not released))
+(assert (< claim_at old_expiry))
+(assert (claimable claim_at))
+(check-sat)
+(pop)
+
+; 13. After a crash a claim succeeds at the old expiry (sat), so failover
+;     needs no release.
+(push)
+(assert (not released))
+(assert (= claim_at old_expiry))
 (assert (claimable claim_at))
 (check-sat)
 (pop)

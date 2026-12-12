@@ -1106,6 +1106,13 @@ mod tests {
             .expect("lease expiry");
         assert!(expiry >= read_floor + ttl_ms);
         assert!(remaining <= window);
+        // The deadline is the claim request plus the window. The request came
+        // after `read_floor`, so at most the elapsed time has been used up.
+        let elapsed = Duration::from_millis(u64::try_from(now_after - read_floor).unwrap());
+        assert!(
+            remaining + elapsed + Duration::from_millis(1) >= window,
+            "{remaining:?} left after {elapsed:?} of a {window:?} window"
+        );
         let local_deadline = now_after + i64::try_from(remaining.as_millis()).unwrap();
         assert!(
             local_deadline <= expiry - margin_ms,
