@@ -167,17 +167,17 @@ reconciliation; a timeout is not proof that the transaction rolled back.
 ### Settings writers during an upgrade
 
 The production API opens the database read-only and forwards dashboard saves
-to the active bot. An older bot can still accept an enrolled settings change
-during a move if it checks only membership. The core schema version does not
-distinguish those builds.
+to the active bot. Core schema 39 enforces the guild move fence in the database
+as well as in the bot. Once migration 0039 commits, even connections opened
+before the upgrade cannot change a frozen guild's settings or enqueue a new
+nickname job. The guard applies in every move phase, including when a previous
+writer regains the bot lease. Workers can still settle requests already sent
+to Discord.
 
-Before publishing a move fence or resuming an interrupted move, drain and stop
-all writers that lack the enrolled settings fence check. Disable restarts and
-rollback to those builds while the fence is held, including on standby hosts.
-Verify that the upgraded bot holds the active lease before proceeding. A former
-lease holder cannot commit settings after handover, but an older build that
-reclaims the lease could bypass the fence. Keep any existing fence rows intact
-throughout the upgrade. The application has no live move orchestrator.
+Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
+before publishing a fence or resuming an interrupted move. Keep existing fence
+rows intact. Drain older writers before migration because schema 38 and earlier
+rely on application checks. The application has no live move orchestrator.
 
 ## Activation and recovery limits
 

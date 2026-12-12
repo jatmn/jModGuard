@@ -274,6 +274,90 @@ fn replay_released_core(conn: &Connection, version: i64) {
     apply_core_steps(conn, &MIGRATIONS[1..end]);
 }
 
+#[test]
+fn settings_move_fence_survives_upgrade_on_an_already_open_connection() {
+    let file = CoreMigrationFile::new("settings_fence_upgrade");
+    let old = Connection::open(file.path()).unwrap();
+    replay_released_core(&old, 38);
+    old.execute_batch_bounded(
+        r#"INSERT INTO guild_store_catalog(store_id) VALUES(lower(hex(randomblob(16))));
+           INSERT INTO guild_settings VALUES(10,'{"prefix":"!"}'),(20,'{"prefix":"!"}');
+           INSERT INTO nickname_reconcile(guild_id,generation,nickname) VALUES(10,1,'original');
+           INSERT INTO guild_write_fences
+             SELECT 10,lower(hex(randomblob(16))),'freeze',store_id,lower(hex(randomblob(16))),1
+             FROM guild_store_catalog;"#,
+        1024 * 1024,
+    )
+    .unwrap();
+    let settings = |guild: i64| {
+        old.query_row(
+            "SELECT settings FROM guild_settings WHERE guild_id=?1",
+            params![guild],
+            |row| Ok(row.get::<String>(0)?),
+        )
+        .optional()
+        .unwrap()
+    };
+    // Exercise the very same connection and statement on both sides of migration.
+    let update = "UPDATE guild_settings SET settings='{}' WHERE guild_id=10";
+    old.execute_bounded(update, (), 65_536).unwrap();
+    old.execute_bounded(
+        "UPDATE guild_settings SET settings=?1 WHERE guild_id=10",
+        params![r#"{"prefix":"!"}"#],
+        65_536,
+    )
+    .unwrap();
+
+    drop(Db::open(file.path(), 2).unwrap());
+    assert_eq!(user_version(&old), CORE_SCHEMA_VERSION);
+    assert_eq!(settings(10).as_deref(), Some(r#"{"prefix":"!"}"#));
+    assert_eq!(settings(20), None, "unfenced startup repair still runs");
+
+    for sql in [
+        update,
+        "INSERT OR REPLACE INTO guild_settings VALUES(10,'{}')",
+        "DELETE FROM guild_settings WHERE guild_id=10",
+        "UPDATE guild_settings SET guild_id=20 WHERE guild_id=10",
+        "INSERT INTO nickname_reconcile(guild_id,generation) VALUES(10,2)
+         ON CONFLICT(guild_id) DO UPDATE SET generation=generation+1",
+        "UPDATE nickname_reconcile SET nickname='replacement' WHERE guild_id=10",
+    ] {
+        let err = old.execute_bounded(sql, (), 65_536).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("guild settings write fenced"),
+            "{sql}: {err:#}"
+        );
+    }
+    // A worker can still settle a request already sent to Discord.
+    old.execute_bounded(
+        "UPDATE nickname_reconcile SET state='terminal' WHERE guild_id=10",
+        (),
+        65_536,
+    )
+    .unwrap();
+    let job: (String, i64, String) = old
+        .query_row(
+            "SELECT nickname,generation,state FROM nickname_reconcile WHERE guild_id=10",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(job, ("original".into(), 1, "terminal".into()));
+    assert_eq!(settings(10).as_deref(), Some(r#"{"prefix":"!"}"#));
+    old.execute_bounded(
+        "DELETE FROM guild_write_fences WHERE guild_id=10",
+        (),
+        65_536,
+    )
+    .unwrap();
+    drop(Db::open(file.path(), 2).unwrap());
+    assert_eq!(
+        settings(10),
+        None,
+        "unfreezing must allow the deferred repair"
+    );
+}
+
 #[tokio::test]
 async fn dashboard_approval_migration_preserves_only_previous_active_memberships() {
     let fixture = CoreMigrationFile::new("dashboard_approval_upgrade");

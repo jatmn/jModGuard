@@ -1465,9 +1465,8 @@ impl GuildDataStore {
 
     /// Record the guild-local fence first, then the core fence row.
     ///
-    /// Before publishing, drain older settings writers and prevent them from
-    /// reclaiming the bot lease while the fence is held. The core fence relies
-    /// on writers checking it in their transaction. See docs/GUILD-STORES.md.
+    /// Core schema 39 also guards settings and nickname enqueue statements
+    /// from connections opened before the upgrade. See docs/GUILD-STORES.md.
     pub async fn publish_guild_write_fence(
         &self,
         guild: i64,

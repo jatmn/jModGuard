@@ -332,8 +332,8 @@ pub(super) fn migrate_conn(conn: &mut Connection) -> Result<()> {
                 u64::try_from(bans)?
                     .saturating_mul(256)
                     .saturating_add(EMPTY_TABLES_MIGRATION_GROWTH)
-            } else if matches!(target, 28 | 29 | 31 | 33 | 36) {
-                // Empty tables and indexes need schema and root pages only.
+            } else if matches!(target, 28 | 29 | 31 | 33 | 36 | 39) {
+                // Triggers, empty tables and indexes need schema and root pages only.
                 EMPTY_TABLES_MIGRATION_GROWTH
             } else {
                 // Historical migrations can copy existing rows and build indexes.
@@ -2032,14 +2032,24 @@ pub(super) fn heal_default_guild_settings_conn(
         let global = read_settings_override_conn(&tx, GLOBAL_SCOPE)?;
         resolve_settings(&None, &global, defaults)
     };
-    let mut stmt =
-        tx.prepare("SELECT guild_id, settings FROM guild_settings WHERE guild_id != ?1")?;
-    let rows: Vec<(i64, String)> = stmt
-        .query_map(params![GLOBAL_SCOPE], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let mut stmt = tx.prepare(
+        "SELECT s.guild_id, s.settings, f.guild_id IS NOT NULL
+         FROM guild_settings s LEFT JOIN guild_write_fences f ON f.guild_id=s.guild_id
+         WHERE s.guild_id != ?1",
+    )?;
+    let rows: Vec<(i64, String, bool)> = stmt
+        .query_map(params![GLOBAL_SCOPE], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<std::result::Result<_, _>>()?;
     drop(stmt);
 
-    for (guild_id, json) in rows {
+    let mut deferred = false;
+    for (guild_id, json, fenced) in rows {
+        if fenced {
+            deferred = true;
+            continue;
+        }
         match parse_settings_override_json(guild_id, &json) {
             Some(ov) => {
                 let normalized = heal_settings_override(&ov, &parent);
@@ -2065,8 +2075,14 @@ pub(super) fn heal_default_guild_settings_conn(
              bumped config_version)"
         );
     }
+    // The checksum only covers settings, so clearing a fence cannot invalidate it.
+    // Leave the repair pending for the first bootstrap after the move.
+    if deferred {
+        invalidate_settings_heal_checksum_conn(&tx)?;
+    }
     tx.commit()?;
-
-    refresh_settings_heal_checksum_conn(conn)?;
+    if !deferred {
+        refresh_settings_heal_checksum_conn(conn)?;
+    }
     Ok(())
 }

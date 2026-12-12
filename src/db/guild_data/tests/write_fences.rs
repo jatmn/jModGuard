@@ -544,8 +544,6 @@ async fn former_bot_cannot_commit_settings_after_a_successor_freezes_the_guild()
     clock.advance(Duration::from_millis(ACTIVE_BOT_LEASE_TTL_MS as u64 + 1));
     let successor = claim(&f, &reg, &clock, 2).await;
     successor.raise_writer_epoch(2).await.unwrap();
-    freeze(&f, &successor, 10).await;
-
     assert_eq!(
         guild_enrollment(db, 10).await.unwrap().as_ref(),
         Some(tenant.scope.enrollment())
@@ -554,6 +552,32 @@ async fn former_bot_cannot_commit_settings_after_a_successor_freezes_the_guild()
     settings.prefix = "stale".into();
     let error = upsert_settings(db, 10, &settings).await.unwrap_err();
     assert!(lease_rejected(&error), "{error:#}");
+
+    // A database trigger rejects the statement before the commit-time lease
+    // check, including when the old pool subsequently regains the lease.
+    freeze(&f, &successor, 10).await;
+    let error = upsert_settings(db, 10, &settings).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("guild settings write fenced"),
+        "{error:#}"
+    );
+    clock.advance(Duration::from_millis(ACTIVE_BOT_LEASE_TTL_MS as u64 + 1));
+    assert!(
+        claim_active_bot(
+            db,
+            &format!("{:032x}", 1),
+            db.runtime.lease_time_ms(),
+            Default::default()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(db.leased_generation(), Some(3));
+    let error = upsert_settings(db, 10, &settings).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("guild settings write fenced"),
+        "{error:#}"
+    );
     assert_eq!(
         get_settings_primary(&f.catalog, 10).await.unwrap().prefix,
         "before"

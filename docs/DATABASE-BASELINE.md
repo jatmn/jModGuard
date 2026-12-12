@@ -329,3 +329,15 @@ can seek directly into a date range and paginate ties in row-ID order. The bot
 applies this index during the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
 to schema 38. The guild schema stays at 25. Rollback requires matching older
 binaries and a pre-upgrade backup.
+
+## Settings during guild moves
+
+Migration 0039 adds core triggers for settings inserts, updates and deletes
+and for nickname job creation and replacement. They honor existing move fences
+without rewriting rows. A worker can still acknowledge or record the outcome
+of a nickname edit already in flight. Startup skips repairs to frozen settings
+and retries them on the first bootstrap after the fence clears.
+
+Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
+to core schema 39. The guild schema stays at 26. Rollback requires matching
+older binaries and a pre-upgrade backup.
