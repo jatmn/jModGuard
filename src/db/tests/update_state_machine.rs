@@ -1,5 +1,9 @@
 //! Randomized update-store model: release checks, install requests, activation,
 //! failure, rollback and the apply lease against an in-memory oracle.
+//!
+//! The model covers an application component (`api`). WebUI keeps its desired
+//! release when an install fails and has its own source-reuse rules, so it is
+//! outside this model.
 
 use super::*;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -341,7 +345,8 @@ impl World {
             .unwrap();
         let owner = owner.map(|owner| OWNERS.iter().position(|o| *o == owner).unwrap());
         assert_eq!(Lease { owner, until }, self.lease, "{context}");
-        // A failed selection is cleared so no poll retries it.
+        // An application component's failed selection is cleared so no poll
+        // retries it. (WebUI keeps it; see the module note.)
         if self.row.state == "failed" {
             assert!(
                 self.row.error.is_some() && self.row.desired.is_none(),
@@ -368,8 +373,16 @@ async fn randomized_update_store_matches_install_rollback_and_lease_model() {
             },
         };
         for step in 0..200 {
-            // Checks go stale after two hours; leases last up to one.
-            world.now += world.rng.random_range(1..=2_400);
+            // Checks go stale after two hours; leases last up to one. Some ticks
+            // land one second either side of the freshness edge.
+            let edge = world
+                .row
+                .checked_at
+                .map(|checked| checked + 7_199 + world.rng.random_range(0..=1));
+            world.now = match edge {
+                Some(edge) if edge > world.now && world.rng.random_bool(0.3) => edge,
+                _ => world.now + world.rng.random_range(1..=2_400),
+            };
             let choice = world.rng.random_range(0..9);
             world.context = format!("seed={seed} step={step} choice={choice}");
             match choice {
