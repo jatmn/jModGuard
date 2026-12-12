@@ -1061,6 +1061,47 @@ mod tests {
         cleanup(&path);
     }
 
+    /// Conformance with tests/models/worker-lease-failover.smt2 (1): the local
+    /// window ends at least the safety margin before the stored expiry, so a
+    /// rival whose clock is within the margin cannot claim while this process
+    /// still acts. Renewal starts inside that window.
+    #[tokio::test]
+    async fn smt_worker_lease_failover_local_window_ends_a_margin_before_the_stored_expiry() {
+        let ttl_ms = db::ACTIVE_BOT_LEASE_TTL_MS;
+        let margin_ms = i64::try_from(LEASE_SAFETY_MARGIN.as_millis()).unwrap();
+        let window = Duration::from_millis(u64::try_from(ttl_ms).unwrap()) - LEASE_SAFETY_MARGIN;
+        assert!(margin_ms > 0 && margin_ms < ttl_ms);
+        assert!(RENEW_EVERY + RENEW_START_MARGIN < window);
+
+        let (path, db) = temp_db("smt_failover");
+        let holder = Activation::new();
+        let read_floor = holder.now_ms();
+        assert_eq!(
+            poll_writer_lock(&db, &holder).await.unwrap(),
+            WriterLockPoll::Ready
+        );
+        let now_after = holder.now_ms();
+        let remaining = holder.authority_remaining().expect("claim sets a deadline");
+        let row = db
+            .with_conn(|conn| db::meta_string_conn(conn, "active_bot_lease"))
+            .await
+            .unwrap()
+            .expect("lease row");
+        let expiry: i64 = row
+            .rsplit_once(' ')
+            .and_then(|(_, expires)| expires.parse().ok())
+            .expect("lease expiry");
+        assert!(expiry >= read_floor + ttl_ms);
+        assert!(remaining <= window);
+        let local_deadline = now_after + i64::try_from(remaining.as_millis()).unwrap();
+        assert!(
+            local_deadline <= expiry - margin_ms,
+            "local deadline {local_deadline} must end {margin_ms} ms before {expiry}"
+        );
+        drop(db);
+        cleanup(&path);
+    }
+
     #[tokio::test]
     async fn missing_control_secret_still_claims_the_lease_and_records_a_ban() {
         let (path, db) = temp_db("secret");

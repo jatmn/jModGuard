@@ -665,6 +665,8 @@ mod member_directory;
 
 mod server_names;
 
+mod worker_lease_failover;
+
 #[cfg(unix)]
 mod bunny_transfer;
 
