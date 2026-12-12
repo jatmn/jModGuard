@@ -6,7 +6,12 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 
 const USERS: i64 = 6;
-const GRACE_MS: i64 = 300_000;
+/// One clock jump makes every cleanup deadline and ban-attempt retry due.
+const GRACE_MS: i64 = if MEMBER_CLEANUP_GRACE_MS > PENDING_BAN_RETRY_MS {
+    MEMBER_CLEANUP_GRACE_MS
+} else {
+    PENDING_BAN_RETRY_MS
+};
 const ATTEMPT: &str = "cccccccccccccccccccccccccccccccc";
 
 /// The fields a directory reader can see for one user.
@@ -339,11 +344,16 @@ impl World {
         };
         let id = check.user_id;
         let answer = self.verification(&check);
+        let leave_before = self.users[&id].leave;
         if race {
             let event = self.pick_fresh(id);
             eprintln!("  race {event:?} before settling {check:?}");
             self.fresh(id, event).await;
         }
+        // A racing tokenless remove queues its own member check in this slot.
+        let replaced = check.kind == MemberVerifyKind::Member
+            && leave_before.is_none()
+            && self.users[&id].leave.is_some();
         let now = self.tick();
         let settled = self
             .store
@@ -358,10 +368,12 @@ impl World {
                         error.downcast_ref::<MemberSyncError>(),
                         Some(MemberSyncError::Stale)
                     ));
-                    self.store
+                    let refreshed = self
+                        .store
                         .refresh_stale_member_target_check(self.scope.clone(), check, now)
                         .await
                         .unwrap();
+                    assert_eq!(refreshed, !replaced);
                 }
             }
             return true;
@@ -395,7 +407,6 @@ impl World {
                 } else {
                     // Ban work moved the row. A current row gets a plain
                     // member check; a banned row is already absent.
-                    eprintln!("  superseded ambiguous departure for {id}");
                 }
             } else if row.current {
                 // Verified absence without a Gateway remove has no leave time.
