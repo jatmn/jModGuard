@@ -63,14 +63,14 @@ fn id_of(release: &Option<ComponentRelease>) -> Option<char> {
 struct Row {
     candidate: Option<char>,
     checked_at: Option<i64>,
-    check_failed: bool,
+    check_error: Option<String>,
     desired: Option<char>,
     installed: Option<char>,
     previous: Option<char>,
     installed_at: Option<i64>,
     observed_at: Option<i64>,
     state: String,
-    error: bool,
+    error: Option<String>,
 }
 
 impl Row {
@@ -78,20 +78,20 @@ impl Row {
         Self {
             candidate: id_of(&update.candidate),
             checked_at: update.checked_at,
-            check_failed: update.check_error.is_some(),
+            check_error: update.check_error.clone(),
             desired: id_of(&update.desired),
             installed: id_of(&update.installed),
             previous: id_of(&update.previous),
             installed_at: update.installed_at,
             observed_at: update.observed_at,
             state: update.state.clone(),
-            error: update.last_error.is_some(),
+            error: update.last_error.clone(),
         }
     }
 
     /// The owner install gate: a current, successful check of this exact digest.
     fn installable(&self, id: char, now: i64) -> bool {
-        !self.check_failed
+        self.check_error.is_none()
             && self
                 .checked_at
                 .is_some_and(|checked| checked <= now && now - checked < 7200)
@@ -134,19 +134,19 @@ impl World {
             2 => (None, None),
             _ => (Some(release(found)), None),
         };
-        let failed = error.is_some();
         let updated = record_update_check(
             &self.db,
             COMPONENT,
             "latest",
             candidate.clone(),
-            error,
+            error.clone(),
             self.now,
         )
         .await
         .unwrap();
         self.row.checked_at = Some(self.now);
-        self.row.check_failed = failed;
+        let failed = error.is_some();
+        self.row.check_error = error;
         if !failed {
             self.row.candidate = id_of(&candidate);
         }
@@ -167,7 +167,7 @@ impl World {
         if allowed {
             self.row.desired = Some(id);
             self.row.state = "queued".into();
-            self.row.error = false;
+            self.row.error = None;
         }
     }
 
@@ -197,7 +197,7 @@ impl World {
             self.row.installed = Some(id);
             self.row.observed_at = Some(self.now);
             self.row.state = "running".into();
-            self.row.error = false;
+            self.row.error = None;
         }
     }
 
@@ -217,7 +217,7 @@ impl World {
         if self.row.desired == Some(id) {
             self.row.desired = None;
             self.row.state = "failed".into();
-            self.row.error = true;
+            self.row.error = Some("spawn failed".into());
         }
     }
 
@@ -249,7 +249,7 @@ impl World {
         if !newer {
             self.row.desired = None;
             self.row.state = "failed".into();
-            self.row.error = true;
+            self.row.error = Some("readiness timed out".into());
         } else {
             self.row.state = "queued".into();
         }
@@ -343,7 +343,10 @@ impl World {
         assert_eq!(Lease { owner, until }, self.lease, "{context}");
         // A failed selection is cleared so no poll retries it.
         if self.row.state == "failed" {
-            assert!(self.row.error && self.row.desired.is_none(), "{context}");
+            assert!(
+                self.row.error.is_some() && self.row.desired.is_none(),
+                "{context}"
+            );
         }
     }
 }
