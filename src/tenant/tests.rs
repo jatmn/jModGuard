@@ -3482,3 +3482,81 @@ mod user_erasure {
         );
     }
 }
+
+async fn put_core_lease(db: &Db, value: String) {
+    db.with_conn(move |conn| {
+        conn.set_expected_lease_owner(None);
+        let mut tx = conn.transaction_primary_write()?;
+        tx.ensure_mutation_receipt()?;
+        tx.execute_bounded(
+            "INSERT INTO meta (key, value) VALUES ('active_bot_lease', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            crate::db::params![value],
+            4096,
+        )?;
+        tx.commit()
+    })
+    .await
+    .unwrap();
+}
+
+/// Conformance with tests/models/worker-lease-failover.smt2 item 8: the real
+/// deferred epoch retry of a displaced generation stops at the replacement's
+/// newer epoch and leaves it in place. The old owner's core row is put back
+/// first, so only the epoch refuses the retry.
+#[tokio::test(start_paused = true)]
+async fn smt_worker_lease_failover_deferred_epoch_retry_cannot_lower_the_epoch() {
+    let f = Fixture::new();
+    let refuse = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old_owner = "a".repeat(32);
+    let old_at = 1_900_000_000_000;
+    assert!(
+        db::claim_active_bot(&f.db, &old_owner, old_at, refuse())
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.db.leased_generation(), Some(1));
+    f.tenant.raise_held_writer_epoch().await.unwrap();
+    let store = f.tenant.store_for_guild(10).unwrap();
+    let old_handle = f.tenant.handle(&store).await.unwrap();
+
+    // A replacement process claims after the old row expires and raises.
+    let new_db = Db::open(&f.path, 2).unwrap();
+    let new_tenant = TenantRuntime::open(
+        &new_db,
+        &DbConfig {
+            path: f.path.clone(),
+            pool_size: 2,
+            ..DbConfig::default()
+        },
+        &GuildStoresConfig::default(),
+        &EvidenceConfig {
+            backend: "none".into(),
+            ..EvidenceConfig::default()
+        },
+    )
+    .unwrap();
+    let new_at = old_at + 10 * db::ACTIVE_BOT_LEASE_TTL_MS;
+    assert!(
+        db::claim_active_bot(&new_db, &"c".repeat(32), new_at, refuse())
+            .await
+            .unwrap()
+    );
+    assert_eq!(new_db.leased_generation(), Some(2));
+    new_tenant.raise_held_writer_epoch().await.unwrap();
+
+    put_core_lease(&f.db, format!("{old_owner} {new_at}")).await;
+    assert_eq!(f.db.leased_generation(), Some(1));
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        f.tenant.clone().retry_epoch_raise(1),
+    )
+    .await
+    .expect("the retry stops once it sees the newer epoch");
+    // Only the raise attempt's newer-epoch rejection ends it this way.
+    assert_eq!(end, EpochRetryEnd::NewerEpoch);
+
+    // A raise to 1 is refused only while the stored epoch is still above it.
+    let error = old_handle.raise_writer_epoch(1).await.unwrap_err();
+    assert!(writer_lease_rejected(&error), "{error:#}");
+}
