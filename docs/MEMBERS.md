@@ -188,6 +188,9 @@ When a tokenless remove arrives for a rejoined member, one paced user check
 resolves the membership instance. A confirmed absence closes that saved stay
 at the original remove event time and supplies its saved join date to the
 departure message; a still-present or newer stay is not reported as departed.
+If a ban check or pending-ban verification changes the row first, the remove
+event no longer applies. When that saved stay is still current, a second check
+is queued. Confirmed absence then has no known departure time.
 The queued check survives a bot restart. A ban observation alone can establish
 that the person is no longer a current member but cannot invent the departure
 time; a later matching remove may provide it.
