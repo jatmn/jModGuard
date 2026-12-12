@@ -345,6 +345,7 @@ pub struct SettingsBody {
     sync_nickname: bool,
 }
 
+#[tracing::instrument(name = "api.update_settings", skip_all, fields(guild_id = guild_id))]
 pub async fn update_settings(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -485,6 +486,7 @@ pub async fn get_rule(
     }))
 }
 
+#[tracing::instrument(name = "api.put_rule", skip_all, fields(guild_id = guild_id))]
 pub async fn put_rule(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -581,6 +583,7 @@ pub struct ScopeBody {
     scope: Option<String>,
 }
 
+#[tracing::instrument(name = "api.delete_rule", skip_all, fields(guild_id = guild_id))]
 pub async fn delete_rule(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -1497,6 +1500,11 @@ pub struct CopyBody {
     sections: Vec<String>,
 }
 
+#[tracing::instrument(
+    name = "api.copy_config",
+    skip_all,
+    fields(guild_id = guild_id, from_guild_id = body.from_guild_id)
+)]
 pub async fn copy_config(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -2092,6 +2100,11 @@ pub struct UnbanBody {
     reason: Option<String>,
 }
 
+#[tracing::instrument(
+    name = "api.unban",
+    skip_all,
+    fields(guild_id = guild_id, target_user_id = body.user_id)
+)]
 pub async fn unban(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -2130,6 +2143,11 @@ pub struct BanBody {
 
 /// Queue a real Discord ban. The bot rechecks the requester and the target,
 /// and records the ban and its case only after Discord confirms it.
+#[tracing::instrument(
+    name = "api.ban",
+    skip_all,
+    fields(guild_id = guild_id, target_user_id = body.user_id)
+)]
 pub async fn ban(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -2169,6 +2187,11 @@ pub struct BanReasonBody {
 
 /// Replace the jModGuard reason shown for one ban. Only our record changes:
 /// Discord keeps the reason it was given and the original stays on the row.
+#[tracing::instrument(
+    name = "api.edit_ban_reason",
+    skip_all,
+    fields(guild_id = guild_id, ban_id = ban_id)
+)]
 pub async fn edit_ban_reason(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -2425,6 +2448,7 @@ pub async fn actions(
     Ok(Json(jobs))
 }
 
+#[tracing::instrument(name = "api.cancel_action", skip_all, fields(guild_id = guild))]
 pub async fn cancel_action(
     State(app): State<Arc<ApiState>>,
     session: Session,

@@ -388,6 +388,11 @@ pub(crate) fn gateway_ban_audit_permit<'a>(
 }
 
 // Apply display attribution and emit the report after the eager lookup.
+#[tracing::instrument(
+    name = "bot.gateway.finish_ban",
+    skip_all,
+    fields(guild_id = guild_id.get(), target_user_id = banned_user.id.get())
+)]
 pub(crate) async fn finish_gateway_ban(
     app: &Arc<BotState>,
     sink: &impl logging::LogDelivery,
@@ -451,6 +456,15 @@ pub(crate) async fn finish_gateway_ban(
     }
 }
 
+#[tracing::instrument(
+    name = "bot.gateway.persist_ban_observation",
+    skip_all,
+    fields(
+        guild_id = enrollment.as_ref().map(|e| e.guild_id),
+        target_user_id = user,
+        owned_by_bot = owned_by_bot,
+    )
+)]
 pub(crate) async fn persist_gateway_ban_observation(
     app: &BotState,
     enrollment: Option<db::GuildEnrollment>,
@@ -495,6 +509,11 @@ pub(crate) async fn persist_gateway_ban_observation(
 }
 
 // Enqueue and reconcile with the enrollment captured by this audit callback.
+#[tracing::instrument(
+    name = "bot.gateway.reconcile_ban_audit",
+    skip_all,
+    fields(guild_id = guild, target_user_id = user, entry_id = entry_id)
+)]
 pub(crate) async fn reconcile_received_gateway_ban_audit(
     app: &Arc<BotState>,
     enrollment: Option<db::GuildEnrollment>,

@@ -986,3 +986,157 @@ async fn request_counter_skips_probes_and_counts_errors() {
     assert!(resources::peek_counter("api_4xx") > client_errors);
     assert!(resources::peek_counter("api_bytes_out") >= bytes + 4);
 }
+
+#[tokio::test]
+async fn http_request_span_records_matched_route_and_status_without_leaking_queries_or_probes() {
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tracing::instrument::WithSubscriber as _;
+
+    #[derive(Default)]
+    struct FieldRecorder(BTreeMap<String, String>);
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    type CapturedSpans = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
+
+    #[derive(Clone, Default)]
+    struct SpanCollector(CapturedSpans);
+    impl<S> tracing_subscriber::Layer<S> for SpanCollector
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut rec = FieldRecorder::default();
+            attrs.record(&mut rec);
+            if let Some(span) = ctx.span(id) {
+                span.extensions_mut().insert(rec.0);
+            }
+        }
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut rec = FieldRecorder::default();
+            values.record(&mut rec);
+            if let Some(span) = ctx.span(id) {
+                let mut exts = span.extensions_mut();
+                if let Some(fields) = exts.get_mut::<BTreeMap<String, String>>() {
+                    fields.extend(rec.0);
+                }
+            }
+        }
+        fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+            if let Some(span) = ctx.span(&id) {
+                let fields = span
+                    .extensions()
+                    .get::<BTreeMap<String, String>>()
+                    .cloned()
+                    .unwrap_or_default();
+                self.0.lock().push((span.name().to_owned(), fields));
+            }
+        }
+    }
+
+    let fx = fixture();
+    let router = crate::web::router(Arc::clone(&fx.app));
+
+    let collector = SpanCollector::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::Registry::default(),
+        collector.clone(),
+    ));
+
+    for uri in [
+        "/api/guilds/42/cases?code=oauth-secret-canary&state=csrf-canary",
+        "/api/guilds/42/config",
+        "/unmatched-secret-probe-canary",
+    ] {
+        router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .with_subscriber(dispatch.clone())
+            .await
+            .unwrap();
+    }
+
+    let spans = collector.0.lock();
+    let http_spans: Vec<_> = spans
+        .iter()
+        .filter(|(name, _)| name == "http.request")
+        .collect();
+    assert_eq!(http_spans.len(), 3);
+
+    let matched = &http_spans[0].1;
+    assert_eq!(matched.get("method").map(String::as_str), Some("GET"));
+    assert_eq!(
+        matched.get("route").map(String::as_str),
+        Some("/api/guilds/{guild_id}/cases")
+    );
+    assert_eq!(matched.get("status").map(String::as_str), Some("401"));
+    assert!(
+        matched.values().all(|v| !v.contains("oauth-secret-canary")
+            && !v.contains("csrf-canary")
+            && !v.contains("/42/")),
+        "matched request span leaked raw path or query: {matched:?}"
+    );
+
+    let config_http = &http_spans[1].1;
+    assert_eq!(
+        config_http.get("route").map(String::as_str),
+        Some("/api/guilds/{guild_id}/config")
+    );
+
+    let (_, cases_span) = spans
+        .iter()
+        .find(|(name, _)| name == "api.cases.list")
+        .expect("expected api.cases.list handler span");
+    assert_eq!(
+        cases_span.get("guild_id").map(String::as_str),
+        Some("42"),
+        "handler span must record extracted guild_id: {cases_span:?}"
+    );
+
+    let (_, auth_span) = spans
+        .iter()
+        .find(|(name, _)| name == "api.auth.guild_scope")
+        .expect("expected api.auth.guild_scope span");
+    assert_eq!(
+        auth_span.get("guild_id").map(String::as_str),
+        Some("42"),
+        "auth span must record guild_id: {auth_span:?}"
+    );
+
+    let unmatched = &http_spans[2].1;
+    assert_eq!(unmatched.get("method").map(String::as_str), Some("GET"));
+    assert_eq!(unmatched.get("route"), None);
+    assert_eq!(unmatched.get("status").map(String::as_str), Some("404"));
+    assert!(
+        unmatched
+            .values()
+            .all(|v| !v.contains("unmatched-secret-probe-canary")),
+        "unmatched 404 span leaked raw probe path: {unmatched:?}"
+    );
+}
