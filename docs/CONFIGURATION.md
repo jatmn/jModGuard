@@ -315,12 +315,15 @@ deployment backups from **Administration → Database backups** (`/administratio
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure. The
   rollback re-arms the restore fence first. If it cannot, it does not replay
-  the pre-restore backup: evidence objects the restore added are still
-  removed, the live database keeps the restored content, and the restore
-  journal is marked `recovery_required`. The bot stays in maintenance and the
-  next start replays the pre-restore backup from the journal. If the fence
-  still cannot be armed, the restore job's error says so, because other
-  processes can write until that restart.
+  the pre-restore backup: it still tries to remove evidence objects the
+  restore added (a failed removal is logged and the object is left behind),
+  the live database keeps the restored content, and the restore journal is
+  marked `recovery_required`. The bot stays in maintenance and the next start
+  arms the fence and replays the pre-restore backup from the journal. If the
+  fence still cannot be armed, the restore job's error says so, because other
+  processes can write until that restart. A restore whose journal cannot be
+  removed afterwards is not reported as a success: the next start would
+  replay the pre-restore backup over it, so it also stays in maintenance.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.

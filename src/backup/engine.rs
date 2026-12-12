@@ -41,6 +41,10 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_rollback_rearm: bool,
     /// Whether restore_fence was armed when the rollback replay started.
     pub(crate) fence_at_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
+    /// Make removing the pending-restore journal fail.
+    pub(crate) fail_journal_clear: bool,
+    /// The core restore_fence value when startup recovery began replaying.
+    pub(crate) fence_at_recovery: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
@@ -802,8 +806,32 @@ fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<
     Ok(())
 }
 
-fn clear_pending_journal(dir: &Path) {
-    let _ = std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE));
+/// Arm `meta.restore_fence` through a raw libSQL connection.
+async fn arm_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remove the pending-restore journal. A journal that is already gone is fine;
+/// any other failure leaves it in place, and the next start would replay the
+/// pre-restore backup from it.
+fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_journal_clear)
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::other("injected journal removal failure"));
+    }
+    match std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 #[derive(Debug)]
@@ -823,6 +851,13 @@ pub enum RestoreApplyError {
         rollback_error: String,
         pre_restore_backup: Box<ExportArtifactSummary>,
     },
+    /// The restore was applied, but its pending-restore journal could not be
+    /// removed, so the next start would replay the pre-restore backup over it.
+    /// Not reported as success; the deployment stays in maintenance.
+    JournalNotCleared {
+        journal_error: String,
+        pre_restore_backup: Box<ExportArtifactSummary>,
+    },
 }
 
 impl RestoreApplyError {
@@ -834,12 +869,18 @@ impl RestoreApplyError {
             }
             | Self::RollbackFailed {
                 pre_restore_backup, ..
+            }
+            | Self::JournalNotCleared {
+                pre_restore_backup, ..
             } => Some(pre_restore_backup.as_ref()),
         }
     }
 
     pub fn requires_manual_recovery(&self) -> bool {
-        matches!(self, Self::RollbackFailed { .. })
+        matches!(
+            self,
+            Self::RollbackFailed { .. } | Self::JournalNotCleared { .. }
+        )
     }
 }
 
@@ -858,6 +899,10 @@ impl std::fmt::Display for RestoreApplyError {
             } => write!(
                 f,
                 "restore failed ({cause}) and automatic rollback also failed ({rollback_error}); deployment remains in maintenance mode — download the pre-restore backup for manual recovery"
+            ),
+            Self::JournalNotCleared { journal_error, .. } => write!(
+                f,
+                "restore was applied, but its recovery journal could not be removed ({journal_error}); the next start would replay the pre-restore backup over it, so the deployment remains in maintenance mode"
             ),
         }
     }
@@ -1078,7 +1123,12 @@ where
                     }
                 }
             }
-            clear_pending_journal(journal_dir);
+            if let Err(error) = clear_pending_journal(journal_dir) {
+                return Err(RestoreApplyError::JournalNotCleared {
+                    journal_error: error.to_string(),
+                    pre_restore_backup: Box::new(pre_restore),
+                });
+            }
             on_phase(RestorePhase::Complete, "Restore and bootstrap completed");
             let mut guild_versions = BTreeMap::new();
             for s in &preview.guild_stores {
@@ -1102,8 +1152,12 @@ where
             // Evidence objects are not fenced database rows, so this runs
             // whether or not the database rollback below can proceed.
             for key in &written_evidence_keys {
-                if !pre_existing_evidence_keys.contains(key) {
-                    let _ = tenant.delete_evidence_for_rollback(key).await;
+                if !pre_existing_evidence_keys.contains(key)
+                    && let Err(error) = tenant.delete_evidence_for_rollback(key).await
+                {
+                    tracing::warn!(
+                        "rollback could not remove evidence object {key} written by the failed restore: {error:#}"
+                    );
                 }
             }
             // Bootstrap deletes restore_fence before the audit merge and guild
@@ -1158,7 +1212,13 @@ where
             .await;
             match rollback_result {
                 Ok(_) => {
-                    clear_pending_journal(journal_dir);
+                    // A journal left behind only makes the next start replay the
+                    // same pre-restore backup again.
+                    if let Err(error) = clear_pending_journal(journal_dir) {
+                        tracing::warn!(
+                            "rolled back, but the recovery journal could not be removed: {error}"
+                        );
+                    }
                     Err(RestoreApplyError::RolledBack {
                         cause,
                         pre_restore_backup: Box::new(pre_restore),
@@ -1234,6 +1294,38 @@ pub async fn recover_interrupted_restore_before_open(
             .await
             .context("failed opening local core DB for startup restore recovery")?
     };
+    // Fence other processes before the first recovery write. Replay keeps the
+    // live restore_fence row, so it stays armed until recovery clears it. A
+    // restore never drops `meta`; if it is missing anyway there is nothing to
+    // arm yet, and the fence is armed once the core part has been replayed.
+    if let Err(error) = arm_raw_restore_fence(&core_raw.connect()?).await {
+        if !error.to_string().contains("no such table: meta") {
+            return Err(
+                error.context("failed to arm restore_fence before startup restore recovery")
+            );
+        }
+        tracing::warn!(
+            "core meta table is missing; startup recovery arms restore_fence after the core replay"
+        );
+    }
+    #[cfg(test)]
+    if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_recovery.clone()) {
+        // A missing `meta` table reads as no fence.
+        let fence = match core_raw
+            .connect()?
+            .query("SELECT value FROM meta WHERE key = 'restore_fence'", ())
+            .await
+        {
+            Ok(mut rows) => rows
+                .next()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.get::<String>(0).ok()),
+            Err(_) => None,
+        };
+        *slot.lock() = fence;
+    }
 
     // Resolve configured guild stores (including those whose ID is discovered from
     // their on-disk/remote `store_identity` row) and validate every archive target
@@ -1415,6 +1507,11 @@ pub async fn recover_interrupted_restore_before_open(
                     .take()
                     .context("db part end without active startup recovery target")?;
                 finalize_database_restore(&a.conn, a.remote, &a.schema, &a.sequences).await?;
+                if a.schema.target == DbTarget::Core {
+                    arm_raw_restore_fence(&a.conn)
+                        .await
+                        .context("failed to arm restore_fence after the core recovery replay")?;
+                }
             }
             TAG_EVIDENCE_META => {
                 let meta: EvidenceObjectHeader = serde_json::from_slice(&payload)?;
@@ -1463,11 +1560,16 @@ pub async fn recover_interrupted_restore_before_open(
     }
 
     // Clear restore_fence in recovered core DB so normal startup bootstrap can open it.
+    // If that fails, keep the journal so the next start retries recovery.
     let conn = core_raw.connect()?;
-    let _ = conn
-        .execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
-        .await;
-    clear_pending_journal(recovery_dir);
+    conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
+        .await
+        .context("failed to clear restore_fence after startup restore recovery")?;
+    if let Err(error) = clear_pending_journal(recovery_dir) {
+        tracing::warn!(
+            "startup recovery finished, but the recovery journal could not be removed; the next start replays it again: {error}"
+        );
+    }
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
@@ -1524,7 +1626,11 @@ pub async fn recover_interrupted_restore_on_startup(
     )
     .await
     .context("startup recovery from pre-restore backup failed")?;
-    clear_pending_journal(recovery_dir);
+    if let Err(error) = clear_pending_journal(recovery_dir) {
+        tracing::warn!(
+            "startup recovery finished, but the recovery journal could not be removed; the next start replays it again: {error}"
+        );
+    }
     let _ = crate::db::record_backup_audit(
         core,
         crate::db::BackupAuditInsert {

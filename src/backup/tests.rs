@@ -1126,6 +1126,12 @@ async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_
 
 #[tokio::test]
 async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply() {
+    // Crash after bootstrap cleared the fence, and crash with `meta` gone.
+    startup_recovery_after_crash(false).await;
+    startup_recovery_after_crash(true).await;
+}
+
+async fn startup_recovery_after_crash(drop_meta: bool) {
     let dir = TempFixtureDir::new("startup-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, true);
     let ev_root = dir.join("evidence");
@@ -1202,7 +1208,13 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     // Simulate a crash mid-replay after dropping core tables and deleting local evidence!
     {
         let conn = core.raw_database().connect().unwrap();
-        conn.execute("DROP TABLE meta", ()).await.unwrap();
+        if drop_meta {
+            conn.execute("DROP TABLE meta", ()).await.unwrap();
+        } else {
+            conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
+                .await
+                .unwrap();
+        }
         conn.execute("DROP TABLE events", ()).await.unwrap();
     }
     tenant.delete_evidence_for_rollback(&obj_key).await.unwrap();
@@ -1225,15 +1237,27 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
         storage_id,
         ..EvidenceConfig::default()
     };
-    let recovered = recover_interrupted_restore_before_open(
-        &db_cfg,
-        &GuildStoresConfig::default(),
-        &ev_cfg,
-        &recovery_dir,
-    )
-    .await
-    .unwrap();
+    let hooks = super::engine::RestoreTestHooks::default();
+    let recovered = super::engine::RESTORE_TEST_HOOKS
+        .scope(
+            hooks.clone(),
+            recover_interrupted_restore_before_open(
+                &db_cfg,
+                &GuildStoresConfig::default(),
+                &ev_cfg,
+                &recovery_dir,
+            ),
+        )
+        .await
+        .unwrap();
     assert!(recovered);
+    // With `meta` present the fence is armed before the first recovery write.
+    let expected_fence = if drop_meta { None } else { Some("1") };
+    assert_eq!(
+        hooks.fence_at_recovery.lock().as_deref(),
+        expected_fence,
+        "startup recovery must arm restore_fence before replaying"
+    );
     assert!(!recovery_dir.join("pending-restore.json").exists());
 
     // Normal Db::open + TenantRuntime::open succeed and core, guild store, and evidence are intact!
@@ -1418,6 +1442,45 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
         epoch, 1,
         "restored guild_writer_epoch must match destination's confirmed writer generation"
     );
+}
+
+/// Conformance with tests/models/backup-restore-lifecycle.smt2 item 3: a
+/// restore whose recovery journal cannot be removed is not reported as a
+/// success, because the next start would replay the pre-restore backup over it.
+#[tokio::test]
+async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
+    let dir = TempFixtureDir::new("stuck-journal");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let journal_path = dir.join("pending-restore.json");
+    insert_event(&core, "archived").await;
+    let archive = dir.join("stuck-journal.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+    insert_event(&core, "live-only").await;
+    let pre = dir.join("pre-stuck-journal.jmgbak");
+    core.set_restore_fence(true).await.unwrap();
+    let hooks = RestoreTestHooks {
+        fail_journal_clear: true,
+        ..RestoreTestHooks::default()
+    };
+    let error = RESTORE_TEST_HOOKS
+        .scope(
+            hooks,
+            apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+        "{error}"
+    );
+    assert!(error.requires_manual_recovery());
+    assert!(error.pre_restore_backup().is_some());
+    assert!(journal_path.exists());
+    assert_eq!(event_data(&core).await, "archived");
 }
 
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 items 5 and 6:

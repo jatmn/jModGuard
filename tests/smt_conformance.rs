@@ -496,6 +496,10 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
                 ),
                 (
                     "src/backup/tests.rs",
+                    "smt_backup_restore_lifecycle_stuck_journal_is_not_success",
+                ),
+                (
+                    "src/backup/tests.rs",
                     "startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply",
                 ),
                 (
