@@ -570,6 +570,11 @@ impl ApiState {
         }
     }
 
+    #[tracing::instrument(
+        name = "api.control.commit",
+        skip_all,
+        fields(actor_user_id, read_only = self.db.is_read_only())
+    )]
     pub async fn commit_actor(
         &self,
         actor_user_id: i64,

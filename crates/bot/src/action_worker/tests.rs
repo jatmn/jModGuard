@@ -5299,3 +5299,116 @@ async fn queued_ban_checks_discord_lookup_and_timeout_responses() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn action_execute_span_records_ids_and_kind_without_leaking_reason() {
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tracing::instrument::WithSubscriber as _;
+
+    #[derive(Default)]
+    struct FieldRecorder(BTreeMap<String, String>);
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    type CapturedSpans = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
+
+    #[derive(Clone, Default)]
+    struct SpanCollector(CapturedSpans);
+    impl tracing::Subscriber for SpanCollector {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let mut rec = FieldRecorder::default();
+            attrs.record(&mut rec);
+            let mut spans = self.0.lock();
+            spans.push((attrs.metadata().name().to_owned(), rec.0));
+            tracing::span::Id::from_u64(spans.len() as u64)
+        }
+        fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            let mut rec = FieldRecorder::default();
+            values.record(&mut rec);
+            let mut spans = self.0.lock();
+            if let Some((_, fields)) = spans.get_mut((span.into_u64() - 1) as usize) {
+                fields.extend(rec.0);
+            }
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct OkBanDiscord;
+    #[serenity::async_trait]
+    impl DiscordActions for OkBanDiscord {
+        async fn membership_matches(&self, _: &BotAction) -> Result<bool> {
+            Ok(true)
+        }
+        async fn authorized(&self, _: &BotAction) -> Result<bool> {
+            Ok(true)
+        }
+        async fn valid_log_channel(&self, _: i64, _: i64) -> Result<bool> {
+            Ok(true)
+        }
+        async fn unban(&self, _: i64, _: i64, _: &str) -> Outcome {
+            Outcome::succeeded("unbanned")
+        }
+        async fn ban(&self, _: i64, _: i64, _: u8, _: &str) -> Outcome {
+            Outcome::succeeded("banned")
+        }
+    }
+
+    let f = Fixture::new();
+    let reason_canary = "private-moderation-reason-canary-xyz";
+    let job = f
+        .enqueue(
+            10,
+            "span-test-ban",
+            Action::Ban {
+                user_id: 999,
+                reason: reason_canary.to_owned(),
+                delete_message_days: 0,
+                duration_minutes: None,
+            },
+        )
+        .await;
+    let claim = db::claim_bot_action(&f.db, now()).await.unwrap().unwrap();
+    let collector = SpanCollector::default();
+    let dispatch = tracing::Dispatch::new(collector.clone());
+
+    execute(&f.db, &OkBanDiscord, &claim, &WorkerLimits::default())
+        .with_subscriber(dispatch)
+        .await
+        .unwrap();
+
+    let spans = collector.0.lock();
+    let (_, fields) = spans
+        .iter()
+        .find(|(name, _)| name == "bot.action.execute")
+        .expect("expected bot.action.execute span");
+    assert_eq!(
+        fields.get("action_id").map(String::as_str),
+        Some(job.id.as_str())
+    );
+    assert_eq!(fields.get("guild_id").map(String::as_str), Some("10"));
+    assert_eq!(fields.get("kind").map(String::as_str), Some("ban"));
+    assert!(
+        fields.values().all(|v| !v.contains(reason_canary)),
+        "bot.action.execute span leaked moderation reason: {fields:?}"
+    );
+}

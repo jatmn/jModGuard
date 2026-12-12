@@ -2704,6 +2704,7 @@ where
     };
 
     uncacheable_response_headers(outer_route_builder().into_router().merge(sessioned))
+        .route_layer(axum::middleware::from_fn(resources::record_matched_route))
         .layer(axum::middleware::from_fn(resources::count_request))
         .with_state(app.clone())
 }
@@ -3302,6 +3303,7 @@ pub async fn guild_scope(
 
 /// [`guild_scope`] for a route that a role-mapped `need` level may also use.
 /// Global scope stays owner-only.
+#[tracing::instrument(name = "api.auth.guild_scope", skip_all, fields(guild_id, access = ?need))]
 pub async fn guild_scope_at(
     app: &Arc<ApiState>,
     session: &Session,

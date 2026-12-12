@@ -233,6 +233,7 @@ fn parse_case_id(id: &str) -> ApiResult<CaseId> {
     CaseId::try_from(id.to_owned()).map_err(|_| ApiError(anyhow::anyhow!("invalid case id")))
 }
 
+#[tracing::instrument(name = "api.cases.list", skip_all, fields(guild_id))]
 pub async fn list_cases(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -452,6 +453,7 @@ pub async fn list_history(
     Ok(Json(CaseHistoryResponse { history, names }))
 }
 
+#[tracing::instrument(name = "api.cases.add_note", skip_all, fields(guild_id))]
 pub async fn add_note(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -484,6 +486,7 @@ pub async fn add_note(
     Ok(Json(CaseNoteResponse { result }))
 }
 
+#[tracing::instrument(name = "api.cases.delete", skip_all, fields(guild_id))]
 pub async fn delete_case(
     State(app): State<Arc<ApiState>>,
     session: Session,

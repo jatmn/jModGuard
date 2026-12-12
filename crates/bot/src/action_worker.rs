@@ -547,8 +547,28 @@ async fn finish_validation_outcome(db: &Db, job: &BotAction, code: &str) -> Resu
     Ok(())
 }
 
+fn action_kind_label(action: &Action) -> &'static str {
+    match action {
+        Action::Ban { .. } => "ban",
+        Action::Unban { .. } => "unban",
+        Action::SetLogChannel { .. } => "set_log_channel",
+        Action::MemberSync { .. } => "member_sync",
+        Action::LeaveGuild {} => "leave_guild",
+    }
+}
+
 /// Execute only an admitted claim. The final transaction checks the claim again;
 /// direct log configuration changes may supersede this operation while HTTP runs.
+#[tracing::instrument(
+    name = "bot.action.execute",
+    skip_all,
+    fields(
+        action_id = %job.id,
+        guild_id = job.guild_id,
+        actor_id = job.actor_id,
+        kind = action_kind_label(&job.action),
+    )
+)]
 async fn execute_inner(
     db: &Db,
     tenant: Option<&crate::tenant::TenantRuntime>,
@@ -1179,6 +1199,7 @@ async fn drain_with_advisory_db(
     drain_actions_then_expire_bans(app, discord, limits, first_claim).await
 }
 
+#[tracing::instrument(name = "bot.action.drain_cycle", skip_all)]
 async fn drain_actions_then_expire_bans(
     app: &crate::state::BotState,
     discord: &impl DiscordActions,
@@ -1515,6 +1536,14 @@ async fn expiry_membership(
     Ok(ExpiryMembership::Changed)
 }
 
+#[tracing::instrument(
+    name = "bot.action.dispatch_expired_ban",
+    skip_all,
+    fields(
+        guild_id = claimed.0.enrollment.guild_id,
+        target_user_id = claimed.0.user,
+    )
+)]
 async fn dispatch_expired_ban(
     db: &Db,
     app: Option<&crate::state::BotState>,

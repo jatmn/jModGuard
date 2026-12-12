@@ -1574,6 +1574,11 @@ async fn queue_webui_install(
     }
 }
 
+#[tracing::instrument(
+    name = "api.updates.install",
+    skip_all,
+    fields(launcher = input.launcher, component = tracing::field::Empty)
+)]
 pub async fn install(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -1593,6 +1598,7 @@ pub async fn install(
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid update target"));
     }
+    tracing::Span::current().record("component", input.component.as_str());
     let record = db::component_update(&app.db, &input.component)
         .await
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "update state unavailable"))?;

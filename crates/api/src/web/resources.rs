@@ -541,9 +541,28 @@ fn breakdowns(labelled: &BTreeMap<String, BTreeMap<String, u64>>) -> Value {
         .into()
 }
 
+/// Records the matched Axum route template on the active `http.request` span.
+/// Keeping only the route template avoids unbounded cardinality and never logs
+/// user-supplied path segments or query strings.
+pub async fn record_matched_route(request: Request, next: Next) -> Response {
+    if let Some(matched) = request.extensions().get::<axum::extract::MatchedPath>() {
+        tracing::Span::current().record("route", matched.as_str());
+    }
+    next.run(request).await
+}
+
 /// Counts this API's requests: total, 4xx and 5xx, latency to response
 /// headers, and response bytes when the length is known. Liveness and
 /// readiness probes are not counted.
+#[tracing::instrument(
+    name = "http.request",
+    skip_all,
+    fields(
+        method = %request.method(),
+        route = tracing::field::Empty,
+        status = tracing::field::Empty,
+    )
+)]
 pub async fn count_request(request: Request, next: Next) -> Response {
     let probe = matches!(
         request.uri().path(),
@@ -551,6 +570,7 @@ pub async fn count_request(request: Request, next: Next) -> Response {
     );
     let started = Instant::now();
     let response = next.run(request).await;
+    tracing::Span::current().record("status", response.status().as_u16());
     if probe {
         return response;
     }

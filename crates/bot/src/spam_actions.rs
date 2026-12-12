@@ -325,6 +325,16 @@ pub(crate) async fn report(app: &Arc<BotState>, ctx: &Context, found: Match) -> 
     .await
 }
 
+#[tracing::instrument(
+    name = "bot.spam.enforce",
+    skip_all,
+    fields(
+        guild_id = found.guild,
+        target_user_id = found.author,
+        rule = %rule,
+        kind = ?found.kind,
+    )
+)]
 pub(crate) async fn enforce(
     app: &Arc<BotState>,
     http: Arc<serenity::http::Http>,
@@ -1154,6 +1164,15 @@ struct SpamBanDispatch<'a> {
 
 /// Discord ban, then the case and the core mirror. Capture is last so a slow
 /// download cannot delay or drop the mirror.
+#[tracing::instrument(
+    name = "bot.spam.dispatch_ban",
+    skip_all,
+    fields(
+        guild_id = dispatch.found.guild,
+        target_user_id = dispatch.found.author,
+        rule = %dispatch.rule,
+    )
+)]
 async fn dispatch_spam_ban<B>(
     app: &Arc<BotState>,
     enrollment: crate::db::GuildEnrollment,

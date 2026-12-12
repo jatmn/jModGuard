@@ -1342,6 +1342,15 @@ pub async fn execute_pending(
 }
 
 /// [`execute_pending`] for a caller that already holds the HTTP client and cache.
+#[tracing::instrument(
+    name = "bot.automod.execute_pending",
+    skip_all,
+    fields(
+        guild_id = invocation.guild_id.get(),
+        target_user_id = invocation.target.id.get(),
+        rule_id = %invocation.pending.rule_id,
+    )
+)]
 pub(crate) async fn execute_pending_with(
     app: &Arc<BotState>,
     http: &Arc<serenity::http::Http>,
@@ -2018,6 +2027,16 @@ struct LiveExecutionContext<'a> {
 }
 
 /// The enforcement path of [`execute_pending_with`], after the dry-run decision.
+#[tracing::instrument(
+    name = "bot.automod.execute_live",
+    skip_all,
+    fields(
+        guild_id = ctx.guild_id.get(),
+        target_user_id = ctx.target.id.get(),
+        rule_id = %ctx.pending.rule_id,
+        action = %ctx.rule.action,
+    )
+)]
 async fn execute_live<'a>(
     app: &Arc<BotState>,
     http: &Arc<serenity::http::Http>,
