@@ -3948,6 +3948,8 @@ mod configuration_reads;
 
 mod guild_stores;
 
+mod update_state_machine;
+
 #[test]
 fn image_test_rule_writes_reject_punishment_before_changing_configuration() {
     let (path, db) = open_tmp_db("image_test_rule_validation");
