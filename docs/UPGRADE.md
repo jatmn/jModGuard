@@ -97,6 +97,11 @@ Env overrides (`JMODGUARD_*`) still win over the file.
 
 ## 5. Rollout order
 
+Before starting or resuming a guild move, apply the
+[settings writer restrictions](GUILD-STORES.md#settings-writers-during-an-upgrade)
+on every host. Keep older writers stopped and block their restart, failover and
+restore until the move finishes and both core and guild fences have cleared.
+
 With the launcher-aware coordinated-update baseline installed, supported in-container upgrades
 use **Administration → Updates → Update bot and API together / recovery**.
 Paired upgrades need revision-38 launchers on both containers, a revision-38
@@ -148,7 +153,12 @@ Publish matching frontend/API artifacts and reload older settings pages.
 
 ## 7. Rollback
 
-If the upgrade fails:
+**Do not follow the rollback steps below while a guild move is fenced.** Keep
+the [deployment restrictions](GUILD-STORES.md#settings-writers-during-an-upgrade)
+in place and recover forward with the approved pair or a compatible newer pair.
+Restoring a pre-upgrade backup can discard the fence or the triggers that enforce it.
+
+If the upgrade fails and no move is fenced, follow these steps.
 
 1. Stop both new processes.
 2. Restore the local DB files or remote database backup taken in step 2.

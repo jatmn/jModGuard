@@ -174,10 +174,26 @@ nickname job. The guard applies in every move phase, including when a previous
 writer regains the bot lease. Workers can still settle requests already sent
 to Discord.
 
-Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
-before publishing a fence or resuming an interrupted move. Keep existing fence
-rows intact. Drain older writers before migration because schema 38 and earlier
-rely on application checks. The application has no live move orchestrator.
+**Block restarts, restores and rollbacks to older builds on every host until
+the move fences clear.** The application has no live move orchestrator. Set
+these deployment and recovery controls before publishing a fence or resuming
+an interrupted move.
+
+1. Drain and stop older writers before migration. Disable their restart and
+   failover jobs, including on standby hosts. Restrict deployment and restore
+   permissions to the approved release pair. Block automated rollback and
+   pre-upgrade database restores. Restoring schema 38 would remove the guard.
+2. Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery).
+   Keep existing fence rows intact. Pin the bot and API image digests and check
+   the installed and running executables as well as the base images. Confirm
+   core schema 39 or later and verify that the approved bot holds the lease.
+   If any older writer can still start, leave the move paused.
+3. Keep these controls in place through crash recovery. Use the approved pair
+   or a compatible newer pair for recovery. Before lifting the restrictions,
+   confirm that the move is complete. Check the core primary for a
+   `guild_write_fences` row and each affected guild store's primary for a
+   `guild_local_write_fence` row. Both checks must show no fence for the
+   guild. Never delete a fence to enable rollback.
 
 ## Activation and recovery limits
 
