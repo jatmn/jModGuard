@@ -29,8 +29,9 @@ fn expiry(row: &str) -> i64 {
 /// - (6) the commit re-read and a rival claim split exactly at the expiry
 /// - (7) a displaced owner's renewal never matches, even with its id back in
 ///   the row, because the fresh claim raised the generation
-/// - (8) a deferred epoch retry cannot lower the guild epoch, so the old
-///   generation cannot commit after the replacement
+/// - (8) once the replacement raises the guild epoch, the old generation's
+///   commit is refused by the epoch check (its core row is put back, so the
+///   lease re-read passes), and its deferred epoch retry cannot lower it
 /// - (10) the old owner's exit release leaves the replacement's row
 /// - (11) a graceful release lets a replacement claim before the old expiry
 #[tokio::test]

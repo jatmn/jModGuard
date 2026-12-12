@@ -126,41 +126,59 @@
 (check-sat)
 (pop)
 
-; 7. A displaced owner's renewal never matches again (unsat). A fresh claim
-;    (row absent, expired, or foreign) writes generation stored + 1; renewals
-;    and releases keep it, and restores preserve the live value, so the
-;    stored generation never falls. The CAS needs the armed generation.
+; Stored active_bot_generation over an unrolled history (no monotonicity is
+; assumed). claim_active_bot writes stored + 1 on a fresh claim (row absent,
+; expired, or foreign); a renewal and a release keep it; a restore keeps the
+; live meta row (PRESERVED_CORE_META_KEYS in src/backup/sql.rs; the restore
+; side is covered by tests/models/backup-restore-lifecycle.smt2). Between A's claim and B's claim,
+; and after B's claim, any of these may happen: op 0 renew, 1 release,
+; 2 restore, 3 another fresh claim.
+(define-fun step_gen ((op Int) (g Int)) Int (ite (= op 3) (+ g 1) g))
+(declare-const gen_0 Int)
+(declare-const op_1 Int)
+(declare-const op_2 Int)
+(declare-const op_3 Int)
+(assert (>= gen_0 0))
+(assert (and (<= 0 op_1 3) (<= 0 op_2 3) (<= 0 op_3 3)))
+(define-fun gen_a () Int (+ gen_0 1))
+(define-fun gen_1 () Int (step_gen op_1 gen_a))
+(define-fun gen_2 () Int (step_gen op_2 gen_1))
+(define-fun gen_b () Int (+ gen_2 1))
+(define-fun gen_3 () Int (step_gen op_3 gen_b))
+
+; ACTIVE_BOT_LEASE_CAS for a renewal or a commit re-arm: the owner prefix and
+; the armed generation must both match the stored row.
+(define-fun cas_matches ((owner_ok Bool) (stored_gen Int) (armed Int)) Bool
+  (and owner_ok (= stored_gen armed)))
+
+; 7. A displaced owner's renewal never matches again (unsat), even with its
+;    own id written back into the row (owner_ok true).
 (push)
-(declare-const gen_a Int)
-(declare-const gen_before_b Int)
-(declare-const gen_now Int)
-(assert (>= gen_a 1))
-(assert (>= gen_before_b gen_a))
-(define-fun gen_b () Int (+ gen_before_b 1))
-(assert (>= gen_now gen_b))
-(assert (= gen_now gen_a))
+(assert (cas_matches true gen_3 gen_a))
 (check-sat)
 (pop)
 
-; Guild writer epoch: raise_writer_epoch leaves a higher stored epoch in place
-; (and reports a lost lease); a guild commit needs epoch == the generation
-; captured at checkout. Store events are serialized by the guild writer lock.
+; Guild writer epoch (GuildDataStore::raise_writer_epoch): equal is a no-op,
+; a higher stored epoch is refused, otherwise the epoch is raised to the
+; generation. A guild commit passes reject_unless_writer_epoch only when the
+; stored epoch equals the generation captured at checkout. Store events are
+; serialized by the guild writer lock. The starting epoch is unconstrained.
 (define-fun raise_epoch ((stored Int) (generation Int)) Int
   (ite (> generation stored) generation stored))
-(declare-const g_old Int)
-(declare-const g_new Int)
+(define-fun commit_ok ((stored Int) (generation Int)) Bool (= stored generation))
 (declare-const epoch_0 Int)
-(assert (and (>= g_old 1) (> g_new g_old) (>= epoch_0 0) (<= epoch_0 g_old)))
+(assert (>= epoch_0 0))
 
-; 8. No stale guild write after the replacement writes (unsat). The old owner
-;    raised to g_old; the replacement raised to g_new and committed; then the
-;    old owner's deferred epoch retry ran again before its stale commit.
+; 8. No stale guild commit after the replacement raises (unsat). The old
+;    owner (gen_a) raised; the replacement (gen_b) raised and committed; the
+;    old owner then commits, either directly or after its deferred epoch retry.
 (push)
-(define-fun epoch_after_old () Int (raise_epoch epoch_0 g_old))
-(define-fun epoch_after_new () Int (raise_epoch epoch_after_old g_new))
-(define-fun epoch_after_retry () Int (raise_epoch epoch_after_new g_old))
-(assert (= epoch_after_new g_new))
-(assert (= epoch_after_retry g_old))
+(define-fun epoch_after_old () Int (raise_epoch epoch_0 gen_a))
+(define-fun epoch_after_new () Int (raise_epoch epoch_after_old gen_b))
+(define-fun epoch_after_retry () Int (raise_epoch epoch_after_new gen_a))
+(assert (commit_ok epoch_after_new gen_b))
+(assert (or (commit_ok epoch_after_new gen_a)
+            (commit_ok epoch_after_retry gen_a)))
 (check-sat)
 (pop)
 
@@ -168,12 +186,12 @@
 ;    rewinds the epoch, and the old generation commits after the replacement.
 (push)
 (define-fun upsert ((stored Int) (generation Int)) Int generation)
-(define-fun epoch_new () Int (upsert (upsert epoch_0 g_old) g_new))
-(define-fun epoch_retry () Int (upsert epoch_new g_old))
-(assert (= epoch_new g_new))
-(assert (= epoch_retry g_old))
+(define-fun epoch_new () Int (upsert (upsert epoch_0 gen_a) gen_b))
+(define-fun epoch_retry () Int (upsert epoch_new gen_a))
+(assert (commit_ok epoch_new gen_b))
+(assert (commit_ok epoch_retry gen_a))
 (check-sat)
-(get-value (g_old g_new epoch_0))
+(get-value (gen_a gen_b epoch_0))
 (pop)
 
 ; 10. Release removes only its own row (unsat). release_active_bot deletes
