@@ -465,7 +465,8 @@ pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Resul
                 ensure!(
                     meta.object_key.starts_with("evidence/")
                         && !meta.object_key.contains("..")
-                        && !meta.object_key.contains('\\'),
+                        && !meta.object_key.contains('\\')
+                        && !meta.object_key.chars().any(char::is_control),
                     "invalid archived evidence object key"
                 );
                 ensure!(
@@ -893,8 +894,9 @@ async fn arm_restore_fence(core: &Db) -> Result<()> {
 /// Remove the pending-restore journal with restore_fence armed, then clear the
 /// fence. Bootstrap cleared the fence for guild finalization; re-arming it
 /// first means that if the removal fails no write lands between the failure
-/// and the next start's replay. On failure the fence stays armed.
-async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<()> {
+/// and the next start's replay. On failure the fence stays armed. Returns
+/// whether the fence was cleared afterwards.
+async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
     if let Err(error) = arm_restore_fence(core).await {
         tracing::error!(
             "could not arm restore_fence before removing the restore journal: {error:#}"
@@ -907,18 +909,30 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<()> {
         probe_fence_into(&conn, slot).await;
     }
     clear_pending_journal(dir)?;
-    match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(
-                "could not clear restore_fence after removing the restore journal: {error:#}"
-            );
-        }
-        Err(_) => {
-            tracing::warn!("clearing restore_fence after removing the restore journal timed out")
-        }
-    }
-    Ok(())
+    let cleared =
+        match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
+            .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    "could not clear restore_fence after removing the restore journal: {error:#}"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "clearing restore_fence after removing the restore journal timed out"
+                );
+                false
+            }
+        };
+    #[cfg(test)]
+    let cleared = cleared
+        && !RESTORE_TEST_HOOKS
+            .try_with(|hooks| hooks.fail_fence_clear_after_commit)
+            .unwrap_or(false);
+    Ok(cleared)
 }
 
 /// Before-open recovery recreated a missing core `meta`, so there is no live
@@ -1987,7 +2001,15 @@ pub async fn recover_interrupted_restore_on_startup(
     // Fail startup closed: serving with the journal still present would let the
     // next start replay the pre-restore backup over writes accepted meanwhile.
     // The fence is armed for the removal and stays armed if it fails.
-    if let Err(error) = remove_journal_fenced(core, recovery_dir).await {
+    let cleared = remove_journal_fenced(core, recovery_dir).await;
+    if let Ok(false) = cleared {
+        // Recovered and journal gone, but ordinary writes are still blocked:
+        // refuse rather than report a usable start.
+        anyhow::bail!(
+            "startup recovery finished and removed its journal, but could not clear restore_fence; refusing to start with writes blocked"
+        );
+    }
+    if let Err(error) = cleared {
         return Err(anyhow::Error::new(error).context(
             "startup recovery finished, but the recovery journal could not be removed; refusing to start",
         ));

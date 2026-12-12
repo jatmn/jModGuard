@@ -2295,3 +2295,116 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
         assert_eq!(event_data(&core).await, "archived,live-only");
     }
 }
+
+/// On-startup recovery that removed its journal but could not clear the
+/// fence refuses to start instead of reporting a usable start with ordinary
+/// writes still blocked.
+#[tokio::test]
+async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
+    let dir = TempFixtureDir::new("startup-clear-fails");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    insert_event(&core, "archived").await;
+    let pre = dir.join("pre-startup-clear.jmgbak");
+    let summary = export_deployment_to_file(&core, &tenant, &pre, ExportOptions::default())
+        .await
+        .unwrap();
+    let journal_path = dir.join("pending-restore.json");
+    let journal = PendingRestoreJournal {
+        id: "rst-clear-fails".to_owned(),
+        started_at: 1_733_220_000,
+        pre_restore_path: pre.clone(),
+        pre_restore_sha256: summary.archive_sha256,
+        status: "applying".to_owned(),
+    };
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let hooks = RestoreTestHooks {
+        fail_fence_clear_after_commit: true,
+        ..RestoreTestHooks::default()
+    };
+    let error = RESTORE_TEST_HOOKS
+        .scope(
+            hooks,
+            recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("could not clear restore_fence"),
+        "{error:#}"
+    );
+    assert!(!journal_path.exists());
+    assert_eq!(event_data(&core).await, "archived");
+}
+
+/// An archived evidence key with a control character is refused at
+/// verification, so it never reaches a log line or a storage path.
+#[tokio::test]
+async fn archived_evidence_key_with_control_characters_is_refused() {
+    let dir = TempFixtureDir::new("evidence-key-control");
+    let (core, tenant) = open_fixture_deployment(&dir, true);
+    let enrollment = crate::db::enroll_guild(&core, 5150, 1_733_220_000_000)
+        .await
+        .unwrap()
+        .expect("enrolled");
+    tenant.activate(enrollment.clone()).await.unwrap().unwrap();
+    let RecordCase::Created(case_id) = tenant
+        .record_selected_case(enrollment.clone(), sample_case(77, "key case"))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Created case");
+    };
+    let bytes = b"evidence-key-control".to_vec();
+    let src = dir.join("key.bin");
+    std::fs::write(&src, &bytes).unwrap();
+    tenant
+        .capture_selected_attachment(
+            enrollment,
+            case_id,
+            EvidenceOrigin {
+                channel_id: 81,
+                message_id: 82,
+                attachment_id: 83,
+            },
+            bytes.len() as u64,
+            src,
+        )
+        .await
+        .unwrap();
+    let base = dir.join("base.jmgbak");
+    export_deployment_to_file(&core, &tenant, &base, ExportOptions::default())
+        .await
+        .unwrap();
+    verify_archive_file(&base, None).unwrap();
+    let crafted = dir.join("crafted.jmgbak");
+    {
+        let mut reader =
+            ArchiveFrameReader::open(BufReader::new(File::open(&base).unwrap()), None).unwrap();
+        let mut writer =
+            ArchiveFrameWriter::new(BufWriter::new(File::create(&crafted).unwrap()), None).unwrap();
+        let mut rewritten = 0;
+        while let Some((tag, payload)) = reader.next_frame().unwrap() {
+            if tag == crate::backup::crypto::TAG_EVIDENCE_META {
+                let mut meta: crate::backup::format::EvidenceObjectHeader =
+                    serde_json::from_slice(&payload).unwrap();
+                meta.object_key.push_str("\nforged log line");
+                rewritten += 1;
+                let _ = writer.write_json_frame(tag, &meta, true).unwrap();
+            } else {
+                writer.write_frame(tag, &payload, true).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        assert_eq!(rewritten, 1);
+    }
+    let Err(error) = verify_archive_file(&crafted, None) else {
+        panic!("a control character in an evidence key must be refused");
+    };
+    assert!(
+        format!("{error:#}").contains("invalid archived evidence object key"),
+        "{error:#}"
+    );
+}
