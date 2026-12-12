@@ -3831,6 +3831,13 @@ impl GuildDataStore {
                 // only this exact check; never rebind an old event to new state.
                 tx.ensure_mutation_receipt()?;
                 tx.member_execute("DELETE FROM guild_member_target_checks WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND kind=?4 AND row_revision=?5 AND expected_stay_id IS ?6 AND requested_at_ms=?7",params![scope.guild_id(),scope.enrollment.id.as_str(),check.user_id,check.kind.as_str(),check.revision,check.expected_stay_id.as_deref(),check.requested_at_ms])?;
+                // A ban check or pending-ban verification can move the row
+                // without a new stay. If the captured stay is still current,
+                // the remove remains unresolved. Ask Discord again without its
+                // leave time so a departed member does not stay current.
+                if let Some(revision)=tx.query_row("SELECT revision FROM guild_member_directory WHERE guild_id=?1 AND enrollment_id=?2 AND user_id=?3 AND is_current=1 AND current_stay_id IS ?4",params![scope.guild_id(),scope.enrollment.id.as_str(),check.user_id,check.expected_stay_id.as_deref()],|r|Ok(r.get::<i64>(0)?)).optional()? {
+                    queue_target_check_tx(&tx,&scope,check.user_id,MemberVerifyKind::Member,"superseded_departure",revision,now_ms)?;
+                }
                 tx.commit()?;
                 return Ok(None);
             }

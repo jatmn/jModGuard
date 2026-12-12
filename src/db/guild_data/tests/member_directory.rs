@@ -2,6 +2,8 @@ use super::bound_guild_fixture as ready;
 use super::*;
 use crate::db::write_budget::MemberSqlWrites;
 
+mod state_machine;
+
 const SCHEMA_BATCH_LIMIT: u64 = 64 * 1024 * 1024;
 
 async fn initialized() -> (Fixture, GuildDataStore, GuildDataScope) {
