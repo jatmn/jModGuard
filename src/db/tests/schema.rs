@@ -275,6 +275,95 @@ fn replay_released_core(conn: &Connection, version: i64) {
 }
 
 #[test]
+fn global_writes_respect_inherited_fields_of_every_fenced_guild() {
+    let file = CoreMigrationFile::new("global_write_fence");
+    let db = Db::open(file.path(), 2).unwrap();
+    let conn = Connection::open(file.path()).unwrap();
+    conn.execute_batch_bounded(
+        r#"INSERT INTO guild_store_catalog(store_id) VALUES(lower(hex(randomblob(16))));
+           UPDATE guild_settings SET settings='{"prefix":"global","retention_days":14}' WHERE guild_id=0;
+           INSERT INTO guild_settings VALUES(10,'{"prefix":"local"}');
+           INSERT INTO guild_write_fences
+             SELECT 10,lower(hex(randomblob(16))),'freeze',store_id,lower(hex(randomblob(16))),1
+             FROM guild_store_catalog;"#,
+        1024 * 1024,
+    ).unwrap();
+    let before = tokio_test_block_on(get_settings(&db, 10)).unwrap();
+    let patch = |value: &str| {
+        tokio_test_block_on(patch_enrolled_settings(
+            &db,
+            ConfigurationScope::Global,
+            Some(Some(value.to_owned())),
+            None,
+            false,
+        ))
+    };
+    // The sole frozen guild overrides prefix, but still inherits retention.
+    assert_eq!(patch("allowed").unwrap().prefix, "allowed");
+    assert_eq!(tokio_test_block_on(get_settings(&db, 10)).unwrap(), before);
+    for sql in [
+        r#"UPDATE guild_settings SET settings='{"prefix":"allowed","retention_days":8}' WHERE guild_id=0"#,
+        r#"INSERT OR REPLACE INTO guild_settings VALUES(0,'{}')"#,
+        "DELETE FROM guild_settings WHERE guild_id=0",
+        "UPDATE guild_settings SET guild_id=30 WHERE guild_id=0",
+    ] {
+        let err = conn.execute_bounded(sql, (), 65_536).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("guild settings write fenced"),
+            "{sql}: {err:#}"
+        );
+    }
+    // Guild 20 has no override at all. Its fence also protects the prefix.
+    conn.execute_bounded(
+        "INSERT INTO guild_write_fences SELECT 20,lower(hex(randomblob(16))),'copy',store_id,lower(hex(randomblob(16))),1 FROM guild_store_catalog",
+        (), 65_536
+    ).unwrap();
+    let version = tokio_test_block_on(get_config_version(&db)).unwrap();
+    assert!(
+        patch("blocked")
+            .unwrap_err()
+            .is::<crate::db::guild_stores::GuildWriteFenced>()
+    );
+    assert_eq!(
+        tokio_test_block_on(get_config_version(&db)).unwrap(),
+        version
+    );
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 20)).unwrap().prefix,
+        "allowed"
+    );
+    drop(db);
+    // Force a full seed pass, which must leave the customized global row alone.
+    conn.execute_bounded("DELETE FROM templates WHERE guild_id=0", (), 65_536)
+        .unwrap();
+    let db = Db::open(file.path(), 2).unwrap();
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 20)).unwrap().prefix,
+        "allowed"
+    );
+    conn.execute_bounded("DELETE FROM guild_write_fences", (), 65_536)
+        .unwrap();
+    assert_eq!(
+        tokio_test_block_on(patch_settings(
+            &db,
+            GLOBAL_SCOPE,
+            Some(Some("after".into())),
+            None,
+            Some(Some(8))
+        ))
+        .unwrap()
+        .prefix,
+        "after"
+    );
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 10))
+            .unwrap()
+            .retention_days,
+        8
+    );
+}
+
+#[test]
 fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
     let file = CoreMigrationFile::new("fenced_global_repair");
     drop(Db::open(file.path(), 2).unwrap());
@@ -293,7 +382,10 @@ fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
     .unwrap();
     let inherited = effective_settings_conn(&conn, 10, &GuildSettings::default()).unwrap();
     assert_eq!(inherited.bot_name, "legacy");
-    let db = Db::open(file.path(), 2).unwrap();
+    let mut changed_defaults = options(file.path(), true);
+    changed_defaults.default_prefix = "?".into();
+    changed_defaults.retention_days = 21;
+    let db = Db::open_with(changed_defaults.clone()).unwrap();
     assert_eq!(
         tokio_test_block_on(get_settings(&db, 10)).unwrap(),
         inherited
@@ -312,6 +404,24 @@ fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
             .unwrap()
             .is_none()
     );
+    let patched = tokio_test_block_on(patch_settings(
+        &db,
+        20,
+        Some(Some("changed".into())),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(patched.prefix, "changed");
+    assert_eq!(
+        read_settings_override_conn(&conn, 20)
+            .unwrap()
+            .unwrap()
+            .bot_name
+            .as_deref(),
+        Some("legacy")
+    );
+    tokio_test_block_on(copy_guild_config(&db, 20, 30, vec!["settings".into()])).unwrap();
     drop(db);
 
     conn.execute_bounded(
@@ -329,11 +439,20 @@ fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
         tokio_test_block_on(get_settings(&db, 20)).unwrap().bot_name,
         "legacy"
     );
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 30)).unwrap().bot_name,
+        "legacy"
+    );
     assert!(
         meta_string_conn(&conn, META_SETTINGS_HEAL_CHECKSUM)
             .unwrap()
             .is_some()
     );
+    drop(db);
+    let db = Db::open_with(changed_defaults).unwrap();
+    let resumed = tokio_test_block_on(get_settings(&db, 10)).unwrap();
+    assert_eq!(resumed.prefix, "?");
+    assert_eq!(resumed.retention_days, 21);
 }
 
 #[test]

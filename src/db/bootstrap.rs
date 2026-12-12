@@ -1070,15 +1070,36 @@ pub fn write_meta_string_conn(conn: &impl SqlExecutor, key: &str, value: &str) -
 
 pub(super) fn write_terminal_defaults_meta(
     conn: &Connection,
-    defaults: &GuildSettings,
-) -> Result<()> {
+    configured: &GuildSettings,
+) -> Result<GuildSettings> {
     let tx = conn.transaction_immediate()?;
+    let prev = meta_string_conn(&tx, META_TERMINAL_DEFAULTS)?;
+    let mut defaults = configured.clone();
+    // A changed process configuration can reach a frozen guild through both
+    // inheritance layers. Seed and heal against the values we actually publish.
+    if let Some(raw) = &prev
+        && let Ok(old) = terminal_defaults_from_json(raw)
+        && old != defaults
+    {
+        let (prefix, retention): (bool, bool) = tx.query_row(
+            "SELECT count(*) FILTER (WHERE path='$.prefix'),
+                    count(*) FILTER (WHERE path='$.retention_days')
+             FROM fenced_inherited_settings WHERE global_value IS NULL",
+            (),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if prefix {
+            defaults.prefix = old.prefix;
+        }
+        if retention {
+            defaults.retention_days = old.retention_days;
+        }
+    }
     let json = serde_json::json!({
         "prefix": defaults.prefix,
         "retention_days": defaults.retention_days,
     });
     let json = json.to_string();
-    let prev = meta_string_conn(&tx, META_TERMINAL_DEFAULTS)?;
     write_meta_string_conn(&tx, META_TERMINAL_DEFAULTS, &json)?;
     // Bump only when an existing meta value changes (not first seed).
     if let Some(p) = prev
@@ -1087,7 +1108,7 @@ pub(super) fn write_terminal_defaults_meta(
         bump_config_version_conn(&tx)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(defaults)
 }
 
 pub(super) fn read_terminal_defaults_meta(
@@ -1690,7 +1711,8 @@ fn seed_globals_sql(
         serde_json::to_string(&global_settings)?
     };
     body.push_str(&format!(
-        "INSERT OR IGNORE INTO guild_settings (guild_id, settings) VALUES ({GLOBAL_SCOPE}, {});\n",
+        "INSERT INTO guild_settings (guild_id, settings) SELECT {GLOBAL_SCOPE}, {} \
+         WHERE NOT EXISTS (SELECT 1 FROM guild_settings WHERE guild_id={GLOBAL_SCOPE});\n",
         sql_text(&json)
     ));
     // Decide the install's velocity default before seeding a missing global
@@ -1908,10 +1930,12 @@ pub(super) fn normalize_settings_override_against_parent(
 ) -> GuildSettingsOverride {
     GuildSettingsOverride {
         prefix: ov.prefix.as_ref().filter(|p| *p != &parent.prefix).cloned(),
+        // A nonempty global nickname is legacy data awaiting repair. Never
+        // discard an explicit guild nickname just because it matches that row.
         bot_name: ov
             .bot_name
             .as_ref()
-            .filter(|n| *n != &parent.bot_name)
+            .filter(|n| !n.is_empty() || !parent.bot_name.is_empty())
             .cloned(),
         retention_days: ov.retention_days.filter(|&r| r != parent.retention_days),
     }

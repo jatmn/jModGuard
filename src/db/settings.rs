@@ -59,30 +59,28 @@ pub(super) fn write_settings_override_conn(
     override_: &GuildSettingsOverride,
 ) -> Result<()> {
     let override_ = normalize_settings_override_for_scope(guild_id, override_.clone());
-    if override_.is_empty() {
-        if guild_id != GLOBAL_SCOPE {
-            conn.execute_reclaim(
-                "DELETE FROM guild_settings WHERE guild_id = ?1",
-                params![guild_id],
-            )?;
-        } else {
-            // Global row should exist as an explicit layer; store `{}` rather than delete.
-            conn.execute_rows(
-                "INSERT INTO guild_settings (guild_id, settings) VALUES (?1, ?2)
-                 ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings",
-                params![guild_id, "{}"],
-                1,
-            )?;
-        }
+    if guild_id != GLOBAL_SCOPE && override_.is_empty() {
+        conn.execute_reclaim(
+            "DELETE FROM guild_settings WHERE guild_id = ?1",
+            params![guild_id],
+        )?;
         return Ok(());
     }
+    // Keep an explicit global layer even for an empty override. A conditional
+    // upsert reports a typed fence error without another primary round trip.
     let json = serde_json::to_string(&override_)?;
-    conn.execute_rows(
+    let sql = if guild_id == GLOBAL_SCOPE {
+        "INSERT INTO guild_settings (guild_id, settings)
+         SELECT ?1, ?2 WHERE NOT EXISTS (
+             SELECT 1 FROM fenced_inherited_settings
+             WHERE global_value IS NOT json_extract(?2, path)
+         ) ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings"
+    } else {
         "INSERT INTO guild_settings (guild_id, settings) VALUES (?1, ?2)
-         ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings",
-        params![guild_id, json],
-        1,
-    )?;
+         ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings"
+    };
+    let written = conn.execute_rows(sql, params![guild_id, json], 1)?;
+    anyhow::ensure!(written == 1, super::guild_stores::GuildWriteFenced);
     Ok(())
 }
 
