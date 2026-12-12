@@ -462,7 +462,7 @@ pub(crate) async fn finish_gateway_ban(
     fields(
         guild_id = enrollment.as_ref().map(|e| e.guild_id),
         target_user_id = user,
-        owned_by_bot,
+        owned_by_bot = owned_by_bot,
     )
 )]
 pub(crate) async fn persist_gateway_ban_observation(
@@ -512,7 +512,7 @@ pub(crate) async fn persist_gateway_ban_observation(
 #[tracing::instrument(
     name = "bot.gateway.reconcile_ban_audit",
     skip_all,
-    fields(guild_id = guild, target_user_id = user, entry_id)
+    fields(guild_id = guild, target_user_id = user, entry_id = entry_id)
 )]
 pub(crate) async fn reconcile_received_gateway_ban_audit(
     app: &Arc<BotState>,

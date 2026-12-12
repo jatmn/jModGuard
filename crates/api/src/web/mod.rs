@@ -3303,7 +3303,11 @@ pub async fn guild_scope(
 
 /// [`guild_scope`] for a route that a role-mapped `need` level may also use.
 /// Global scope stays owner-only.
-#[tracing::instrument(name = "api.auth.guild_scope", skip_all, fields(guild_id, access = ?need))]
+#[tracing::instrument(
+    name = "api.auth.guild_scope",
+    skip_all,
+    fields(guild_id = guild_id, access = ?need)
+)]
 pub async fn guild_scope_at(
     app: &Arc<ApiState>,
     session: &Session,

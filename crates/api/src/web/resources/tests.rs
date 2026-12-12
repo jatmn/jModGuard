@@ -1055,13 +1055,8 @@ async fn http_request_span_records_matched_route_and_status_without_leaking_quer
         }
     }
 
-    let router = axum::Router::new()
-        .route(
-            "/api/guilds/{guild_id}/ban",
-            axum::routing::get(|| async { (StatusCode::CREATED, "ok") }),
-        )
-        .route_layer(axum::middleware::from_fn(record_matched_route))
-        .layer(axum::middleware::from_fn(count_request));
+    let fx = fixture();
+    let router = crate::web::router(Arc::clone(&fx.app));
 
     let collector = SpanCollector::default();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::layer::SubscriberExt::with(
@@ -1070,7 +1065,8 @@ async fn http_request_span_records_matched_route_and_status_without_leaking_quer
     ));
 
     for uri in [
-        "/api/guilds/42/ban?code=oauth-secret-canary&state=csrf-canary",
+        "/api/guilds/42/cases?code=oauth-secret-canary&state=csrf-canary",
+        "/api/guilds/42/config",
         "/unmatched-secret-probe-canary",
     ] {
         router
@@ -1091,15 +1087,15 @@ async fn http_request_span_records_matched_route_and_status_without_leaking_quer
         .iter()
         .filter(|(name, _)| name == "http.request")
         .collect();
-    assert_eq!(http_spans.len(), 2);
+    assert_eq!(http_spans.len(), 3);
 
     let matched = &http_spans[0].1;
     assert_eq!(matched.get("method").map(String::as_str), Some("GET"));
     assert_eq!(
         matched.get("route").map(String::as_str),
-        Some("/api/guilds/{guild_id}/ban")
+        Some("/api/guilds/{guild_id}/cases")
     );
-    assert_eq!(matched.get("status").map(String::as_str), Some("201"));
+    assert_eq!(matched.get("status").map(String::as_str), Some("401"));
     assert!(
         matched.values().all(|v| !v.contains("oauth-secret-canary")
             && !v.contains("csrf-canary")
@@ -1107,7 +1103,33 @@ async fn http_request_span_records_matched_route_and_status_without_leaking_quer
         "matched request span leaked raw path or query: {matched:?}"
     );
 
-    let unmatched = &http_spans[1].1;
+    let config_http = &http_spans[1].1;
+    assert_eq!(
+        config_http.get("route").map(String::as_str),
+        Some("/api/guilds/{guild_id}/config")
+    );
+
+    let (_, cases_span) = spans
+        .iter()
+        .find(|(name, _)| name == "api.cases.list")
+        .expect("expected api.cases.list handler span");
+    assert_eq!(
+        cases_span.get("guild_id").map(String::as_str),
+        Some("42"),
+        "handler span must record extracted guild_id: {cases_span:?}"
+    );
+
+    let (_, auth_span) = spans
+        .iter()
+        .find(|(name, _)| name == "api.auth.guild_scope")
+        .expect("expected api.auth.guild_scope span");
+    assert_eq!(
+        auth_span.get("guild_id").map(String::as_str),
+        Some("42"),
+        "auth span must record guild_id: {auth_span:?}"
+    );
+
+    let unmatched = &http_spans[2].1;
     assert_eq!(unmatched.get("method").map(String::as_str), Some("GET"));
     assert_eq!(unmatched.get("route"), None);
     assert_eq!(unmatched.get("status").map(String::as_str), Some("404"));

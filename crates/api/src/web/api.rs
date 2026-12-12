@@ -345,7 +345,7 @@ pub struct SettingsBody {
     sync_nickname: bool,
 }
 
-#[tracing::instrument(name = "api.update_settings", skip_all, fields(guild_id))]
+#[tracing::instrument(name = "api.update_settings", skip_all, fields(guild_id = guild_id))]
 pub async fn update_settings(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -486,7 +486,7 @@ pub async fn get_rule(
     }))
 }
 
-#[tracing::instrument(name = "api.put_rule", skip_all, fields(guild_id))]
+#[tracing::instrument(name = "api.put_rule", skip_all, fields(guild_id = guild_id))]
 pub async fn put_rule(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -583,7 +583,7 @@ pub struct ScopeBody {
     scope: Option<String>,
 }
 
-#[tracing::instrument(name = "api.delete_rule", skip_all, fields(guild_id))]
+#[tracing::instrument(name = "api.delete_rule", skip_all, fields(guild_id = guild_id))]
 pub async fn delete_rule(
     State(app): State<Arc<ApiState>>,
     session: Session,
@@ -1503,7 +1503,7 @@ pub struct CopyBody {
 #[tracing::instrument(
     name = "api.copy_config",
     skip_all,
-    fields(guild_id, from_guild_id = body.from_guild_id)
+    fields(guild_id = guild_id, from_guild_id = body.from_guild_id)
 )]
 pub async fn copy_config(
     State(app): State<Arc<ApiState>>,
@@ -2103,7 +2103,7 @@ pub struct UnbanBody {
 #[tracing::instrument(
     name = "api.unban",
     skip_all,
-    fields(guild_id, target_user_id = body.user_id)
+    fields(guild_id = guild_id, target_user_id = body.user_id)
 )]
 pub async fn unban(
     State(app): State<Arc<ApiState>>,
@@ -2146,7 +2146,7 @@ pub struct BanBody {
 #[tracing::instrument(
     name = "api.ban",
     skip_all,
-    fields(guild_id, target_user_id = body.user_id)
+    fields(guild_id = guild_id, target_user_id = body.user_id)
 )]
 pub async fn ban(
     State(app): State<Arc<ApiState>>,
@@ -2187,7 +2187,11 @@ pub struct BanReasonBody {
 
 /// Replace the jModGuard reason shown for one ban. Only our record changes:
 /// Discord keeps the reason it was given and the original stays on the row.
-#[tracing::instrument(name = "api.edit_ban_reason", skip_all, fields(guild_id, ban_id))]
+#[tracing::instrument(
+    name = "api.edit_ban_reason",
+    skip_all,
+    fields(guild_id = guild_id, ban_id = ban_id)
+)]
 pub async fn edit_ban_reason(
     State(app): State<Arc<ApiState>>,
     session: Session,
