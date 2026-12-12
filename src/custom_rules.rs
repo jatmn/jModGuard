@@ -534,6 +534,23 @@ pub fn withhold_member_penalty(skip_moderators: bool, moderator_unknown: bool) -
     skip_moderators && moderator_unknown
 }
 
+/// Both exact-match detectors use the dedicated delete-and-ban path.
+pub(crate) fn validate_spam_enforcement(rule: &RuleDef, kind: &str) -> Result<()> {
+    let actions: std::collections::BTreeSet<_> =
+        rule.actions.iter().map(|a| a.action.as_str()).collect();
+    ensure!(
+        actions.contains("delete") && actions.contains("ban"),
+        "{kind} enforcement requires delete and ban"
+    );
+    ensure!(
+        actions
+            .iter()
+            .all(|a| matches!(*a, "delete" | "ban" | "log")),
+        "{kind} enforcement cannot use the generic punishment table"
+    );
+    Ok(())
+}
+
 /// Spam admission. Unknown role lists still refuse when the rule has role
 /// skips. Unknown moderator status is not an exemption, so the message can
 /// still be deleted; kick and ban are withheld later.

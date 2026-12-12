@@ -1,5 +1,7 @@
 //! Bounded exact-image observations. Punishment uses `spam_actions`, not automod.
+use crate::spam_detector::{AdmitSubject, KEEP, Key, ReportWindow, remove_indexed_post};
 use crate::state::{BotState, CachedGuildConfig};
+use jmodguard::custom_rules::spam_scope_admits as may_admit;
 use jmodguard::db::guild_data::TextEvidence;
 use jmodguard::image_spam::{Attachment, DownloadError, Hash, Hasher, Limits, Policy};
 use parking_lot::Mutex;
@@ -15,9 +17,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-const KEEP: Duration = Duration::from_secs(660);
-type Key = (u64, u64, u64); // guild/channel/message
 
 #[derive(Clone)]
 enum AdmitOutcome {
@@ -212,9 +211,7 @@ fn retire_posts(
             return true;
         }
         bucket.retired_before = bucket.retired_before.max(p.id);
-        index.remove(&(guild, p.channel, p.id));
-        *bytes -= p.cost;
-        *guild_bytes -= p.cost;
+        remove_indexed_post(index, (guild, p.channel, p.id), p.cost, bytes, guild_bytes);
         false
     });
 }
@@ -283,11 +280,6 @@ fn park_author(g: &mut Guild, authors: &mut usize, author: u64, max_watermarks: 
         };
         g.watermarks.remove(&oldest);
     }
-}
-#[derive(Clone, Copy)]
-struct AdmitSubject {
-    guild: u64,
-    author: u64,
 }
 
 pub struct Detector {
@@ -431,11 +423,6 @@ enum ReserveOutcome {
     Stale,
     Miss(AnalysisGate),
 }
-#[derive(Clone, Copy, Debug)]
-struct ReportWindow {
-    token: (u64, u64),
-    until: Instant,
-}
 
 pub(crate) struct MatchProof<'a> {
     pub token: (u64, u64),
@@ -577,9 +564,13 @@ impl Detector {
                 {
                     *authors -= 1;
                     for p in &b.posts {
-                        index.remove(&(*guild, p.channel, p.id));
-                        *bytes -= p.cost;
-                        g.bytes -= p.cost;
+                        remove_indexed_post(
+                            index,
+                            (*guild, p.channel, p.id),
+                            p.cost,
+                            bytes,
+                            &mut g.bytes,
+                        );
                     }
                 }
             }
@@ -1208,8 +1199,7 @@ impl Detector {
             .guilds
             .get_mut(&guild)
             .and_then(|guild| guild.authors.get_mut(&author))
-            && bucket.token == reservation.token
-            && bucket.reported_until == reservation.until
+            && reservation.matches(bucket.token, bucket.reported_until)
         {
             bucket.reported_until = now;
         }
@@ -1227,25 +1217,16 @@ impl Detector {
         let Some(guild_state) = state.guilds.get(&guild) else {
             return false;
         };
-        let same = |token: (u64, u64), blocked: bool, until: Instant| {
-            token == reservation.token && blocked && until == reservation.until
-        };
         if let Some(bucket) = guild_state.authors.get(&author) {
-            return same(
-                bucket.token,
-                bucket.notice.is_incomplete(),
-                bucket.reported_until,
-            );
+            return bucket.notice.is_incomplete()
+                && reservation.matches(bucket.token, bucket.reported_until);
         }
         guild_state
             .watermarks
             .get(&author)
             .is_some_and(|watermark| {
-                same(
-                    watermark.token,
-                    watermark.notice.is_incomplete(),
-                    watermark.reported_until,
-                )
+                watermark.notice.is_incomplete()
+                    && reservation.matches(watermark.token, watermark.reported_until)
             })
     }
 
@@ -1262,26 +1243,18 @@ impl Detector {
         let Some(guild_state) = state.guilds.get_mut(&guild) else {
             return;
         };
-        let same_reservation = |token: (u64, u64), blocked: bool, until: Instant| {
-            token == reservation.token && blocked && until == reservation.until
-        };
         if let Some(bucket) = guild_state.authors.get_mut(&author) {
-            if same_reservation(
-                bucket.token,
-                bucket.notice.is_incomplete(),
-                bucket.reported_until,
-            ) {
+            if bucket.notice.is_incomplete()
+                && reservation.matches(bucket.token, bucket.reported_until)
+            {
                 bucket.notice = WindowOwner::Match;
                 bucket.reported_until = now;
             }
             return;
         }
         if let Some(watermark) = guild_state.watermarks.get_mut(&author)
-            && same_reservation(
-                watermark.token,
-                watermark.notice.is_incomplete(),
-                watermark.reported_until,
-            )
+            && watermark.notice.is_incomplete()
+            && reservation.matches(watermark.token, watermark.reported_until)
         {
             watermark.notice = WindowOwner::Match;
             watermark.reported_until = now;
@@ -1600,16 +1573,6 @@ fn eligible(
     is_moderator: bool,
 ) -> bool {
     may_admit(rule, author, channel, Some(roles), is_moderator)
-}
-
-fn may_admit(
-    rule: &crate::types::RuleDef,
-    author: u64,
-    channel: u64,
-    roles: Option<&[u64]>,
-    is_moderator: bool,
-) -> bool {
-    jmodguard::custom_rules::spam_scope_admits(rule, author, channel, roles, is_moderator)
 }
 
 /// Discord may omit image dimensions or the media type. An explicit image media
@@ -2731,6 +2694,8 @@ fn report_vars(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::persistence_log_tests::CapturedLog;
+    use crate::spam_detector::TEST_SUBJECT;
     use std::sync::OnceLock;
 
     fn fixture_epoch() -> Instant {
@@ -2798,9 +2763,7 @@ mod tests {
             .get_mut(&1)
             .and_then(|g| g.authors.get_mut(&author))
         {
-            for p in &mut bucket.posts {
-                p.hashes = None;
-            }
+            clear_hashes(&mut bucket.posts);
         }
     }
 
@@ -2854,27 +2817,26 @@ mod tests {
         }
     }
     fn admit(d: &Detector, id: u64, channel: u64, at: Instant) -> Option<Job> {
-        let mut p = post(id, channel, at, &[1, 2]);
-        p.revision = d.revision();
-        match d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
-            p,
-            (0, 0),
-            &policy(),
-            at,
-            false,
-        ) {
-            AdmitOutcome::Matched(job) => Some(job),
-            _ => None,
-        }
+        admit_channel_with_token(d, id, channel, at, (0, 0), &policy())
     }
+
     fn job(d: &Detector, at: Instant) -> Job {
         assert!(admit(d, 10, 100, at).is_none());
         assert!(admit(d, 11, 101, at).is_none());
         admit(d, 12, 102, at).unwrap()
+    }
+
+    fn clear_hashes(posts: &mut [Post]) {
+        for post in posts {
+            post.hashes = None;
+        }
+    }
+
+    fn unhashed_job(d: &Detector, now: Instant) -> Job {
+        let mut pending = job(d, now);
+        clear_hashes(&mut pending.posts);
+        clear_stored_hashes(d);
+        pending
     }
 
     #[tokio::test(start_paused = true)]
@@ -2898,17 +2860,7 @@ mod tests {
                     media_type: "image/png".into(),
                 });
                 assert!(matches!(
-                    detector.admit(
-                        AdmitSubject {
-                            guild: 1,
-                            author: 2
-                        },
-                        message,
-                        (0, 0),
-                        &policy,
-                        admitted_at,
-                        false
-                    ),
+                    detector.admit(TEST_SUBJECT, message, (0, 0), &policy, admitted_at, false),
                     AdmitOutcome::Admitted
                 ));
             }
@@ -2951,17 +2903,7 @@ mod tests {
         p.revision = d.revision();
         d.invalidate(1, 1, 1); // The create callback has not reached admission yet.
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                p,
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, p, (0, 0), &policy(), now, false),
             AdmitOutcome::Rejected
         ));
         assert!(d.state.lock().index.is_empty());
@@ -2980,17 +2922,7 @@ mod tests {
             media_type: "image/png".into(),
         }];
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                first.clone(),
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, first.clone(), (0, 0), &policy(), now, false),
             AdmitOutcome::Admitted
         ));
         let mut same = first.clone();
@@ -2998,17 +2930,7 @@ mod tests {
         same.at = now + Duration::from_secs(1);
         same.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                same,
-                (0, 0),
-                &policy(),
-                now,
-                true
-            ),
+            d.admit(TEST_SUBJECT, same, (0, 0), &policy(), now, true),
             AdmitOutcome::Unchanged
         ));
         assert_eq!(d.state.lock().guilds[&1].authors[&2].posts[0].at, now);
@@ -3042,17 +2964,7 @@ mod tests {
             .unwrap(),
         ];
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                changed,
-                (0, 0),
-                &policy(),
-                now,
-                true
-            ),
+            d.admit(TEST_SUBJECT, changed, (0, 0), &policy(), now, true),
             AdmitOutcome::Admitted
         ));
         let stored = &d.state.lock().guilds[&1].authors[&2].posts[0];
@@ -3069,17 +2981,7 @@ mod tests {
         let mut first = post(1, 10, now, &[1, 2]);
         first.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                first,
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, first, (0, 0), &policy(), now, false),
             AdmitOutcome::Admitted
         ));
         assert!(apply_admit_outcome(&d, AdmitOutcome::Unchanged, 1, 10, 1, true).is_none());
@@ -3249,10 +3151,7 @@ mod tests {
         ];
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 replacement,
                 token,
                 &p,
@@ -3305,10 +3204,7 @@ mod tests {
         ];
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 replacement,
                 token,
                 &p,
@@ -3521,10 +3417,7 @@ mod tests {
         let j = job(&d, now);
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 post(13, 103, now, &[1, 2]),
                 (1, 1),
                 &policy(),
@@ -3549,11 +3442,7 @@ mod tests {
         let now = fixture_epoch();
         let p = policy();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &p, true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -3562,17 +3451,7 @@ mod tests {
         let mut next = post(20, 120, now, &[1, 2]);
         next.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                next,
-                (1, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, next, (1, 0), &p, now, false),
             AdmitOutcome::Admitted
         ));
         {
@@ -3583,11 +3462,7 @@ mod tests {
         }
 
         let parked = fixture_detector(Limits::default());
-        let mut parked_pending = job(&parked, now);
-        for post in &mut parked_pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&parked);
+        let parked_pending = unhashed_job(&parked, now);
         assert!(matches!(
             parked.complete(parked_pending, &p, true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -3601,17 +3476,7 @@ mod tests {
         let mut restore = post(21, 121, now, &[1, 2]);
         restore.revision = parked.revision();
         assert!(matches!(
-            parked.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                restore,
-                (1, 0),
-                &p,
-                now,
-                false
-            ),
+            parked.admit(TEST_SUBJECT, restore, (1, 0), &p, now, false),
             AdmitOutcome::Admitted
         ));
         {
@@ -3622,11 +3487,7 @@ mod tests {
         }
 
         let retry_d = fixture_detector(Limits::default());
-        let mut retry_pending = job(&retry_d, now);
-        for post in &mut retry_pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&retry_d);
+        let retry_pending = unhashed_job(&retry_d, now);
         assert!(matches!(
             retry_d.complete(retry_pending, &p, true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -3634,25 +3495,13 @@ mod tests {
         let mut token_change = post(50, 150, now, &[1, 2]);
         token_change.revision = retry_d.revision();
         assert!(matches!(
-            retry_d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                token_change,
-                (1, 0),
-                &p,
-                now,
-                false
-            ),
+            retry_d.admit(TEST_SUBJECT, token_change, (1, 0), &p, now, false),
             AdmitOutcome::Admitted
         ));
         assert!(admit_channel_with_token(&retry_d, 60, 160, now, (1, 0), &p).is_none());
         let mut retry_job = admit_channel_with_token(&retry_d, 61, 161, now, (1, 0), &p)
             .expect("new token still starts incomplete jobs");
-        for post in &mut retry_job.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut retry_job.posts);
         clear_stored_hashes(&retry_d);
         assert!(matches!(
             retry_d.complete(retry_job, &p, true, transport_gate(), now),
@@ -3670,17 +3519,7 @@ mod tests {
         let mut next = post(20, 120, now, &[1, 2]);
         next.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                next,
-                (1, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, next, (1, 0), &p, now, false),
             AdmitOutcome::Admitted
         ));
         {
@@ -3695,34 +3534,14 @@ mod tests {
         let mut second = post(21, 121, now, &[1, 2]);
         second.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                second,
-                (1, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, second, (1, 0), &p, now, false),
             AdmitOutcome::Admitted
         ));
         let mut third = post(22, 122, now, &[1, 2]);
         third.revision = d.revision();
         assert!(
             matches!(
-                d.admit(
-                    AdmitSubject {
-                        guild: 1,
-                        author: 2
-                    },
-                    third,
-                    (1, 0),
-                    &p,
-                    now,
-                    false
-                ),
+                d.admit(TEST_SUBJECT, third, (1, 0), &p, now, false),
                 AdmitOutcome::Admitted
             ),
             "a verified window still suppresses a new job after the token change"
@@ -3750,11 +3569,7 @@ mod tests {
     fn reports_are_throttled_and_failures_never_claim_a_match() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -3768,9 +3583,7 @@ mod tests {
         assert!(vars["content"].contains("Stopped because the download failed"));
         assert!(vars["reason"].contains("No spam match was established"));
         clear_stored_hashes(&d);
-        for post in &mut followup.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut followup.posts);
         assert_eq!(
             d.complete(followup, &policy(), true, transport_gate(), now),
             CompleteOutcome::Suppressed(transport_gate())
@@ -3785,11 +3598,7 @@ mod tests {
             requests_per_author_minute: 5,
             ..Limits::default()
         });
-        let mut j = job(&d, now);
-        clear_stored_hashes(&d);
-        for p in &mut j.posts {
-            p.hashes = None;
-        }
+        let mut j = unhashed_job(&d, now);
         assert!(matches!(
             d.reserve(&mut j, &policy(), now),
             ReserveOutcome::Miss(_)
@@ -3992,11 +3801,7 @@ mod tests {
     fn blocked_download_is_not_a_successful_spam_hit() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         let Report::Unverified(gate) = complete_report(&d, pending, &policy(), true, now)
             .expect("a blocked analysis still explains itself")
         else {
@@ -4129,11 +3934,7 @@ mod tests {
     fn in_flight_proven_match_replaces_a_blocked_notice_window() {
         let now = fixture_epoch();
         let detector = fixture_detector(Limits::default());
-        let mut pending = job(&detector, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&detector);
+        let pending = unhashed_job(&detector, now);
         assert!(matches!(
             detector.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -4220,10 +4021,7 @@ mod tests {
         let now = detector.freeze_clock();
         let token = (cfg.version, cfg.durable_version);
         let AdmitOutcome::Matched(job) = detector.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(1, 10, now, &[1]),
             token,
             &policy,
@@ -4311,78 +4109,21 @@ mod tests {
         OwnEchoAndMemberRemoval,
     }
 
-    // Serenity exposes Context construction through a shard runner. Connect only
-    // a local handshake fixture; no Gateway runner or Discord connection is started.
     async fn delete_context(http: Arc<serenity::http::Http>) -> Context {
-        use serenity::gateway::{
-            Shard, ShardManager, ShardManagerOptions, ShardMessenger, ShardRunner,
-            ShardRunnerOptions,
-        };
-        use serenity::model::gateway::{GatewayIntents, ShardInfo};
-        use serenity::model::id::ShardId;
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        // Test-only loopback connection with a synthetic token, never a production gateway.
-        let url = Arc::new(tokio::sync::Mutex::new(format!(
-            "ws://{}", // nosemgrep: javascript.lang.security.detect-insecure-websocket
-            listener.local_addr().unwrap()
-        )));
-        let accept = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(stream).await.unwrap()
-        });
-        let intents = GatewayIntents::empty();
-        let shard = Shard::new(
-            Arc::clone(&url),
-            "fixture",
-            ShardInfo {
-                id: ShardId(0),
-                total: 1,
-            },
-            intents,
-            None,
+        crate::commands::mod_reason_dm::fixture_context_for_dm_order_test(
+            http,
+            Arc::new(serenity::cache::Cache::new()),
         )
         .await
-        .unwrap();
-        let socket = accept.await.unwrap();
-        let data = Arc::default();
-        let cache = Arc::new(serenity::cache::Cache::new());
-        let (manager, _) = ShardManager::new(ShardManagerOptions {
-            data: Arc::clone(&data),
-            event_handlers: vec![],
-            raw_event_handlers: vec![],
-            voice_manager: None,
-            shard_index: 0,
-            shard_init: 0,
-            shard_total: 1,
-            ws_url: url,
-            cache: Arc::clone(&cache),
-            http: Arc::clone(&http),
-            intents,
-            presence: None,
-        });
-        let runner = ShardRunner::new(ShardRunnerOptions {
-            data: Arc::clone(&data),
-            event_handlers: vec![],
-            raw_event_handlers: vec![],
-            voice_manager: None,
-            manager: Arc::clone(&manager),
-            shard,
-            cache: Arc::clone(&cache),
-            http: Arc::clone(&http),
-        });
-        let ctx = Context {
-            data,
-            shard: ShardMessenger::new(&runner),
-            shard_id: ShardId(0),
-            http,
-            cache,
-        };
-        manager.shutdown_all().await;
-        drop(runner);
-        drop(socket);
-        ctx
+    }
+
+    async fn job_context() -> Context {
+        delete_context(Arc::new(
+            serenity::http::HttpBuilder::new("token")
+                .ratelimiter_disabled(true)
+                .build(),
+        ))
+        .await
     }
 
     mod gateway_tests;
@@ -5397,10 +5138,7 @@ mod tests {
                     let now = fixture_epoch();
                     let policy = known_bad_policy();
                     detector.admit(
-                        AdmitSubject {
-                            guild: 1,
-                            author: 2,
-                        },
+                        TEST_SUBJECT,
                         post(10, 100, now, &[1]),
                         (0, 0),
                         &policy,
@@ -5409,10 +5147,7 @@ mod tests {
                     );
                     if retain_live_post {
                         detector.admit(
-                            AdmitSubject {
-                                guild: 1,
-                                author: 2,
-                            },
+                            TEST_SUBJECT,
                             post(11, 101, now, &[2]),
                             (0, 0),
                             &policy,
@@ -5461,17 +5196,7 @@ mod tests {
                     let mut next = post(12, 102, now, &[1]);
                     next.revision = detector.revision();
                     assert!(matches!(
-                        detector.admit(
-                            AdmitSubject {
-                                guild: 1,
-                                author: 2
-                            },
-                            next,
-                            (0, 0),
-                            &policy,
-                            now,
-                            false
-                        ),
+                        detector.admit(TEST_SUBJECT, next, (0, 0), &policy, now, false),
                         AdmitOutcome::Matched(_)
                     ));
                     assert!(!proving(), "new observations must not revive old receipts");
@@ -5487,10 +5212,7 @@ mod tests {
         let now = fixture_epoch();
         let policy = known_bad_policy();
         detector.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(10, 100, now, &[1]),
             (0, 0),
             &policy,
@@ -5504,17 +5226,7 @@ mod tests {
             let mut next = post(id, 101, now, &[1]);
             next.revision = detector.revision();
             assert!(matches!(
-                detector.admit(
-                    AdmitSubject {
-                        guild: 1,
-                        author: 2
-                    },
-                    next,
-                    token,
-                    &policy,
-                    now,
-                    false
-                ),
+                detector.admit(TEST_SUBJECT, next, token, &policy, now, false),
                 AdmitOutcome::Matched(_)
             ));
             detector.deleted(1, 101, id);
@@ -5545,10 +5257,7 @@ mod tests {
         let now = fixture_epoch();
         let policy = known_bad_policy();
         detector.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(10, 100, now, &[1]),
             (0, 0),
             &policy,
@@ -5599,10 +5308,7 @@ mod tests {
         let now = fixture_epoch();
         let policy = known_bad_policy();
         detector.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(10, 100, now, &[1]),
             (0, 0),
             &policy,
@@ -5660,10 +5366,7 @@ mod tests {
         let now = fixture_epoch();
         let policy = known_bad_policy();
         detector.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(10, 100, now, &[1]),
             (0, 0),
             &policy,
@@ -5673,10 +5376,7 @@ mod tests {
         let mut deleted = detector.begin_delete(1, 2, (0, 0), 100, 10).unwrap();
         assert!(matches!(
             detector.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 post(10, 100, now, &[2, 3]),
                 (0, 0),
                 &policy,
@@ -5731,10 +5431,7 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -5802,11 +5499,7 @@ mod tests {
     fn process_restart_clears_incomplete_window() {
         let now = fixture_epoch();
         let a = fixture_detector(Limits::default());
-        let mut pending = job(&a, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&a);
+        let pending = unhashed_job(&a, now);
         assert!(matches!(
             a.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -5844,11 +5537,7 @@ mod tests {
             requests_per_author_minute: 5,
             ..Limits::default()
         });
-        let mut j = job(&d, now);
-        clear_stored_hashes(&d);
-        for p in &mut j.posts {
-            p.hashes = None;
-        }
+        let mut j = unhashed_job(&d, now);
         let before = d.state.lock().guilds[&1].authors[&2].budget.requests;
         assert!(matches!(
             d.reserve(&mut j, &policy(), now),
@@ -5870,11 +5559,7 @@ mod tests {
             requests_per_author_minute: 1,
             ..Limits::default()
         });
-        let mut author_job = job(&d, now);
-        clear_stored_hashes(&d);
-        for post in &mut author_job.posts {
-            post.hashes = None;
-        }
+        let mut author_job = unhashed_job(&d, now);
         {
             let mut state = d.state.lock();
             state.budget.requests = 80;
@@ -5901,11 +5586,7 @@ mod tests {
             requests_per_author_minute: 100,
             ..Limits::default()
         });
-        let mut process_job = job(&process, now);
-        clear_stored_hashes(&process);
-        for post in &mut process_job.posts {
-            post.hashes = None;
-        }
+        let mut process_job = unhashed_job(&process, now);
         {
             let mut state = process.state.lock();
             state.budget.requests = 90;
@@ -5924,29 +5605,8 @@ mod tests {
 
     #[test]
     fn incomplete_analysis_warn_includes_gate_without_urls() {
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Clone for CapturedLog {
-            fn clone(&self) -> Self {
-                Self(Arc::clone(&self.0))
-            }
-        }
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let writer = CapturedLog(Arc::clone(&buffer));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let log = CapturedLog::default();
+        tracing::dispatcher::with_default(&log.dispatch(), || {
             warn_incomplete_analysis(
                 &AnalysisGate::ProcessBudget {
                     requests: 119,
@@ -5975,7 +5635,7 @@ mod tests {
             );
             warn_incomplete_analysis(&AnalysisGate::ComparisonSteps { steps: 99 }, 1, 2);
         });
-        let output = String::from_utf8(buffer.lock().clone()).unwrap();
+        let output = log.text();
         let line_for = |gate: &str| {
             output
                 .lines()
@@ -6008,11 +5668,7 @@ mod tests {
     fn parked_watermark_restores_blocked_notice_for_incomplete_window() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -6026,17 +5682,7 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                p,
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, p, (0, 0), &policy(), now, false),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         assert!(d.state.lock().guilds[&1].authors[&2].notice.is_incomplete());
@@ -6284,17 +5930,7 @@ mod tests {
     ) -> Option<Job> {
         let mut post = post(id, channel, at, &[1, 2]);
         post.revision = d.revision();
-        match d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
-            post,
-            token,
-            policy,
-            at,
-            false,
-        ) {
+        match d.admit(TEST_SUBJECT, post, token, policy, at, false) {
             AdmitOutcome::Matched(job) => Some(job),
             _ => None,
         }
@@ -6310,6 +5946,13 @@ mod tests {
         assert!(admit_channel_with_token(d, 11, 101, now, token, policy).is_none());
         admit_channel_with_token(d, 12, 102, now, token, policy)
             .expect("third channel starts hash job")
+    }
+
+    fn admit_unhashed_job(d: &Detector, token: (u64, u64), policy: &Policy, now: Instant) -> Job {
+        let mut job = admit_three_channel_job(d, token, policy, now);
+        clear_stored_hashes(d);
+        clear_hashes(&mut job.posts);
+        job
     }
 
     fn rewrite_job_downloads(job: &mut Job, uri: &str, size: u64) {
@@ -6340,14 +5983,7 @@ mod tests {
     }
 
     fn rewrite_job_downloads_shared_pair(job: &mut Job, fixture: &LoopbackFixture) {
-        for post in &mut job.posts {
-            post.hashes = None;
-            for (index, file) in post.files.iter_mut().enumerate() {
-                file.size = 3;
-                let path = if index % 2 == 0 { "/hash0" } else { "/hash1" };
-                file.set_request_uri_str_for_test(&fixture.url(path));
-            }
-        }
+        rewrite_job_downloads_pair(job, fixture, 3, "/hash0", "/hash1");
     }
 
     async fn run_job_capture_automod(
@@ -6359,12 +5995,7 @@ mod tests {
         let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
             let permit = app.image_spam.try_acquire_job_slot();
-            let ctx = delete_context(Arc::new(
-                serenity::http::HttpBuilder::new("token")
-                    .ratelimiter_disabled(true)
-                    .build(),
-            ))
-            .await;
+            let ctx = job_context().await;
             run_job(app, &ctx, job, policy, channel, permit).await;
         })
         .await;
@@ -6415,11 +6046,7 @@ mod tests {
         })
         .await;
         let now = app.image_spam.freeze_clock();
-        let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut job.posts {
-            post.hashes = None;
-        }
+        let job = admit_unhashed_job(&app.image_spam, token, &policy, now);
         let vars = run_job_capture_automod(&app, job, policy, 102).await;
         assert_incomplete_automod(&vars, "Stopped at the process budget");
     }
@@ -6434,11 +6061,7 @@ mod tests {
         })
         .await;
         let now = app.image_spam.freeze_clock();
-        let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut job.posts {
-            post.hashes = None;
-        }
+        let job = admit_unhashed_job(&app.image_spam, token, &policy, now);
         let vars = run_job_capture_automod(&app, job, policy, 102).await;
         assert_incomplete_automod(&vars, "Stopped at the guild request budget");
     }
@@ -6453,11 +6076,7 @@ mod tests {
         })
         .await;
         let now = app.image_spam.freeze_clock();
-        let mut job = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut job.posts {
-            post.hashes = None;
-        }
+        let job = admit_unhashed_job(&app.image_spam, token, &policy, now);
         let vars = run_job_capture_automod(&app, job, policy, 102).await;
         assert_incomplete_automod(&vars, "Stopped at the author request budget");
     }
@@ -6505,36 +6124,15 @@ mod tests {
     where
         F: std::future::Future<Output = ()>,
     {
-        struct CapturedLog(Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Clone for CapturedLog {
-            fn clone(&self) -> Self {
-                Self(Arc::clone(&self.0))
-            }
-        }
-        let buffer = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let writer = CapturedLog(Arc::clone(&buffer));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
+        let log = CapturedLog::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::dispatcher::with_default(&log.dispatch(), || {
             runtime.block_on(future);
         });
-        String::from_utf8(buffer.lock().clone()).unwrap()
+        log.text()
     }
 
     #[test]
@@ -7223,34 +6821,13 @@ mod tests {
 
     #[test]
     fn run_job_notice_body_read_gate() {
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Clone for CapturedLog {
-            fn clone(&self) -> Self {
-                Self(Arc::clone(&self.0))
-            }
-        }
         let evidence = "Stopped because the response body could not be read.";
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let writer = CapturedLog(Arc::clone(&buffer));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
+        let log = CapturedLog::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::dispatcher::with_default(&log.dispatch(), || {
             runtime.block_on(async {
                 let fixture = LoopbackFixture::start();
                 let (app, policy, token) = image_run_job_test_app(Limits::default()).await;
@@ -7268,7 +6845,7 @@ mod tests {
                     "content={} expected={evidence}",
                     vars["content"]
                 );
-                let output = String::from_utf8(buffer.lock().clone()).unwrap();
+                let output = log.text();
                 let warning = output
                     .lines()
                     .find(|line| line.contains("body_read"))
@@ -7301,73 +6878,33 @@ mod tests {
 
     #[test]
     fn suppressed_repeat_logs_without_a_second_automod_notice() {
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Clone for CapturedLog {
-            fn clone(&self) -> Self {
-                Self(Arc::clone(&self.0))
-            }
-        }
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let writer = CapturedLog(Arc::clone(&buffer));
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(subscriber, || {
-            runtime.block_on(async {
-                let (app, policy, token) = image_run_job_test_app(Limits {
-                    requests_per_minute: 100,
-                    requests_per_guild_minute: 100,
-                    requests_per_author_minute: 5,
-                    ..Limits::default()
-                })
-                .await;
-                let now = app.image_spam.freeze_clock();
-                let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
-                clear_stored_hashes(&app.image_spam);
-                for post in &mut first.posts {
-                    post.hashes = None;
-                }
-                let ctx = delete_context(Arc::new(
-                    serenity::http::HttpBuilder::new("token")
-                        .ratelimiter_disabled(true)
-                        .build(),
-                ))
-                .await;
-                crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
-                    let permit = app.image_spam.try_acquire_job_slot();
-                    run_job(&app, &ctx, first, policy.clone(), 102, permit).await;
-                    let mut second =
-                        admit_channel_with_token(&app.image_spam, 13, 103, now, token, &policy)
-                            .expect("incomplete window still starts a job");
-                    for post in &mut second.posts {
-                        post.hashes = None;
-                    }
-                    let permit = app.image_spam.try_acquire_job_slot();
-                    run_job(&app, &ctx, second, policy, 103, permit).await;
-                })
-                .await;
-            });
+        let output = with_captured_logs(async {
+            let (app, policy, token) = image_run_job_test_app(Limits {
+                requests_per_minute: 100,
+                requests_per_guild_minute: 100,
+                requests_per_author_minute: 5,
+                ..Limits::default()
+            })
+            .await;
+            let now = app.image_spam.freeze_clock();
+            let first = admit_unhashed_job(&app.image_spam, token, &policy, now);
+            let ctx = job_context().await;
+            crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
+                let permit = app.image_spam.try_acquire_job_slot();
+                run_job(&app, &ctx, first, policy.clone(), 102, permit).await;
+                let mut second =
+                    admit_channel_with_token(&app.image_spam, 13, 103, now, token, &policy)
+                        .expect("incomplete window still starts a job");
+                clear_hashes(&mut second.posts);
+                let permit = app.image_spam.try_acquire_job_slot();
+                run_job(&app, &ctx, second, policy, 103, permit).await;
+            })
+            .await;
         });
         let notices = capture.lock().clone();
         assert_eq!(notices.len(), 1, "a suppressed repeat must not emit again");
         assert_incomplete_automod(&notices[0], "Stopped at the author request budget");
-        let output = String::from_utf8(buffer.lock().clone()).unwrap();
         assert_eq!(
             output.matches("author_budget").count(),
             2,
@@ -7385,10 +6922,7 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -7498,10 +7032,7 @@ mod tests {
         assert!(admit(&d, 10, 100, now).is_none());
         assert!(matches!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
+                TEST_SUBJECT,
                 post(11, 101, now, &[1, 2]),
                 (0, 0),
                 &policy(),
@@ -7544,9 +7075,7 @@ mod tests {
                 .unwrap();
             newest.posts.last_mut().unwrap().hashes = None;
         }
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut pending.posts);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -7557,9 +7086,7 @@ mod tests {
                 .is_some()
         );
         let mut again = admit(&d, 13, 103, now).expect("still in incomplete window");
-        for post in &mut again.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut again.posts);
         assert!(matches!(
             d.complete(again, &policy(), true, transport_gate(), now),
             CompleteOutcome::Suppressed(_)
@@ -7570,11 +7097,7 @@ mod tests {
     fn incomplete_parked_author_restores_and_suppresses_second_failure() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -7593,24 +7116,12 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                p,
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, p, (0, 0), &policy(), now, false),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         assert!(admit(&d, 21, 121, now).is_none());
         let mut second = admit(&d, 22, 122, now).expect("job after restore");
-        for post in &mut second.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut second.posts);
         clear_stored_hashes(&d);
         assert_eq!(
             d.complete(second, &policy(), true, transport_gate(), now),
@@ -7663,17 +7174,7 @@ mod tests {
         let mut p = post(20, 120, now, &[1, 2]);
         p.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                p,
-                (0, 0),
-                &policy(),
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, p, (0, 0), &policy(), now, false),
             AdmitOutcome::Admitted
         ));
         assert!(!d.state.lock().guilds[&1].authors[&2].notice.is_incomplete());
@@ -7697,11 +7198,7 @@ mod tests {
             requests_per_author_minute: 20,
             ..Limits::default()
         });
-        let mut job = job(&d, now);
-        for post in &mut job.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let mut job = unhashed_job(&d, now);
         assert!(matches!(
             d.reserve(&mut job, &policy(), now),
             ReserveOutcome::Ok
@@ -7709,9 +7206,7 @@ mod tests {
         let charged = d.author_budget_requests(1, 2);
         assert!(charged > 0);
         let mut pending = job;
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut pending.posts);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -7753,11 +7248,7 @@ mod tests {
     fn prune_past_keep_drops_watermark_and_guild() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -7779,9 +7270,7 @@ mod tests {
             ..Limits::default()
         });
         let mut stale = job(&covered, now);
-        for post in &mut stale.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut stale.posts);
         let before = covered.author_budget_requests(1, 2);
         assert!(matches!(
             covered.reserve(&mut stale, &policy(), now),
@@ -7815,9 +7304,7 @@ mod tests {
                 }
             }
         }
-        for post in &mut partial_job.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut partial_job.posts);
         assert!(matches!(
             partial.reserve(&mut partial_job, &policy(), now),
             ReserveOutcome::Ok
@@ -7852,9 +7339,7 @@ mod tests {
                 }
             }
         }
-        for post in &mut tight_job.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut tight_job.posts);
         assert!(matches!(
             tight.reserve(&mut tight_job, &policy(), now),
             ReserveOutcome::Miss(AnalysisGate::AuthorBudget { .. })
@@ -7872,17 +7357,7 @@ mod tests {
         for (id, channel, values) in [(10, 100, [1, 2]), (11, 101, [3, 4]), (12, 102, [5, 6])] {
             let mut observed = post(id, channel, now, &values);
             observed.revision = d.revision();
-            let _ = d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
-                observed,
-                (0, 0),
-                &policy,
-                now,
-                false,
-            );
+            let _ = d.admit(TEST_SUBJECT, observed, (0, 0), &policy, now, false);
         }
         let stored: Vec<_> = d.state.lock().guilds[&1].authors[&2]
             .posts
@@ -7896,9 +7371,7 @@ mod tests {
             token: (0, 0),
             posts: d.state.lock().guilds[&1].authors[&2].posts.clone(),
         };
-        for post in &mut stale.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut stale.posts);
         assert_eq!(
             d.complete(stale, &policy, true, transport_gate(), now),
             CompleteOutcome::NoMatch
@@ -7941,17 +7414,7 @@ mod tests {
         for (id, channel, values) in [(10, 100, [1, 2]), (11, 101, [3, 4]), (12, 102, [5, 6])] {
             let mut observed = post(id, channel, now, &values);
             observed.revision = d.revision();
-            let _ = d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2,
-                },
-                observed,
-                (0, 0),
-                &policy,
-                now,
-                false,
-            );
+            let _ = d.admit(TEST_SUBJECT, observed, (0, 0), &policy, now, false);
         }
         let kept = d.state.lock().guilds[&1].authors[&2].posts[0]
             .hashes
@@ -7974,9 +7437,7 @@ mod tests {
             token: (0, 0),
             posts: d.state.lock().guilds[&1].authors[&2].posts.clone(),
         };
-        for post in &mut stale.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut stale.posts);
         assert!(matches!(
             d.complete(stale, &policy, true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -8002,11 +7463,7 @@ mod tests {
     fn release_incomplete_notice_clears_parked_watermark() {
         let now = fixture_epoch();
         let d = fixture_detector(Limits::default());
-        let mut pending = job(&d, now);
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
-        clear_stored_hashes(&d);
+        let pending = unhashed_job(&d, now);
         assert!(matches!(
             d.complete(pending, &policy(), true, transport_gate(), now),
             CompleteOutcome::Report(Report::Unverified(_))
@@ -8037,10 +7494,7 @@ mod tests {
         let mut restored = post(20, 120, now, &[1, 2]);
         restored.revision = d.revision();
         let _ = d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             restored,
             (0, 0),
             &policy(),
@@ -8063,17 +7517,8 @@ mod tests {
     async fn undelivered_incomplete_notice_can_be_retried() {
         let (app, policy, token) = image_run_job_test_app(budget_miss_limits()).await;
         let now = app.image_spam.freeze_clock();
-        let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut first.posts {
-            post.hashes = None;
-        }
-        let ctx = delete_context(Arc::new(
-            serenity::http::HttpBuilder::new("token")
-                .ratelimiter_disabled(true)
-                .build(),
-        ))
-        .await;
+        let first = admit_unhashed_job(&app.image_spam, token, &policy, now);
+        let ctx = job_context().await;
         let permit = app.image_spam.try_acquire_job_slot();
         run_job(&app, &ctx, first, policy.clone(), 102, permit).await;
         assert!(
@@ -8085,9 +7530,7 @@ mod tests {
         let mut second = admit_channel_with_token(&app.image_spam, 13, 103, now, token, &policy)
             .expect("undelivered window still starts a job");
         clear_stored_hashes(&app.image_spam);
-        for post in &mut second.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut second.posts);
         let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
             let permit = app.image_spam.try_acquire_job_slot();
@@ -8105,9 +7548,7 @@ mod tests {
         let mut third = admit_channel_with_token(&app.image_spam, 14, 104, now, token, &policy)
             .expect("delivered window still starts a job");
         clear_stored_hashes(&app.image_spam);
-        for post in &mut third.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut third.posts);
         let repeat = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&repeat), async {
             let permit = app.image_spam.try_acquire_job_slot();
@@ -8132,17 +7573,8 @@ mod tests {
         let policy = policy_for_config(&cfg, cfg.rules.get("attachment_flood").unwrap()).unwrap();
         let token = (cfg.version, cfg.durable_version);
         let now = app.image_spam.freeze_clock();
-        let mut first = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut first.posts {
-            post.hashes = None;
-        }
-        let ctx = delete_context(Arc::new(
-            serenity::http::HttpBuilder::new("token")
-                .ratelimiter_disabled(true)
-                .build(),
-        ))
-        .await;
+        let first = admit_unhashed_job(&app.image_spam, token, &policy, now);
+        let ctx = job_context().await;
         let missed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&missed), async {
             let permit = app.image_spam.try_acquire_job_slot();
@@ -8172,9 +7604,7 @@ mod tests {
         let mut second = admit_channel_with_token(&app.image_spam, 32, 302, now, token, &policy)
             .expect("channel configured later can still notify");
         clear_stored_hashes(&app.image_spam);
-        for post in &mut second.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut second.posts);
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         crate::logging::with_automod_vars_capture(Arc::clone(&sent), async {
             let permit = app.image_spam.try_acquire_job_slot();
@@ -8200,12 +7630,7 @@ mod tests {
         clear_stored_hashes(&app.image_spam);
         rewrite_job_downloads_shared_pair(&mut followup, &fixture);
         let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let ctx = delete_context(Arc::new(
-            serenity::http::HttpBuilder::new("token")
-                .ratelimiter_disabled(true)
-                .build(),
-        ))
-        .await;
+        let ctx = job_context().await;
         crate::logging::with_automod_vars_capture(Arc::clone(&capture), async {
             let permit = app.image_spam.try_acquire_job_slot();
             run_job(&app, &ctx, followup, policy.clone(), 103, permit).await;
@@ -8268,9 +7693,7 @@ mod tests {
             }
         }
         let mut pending = pending.expect("three channel job");
-        for post in &mut pending.posts {
-            post.hashes = None;
-        }
+        clear_hashes(&mut pending.posts);
         clear_stored_hashes_for(d, author);
         assert!(matches!(
             d.complete(pending, &policy, true, transport_gate(), now),
@@ -8312,17 +7735,8 @@ mod tests {
         let (app, policy, token) = image_run_job_test_app(budget_miss_limits()).await;
         let now = app.image_spam.freeze_clock();
         seed_incomplete_notice(&app.image_spam, 3, token, now);
-        let mut incomplete = admit_three_channel_job(&app.image_spam, token, &policy, now);
-        clear_stored_hashes(&app.image_spam);
-        for post in &mut incomplete.posts {
-            post.hashes = None;
-        }
-        let ctx = delete_context(Arc::new(
-            serenity::http::HttpBuilder::new("token")
-                .ratelimiter_disabled(true)
-                .build(),
-        ))
-        .await;
+        let incomplete = admit_unhashed_job(&app.image_spam, token, &policy, now);
+        let ctx = job_context().await;
         let capture = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let pause = crate::logging::AutomodEmitPause::new();
         let pause_for_spawn = Arc::clone(&pause);
@@ -8333,12 +7747,7 @@ mod tests {
             crate::logging::with_automod_vars_capture(capture_for_spawn, async {
                 crate::logging::with_automod_emit_pause(pause_for_spawn, async {
                     let permit = app_for_spawn.image_spam.try_acquire_job_slot();
-                    let ctx = delete_context(Arc::new(
-                        serenity::http::HttpBuilder::new("token")
-                            .ratelimiter_disabled(true)
-                            .build(),
-                    ))
-                    .await;
+                    let ctx = job_context().await;
                     run_job(
                         &app_for_spawn,
                         &ctx,
@@ -8423,17 +7832,8 @@ mod tests {
         edited.revision = app.image_spam.revision();
         edited.edited_ms = 1;
         assert!(matches!(
-            app.image_spam.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                edited,
-                token,
-                &policy(),
-                now,
-                true
-            ),
+            app.image_spam
+                .admit(TEST_SUBJECT, edited, token, &policy(), now, true),
             AdmitOutcome::Admitted | AdmitOutcome::Matched(_)
         ));
         {
@@ -8470,17 +7870,7 @@ mod tests {
         replacement.revision = verified.revision();
         replacement.edited_ms = 1;
         assert!(matches!(
-            verified.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                replacement,
-                (0, 0),
-                &policy(),
-                now,
-                true
-            ),
+            verified.admit(TEST_SUBJECT, replacement, (0, 0), &policy(), now, true),
             AdmitOutcome::Admitted
         ));
         let bucket = &verified.state.lock().guilds[&1].authors[&2];
