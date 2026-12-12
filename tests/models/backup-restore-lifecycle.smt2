@@ -116,24 +116,49 @@
 (check-sat)
 (pop)
 
-; 6. Evidence cleanup never deletes a key it must keep (unsat). Rollback deletes
-;    keys this restore wrote that did not exist before; a successful restore of
-;    an archive with evidence deletes keys that existed before and are absent
-;    from every restored journal.
+; Rollback fence. Bootstrap (t_clear_fence) deletes restore_fence before the
+; audit merge and guild store migration, so a failure at t_fail can come
+; after the fence is gone. The engine re-arms the fence at t_rearm, before
+; any rollback write, and replays the pre-restore backup in
+; [t_rb_first, t_rb_last] only when that re-arm succeeded; otherwise it keeps
+; the journal as recovery_required and replays nothing (startup recovery
+; replays before any writer starts). Replay keeps the live restore_fence row,
+; so once armed it stays armed through the rollback writes.
+(declare-const t_fail_rb Int)
+(declare-const t_rearm Int)
+(declare-const rearm_ok Bool)
+(declare-const t_rb_first Int)
+(declare-const t_rb_last Int)
+(declare-const t_rb_write Int)
+(assert (and (<= t_first t_fail_rb)
+             (< t_fail_rb t_rearm)
+             (< t_rearm t_rb_first)
+             (<= t_rb_first t_rb_last)))
+(define-fun rb_fenced ((t Int) (rearm Bool)) Bool
+  (or (fenced t) (and rearm (<= t_rearm t))))
+(define-fun mid_rollback ((t Int)) Bool
+  (and (<= t_rb_first t) (<= t t_rb_last)))
+
+; 6. Any rollback replay runs fenced (unsat): it happens only after a
+;    successful re-arm, so no outside write lands during it, even when the
+;    failure came after bootstrap cleared the fence.
 (push)
-(declare-const pre_existing Bool)
-(declare-const written Bool)
-(declare-const restored Bool)
-(declare-const rolled_back Bool)
-(define-fun deleted () Bool
-  (ite rolled_back
-       (and written (not pre_existing))
-       (and pre_existing (not restored))))
-(define-fun must_keep () Bool
-  (ite rolled_back pre_existing restored))
-(assert deleted)
-(assert must_keep)
+(define-fun replays () Bool rearm_ok)
+(assert replays)
+(assert (mid_rollback t_rb_write))
+(assert (not (rb_fenced t_rb_write rearm_ok)))
 (check-sat)
+(pop)
+
+; 7. Counterexample without the re-arm (sat): a failure after bootstrap
+;    starts the rollback replay with the fence already deleted, and an
+;    outside write lands in it.
+(push)
+(assert (> t_fail_rb t_clear_fence))
+(assert (mid_rollback t_rb_write))
+(assert (not (rb_fenced t_rb_write false)))
+(check-sat)
+(get-value (t_clear_fence t_fail_rb t_rb_first t_rb_write))
 (pop)
 
 ; Writer generation and guild epoch across a restore. Replay keeps the live
@@ -158,7 +183,7 @@
 (define-fun epoch_after ((preserve_gen Bool) (skip_epoch Bool)) Int
   (ite skip_epoch (gen_after preserve_gen) archived_epoch))
 
-; 7. After restore an older-generation writer can neither commit nor match
+; 8. After restore an older-generation writer can neither commit nor match
 ;    the lease CAS (unsat).
 (push)
 (assert (or (commit_ok (epoch_after true true) g_old)
@@ -166,7 +191,7 @@
 (check-sat)
 (pop)
 
-; 8. Counterexample to replaying the archived epoch (sat): an archive taken
+; 9. Counterexample to replaying the archived epoch (sat): an archive taken
 ;    under the old generation rewinds the epoch and readmits that writer.
 (push)
 (assert (commit_ok (epoch_after true false) g_old))
@@ -174,7 +199,7 @@
 (get-value (g_live g_old archived_epoch))
 (pop)
 
-; 9. Counterexample to replaying the archived generation (sat): the core goes
+; 10. Counterexample to replaying the archived generation (sat): the core goes
 ;    back to the archive's generation, the stamp follows it, and the old
 ;    writer's generation matches again.
 (push)

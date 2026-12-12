@@ -1420,7 +1420,85 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
     );
 }
 
-/// Conformance with tests/models/backup-restore-lifecycle.smt2 items 7 and 9:
+/// Conformance with tests/models/backup-restore-lifecycle.smt2 items 5 and 6:
+/// a failure after bootstrap has cleared restore_fence re-arms it before the
+/// rollback replay. When the re-arm fails nothing is replayed; the journal is
+/// kept as recovery_required and startup recovery restores the pre-restore
+/// content.
+#[tokio::test]
+async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap() {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
+    for rearm_fails in [false, true] {
+        let dir = TempFixtureDir::new("rollback-fence");
+        let (core, tenant) = open_fixture_deployment(&dir, false);
+        let journal_path = dir.join("pending-restore.json");
+        insert_event(&core, "archived").await;
+        let archive = dir.join("rollback-fence.jmgbak");
+        export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+            .await
+            .unwrap();
+        insert_event(&core, "live-only").await;
+        let pre = dir.join("pre-rollback-fence.jmgbak");
+
+        let hooks = RestoreTestHooks {
+            fail_rollback_rearm: rearm_fails,
+            ..RestoreTestHooks::default()
+        };
+        hooks
+            .fail_after_bootstrap
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        core.set_restore_fence(true).await.unwrap();
+        let error = RESTORE_TEST_HOOKS
+            .scope(
+                hooks.clone(),
+                apply_restore_to_deployment(
+                    &core,
+                    &tenant,
+                    restore_options(&archive, &pre),
+                    |_, _| {},
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error}").contains("injected failure after post-restore core bootstrap"),
+            "{error}"
+        );
+
+        if rearm_fails {
+            assert!(
+                matches!(error, RestoreApplyError::RollbackFailed { .. }),
+                "{error}"
+            );
+            assert_eq!(*hooks.fence_at_rollback.lock(), None, "no rollback replay");
+            let journal: PendingRestoreJournal =
+                serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+            assert_eq!(journal.status, "recovery_required");
+            assert_eq!(event_data(&core).await, "archived");
+            assert!(
+                recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+                    .await
+                    .unwrap()
+            );
+            assert!(!journal_path.exists());
+        } else {
+            assert!(
+                matches!(error, RestoreApplyError::RolledBack { .. }),
+                "{error}"
+            );
+            assert_eq!(
+                *hooks.fence_at_rollback.lock(),
+                Some(true),
+                "the rollback replay must start fenced"
+            );
+            assert!(!journal_path.exists());
+        }
+        assert_eq!(event_data(&core).await, "archived,live-only");
+    }
+}
+
+/// Conformance with tests/models/backup-restore-lifecycle.smt2 items 8 and 10:
 /// an archive taken under an older writer generation does not bring that
 /// generation back. The live `active_bot_generation` survives replay and the
 /// guild epoch is stamped with it.

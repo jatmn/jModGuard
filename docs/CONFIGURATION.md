@@ -313,7 +313,10 @@ deployment backups from **Administration → Database backups** (`/administratio
   before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
-  automatically roll back to the pre-restore backup on any failure.
+  automatically roll back to the pre-restore backup on any failure. The
+  rollback re-arms the restore fence first; if it cannot, it changes nothing
+  and leaves the restore journal for startup recovery to replay the
+  pre-restore backup.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.

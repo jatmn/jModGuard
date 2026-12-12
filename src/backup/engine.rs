@@ -31,6 +31,23 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
+/// Test-only fault injection for the restore lifecycle, scoped to one task.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct RestoreTestHooks {
+    /// One-shot: fail the next apply right after its core bootstrap.
+    pub(crate) fail_after_bootstrap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Make the rollback's fence re-arm report an error.
+    pub(crate) fail_rollback_rearm: bool,
+    /// Whether restore_fence was armed when the rollback replay started.
+    pub(crate) fence_at_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RESTORE_TEST_HOOKS: RestoreTestHooks;
+}
+
 const EVIDENCE_STREAM_CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -1082,10 +1099,44 @@ where
                 "Restore failed; rolling back from verified pre-restore backup",
             );
             // Delete any newly written evidence keys that did not exist before restore.
+            // Evidence objects are not fenced database rows, so this runs
+            // whether or not the database rollback below can proceed.
             for key in &written_evidence_keys {
                 if !pre_existing_evidence_keys.contains(key) {
                     let _ = tenant.delete_evidence_for_rollback(key).await;
                 }
+            }
+            // Bootstrap deletes restore_fence before the audit merge and guild
+            // store migration, so a late failure can arrive unfenced. Re-arm
+            // before any rollback database write. If that fails, replay
+            // nothing: the journal stays and startup recovery replays before
+            // any writer starts.
+            let rearmed = core.set_restore_fence(true).await;
+            #[cfg(test)]
+            let rearmed = if RESTORE_TEST_HOOKS
+                .try_with(|hooks| hooks.fail_rollback_rearm)
+                .unwrap_or(false)
+            {
+                Err(anyhow::anyhow!("injected restore_fence re-arm failure"))
+            } else {
+                rearmed
+            };
+            if let Err(rearm_error) = rearmed {
+                let mut failed_journal = journal;
+                failed_journal.status = "recovery_required".to_owned();
+                let _ = write_pending_journal(journal_dir, &failed_journal);
+                return Err(RestoreApplyError::RollbackFailed {
+                    cause,
+                    rollback_error: format!(
+                        "{:#}",
+                        rearm_error.context("failed to re-arm restore_fence before rollback")
+                    ),
+                    pre_restore_backup: Box::new(pre_restore),
+                });
+            }
+            #[cfg(test)]
+            if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_rollback.clone()) {
+                *slot.lock() = Some(core.is_restore_fenced().await.unwrap_or(false));
             }
             let mut rollback_keys = Vec::new();
             let rollback_result = apply_archive_contents(
@@ -1114,8 +1165,13 @@ where
                     let mut failed_journal = journal;
                     failed_journal.status = "recovery_required".to_owned();
                     let _ = write_pending_journal(journal_dir, &failed_journal);
-                    // Keep restore_fence armed so ordinary traffic never touches partial state.
-                    let _ = core.set_restore_fence(true).await;
+                    // The fence was re-armed before the rollback and replay keeps the
+                    // live row; arm it again in case the failed replay lost it.
+                    if let Err(error) = core.set_restore_fence(true).await {
+                        tracing::error!(
+                            "failed to keep restore_fence armed after a failed rollback: {error:#}"
+                        );
+                    }
                     Err(RestoreApplyError::RollbackFailed {
                         cause,
                         rollback_error: format!("{rollback_error:#}"),
@@ -1641,6 +1697,17 @@ where
     core.bootstrap_after_restore(default_prefix.to_owned(), retention_days)
         .await
         .context("post-restore core bootstrap failed")?;
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| {
+            hooks
+                .fail_after_bootstrap
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap_or(false)
+    {
+        bail!("injected failure after post-restore core bootstrap");
+    }
 
     // Merge preserved live backup/restore audit rows after bootstrap ensures
     // `backup_audit_log` exists (including after restoring an older schema).
