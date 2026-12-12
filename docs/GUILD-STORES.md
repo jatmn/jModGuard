@@ -164,6 +164,21 @@ at the core lease's expiration time. It does not undo already-dispatched Discord
 actions. A lost remote COMMIT response still requires the existing receipt
 reconciliation; a timeout is not proof that the transaction rolled back.
 
+### Settings writers during an upgrade
+
+The production API opens the database read-only and forwards dashboard saves
+to the active bot. An older bot can still accept an enrolled settings change
+during a move if it checks only membership. The core schema version does not
+distinguish those builds.
+
+Before publishing a move fence or resuming an interrupted move, drain and stop
+all writers that lack the enrolled settings fence check. Disable restarts and
+rollback to those builds while the fence is held, including on standby hosts.
+Verify that the upgraded bot holds the active lease before proceeding. A former
+lease holder cannot commit settings after handover, but an older build that
+reclaims the lease could bypass the fence. Keep any existing fence rows intact
+throughout the upgrade. The application has no live move orchestrator.
+
 ## Activation and recovery limits
 
 Placement revisions are metadata, not writer leases. A placement lookup cannot stop an

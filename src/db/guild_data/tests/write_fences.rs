@@ -59,9 +59,23 @@ async fn frozen_enrollment_allows_settings_reads_but_refuses_changes_and_nicknam
         1
     );
     freeze(&f, &store, 10).await;
-    let version = get_primary_versions(db).await.unwrap().config_revision;
+    assert!(
+        pending_nickname_reconciles(db, i64::MAX, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Keep an unfenced job visible so the final comparison also detects
+    // changes to another guild's work or a dispatcher that hides all jobs.
+    let neighbor = enroll_guild(db, 20, 100).await.unwrap().unwrap();
+    request_nickname_reconcile(db, neighbor.guild_id)
+        .await
+        .unwrap();
     let pending = pending_nickname_reconciles(db, i64::MAX, 10).await.unwrap();
-    assert!(pending.is_empty());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].enrollment_id, neighbor.id);
+    let version = get_primary_versions(db).await.unwrap().config_revision;
     let err = patch_settings(db, 10, Some(Some("blocked".into())), None, None)
         .await
         .unwrap_err();
@@ -508,6 +522,49 @@ async fn handover(
         &store.raise_writer_epoch(epoch - 1).await.unwrap_err()
     ));
     *store = next;
+}
+
+#[tokio::test]
+async fn former_bot_cannot_commit_settings_after_a_successor_freezes_the_guild() {
+    let f = Fixture::new();
+    let (reg, _) = f.shared_store().await;
+    let clock = crate::db_compat::ManualClock::with_epoch(Some(1_000_000));
+    let former = claim(&f, &reg, &clock, 1).await;
+    former.raise_writer_epoch(1).await.unwrap();
+    let tenant = Tenant::enroll(&f, &former, 10, 100).await;
+    let db = former.core.as_ref().unwrap();
+
+    // This test writer skips the move fence entirely. Its first commit proves
+    // the same pool could write while it held the active-bot lease.
+    let mut settings = GuildSettings {
+        prefix: "before".into(),
+        ..Default::default()
+    };
+    upsert_settings(db, 10, &settings).await.unwrap();
+    clock.advance(Duration::from_millis(ACTIVE_BOT_LEASE_TTL_MS as u64 + 1));
+    let successor = claim(&f, &reg, &clock, 2).await;
+    successor.raise_writer_epoch(2).await.unwrap();
+    freeze(&f, &successor, 10).await;
+
+    assert_eq!(
+        guild_enrollment(db, 10).await.unwrap().as_ref(),
+        Some(tenant.scope.enrollment())
+    );
+    let before = get_primary_versions(db).await.unwrap().config_revision;
+    settings.prefix = "stale".into();
+    let error = upsert_settings(db, 10, &settings).await.unwrap_err();
+    assert!(lease_rejected(&error), "{error:#}");
+    assert_eq!(
+        get_settings_primary(&f.catalog, 10).await.unwrap().prefix,
+        "before"
+    );
+    assert_eq!(
+        get_primary_versions(&f.catalog)
+            .await
+            .unwrap()
+            .config_revision,
+        before
+    );
 }
 
 #[tokio::test]
