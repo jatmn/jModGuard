@@ -2,30 +2,9 @@ use super::*;
 use crate::custom_rules::MAX_CUSTOM_RULES_PER_GUILD;
 use crate::types::{ActionDef, RuleDef};
 use serde_json::json;
-use std::path::PathBuf;
 
-struct Fixture {
-    db: Db,
-    path: PathBuf,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let path = tmp_db_path("custom_rules");
-        Self {
-            db: Db::open(&path, 2).unwrap(),
-            path,
-        }
-    }
-    async fn scope(&self, guild: i64) -> ConfigurationScope {
-        ConfigurationScope::Guild(enroll_guild(&self.db, guild, 100).await.unwrap().unwrap())
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
-    }
+fn fixture() -> DbFixture {
+    DbFixture::new("custom_rules")
 }
 
 fn custom_rule(dry_run: bool, pattern: &str) -> RuleDef {
@@ -63,7 +42,7 @@ fn write_scope(request: &ConfigurationScope) -> ConfigurationWriteScope {
 
 #[tokio::test]
 async fn custom_rule_cap_dry_run_create_and_updates() {
-    let f = Fixture::new();
+    let f = fixture();
     let request = f.scope(10).await;
     let scope = write_scope(&request);
 
@@ -129,7 +108,7 @@ async fn custom_rule_cap_dry_run_create_and_updates() {
 
 #[tokio::test]
 async fn custom_rule_validation_rejects_bad_patterns_and_ban_days() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = write_scope(&f.scope(10).await);
     let long = "a".repeat(513);
     let err = upsert_enrolled_rule(
@@ -165,7 +144,7 @@ async fn custom_rule_validation_rejects_bad_patterns_and_ban_days() {
 
 #[tokio::test]
 async fn custom_rules_reject_global_scope() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope =
         ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
             .unwrap();
@@ -182,7 +161,7 @@ async fn custom_rules_reject_global_scope() {
 
 #[tokio::test]
 async fn apply_control_rejects_live_create_without_row() {
-    let f = Fixture::new();
+    let f = fixture();
     placed_before_erasure(&f.db, 10).await;
     let enrollment = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let id = "custom:0123456789abcdef".to_string();
@@ -208,7 +187,7 @@ async fn apply_control_rejects_live_create_without_row() {
 
 #[tokio::test]
 async fn copy_custom_rules_start_dry_run_respect_cap_and_reject_global() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = write_scope(&f.scope(10).await);
     let destination = write_scope(&f.scope(20).await);
     let id = "custom:0123456789abcdef";
@@ -261,7 +240,7 @@ async fn copy_custom_rules_start_dry_run_respect_cap_and_reject_global() {
 
 #[tokio::test]
 async fn media_preset_copy_requires_destination_channels() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     let id = "custom:0123456789abcdef";
@@ -298,7 +277,7 @@ async fn media_preset_copy_requires_destination_channels() {
 // Run the admitted maximum through captured copy and the same SQL insertion path.
 #[tokio::test]
 async fn full_custom_rule_copy_batches_inserts_and_preserves_replacement() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     let mut replacement = Vec::new();
@@ -384,7 +363,7 @@ async fn full_custom_rule_copy_batches_inserts_and_preserves_replacement() {
 
 #[tokio::test]
 async fn ban_purge_round_trips_through_captured_configuration_writer() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = write_scope(&f.scope(10).await);
     let id = "custom:0123456789abcdef";
     let mut rule = custom_rule(true, "scam");

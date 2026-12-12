@@ -1,23 +1,9 @@
 use super::*;
 
-struct Fixture {
-    db: Db,
-    path: PathBuf,
+fn fixture() -> DbFixture {
+    DbFixture::new("moderation_scope")
 }
-impl Fixture {
-    fn new() -> Self {
-        let path = tmp_db_path("moderation_scope");
-        Self {
-            db: Db::open(&path, 2).unwrap(),
-            path,
-        }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
-    }
-}
+
 async fn denied(db: &Db, enrollment: &GuildEnrollment) {
     assert!(
         query_enrolled_events(db, enrollment.clone(), None, None, 50)
@@ -41,7 +27,7 @@ async fn denied(db: &Db, enrollment: &GuildEnrollment) {
 
 #[tokio::test]
 async fn moderation_reads_refuse_retired_replaced_and_modified_scopes_even_when_empty() {
-    let f = Fixture::new();
+    let f = fixture();
     let original = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     for changed in [
         GuildEnrollment {
@@ -81,7 +67,7 @@ async fn moderation_reads_refuse_retired_replaced_and_modified_scopes_even_when_
 
 #[tokio::test]
 async fn moderation_scopes_preserve_filter_order_limits_wire_data_and_guild_isolation() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     f.db.with_conn(|conn| {
         let tx = conn.transaction_immediate()?;
@@ -177,7 +163,7 @@ async fn moderation_scopes_preserve_filter_order_limits_wire_data_and_guild_isol
 
 #[tokio::test]
 async fn gateway_ban_identity_survives_scoped_read_and_reopen() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let user_id = 10_001i64;
     record_enrolled_ban_with_identity(
@@ -205,17 +191,7 @@ async fn gateway_ban_identity_survives_scoped_read_and_reopen() {
     assert_eq!(json["user_id"], user_id.to_string());
     assert_eq!(json["moderator_id"], "10002");
     assert_eq!(json["reason"], "No reason provided");
-    let api = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: f.path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
+    let api = Db::open_with(db_options(&f.path, false)).unwrap();
     assert_eq!(
         list_bans(&api, 10, 10).await.unwrap()[0]
             .user_name
@@ -281,7 +257,7 @@ async fn gateway_ban_identity_survives_scoped_read_and_reopen() {
 
 #[tokio::test]
 async fn enrolled_warn_persists_without_changing_configuration() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let before = get_primary_versions(&f.db).await.unwrap();
 
@@ -303,7 +279,7 @@ async fn enrolled_warn_persists_without_changing_configuration() {
 async fn moderation_reads_create_no_receipts_or_version_changes_and_fail_closed() {
     let probe = Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let version = get_config_version(&f.db).await.unwrap();
     f.db.with_conn(|conn| conn.execute_batch_bounded("CREATE TRIGGER reject_read_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'read wrote receipt'); END", 64 * 1024 * 1024)).await.unwrap();
@@ -343,7 +319,7 @@ async fn moderation_reads_create_no_receipts_or_version_changes_and_fail_closed(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moderation_read_keeps_prior_membership_without_waiting_for_the_writer() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let writer_db = f.db.clone();
     let (locked, ready) = tokio::sync::oneshot::channel();
@@ -376,7 +352,7 @@ async fn moderation_read_keeps_prior_membership_without_waiting_for_the_writer()
 
 #[tokio::test]
 async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twice() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     record_enrolled_ban_with_identity(
         &f.db,
@@ -453,7 +429,7 @@ async fn stale_active_ban_is_replaced_and_the_same_dispatch_is_not_inserted_twic
 
 #[tokio::test]
 async fn same_dispatch_without_occurred_at_inserts_once() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_enrolled_ban_if_absent(
         &f.db,
@@ -501,7 +477,7 @@ async fn same_dispatch_without_occurred_at_inserts_once() {
 
 #[tokio::test]
 async fn ended_ban_does_not_block_a_new_insert() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     record_enrolled_ban_with_identity(
         &f.db,
@@ -554,7 +530,7 @@ async fn ended_ban_does_not_block_a_new_insert() {
 
 #[tokio::test]
 async fn fresh_ban_replaces_a_matching_active_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_enrolled_ban_if_absent(
         &f.db,
@@ -602,7 +578,7 @@ async fn fresh_ban_replaces_a_matching_active_row() {
 
 #[tokio::test]
 async fn missed_unban_then_the_same_automod_reban_inserts_a_new_active_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let reason = "[automod:invite] posted a link";
     let first = record_enrolled_ban_if_absent(
@@ -653,7 +629,7 @@ async fn missed_unban_then_the_same_automod_reban_inserts_a_new_active_row() {
 
 #[tokio::test]
 async fn unban_then_reban_with_the_same_reason_and_moderator_inserts() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_enrolled_ban_if_absent(
         &f.db,
@@ -705,7 +681,7 @@ async fn unban_then_reban_with_the_same_reason_and_moderator_inserts() {
 
 #[tokio::test]
 async fn retry_of_the_same_ban_dispatch_inserts_once() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_enrolled_ban_if_absent(
         &f.db,
@@ -762,7 +738,7 @@ fn member_ban_events(rows: &[EventRow]) -> usize {
 
 #[tokio::test]
 async fn manual_discord_ban_is_recorded_once() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let recorded = record_gateway_ban(
         &f.db,
@@ -814,7 +790,7 @@ async fn manual_discord_ban_is_recorded_once() {
 
 #[tokio::test]
 async fn duplicate_gateway_ban_events_leave_one_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -869,7 +845,7 @@ async fn duplicate_gateway_ban_events_leave_one_row() {
 
 #[tokio::test]
 async fn bot_ban_is_not_recorded_again_when_the_gateway_echo_arrives() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let inserted = record_enrolled_ban_if_absent(
         &f.db,
@@ -927,7 +903,7 @@ async fn bot_ban_is_not_recorded_again_when_the_gateway_echo_arrives() {
 
 #[tokio::test]
 async fn gateway_echo_before_the_command_still_leaves_the_bot_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let recovered = record_gateway_ban(
         &f.db,
@@ -1012,7 +988,7 @@ async fn gateway_echo_before_the_command_still_leaves_the_bot_row() {
 
 #[tokio::test]
 async fn manual_reban_after_unban_inserts_a_new_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -1069,7 +1045,7 @@ async fn manual_reban_after_unban_inserts_a_new_row() {
 
 #[tokio::test]
 async fn database_guard_rejects_a_second_active_ban_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     record_gateway_ban(
         &f.db,
@@ -1117,7 +1093,7 @@ async fn uncertain_bot_ban_echo_inserts_one_active_row() {
     // An uncertain Discord result keeps the bot's suppression and does not
     // insert from the command. The echo is still the bot's, and it is the
     // only chance to store the ban Discord already applied.
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let write = record_gateway_ban(
         &f.db,
@@ -1175,7 +1151,7 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
     // Discord accepted the ban, but the command's mirror write did not commit.
     // The owned echo stores the one active row and does not add a member_ban
     // event. A later command write fills that same row instead of adding one.
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let write = record_gateway_ban(
         &f.db,
@@ -1277,7 +1253,7 @@ async fn failed_bot_mirror_echo_inserts_one_active_row() {
 
 #[tokio::test]
 async fn fresh_bot_ban_ends_an_older_manual_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let created = "2024-01-01T00:00:00+00:00";
     let manual = record_gateway_ban(
@@ -1341,7 +1317,7 @@ async fn fresh_bot_ban_ends_an_older_manual_row() {
 
 #[tokio::test]
 async fn fresh_bot_ban_ends_an_older_uncertain_echo_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let created = "2024-02-02T00:00:00+00:00";
     let echo = record_gateway_ban(
@@ -1405,7 +1381,7 @@ async fn fresh_bot_ban_ends_an_older_uncertain_echo_row() {
 
 #[tokio::test]
 async fn same_attempt_echo_then_command_keeps_one_bot_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let echo = record_gateway_ban(
         &f.db,
@@ -1464,7 +1440,7 @@ async fn same_attempt_echo_then_command_keeps_one_bot_row() {
 #[tokio::test]
 async fn id_less_redelivery_after_audit_reconciliation_preserves_original_ban() {
     for attributed in [false, true] {
-        let f = Fixture::new();
+        let f = fixture();
         let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
         let first = record_gateway_ban(
             &f.db,
@@ -1575,7 +1551,7 @@ async fn id_less_redelivery_after_audit_reconciliation_preserves_original_ban() 
 
 #[tokio::test]
 async fn attributed_manual_gateway_redelivery_stays_idempotent() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -1641,7 +1617,7 @@ async fn attributed_manual_gateway_redelivery_stays_idempotent() {
 
 #[tokio::test]
 async fn stale_attributed_manual_mirror_after_unban_records_a_distinct_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -1774,7 +1750,7 @@ async fn stale_attributed_manual_mirror_after_unban_records_a_distinct_gateway_b
 
 #[tokio::test]
 async fn stale_bot_owned_mirror_manual_reban_records_a_new_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let stale = record_gateway_ban(
         &f.db,
@@ -1829,7 +1805,7 @@ async fn stale_bot_owned_mirror_manual_reban_records_a_new_row() {
 
 #[tokio::test]
 async fn bot_echo_with_a_different_operation_id_keeps_an_attributed_manual_mirror() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let manual = record_gateway_ban(
         &f.db,
@@ -1888,7 +1864,7 @@ async fn bot_echo_with_a_different_operation_id_keeps_an_attributed_manual_mirro
 
 #[tokio::test]
 async fn observed_unban_after_placeholder_allows_a_new_manual_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -1953,7 +1929,7 @@ async fn observed_unban_after_placeholder_allows_a_new_manual_gateway_ban() {
 
 #[tokio::test]
 async fn bot_owned_echo_keeps_the_same_attempt_and_replaces_a_stale_one() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let stale = record_gateway_ban(
         &f.db,
@@ -2016,7 +1992,7 @@ async fn bot_owned_echo_keeps_the_same_attempt_and_replaces_a_stale_one() {
 
 #[tokio::test]
 async fn sequential_same_audit_redeliveries_with_false_precheck_keep_the_original_row() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -2069,7 +2045,7 @@ async fn sequential_same_audit_redeliveries_with_false_precheck_keep_the_origina
 
 #[tokio::test]
 async fn delayed_old_bot_echo_does_not_replace_a_newer_reban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let old = record_gateway_ban(
         &f.db,
@@ -2135,7 +2111,7 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_reban() {
 
 #[tokio::test]
 async fn gateway_unban_event_allows_a_later_manual_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -2200,7 +2176,7 @@ async fn gateway_unban_event_allows_a_later_manual_ban() {
 
 #[tokio::test]
 async fn nullable_reason_active_mirror_is_handled() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let row_id =
         f.db.with_conn(|conn| {
@@ -2248,7 +2224,7 @@ async fn nullable_reason_active_mirror_is_handled() {
 
 #[tokio::test]
 async fn delayed_old_bot_echo_does_not_replace_a_newer_manual_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let old = record_gateway_ban(
         &f.db,
@@ -2312,7 +2288,7 @@ async fn delayed_old_bot_echo_does_not_replace_a_newer_manual_gateway_ban() {
 
 #[tokio::test]
 async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let _old = record_gateway_ban(
         &f.db,
@@ -2382,7 +2358,7 @@ async fn delayed_old_bot_echo_does_not_replace_an_attributed_manual_gateway_ban(
 #[tokio::test]
 async fn known_audit_deliveries_preserve_history_and_the_active_ban_after_every_prefix() {
     const IDS: [Option<i64>; 3] = [Some(101), Some(9_007_199_254_740_993), None];
-    let f = Fixture::new();
+    let f = fixture();
     let mut guild = 10;
     // Two distinct audit identities and an unban. Reusing an identity
     // leaves the current mirror alone, even after the original row closed.
@@ -2487,7 +2463,7 @@ async fn known_audit_deliveries_preserve_history_and_the_active_ban_after_every_
 
 #[tokio::test]
 async fn late_manual_ban_audit_reconciles_onto_saved_row_before_next_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -2557,7 +2533,7 @@ async fn late_manual_ban_audit_reconciles_onto_saved_row_before_next_ban() {
 
 #[tokio::test]
 async fn stale_queued_audit_id_does_not_attach_to_later_ban_within_sixty_seconds() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -2610,7 +2586,7 @@ async fn stale_queued_audit_id_does_not_attach_to_later_ban_within_sixty_seconds
 
 #[tokio::test]
 async fn sub_sixty_second_manual_reban_without_unban_records_distinct_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -2677,7 +2653,7 @@ async fn sub_sixty_second_manual_reban_without_unban_records_distinct_gateway_ba
 
 #[tokio::test]
 async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_window() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let stored_audit = 9007199254740993_i64;
     let first = record_gateway_ban_with_audit(
@@ -2745,7 +2721,7 @@ async fn id_less_delivery_after_stored_audit_id_can_replace_stale_mirror_beyond_
 
 #[tokio::test]
 async fn stringified_snowflake_audit_entry_id_dedupes_redelivery() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let audit_entry_id = 9007199254740993_i64;
     let at = "2024-03-01T00:00:00+00:00";
@@ -2797,7 +2773,7 @@ async fn stringified_snowflake_audit_entry_id_dedupes_redelivery() {
 
 #[tokio::test]
 async fn concurrent_false_precheck_after_attribution_stays_idempotent() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban_with_audit(
         &f.db,
@@ -2858,7 +2834,7 @@ async fn concurrent_false_precheck_after_attribution_stays_idempotent() {
 
 #[tokio::test]
 async fn attributed_missed_unban_stale_mirror_records_a_new_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -2923,7 +2899,7 @@ async fn attributed_missed_unban_stale_mirror_records_a_new_gateway_ban() {
 
 #[tokio::test]
 async fn delayed_bot_echo_with_handler_timestamps_keeps_manual_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let _stale = record_gateway_ban(
         &f.db,
@@ -3006,7 +2982,7 @@ async fn delayed_bot_echo_with_handler_timestamps_keeps_manual_gateway_ban() {
 
 #[tokio::test]
 async fn late_bot_echo_keeps_a_newer_finished_bot_owned_mirror() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let _old = record_gateway_ban(
         &f.db,
@@ -3067,7 +3043,7 @@ async fn late_bot_echo_keeps_a_newer_finished_bot_owned_mirror() {
 
 #[tokio::test]
 async fn manual_gateway_ban_does_not_replace_a_newer_bot_owned_mirror() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let bot = record_gateway_ban(
         &f.db,
@@ -3118,7 +3094,7 @@ async fn manual_gateway_ban_does_not_replace_a_newer_bot_owned_mirror() {
 
 #[tokio::test]
 async fn late_gateway_echo_keeps_completed_bot_mirror_without_member_ban_event() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let echo = record_gateway_ban(
         &f.db,
@@ -3184,7 +3160,7 @@ async fn late_gateway_echo_keeps_completed_bot_mirror_without_member_ban_event()
 
 #[tokio::test]
 async fn confirmed_directory_absence_records_a_later_attributed_manual_gateway_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -3249,7 +3225,7 @@ async fn confirmed_directory_absence_records_a_later_attributed_manual_gateway_b
 
 #[tokio::test]
 async fn confirmed_directory_absence_records_a_later_manual_gateway_placeholder_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -3302,7 +3278,7 @@ async fn confirmed_directory_absence_records_a_later_manual_gateway_placeholder_
 
 #[tokio::test]
 async fn delayed_gateway_echo_keeps_bot_mirror_when_reason_matches_placeholder_text() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let echo = record_gateway_ban(
         &f.db,
@@ -3381,7 +3357,7 @@ fn event_audit_id(event: &EventRow) -> Option<String> {
 
 #[tokio::test]
 async fn late_ban_audit_matches_its_time_subject_guild_and_action_after_reopen() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let other_scope = enroll_guild(&f.db, 20, 100).await.unwrap().unwrap();
     for (enrollment, user, at) in [
@@ -3470,7 +3446,7 @@ async fn late_ban_audit_matches_its_time_subject_guild_and_action_after_reopen()
 
 #[tokio::test]
 async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     for at in ["2024-03-01T00:00:01Z", "2024-03-01T00:00:02Z"] {
         mark_enrolled_unbanned(&f.db, Some(scope.clone()), 55)
@@ -3508,7 +3484,7 @@ async fn late_ban_audit_refuses_ambiguous_and_out_of_window_rows() {
 
 #[tokio::test]
 async fn late_ban_audit_update_failure_can_retry_without_overwriting_identity() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     record_gateway_ban(
         &f.db,
@@ -3559,7 +3535,7 @@ async fn late_ban_audit_update_failure_can_retry_without_overwriting_identity() 
 
 #[tokio::test]
 async fn pending_new_ban_audit_does_not_attach_to_an_older_idless_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -3622,7 +3598,7 @@ async fn pending_new_ban_audit_does_not_attach_to_an_older_idless_ban() {
 
 #[tokio::test]
 async fn late_audit_recovers_existing_observation_without_unban_after_reopen() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let first = record_gateway_ban(
         &f.db,
@@ -3726,7 +3702,7 @@ async fn late_audit_recovers_existing_observation_without_unban_after_reopen() {
 #[tokio::test]
 async fn existing_observation_retry_and_late_audit_do_not_reactivate_a_newer_ban() {
     for newer_ban in [false, true] {
-        let f = Fixture::new();
+        let f = fixture();
         let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
         for at in [
             "2024-03-01T00:00:00Z",
@@ -3820,7 +3796,7 @@ async fn existing_observation_retry_and_late_audit_do_not_reactivate_a_newer_ban
 
 #[tokio::test]
 async fn existing_observations_are_retained_and_legacy_lost_candidates_stay_ambiguous() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     for second in 0..20 {
         let at = format!("2024-03-01T00:00:{second:02}Z");
@@ -3885,7 +3861,7 @@ async fn existing_observations_are_retained_and_legacy_lost_candidates_stay_ambi
 #[tokio::test]
 async fn multiple_existing_observations_advance_active_ban_in_observation_order() {
     for reverse in [false, true] {
-        let f = Fixture::new();
+        let f = fixture();
         let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
         for second in [0, 20, 40] {
             let at = format!("2024-03-01T00:00:{second:02}Z");
@@ -3934,7 +3910,7 @@ async fn multiple_existing_observations_advance_active_ban_in_observation_order(
 /// replacement committed after any earlier read is still refused.
 #[tokio::test]
 async fn command_ban_record_binds_its_expiry_only_to_the_captured_ban() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let record = |user: i64, reason: &'static str, captured: Option<Option<i64>>| {
         let (db, scope) = (f.db.clone(), scope.clone());
@@ -4008,7 +3984,7 @@ async fn command_ban_record_binds_its_expiry_only_to_the_captured_ban() {
 
 #[tokio::test]
 async fn ban_reason_edits_keep_the_original_and_record_each_change() {
-    let f = Fixture::new();
+    let f = fixture();
     let current = enroll_guild(&f.db, 10, 100).await.unwrap().unwrap();
     let other = enroll_guild(&f.db, 20, 100).await.unwrap().unwrap();
     record_enrolled_ban(&f.db, Some(current.clone()), 7, Some(8), "Spamming")
