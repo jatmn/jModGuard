@@ -313,7 +313,7 @@ classify() {
       add boundaries
       return
       ;;
-    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|scripts/check-shellcheck.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh)
+    scripts/public-install-acceptance-test.sh|scripts/dependabot-config-test.sh|scripts/check-pinned-facts.sh|scripts/check-smt-models.sh|scripts/check-shellcheck.sh|tests/models/*.smt2|tests/models/expected-verdicts.tsv|.githooks/*|scripts/install-git-hooks.sh|.cargo/mutants.toml)
       add contracts
       return
       ;;

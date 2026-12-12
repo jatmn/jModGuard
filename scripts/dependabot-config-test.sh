@@ -74,15 +74,15 @@ require_absent "$yaml" "package-ecosystem: github-actions"
 require_absent "$yaml" "package-ecosystem: docker"
 require_absent "$yaml" '${{'
 if [ -d "$root/.github/workflows" ]; then
-  for required in pullfrog.yml socket.yml ci.yml publish.yml; do
+  for required in pullfrog.yml socket.yml ci.yml publish.yml mutants.yml; do
     if [ ! -f "$root/.github/workflows/$required" ]; then
       fail "missing .github/workflows/$required"
     fi
   done
   while IFS= read -r -d '' workflow; do
     case "$workflow" in
-      "$root/.github/workflows/pullfrog.yml"|"$root/.github/workflows/socket.yml"|"$root/.github/workflows/ci.yml"|"$root/.github/workflows/publish.yml") ;;
-      *) fail "only the reviewed CI, Pullfrog and Socket Security workflows are allowed under .github/workflows" ;;
+      "$root/.github/workflows/pullfrog.yml"|"$root/.github/workflows/socket.yml"|"$root/.github/workflows/ci.yml"|"$root/.github/workflows/publish.yml"|"$root/.github/workflows/mutants.yml") ;;
+      *) fail "only the reviewed CI, Mutation testing, Pullfrog and Socket Security workflows are allowed under .github/workflows" ;;
     esac
   done < <(find "$root/.github/workflows" -mindepth 1 -maxdepth 1 -print0)
 fi

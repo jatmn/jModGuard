@@ -1,0 +1,21 @@
+# Configuration for `cargo-mutants` (https://mutants.rs/).
+# Focused on core security, parsing, and moderation invariant modules in `jmodguard`.
+additional_cargo_args = ["--locked"]
+cap_lints = true
+minimum_test_timeout = 30.0
+timeout_multiplier = 3.0
+error_values = ["::anyhow::anyhow!(\"mutated\")"]
+examine_globs = [
+  "src/ban_reason.rs",
+  "src/scalars.rs",
+  "src/normalize.rs",
+  "src/text_spam.rs",
+  "src/onboarding_trap.rs",
+  "src/remote_https.rs",
+  "src/custom_rules.rs",
+  "src/image_spam.rs",
+  "src/known_spam.rs",
+]
+exclude_re = [
+  "^impl .*::fmt",
+]
