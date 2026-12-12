@@ -1949,16 +1949,21 @@ async fn run_restore_directly(
 
     match res {
         Ok(outcome) => {
-            let _ = app.db.set_restore_fence(false).await;
-            if paused_bot {
-                let _ = app
+            let mut resume_errors = Vec::new();
+            if let Err(error) = app.db.set_restore_fence(false).await {
+                resume_errors.push(format!("the restore fence could not be cleared: {error:#}"));
+            }
+            if paused_bot
+                && let Err(error) = app
                     .commit_actor(
                         actor_i64,
                         ControlOp::BackupResumeWrites {
                             reload_after_restore: true,
                         },
                     )
-                    .await;
+                    .await
+            {
+                resume_errors.push(format!("the bot did not resume writes: {error:#}"));
             }
             let pre_record =
                 format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
@@ -1998,6 +2003,19 @@ async fn run_restore_directly(
                 },
             )
             .await;
+            if !resume_errors.is_empty() {
+                // The restore landed, but writes stay blocked: keep
+                // maintenance and say why instead of reporting a success.
+                let message = format!(
+                    "The restore was applied, but writes could not be resumed: {}.",
+                    resume_errors.join("; ")
+                );
+                tracing::error!("{message}");
+                return RestoreJobOutcome::RecoveryRequired {
+                    message,
+                    pre_restore: Some(pre_record),
+                };
+            }
             RestoreJobOutcome::Succeeded {
                 pre_restore: Some(pre_record),
             }

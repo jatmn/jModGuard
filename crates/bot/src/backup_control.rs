@@ -506,7 +506,7 @@ async fn run_bot_restore_job(
 
     match result {
         Ok(outcome) => {
-            let _ = app.db.set_restore_fence(false).await;
+            let fence_cleared = app.db.set_restore_fence(false).await;
             app.tenant.clear_handle_cache().await;
             let _ = app.tenant.raise_held_writer_epoch().await;
             app.invalidate_configs();
@@ -515,6 +515,26 @@ async fn run_bot_restore_job(
                 pre_restore_path,
                 outcome.pre_restore_backup.archive_bytes,
             );
+            if let Err(fence_err) = fence_cleared {
+                // The restore landed, but ordinary writes stay blocked: do not
+                // report a success the deployment cannot act on.
+                tracing::error!(
+                    "restore applied but restore_fence could not be cleared: {fence_err:#}"
+                );
+                guard.keep_maintenance = true;
+                let mut jobs = state.jobs.lock();
+                if let Some(job) = jobs.get_mut(&job_id) {
+                    job.state = "recovery_required".to_owned();
+                    job.phase = "recovery_required".to_owned();
+                    job.message =
+                        "Restore completed, but the restore fence could not be cleared, so writes stay blocked; bot stays in maintenance."
+                            .to_owned();
+                    job.error = Some(format!("{fence_err:#}"));
+                    job.pre_restore_artifact_id = Some(artifact_id);
+                    job.pre_restore_summary = Some(outcome.pre_restore_backup);
+                }
+                return;
+            }
             if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
                 guard.keep_maintenance = true;
                 let msg = format!("{lease_err:#}");

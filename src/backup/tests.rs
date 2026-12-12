@@ -2422,3 +2422,40 @@ async fn archived_evidence_key_with_control_characters_is_refused() {
         "{error:#}"
     );
 }
+
+/// A journal that cannot be parsed is refused with the fence already armed,
+/// on both startup recovery paths: it still means a replay may be needed.
+#[tokio::test]
+async fn corrupt_journal_is_refused_with_the_fence_armed() {
+    let dir = TempFixtureDir::new("corrupt-journal");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let journal_path = dir.join("pending-restore.json");
+    std::fs::write(&journal_path, b"{not json").unwrap();
+    let error = recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("corrupt"), "{error:#}");
+    assert!(core.is_restore_fenced().await.unwrap());
+
+    core.set_restore_fence(false).await.unwrap();
+    let core_path = core.path().to_path_buf();
+    drop(tenant);
+    drop(core);
+    let db_cfg = DbConfig {
+        path: core_path.clone(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 4,
+    };
+    let error = recover_interrupted_restore_before_open(
+        &db_cfg,
+        &GuildStoresConfig::default(),
+        &EvidenceConfig::default(),
+        &dir.path,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("corrupt"), "{error:#}");
+    assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
+    assert!(journal_path.exists());
+}

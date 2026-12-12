@@ -939,24 +939,27 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
         }
         return Err(error);
     }
-    let cleared =
+    // One retry: a transient failure here would otherwise leave ordinary
+    // writes blocked with no journal left to drive another attempt.
+    let mut cleared = false;
+    for attempt in 1..=2 {
         match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
             .await
         {
-            Ok(Ok(())) => true,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    "could not clear restore_fence after removing the restore journal: {error:#}"
-                );
-                false
+            Ok(Ok(())) => {
+                cleared = true;
+                break;
             }
-            Err(_) => {
-                tracing::warn!(
-                    "clearing restore_fence after removing the restore journal timed out"
-                );
-                false
-            }
-        };
+            Ok(Err(error)) => tracing::warn!(
+                attempt,
+                "could not clear restore_fence after removing the restore journal: {error:#}"
+            ),
+            Err(_) => tracing::warn!(
+                attempt,
+                "clearing restore_fence after removing the restore journal timed out"
+            ),
+        }
+    }
     #[cfg(test)]
     let cleared = cleared
         && !RESTORE_TEST_HOOKS
@@ -1572,15 +1575,6 @@ pub async fn recover_interrupted_restore_before_open(
         confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }
-    let raw = std::fs::read(&journal_path)
-        .with_context(|| format!("failed to read {}", journal_path.display()))?;
-    let journal: PendingRestoreJournal =
-        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
-    tracing::warn!(
-        restore_id = %journal.id,
-        status = %journal.status,
-        "detected interrupted database restore before DB open; replaying verified pre-restore snapshot"
-    );
 
     let core_remote = !db_cfg.url.trim().is_empty();
     let core_raw = if core_remote {
@@ -1595,8 +1589,9 @@ pub async fn recover_interrupted_restore_before_open(
             .await
             .context("failed opening local core DB for startup restore recovery")?
     };
-    // Fence other processes before verifying and replaying: any write they
-    // made from here on would be replaced by the replay. Replay keeps the live
+    // Fence other processes before reading the journal, verifying and
+    // replaying: any write they made from here on would be replaced by the
+    // replay, and an unreadable journal still means one may be needed. Replay keeps the live
     // restore_fence row, so it stays armed until recovery clears it. A restore
     // never drops `meta`; if it is missing anyway (nothing can pass the fence
     // check then either), the core replay creates it and arms the fence before
@@ -1613,6 +1608,15 @@ pub async fn recover_interrupted_restore_before_open(
         );
         core_meta_missing = true;
     }
+    let raw = std::fs::read(&journal_path)
+        .with_context(|| format!("failed to read {}", journal_path.display()))?;
+    let journal: PendingRestoreJournal =
+        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    tracing::warn!(
+        restore_id = %journal.id,
+        status = %journal.status,
+        "detected interrupted database restore before DB open; replaying verified pre-restore snapshot"
+    );
     #[cfg(test)]
     if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_recovery.clone()) {
         // A missing `meta` table reads as no fence.
@@ -1956,7 +1960,10 @@ pub async fn recover_interrupted_restore_before_open(
         }
         Ok(())
     });
-    cleared.context("failed to clear restore_fence after startup restore recovery")?;
+    cleared.context(
+        "startup recovery finished and removed its journal, but failed to clear restore_fence; \
+         ordinary writes stay blocked until it is cleared (a backup's pause and resume clears it)",
+    )?;
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
@@ -1980,6 +1987,12 @@ pub async fn recover_interrupted_restore_on_startup(
         confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }
+    // Fence other processes before reading, verifying and replaying: any write
+    // they made from here on would be replaced by the replay, and a journal
+    // that cannot be read still means one may be needed.
+    arm_restore_fence(core)
+        .await
+        .context("failed to arm restore_fence before startup restore recovery")?;
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal: PendingRestoreJournal =
@@ -1989,11 +2002,6 @@ pub async fn recover_interrupted_restore_on_startup(
         status = %journal.status,
         "detected interrupted database restore on startup; recovering from verified pre-restore backup"
     );
-    // Fence other processes before verifying and replaying: any write they
-    // made from here on would be replaced by the replay.
-    arm_restore_fence(core)
-        .await
-        .context("failed to arm restore_fence before startup restore recovery")?;
     let pre_path = journal.pre_restore_path.clone();
     let expected_sha = journal.pre_restore_sha256.clone();
     let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
@@ -2036,7 +2044,7 @@ pub async fn recover_interrupted_restore_on_startup(
         // Recovered and journal gone, but ordinary writes are still blocked:
         // refuse rather than report a usable start.
         anyhow::bail!(
-            "startup recovery finished and removed its journal, but could not clear restore_fence; refusing to start with writes blocked"
+            "startup recovery finished and removed its journal, but could not clear restore_fence; refusing to start with writes blocked until it is cleared (a backup's pause and resume clears it)"
         );
     }
     if let Err(error) = cleared {
