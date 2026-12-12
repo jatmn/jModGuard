@@ -493,7 +493,7 @@ impl World {
         let id = candidate.user_id;
         assert!(
             self.users[&id].eligible_for_cleanup(),
-            "cleanup offered {id}: {:?}",
+            "cleanup offered a row the model keeps: {:?}",
             self.users[&id]
         );
         if race {
