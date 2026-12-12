@@ -129,10 +129,9 @@
 ; Stored active_bot_generation over an unrolled history (no monotonicity is
 ; assumed). claim_active_bot writes stored + 1 on a fresh claim (row absent,
 ; expired, or foreign); a renewal and a release keep it; a restore keeps the
-; live meta row (PRESERVED_CORE_META_KEYS in src/backup/sql.rs; the restore
-; side is covered by tests/models/backup-restore-lifecycle.smt2). Between A's claim and B's claim,
-; and after B's claim, any of these may happen: op 0 renew, 1 release,
-; 2 restore, 3 another fresh claim.
+; live meta row (PRESERVED_CORE_META_KEYS in src/backup/sql.rs). Between
+; A's claim and B's claim, and after B's claim, any of these may happen:
+; op 0 renew, 1 release, 2 restore, 3 another fresh claim.
 (define-fun step_gen ((op Int) (g Int)) Int (ite (= op 3) (+ g 1) g))
 (declare-const gen_0 Int)
 (declare-const op_1 Int)
