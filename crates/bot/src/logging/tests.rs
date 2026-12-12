@@ -388,12 +388,8 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
         .unwrap();
     f.app.tenant.activate(enrollment.clone()).await.unwrap();
     let (store, scope) = f.app.tenant.live(enrollment).await.unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 456)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 456).await;
+    f.set_log_channel("message_delete", 456).await;
     // The store compares retention with its real write clock, so this fixture
     // message is created in the future and stays unexpired for the whole test.
     let now = 4_102_444_800_000;
@@ -462,10 +458,7 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
         Some("final text")
     );
     let mut second_edit = edit_report(
-        &edited_at(
-            serde_json::json!({"content":"final text"}),
-            "2026-09-21T00:00:02.000Z",
-        ),
+        &edited_at(serde_json::json!({"content":"final text"}), SECOND_EDIT),
         Some(42),
     )
     .unwrap();
@@ -485,18 +478,12 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
     // bounded identity hints; the retained transition has already committed.
     remember_message_update(
         &f.app,
-        &edited_at(
-            serde_json::json!({"content":"final text"}),
-            "2026-09-21T00:00:02.000Z",
-        ),
+        &edited_at(serde_json::json!({"content":"final text"}), SECOND_EDIT),
         Some(42),
     );
     remember_message_update(
         &f.app,
-        &edited_at(
-            serde_json::json!({"content":"after text"}),
-            "2026-09-21T00:00:01.000Z",
-        ),
+        &edited_at(serde_json::json!({"content":"after text"}), FIRST_EDIT),
         Some(42),
     );
     let deleted = store
@@ -531,7 +518,9 @@ async fn committed_snapshot_transition_reaches_edit_and_delete_delivery() {
     assert!(delete_text.contains("final text") && delete_text.contains("<@42>"));
 }
 
-const EDITED: &str = "2026-09-21T00:00:01.000Z";
+const FIRST_EDIT: &str = "2026-09-21T00:00:01.000Z";
+const SECOND_EDIT: &str = "2026-09-21T00:00:02.000Z";
+const THIRD_EDIT: &str = "2026-09-21T00:00:03.000Z";
 
 fn update(fields: serde_json::Value) -> MessageUpdateEvent {
     let mut value = serde_json::json!({"id":"123", "channel_id":"456", "guild_id":"789"});
@@ -543,7 +532,7 @@ fn update(fields: serde_json::Value) -> MessageUpdateEvent {
 }
 
 fn edited(fields: serde_json::Value) -> MessageUpdateEvent {
-    edited_at(fields, EDITED)
+    edited_at(fields, FIRST_EDIT)
 }
 
 fn edited_at(mut fields: serde_json::Value, timestamp: &str) -> MessageUpdateEvent {
@@ -681,10 +670,7 @@ fn repeated_edit_observations_emit_once_but_changed_content_emits_again() {
     assert!(dedup_report(&dedup, &first));
     assert!(!dedup_report(&dedup, &first));
     assert!(!dedup_report(&dedup, &first));
-    let changed = edited_at(
-        serde_json::json!({"content":"second"}),
-        "2026-09-21T00:00:02.000Z",
-    );
+    let changed = edited_at(serde_json::json!({"content":"second"}), SECOND_EDIT);
     assert!(dedup_report(&dedup, &changed));
     assert!(!dedup_report(&dedup, &changed));
     assert!(
@@ -787,10 +773,7 @@ fn partial_fields_for_one_edit_are_one_observation() {
     assert!(!dedup_report(&dedup, &combined));
     assert!(dedup_report(
         &dedup,
-        &edited_at(
-            serde_json::json!({"content":"edited again"}),
-            "2026-09-21T00:00:02.000Z"
-        )
+        &edited_at(serde_json::json!({"content":"edited again"}), SECOND_EDIT)
     ));
 
     let reverse = EditReportDedup::default();
@@ -799,10 +782,7 @@ fn partial_fields_for_one_edit_are_one_observation() {
     assert!(!dedup_report(&reverse, &combined));
     assert!(dedup_report(
         &reverse,
-        &edited_at(
-            serde_json::json!({"content":"edited again"}),
-            "2026-09-21T00:00:02.000Z"
-        )
+        &edited_at(serde_json::json!({"content":"edited again"}), SECOND_EDIT)
     ));
 }
 
@@ -811,15 +791,15 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
     let dedup = EditReportDedup::default();
     let content = update(serde_json::json!({
         "content":"edited",
-        "edited_timestamp":"2026-09-21T00:00:01.000Z"
+        "edited_timestamp":FIRST_EDIT
     }));
     let same_edit = update(serde_json::json!({
         "attachments":[],
-        "edited_timestamp":"2026-09-21T00:00:01.000Z"
+        "edited_timestamp":FIRST_EDIT
     }));
     let next_edit = update(serde_json::json!({
         "attachments":[],
-        "edited_timestamp":"2026-09-21T00:00:02.000Z"
+        "edited_timestamp":SECOND_EDIT
     }));
     assert!(dedup_report(&dedup, &content));
     assert!(!dedup_report(&dedup, &same_edit));
@@ -827,7 +807,7 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
         &dedup,
         &update(serde_json::json!({
             "content":"edited field supplied again",
-            "edited_timestamp":"2026-09-21T00:00:01.000Z"
+            "edited_timestamp":FIRST_EDIT
         }))
     ));
     assert!(dedup_report(&dedup, &next_edit));
@@ -840,7 +820,7 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
         &dedup,
         &update(serde_json::json!({
             "content":"third edit",
-            "edited_timestamp":"2026-09-21T00:00:03.000Z"
+            "edited_timestamp":THIRD_EDIT
         }))
     ));
 
@@ -849,14 +829,14 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
         &two_fields,
         &update(serde_json::json!({
             "content":"before", "attachments":[],
-            "edited_timestamp":"2026-09-21T00:00:01.000Z"
+            "edited_timestamp":FIRST_EDIT
         }))
     ));
     assert!(dedup_report(
         &two_fields,
         &update(serde_json::json!({
             "content":"after",
-            "edited_timestamp":"2026-09-21T00:00:02.000Z"
+            "edited_timestamp":SECOND_EDIT
         }))
     ));
     assert!(!dedup_report(
@@ -865,7 +845,7 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
             "attachments":[{"id":"555", "filename":"image.png", "description":"new",
                 "proxy_url":"https://cdn.example/proxy", "url":"https://cdn.example/image",
                 "size":100}],
-            "edited_timestamp":"2026-09-21T00:00:02.000Z"
+            "edited_timestamp":SECOND_EDIT
         }))
     ));
 
@@ -880,12 +860,9 @@ fn distinct_edit_timestamps_and_attachment_descriptions_are_reported() {
         )
     };
     let metadata = EditReportDedup::default();
-    assert!(dedup_report(&metadata, &attachment("before", EDITED)));
-    assert!(!dedup_report(&metadata, &attachment("before", EDITED)));
-    assert!(dedup_report(
-        &metadata,
-        &attachment("after", "2026-09-21T00:00:02.000Z")
-    ));
+    assert!(dedup_report(&metadata, &attachment("before", FIRST_EDIT)));
+    assert!(!dedup_report(&metadata, &attachment("before", FIRST_EDIT)));
+    assert!(dedup_report(&metadata, &attachment("after", SECOND_EDIT)));
 }
 
 #[test]
@@ -897,24 +874,15 @@ fn untimestamped_refresh_does_not_hide_a_later_timestamped_edit() {
     ));
     assert!(dedup_report(
         &dedup,
-        &edited_at(
-            serde_json::json!({"content":"after"}),
-            "2026-09-21T00:00:02.000Z"
-        )
+        &edited_at(serde_json::json!({"content":"after"}), SECOND_EDIT)
     ));
     assert!(!dedup_report(
         &dedup,
-        &edited_at(
-            serde_json::json!({"attachments":[]}),
-            "2026-09-21T00:00:02.000Z"
-        )
+        &edited_at(serde_json::json!({"attachments":[]}), SECOND_EDIT)
     ));
     assert!(dedup_report(
         &dedup,
-        &edited_at(
-            serde_json::json!({"content":"third"}),
-            "2026-09-21T00:00:03.000Z"
-        )
+        &edited_at(serde_json::json!({"content":"third"}), THIRD_EDIT)
     ));
 }
 
@@ -1295,13 +1263,40 @@ impl Fixture {
         app.activation.mark_lock_held(true);
         Self { app, path }
     }
+
+    async fn set_log_channel(&self, event: &str, channel: i64) {
+        db::upsert_log_channel(&self.app.db, 789, event, channel)
+            .await
+            .unwrap();
+    }
+
+    async fn configure_automod_with_member_sync(&self) {
+        self.app
+            .member_sync_bot_id
+            .store(42, std::sync::atomic::Ordering::Relaxed);
+        self.set_log_channel("automod", 456).await;
+    }
+
+    async fn emit_automod_if(
+        &self,
+        http: &serenity::http::Http,
+        commit: impl Fn() -> bool + Sync,
+    ) -> Delivery {
+        emit_to_if_after_rate_limit(
+            &self.app,
+            http,
+            GuildId::new(789),
+            "automod",
+            BTreeMap::new(),
+            commit,
+        )
+        .await
+    }
 }
 #[tokio::test]
 async fn cutoff_drops_configured_log_delivery() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 456).await;
     f.app.activation.cut_off();
     let sink = Sink::default();
     assert_eq!(
@@ -1334,12 +1329,8 @@ struct Sink {
 #[tokio::test]
 async fn persisted_event_filter_blocks_matching_reports_only() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 456)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 456).await;
+    f.set_log_channel("message_delete", 456).await;
     f.app
         .db
         .with_conn(|conn| {
@@ -2120,9 +2111,7 @@ async fn full_log_delivery_wait_queue_drops_and_counts_the_next_report() {
 
     let f = Fixture::new();
     let sink = Sink::default();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_delete", 456).await;
     let held_slot = reserve_log_delivery(&f.app).unwrap();
     let waiters: Vec<_> = (0..128)
         .map(|_| {
@@ -2167,9 +2156,7 @@ impl LogDelivery for StalledSink {
 #[tokio::test]
 async fn slow_delivery_expires_and_releases_capacity_without_retry() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_delete", 456).await;
     assert_eq!(
         emit_to(
             &f.app,
@@ -2211,6 +2198,14 @@ fn invalid_delivery_budgets_fail_before_building_runtime_state() {
 
 /// Fixed observation and audit entry time for member audit fixtures.
 const AUDIT_FIXTURE_MS: i64 = 1_790_086_832_000;
+
+fn audit_time(ms: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(ms).unwrap()
+}
+
+fn join_timestamp(seconds: i64) -> serenity::model::Timestamp {
+    serenity::model::Timestamp::from_unix_timestamp(seconds).unwrap()
+}
 
 fn audit_fixture(action: Action, target: u64, observed_ms: i64, reason: Option<&str>) -> AuditLogs {
     let id = (((observed_ms as u64 - 1_420_070_400_000) << 22) | action.num() as u64).to_string();
@@ -2293,7 +2288,7 @@ async fn overlap_audit_requests(late: bool) {
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let one = claims.observe(guild.get(), action, 123, observed);
     let two = claims.observe(guild.get(), action, 124, observed);
     let mut one = Box::pin(lookup_member_audit(&f.app, &http, guild, &one));
@@ -2356,7 +2351,7 @@ async fn member_audit_does_not_claim_from_a_page_started_before_the_observation(
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let first = claims.observe(guild.get(), action, 123, observed);
     let mut first = Box::pin(lookup_member_audit(&f.app, &http, guild, &first));
     let (uri, reply) = tokio::select! {
@@ -2411,7 +2406,7 @@ async fn member_audit_cancelled_waiter_and_other_keys_leave_the_page_in_flight()
     let other_guild = GuildId::new(790);
     let ban = member_audit_action("member_ban").unwrap();
     let unban = member_audit_action("member_unban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let first = claims.observe(guild.get(), ban, 123, observed);
     let cancelled = claims.observe(guild.get(), ban, 124, observed);
     let elsewhere = claims.observe(other_guild.get(), ban, 123, observed);
@@ -2502,7 +2497,7 @@ async fn member_audit_retry_uses_a_page_started_after_its_wait() {
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let target = claims.observe(guild.get(), action, 123, observed);
     let other = claims.observe(guild.get(), action, 124, observed);
     let sink = HeldAuditSink {
@@ -2541,7 +2536,7 @@ async fn member_audit_waiter_keeps_its_deadline_after_the_owner_expires() {
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let owner = claims.observe(guild.get(), action, 124, observed);
     let waiter = claims.observe(guild.get(), action, 123, observed);
     let sink = HeldAuditSink {
@@ -2581,7 +2576,7 @@ async fn member_audit_waiter_has_time_for_a_fresh_request_when_the_owner_stalls(
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let owner = claims.observe(guild.get(), action, 124, observed);
     let waiter = claims.observe(guild.get(), action, 123, observed);
     let sink = HeldAuditSink {
@@ -2616,7 +2611,7 @@ async fn member_audit_waiter_has_time_for_a_fresh_request_when_the_owner_stalls(
 
 #[test]
 fn member_audit_requires_unique_recent_target_and_action() {
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     for event in ["member_ban", "member_unban"] {
         let action = member_audit_action(event).unwrap();
         let mut logs = audit_fixture(
@@ -2643,7 +2638,7 @@ fn member_audit_requires_unique_recent_target_and_action() {
 
 #[test]
 fn audit_without_reason_or_user_name_keeps_known_identity() {
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let action = member_audit_action("member_ban").unwrap();
     let mut logs = audit_fixture(action, 123, observed, None);
     logs.users.clear();
@@ -2697,7 +2692,7 @@ async fn member_audit_skips_permanently_ineligible_observations() {
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let superseded = claims.observe(guild.get(), action, 123, observed);
     let current = claims.observe(guild.get(), action, 123, observed + 6_000);
     let logs = audit_fixture(action, 123, observed + 6_000, Some("spam"));
@@ -2742,7 +2737,7 @@ async fn member_audit_rechecks_eligibility_after_the_retry_delay() {
     let claims = &f.app.member_audits;
     let guild = GuildId::new(789);
     let action = member_audit_action("member_ban").unwrap();
-    let observed = 1_790_086_832_000;
+    let observed = AUDIT_FIXTURE_MS;
     let original = claims.observe(guild.get(), action, 123, observed);
     let sink = AuditSink {
         sink: Sink::default(),
@@ -2768,9 +2763,7 @@ async fn member_audit_rechecks_eligibility_after_the_retry_delay() {
 async fn member_reports_render_audit_context_and_apply_actor_filters() {
     let f = Fixture::new();
     for event in ["member_ban", "member_unban"] {
-        db::upsert_log_channel(&f.app.db, 789, event, 456)
-            .await
-            .unwrap();
+        f.set_log_channel(event, 456).await;
     }
     let sink = AuditSink {
         sink: Sink::default(),
@@ -2905,7 +2898,7 @@ async fn assert_gateway_ban_without_audit(condition: UnclaimableBanAudit) {
 
     let action = member_audit_action("member_ban").unwrap();
     let claims = &f.app.member_audits;
-    claims.observe(guild.get(), action, user.id.get(), 1_790_086_832_000);
+    claims.observe(guild.get(), action, user.id.get(), AUDIT_FIXTURE_MS);
     {
         let mut state = claims.inner.lock();
         let subject = state
@@ -3009,14 +3002,11 @@ async fn check_gateway_ban_audit_sequence(reports: bool, owned_by_bot: bool, fir
         .unwrap()
         .unwrap();
     if reports {
-        db::upsert_log_channel(&f.app.db, 789, "member_ban", 456)
-            .await
-            .unwrap();
+        f.set_log_channel("member_ban", 456).await;
     }
     // A warm configuration lets the mock Discord retries use Tokio virtual time.
     f.app.configs.get(&f.app.db, guild.get()).await.unwrap();
-    let observed_ms = 1_790_086_832_000;
-    let at = |ms| chrono::DateTime::from_timestamp_millis(ms).unwrap();
+    let observed_ms = AUDIT_FIXTURE_MS;
     let finish = async |sink: &RepeatedAuditSink, ms, observation, write| {
         let mut extra = if let Some(_permit) = gateway_ban_audit_permit(&f.app, &observation) {
             lookup_member_audit(&f.app, sink, guild, &observation)
@@ -3025,7 +3015,7 @@ async fn check_gateway_ban_audit_sequence(reports: bool, owned_by_bot: bool, fir
         } else {
             BTreeMap::new()
         };
-        extra.insert("time".into(), at(ms).to_rfc3339());
+        extra.insert("time".into(), audit_time(ms).to_rfc3339());
         finish_gateway_ban(
             &f.app,
             sink,
@@ -3050,7 +3040,7 @@ async fn check_gateway_ban_audit_sequence(reports: bool, owned_by_bot: bool, fir
                     user_id: 123,
                     user_name: Some("member"),
                     user_display_name: None,
-                    occurred_at: Some(&at(ms).to_rfc3339()),
+                    occurred_at: Some(&audit_time(ms).to_rfc3339()),
                     owned_by_bot: bot,
                     operation_id: None,
                     member_was_banned: already_banned,
@@ -3190,9 +3180,7 @@ fn assert_ban_reports(sink: &RepeatedAuditSink, reports: bool, actor: &str, reas
 #[tokio::test]
 async fn gateway_ban_reuses_claimed_audit_for_report() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "member_ban", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("member_ban", 456).await;
     let sink = AuditSink {
         sink: Sink::default(),
         calls: Default::default(),
@@ -3233,9 +3221,7 @@ async fn gateway_ban_reuses_claimed_audit_for_report() {
 #[tokio::test]
 async fn ban_report_returns_late_audit_for_its_stored_row() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "member_ban", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("member_ban", 456).await;
     let sink = AuditSink {
         sink: Sink::default(),
         calls: Default::default(),
@@ -3272,9 +3258,7 @@ async fn inaccessible_audit_renders_explicit_fallback_for_both_events() {
     let f = Fixture::new();
     let sink = Sink::default();
     for event in ["member_ban", "member_unban"] {
-        db::upsert_log_channel(&f.app.db, 789, event, 456)
-            .await
-            .unwrap();
+        f.set_log_channel(event, 456).await;
         f.app.invalidate_configs();
         assert_eq!(
             emit_to(
@@ -3299,9 +3283,7 @@ async fn inaccessible_audit_renders_explicit_fallback_for_both_events() {
 #[tokio::test]
 async fn stalled_audit_still_delivers_fallback_within_report_budget() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "member_ban", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("member_ban", 456).await;
     let sink = AuditSink {
         sink: Sink::default(),
         calls: Default::default(),
@@ -3326,9 +3308,8 @@ async fn stalled_audit_still_delivers_fallback_within_report_budget() {
 
 #[test]
 fn leave_uses_supplied_join_time_and_explicit_missing_context() {
-    let observed = chrono::DateTime::from_timestamp(1_790_086_832, 0).unwrap();
-    let joined =
-        serenity::model::Timestamp::from_unix_timestamp(observed.timestamp() - 90_060).unwrap();
+    let observed = audit_time(AUDIT_FIXTURE_MS);
+    let joined = join_timestamp(observed.timestamp() - 90_060);
     let vars = member_join_vars(Some(joined), observed);
     assert_eq!(vars["duration"], "1d 1h 1m");
     assert_eq!(vars["joined"], joined.to_string());
@@ -3377,7 +3358,7 @@ fn deferred_verified_leave_uses_captured_stay_and_original_event_time() {
 #[test]
 fn received_message_join_context_is_scoped_consumed_and_expiring() {
     let cache = MemberJoinContext::default();
-    let joined = serenity::model::Timestamp::from_unix_timestamp(1_760_000_000).unwrap();
+    let joined = join_timestamp(1_760_000_000);
     cache.remember(1, 2, Some(joined));
     let seen = cache.inner.lock().by_member[&(1, 2)].1;
     cache.remember(1, 2, None);
@@ -3402,8 +3383,8 @@ fn received_message_join_context_is_scoped_consumed_and_expiring() {
 #[test]
 fn received_message_join_context_refresh_preserves_oldest_eviction_and_index_bound() {
     let cache = MemberJoinContext::default();
-    let joined = serenity::model::Timestamp::from_unix_timestamp(1_760_000_000).unwrap();
-    let refreshed = serenity::model::Timestamp::from_unix_timestamp(1_759_999_940).unwrap();
+    let joined = join_timestamp(1_760_000_000);
+    let refreshed = join_timestamp(1_759_999_940);
     let per_guild = MEMBER_JOINS_LIMIT / 2;
     cache.remember(1, 0, Some(joined));
     {
@@ -3444,7 +3425,7 @@ async fn late_audit_is_retried_but_disabled_reports_do_not_lookup() {
         stalled: false,
         audit_ms: Some(AUDIT_FIXTURE_MS),
     };
-    let now = chrono::DateTime::from_timestamp_millis(AUDIT_FIXTURE_MS).unwrap();
+    let now = audit_time(AUDIT_FIXTURE_MS);
     let mut vars = templates::user_vars(123, "username", "Display");
     // The disabled predecessor is a distinct observation, outside the new
     // action's audit-time ambiguity window.
@@ -3457,9 +3438,7 @@ async fn late_audit_is_retried_but_disabled_reports_do_not_lookup() {
         Delivery::Unconfigured
     );
     assert_eq!(sink.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-    db::upsert_log_channel(&f.app.db, 789, "member_ban", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("member_ban", 456).await;
     f.app.invalidate_configs();
     vars.insert("time".into(), now.to_rfc3339());
     assert_eq!(
@@ -3496,9 +3475,7 @@ async fn audit_lookup_stops_after_three_empty_reads_and_sends_fallback() {
     for event in ["member_ban", "member_unban"] {
         let f = Fixture::with_timeout(10);
         let sink = EmptyAudit::default();
-        db::upsert_log_channel(&f.app.db, 789, event, 456)
-            .await
-            .unwrap();
+        f.set_log_channel(event, 456).await;
         f.app.configs.get(&f.app.db, 789).await.unwrap();
         tokio::time::pause();
         let delivery = emit_to(
@@ -3574,9 +3551,7 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
     for event in ["member_ban", "member_unban"] {
         for previous in [Delivery::Sent, Delivery::Unconfigured, Delivery::Failed] {
             let f = Fixture::with_timeout(4);
-            db::upsert_log_channel(&f.app.db, 789, event, 456)
-                .await
-                .unwrap();
+            f.set_log_channel(event, 456).await;
             if previous == Delivery::Unconfigured {
                 f.app
                     .db
@@ -3607,12 +3582,7 @@ async fn repeated_actions_never_reuse_audit_after_sent_filtered_or_failed_report
             };
             let mut vars = templates::user_vars(123, "username", "Display");
             // Both actions are observed at the fixture time of the current entry.
-            vars.insert(
-                "time".into(),
-                chrono::DateTime::from_timestamp_millis(now)
-                    .unwrap()
-                    .to_rfc3339(),
-            );
+            vars.insert("time".into(), audit_time(now).to_rfc3339());
             // Preload config on real time, then advance audit retry waits on paused time.
             f.app.configs.get(&f.app.db, 789).await.unwrap();
             tokio::time::pause();
@@ -3717,9 +3687,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
         ] {
             let f = Fixture::with_timeout(4);
             if mode != "disabled" {
-                db::upsert_log_channel(&f.app.db, 789, event, 456)
-                    .await
-                    .unwrap();
+                f.set_log_channel(event, 456).await;
             }
             if mode == "filtered" {
                 f.app
@@ -3735,7 +3703,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
                     .await
                     .unwrap();
             }
-            let now = chrono::DateTime::from_timestamp_millis(AUDIT_FIXTURE_MS).unwrap();
+            let now = audit_time(AUDIT_FIXTURE_MS);
             let prior = now - chrono::Duration::seconds(6);
             let mut vars = templates::user_vars(123, "username", "Display");
             vars.insert("time".into(), prior.to_rfc3339());
@@ -3764,9 +3732,7 @@ async fn delayed_audit_after_unknown_or_skipped_report_cannot_explain_repeat_act
                 },
                 "{event}/{mode}"
             );
-            db::upsert_log_channel(&f.app.db, 789, event, 456)
-                .await
-                .unwrap();
+            f.set_log_channel(event, 456).await;
             f.app
                 .db
                 .with_conn(|conn| {
@@ -3917,9 +3883,7 @@ fn untracked_observation_temporarily_disables_attribution_without_evicting_uncer
 async fn readable_leave_preview_and_supplied_edit_timestamp_reach_discord() {
     let f = Fixture::new();
     for event in ["member_leave", "message_edit"] {
-        db::upsert_log_channel(&f.app.db, 789, event, 456)
-            .await
-            .unwrap();
+        f.set_log_channel(event, 456).await;
     }
     let sink = Sink::default();
     let observed = chrono::DateTime::parse_from_rfc3339("2026-09-22T18:02:22.758612736+00:00")
@@ -4246,9 +4210,7 @@ impl LogDelivery for ProxyLogSink {
 async fn permanent_log_channel_failure_skips_second_delivery_attempt() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_delete", 456).await;
     let (http, calls, server) = discord_status_proxy(404, 10003).await;
     let sink = ProxyLogSink { http };
     assert_eq!(
@@ -4295,9 +4257,7 @@ async fn permanent_log_channel_failure_skips_second_delivery_attempt() {
 async fn transient_log_channel_failure_is_retried_on_next_event() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_delete", 456).await;
     let (http, calls, server) = discord_status_proxy(503, 0).await;
     let sink = ProxyLogSink { http };
     for _ in 0..2 {
@@ -4710,12 +4670,8 @@ pub(super) fn replay_snapshot(content: &str) -> MessageSnapshot {
 }
 
 async fn prepare_replayed_automod_bulk(f: &Fixture, filter: Option<&str>) {
-    db::upsert_log_channel(&f.app.db, 789, "automod_delete", 901)
-        .await
-        .unwrap();
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
+    f.set_log_channel("automod_delete", 901).await;
+    f.set_log_channel("message_bulk_delete", 903).await;
     if let Some(data) = filter {
         let data = data.to_string();
         f.app
@@ -4927,9 +4883,7 @@ async fn replayed_bulk_attachment_timeout_or_cancel_or_server_error_is_not_resen
 #[tokio::test]
 async fn ambiguous_bulk_timeout_does_not_release_a_deferred_replay() {
     async fn prepare_bulk_only(f: &Fixture) -> crate::automod_delete_marks::AutomodDeleteAttempt {
-        db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-            .await
-            .unwrap();
+        f.set_log_channel("message_bulk_delete", 903).await;
         f.app.invalidate_configs();
         let attempt = f
             .app
@@ -5130,9 +5084,7 @@ async fn sequenced_bulk_proxy(
 }
 
 async fn defer_inflight_bulk_only(f: &Fixture) -> Sink {
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
+    f.set_log_channel("message_bulk_delete", 903).await;
     f.app.invalidate_configs();
     let attempt = f
         .app
@@ -5378,10 +5330,37 @@ async fn partly_sent_bulk_text_fallback_stays_ambiguous_after_rejection() {
     server.abort();
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ScriptedHttpReply {
     pub(super) status: u16,
     pub(super) headers: &'static str,
     pub(super) body: &'static str,
+}
+
+impl ScriptedHttpReply {
+    const OK: Self = Self {
+        status: 200,
+        headers: "",
+        body: "{}",
+    };
+    const GLOBAL_RETRY_NOW: Self =
+        Self::rate_limited("x-ratelimit-global: true\r\nretry-after: 0\r\n");
+
+    const fn rate_limited(headers: &'static str) -> Self {
+        Self {
+            status: 429,
+            headers,
+            body: "{}",
+        }
+    }
+
+    fn unclassified_error(status: u16) -> Self {
+        Self {
+            status,
+            headers: "",
+            body: r#"{"code":0,"message":"fixture"}"#,
+        }
+    }
 }
 
 pub(super) async fn scripted_discord_proxy(
@@ -5492,18 +5471,9 @@ async fn discord_rest_counts_logical_requests_across_delivery_paths() {
         },
         "bot",
     );
-    let limited = || ScriptedHttpReply {
-        status: 429,
-        headers: "retry-after: 0\r\n",
-        body: "{}",
-    };
-    let ok = || ScriptedHttpReply {
-        status: 200,
-        headers: "",
-        body: "{}",
-    };
-    let (mut http, calls, server) =
-        scripted_discord_proxy(vec![limited(), ok(), limited(), ok()]).await;
+    let limited = ScriptedHttpReply::rate_limited("retry-after: 0\r\n");
+    let ok = ScriptedHttpReply::OK;
+    let (mut http, calls, server) = scripted_discord_proxy(vec![limited, ok, limited, ok]).await;
     let channel = ChannelId::new(456);
     let send = |current| {
         crate::discord::send_discord_log_after_rate_limit(
@@ -5545,13 +5515,38 @@ async fn discord_rest_counts_logical_requests_across_delivery_paths() {
     server.abort();
 }
 
+async fn send_notice_superseded_during_wait(
+    http: &serenity::http::Http,
+    superseded: &Arc<std::sync::atomic::AtomicBool>,
+) -> (anyhow::Result<bool>, Duration) {
+    use std::sync::atomic::Ordering;
+    let hook_flag = Arc::clone(superseded);
+    let commit_flag = Arc::clone(superseded);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let hook: Arc<dyn Fn() + Send + Sync> =
+        Arc::new(move || hook_flag.store(true, Ordering::SeqCst));
+    let sent = crate::discord::with_rate_limit_wait_hook(hook, async {
+        crate::discord::send_discord_log_after_rate_limit(
+            http,
+            ChannelId::new(456),
+            CreateMessage::new().content("stale"),
+            None,
+            &move || !commit_flag.load(Ordering::SeqCst),
+            &crate::discord::ignore_global_rate_limit,
+            None,
+        )
+        .await
+    })
+    .await;
+    (sent, started.elapsed())
+}
+
 #[tokio::test]
 async fn stale_incomplete_notice_is_dropped_after_preemptive_rate_limit_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = Fixture::with_timeout(5);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("automod", 456).await;
     let (http, calls, server) = scripted_discord_proxy(vec![
         ScriptedHttpReply {
             status: 200,
@@ -5581,26 +5576,7 @@ async fn stale_incomplete_notice_is_dropped_after_preemptive_rate_limit_wait() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let superseded = Arc::new(AtomicBool::new(false));
-    let hook_flag = Arc::clone(&superseded);
-    let commit_flag = Arc::clone(&superseded);
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let hook: Arc<dyn Fn() + Send + Sync> =
-        Arc::new(move || hook_flag.store(true, Ordering::SeqCst));
-    let sent = crate::discord::with_rate_limit_wait_hook(hook, async {
-        crate::discord::send_discord_log_after_rate_limit(
-            &http,
-            ChannelId::new(456),
-            CreateMessage::new().content("stale"),
-            None,
-            &move || !commit_flag.load(Ordering::SeqCst),
-            &ignore_rl,
-            None,
-        )
-        .await
-    })
-    .await;
-    let elapsed = started.elapsed();
+    let (sent, elapsed) = send_notice_superseded_during_wait(&http, &superseded).await;
     assert!(matches!(sent, Ok(false)));
     assert!(
         superseded.load(Ordering::SeqCst),
@@ -5626,44 +5602,14 @@ async fn stale_incomplete_notice_is_dropped_after_preemptive_rate_limit_wait() {
 async fn stale_incomplete_notice_is_not_retried_after_a_429_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = Fixture::with_timeout(5);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("automod", 456).await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "retry-after: 2\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::rate_limited("retry-after: 2\r\n"),
+        ScriptedHttpReply::OK,
     ])
     .await;
     let superseded = Arc::new(AtomicBool::new(false));
-    let hook_flag = Arc::clone(&superseded);
-    let commit_flag = Arc::clone(&superseded);
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let hook: Arc<dyn Fn() + Send + Sync> =
-        Arc::new(move || hook_flag.store(true, Ordering::SeqCst));
-    let ignore_rl = crate::discord::ignore_global_rate_limit;
-    let sent = crate::discord::with_rate_limit_wait_hook(hook, async {
-        crate::discord::send_discord_log_after_rate_limit(
-            &http,
-            ChannelId::new(456),
-            CreateMessage::new().content("stale"),
-            None,
-            &move || !commit_flag.load(Ordering::SeqCst),
-            &ignore_rl,
-            None,
-        )
-        .await
-    })
-    .await;
-    let elapsed = started.elapsed();
+    let (sent, elapsed) = send_notice_superseded_during_wait(&http, &superseded).await;
     assert!(matches!(sent, Ok(false)));
     assert!(superseded.load(Ordering::SeqCst));
     assert_eq!(
@@ -5686,47 +5632,19 @@ async fn stale_incomplete_notice_is_not_retried_after_a_429_wait() {
 async fn conditional_permanent_403_50013_suppresses_the_second_http_request() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("automod", 456).await;
     let (http, calls, server) = scripted_discord_proxy(vec![
         ScriptedHttpReply {
             status: 403,
             headers: "",
             body: r#"{"code":50013,"message":"fixture"}"#,
         },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::OK,
     ])
     .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Blocked
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Blocked);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
@@ -5735,47 +5653,19 @@ async fn conditional_permanent_403_50013_suppresses_the_second_http_request() {
 async fn conditional_permanent_404_unknown_channel_suppresses_the_second_http_request() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("automod", 456).await;
     let (http, calls, server) = scripted_discord_proxy(vec![
         ScriptedHttpReply {
             status: 404,
             headers: "",
             body: r#"{"code":10003,"message":"Unknown Channel"}"#,
         },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::OK,
     ])
     .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Blocked
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Blocked);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
@@ -5784,35 +5674,11 @@ async fn conditional_permanent_404_unknown_channel_suppresses_the_second_http_re
 async fn conditional_403_without_destination_code_is_not_remembered() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
-    let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 403,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-        ScriptedHttpReply {
-            status: 403,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-    ])
-    .await;
+    f.set_log_channel("automod", 456).await;
+    let (http, calls, server) =
+        scripted_discord_proxy(vec![ScriptedHttpReply::unclassified_error(403); 2]).await;
     for _ in 0..2 {
-        assert_eq!(
-            emit_to_if_after_rate_limit(
-                &f.app,
-                &http,
-                GuildId::new(789),
-                "automod",
-                BTreeMap::new(),
-                || true,
-            )
-            .await,
-            Delivery::Failed
-        );
+        assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
@@ -5828,76 +5694,19 @@ async fn conditional_transient_5xx_and_429_are_not_remembered() {
     let f = Fixture::new();
     // A target remembered during this test would still be blocked at process start.
     let probe = f.app.start;
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
-    let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 503,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-        ScriptedHttpReply {
-            status: 503,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-    ])
-    .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    f.set_log_channel("automod", 456).await;
+    let (http, calls, server) =
+        scripted_discord_proxy(vec![ScriptedHttpReply::unclassified_error(503); 2]).await;
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert!(!f.app.remembered_discord_targets.blocked(target, probe));
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
 
-    let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-        ScriptedHttpReply {
-            status: 429,
-            headers: "",
-            body: r#"{"code":0,"message":"fixture"}"#,
-        },
-    ])
-    .await;
+    let (http, calls, server) =
+        scripted_discord_proxy(vec![ScriptedHttpReply::unclassified_error(429); 2]).await;
     for _ in 0..2 {
-        assert_eq!(
-            emit_to_if_after_rate_limit(
-                &f.app,
-                &http,
-                GuildId::new(789),
-                "automod",
-                BTreeMap::new(),
-                || true,
-            )
-            .await,
-            Delivery::Failed
-        );
+        assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(!f.app.remembered_discord_targets.blocked(target, probe));
@@ -5993,34 +5802,16 @@ async fn global_429_notifies_member_sync_and_retries_when_current() {
     use std::sync::atomic::Ordering;
     use tracing::instrument::WithSubscriber;
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::GLOBAL_RETRY_NOW,
+        ScriptedHttpReply::OK,
     ])
     .await;
     let log = CapturedLog::default();
     let delivery = crate::handlers::with_member_sync_fixture_now(
         MEMBER_SYNC_FIXTURE_MS,
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        ),
+        f.emit_automod_if(&http, || true),
     )
     .with_subscriber(log.dispatch())
     .await;
@@ -6047,21 +5838,10 @@ async fn global_429_notifies_member_sync_and_retries_when_current() {
 async fn global_429_notifies_member_sync_and_drops_the_retry_when_stale() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::GLOBAL_RETRY_NOW,
+        ScriptedHttpReply::OK,
     ])
     .await;
     let superseded = Arc::new(AtomicBool::new(false));
@@ -6072,15 +5852,8 @@ async fn global_429_notifies_member_sync_and_drops_the_retry_when_stale() {
     let delivery = crate::discord::with_rate_limit_wait_hook(
         hook,
         crate::handlers::with_member_sync_fixture_now(MEMBER_SYNC_FIXTURE_MS, async {
-            emit_to_if_after_rate_limit(
-                &f.app,
-                &http,
-                GuildId::new(789),
-                "automod",
-                BTreeMap::new(),
-                move || !commit_flag.load(Ordering::SeqCst),
-            )
-            .await
+            f.emit_automod_if(&http, move || !commit_flag.load(Ordering::SeqCst))
+                .await
         }),
     )
     .await;
@@ -6105,27 +5878,14 @@ async fn global_429_malformed_retry_after_does_not_notify() {
 
     async fn run_case(headers: &'static str) {
         let f = Fixture::new();
-        f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-        db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-            .await
-            .unwrap();
-        let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply {
-            status: 429,
-            headers,
-            body: "{}",
-        }])
-        .await;
+        f.configure_automod_with_member_sync().await;
+        let (http, calls, server) =
+            scripted_discord_proxy(vec![ScriptedHttpReply::rate_limited(headers)]).await;
         let log = CapturedLog::default();
-        let delivery = emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .with_subscriber(log.dispatch())
-        .await;
+        let delivery = f
+            .emit_automod_if(&http, || true)
+            .with_subscriber(log.dispatch())
+            .await;
         assert_eq!(delivery, Delivery::Failed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -6147,35 +5907,13 @@ async fn global_429_malformed_retry_after_does_not_notify() {
 async fn route_429_does_not_arm_member_sync() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "retry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::rate_limited("retry-after: 0\r\n"),
+        ScriptedHttpReply::OK,
     ])
     .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Sent
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Sent);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         f.app
@@ -6191,26 +5929,11 @@ async fn route_429_does_not_arm_member_sync() {
 async fn global_429_virtual_wait_blocks_an_earlier_member_sync_claim() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 10\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 30\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::rate_limited("x-ratelimit-global: true\r\nretry-after: 10\r\n"),
+        ScriptedHttpReply::rate_limited("x-ratelimit-global: true\r\nretry-after: 30\r\n"),
+        ScriptedHttpReply::OK,
     ])
     .await;
     tokio::time::pause();
@@ -6278,34 +6001,13 @@ async fn global_429_virtual_wait_blocks_an_earlier_member_sync_claim() {
 async fn global_429_without_published_bot_id_still_retries() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("automod", 456).await;
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::GLOBAL_RETRY_NOW,
+        ScriptedHttpReply::OK,
     ])
     .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Sent
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Sent);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(
         f.app
@@ -6338,33 +6040,14 @@ async fn global_429_without_published_bot_id_still_retries() {
 async fn global_429_slow_pacing_write_does_not_spend_the_log_deadline() {
     use std::sync::atomic::Ordering;
     let f = Fixture::with_timeout(1);
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (lock_thread, release) = hold_sqlite_writer_lock(&f.path);
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::GLOBAL_RETRY_NOW,
+        ScriptedHttpReply::OK,
     ])
     .await;
-    let delivery = emit_to_if_after_rate_limit(
-        &f.app,
-        &http,
-        GuildId::new(789),
-        "automod",
-        BTreeMap::new(),
-        || true,
-    )
-    .await;
+    let delivery = f.emit_automod_if(&http, || true).await;
     assert_eq!(delivery, Delivery::Sent);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     // The writer lock is still held, so the pacing write cannot have committed.
@@ -6398,10 +6081,7 @@ async fn global_429_slow_pacing_write_does_not_spend_the_log_deadline() {
 async fn global_429_past_the_log_deadline_still_persists_pacing() {
     use std::sync::atomic::Ordering;
     let f = Fixture::with_timeout(1);
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     // Preload config before pausing time, and shorten SQLite's C-level busy
     // wait on both pooled connections so paused-clock retry backoffs under the
     // real writer lock do not spend 7 x 5s of real wall time before the 1s
@@ -6423,25 +6103,12 @@ async fn global_429_past_the_log_deadline_still_persists_pacing() {
     };
     tokio::join!(set_short_busy(), set_short_busy());
     let (lock_thread, release) = hold_sqlite_writer_lock(&f.path);
-    let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply {
-        status: 429,
-        headers: "x-ratelimit-global: true\r\nretry-after: 60\r\n",
-        body: "{}",
-    }])
+    let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply::rate_limited(
+        "x-ratelimit-global: true\r\nretry-after: 60\r\n",
+    )])
     .await;
     tokio::time::pause();
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let stored = f
         .app
@@ -6467,36 +6134,17 @@ async fn global_429_past_the_log_deadline_still_persists_pacing() {
 async fn global_429_cutoff_during_retry_sleep_still_persists_pacing() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     let (lock_thread, release) = hold_sqlite_writer_lock(&f.path);
     let (http, calls, server) = scripted_discord_proxy(vec![
-        ScriptedHttpReply {
-            status: 429,
-            headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-            body: "{}",
-        },
-        ScriptedHttpReply {
-            status: 200,
-            headers: "",
-            body: "{}",
-        },
+        ScriptedHttpReply::GLOBAL_RETRY_NOW,
+        ScriptedHttpReply::OK,
     ])
     .await;
     let app = Arc::clone(&f.app);
     let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || app.activation.cut_off());
     let delivery = crate::discord::with_rate_limit_wait_hook(hook, async {
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await
+        f.emit_automod_if(&http, || true).await
     })
     .await;
     assert_ne!(delivery, Delivery::Sent);
@@ -6518,10 +6166,7 @@ async fn global_429_cutoff_during_retry_sleep_still_persists_pacing() {
 async fn global_429_stale_notice_and_failed_pacing_write_still_commits_after_retry() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = Fixture::with_timeout(60);
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     f.app.publish_member_sync_bot_id(42).await;
     crate::handlers::apply_rate_limit_wait(
         &f.app,
@@ -6546,11 +6191,9 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         })
         .await
         .unwrap();
-    let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply {
-        status: 429,
-        headers: "x-ratelimit-global: true\r\nretry-after: 30\r\n",
-        body: "{}",
-    }])
+    let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply::rate_limited(
+        "x-ratelimit-global: true\r\nretry-after: 30\r\n",
+    )])
     .await;
     let superseded = Arc::new(AtomicBool::new(false));
     let hook_flag = Arc::clone(&superseded);
@@ -6559,15 +6202,8 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
     let hook: Arc<dyn Fn() + Send + Sync> =
         Arc::new(move || hook_flag.store(true, Ordering::SeqCst));
     let delivery = crate::discord::with_rate_limit_wait_hook(hook, async {
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            move || !commit_flag.load(Ordering::SeqCst),
-        )
-        .await
+        f.emit_automod_if(&http, move || !commit_flag.load(Ordering::SeqCst))
+            .await
     })
     .await;
     assert_eq!(delivery, Delivery::Dropped);
@@ -6638,10 +6274,7 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
 async fn global_429_failed_pacing_write_stops_after_the_deadline() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new();
-    f.app.member_sync_bot_id.store(42, Ordering::Relaxed);
-    db::upsert_log_channel(&f.app.db, 789, "automod", 456)
-        .await
-        .unwrap();
+    f.configure_automod_with_member_sync().await;
     f.app.publish_member_sync_bot_id(42).await;
     let kept = member_sync_pacing_deadline(&f.app, 42).await;
     f.app
@@ -6659,24 +6292,9 @@ BEGIN SELECT RAISE(ABORT, 'fixture pacing failure'); END;",
         })
         .await
         .unwrap();
-    let (http, calls, server) = scripted_discord_proxy(vec![ScriptedHttpReply {
-        status: 429,
-        headers: "x-ratelimit-global: true\r\nretry-after: 0\r\n",
-        body: "{}",
-    }])
-    .await;
-    assert_eq!(
-        emit_to_if_after_rate_limit(
-            &f.app,
-            &http,
-            GuildId::new(789),
-            "automod",
-            BTreeMap::new(),
-            || true,
-        )
-        .await,
-        Delivery::Failed
-    );
+    let (http, calls, server) =
+        scripted_discord_proxy(vec![ScriptedHttpReply::GLOBAL_RETRY_NOW]).await;
+    assert_eq!(f.emit_automod_if(&http, || true).await, Delivery::Failed);
     assert!(calls.load(Ordering::SeqCst) >= 1);
     // On paused time each poll waits until the persist task is idle.
     tokio::time::pause();
@@ -6962,9 +6580,7 @@ async fn queued_bulk_transcript_expires_before_attachment_and_text_fallback() {
     use std::future::Future;
     use std::sync::atomic::{AtomicI64, Ordering};
     let f = Fixture::with_timeout(30);
-    db::upsert_log_channel(&f.app.db, 789, "message_bulk_delete", 903)
-        .await
-        .unwrap();
+    f.set_log_channel("message_bulk_delete", 903).await;
     f.app.invalidate_configs();
     let fixture_time = 1_700_000_000_000;
     let expiry_clock = AtomicI64::new(fixture_time);
@@ -7010,9 +6626,7 @@ async fn queued_bulk_transcript_expires_before_attachment_and_text_fallback() {
 #[tokio::test]
 async fn delivery_renders_custom_template_as_description_with_event_accent_and_components() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_delete", 456)
-        .await
-        .unwrap();
+    f.set_log_channel("message_delete", 456).await;
     f.app.db.with_conn(|conn| {
         conn.execute_bounded("INSERT INTO templates(guild_id,event_type,template) VALUES(789,'message_delete','My custom log: {mention} | {content}')", (), 65_536)?;
         Ok(())
@@ -7064,9 +6678,7 @@ fn edit_source_channel_gets(requests: &[String]) -> usize {
 #[tokio::test]
 async fn message_edit_template_without_channel_skips_the_source_channel_lookup() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 901)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 901).await;
     f.app.db.with_conn(|conn| {
         conn.execute_bounded("INSERT INTO templates(guild_id,event_type,template) VALUES(789,'message_edit','Edited: {message_url}')", (), 65_536)?;
         Ok(())
@@ -7104,9 +6716,7 @@ async fn message_edit_template_without_channel_skips_the_source_channel_lookup()
 #[tokio::test]
 async fn message_edit_blocked_destination_skips_the_source_lookup_even_if_it_recovers() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 901)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 901).await;
     let (http, requests, _, server) = sequenced_bulk_proxy(vec![
         SequencedProxyReply::Status {
             status: 200,
@@ -7185,9 +6795,7 @@ async fn message_edit_blocked_destination_skips_the_source_lookup_even_if_it_rec
 #[tokio::test]
 async fn message_edit_template_with_channel_still_resolves_the_source_name() {
     let f = Fixture::new();
-    db::upsert_log_channel(&f.app.db, 789, "message_edit", 901)
-        .await
-        .unwrap();
+    f.set_log_channel("message_edit", 901).await;
     let (http, requests, _, server) = sequenced_bulk_proxy(vec![
         SequencedProxyReply::Status {
             status: 200,
@@ -7254,9 +6862,7 @@ fn shipped_automod_embed_keeps_whole_proving_hashes_inside_field_limit() {
 async fn bounded_report_embeds() -> Vec<serde_json::Value> {
     let f = Fixture::new();
     for event in ["message_edit", "message_delete", "automod"] {
-        db::upsert_log_channel(&f.app.db, 789, event, 456)
-            .await
-            .unwrap();
+        f.set_log_channel(event, 456).await;
     }
     let sink = Sink::default();
     let guild = GuildId::new(789);
