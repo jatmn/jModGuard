@@ -12,45 +12,71 @@ CREATE TRIGGER guild_settings_fenced_delete BEFORE DELETE ON guild_settings
 WHEN EXISTS (SELECT 1 FROM guild_write_fences WHERE guild_id=OLD.guild_id)
 BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
 
--- A global field is protected if at least one frozen guild inherits it.
--- Start from the fences: a guild with no settings row inherits every field.
+-- Resolve whole rows just as GuildSettingsOverride does. A missing row, a
+-- duplicate known field or one invalid value makes every field inherited.
 CREATE VIEW fenced_inherited_settings AS
 WITH fields(path) AS (VALUES ('$.prefix'), ('$.bot_name'), ('$.retention_days')),
-frozen AS (
-    SELECT CASE WHEN json_valid(s.settings) THEN s.settings ELSE '{}' END AS overrides
-    FROM guild_write_fences f LEFT JOIN guild_settings s ON s.guild_id=f.guild_id
+scopes(guild_id) AS (
+    SELECT guild_id FROM guild_write_fences
+    UNION ALL SELECT 0 WHERE EXISTS (SELECT 1 FROM guild_write_fences)
+),
+raw AS (
+    SELECT scopes.guild_id, CASE WHEN s.settings IS NULL THEN '{}'
+                                 WHEN json_valid(s.settings) THEN s.settings ELSE 'null' END AS data
+    FROM scopes LEFT JOIN guild_settings s USING (guild_id)
+),
+validated AS (
+    SELECT guild_id, CASE WHEN json_type(data)<>'object'
+       OR json_type(data, '$.prefix') NOT IN ('text','null')
+       OR json_type(data, '$.bot_name') NOT IN ('text','null')
+       OR json_type(data, '$.retention_days') NOT IN ('integer','null')
+       OR json_extract(data, '$.retention_days') NOT BETWEEN 0 AND 4294967295
+       OR EXISTS (SELECT 1 FROM json_each(data)
+                  WHERE key IN ('prefix','bot_name','retention_days')
+                  GROUP BY key HAVING count(*)>1)
+       THEN NULL ELSE data END AS overrides
+    FROM raw
 )
-SELECT path, CASE WHEN json_valid(g.settings) THEN json_extract(g.settings, path) END AS global_value
-FROM fields LEFT JOIN guild_settings g ON g.guild_id=0
+SELECT path, g.overrides IS NULL AS invalid_global, json_extract(g.overrides, path) AS global_value,
+       CASE WHEN path='$.bot_name' THEN ''
+            WHEN json_valid(m.value) THEN json_extract(m.value, path) END AS terminal_value
+FROM fields JOIN validated g ON g.guild_id=0
+LEFT JOIN meta m ON m.key='settings_terminal_defaults'
 WHERE EXISTS (
-    SELECT 1 FROM frozen
-    WHERE json_extract(overrides, path) IS NULL
-       -- Invalid rows fall back to inheritance as a whole in Rust.
-       OR json_type(overrides, '$.prefix') NOT IN ('text','null')
-       OR json_type(overrides, '$.bot_name') NOT IN ('text','null')
-       OR json_type(overrides, '$.retention_days') NOT IN ('integer','null')
-       OR json_extract(overrides, '$.retention_days') NOT BETWEEN 0 AND 4294967295
+    SELECT 1 FROM validated f
+    WHERE f.guild_id<>0 AND json_extract(f.overrides, path) IS NULL
 );
 
 -- Check the previous global row even for INSERT OR REPLACE and UPSERT.
 CREATE TRIGGER global_settings_fenced_insert BEFORE INSERT ON guild_settings
 WHEN NEW.guild_id=0 AND EXISTS (
     SELECT 1 FROM fenced_inherited_settings
-    WHERE global_value IS NOT json_extract(NEW.settings, path)
+    WHERE coalesce(global_value, terminal_value) IS NOT coalesce(json_extract(NEW.settings, path), terminal_value)
 )
 BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
 
 CREATE TRIGGER global_settings_fenced_update BEFORE UPDATE ON guild_settings
 WHEN (OLD.guild_id=0 OR NEW.guild_id=0) AND EXISTS (
     SELECT 1 FROM fenced_inherited_settings
-    WHERE OLD.guild_id<>NEW.guild_id OR global_value IS NOT json_extract(NEW.settings, path)
+    WHERE OLD.guild_id<>NEW.guild_id
+       OR coalesce(global_value, terminal_value) IS NOT coalesce(json_extract(NEW.settings, path), terminal_value)
 )
 BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
 
 CREATE TRIGGER global_settings_fenced_delete BEFORE DELETE ON guild_settings
 WHEN OLD.guild_id=0 AND EXISTS (
-    SELECT 1 FROM fenced_inherited_settings WHERE global_value IS NOT NULL
+    SELECT 1 FROM fenced_inherited_settings WHERE coalesce(global_value, terminal_value) IS NOT terminal_value
 )
+BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
+
+-- Even an invalid value in a masked field would make Rust ignore the
+-- entire new global row. Check the stored candidate with the same decoder.
+CREATE TRIGGER global_settings_valid_insert AFTER INSERT ON guild_settings
+WHEN NEW.guild_id=0 AND EXISTS (SELECT 1 FROM fenced_inherited_settings WHERE invalid_global)
+BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
+
+CREATE TRIGGER global_settings_valid_update AFTER UPDATE ON guild_settings
+WHEN NEW.guild_id=0 AND EXISTS (SELECT 1 FROM fenced_inherited_settings WHERE invalid_global)
 BEGIN SELECT RAISE(ABORT, 'guild settings write fenced'); END;
 
 -- Explicit nickname retries enqueue a new job even without a settings change.

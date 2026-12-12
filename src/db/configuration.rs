@@ -1310,7 +1310,7 @@ async fn copy_guild_config_inner(
             let dst_parent = parent_settings_conn(&tx, dst, &defaults)?;
             let to_write = match src_ov {
                 Some(ov) if !ov.is_empty() => {
-                    normalize_settings_override_against_parent(&ov, &dst_parent)
+                    normalize_settings_for_write(&tx, &ov, &dst_parent)?
                 }
                 _ => GuildSettingsOverride::default(),
             };

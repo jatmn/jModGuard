@@ -1574,12 +1574,7 @@ fn count_global_keys(
     )
 }
 
-pub(super) fn seed_globals_conn(
-    conn: &mut Connection,
-    default_prefix: &str,
-    retention_days: u32,
-    terminal: &GuildSettings,
-) -> Result<()> {
+pub(super) fn seed_globals_conn(conn: &mut Connection) -> Result<()> {
     if globals_seed_satisfied(conn)? {
         upgrade_legacy_kick_ban_usage_conn(conn)?;
         return Ok(());
@@ -1599,8 +1594,7 @@ pub(super) fn seed_globals_conn(
         }
     }
     drop(stmt);
-    let (body_sql, command_sql, markers) =
-        seed_globals_sql(default_prefix, retention_days, terminal, &tx, status_taken)?;
+    let (body_sql, command_sql, markers) = seed_globals_sql(&tx, status_taken)?;
     let before = total_changes(&tx)?;
     tx.execute_batch_bounded(&body_sql, seed_batch_growth(&body_sql))?;
     let after_body = total_changes(&tx)?;
@@ -1690,30 +1684,17 @@ fn velocity_dry_run_update_sql(guild_id: i64, data: &str) -> String {
 }
 
 fn seed_globals_sql(
-    default_prefix: &str,
-    retention_days: u32,
-    terminal: &GuildSettings,
     conn: &impl SqlExecutor,
     status_taken: bool,
 ) -> Result<(String, String, Vec<&'static str>)> {
     let mut body = String::new();
     let mut commands = String::new();
     let mut markers = Vec::new();
-    let seeded = GuildSettingsOverride {
-        prefix: Some(default_prefix.to_string()),
-        bot_name: None,
-        retention_days: Some(retention_days),
-    };
-    let global_settings = normalize_settings_override_against_parent(&seeded, terminal);
-    let json = if global_settings.is_empty() {
-        "{}".to_string()
-    } else {
-        serde_json::to_string(&global_settings)?
-    };
+    // Bootstrap has already published the terminal defaults. An empty
+    // global layer restores a missing row without changing any inheritance.
     body.push_str(&format!(
-        "INSERT INTO guild_settings (guild_id, settings) SELECT {GLOBAL_SCOPE}, {} \
-         WHERE NOT EXISTS (SELECT 1 FROM guild_settings WHERE guild_id={GLOBAL_SCOPE});\n",
-        sql_text(&json)
+        "INSERT INTO guild_settings (guild_id, settings) SELECT {GLOBAL_SCOPE}, '{{}}' \
+         WHERE NOT EXISTS (SELECT 1 FROM guild_settings WHERE guild_id={GLOBAL_SCOPE});\n"
     ));
     // Decide the install's velocity default before seeding a missing global
     // row: once an existing install upgraded, a reseeded row starts dry-run.
@@ -1930,12 +1911,10 @@ pub(super) fn normalize_settings_override_against_parent(
 ) -> GuildSettingsOverride {
     GuildSettingsOverride {
         prefix: ov.prefix.as_ref().filter(|p| *p != &parent.prefix).cloned(),
-        // A nonempty global nickname is legacy data awaiting repair. Never
-        // discard an explicit guild nickname just because it matches that row.
         bot_name: ov
             .bot_name
             .as_ref()
-            .filter(|n| !n.is_empty() || !parent.bot_name.is_empty())
+            .filter(|n| *n != &parent.bot_name)
             .cloned(),
         retention_days: ov.retention_days.filter(|&r| r != parent.retention_days),
     }
@@ -2025,15 +2004,14 @@ pub(super) fn heal_default_guild_settings_conn(
     let mut changed = 0usize;
 
     // 1) Global layer first — parent is config terminal defaults.
-    let global_raw: Option<(String, bool)> = tx
+    let global_raw: Option<String> = tx
         .query_row(
-            "SELECT settings, EXISTS(SELECT 1 FROM guild_write_fences)
-             FROM guild_settings WHERE guild_id = ?1",
+            "SELECT settings FROM guild_settings WHERE guild_id = ?1",
             params![GLOBAL_SCOPE],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok(r.get(0)?),
         )
         .optional()?;
-    if let Some((json, any_fenced)) = global_raw {
+    if let Some(json) = global_raw {
         let stored = parse_settings_override_json(GLOBAL_SCOPE, &json);
         let normalized = stored
             .as_ref()
@@ -2045,15 +2023,16 @@ pub(super) fn heal_default_guild_settings_conn(
             })
             .unwrap_or_default();
         if stored.as_ref() != Some(&normalized) {
-            // Even a guild without a settings row inherits the global layer.
-            // Defer dependent repairs too: normalizing against the old parent
-            // could discard an explicit guild nickname that matches it.
-            if any_fenced {
-                invalidate_settings_heal_checksum_conn(&tx)?;
-                return tx.commit();
+            // Use the same effective-field guard as live writes. A fence
+            // masking every affected field need not delay the repair.
+            match write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized) {
+                Ok(()) => changed += 1,
+                Err(err) if err.is::<super::guild_stores::GuildWriteFenced>() => {
+                    invalidate_settings_heal_checksum_conn(&tx)?;
+                    return tx.commit();
+                }
+                Err(err) => return Err(err),
             }
-            write_settings_override_conn(&tx, GLOBAL_SCOPE, &normalized)?;
-            changed += 1;
         }
     }
 

@@ -347,13 +347,13 @@ inherits the configured prefix or retention period through the global layer,
 startup keeps that field's stored default until a bootstrap after the fence
 clears.
 
-Startup skips repairs to frozen guilds. If the global row needs repair,
-even a guild without its own row can inherit the change. In that case
-startup defers global and dependent guild repairs until the first bootstrap
-after all core move fences clear. With a clean global row, repairs for
-unfenced guilds continue normally. Patches and
-copies preserve explicit guild nicknames that match a legacy global nickname
-awaiting repair.
+Startup seeds a missing global row with an empty override. If a stored
+settings row has a malformed field, all its fields inherit from the parent.
+Startup skips frozen guild rows and defers global repair only when the repair
+would change an inherited value for a frozen guild. It retries on the first
+bootstrap where the affected field is clear. While a move prevents removal
+of a legacy global nickname, patches and copies preserve a matching guild
+nickname. Outside that case, fields matching the parent normalize to inheritance.
 
 Use the [paired core upgrade](BUNNY-UPDATES.md#schema-upgrades-and-recovery)
 to core schema 39. The guild schema stays at 26. While a move is fenced,

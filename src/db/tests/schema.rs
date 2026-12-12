@@ -259,6 +259,136 @@ fn replay_released_core(conn: &Connection, version: i64) {
     apply_core_steps(conn, &MIGRATIONS[1..end]);
 }
 
+fn frozen_settings_fixture(label: &str, setup: &str) -> (CoreMigrationFile, Connection) {
+    let file = CoreMigrationFile::new(label);
+    drop(Db::open(file.path(), 2).unwrap());
+    let conn = Connection::open(file.path()).unwrap();
+    conn.execute_batch_bounded(
+        &format!(
+            "INSERT INTO guild_store_catalog(store_id) VALUES(lower(hex(randomblob(16))));
+             {setup}
+             INSERT INTO guild_write_fences
+               SELECT 10,lower(hex(randomblob(16))),'freeze',store_id,lower(hex(randomblob(16))),1
+               FROM guild_store_catalog;"
+        ),
+        1024 * 1024,
+    )
+    .unwrap();
+    (file, conn)
+}
+
+#[test]
+fn frozen_settings_missing_global_row_seeds_only_inheritance() {
+    let (file, conn) = frozen_settings_fixture(
+        "frozen_missing_global",
+        "DELETE FROM guild_settings WHERE guild_id=0;",
+    );
+    let mut opts = db_options(file.path(), true);
+    opts.default_prefix = "changed".into();
+    opts.retention_days = 21;
+    let db = Db::open_with(opts).unwrap();
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 10)).unwrap(),
+        GuildSettings::default()
+    );
+    assert_eq!(
+        read_settings_override_conn(&conn, GLOBAL_SCOPE).unwrap(),
+        Some(GuildSettingsOverride::default())
+    );
+    assert_eq!(
+        meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE).unwrap(),
+        Some(CORE_SCHEMA_VERSION.to_string())
+    );
+}
+
+#[test]
+fn frozen_settings_reject_whole_invalid_overrides_before_changing_defaults() {
+    for bad in [
+        r#"{"prefix":"ignored","retention_days":"14"}"#,
+        r#"{"prefix":"ignored","retention_days":4294967296}"#,
+        r#"{"prefix":42,"retention_days":21}"#,
+        r#"{"prefix":"ignored","bot_name":false,"retention_days":21}"#,
+        r#"{"prefix":"first","prefix":"second","retention_days":21}"#,
+    ] {
+        let (file, conn) = frozen_settings_fixture(
+            "frozen_invalid_global",
+            &format!("UPDATE guild_settings SET settings='{bad}' WHERE guild_id=0;"),
+        );
+        let mut opts = db_options(file.path(), true);
+        opts.default_prefix = "changed".into();
+        opts.retention_days = 30;
+        let db = Db::open_with(opts).unwrap();
+        assert_eq!(
+            tokio_test_block_on(get_settings(&db, 10)).unwrap(),
+            GuildSettings::default(),
+            "{bad}"
+        );
+        assert_eq!(
+            read_settings_override_conn(&conn, GLOBAL_SCOPE).unwrap(),
+            Some(GuildSettingsOverride::default()),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn frozen_settings_allow_repair_when_the_guild_overrides_the_changed_field() {
+    let (file, conn) = frozen_settings_fixture(
+        "frozen_overridden_nickname",
+        r#"UPDATE guild_settings SET settings='{"prefix":"!","bot_name":"legacy"}' WHERE guild_id=0;
+           INSERT INTO guild_settings VALUES(10,'{"bot_name":"local"}');"#,
+    );
+    let db = Db::open(file.path(), 2).unwrap();
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 10)).unwrap().bot_name,
+        "local"
+    );
+    assert_eq!(
+        tokio_test_block_on(get_settings(&db, 20)).unwrap(),
+        GuildSettings::default()
+    );
+    assert_eq!(
+        read_settings_override_conn(&conn, GLOBAL_SCOPE).unwrap(),
+        Some(GuildSettingsOverride::default())
+    );
+}
+
+#[test]
+fn frozen_settings_do_not_pin_ordinary_materialized_nicknames() {
+    let (file, conn) = frozen_settings_fixture(
+        "frozen_unrelated_nickname",
+        r#"INSERT INTO guild_settings VALUES(10,'{"bot_name":"local"}');"#,
+    );
+    let db = Db::open(file.path(), 2).unwrap();
+    // Simulate an old writer materializing the effective settings. Guild 10
+    // overrides the nickname, so the move does not defer nickname repair.
+    conn.execute_batch_bounded(
+        r#"UPDATE guild_settings SET settings='{"bot_name":"old"}' WHERE guild_id=0;
+           INSERT INTO guild_settings VALUES(20,'{"prefix":"!","bot_name":"old","retention_days":7}');"#,
+        65_536,
+    ).unwrap();
+    tokio_test_block_on(patch_settings(
+        &db,
+        20,
+        Some(Some("local".into())),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        read_settings_override_conn(&conn, 20)
+            .unwrap()
+            .unwrap()
+            .bot_name,
+        None
+    );
+    drop(db);
+    let db = Db::open(file.path(), 2).unwrap();
+    let effective = tokio_test_block_on(get_settings(&db, 20)).unwrap();
+    assert_eq!(effective.bot_name, "");
+    assert_eq!(effective.prefix, "local");
+}
+
 #[test]
 fn global_writes_respect_inherited_fields_of_every_fenced_guild() {
     let file = CoreMigrationFile::new("global_write_fence");
@@ -288,6 +418,9 @@ fn global_writes_respect_inherited_fields_of_every_fenced_guild() {
     assert_eq!(tokio_test_block_on(get_settings(&db, 10)).unwrap(), before);
     for sql in [
         r#"UPDATE guild_settings SET settings='{"prefix":"allowed","retention_days":8}' WHERE guild_id=0"#,
+        // A malformed masked field would also discard the inherited retention.
+        r#"UPDATE guild_settings SET settings='{"prefix":false,"retention_days":14}' WHERE guild_id=0"#,
+        r#"INSERT OR REPLACE INTO guild_settings VALUES(0,'{"prefix":false,"retention_days":14}')"#,
         r#"INSERT OR REPLACE INTO guild_settings VALUES(0,'{}')"#,
         "DELETE FROM guild_settings WHERE guild_id=0",
         "UPDATE guild_settings SET guild_id=30 WHERE guild_id=0",

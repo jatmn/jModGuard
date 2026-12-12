@@ -811,7 +811,7 @@ impl Db {
             migrate_conn(bootstrap).context("post-restore core migration")?;
             let active = write_terminal_defaults_meta(bootstrap, &opts_defaults)
                 .context("post-restore terminal defaults")?;
-            seed_globals_conn(bootstrap, &active.prefix, active.retention_days, &active)
+            seed_globals_conn(bootstrap)
                 .context("post-restore seed globals")?;
             heal_default_guild_settings_conn(bootstrap, &active)
                 .context("post-restore heal guild settings")?;
@@ -1218,8 +1218,7 @@ impl Db {
                     // the same durable meta row (not each process's config.toml).
                     let active = write_terminal_defaults_meta(bootstrap, &opts_defaults)
                         .context("terminal defaults")?;
-                    seed_globals_conn(bootstrap, &active.prefix, active.retention_days, &active)
-                        .context("seed_globals")?;
+                    seed_globals_conn(bootstrap).context("seed_globals")?;
                     // Idempotent when guild_settings changed; skipped via checksum when not.
                     heal_default_guild_settings_conn(bootstrap, &active)
                         .context("heal_guild_settings")?;

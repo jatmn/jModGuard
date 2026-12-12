@@ -53,6 +53,27 @@ pub(super) fn parent_settings_conn(
     Ok(resolve_settings(&None, &global, defaults))
 }
 
+/// Normalize ordinary materialized fields as usual. Only a move that
+/// prevents repairing a legacy global nickname makes that parent temporary.
+pub(super) fn normalize_settings_for_write(
+    conn: &impl SqlExecutor,
+    ov: &GuildSettingsOverride,
+    parent: &GuildSettings,
+) -> Result<GuildSettingsOverride> {
+    let mut normalized = normalize_settings_override_against_parent(ov, parent);
+    if !parent.bot_name.is_empty()
+        && ov.bot_name.as_ref() == Some(&parent.bot_name)
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fenced_inherited_settings WHERE path='$.bot_name')",
+            (),
+            |row| Ok(row.get::<bool>(0)?),
+        )?
+    {
+        normalized.bot_name.clone_from(&ov.bot_name);
+    }
+    Ok(normalized)
+}
+
 pub(super) fn write_settings_override_conn(
     conn: &impl SqlExecutor,
     guild_id: i64,
@@ -73,7 +94,7 @@ pub(super) fn write_settings_override_conn(
         "INSERT INTO guild_settings (guild_id, settings)
          SELECT ?1, ?2 WHERE NOT EXISTS (
              SELECT 1 FROM fenced_inherited_settings
-             WHERE global_value IS NOT json_extract(?2, path)
+             WHERE coalesce(global_value, terminal_value) IS NOT coalesce(json_extract(?2, path), terminal_value)
          ) ON CONFLICT(guild_id) DO UPDATE SET settings = excluded.settings"
     } else {
         "INSERT INTO guild_settings (guild_id, settings) VALUES (?1, ?2)
@@ -169,7 +190,7 @@ pub async fn preview_settings_after_copy(db: &Db, src: i64, dst: i64) -> Result<
             Some(ov) if !ov.is_empty() => {
                 // Normalize against the destination parent while preserving
                 // intentional hardcoded-default pins.
-                normalize_settings_override_against_parent(&ov, &dst_parent)
+                normalize_settings_for_write(conn, &ov, &dst_parent)?
             }
             _ => GuildSettingsOverride::default(),
         };
@@ -335,7 +356,7 @@ async fn patch_settings_inner(
         if let Some(r) = retention_days {
             ov.retention_days = r;
         }
-        let ov = normalize_settings_override_against_parent(&ov, &parent);
+        let ov = normalize_settings_for_write(&tx, &ov, &parent)?;
         if ov == current && !nickname_changed {
             let effective = effective_settings_conn(&tx, guild_id, &defaults)?;
             tx.finish_read()?;
