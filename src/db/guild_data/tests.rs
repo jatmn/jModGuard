@@ -647,6 +647,7 @@ async fn version_seven_upgrade_adds_erasure_and_tenant_settings() {
 
 mod snapshots;
 mod tenant_logs;
+mod write_fences;
 
 mod cases;
 

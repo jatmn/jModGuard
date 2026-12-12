@@ -302,8 +302,13 @@ async fn patch_settings_inner(
     db.with_conn(move |conn| {
         let _write_guard = write_guard;
         let mut tx = conn.transaction_primary_write()?;
-        if let Some(scope) = &expected {
-            scope.verify_conn(&tx)?;
+        if let Some(scope) = expected {
+            if settings_changed || reconcile_nickname {
+                ConfigurationWriteScope::new(scope.clone(), scope)?.verify_conn(&tx)?;
+            } else {
+                // An empty patch is a membership-checked read, even during a move.
+                scope.verify_conn(&tx)?;
+            }
         } else if guild_id > 0 {
             super::guild_stores::refuse_fenced_write(&tx, guild_id)?;
         }
