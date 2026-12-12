@@ -4,6 +4,64 @@ Stable version notes are maintained by Release Please from Conventional Commits.
 Nightly publications use a separate `nightly-YYYYMMDD-<sha12>` identity and are
 not a Release Please baseline.
 
+## [0.2.6](https://github.com/jatmn/jModGuard/compare/v0.2.5...v0.2.6) (2026-12-12)
+
+
+### Features
+
+* **ci:** add untyped API handler and frontend TypeScript coverage ratchets ([#1283](https://github.com/jatmn/jModGuard/issues/1283)) ([5b6f576](https://github.com/jatmn/jModGuard/commit/5b6f576b4ce9dc3aed9fbaebb23344b0faa9e20f))
+* **evals:** add deterministic offline agent-evals suite and wire into CI ([#1334](https://github.com/jatmn/jModGuard/issues/1334)) ([e572346](https://github.com/jatmn/jModGuard/commit/e5723463aeed596b77a3a6da7f871b3688581f28))
+* **frontend:** enable 100% strict TypeScript checking across frontend including app.js ([#1329](https://github.com/jatmn/jModGuard/issues/1329)) ([67463fb](https://github.com/jatmn/jModGuard/commit/67463fb0e81200ec9c67aecd785a177e4e1e21ec))
+* **observability:** add tracing::instrument spans to API and bot handlers ([#1332](https://github.com/jatmn/jModGuard/issues/1332)) ([013e1ef](https://github.com/jatmn/jModGuard/commit/013e1ef7a14654b8da8fd78b1b36ea771393a5c1))
+
+
+### Bug Fixes
+
+* **automod:** close invite allowlist, mention-spam window, and threshold leak invariants ([#1246](https://github.com/jatmn/jModGuard/issues/1246)) ([a336480](https://github.com/jatmn/jModGuard/commit/a33648081753dd4a1911340c799328a616e53b86))
+* **ci:** preserve release eligibility when squash merging ([#1207](https://github.com/jatmn/jModGuard/issues/1207)) ([5bf2f7c](https://github.com/jatmn/jModGuard/commit/5bf2f7ced6d095306632f66de74b9d81df78c97a))
+* **webui:** keep the open server picker inside short viewports ([#1211](https://github.com/jatmn/jModGuard/issues/1211)) ([b43b577](https://github.com/jatmn/jModGuard/commit/b43b577707ee96ab0242416e5d281d040ed0d614))
+* **webui:** reject message searches for the digits 401 ([#1244](https://github.com/jatmn/jModGuard/issues/1244)) ([e163405](https://github.com/jatmn/jModGuard/commit/e16340500c6a1c3971a320000be69cfe0b566116))
+
+
+### Performance Improvements
+
+* **bot:** avoid allocating member sync work lists ([#1232](https://github.com/jatmn/jModGuard/issues/1232)) ([446108f](https://github.com/jatmn/jModGuard/commit/446108fe407ae73d523e85e6e62ef9468d863b2e))
+* **bot:** avoid full cache scans on message edit admission ([#1213](https://github.com/jatmn/jModGuard/issues/1213)) ([5c837f0](https://github.com/jatmn/jModGuard/commit/5c837f0425477e0b2b26055cca2a1535e7b471a3))
+* **bot:** bound role list formatting during member updates ([#1237](https://github.com/jatmn/jModGuard/issues/1237)) ([6d91f8a](https://github.com/jatmn/jModGuard/commit/6d91f8a427a59d27016dea7b104f832e592fa065))
+* **bot:** build automod report excerpts in one pass ([#1229](https://github.com/jatmn/jModGuard/issues/1229)) ([9b4c33a](https://github.com/jatmn/jModGuard/commit/9b4c33aa0bc2d73ad9e6a198b8a06e96803bbe21))
+* **bot:** check automod reply cooldown before rendering ([#1219](https://github.com/jatmn/jModGuard/issues/1219)) ([bff0706](https://github.com/jatmn/jModGuard/commit/bff0706131e148a42a75c423ccd11ac688df9565))
+* **bot:** index member-sync READY acknowledgements by guild ([#1215](https://github.com/jatmn/jModGuard/issues/1215)) ([f56a196](https://github.com/jatmn/jModGuard/commit/f56a196caaa43216284f4b7e1d368044b94785a4))
+* **bot:** match guild badwords with RegexSet and skip redundant text forms ([#1247](https://github.com/jatmn/jModGuard/issues/1247)) ([baea38d](https://github.com/jatmn/jModGuard/commit/baea38dae8b70c68bdf85c1ce0fbbe0010d1218d))
+* **bot:** prune member audit records in timestamp order ([#1218](https://github.com/jatmn/jModGuard/issues/1218)) ([094d590](https://github.com/jatmn/jModGuard/commit/094d5904604edefdcd3d1a99d76a005bdd9d15b8))
+* **bot:** skip throttle sweeps for repeated route waits ([#1241](https://github.com/jatmn/jModGuard/issues/1241)) ([5dffa8f](https://github.com/jatmn/jModGuard/commit/5dffa8fc5f8457b73d89f01cd2f06b030801d47d))
+* **bot:** slice voice channel names at the display boundary ([#1239](https://github.com/jatmn/jModGuard/issues/1239)) ([13d7ff7](https://github.com/jatmn/jModGuard/commit/13d7ff787cfcdeffe552218d8f4365e9dee546ca))
+* **bot:** stop member resolution at the second match ([#1225](https://github.com/jatmn/jModGuard/issues/1225)) ([fd2ca39](https://github.com/jatmn/jModGuard/commit/fd2ca3912365ebcf703cfb3ff74d3f5c98898953))
+* **bot:** track transcript fallback part lengths incrementally ([#1235](https://github.com/jatmn/jModGuard/issues/1235)) ([72504ed](https://github.com/jatmn/jModGuard/commit/72504ed5d2ce0dfabb604119a919fae67b354d16))
+* **ci:** enable incremental builds and 16 shards for mutants workflow ([#1335](https://github.com/jatmn/jModGuard/issues/1335)) ([b1199ef](https://github.com/jatmn/jModGuard/commit/b1199ef2bbd08e80e126be890736e3be48ab0a19))
+* **ci:** speed up supply-chain tools, dylint, clippy, and frontend tests ([#1284](https://github.com/jatmn/jModGuard/issues/1284)) ([5917f5b](https://github.com/jatmn/jModGuard/commit/5917f5bf4bad7c88a98d1ffd146d56c4acd2d7cc))
+* **core:** avoid folding unescaped attachment names ([#1242](https://github.com/jatmn/jModGuard/issues/1242)) ([c646699](https://github.com/jatmn/jModGuard/commit/c646699f18bc6a99c38be46ab9233d4638179abb))
+* **core:** bound embed clipping by the display limit ([#1222](https://github.com/jatmn/jModGuard/issues/1222)) ([99b0152](https://github.com/jatmn/jModGuard/commit/99b015269b344d30950c7370e4f43f21d4006cb2))
+* **core:** bound repeat-text length checks by UTF-8 width ([#1217](https://github.com/jatmn/jModGuard/issues/1217)) ([49b9e5c](https://github.com/jatmn/jModGuard/commit/49b9e5c78fc90bdf73b2ec9375a3d3ac2bbaf983))
+* **core:** budget template substitutions with borrowed variables ([#1234](https://github.com/jatmn/jModGuard/issues/1234)) ([2b2489b](https://github.com/jatmn/jModGuard/commit/2b2489bbd11a46efbe3f65fe794d529d0e9602ed))
+* **core:** compact normalized text in its existing buffer ([#1238](https://github.com/jatmn/jModGuard/issues/1238)) ([9aaca96](https://github.com/jatmn/jModGuard/commit/9aaca96604e59427d1c4ff844df4c82a139866d9))
+* **core:** index guild retry membership during erasure sweeps ([#1236](https://github.com/jatmn/jModGuard/issues/1236)) ([17a8fa5](https://github.com/jatmn/jModGuard/commit/17a8fa583bdc6cf773745f77ea9897f75c86bf64))
+* **core:** render template tokens from borrowed slices ([#1216](https://github.com/jatmn/jModGuard/issues/1216)) ([98481a7](https://github.com/jatmn/jModGuard/commit/98481a718cd70f31f89de567f196c9eb882f8834))
+* **core:** reuse snapshot insert parameter groups ([#1230](https://github.com/jatmn/jModGuard/issues/1230)) ([e29566b](https://github.com/jatmn/jModGuard/commit/e29566b893a662513d46040a4e21f84666c679ae))
+* **core:** skip emoji scans on ordinary label prefixes ([#1233](https://github.com/jatmn/jModGuard/issues/1233)) ([1282473](https://github.com/jatmn/jModGuard/commit/12824732299a18b42413e8caf4314126e0641707))
+* **core:** stream snowflake strings into JSON serializers ([#1240](https://github.com/jatmn/jModGuard/issues/1240)) ([799edf7](https://github.com/jatmn/jModGuard/commit/799edf72e0127f1c6e5c704e30a0ce942ec8368f))
+* **core:** truncate owned server names in place ([#1226](https://github.com/jatmn/jModGuard/issues/1226)) ([70f557d](https://github.com/jatmn/jModGuard/commit/70f557dde31da02816c1dbdb0b19af8b17affd98))
+* **db:** bootstrap fresh core schema in one transaction and offload CurrentThread blocking work ([#1254](https://github.com/jatmn/jModGuard/issues/1254)) ([b3e626b](https://github.com/jatmn/jModGuard/commit/b3e626bceeffbf56540fd9cf74015a694a9b41a7))
+* **db:** cache validated SQL guards across db_compat and skip idle catalog scans ([#1248](https://github.com/jatmn/jModGuard/issues/1248)) ([5e589eb](https://github.com/jatmn/jModGuard/commit/5e589eb44fe999b39829eec6117f3ad1fee19bd9))
+* **db:** seek exact subjects and moderator names on ban pages ([#1210](https://github.com/jatmn/jModGuard/issues/1210)) ([a01c1c1](https://github.com/jatmn/jModGuard/commit/a01c1c1e3a7645dac7e38c35769554033e7a6382))
+* **frontend:** eliminate template ReDoS, coalesce preview text nodes, and speed up state harness ([#1252](https://github.com/jatmn/jModGuard/issues/1252)) ([4366b4b](https://github.com/jatmn/jModGuard/commit/4366b4bbdec79876833a5343fd42a1bedd45b183))
+* **webui:** deduplicate pasted Discord IDs in one pass ([#1220](https://github.com/jatmn/jModGuard/issues/1220)) ([d5964ee](https://github.com/jatmn/jModGuard/commit/d5964eedb415de8e7e9cdeb2996f14385500dfd8))
+* **webui:** group case attachments without copying earlier files ([#1228](https://github.com/jatmn/jModGuard/issues/1228)) ([c4fcc9a](https://github.com/jatmn/jModGuard/commit/c4fcc9a77f4491d28740048eb7864e189f84edbd))
+* **webui:** index channel groups while rendering picker options ([#1231](https://github.com/jatmn/jModGuard/issues/1231)) ([37eda15](https://github.com/jatmn/jModGuard/commit/37eda15b3f7743945a4ded8465bb058bb35316dd))
+* **webui:** index deletion preview coverage by guild ([#1221](https://github.com/jatmn/jModGuard/issues/1221)) ([2424e23](https://github.com/jatmn/jModGuard/commit/2424e232509fffaed7fa9969157b66c099896f40))
+* **webui:** reuse the hosting cost number formatter ([#1224](https://github.com/jatmn/jModGuard/issues/1224)) ([0a6b92b](https://github.com/jatmn/jModGuard/commit/0a6b92b05779095d6d88a5e027b7c6c2e2e5cc34))
+* **webui:** select fleet ranking leaders without full sorts ([#1227](https://github.com/jatmn/jModGuard/issues/1227)) ([3aab001](https://github.com/jatmn/jModGuard/commit/3aab001a9d99e6976d4508024774c6057115b3ea))
+* **webui:** summarize resource chart samples during projection ([#1223](https://github.com/jatmn/jModGuard/issues/1223)) ([c736911](https://github.com/jatmn/jModGuard/commit/c736911336e26e2d99f3a60f42ab35308546172c))
+
 ## [0.2.5](https://github.com/jatmn/jModGuard/compare/v0.2.4...v0.2.5) (2026-12-06)
 
 
