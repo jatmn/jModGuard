@@ -310,6 +310,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   preview and exact typed confirmation, enter a maintenance window (pausing bot
   writes/action queue and returning `503` on non-backup API routes), confirm the
   durable restore fence is armed (a restore that cannot confirm it is refused
+  before any change), list the evidence every configured guild store already
+  holds (a store that cannot be opened or listed, including a briefly
+  unreachable remote store the archive does not touch, refuses the restore
   before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
@@ -328,7 +331,10 @@ deployment backups from **Administration → Database backups** (`/administratio
   after a restore or a rollback, the job is not reported as a success and
   stays in maintenance, because the next start would replay the pre-restore
   backup over any later write. Startup recovery that cannot remove the
-  journal refuses to start.
+  journal refuses to start. After a successful restore of an archive that includes
+  evidence, live-only evidence objects the archive does not reference are
+  removed. If any store's restored evidence cannot be listed at that point,
+  that cleanup is skipped and logged, and the objects are left in place.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.

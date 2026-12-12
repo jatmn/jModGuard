@@ -43,6 +43,8 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fence_at_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
+    /// Make listing a store's evidence after a successful restore fail.
+    pub(crate) fail_post_restore_evidence_listing: bool,
     /// The core restore_fence value when startup recovery began replaying.
     pub(crate) fence_at_recovery: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     /// The core restore_fence value when startup recovery wrote its first
@@ -1186,22 +1188,49 @@ where
             if preview.evidence.included && tenant.evidence_enabled() {
                 let mut restored_keys: HashSet<String> =
                     written_evidence_keys.into_iter().collect();
+                // A store whose restored evidence cannot be listed skips the
+                // cleanup: its live objects would otherwise look orphaned and
+                // be deleted. Leftover objects are safe; lost ones are not.
+                let mut listing_failure = None;
                 for reg in tenant.configured_stores() {
-                    if let Ok((db, _)) = tenant.open_store_raw_for_backup(reg.id(), true).await
-                        && let Ok(conn) = db.connect()
-                        && let Ok(journal_rows) = list_available_evidence_journal(&conn).await
-                    {
-                        for item in journal_rows {
-                            restored_keys.insert(item.object_key);
+                    let journal = async {
+                        #[cfg(test)]
+                        if RESTORE_TEST_HOOKS
+                            .try_with(|hooks| hooks.fail_post_restore_evidence_listing)
+                            .unwrap_or(false)
+                        {
+                            anyhow::bail!("injected post-restore evidence listing failure");
+                        }
+                        let (db, _) = tenant.open_store_raw_for_backup(reg.id(), true).await?;
+                        let conn = db.connect()?;
+                        list_available_evidence_journal(&conn).await
+                    }
+                    .await;
+                    match journal {
+                        Ok(journal_rows) => {
+                            for item in journal_rows {
+                                restored_keys.insert(item.object_key);
+                            }
+                        }
+                        Err(error) => {
+                            listing_failure = Some((reg.id().as_str().to_owned(), error));
+                            break;
                         }
                     }
                 }
-                for stale_key in pre_existing_evidence_keys.difference(&restored_keys) {
-                    if let Err(err) = tenant.delete_evidence_for_rollback(stale_key).await {
-                        tracing::warn!(
-                            object_key = %stale_key,
-                            "post-restore orphaned evidence cleanup deferred: {err:#}"
-                        );
+                if let Some((store_id, error)) = listing_failure {
+                    tracing::warn!(
+                        store_id = %store_id,
+                        "post-restore orphaned evidence cleanup skipped: could not list restored evidence: {error:#}"
+                    );
+                } else {
+                    for stale_key in pre_existing_evidence_keys.difference(&restored_keys) {
+                        if let Err(err) = tenant.delete_evidence_for_rollback(stale_key).await {
+                            tracing::warn!(
+                                object_key = %stale_key,
+                                "post-restore orphaned evidence cleanup deferred: {err:#}"
+                            );
+                        }
                     }
                 }
             }

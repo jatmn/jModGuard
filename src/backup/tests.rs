@@ -1013,6 +1013,15 @@ fn adaptive_error_classifier_handles_provider_limits() {
 
 #[tokio::test]
 async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_evidence() {
+    older_restore_orphan_cleanup(false).await;
+    // A store whose restored evidence cannot be listed skips the cleanup
+    // instead of deleting objects it could not account for.
+    older_restore_orphan_cleanup(true).await;
+}
+
+async fn older_restore_orphan_cleanup(listing_fails: bool) {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
     let dir = TempFixtureDir::new("audit-and-orphan-ev");
     let (core, tenant) = open_fixture_deployment(&dir, true);
 
@@ -1081,36 +1090,46 @@ async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_
     // Restore the older archive.
     core.set_restore_fence(true).await.unwrap();
     let pre_path = dir.join("pre-orphan.jmgbak");
-    let outcome = apply_restore_to_deployment(
-        &core,
-        &tenant,
-        RestoreOptions {
-            archive_path: &older_archive,
-            pre_restore_path: &pre_path,
-            password: None,
-            default_prefix: "!",
-            retention_days: 30,
-        },
-        |_, _| {},
-    )
-    .await
-    .unwrap();
+    let hooks = RestoreTestHooks {
+        fail_post_restore_evidence_listing: listing_fails,
+        ..RestoreTestHooks::default()
+    };
+    let outcome = RESTORE_TEST_HOOKS
+        .scope(
+            hooks,
+            apply_restore_to_deployment(
+                &core,
+                &tenant,
+                RestoreOptions {
+                    archive_path: &older_archive,
+                    pre_restore_path: &pre_path,
+                    password: None,
+                    default_prefix: "!",
+                    retention_days: 30,
+                },
+                |_, _| {},
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         outcome.pre_restore_backup.evidence_objects, 1,
         "pre-restore backup retains live-only evidence for undo"
     );
 
-    // Orphaned live-only evidence object must be deleted from private storage.
-    assert!(
-        tenant
-            .read_evidence_for_backup(
-                &live_only_key,
-                live_only_bytes.len() as u64,
-                &sha256_hex(&live_only_bytes),
-            )
-            .await
-            .is_err(),
-        "live-only evidence orphaned by older restore must be removed"
+    // Orphaned live-only evidence object must be deleted from private storage,
+    // unless the restored evidence could not be listed.
+    let still_stored = tenant
+        .read_evidence_for_backup(
+            &live_only_key,
+            live_only_bytes.len() as u64,
+            &sha256_hex(&live_only_bytes),
+        )
+        .await
+        .is_ok();
+    assert_eq!(
+        still_stored, listing_fails,
+        "live-only evidence orphaned by older restore is removed only after a complete listing"
     );
 
     // Preserved restore_previewed audit row must still be present in backup_audit_log!
