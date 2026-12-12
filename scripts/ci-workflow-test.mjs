@@ -1761,11 +1761,13 @@ for (const match of mutantsWorkflow.matchAll(/^\s+(?:- )?uses: (\S+)/gm)) {
 assert.match(mutantsWorkflow, /^  schedule:\n    - cron: '[^']+'$/m, "mutants.yml must define a schedule");
 assert.match(mutantsWorkflow, /^  queue: max$/m, "mutants.yml must queue pending runs instead of replacing them");
 assert.match(mutantsWorkflow, /^          save-if: false$/m, "mutants.yml must not write to main's dependency cache");
-assert.match(mutantsWorkflow, /^          SCCACHE_GHA_RW_MODE: READ_ONLY$/m, "mutants.yml must not write to main's sccache");
+assert.doesNotMatch(yamlValues(mutantsWorkflow), /sccache|RUSTC_WRAPPER/, "mutants.yml must keep incremental compilation active without sccache");
+assert.match(mutantsWorkflow, /^          CARGO_INCREMENTAL: '1'$/m, "mutants.yml must enable incremental builds on the mutation step");
 assert.match(mutantsWorkflow, /^          CARGO_NET_OFFLINE: 'true'$/m, "mutants.yml must run mutation builds offline");
 assert.match(mutantsWorkflow, /^          overwrite: true$/m, "mutants.yml artifact upload must overwrite on shard reruns");
 assert.match(mutantsWorkflow, /sha256sum --check/, "mutants.yml must verify cargo-mutants tarball checksum");
-assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3\]$/m, "cargo-mutants shards must be 0-indexed (0..3)");
+assert.match(mutantsWorkflow, /^        shard_index: \[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11\]$/m, "cargo-mutants shards must be 0-indexed (0..11)");
+assert.match(mutantsConfig, /^cap_lints = false$/m, ".cargo/mutants.toml must keep cap_lints = false to preserve restored dependency caches");
 const mutantsJob = mutantsWorkflow.match(/^  mutants:\n([\s\S]*)$/m)?.[1];
 assert.ok(mutantsJob, "missing mutants job");
 const mutantsJobEnv = mutantsJob.match(/^    env:\n((?:      [^\n]+\n)+)/m)?.[1] ?? "";
@@ -1846,7 +1848,7 @@ exit "\${FAKE_RC:-0}"
         GITHUB_STEP_SUMMARY: summary,
         CARGO_LOG: cargoLog,
         SHARD_INDEX: "0",
-        SHARD_TOTAL: "4",
+        SHARD_TOTAL: "12",
         MUTANTS_FILE: "",
         FAIL_ON_MISSED: "false",
         ...extraEnv,
@@ -1864,7 +1866,9 @@ exit "\${FAKE_RC:-0}"
   const okRun = runMutantsStep({ FAKE_RC: "0" });
   assert.equal(okRun.status, 0, okRun.stderr);
   assert.match(okRun.summary, /\| Caught \| 2 \|/);
-  assert.ok(okRun.cargoArgs.includes("0/4"));
+  assert.ok(okRun.cargoArgs.includes("0/12"));
+  assert.ok(okRun.cargoArgs.includes("--cargo-test-arg=--lib"), "default sweep must narrow cargo-nextest targets");
+  assert.ok(okRun.cargoArgs.includes("--cargo-test-arg=-E"), "default sweep must filter out slow DB tests");
 
   const directLayout = runMutantsStep({ FAKE_RC: "0", FAKE_LAYOUT: "direct" });
   assert.equal(directLayout.status, 0, directLayout.stderr);
@@ -1892,9 +1896,14 @@ exit "\${FAKE_RC:-0}"
   const focusedRun = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: "src/templates.rs" });
   assert.equal(focusedRun.status, 0, focusedRun.stderr);
   assert.ok(focusedRun.cargoArgs.includes("--config"), "focused run must pass --config");
+  assert.ok(focusedRun.cargoArgs.includes("--cargo-test-arg=-E"), "non-DB focused run keeps fast test filter");
   assert.match(focusedRun.focusedConfig ?? "", /^additional_cargo_args = \["--locked"\]$/m);
   assert.match(focusedRun.focusedConfig ?? "", /^examine_globs = \["src\/templates\.rs"\]$/m);
   assert.doesNotMatch(focusedRun.focusedConfig ?? "", /src\/ban_reason\.rs/, "focused config must replace default examine_globs");
+
+  const dbFocusedRun = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: "src/db.rs" });
+  assert.equal(dbFocusedRun.status, 0, dbFocusedRun.stderr);
+  assert.ok(!dbFocusedRun.cargoArgs.includes("--cargo-test-arg=-E"), "DB focused run must not skip DB tests");
 
   for (const badFile of ["../Cargo.toml", "src//ban_reason.rs", "src/does_not_exist.rs", "--help"]) {
     const rejected = runMutantsStep({ FAKE_RC: "0", MUTANTS_FILE: badFile });

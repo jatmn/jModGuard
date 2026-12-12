@@ -1,7 +1,9 @@
 # Configuration for `cargo-mutants` (https://mutants.rs/).
 # Focused on core security, parsing, and moderation invariant modules in `jmodguard`.
 additional_cargo_args = ["--locked"]
-cap_lints = true
+# Keep `cap_lints = false` so cargo-mutants does not inject `--cap-lints=allow`
+# into RUSTFLAGS and invalidate every dependency restored by Swatinem/rust-cache.
+cap_lints = false
 minimum_test_timeout = 30.0
 timeout_multiplier = 3.0
 error_values = ["::anyhow::anyhow!(\"mutated\")"]
