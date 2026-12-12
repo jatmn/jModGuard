@@ -22,32 +22,14 @@ fn writable_command_fixture(name: &str) -> CommandDef {
     }
 }
 
-struct Fixture {
-    db: Db,
-    path: PathBuf,
-}
-impl Fixture {
-    fn new() -> Self {
-        let path = tmp_db_path("configuration_enrollment");
-        Self {
-            db: Db::open(&path, 2).unwrap(),
-            path,
-        }
-    }
-    async fn scope(&self, guild: i64) -> ConfigurationScope {
-        ConfigurationScope::Guild(enroll_guild(&self.db, guild, 100).await.unwrap().unwrap())
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
-    }
+fn fixture() -> DbFixture {
+    DbFixture::new("configuration_enrollment")
 }
 
 #[tokio::test]
 async fn stale_settings_and_empty_patches_cannot_write_or_read_after_departure_or_rejoin() {
     for rejoin in [false, true] {
-        let f = Fixture::new();
+        let f = fixture();
         placed_before_erasure(&f.db, 10).await;
         let scope = f.scope(10).await;
         patch_enrolled_settings(
@@ -93,7 +75,7 @@ async fn stale_settings_and_empty_patches_cannot_write_or_read_after_departure_o
 
 #[tokio::test]
 async fn valid_current_scope_preserves_atomic_nickname_and_noop_version_semantics() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     patch_enrolled_settings(
         &f.db,
@@ -135,7 +117,7 @@ async fn valid_current_scope_preserves_atomic_nickname_and_noop_version_semantic
 #[tokio::test]
 async fn copy_checks_both_authorized_memberships_before_any_replacement() {
     for changed_guild in [10, 20] {
-        let f = Fixture::new();
+        let f = fixture();
         let source = f.scope(10).await;
         let destination = f.scope(20).await;
         patch_enrolled_settings(
@@ -179,7 +161,7 @@ async fn copy_checks_both_authorized_memberships_before_any_replacement() {
 
 #[tokio::test]
 async fn copying_into_global_still_checks_source_and_current_copy_succeeds() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     patch_enrolled_settings(
@@ -212,7 +194,7 @@ async fn copying_into_global_still_checks_source_and_current_copy_succeeds() {
 
 #[tokio::test]
 async fn modified_scope_identity_cannot_target_another_guild_or_global() {
-    let f = Fixture::new();
+    let f = fixture();
     let ConfigurationScope::Guild(enrollment) = f.scope(10).await else {
         panic!()
     };
@@ -245,7 +227,7 @@ async fn modified_scope_identity_cannot_target_another_guild_or_global() {
 
 #[tokio::test]
 async fn unavailable_membership_check_returns_a_safe_error_and_no_settings_change() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     f.db.with_conn(|conn| {
         conn.execute_batch_bounded(
@@ -279,7 +261,7 @@ fn edit_scope(request: &ConfigurationScope, global: bool) -> ConfigurationWriteS
 async fn stale_configuration_writes_preserve_rows_and_both_version_markers() {
     for global in [false, true] {
         for rejoin in [false, true] {
-            let f = Fixture::new();
+            let f = fixture();
             placed_before_erasure(&f.db, 10).await;
             let request = f.scope(10).await;
             let target = if global { 0 } else { 10 };
@@ -363,7 +345,7 @@ async fn stale_configuration_writes_preserve_rows_and_both_version_markers() {
 
 #[tokio::test]
 async fn current_configuration_edits_preserve_validation_noops_and_exact_badword_scope() {
-    let f = Fixture::new();
+    let f = fixture();
     let request = f.scope(10).await;
     let other = f.scope(20).await;
     let scope = edit_scope(&request, false);
@@ -430,7 +412,7 @@ async fn current_configuration_edits_preserve_validation_noops_and_exact_badword
 
 #[tokio::test]
 async fn write_scopes_reject_foreign_targets_and_guard_failures_roll_back() {
-    let f = Fixture::new();
+    let f = fixture();
     let request = f.scope(10).await;
     let other = f.scope(20).await;
     assert!(ConfigurationWriteScope::new(request.clone(), other).is_err());
@@ -452,7 +434,7 @@ async fn write_scopes_reject_foreign_targets_and_guard_failures_roll_back() {
 
 #[tokio::test]
 async fn queued_settings_request_rechecks_membership_after_waiting_for_writer_lock() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let lock = f.db.settings_write_lock.clone().lock_owned().await;
     let db = f.db.clone();
@@ -492,7 +474,7 @@ async fn queued_settings_request_rechecks_membership_after_waiting_for_writer_lo
 
 #[tokio::test]
 async fn invalid_copy_replacement_rolls_back_settings_nickname_and_versions() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     patch_enrolled_settings(
@@ -546,7 +528,7 @@ async fn invalid_copy_replacement_rolls_back_settings_nickname_and_versions() {
 
 #[tokio::test]
 async fn configuration_copy_cannot_write_a_fenced_destination() {
-    let f = Fixture::new();
+    let f = fixture();
     let source = f.scope(10).await;
     let destination = f.scope(20).await;
     upsert_template(&f.db, 10, "notice", "source")
@@ -593,7 +575,7 @@ async fn configuration_copy_cannot_write_a_fenced_destination() {
 
 #[tokio::test]
 async fn known_bad_images_are_durable_scoped_validated_and_noop_safe() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let other = f.scope(20).await;
     let write = ConfigurationWriteScope::new(scope.clone(), scope.clone()).unwrap();
@@ -716,7 +698,7 @@ async fn known_bad_images_are_durable_scoped_validated_and_noop_safe() {
 
 #[tokio::test]
 async fn known_bad_image_admission_bounds_and_version_failure_are_atomic() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = ConfigurationWriteScope::new(scope.clone(), scope).unwrap();
     let hash = "cd".repeat(32);
@@ -788,7 +770,7 @@ async fn known_bad_image_admission_bounds_and_version_failure_are_atomic() {
 
 #[tokio::test]
 async fn known_bad_image_remove_version_failure_rolls_back_and_retries() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = ConfigurationWriteScope::new(scope.clone(), scope).unwrap();
     let hash = "ab".repeat(32);
@@ -840,7 +822,7 @@ async fn known_bad_image_remove_version_failure_rolls_back_and_retries() {
 
 #[tokio::test]
 async fn known_bad_image_remove_cannot_write_a_fenced_guild() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = ConfigurationWriteScope::new(scope.clone(), scope).unwrap();
     let hash = "ab".repeat(32);
@@ -891,7 +873,7 @@ async fn known_bad_image_remove_cannot_write_a_fenced_guild() {
 
 #[tokio::test]
 async fn known_bad_image_add_and_remove_race_on_absent_hash_is_serializable() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = ConfigurationWriteScope::new(scope.clone(), scope).unwrap();
     let hash = "fe".repeat(32);
@@ -922,7 +904,7 @@ async fn known_bad_image_add_and_remove_race_on_absent_hash_is_serializable() {
 #[tokio::test]
 async fn atomic_global_rule_save_preserves_both_rows_on_fence_membership_or_commit_failure() {
     for failure in ["fence", "membership", "commit"] {
-        let f = Fixture::new();
+        let f = fixture();
         let request = f.scope(10).await;
         let original: RuleDef =
             serde_json::from_value(serde_json::json!({"name":"original", "description":""}))
@@ -997,7 +979,7 @@ async fn atomic_global_rule_save_preserves_both_rows_on_fence_membership_or_comm
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identical_command_saves_preserve_versions_across_concurrency_and_restart() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = edit_scope(&scope, false);
     let mut command = sample_plan_command();
@@ -1040,7 +1022,7 @@ async fn identical_command_saves_preserve_versions_across_concurrency_and_restar
 
 #[tokio::test]
 async fn builtin_writers_share_canonical_identity_through_restore_and_reset() {
-    let f = Fixture::new();
+    let f = fixture();
     for enrolled in [false, true] {
         let guild = if enrolled { 20 } else { 10 };
         let scope = f.scope(guild).await;
@@ -1152,7 +1134,7 @@ async fn builtin_writers_share_canonical_identity_through_restore_and_reset() {
 
 #[tokio::test]
 async fn builtin_writers_refuse_overrides_the_bot_cannot_run() {
-    let f = Fixture::new();
+    let f = fixture();
     for enrolled in [false, true] {
         let guild = if enrolled { 20 } else { 10 };
         let scope = f.scope(guild).await;
@@ -1227,7 +1209,7 @@ async fn builtin_writers_refuse_overrides_the_bot_cannot_run() {
 
 #[tokio::test]
 async fn badword_setup_batches_are_atomic_deduplicated_and_revisioned() {
-    let f = Fixture::new();
+    let f = fixture();
     let request = f.scope(10).await;
     let scope = edit_scope(&request, false);
     let before = get_primary_versions(&f.db).await.unwrap();
@@ -1277,7 +1259,7 @@ async fn badword_setup_batches_are_atomic_deduplicated_and_revisioned() {
 
 #[tokio::test]
 async fn known_spam_storage_validates_inherits_and_fences_membership() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     let write = edit_scope(&scope, false);
     let before = get_config_version(&f.db).await.unwrap();
@@ -1397,7 +1379,7 @@ async fn known_spam_storage_validates_inherits_and_fences_membership() {
 
 #[tokio::test]
 async fn known_spam_storage_list_capacity_is_atomic() {
-    let f = Fixture::new();
+    let f = fixture();
     let scope = f.scope(10).await;
     f.db.with_conn(|conn| {
         conn.execute_bounded("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<1024) INSERT INTO known_spam(guild_id,kind,value,match_key) SELECT 10,'sample','sample '||x,'sample'||x FROM n", (), 16 * 1024 * 1024)?;
@@ -1422,7 +1404,7 @@ async fn known_spam_storage_list_capacity_is_atomic() {
 
 #[tokio::test]
 async fn known_spam_departure_erasure_keeps_globals_and_invalidates_configuration() {
-    let f = Fixture::new();
+    let f = fixture();
     // A placed guild is erased by the deferred lifecycle path, not inline at retirement.
     placed_before_erasure(&f.db, 10).await;
     let scope = f.scope(10).await;

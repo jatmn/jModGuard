@@ -1199,8 +1199,7 @@ fn try_backed_statement_result(request: &Json, state: &mut HranaState) -> libsql
 
 #[tokio::test(flavor = "multi_thread")]
 async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
-    let path = super::tmp_db_path("remote_custom_copy");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_custom_copy");
     let source = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
     let destination =
         ConfigurationScope::Guild(enroll_guild(&local, 20, 100).await.unwrap().unwrap());
@@ -1283,8 +1282,7 @@ async fn full_custom_rule_copy_uses_one_hrana_insert_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn maximal_badword_batch_commits_within_remote_transaction_lifetime() {
-    let path = super::tmp_db_path("remote_badword_batch");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_badword_batch");
     let request = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
     let scope = ConfigurationWriteScope::new(request.clone(), request).unwrap();
     let words = (0..32).map(|n| format!("word{n}")).collect::<Vec<_>>();
@@ -1351,8 +1349,7 @@ async fn maximal_badword_batch_commits_within_remote_transaction_lifetime() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bot_config_proof_miss_keeps_the_full_snapshot_request_budget() {
-    let path = super::tmp_db_path("remote_bot_config_proof");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_bot_config_proof");
     add_badword(&local, 10, "original", None).await.unwrap();
     let (fixture, remote) = HranaFixture::modeled_latency_database(
         &path,
@@ -1421,8 +1418,7 @@ async fn advised_bot_action_claim_request_budget() {
         ("stale hint", true, false, 4),
         ("valid hint", true, true, 22),
     ] {
-        let path = super::tmp_db_path("remote_action_claim");
-        let local = Db::open(&path, 2).unwrap();
+        let (path, local) = super::open_tmp_db("remote_action_claim");
         let now = 100;
         let action = if due {
             enroll_guild(&local, 10, 1).await.unwrap();
@@ -1496,8 +1492,7 @@ async fn advised_bot_action_claim_request_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advised_bot_action_claim_revalidates_after_busy_promotion() {
     for more_work in [false, true] {
-        let path = super::tmp_db_path("remote_action_claim_busy");
-        let local = Db::open(&path, 2).unwrap();
+        let (path, local) = super::open_tmp_db("remote_action_claim_busy");
         let now = 100;
         enroll_guild(&local, 10, 1).await.unwrap();
         let first = enqueue_test_action(&local, now - 1, 20).await;
@@ -1927,8 +1922,7 @@ async fn advised_claim_expiry_before_busy_fallback_leaves_primary_pool_available
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_profile_reads_both_admin_grants_in_one_snapshot() {
-    let path = super::tmp_db_path("remote_dashboard_profile");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_dashboard_profile");
     enroll_guild(&local, 10, 1).await.unwrap();
     grant_server_admin(&local, 42).await.unwrap();
     system_admins::grant_system_admin(&local, 42).await.unwrap();
@@ -1956,8 +1950,7 @@ async fn dashboard_profile_reads_both_admin_grants_in_one_snapshot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_advised_due_check_leaves_time_to_prepare_the_claim() {
-    let path = super::tmp_db_path("remote_slow_action_due");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_slow_action_due");
     enroll_guild(&local, 10, 1).await.unwrap();
     let action = enqueue_test_action(&local, 100, 20).await;
     let (fixture, _) = HranaFixture::modeled_latency_database(
@@ -2003,8 +1996,7 @@ async fn remote_capture_rejects_deadline_from_different_database() {
     let fixture = HranaFixture::start().await;
     let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
     let other_remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
-    let local_path = super::tmp_db_path("remote_capture_foreign_deadline");
-    let local = Db::open(&local_path, 2).unwrap();
+    let (local_path, local) = super::open_tmp_db("remote_capture_foreign_deadline");
 
     for foreign_deadline in [
         local.capture_write_deadline(),
@@ -2031,8 +2023,7 @@ async fn remote_capture_rejects_deadline_from_different_database() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_promotes_after_the_read_deadline_within_the_write_budget() {
-    let path = super::tmp_db_path("remote_capture_promotion");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_capture_promotion");
     let (fixture, _) = HranaFixture::sqlite_backed_database(&path).await;
     let remote = fixture.db_with_operation_timeout(Duration::from_secs(5));
     let clock = install_clock(&remote);
@@ -2103,8 +2094,7 @@ async fn expired_capture_cannot_prepare_growth_or_reclaim_receipts() {
 }
 
 async fn advised_claim_after_due_read(promotion_time: Duration, succeeds: bool) {
-    let path = super::tmp_db_path("remote_action_claim_promotion_deadline");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_action_claim_promotion_deadline");
     enroll_guild(&local, 10, 1).await.unwrap();
     let action = enqueue_test_action(&local, 100, 20).await;
     let (fixture, _) = HranaFixture::modeled_latency_database(
@@ -2305,8 +2295,7 @@ async fn remote_commit_timeout_does_not_roll_back_the_closed_stream() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_commit_error_is_reconciled_against_durable_rows() {
-    let path = super::tmp_db_path("remote_commit_receipt");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_commit_receipt");
     let request = ConfigurationScope::Guild(enroll_guild(&local, 10, 100).await.unwrap().unwrap());
     let scope = ConfigurationWriteScope::new(request.clone(), request).unwrap();
     let fixture = HranaFixture::start().await;
@@ -2417,8 +2406,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
         }
     }
 
-    let path = super::tmp_db_path("primary_outage");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("primary_outage");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(AtomicBool::new(false));
     let now = crate::control::now_ms();
@@ -2549,8 +2537,7 @@ async fn primary_stall_defers_pooled_reads_and_recovers_while_lease_retries() {
 
 #[tokio::test(start_paused = true)]
 async fn version_poll_confirms_primary_health_after_ambiguous_read_failure() {
-    let path = super::tmp_db_path("remote_version_routes");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_version_routes");
     let expected = get_primary_versions(&local).await.unwrap();
     let fixture = HranaFixture::start().await;
     let runtime = DbRuntime::new().unwrap();
@@ -2672,8 +2659,7 @@ async fn observe_versions(fixture: &HranaFixture, db: &Db) -> Vec<(VersionState,
 
 #[tokio::test(flavor = "multi_thread")]
 async fn version_observation_reads_counters_and_revisions_in_one_statement() {
-    let path = super::tmp_db_path("remote_version_statement");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_version_statement");
     let raw = libsql::Builder::new_local(&path)
         .build()
         .await
@@ -2790,8 +2776,7 @@ async fn observe_guild_stats(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn guild_stats_read_all_counts_in_one_statement() {
-    let path = super::tmp_db_path("remote_guild_stats");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("remote_guild_stats");
     let mut scopes = Vec::new();
     for guild in [10, 20, 30] {
         scopes.push(enroll_guild(&local, guild, 100).await.unwrap().unwrap());
@@ -3211,8 +3196,7 @@ async fn startup_connection_close_lets_the_next_writer_take_the_lock() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_survives_provider_bulk_writer() {
-    let path = super::tmp_db_path("lease_provider_contention");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_provider_contention");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial = 1_000_000;
@@ -3323,8 +3307,7 @@ async fn lease_renewal_survives_provider_bulk_writer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_bypasses_exhausted_core_pool() {
-    let path = super::tmp_db_path("lease_pool_exhaustion");
-    let db = Db::open(&path, 2).unwrap();
+    let (path, db) = super::open_tmp_db("lease_pool_exhaustion");
     let clock = install_lease_clock(&db);
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3384,8 +3367,7 @@ async fn lease_renewal_bypasses_exhausted_core_pool() {
 // through the public owner with real SQLite, also behind the libSQL HTTP client.
 async fn lease_claim_admission_cases(use_remote: bool, pause_growth: bool) {
     for takeover in [false, true] {
-        let path = super::tmp_db_path("lease_claim_admission");
-        let local = Db::open(&path, 2).unwrap();
+        let (path, local) = super::open_tmp_db("lease_claim_admission");
         let fixture = if use_remote {
             let fixture = HranaFixture::start().await;
             let runtime = DbRuntime::new().unwrap();
@@ -3609,8 +3591,7 @@ async fn remote_lease_claims_obey_receipt_capacity_admission() {
 // Exercise the public renewal owner through both libSQL backends. The remote
 // variant uses the real HTTP client with the existing SQLite-backed Hrana fixture.
 async fn lease_extend_only_cases(use_remote: bool) {
-    let path = super::tmp_db_path("lease_extend_only");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_extend_only");
     let fixture = if use_remote {
         let fixture = HranaFixture::start().await;
         let runtime = DbRuntime::new().unwrap();
@@ -3840,8 +3821,7 @@ async fn lease_extend_only_remote() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_cas_fences_owner_expiry_restore_and_shutdown() {
-    let path = super::tmp_db_path("lease_cas_fences");
-    let db = Db::open(&path, 2).unwrap();
+    let (path, db) = super::open_tmp_db("lease_cas_fences");
     let clock = install_lease_clock(&db);
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let foreign = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -3925,8 +3905,7 @@ async fn lease_cas_fences_owner_expiry_restore_and_shutdown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn launcher_cas_recovers_missing_row_then_resumes_cas() {
-    let path = super::tmp_db_path("launcher_cas_missing");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("launcher_cas_missing");
     let fixture = HranaFixture::start().await;
     let runtime = DbRuntime::new().unwrap();
     let backing = runtime
@@ -3983,8 +3962,7 @@ async fn launcher_cas_recovers_missing_row_then_resumes_cas() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn launcher_cas_preserves_existing_fence_semantics() {
-    let path = super::tmp_db_path("launcher_cas");
-    let db = Db::open(&path, 2).unwrap();
+    let (path, db) = super::open_tmp_db("launcher_cas");
     let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let foreign = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let control = UpdateControl::from_application(&db);
@@ -4063,8 +4041,7 @@ async fn launcher_cas_preserves_existing_fence_semantics() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
-    let path = super::tmp_db_path("lease_cas_stream");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_cas_stream");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
     assert!(
@@ -4139,8 +4116,7 @@ async fn failed_lease_cas_discards_and_recreates_the_dedicated_stream() {
 // Scale 1:1: TTL 20s, margin 5s, first renewal at 5s leaves 10s.
 // Keeping actual 3s/4.8s delays ensures the old *real* 2s cap is what fails.
 async fn lease_window_provider_case(writer_wait: bool) {
-    let path = super::tmp_db_path("lease_window_provider");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_window_provider");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial = crate::control::now_ms() - 5_000;
@@ -4252,8 +4228,7 @@ async fn lease_window_four_point_eight_second_writer_extends_authority() {
 async fn assert_stalled_snapshot_releases_lease(
     read: impl FnOnce(&mut Connection, &ProviderModel) -> Result<()> + Send + 'static,
 ) {
-    let path = super::tmp_db_path("lease_stalled_snapshot");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_stalled_snapshot");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(AtomicBool::new(false));
     let initial = 1_000_000;
@@ -4639,8 +4614,7 @@ async fn remote_constructor_isolates_the_lease_runtime() {
         );
     }
 
-    let path = super::tmp_db_path("lease_runtime_local");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_runtime_local");
     {
         let lease_runtime = local.lease_runtime.as_ref().expect("local lease runtime");
         let lease = local.lease_connection.lock();
@@ -4709,8 +4683,7 @@ async fn remote_read_only_open_builds_no_lease_runtime_or_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn launcher_window_three_second_response_renews() {
     // Scale 1:1; a 3s response must fit the unchanged 20s fence TTL.
-    let path = super::tmp_db_path("launcher_window_provider");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("launcher_window_provider");
     let fixture = HranaFixture::start().await;
     let runtime = DbRuntime::new().unwrap();
     let backing = runtime
@@ -4779,8 +4752,7 @@ async fn lease_window_expired_never_sends_cas() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
-    let path = super::tmp_db_path("lease_applied_at_deadline");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_applied_at_deadline");
     let owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let initial = 1_000_000;
     let refuse = Arc::new(AtomicBool::new(false));
@@ -4822,8 +4794,7 @@ async fn lease_renewal_applied_at_the_deadline_reports_late_completion() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_window_fast_connection_reset_recovers_before_deadline() {
-    let path = super::tmp_db_path("lease_reset_provider");
-    let local = Db::open(&path, 2).unwrap();
+    let (path, local) = super::open_tmp_db("lease_reset_provider");
     let instance = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
     assert!(

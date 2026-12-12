@@ -5,8 +5,7 @@ async fn cleanup_dispatch_requires_every_row_and_an_active_unfenced_enrollment()
     use super::guild_stores::{StoreId, StorePolicy, register_store};
     use std::future::Future as _;
 
-    let tmp = tmp_db_path("cleanup_dispatch");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("cleanup_dispatch");
     let enrollment = enroll_guild(&db, 8, 100).await.unwrap().unwrap();
     let outcomes = save_cleanup_deletes(
         &db,
@@ -119,8 +118,7 @@ async fn cleanup_dispatch_requires_every_row_and_an_active_unfenced_enrollment()
 
 #[tokio::test]
 async fn unenrolled_cleanup_journal_cannot_dispatch_under_a_new_enrollment() {
-    let tmp = tmp_db_path("unenrolled_cleanup_journal");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("unenrolled_cleanup_journal");
     let record = CleanupDeleteRecord {
         batch: "cleanup".into(),
         guild_id: 8,
@@ -176,8 +174,7 @@ async fn unenrolled_cleanup_journal_cannot_dispatch_under_a_new_enrollment() {
 
 #[test]
 fn remote_pool_admission_has_a_deadline() {
-    let tmp = tmp_db_path("pool_admission_timeout");
-    let mut db = Db::open(&tmp, 2).unwrap();
+    let (tmp, mut db) = open_tmp_db("pool_admission_timeout");
     db.permit_timeout = Some(Duration::from_millis(50));
 
     tokio_test_block_on(async {
@@ -209,17 +206,11 @@ fn api_remote_deadline_stays_inside_the_browser_abort() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_write_fails_fast_while_the_bot_holds_the_write_lock() {
-    let tmp = tmp_db_path("api_write_yields");
-    let bot = Db::open(&tmp, 2).unwrap();
+    let (tmp, bot) = open_tmp_db("api_write_yields");
     let api = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
         default_prefix: GuildSettings::default().prefix,
         retention_days: GuildSettings::default().retention_days,
+        ..db_options(&tmp, false)
     })
     .unwrap();
     let (locked, ready) = tokio::sync::oneshot::channel();
@@ -265,8 +256,7 @@ async fn api_write_fails_fast_while_the_bot_holds_the_write_lock() {
 
 #[test]
 fn restore_fence_blocks_primary_writes() {
-    let tmp = tmp_db_path("restore_fence");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("restore_fence");
     tokio_test_block_on(async {
         db.with_conn(|c| {
             c.execute_bounded(
@@ -309,8 +299,7 @@ fn restore_fence_blocks_primary_writes() {
 
 #[test]
 fn timed_out_connection_is_discarded_before_pool_reuse() {
-    let tmp = tmp_db_path("discard_timed_out_connection");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("discard_timed_out_connection");
 
     let error = tokio_test_block_on(db.with_conn(|_| {
         Err::<(), _>(database_operation_timed_out(
@@ -336,8 +325,7 @@ fn timed_out_connection_is_discarded_before_pool_reuse() {
 
 #[test]
 fn failed_remote_operation_discards_connection_before_reuse() {
-    let tmp = tmp_db_path("discard_failed_remote_connection");
-    let mut db = Db::open(&tmp, 2).unwrap();
+    let (tmp, mut db) = open_tmp_db("discard_failed_remote_connection");
     Arc::get_mut(&mut db.connections).unwrap().remote = true;
 
     let error = tokio_test_block_on(
@@ -356,8 +344,7 @@ fn failed_remote_operation_discards_connection_before_reuse() {
 
 #[test]
 fn cancelled_caller_does_not_release_blocking_task_permit() {
-    let tmp = tmp_db_path("cancelled_permit");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("cancelled_permit");
 
     tokio_test_block_on(async {
         let worker_db = db.clone();
@@ -407,8 +394,7 @@ fn cancelled_caller_does_not_release_blocking_task_permit() {
 
 #[test]
 fn seeds_globals_in_memory() {
-    let tmp = tmp_db_path("seeds_globals");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("seeds_globals");
     let parts = db
         .with_conn_sync(|conn| {
             // directly inspect rows
@@ -459,8 +445,7 @@ fn config_parts_loads_every_section() {
     // Regression: load_config_parts must succeed for a real guild and
     // return rules, commands, templates AND log channels (these tables
     // use non-`data` value columns).
-    let tmp = tmp_db_path("config_parts_every_section");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("config_parts_every_section");
     let guild = 271083998816632834i64;
     let parts = tokio_test_block_on(crate::db::load_config_parts(&db, guild));
     let parts = parts.unwrap();
@@ -532,10 +517,51 @@ fn tmp_db_path(label: &str) -> PathBuf {
     ))
 }
 
+fn open_tmp_db(label: &str) -> (PathBuf, Db) {
+    let path = tmp_db_path(label);
+    let db = Db::open(&path, 2).unwrap();
+    (path, db)
+}
+
+fn db_options(path: &Path, migrate: bool) -> DbOpenOptions {
+    DbOpenOptions {
+        read_only: false,
+        path: path.to_owned(),
+        url: String::new(),
+        token: String::new(),
+        pool_size: 2,
+        migrate,
+        default_prefix: "!".into(),
+        retention_days: 7,
+    }
+}
+
 fn cleanup_db(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
+struct DbFixture {
+    db: Db,
+    path: PathBuf,
+}
+
+impl DbFixture {
+    fn new(label: &str) -> Self {
+        let (path, db) = open_tmp_db(label);
+        Self { db, path }
+    }
+
+    async fn scope(&self, guild: i64) -> ConfigurationScope {
+        ConfigurationScope::Guild(enroll_guild(&self.db, guild, 100).await.unwrap().unwrap())
+    }
+}
+
+impl Drop for DbFixture {
+    fn drop(&mut self) {
+        cleanup_db(&self.path);
+    }
 }
 
 // Only copy after closing all source connections. Include any retained WAL
@@ -576,8 +602,7 @@ impl Drop for MigratedTemplate {
 
 #[test]
 fn config_version_bumps_on_settings_write() {
-    let tmp = tmp_db_path("cfgver");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("cfgver");
     let v0 = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
     assert!(v0 > 0, "initial seed publishes its config version");
     tokio_test_block_on(crate::db::upsert_settings(
@@ -590,14 +615,8 @@ fn config_version_bumps_on_settings_write() {
     assert_eq!(v1, v0 + 1);
     // A remote database must never be opened without credentials.
     let err = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
         url: "libsql://example.invalid".into(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
+        ..db_options(&tmp, true)
     })
     .map(|_| ())
     .expect_err("remote URL without a token should fail");
@@ -606,14 +625,8 @@ fn config_version_bumps_on_settings_write() {
         "unexpected: {err:#}"
     );
     let err = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
         token: "configured-token".into(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
+        ..db_options(&tmp, true)
     })
     .map(|_| ())
     .expect_err("remote token without a URL should fail instead of opening local SQLite");
@@ -628,18 +641,9 @@ fn config_version_bumps_on_settings_write() {
 fn api_open_refuses_unmigrated_db() {
     let tmp = tmp_db_path("unmigrated");
     Connection::open(&tmp).unwrap();
-    let err = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .map(|_| ())
-    .expect_err("unmigrated open should fail");
+    let err = Db::open_with(db_options(&tmp, false))
+        .map(|_| ())
+        .expect_err("unmigrated open should fail");
     let msg = err.to_string();
     assert!(msg.contains("schema is behind"), "unexpected error: {msg}");
     assert!(
@@ -653,16 +657,7 @@ fn api_open_refuses_unmigrated_db() {
 fn api_open_retries_until_bot_migrates() {
     let tmp = tmp_db_path("api_retry_migrate");
     Connection::open(&tmp).unwrap();
-    let api_opts = DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    };
+    let api_opts = db_options(&tmp, false);
     let bot_opts = DbOpenOptions {
         read_only: false,
         migrate: true,
@@ -700,16 +695,7 @@ fn api_waits_for_completed_bot_bootstrap() {
     migrate_conn(&mut conn).unwrap();
     write_terminal_defaults_meta(&conn, &GuildSettings::default()).unwrap();
 
-    let api_opts = DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    };
+    let api_opts = db_options(&tmp, false);
     let err = Db::open_with(api_opts.clone())
         .map(|_| ())
         .expect_err("API must not open before default rows are seeded");
@@ -731,8 +717,7 @@ fn api_waits_for_completed_bot_bootstrap() {
 
 #[test]
 fn api_open_retries_while_bot_holds_sqlite_lock() {
-    let tmp = tmp_db_path("api_retry_locked");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("api_retry_locked");
     drop(db);
 
     // A rollback-journal writer lets the API read bootstrap state but blocks
@@ -743,20 +728,8 @@ fn api_open_retries_while_bot_holds_sqlite_lock() {
     let probe = Arc::new(StartupProbe::default());
     let _guard = enter_startup_probe(Some(probe.clone()));
     tokio_test_block_on(async {
-        let open = Db::open_with_until_ready(
-            DbOpenOptions {
-                read_only: false,
-                path: tmp.clone(),
-                url: String::new(),
-                token: String::new(),
-                pool_size: 2,
-                migrate: false,
-                default_prefix: "!".into(),
-                retention_days: 7,
-            },
-            10,
-            Duration::from_millis(25),
-        );
+        let open =
+            Db::open_with_until_ready(db_options(&tmp, false), 10, Duration::from_millis(25));
         tokio::pin!(open);
         // A second open worker proves the first attempt actually saw the lock.
         tokio::select! {
@@ -784,16 +757,7 @@ fn api_open_until_ready_times_out_without_bot() {
     let tmp = tmp_db_path("api_retry_timeout");
     Connection::open(&tmp).unwrap();
     let err = tokio_test_block_on(Db::open_with_until_ready(
-        DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: false,
-            default_prefix: "!".into(),
-            retention_days: 7,
-        },
+        db_options(&tmp, false),
         2,
         std::time::Duration::from_millis(1),
     ))
@@ -829,16 +793,7 @@ fn migrate_open_until_ready_timeout_is_not_an_api_wait() {
     });
     locked_rx.recv().unwrap();
     let err = tokio_test_block_on(Db::open_with_until_ready(
-        DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: true,
-            default_prefix: "!".into(),
-            retention_days: 7,
-        },
+        db_options(&tmp, true),
         2,
         std::time::Duration::from_millis(1),
     ))
@@ -866,14 +821,9 @@ fn migrate_open_until_ready_timeout_is_not_an_api_wait() {
 #[test]
 fn remote_startup_budget_is_wall_clock_and_backs_off() {
     let remote = startup_open_retry(&DbOpenOptions {
-        read_only: false,
-        path: tmp_db_path("remote_budget_unused"),
         url: "libsql://database.example".into(),
         token: "token".into(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
+        ..db_options(&tmp_db_path("remote_budget_unused"), true)
     });
     // Several multi-minute attempts must fit. The old budget was 180*2s.
     assert!(remote.budget >= Duration::from_secs(150) * 4);
@@ -890,23 +840,13 @@ fn remote_startup_budget_is_wall_clock_and_backs_off() {
         startup_backoff(16, remote.initial_backoff, remote.max_backoff),
         remote.max_backoff
     );
-    let local = startup_open_retry(&DbOpenOptions {
-        read_only: false,
-        path: tmp_db_path("local_budget_unused"),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    });
+    let local = startup_open_retry(&db_options(&tmp_db_path("local_budget_unused"), true));
     assert_eq!(local.budget, Duration::from_secs(30));
 }
 
 #[test]
 fn seeded_database_skips_another_globals_write() {
-    let tmp = tmp_db_path("seed_already_satisfied");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("seed_already_satisfied");
     let version = tokio_test_block_on(get_config_version(&db)).unwrap();
     let slash = tokio_test_block_on(get_slash_registry_version(&db)).unwrap();
     drop(db);
@@ -930,8 +870,7 @@ fn seeded_database_skips_another_globals_write() {
 
 #[test]
 fn legacy_kick_ban_usage_upgraded_when_seed_already_satisfied() {
-    let tmp = tmp_db_path("kick_ban_usage_satisfied_seed");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("kick_ban_usage_satisfied_seed");
     let shipped = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "kick")
@@ -970,8 +909,7 @@ fn legacy_kick_ban_usage_upgraded_when_seed_already_satisfied() {
 
 #[test]
 fn missing_shipped_global_is_restored_when_a_custom_row_keeps_the_count() {
-    let tmp = tmp_db_path("seed_missing_key_hidden_by_custom");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("seed_missing_key_hidden_by_custom");
     let marker = r#"{"name":"stats","response":"operator-owned"}"#.to_string();
     let owned = marker.clone();
     tokio_test_block_on(db.with_conn(move |conn| {
@@ -1035,8 +973,7 @@ fn missing_shipped_global_is_restored_when_a_custom_row_keeps_the_count() {
 
 #[test]
 fn extra_custom_global_row_still_counts_as_seeded() {
-    let tmp = tmp_db_path("seed_extra_custom_row");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("seed_extra_custom_row");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
             "INSERT INTO rules (guild_id, rule_id, data) VALUES (0, 'operator-extra', '{}')",
@@ -1209,17 +1146,7 @@ fn migrate_open_fences_only_when_bootstrap_is_incomplete() {
     );
     drop(empty);
 
-    let bot = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .expect("bot migrate-open");
+    let bot = Db::open_with(db_options(&tmp, true)).expect("bot migrate-open");
     bot.with_conn_sync(|conn| {
         assert!(
             migrate_open_fence(conn)? == ApiBootstrapFence::PreserveReady,
@@ -1229,17 +1156,8 @@ fn migrate_open_fences_only_when_bootstrap_is_incomplete() {
     })
     .unwrap();
 
-    Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .expect("API must open while the bot reconnects a ready database");
+    Db::open_with(db_options(&tmp, false))
+        .expect("API must open while the bot reconnects a ready database");
 
     bot.with_conn_sync(|conn| {
         clear_bootstrap_complete(conn)?;
@@ -1250,26 +1168,16 @@ fn migrate_open_fences_only_when_bootstrap_is_incomplete() {
         Ok(())
     })
     .unwrap();
-    let err = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .map(|_| ())
-    .expect_err("API must wait while bootstrap is incomplete");
+    let err = Db::open_with(db_options(&tmp, false))
+        .map(|_| ())
+        .expect_err("API must wait while bootstrap is incomplete");
     assert!(crate::db::is_schema_not_ready(&err), "unexpected: {err:#}");
     cleanup_db(&tmp);
 }
 
 #[test]
 fn delete_badword_rejects_other_guild_idor() {
-    let tmp = tmp_db_path("badword_idor");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("badword_idor");
     let id_a = tokio_test_block_on(crate::db::add_badword(&db, 11, "spam", None)).unwrap();
     let id_b = tokio_test_block_on(crate::db::add_badword(&db, 22, "scam", None)).unwrap();
     let err = tokio_test_block_on(crate::db::delete_badword(&db, id_a, 22))
@@ -1296,8 +1204,7 @@ fn delete_badword_rejects_other_guild_idor() {
 
 #[test]
 fn add_badword_rejects_pathological_pattern() {
-    let tmp = tmp_db_path("badword_patho");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("badword_patho");
     let err = tokio_test_block_on(crate::db::add_badword(&db, 11, r"\w{100000}", None))
         .expect_err("pathological pattern must be rejected at persist");
     assert!(
@@ -1313,8 +1220,7 @@ fn add_badword_rejects_pathological_pattern() {
 
 #[test]
 fn copy_guild_config_skips_invalid_badwords() {
-    let tmp = tmp_db_path("copy_badword");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_badword");
     tokio_test_block_on(crate::db::add_badword(&db, 11, "scam", None)).unwrap();
     // Legacy row inserted past the gate (raw SQL) — copy must not propagate it.
     tokio_test_block_on(db.with_conn(|conn| {
@@ -1350,8 +1256,7 @@ fn copy_guild_config_skips_invalid_badwords() {
 fn copy_badwords_refuses_all_invalid_and_preserves_destination() {
     // Root-cause regression: DELETE-then-filter wiped dest when source had
     // only unenforceable patterns.
-    let tmp = tmp_db_path("copy_wipe");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_wipe");
     tokio_test_block_on(crate::db::add_badword(&db, 22, "keep-me", None)).unwrap();
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
@@ -1390,8 +1295,7 @@ fn copy_badwords_refuses_all_invalid_and_preserves_destination() {
 #[test]
 fn copy_badwords_empty_source_clears_destination() {
     // Intentional empty replace — source has zero rows, dest should clear.
-    let tmp = tmp_db_path("copy_empty");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_empty");
     tokio_test_block_on(crate::db::add_badword(&db, 22, "old", None)).unwrap();
     let result = tokio_test_block_on(crate::db::copy_guild_config(
         &db,
@@ -1410,8 +1314,7 @@ fn copy_badwords_empty_source_clears_destination() {
 #[test]
 fn copy_all_rolls_back_when_badwords_refuse() {
     // Atomic transaction: refused badwords must not leave partial section writes.
-    let tmp = tmp_db_path("copy_atomic");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_atomic");
     let settings = GuildSettings {
         prefix: "!src".into(),
         ..Default::default()
@@ -1449,8 +1352,7 @@ fn copy_all_rolls_back_when_badwords_refuse() {
 
 #[test]
 fn guild_stats_are_scoped_not_global() {
-    let tmp = tmp_db_path("guild_stats");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_stats");
     let g1 = 111i64;
     let g2 = 222i64;
     tokio_test_block_on(crate::db::add_warn(&db, g1, 1, 9, "spam")).unwrap();
@@ -1480,8 +1382,7 @@ fn guild_stats_are_scoped_not_global() {
 
 #[test]
 fn moderation_stats_exclude_routine_and_unclassified_history() {
-    let tmp = tmp_db_path("moderation_stats_history");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("moderation_stats_history");
     let baseline = tokio_test_block_on(get_config_version(&db)).unwrap();
     let routine = [
         ("system", serde_json::json!({})),
@@ -1564,28 +1465,8 @@ fn moderation_stats_exclude_routine_and_unclassified_history() {
 fn dual_process_local_share_config_version() {
     // Bot migrates; API opens migrate=false; writer bump visible to both.
     let tmp = tmp_db_path("dual");
-    let bot = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
-    let api = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
+    let bot = Db::open_with(db_options(&tmp, true)).unwrap();
+    let api = Db::open_with(db_options(&tmp, false)).unwrap();
     let baseline = tokio_test_block_on(crate::db::get_config_version(&bot)).unwrap();
     tokio_test_block_on(crate::db::upsert_settings(
         &api,
@@ -1607,16 +1488,7 @@ fn dual_process_local_share_config_version() {
 #[test]
 fn completed_core_opens_for_inspection_and_reclaim_above_scaled_growth_stop() {
     let path = tmp_db_path("pressure_reconnect");
-    let bot_options = DbOpenOptions {
-        read_only: false,
-        path: path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    };
+    let bot_options = db_options(&path, true);
     let initialized = Db::open_with(bot_options.clone()).unwrap();
     initialized.with_conn_sync(|conn| {
         conn.execute_rows(
@@ -1676,16 +1548,7 @@ fn completed_core_opens_for_inspection_and_reclaim_above_scaled_growth_stop() {
 #[test]
 fn known_bad_image_removal_uses_reclaim_above_scaled_growth_stop() {
     let path = tmp_db_path("known_bad_pressure");
-    let bot_options = DbOpenOptions {
-        read_only: false,
-        path: path.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    };
+    let bot_options = db_options(&path, true);
     let initialized = Db::open_with(bot_options.clone()).unwrap();
     let hash = "ab".repeat(32);
     let other_hash = "cd".repeat(32);
@@ -1806,8 +1669,7 @@ fn known_bad_image_removal_uses_reclaim_above_scaled_growth_stop() {
 
 #[test]
 fn config_parts_loads_effective_rules() {
-    let tmp = tmp_db_path("config_parts_effective_rules");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("config_parts_effective_rules");
     db.with_conn_sync(|_| Ok(())).unwrap();
     // rule id keys must exist and match RULE_IDS
     let ids: Vec<String> = db
@@ -1835,8 +1697,7 @@ fn config_parts_loads_effective_rules() {
 
 #[test]
 fn copying_a_configured_onboarding_trap_requires_a_destination_role() {
-    let tmp = tmp_db_path("copy_onboarding_trap");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_onboarding_trap");
     let id = crate::onboarding_trap::RULE_ID;
     tokio_test_block_on(async {
         let mut rule = get_rule(&db, 0, id).await.unwrap().unwrap();
@@ -1862,8 +1723,7 @@ fn copying_a_configured_onboarding_trap_requires_a_destination_role() {
 
 #[test]
 fn slash_registry_version_bumps_only_on_command_writes() {
-    let tmp = tmp_db_path("slashver");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("slashver");
     let s0 = tokio_test_block_on(crate::db::get_slash_registry_version(&db)).unwrap();
     assert!(
         s0 > 0,
@@ -1928,8 +1788,7 @@ fn event_row_snowflakes_serialize_as_strings() {
 
 #[test]
 fn insert_event_query_events_roundtrips_data_snowflakes_as_strings() {
-    let tmp = tmp_db_path("event_data_sf");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("event_data_sf");
     let safe = (1i64 << 53) - 1;
     for (index, id) in [1, safe - 1, safe, safe + 1, safe + 2, i64::MAX]
         .into_iter()
@@ -1971,8 +1830,7 @@ fn insert_event_query_events_roundtrips_data_snowflakes_as_strings() {
 
 #[test]
 fn query_events_heals_legacy_numeric_data_blobs() {
-    let tmp = tmp_db_path("event_legacy");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("event_legacy");
     let snow = 9007199254740993i64;
     // Simulate a pre-fix row that stored snowflakes as JSON numbers.
     tokio_test_block_on(db.with_conn(move |conn| {
@@ -1994,8 +1852,7 @@ fn query_events_heals_legacy_numeric_data_blobs() {
 
 #[test]
 fn guild_without_settings_row_inherits_global() {
-    let tmp = tmp_db_path("settings_inherit");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("settings_inherit");
     let guild = 4242i64;
     // No guild_settings row — global prefix must apply.
     tokio_test_block_on(crate::db::patch_settings(
@@ -2018,8 +1875,7 @@ fn guild_without_settings_row_inherits_global() {
 
 #[test]
 fn patch_settings_only_overrides_changed_fields() {
-    let tmp = tmp_db_path("settings_patch");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("settings_patch");
     let guild = 77i64;
     tokio_test_block_on(crate::db::patch_settings(
         &db,
@@ -2069,8 +1925,7 @@ fn patch_settings_only_overrides_changed_fields() {
 
 #[test]
 fn patch_settings_null_clears_field_override() {
-    let tmp = tmp_db_path("settings_clear_field");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("settings_clear_field");
     let guild = 88i64;
     tokio_test_block_on(crate::db::patch_settings(
         &db,
@@ -2281,14 +2136,8 @@ fn heal_normalizes_global_and_clears_corrupt_rows() {
 fn seed_globals_writes_parent_relative_partial_override() {
     let tmp = tmp_db_path("settings_seed_partial");
     let db = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
         default_prefix: "?".into(),
-        retention_days: 7,
+        ..db_options(&tmp, true)
     })
     .unwrap();
     // Seed writes config-vs-hardcoded diffs, then heal normalizes the global
@@ -2321,8 +2170,7 @@ fn seed_globals_writes_parent_relative_partial_override() {
 
 #[test]
 fn copy_refuses_all_invalid_badwords_before_writes() {
-    let tmp = tmp_db_path("preflight_badwords");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("preflight_badwords");
     // Legacy row past the add gate — same shape that refuses a live copy.
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
@@ -2346,8 +2194,7 @@ fn copy_refuses_all_invalid_badwords_before_writes() {
 
 #[test]
 fn patch_settings_strips_legacy_materialized_fields() {
-    let tmp = tmp_db_path("settings_patch_legacy");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("settings_patch_legacy");
     tokio_test_block_on(crate::db::patch_settings(
         &db,
         GLOBAL_SCOPE,
@@ -2390,8 +2237,7 @@ fn patch_settings_strips_legacy_materialized_fields() {
 
 #[test]
 fn copy_settings_copies_override_not_defaults() {
-    let tmp = tmp_db_path("copy_settings_inherit");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_settings_inherit");
     tokio_test_block_on(crate::db::patch_settings(
         &db,
         GLOBAL_SCOPE,
@@ -2529,8 +2375,7 @@ fn sample_plan_command() -> CommandDef {
 
 #[test]
 fn copy_sections_remove_destination_only_overrides() {
-    let tmp = tmp_db_path("copy_sections_replace");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_sections_replace");
 
     // The source inherits every section from global defaults, while the
     // destination has local rows. A copy must clear those rows rather than
@@ -2578,8 +2423,7 @@ fn copy_sections_remove_destination_only_overrides() {
 
 #[test]
 fn global_settings_never_persist_a_guild_nickname() {
-    let tmp = tmp_db_path("global_settings_no_nickname");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("global_settings_no_nickname");
 
     // The shared write path enforces the invariant even when a caller does
     // not go through the Web API.
@@ -2623,8 +2467,7 @@ fn global_settings_never_persist_a_guild_nickname() {
 
 #[test]
 fn activity_events_accept_member_rejoin_in_core_log_channels() {
-    let tmp = tmp_db_path("member_rejoin_log_channel");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("member_rejoin_log_channel");
     tokio_test_block_on(crate::db::upsert_log_channel(
         &db,
         11,
@@ -2641,8 +2484,7 @@ fn activity_events_accept_member_rejoin_in_core_log_channels() {
 
 #[test]
 fn copy_logchannels_skips_cross_guild() {
-    let tmp = tmp_db_path("copy_logchannels_skip");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_logchannels_skip");
     tokio_test_block_on(crate::db::upsert_log_channel(&db, 11, "member_join", 12345)).unwrap();
     let err = tokio_test_block_on(crate::db::copy_guild_config(
         &db,
@@ -2689,8 +2531,7 @@ fn copy_logchannels_skips_cross_guild() {
 
 #[test]
 fn log_channels_require_positive_snowflakes() {
-    let tmp = tmp_db_path("positive_log_channel");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("positive_log_channel");
     let err =
         tokio_test_block_on(crate::db::upsert_log_channel(&db, 11, "member_join", -1)).unwrap_err();
     assert!(err.to_string().contains("positive Discord snowflake"));
@@ -2718,17 +2559,7 @@ fn api_open_leaves_healing_to_bot_authority() {
         .unwrap();
     }
 
-    let db = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
+    let db = Db::open_with(db_options(&tmp, false)).unwrap();
     let raw: String = db
         .with_conn_sync(|conn| {
             conn.query_row(
@@ -2746,8 +2577,7 @@ fn api_open_leaves_healing_to_bot_authority() {
 fn patch_settings_pins_hardcoded_defaults_when_global_differs() {
     // Root cause lock: write-path must NOT clear ensure_guild-shaped values.
     // Intentional "match hardcoded defaults while global differs" must pin.
-    let tmp = tmp_db_path("patch_pin_defaults");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("patch_pin_defaults");
     tokio_test_block_on(crate::db::patch_settings(
         &db,
         GLOBAL_SCOPE,
@@ -2780,8 +2610,7 @@ fn patch_settings_pins_hardcoded_defaults_when_global_differs() {
 
 #[test]
 fn patch_settings_trims_prefix_whitespace() {
-    let tmp = tmp_db_path("patch_prefix_trim");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("patch_prefix_trim");
     let effective = tokio_test_block_on(crate::db::patch_settings(
         &db,
         7,
@@ -2816,14 +2645,9 @@ fn terminal_defaults_come_from_durable_meta_not_process_config() {
     // Bot migrate-open writes meta terminal defaults from its config.
     {
         let db = Db::open_with(DbOpenOptions {
-            read_only: false,
-            path: tmp.clone(),
-            url: String::new(),
-            token: String::new(),
-            pool_size: 2,
-            migrate: true,
             default_prefix: "bot!".into(),
             retention_days: 21,
+            ..db_options(&tmp, true)
         })
         .unwrap();
         tokio_test_block_on(db.with_conn(|conn| {
@@ -2841,14 +2665,9 @@ fn terminal_defaults_come_from_durable_meta_not_process_config() {
     }
     // API opens with *different* process config — must still use bot's meta.
     let api = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
         default_prefix: "api!".into(),
         retention_days: 3,
+        ..db_options(&tmp, false)
     })
     .unwrap();
     assert_eq!(
@@ -2868,8 +2687,7 @@ fn terminal_defaults_come_from_durable_meta_not_process_config() {
 
 #[test]
 fn runtime_read_ignores_corrupt_settings_and_bot_heals_atomically() {
-    let tmp = tmp_db_path("runtime_corrupt_clear");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("runtime_corrupt_clear");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
             "INSERT INTO guild_settings (guild_id, settings) VALUES (44, ?1)",
@@ -2903,17 +2721,7 @@ fn runtime_read_ignores_corrupt_settings_and_bot_heals_atomically() {
     assert_eq!(raw, "{not-json");
     let v_before_heal = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
     drop(db);
-    let db2 = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
+    let db2 = Db::open_with(db_options(&tmp, true)).unwrap();
     let v_after_heal = tokio_test_block_on(crate::db::get_config_version(&db2)).unwrap();
     assert!(
         v_after_heal > v_before_heal,
@@ -2924,8 +2732,7 @@ fn runtime_read_ignores_corrupt_settings_and_bot_heals_atomically() {
 
 #[test]
 fn api_open_refuses_missing_terminal_defaults_meta() {
-    let tmp = tmp_db_path("api_no_terminal_meta");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("api_no_terminal_meta");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
             "DELETE FROM meta WHERE key = 'settings_terminal_defaults'",
@@ -2936,18 +2743,9 @@ fn api_open_refuses_missing_terminal_defaults_meta() {
     }))
     .unwrap();
     drop(db);
-    let err = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .map(|_| ())
-    .expect_err("API must refuse when terminal defaults meta is missing");
+    let err = Db::open_with(db_options(&tmp, false))
+        .map(|_| ())
+        .expect_err("API must refuse when terminal defaults meta is missing");
     assert!(
         err.to_string().contains("settings_terminal_defaults"),
         "unexpected: {err:#}"
@@ -2957,8 +2755,7 @@ fn api_open_refuses_missing_terminal_defaults_meta() {
 
 #[test]
 fn heal_skips_when_guild_settings_unchanged() {
-    let tmp = tmp_db_path("heal_checksum_skip");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("heal_checksum_skip");
     let v_after_first = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
     let checksum_after_first = db
         .with_conn_sync(|conn| {
@@ -2967,17 +2764,7 @@ fn heal_skips_when_guild_settings_unchanged() {
         })
         .unwrap();
     drop(db);
-    let db2 = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    })
-    .unwrap();
+    let db2 = Db::open_with(db_options(&tmp, false)).unwrap();
     let v_after_second = tokio_test_block_on(crate::db::get_config_version(&db2)).unwrap();
     assert_eq!(
         v_after_first, v_after_second,
@@ -3003,8 +2790,7 @@ fn heal_skips_when_guild_settings_unchanged() {
 
 #[test]
 fn delete_noop_does_not_bump_config_or_slash_versions() {
-    let tmp = tmp_db_path("delete_noop");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("delete_noop");
     let v0 = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
     let s0 = tokio_test_block_on(crate::db::get_slash_registry_version(&db)).unwrap();
     // Delete a command / rule that was never inserted.
@@ -3025,8 +2811,7 @@ fn delete_noop_does_not_bump_config_or_slash_versions() {
 
 #[test]
 fn seeded_commands_publish_a_primary_registry_version() {
-    let tmp = tmp_db_path("seed_registry_version");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("seed_registry_version");
     let versions = get_primary_versions_sync(&db).unwrap();
     assert!(
         versions.config > 0,
@@ -3041,8 +2826,7 @@ fn seeded_commands_publish_a_primary_registry_version() {
 
 #[test]
 fn voice_command_loads_from_binary_overlay_without_global_row() {
-    let tmp = tmp_db_path("voice_binary_overlay");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("voice_binary_overlay");
     let global_voice: i64 = tokio_test_block_on(db.with_conn(|conn| {
         conn.query_row(
             "SELECT COUNT(*) FROM commands WHERE guild_id = 0 AND name = 'voice'",
@@ -3066,8 +2850,7 @@ fn voice_command_loads_from_binary_overlay_without_global_row() {
 
 #[test]
 fn voice_command_persists_only_as_a_guild_override() {
-    let tmp = tmp_db_path("voice_persist_rejected");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("voice_persist_rejected");
     let voice = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "voice")
@@ -3133,8 +2916,7 @@ fn voice_command_persists_only_as_a_guild_override() {
 
 #[test]
 fn voice_dashboard_disable_save_cannot_persist_voice_behavior() {
-    let tmp = tmp_db_path("voice_enrolled_persist_rejected");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("voice_enrolled_persist_rejected");
     let mut voice = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "voice")
@@ -3175,8 +2957,7 @@ fn voice_dashboard_disable_save_cannot_persist_voice_behavior() {
 
 #[test]
 fn voice_command_alias_cannot_replace_builtin_via_dashboard_writer() {
-    let tmp = tmp_db_path("voice_alias_hijack_dashboard");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("voice_alias_hijack_dashboard");
     let hijack = CommandDef {
         name: "customvc".into(),
         aliases: vec!["voice".into(), "VOICE".into()],
@@ -3210,8 +2991,7 @@ fn voice_command_alias_cannot_replace_builtin_via_dashboard_writer() {
 
 #[tokio::test]
 async fn voice_command_cannot_be_replaced_via_api_control_dispatch() {
-    let tmp = tmp_db_path("voice_api_control_block");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("voice_api_control_block");
     let wire = ConfigurationScope::Global.to_wire();
     let mut voice = crate::defaults::default_commands()
         .into_iter()
@@ -3294,8 +3074,7 @@ fn custom_command_hijack(
 
 #[test]
 fn builtin_command_cannot_be_replaced_via_db_writer() {
-    let tmp = tmp_db_path("builtin_db_writer_block");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_db_writer_block");
     let kick_steal = custom_command_hijack("kick", vec![], crate::types::Behavior::Help);
     let error = tokio_test_block_on(upsert_command(&db, 0, "mykick", &kick_steal))
         .expect_err("db writer must reject built-in name hijack");
@@ -3367,8 +3146,7 @@ fn builtin_command_cannot_be_replaced_via_db_writer() {
 
 #[test]
 fn builtin_command_cannot_be_replaced_via_dashboard_writer() {
-    let tmp = tmp_db_path("builtin_dashboard_block");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_dashboard_block");
     let scope =
         ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
             .unwrap();
@@ -3430,8 +3208,7 @@ fn builtin_command_cannot_be_replaced_via_dashboard_writer() {
 
 #[tokio::test]
 async fn builtin_command_cannot_be_replaced_via_api_control_dispatch() {
-    let tmp = tmp_db_path("builtin_api_control_block");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_api_control_block");
     let wire = ConfigurationScope::Global.to_wire();
     let hijack = custom_command_hijack("stats", vec![], crate::types::Behavior::Help);
     let op = ControlOp::UpsertCommand {
@@ -3490,8 +3267,7 @@ async fn builtin_command_cannot_be_replaced_via_api_control_dispatch() {
 
 #[test]
 fn builtin_command_guild_override_applies_on_load() {
-    let tmp = tmp_db_path("builtin_guild_override_ignored");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_guild_override_ignored");
     let mut override_row = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "ban")
@@ -3510,8 +3286,7 @@ fn builtin_command_guild_override_applies_on_load() {
 
 #[test]
 fn builtin_voice_guild_override_keeps_its_behavior_on_load() {
-    let tmp = tmp_db_path("builtin_voice_guild_override_ignored");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_voice_guild_override_ignored");
     let shipped_voice = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "voice")
@@ -3544,8 +3319,7 @@ fn builtin_voice_guild_override_keeps_its_behavior_on_load() {
 
 #[test]
 fn builtin_access_overrides_only_narrow_on_load_and_slash_registry() {
-    let tmp = tmp_db_path("builtin_access_controls");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_access_controls");
     let shipped_ban = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "ban")
@@ -3617,8 +3391,7 @@ fn builtin_access_overrides_only_narrow_on_load_and_slash_registry() {
 
 #[test]
 fn copying_commands_keeps_builtin_overrides_per_server() {
-    let tmp = tmp_db_path("copy_builtin_overrides");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_builtin_overrides");
     let mut ban = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "ban")
@@ -3678,8 +3451,7 @@ fn copying_commands_keeps_builtin_overrides_per_server() {
 
 #[test]
 fn copying_commands_preserves_existing_legacy_stats_and_never_copies_them() {
-    let tmp = tmp_db_path("copy_legacy_stats");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("copy_legacy_stats");
     for (guild_id, name) in [(10, "source-report"), (11, "keep-report")] {
         let mut command = crate::defaults::custom_command_fixture(name);
         command.behavior = crate::types::Behavior::Stats;
@@ -3710,8 +3482,7 @@ fn copying_commands_preserves_existing_legacy_stats_and_never_copies_them() {
 
 #[test]
 fn unflagged_guild_builtin_rows_are_ignored_and_writers_flag_overrides() {
-    let tmp = tmp_db_path("builtin_unflagged_rows");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_unflagged_rows");
     let shipped = crate::defaults::default_commands()
         .into_iter()
         .find(|cmd| cmd.name == "kick")
@@ -3765,8 +3536,7 @@ fn unflagged_guild_builtin_rows_are_ignored_and_writers_flag_overrides() {
 
 #[test]
 fn nickname_outbox_generation_cannot_ack_a_newer_write() {
-    let tmp = tmp_db_path("nickname_outbox_generation");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("nickname_outbox_generation");
     tokio_test_block_on(enroll_guild(&db, 42, 100)).unwrap();
     tokio_test_block_on(patch_settings(
         &db,
@@ -3803,8 +3573,7 @@ fn nickname_outbox_generation_cannot_ack_a_newer_write() {
 
 #[test]
 fn nickname_reconcile_exists_before_settings_commit() {
-    let tmp = tmp_db_path("nickname_outbox_precommit");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("nickname_outbox_precommit");
     tokio_test_block_on(enroll_guild(&db, 43, 100)).unwrap();
     tokio_test_block_on(request_nickname_reconcile(&db, 43)).unwrap();
     assert_eq!(
@@ -3863,8 +3632,7 @@ fn nickname_outbox_migration_does_not_adopt_unbound_guild_nicknames() {
 
 #[test]
 fn nickname_reconcile_persists_retry_terminal_and_dormant_lifecycle() {
-    let tmp = tmp_db_path("nickname_outbox_lifecycle");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("nickname_outbox_lifecycle");
     tokio_test_block_on(enroll_guild(&db, 44, 100)).unwrap();
     tokio_test_block_on(request_nickname_reconcile(&db, 44)).unwrap();
     let mut job = tokio_test_block_on(pending_nickname_reconciles(&db, 100, 25))
@@ -4011,8 +3779,7 @@ fn nickname_reconcile_persists_retry_terminal_and_dormant_lifecycle() {
 
 #[test]
 fn bot_bootstrap_upgrades_only_unchanged_legacy_setname_seed() {
-    let tmp = tmp_db_path("legacy_setname_seed");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("legacy_setname_seed");
     let mut legacy = tokio_test_block_on(get_command_row(&db, GLOBAL_SCOPE, "setname"))
         .unwrap()
         .unwrap();
@@ -4041,8 +3808,7 @@ fn bot_bootstrap_upgrades_only_unchanged_legacy_setname_seed() {
 
 #[test]
 fn nickname_validation_rejects_permanent_discord_failures_before_enqueue() {
-    let tmp = tmp_db_path("nickname_validation");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("nickname_validation");
     assert!(
         tokio_test_block_on(patch_settings(
             &db,
@@ -4089,14 +3855,8 @@ fn badword_view_stringifies_guild_snowflake() {
 fn bot_terminal_defaults_update_visible_without_api_restart() {
     let tmp = tmp_db_path("terminal_defaults_live");
     let db = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
         default_prefix: "a!".into(),
-        retention_days: 7,
+        ..db_options(&tmp, true)
     })
     .unwrap();
     tokio_test_block_on(db.with_conn(|conn| {
@@ -4109,14 +3869,9 @@ fn bot_terminal_defaults_update_visible_without_api_restart() {
     }))
     .unwrap();
     let api = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: false,
         default_prefix: "wrong".into(),
         retention_days: 99,
+        ..db_options(&tmp, false)
     })
     .unwrap();
     assert_eq!(
@@ -4128,14 +3883,8 @@ fn bot_terminal_defaults_update_visible_without_api_restart() {
     drop(db);
     // Bot migrate-open rewrites terminal defaults; keep handle only for side effect.
     let _bot = Db::open_with(DbOpenOptions {
-        read_only: false,
-        path: tmp.clone(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate: true,
         default_prefix: "b!".into(),
-        retention_days: 7,
+        ..db_options(&tmp, true)
     })
     .unwrap();
     // API process still open — must see bot's new meta without restart.
@@ -4150,8 +3899,7 @@ fn bot_terminal_defaults_update_visible_without_api_restart() {
 
 #[test]
 fn patch_settings_rejects_empty_prefix() {
-    let tmp = tmp_db_path("empty_prefix");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("empty_prefix");
     let err = tokio_test_block_on(crate::db::patch_settings(
         &db,
         GLOBAL_SCOPE,
@@ -4169,8 +3917,7 @@ fn patch_settings_rejects_empty_prefix() {
 
 #[test]
 fn patch_settings_noop_does_not_bump_config_version() {
-    let tmp = tmp_db_path("patch_noop");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("patch_noop");
     let v0 = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
     tokio_test_block_on(crate::db::patch_settings(&db, 1, None, None, None)).unwrap();
     let v1 = tokio_test_block_on(crate::db::get_config_version(&db)).unwrap();
@@ -4203,8 +3950,7 @@ mod guild_stores;
 
 #[test]
 fn image_test_rule_writes_reject_punishment_before_changing_configuration() {
-    let path = tmp_db_path("image_test_rule_validation");
-    let db = Db::open(&path, 2).unwrap();
+    let (path, db) = open_tmp_db("image_test_rule_validation");
     tokio_test_block_on(async {
         let mut rule = crate::defaults::default_rules().remove(1);
         let before = get_primary_versions(&db).await.unwrap();
@@ -4335,8 +4081,7 @@ fn compact_duration_command_defaults_remain_legacy_renderable() {
 
 #[test]
 fn readable_defaults_upgrade_preserves_customizations_and_runs_once() {
-    let tmp = tmp_db_path("readable_defaults");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("readable_defaults");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded("DELETE FROM meta WHERE key = 'readable_log_defaults_v1'", (), 64 * 1024 * 1024)?;
         for (event, old) in crate::defaults::legacy_log_templates() {
@@ -4426,8 +4171,7 @@ fn readable_defaults_upgrade_preserves_customizations_and_runs_once() {
 
 #[test]
 fn attachment_delete_template_upgrade_preserves_customizations() {
-    let tmp = tmp_db_path("attachment_delete_template");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("attachment_delete_template");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded("DELETE FROM meta WHERE key = 'attachment_delete_template_v1'", (), 64 * 1024 * 1024)?;
         conn.execute_bounded(
@@ -4465,8 +4209,7 @@ fn attachment_delete_template_upgrade_preserves_customizations() {
 
 #[test]
 fn stats_default_upgrade_reaches_saved_guilds_after_presentation_marker() {
-    let tmp = tmp_db_path("stats_guild_defaults");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("stats_guild_defaults");
     tokio_test_block_on(db.with_conn(|conn| {
         let marker: String = conn.query_row(
             "SELECT value FROM meta WHERE key='readable_log_defaults_v1'",
@@ -4548,8 +4291,7 @@ fn stats_default_upgrade_reaches_saved_guilds_after_presentation_marker() {
 
 #[test]
 fn readable_stats_upgrade_does_not_claim_an_existing_status_alias() {
-    let tmp = tmp_db_path("readable_status_collision");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("readable_status_collision");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
             "DELETE FROM meta WHERE key = 'readable_log_defaults_v1'",
@@ -4640,8 +4382,7 @@ pub(super) fn assert_index_plan(
 
 #[test]
 fn expired_ban_selection_puts_listed_guilds_last_in_list_order() {
-    let tmp = tmp_db_path("expiry_last_guilds");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("expiry_last_guilds");
     tokio_test_block_on(async {
         let mut bans = Vec::new();
         for (guild, expires_at) in [(10, 100), (11, 101), (12, 102)] {
@@ -4830,8 +4571,7 @@ fn ban_expiry_survives_restart_and_preserves_untimed_bans() {
 
 #[test]
 fn builtin_form_params_validate_through_rule_saves() {
-    let tmp = tmp_db_path("builtin_form_params");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("builtin_form_params");
     tokio_test_block_on(async {
         let scope =
             ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
@@ -4916,8 +4656,7 @@ fn builtin_form_params_validate_through_rule_saves() {
 
 #[test]
 fn velocity_default_rows_start_in_dry_run_once_after_upgrade() {
-    let tmp = tmp_db_path("velocity_dry_run_upgrade");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("velocity_dry_run_upgrade");
     // A new install keeps the live shipped default.
     let fresh = tokio_test_block_on(get_rule(&db, 0, "velocity"))
         .unwrap()
@@ -5033,8 +4772,7 @@ fn clear_velocity_upgrade_marker(db: &Db) {
 
 #[test]
 fn velocity_upgrade_covers_an_inherited_default_without_a_global_row() {
-    let tmp = tmp_db_path("velocity_upgrade_no_global_row");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("velocity_upgrade_no_global_row");
     clear_velocity_upgrade_marker(&db);
     // A rules copy into global scope can leave no stored global velocity row;
     // servers then inherit the shipped default.
@@ -5078,8 +4816,7 @@ fn global_copy_after_the_upgrade_keeps_velocity_in_dry_run() {
             .unwrap()
     };
     // A new install never upgraded, so a missing global row stays live.
-    let tmp = tmp_db_path("velocity_copy_fresh");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("velocity_copy_fresh");
     tokio_test_block_on(crate::db::copy_guild_config(
         &db,
         10,
@@ -5091,8 +4828,7 @@ fn global_copy_after_the_upgrade_keeps_velocity_in_dry_run() {
     drop(db);
     cleanup_db(&tmp);
 
-    let tmp = tmp_db_path("velocity_copy_upgraded");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("velocity_copy_upgraded");
     clear_velocity_upgrade_marker(&db);
     drop(db);
     let db = Db::open(&tmp, 2).unwrap();
@@ -5147,8 +4883,7 @@ fn global_copy_after_the_upgrade_keeps_velocity_in_dry_run() {
 #[test]
 fn velocity_upgrade_leaves_a_fenced_guild_unchanged() {
     use crate::db::guild_stores::{StoreId, StorePolicy, register_store};
-    let tmp = tmp_db_path("velocity_upgrade_fenced_guild");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("velocity_upgrade_fenced_guild");
     clear_velocity_upgrade_marker(&db);
     let shipped = tokio_test_block_on(get_rule(&db, 0, "velocity"))
         .unwrap()
@@ -5206,8 +4941,7 @@ fn velocity_upgrade_leaves_a_fenced_guild_unchanged() {
 #[test]
 fn invite_description_upgrade_is_exact_and_once() {
     use crate::defaults::OLD_INVITE_DESCRIPTION as OLD;
-    let tmp = tmp_db_path("invite_description_upgrade");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("invite_description_upgrade");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded(
             "DELETE FROM meta WHERE key = 'invite_description_v1'",
@@ -5328,8 +5062,7 @@ async fn old_writer_rule(db: &Db, guild: i64, id: &str, json: serde_json::Value)
 #[test]
 fn invite_description_reapplies_after_old_writer_and_marker() {
     use crate::defaults::{INVITE_DESCRIPTION as CURRENT, OLD_INVITE_DESCRIPTION as OLD};
-    let tmp = tmp_db_path("invite_reapply");
-    let mut db = Db::open(&tmp, 2).unwrap();
+    let (tmp, mut db) = open_tmp_db("invite_reapply");
     for round in 0..2 {
         let mut expected = Vec::new();
         tokio_test_block_on(async {
@@ -5403,8 +5136,7 @@ fn invite_description_reapplies_after_old_writer_and_marker() {
 #[test]
 fn invite_description_old_writer_reads_are_marker_gated_without_restart() {
     use crate::defaults::{INVITE_DESCRIPTION as CURRENT, OLD_INVITE_DESCRIPTION as OLD};
-    let tmp = tmp_db_path("invite_old_writer_reads");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("invite_old_writer_reads");
     tokio_test_block_on(async {
         let scope = ConfigurationScope::Guild(enroll_guild(&db, 123, 100).await.unwrap().unwrap());
         let base = get_rule(&db, 0, "invite").await.unwrap().unwrap();
@@ -5545,8 +5277,7 @@ async fn save_rule_fixture(db: &Db, mode: &str, id: &str, rule: &RuleDef) -> Res
 #[test]
 fn legacy_velocity_limit_survives_saves_that_keep_it() {
     for mode in INVITE_SAVE_MODES {
-        let tmp = tmp_db_path("legacy_velocity_limit");
-        let db = Db::open(&tmp, 2).unwrap();
+        let (tmp, db) = open_tmp_db("legacy_velocity_limit");
         tokio_test_block_on(async {
             enroll_guild(&db, 123, 100).await.unwrap().unwrap();
             let mut legacy = get_rule(&db, 0, "velocity").await.unwrap().unwrap();
@@ -5585,8 +5316,7 @@ fn legacy_velocity_limit_survives_saves_that_keep_it() {
 
 #[test]
 fn a_browser_rounded_legacy_velocity_limit_keeps_the_stored_value() {
-    let tmp = tmp_db_path("legacy_velocity_rounded");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("legacy_velocity_rounded");
     tokio_test_block_on(async {
         let scope =
             ConfigurationWriteScope::new(ConfigurationScope::Global, ConfigurationScope::Global)
@@ -5652,8 +5382,7 @@ fn a_browser_rounded_legacy_velocity_limit_keeps_the_stored_value() {
 
 #[test]
 fn saving_a_server_velocity_rule_as_global_keeps_its_legacy_limit() {
-    let tmp = tmp_db_path("legacy_velocity_promote");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("legacy_velocity_promote");
     tokio_test_block_on(async {
         enroll_guild(&db, 123, 100).await.unwrap().unwrap();
         let mut rule = get_rule(&db, 0, "velocity").await.unwrap().unwrap();
@@ -5707,8 +5436,7 @@ fn saving_a_server_velocity_rule_as_global_keeps_its_legacy_limit() {
 
 #[test]
 fn everything_copy_keeps_a_legacy_velocity_limit() {
-    let tmp = tmp_db_path("legacy_velocity_copy");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("legacy_velocity_copy");
     tokio_test_block_on(async {
         let mut legacy = get_rule(&db, 0, "velocity").await.unwrap().unwrap();
         legacy.enabled = false;
@@ -5749,8 +5477,7 @@ const INVITE_SAVE_MODES: [&str; 6] = [
 fn invite_description_stale_save_survives_upgrade_and_reopen() {
     use crate::defaults::OLD_INVITE_DESCRIPTION as OLD;
     for mode in INVITE_SAVE_MODES {
-        let tmp = tmp_db_path("invite_stale_save");
-        let db = Db::open(&tmp, 2).unwrap();
+        let (tmp, db) = open_tmp_db("invite_stale_save");
         tokio_test_block_on(async {
             enroll_guild(&db, 123, 100).await.unwrap().unwrap();
             db.with_conn(|conn| {
@@ -5837,8 +5564,7 @@ fn invite_description_stale_save_survives_upgrade_and_reopen() {
 fn invite_description_stale_save_retains_post_upgrade_custom_guidance() {
     use crate::defaults::OLD_INVITE_DESCRIPTION;
     for mode in INVITE_SAVE_MODES {
-        let tmp = tmp_db_path("invite_stale_custom");
-        let db = Db::open(&tmp, 2).unwrap();
+        let (tmp, db) = open_tmp_db("invite_stale_custom");
         tokio_test_block_on(async {
             enroll_guild(&db, 123, 100).await.unwrap().unwrap();
             let mut old = get_rule(&db, 0, "invite").await.unwrap().unwrap();
@@ -5895,8 +5621,7 @@ fn invite_description_stale_save_retains_post_upgrade_custom_guidance() {
 #[test]
 fn invite_description_save_preserves_custom_and_current_on_fresh_install() {
     for mode in INVITE_SAVE_MODES {
-        let tmp = tmp_db_path("invite_description_save_edges");
-        let db = Db::open(&tmp, 2).unwrap();
+        let (tmp, db) = open_tmp_db("invite_description_save_edges");
         tokio_test_block_on(async {
             enroll_guild(&db, 123, 100).await.unwrap().unwrap();
             let mut rule = get_rule(&db, 0, "invite").await.unwrap().unwrap();
@@ -5933,8 +5658,7 @@ fn invite_description_save_preserves_custom_and_current_on_fresh_install() {
 #[test]
 fn invite_description_save_guard_is_exact_and_checks_stored_text_without_marker() {
     use crate::defaults::{INVITE_DESCRIPTION, OLD_INVITE_DESCRIPTION};
-    let tmp = tmp_db_path("invite_description_guard");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("invite_description_guard");
     tokio_test_block_on(async {
         let mut rule = get_rule(&db, 0, "invite").await.unwrap().unwrap();
         db.with_conn(|conn| {
@@ -6029,8 +5753,7 @@ fn invite_description_first_override_inherits_global_on_stale_save() {
                 (Some("Global guidance"), None, OLD, 0, "Global guidance"),
                 (None, None, OLD, 0, CURRENT),
             ] {
-                let tmp = tmp_db_path("invite_first_override_save");
-                let db = Db::open(&tmp, 2).unwrap();
+                let (tmp, db) = open_tmp_db("invite_first_override_save");
                 let guild =
                     ConfigurationScope::Guild(enroll_guild(&db, 123, 100).await.unwrap().unwrap());
                 let mut rule = get_rule(&db, 0, "invite").await.unwrap().unwrap();
@@ -6144,8 +5867,7 @@ fn invite_description_first_override_copy_inherits_global_like_save() {
         });
     tokio_test_block_on(async {
         for (mode, global_description) in cases {
-            let tmp = tmp_db_path("invite_first_override_copy");
-            let db = Db::open(&tmp, 2).unwrap();
+            let (tmp, db) = open_tmp_db("invite_first_override_copy");
             let source =
                 ConfigurationScope::Guild(enroll_guild(&db, 10, 100).await.unwrap().unwrap());
             let destination =
@@ -6557,8 +6279,7 @@ async fn write_raw_rules(db: &Db, marker: bool, rows: Vec<(i64, &'static str, St
 fn invite_description_copy_rolls_back_after_destination_delete() {
     tokio_test_block_on(async {
         for mode in ["direct", "enrolled", "control"] {
-            let tmp = tmp_db_path("invite_copy_rollback");
-            let db = Db::open(&tmp, 2).unwrap();
+            let (tmp, db) = open_tmp_db("invite_copy_rollback");
             let source =
                 ConfigurationScope::Guild(enroll_guild(&db, 10, 100).await.unwrap().unwrap());
             let destination =
@@ -6665,8 +6386,7 @@ fn invite_description_copy_replaces_malformed_destination_row() {
                 // The guard cannot read a malformed target. With the marker it uses
                 // the shipped text; without it the gate stays off and OLD is copied.
                 for (marker, expected) in [(true, CURRENT), (false, OLD)] {
-                    let tmp = tmp_db_path("invite_copy_malformed");
-                    let db = Db::open(&tmp, 2).unwrap();
+                    let (tmp, db) = open_tmp_db("invite_copy_malformed");
                     let source = if src == 0 {
                         ConfigurationScope::Global
                     } else {
@@ -6731,8 +6451,7 @@ fn invite_description_copy_persists_after_reopen() {
         (true, None, CURRENT, CURRENT),
         (false, None, OLD, CURRENT),
     ] {
-        let tmp = tmp_db_path("invite_copy_reopen");
-        let db = Db::open(&tmp, 2).unwrap();
+        let (tmp, db) = open_tmp_db("invite_copy_reopen");
         let (destination, stale) = tokio_test_block_on(async {
             let source =
                 ConfigurationScope::Guild(enroll_guild(&db, 10, 100).await.unwrap().unwrap());
@@ -6793,8 +6512,7 @@ fn invite_description_copy_persists_after_reopen() {
 
 #[test]
 fn embed_defaults_upgrade_only_exact_untouched_rows_once() {
-    let tmp = tmp_db_path("embed_defaults");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("embed_defaults");
     tokio_test_block_on(db.with_conn(|conn| {
         conn.execute_bounded("DELETE FROM meta WHERE key='embed_log_defaults_v1'", (), 65_536)?;
         for (event, old) in crate::defaults::pre_embed_log_templates() {
@@ -6855,8 +6573,7 @@ fn embed_defaults_upgrade_only_exact_untouched_rows_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_join_info_facts_are_monotonic_and_never_touch_the_adder() {
-    let tmp = tmp_db_path("guild_join_info_upsert");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_join_info_upsert");
 
     enroll_guild(&db, 50, 1_000).await.unwrap();
     record_guild_join_info(&db, 50, "Alpha", Some("icon1"), Some(42), 5_000)
@@ -6899,8 +6616,7 @@ async fn guild_join_info_facts_are_monotonic_and_never_touch_the_adder() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_directory_orders_active_first_and_rejects_broken_facts() {
-    let tmp = tmp_db_path("guild_directory_order");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_directory_order");
 
     enroll_guild(&db, 51, 1_000).await.unwrap();
     retire_guild_enrollment(&db, 51, 1_000).await.unwrap();
@@ -6944,8 +6660,7 @@ async fn guild_directory_orders_active_first_and_rejects_broken_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_directory_limit_bounds_departed_history_never_active_servers() {
-    let tmp = tmp_db_path("guild_directory_limit");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_directory_limit");
 
     // Five active servers and four departed ones, more than the limit of 3.
     for guild in 80..85 {
@@ -6985,8 +6700,7 @@ async fn guild_directory_limit_bounds_departed_history_never_active_servers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_adder_belongs_to_one_membership_across_a_rejoin() {
-    let tmp = tmp_db_path("guild_adder_rejoin");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_adder_rejoin");
 
     enroll_guild(&db, 70, 1_000).await.unwrap();
     record_guild_join_info(&db, 70, "Rejoiner", None, Some(5), 2_000)
@@ -7058,8 +6772,7 @@ async fn guild_adder_belongs_to_one_membership_across_a_rejoin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_join_info_backfill_targets_only_unresolved_active_servers() {
-    let tmp = tmp_db_path("guild_join_info_backfill");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_join_info_backfill");
 
     // Resolved active server: never a candidate.
     enroll_guild(&db, 60, 1_000).await.unwrap();
@@ -7136,8 +6849,7 @@ async fn guild_join_info_backfill_targets_only_unresolved_active_servers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guild_join_info_backfill_pages_past_unresolved_servers() {
-    let tmp = tmp_db_path("guild_join_info_backfill_pages");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("guild_join_info_backfill_pages");
 
     for guild in 100..105 {
         enroll_guild(&db, guild, 1_000).await.unwrap();
@@ -7178,8 +6890,7 @@ async fn guild_join_info_backfill_pages_past_unresolved_servers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retire_guild_enrollment_invalidates_a_running_leave_like_any_other_work() {
-    let tmp = tmp_db_path("leave_action_retirement");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("leave_action_retirement");
     let limits = crate::bot_actions::Limits::default();
     let now = 1_700_000_000;
 
@@ -7249,8 +6960,7 @@ async fn retire_guild_enrollment_invalidates_a_running_leave_like_any_other_work
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_leave_is_cancelled_like_any_other_work_when_the_bot_is_removed() {
-    let tmp = tmp_db_path("pending_leave_retirement");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("pending_leave_retirement");
     let limits = crate::bot_actions::Limits::default();
     let now = 1_700_000_000;
 
@@ -7288,8 +6998,7 @@ async fn a_pending_leave_is_cancelled_like_any_other_work_when_the_bot_is_remove
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_newer_leave_supersedes_a_blocked_older_one_because_redeparture_is_idempotent() {
-    let tmp = tmp_db_path("leave_action_supersede");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("leave_action_supersede");
     let limits = crate::bot_actions::Limits::default();
     let now = 1_700_000_000;
 
@@ -7377,8 +7086,7 @@ async fn a_newer_leave_supersedes_a_blocked_older_one_because_redeparture_is_ide
 
 #[tokio::test]
 async fn access_marks_advance_one_epoch_per_batch() {
-    let tmp = tmp_db_path("access_marks");
-    let db = Db::open(&tmp, 2).unwrap();
+    let (tmp, db) = open_tmp_db("access_marks");
     assert_eq!(access_epoch(&db).await.unwrap(), 0);
     assert_eq!(access_mark(&db, 10, 42).await.unwrap(), 0);
 
