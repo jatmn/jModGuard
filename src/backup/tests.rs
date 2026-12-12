@@ -1420,6 +1420,77 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
     );
 }
 
+/// Conformance with tests/models/backup-restore-lifecycle.smt2 items 7 and 9:
+/// an archive taken under an older writer generation does not bring that
+/// generation back. The live `active_bot_generation` survives replay and the
+/// guild epoch is stamped with it.
+#[tokio::test]
+async fn restore_keeps_the_live_writer_generation_over_an_older_archive() {
+    let dir = TempFixtureDir::new("live-generation");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let refuse = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old_owner = "a".repeat(32);
+    assert!(
+        crate::db::claim_active_bot(&core, &old_owner, 1_900_000_000_000, refuse())
+            .await
+            .unwrap()
+    );
+    assert_eq!(core.leased_generation(), Some(1));
+    tenant.raise_held_writer_epoch().await.unwrap();
+    let archive = dir.join("older-generation.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+
+    // Both claims lie in the future, so each row is held when its epoch is
+    // raised. The old row expires long before the replacement claims.
+    let new_owner = "c".repeat(32);
+    assert!(
+        crate::db::claim_active_bot(&core, &new_owner, 2_000_000_000_000, refuse())
+            .await
+            .unwrap()
+    );
+    assert_eq!(core.leased_generation(), Some(2));
+    tenant.raise_held_writer_epoch().await.unwrap();
+
+    core.set_restore_fence(true).await.unwrap();
+    let pre = dir.join("pre-older-generation.jmgbak");
+    apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
+        .await
+        .unwrap();
+
+    let generation = core
+        .with_conn(|conn| {
+            let tx = conn.transaction_primary_snapshot()?;
+            let value: Option<String> = tx.query_row(
+                "SELECT value FROM meta WHERE key = 'active_bot_generation'",
+                (),
+                |row| Ok(row.get(0)?),
+            )?;
+            tx.finish_read()?;
+            Ok(value)
+        })
+        .await
+        .unwrap();
+    assert_eq!(generation.as_deref(), Some("2"));
+
+    let store_id = tenant.configured_stores()[0].id().clone();
+    let (store_raw, _) = tenant
+        .open_store_raw_for_backup(&store_id, true)
+        .await
+        .unwrap();
+    let conn = store_raw.connect().unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT generation FROM guild_writer_epoch WHERE singleton = 1",
+            (),
+        )
+        .await
+        .unwrap();
+    let epoch: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(epoch, 2);
+}
+
 #[tokio::test]
 async fn preview_refuses_mismatched_evidence_storage_identity() {
     let dir1 = TempFixtureDir::new("ev-id-src");

@@ -3,7 +3,7 @@
 # sat/unsat sequence; modifying, weakening, or dropping a proof fails CI unless
 # this manifest is intentionally updated alongside the model.
 tests/models/automod-evaluation.smt2	sat unsat sat unsat unsat unsat unsat
-tests/models/backup-restore-lifecycle.smt2	unsat sat unsat sat unsat unsat unsat sat
+tests/models/backup-restore-lifecycle.smt2	unsat sat unsat sat unsat unsat unsat sat sat
 tests/models/case-pagination.smt2	unsat unsat sat unsat unsat unsat
 tests/models/db-capacity-reservation.smt2	unsat sat unsat unsat unsat
 tests/models/db-remote-commit.smt2	unsat sat unsat unsat unsat unsat

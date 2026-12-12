@@ -136,31 +136,50 @@
 (check-sat)
 (pop)
 
-; Guild writer epoch across a restore. Replay skips archived
-; `guild_writer_epoch` rows (src/backup/sql.rs) and the core lease meta keys are
-; preserved, so the store is stamped with the live generation afterwards. A
-; guild commit needs epoch == the generation it captured at checkout. Work
-; from the live generation itself was drained before the fence went up
-; (bot pause + drain); this part covers writers from older generations.
+; Writer generation and guild epoch across a restore. Replay keeps the live
+; core meta rows `active_bot_generation`, `active_bot_lease` and
+; `restore_fence` (PRESERVED_CORE_META_KEYS in src/backup/sql.rs) and skips
+; archived `guild_writer_epoch` rows; afterwards the store is stamped with the
+; core's live generation. A guild commit needs epoch == the generation it
+; captured at checkout. The archive's values are unconstrained. Work from the
+; live generation itself was drained before the fence went up (bot pause +
+; drain); this part covers a writer from an older generation, g_old < g_live
+; (each fresh claim_active_bot writes the stored generation + 1).
 (declare-const g_live Int)
 (declare-const g_old Int)
-(declare-const g_archived Int)
-(assert (and (>= g_old 1) (> g_live g_old) (>= g_archived 0)))
+(declare-const archived_gen Int)
+(declare-const archived_epoch Int)
+(assert (and (>= g_old 1) (> g_live g_old)))
+(define-fun commit_ok ((epoch Int) (generation Int)) Bool (= epoch generation))
+; preserve_gen / skip_epoch are the two replay rules; the stamp writes the
+; generation the core holds after replay.
+(define-fun gen_after ((preserve_gen Bool)) Int
+  (ite preserve_gen g_live archived_gen))
+(define-fun epoch_after ((preserve_gen Bool) (skip_epoch Bool)) Int
+  (ite skip_epoch (gen_after preserve_gen) archived_epoch))
 
-; 7. After restore the epoch is the live generation, so an older-generation
-;    writer cannot commit (unsat).
+; 7. After restore an older-generation writer can neither commit nor match
+;    the lease CAS (unsat).
 (push)
-(define-fun epoch_after_restore () Int g_live)
-(assert (= epoch_after_restore g_old))
+(assert (or (commit_ok (epoch_after true true) g_old)
+            (= (gen_after true) g_old)))
 (check-sat)
 (pop)
 
 ; 8. Counterexample to replaying the archived epoch (sat): an archive taken
 ;    under the old generation rewinds the epoch and readmits that writer.
 (push)
-(define-fun epoch_if_replayed () Int g_archived)
-(assert (= g_archived g_old))
-(assert (= epoch_if_replayed g_old))
+(assert (commit_ok (epoch_after true false) g_old))
 (check-sat)
-(get-value (g_live g_old g_archived))
+(get-value (g_live g_old archived_epoch))
+(pop)
+
+; 9. Counterexample to replaying the archived generation (sat): the core goes
+;    back to the archive's generation, the stamp follows it, and the old
+;    writer's generation matches again.
+(push)
+(assert (commit_ok (epoch_after false true) g_old))
+(assert (= (gen_after false) g_old))
+(check-sat)
+(get-value (g_live g_old archived_gen))
 (pop)

@@ -506,6 +506,10 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
                     "src/backup/tests.rs",
                     "restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_generation",
                 ),
+                (
+                    "src/backup/tests.rs",
+                    "restore_keeps_the_live_writer_generation_over_an_older_archive",
+                ),
             ],
         ),
         (
