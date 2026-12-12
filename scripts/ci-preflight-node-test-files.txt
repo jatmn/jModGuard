@@ -1,6 +1,7 @@
 # Each path is a Node suite preflight must run through run_node_test (see docs/CI.md).
 # The preflight self-test compares this list to run_node_test call sites in ci-preflight.sh.
 scripts/check-test-flakes.test.mjs
+tools/agent-evals/run.test.mjs
 scripts/pullfrog-command-check.test.mjs
 tools/eslint/test-flake.test.js
 scripts/frontend-api-contract-test.mjs

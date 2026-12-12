@@ -16,7 +16,8 @@ make check-core       # jmodguard clippy + tests + doctests
 make check-bot        # jmodguard-bot clippy + tests + doctests
 make check-api        # webui build + clippy (both feature modes) + api tests
 make check-frontend   # ESLint + strict TypeScript check + frontend suites
-make check-contracts  # workflow, flakes, selector, facts, Z3 SMT models, shellcheck
+make check-contracts  # workflow, flakes, selector, facts, Z3 SMT models, shellcheck, evals
+make eval-agent       # deterministic offline governance evals and canary tests
 ```
 
 - `--only` runs only the named group without affected consumers or boundary checks; inspect full CI selection for paths with `bash scripts/select-checks.sh plan --files src/db.rs frontend/app.js`.

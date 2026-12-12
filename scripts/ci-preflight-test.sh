@@ -293,6 +293,8 @@ git -C "$frontend_root" -c user.name=Fixture -c user.email=fixture@example.inval
   commit --allow-empty -qm 'Fixture base'
 fixture_base="$(git -C "$frontend_root" rev-parse HEAD)"
 cp "$root/scripts/check-test-flakes.mjs" "$frontend_root/scripts/"
+mkdir -p "$frontend_root/tools/agent-evals"
+printf 'console.log("agent-evals: ok");\n' >"$frontend_root/tools/agent-evals/run.mjs"
 : >"$frontend_root/tools/test-flake-allowlist.tsv"
 for gate in select-checks-test.sh check-pinned-facts.sh check-smt-models.sh check-shellcheck.sh public-install-acceptance-test.sh dependabot-config-test.sh; do
   printf 'exit 0\n' >"$frontend_root/scripts/$gate"
@@ -377,7 +379,7 @@ sed -E '/^[[:blank:]]*run_node_test[[:blank:]]+scripts\/frontend-state-test\.mjs
   run_node_test "$CI_PREFLIGHT_TEST_SPACED_FILE" || exit $?
 ' "$root/scripts/ci-preflight.sh" >"$frontend_root/scripts/ci-preflight.sh"
 
-contract_test_files=(scripts/check-test-flakes.test.mjs scripts/pullfrog-command-check.test.mjs)
+contract_test_files=(scripts/check-test-flakes.test.mjs tools/agent-evals/run.test.mjs scripts/pullfrog-command-check.test.mjs)
 
 run_fixture_preflight() {
   local major="$1" label="$2"
