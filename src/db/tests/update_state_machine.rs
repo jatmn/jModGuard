@@ -109,6 +109,8 @@ struct Lease {
 struct World {
     db: Db,
     rng: StdRng,
+    /// Seed and step, for every assertion message.
+    context: String,
     now: i64,
     row: Row,
     lease: Lease,
@@ -148,7 +150,7 @@ impl World {
         if !failed {
             self.row.candidate = id_of(&candidate);
         }
-        assert_eq!(Row::of(&updated), self.row);
+        assert_eq!(Row::of(&updated), self.row, "{}", self.context);
     }
 
     async fn request(&mut self) {
@@ -156,7 +158,12 @@ impl World {
         let allowed = self.row.installable(id, self.now);
         let result =
             request_component_install(&self.db, COMPONENT, &release(id).digest, self.now).await;
-        assert_eq!(result.is_ok(), allowed, "request {id}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "{} request {id}: {result:?}",
+            self.context
+        );
         if allowed {
             self.row.desired = Some(id);
             self.row.state = "queued".into();
@@ -176,7 +183,12 @@ impl World {
             self.now,
         )
         .await;
-        assert_eq!(result.is_ok(), allowed, "activate {id}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "{} activate {id}: {result:?}",
+            self.context
+        );
         if allowed {
             if self.row.installed != Some(id) {
                 self.row.previous = self.row.installed;
@@ -209,7 +221,8 @@ impl World {
         }
     }
 
-    /// A started release failed readiness; the supervisor restored the previous one.
+    /// A started release failed readiness and the supervisor restored the stored
+    /// previous release. The store installs whichever release it is given.
     async fn rollback(&mut self) {
         let failed = self.pick(&[self.row.installed, self.row.desired]);
         let target = self.row.previous;
@@ -255,7 +268,11 @@ impl World {
                     .await
                     .unwrap();
                 let expected = self.lease.until <= self.now;
-                assert_eq!(held, expected, "claim by {owner}: {:?}", self.lease);
+                assert_eq!(
+                    held, expected,
+                    "{} claim by {owner}: {:?}",
+                    self.context, self.lease
+                );
                 if held {
                     self.lease = Lease {
                         owner: Some(owner),
@@ -269,7 +286,11 @@ impl World {
                     .unwrap();
                 // An expired holder cannot renew, even before anyone else claims.
                 let expected = self.lease.owner == Some(owner) && self.lease.until > self.now;
-                assert_eq!(held, expected, "renew by {owner}: {:?}", self.lease);
+                assert_eq!(
+                    held, expected,
+                    "{} renew by {owner}: {:?}",
+                    self.context, self.lease
+                );
                 if held {
                     self.lease.until = self.now + ttl;
                 }
@@ -288,9 +309,25 @@ impl World {
         }
     }
 
-    async fn check_store(&self, context: &str) {
+    async fn check_store(&self) {
+        let context = &self.context;
         let update = component_update(&self.db, COMPONENT).await.unwrap();
         assert_eq!(Row::of(&update), self.row, "{context}");
+        // Ids name each release; the stored releases and observation must be
+        // exactly what the transitions wrote, not just the same digest and time.
+        for (stored, expected) in [
+            (&update.candidate, self.row.candidate),
+            (&update.desired, self.row.desired),
+            (&update.installed, self.row.installed),
+            (&update.previous, self.row.previous),
+        ] {
+            assert_eq!(stored, &expected.map(release), "{context}");
+        }
+        assert_eq!(
+            serde_json::to_value(&update.observed).unwrap(),
+            serde_json::to_value(self.row.observed_at.map(observation)).unwrap(),
+            "{context}"
+        );
         let (owner, until): (Option<String>, i64) = self
             .db
             .with_conn(|conn| {
@@ -321,6 +358,7 @@ async fn randomized_update_store_matches_install_rollback_and_lease_model() {
             rng: StdRng::seed_from_u64(seed),
             now: 1_000_000,
             row,
+            context: String::new(),
             lease: Lease {
                 owner: None,
                 until: 0,
@@ -330,7 +368,7 @@ async fn randomized_update_store_matches_install_rollback_and_lease_model() {
             // Checks go stale after two hours; leases last up to one.
             world.now += world.rng.random_range(1..=2_400);
             let choice = world.rng.random_range(0..9);
-            let context = format!("seed={seed} step={step} choice={choice}");
+            world.context = format!("seed={seed} step={step} choice={choice}");
             match choice {
                 0 => world.check().await,
                 1..=2 => world.request().await,
@@ -340,7 +378,7 @@ async fn randomized_update_store_matches_install_rollback_and_lease_model() {
                 6 => world.rollback().await,
                 _ => world.lease().await,
             }
-            world.check_store(&context).await;
+            world.check_store().await;
         }
         drop(world);
         cleanup_db(&path);
