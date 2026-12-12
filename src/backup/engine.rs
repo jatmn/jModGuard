@@ -48,6 +48,10 @@ pub(crate) struct RestoreTestHooks {
     /// The core restore_fence value when startup recovery wrote its first
     /// core row batch.
     pub(crate) fence_at_core_rows: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// Journal to look for once every post-restore step has finished.
+    pub(crate) journal_path: Option<std::path::PathBuf>,
+    /// Whether that journal still existed at that point.
+    pub(crate) journal_at_finalize: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
 }
 
 #[cfg(test)]
@@ -813,7 +817,33 @@ fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, &final_path)?;
+    sync_dir(dir)?;
     Ok(())
+}
+
+/// Test-only: record the core restore_fence value the first time a core row
+/// batch is about to be written under the current hooks.
+#[cfg(test)]
+async fn probe_fence_at_core_rows(conn: &libsql::Connection) {
+    let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_core_rows.clone()) else {
+        return;
+    };
+    if slot.lock().is_some() {
+        return;
+    }
+    let fence = match conn
+        .query("SELECT value FROM meta WHERE key = 'restore_fence'", ())
+        .await
+    {
+        Ok(mut rows) => rows
+            .next()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.get::<String>(0).ok()),
+        Err(_) => None,
+    };
+    *slot.lock() = Some(fence.unwrap_or_default());
 }
 
 /// Arm `meta.restore_fence` through a raw libSQL connection.
@@ -843,9 +873,22 @@ fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("injected journal removal failure"));
     }
     match std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
     }
+    // Make the unlink durable, so the journal cannot reappear after power loss.
+    sync_dir(dir)
+}
+
+/// Flush a directory entry change (create, rename, unlink) to disk.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1054,14 +1097,24 @@ where
     // clean up newly written keys on rollback AND orphaned live-only keys on
     // successful older restore (when the archive includes evidence).
     let mut pre_existing_evidence_keys: HashSet<String> = HashSet::new();
+    // A store whose existing keys cannot be listed refuses the restore: a
+    // rollback would otherwise treat its pre-existing objects as new and delete them.
     for reg in tenant.configured_stores() {
-        if let Ok((db, _)) = tenant.open_store_raw_for_backup(reg.id(), true).await
-            && let Ok(conn) = db.connect()
-            && let Ok(journal) = list_available_evidence_journal(&conn).await
-        {
-            for item in journal {
-                pre_existing_evidence_keys.insert(item.object_key);
-            }
+        let journal = async {
+            let (db, _) = tenant.open_store_raw_for_backup(reg.id(), true).await?;
+            let conn = db.connect()?;
+            list_available_evidence_journal(&conn).await
+        }
+        .await
+        .with_context(|| {
+            format!(
+                "failed to list existing evidence in guild store {} before restore",
+                reg.id().as_str()
+            )
+        })
+        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
+        for item in journal {
+            pre_existing_evidence_keys.insert(item.object_key);
         }
     }
 
@@ -1533,25 +1586,8 @@ pub async fn recover_interrupted_restore_before_open(
                     .as_ref()
                     .context("row batch without active startup recovery target")?;
                 #[cfg(test)]
-                if a.schema.target == DbTarget::Core
-                    && let Ok(slot) =
-                        RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_core_rows.clone())
-                    && slot.lock().is_none()
-                {
-                    let fence = match a
-                        .conn
-                        .query("SELECT value FROM meta WHERE key = 'restore_fence'", ())
-                        .await
-                    {
-                        Ok(mut rows) => rows
-                            .next()
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|row| row.get::<String>(0).ok()),
-                        Err(_) => None,
-                    };
-                    *slot.lock() = Some(fence.unwrap_or_default());
+                if a.schema.target == DbTarget::Core {
+                    probe_fence_at_core_rows(&a.conn).await;
                 }
                 let batch: DbRowBatch = serde_json::from_slice(&payload)?;
                 restore_row_batch(&a.conn, a.remote, &batch).await?;
@@ -1627,9 +1663,17 @@ pub async fn recover_interrupted_restore_before_open(
     .context("failed to clear restore_fence after startup restore recovery")?;
     // Fail startup closed: serving with the journal still present would let the
     // next start replay the pre-restore backup over writes accepted meanwhile.
-    clear_pending_journal(recovery_dir).context(
-        "startup recovery finished, but the recovery journal could not be removed; refusing to start",
-    )?;
+    // Put the fence back first so nothing writes before that retry.
+    if let Err(error) = clear_pending_journal(recovery_dir) {
+        if let Err(arm_error) = arm_raw_restore_fence(&conn).await {
+            tracing::error!(
+                "could not re-arm restore_fence after a failed journal removal: {arm_error:#}"
+            );
+        }
+        return Err(anyhow::Error::new(error).context(
+            "startup recovery finished, but the recovery journal could not be removed; refusing to start",
+        ));
+    }
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
@@ -1670,6 +1714,10 @@ pub async fn recover_interrupted_restore_on_startup(
         verified.archive_sha256 == expected_sha,
         "persisted pre-restore backup checksum mismatch during startup recovery"
     );
+    // Fence other processes before the first recovery write.
+    core.set_restore_fence(true)
+        .await
+        .context("failed to arm restore_fence before startup restore recovery")?;
     let mut written = Vec::new();
     apply_archive_contents(
         core,
@@ -1688,9 +1736,17 @@ pub async fn recover_interrupted_restore_on_startup(
     .context("startup recovery from pre-restore backup failed")?;
     // Fail startup closed: serving with the journal still present would let the
     // next start replay the pre-restore backup over writes accepted meanwhile.
-    clear_pending_journal(recovery_dir).context(
-        "startup recovery finished, but the recovery journal could not be removed; refusing to start",
-    )?;
+    // Put the fence back first so nothing writes before that retry.
+    if let Err(error) = clear_pending_journal(recovery_dir) {
+        if let Err(arm_error) = core.set_restore_fence(true).await {
+            tracing::error!(
+                "could not re-arm restore_fence after a failed journal removal: {arm_error:#}"
+            );
+        }
+        return Err(anyhow::Error::new(error).context(
+            "startup recovery finished, but the recovery journal could not be removed; refusing to start",
+        ));
+    }
     let _ = crate::db::record_backup_audit(
         core,
         crate::db::BackupAuditInsert {
@@ -1784,6 +1840,10 @@ where
                 let active = active_db
                     .as_ref()
                     .context("row batch without active restore database")?;
+                #[cfg(test)]
+                if active.schema.target == DbTarget::Core {
+                    probe_fence_at_core_rows(&active.conn).await;
+                }
                 let batch: DbRowBatch = serde_json::from_slice(&payload)?;
                 restore_row_batch(&active.conn, active.remote, &batch).await?;
             }
@@ -1897,6 +1957,16 @@ where
                     store_id.as_str()
                 )
             })?;
+    }
+
+    #[cfg(test)]
+    if let Ok((Some(path), slot)) = RESTORE_TEST_HOOKS.try_with(|hooks| {
+        (
+            hooks.journal_path.clone(),
+            hooks.journal_at_finalize.clone(),
+        )
+    }) {
+        *slot.lock() = Some(path.exists());
     }
 
     Ok(evidence_restored)
