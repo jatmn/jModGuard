@@ -851,10 +851,12 @@ pub enum RestoreApplyError {
         rollback_error: String,
         pre_restore_backup: Box<ExportArtifactSummary>,
     },
-    /// The restore was applied, but its pending-restore journal could not be
-    /// removed, so the next start would replay the pre-restore backup over it.
-    /// Not reported as success; the deployment stays in maintenance.
+    /// The restore was applied (`cause` is `None`) or failed and was rolled
+    /// back (`cause` is `Some`), but its pending-restore journal could not be
+    /// removed. The next start would replay the pre-restore backup over any
+    /// later write, so the deployment stays in maintenance.
     JournalNotCleared {
+        cause: Option<String>,
         journal_error: String,
         pre_restore_backup: Box<ExportArtifactSummary>,
     },
@@ -900,10 +902,23 @@ impl std::fmt::Display for RestoreApplyError {
                 f,
                 "restore failed ({cause}) and automatic rollback also failed ({rollback_error}); deployment remains in maintenance mode — download the pre-restore backup for manual recovery"
             ),
-            Self::JournalNotCleared { journal_error, .. } => write!(
-                f,
-                "restore was applied, but its recovery journal could not be removed ({journal_error}); the next start would replay the pre-restore backup over it, so the deployment remains in maintenance mode"
-            ),
+            Self::JournalNotCleared {
+                cause,
+                journal_error,
+                ..
+            } => {
+                match cause {
+                    None => write!(f, "restore was applied")?,
+                    Some(cause) => write!(
+                        f,
+                        "restore failed ({cause}) and automatic rollback succeeded"
+                    )?,
+                }
+                write!(
+                    f,
+                    ", but its recovery journal could not be removed ({journal_error}); the next start would replay the pre-restore backup over any later write, so the deployment remains in maintenance mode"
+                )
+            }
         }
     }
 }
@@ -1125,6 +1140,7 @@ where
             }
             if let Err(error) = clear_pending_journal(journal_dir) {
                 return Err(RestoreApplyError::JournalNotCleared {
+                    cause: None,
                     journal_error: error.to_string(),
                     pre_restore_backup: Box::new(pre_restore),
                 });
@@ -1212,12 +1228,14 @@ where
             .await;
             match rollback_result {
                 Ok(_) => {
-                    // A journal left behind only makes the next start replay the
-                    // same pre-restore backup again.
+                    // A journal left behind would make the next start replay the
+                    // pre-restore backup over writes accepted after this.
                     if let Err(error) = clear_pending_journal(journal_dir) {
-                        tracing::warn!(
-                            "rolled back, but the recovery journal could not be removed: {error}"
-                        );
+                        return Err(RestoreApplyError::JournalNotCleared {
+                            cause: Some(cause),
+                            journal_error: error.to_string(),
+                            pre_restore_backup: Box::new(pre_restore),
+                        });
                     }
                     Err(RestoreApplyError::RolledBack {
                         cause,
@@ -1565,11 +1583,11 @@ pub async fn recover_interrupted_restore_before_open(
     conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
         .await
         .context("failed to clear restore_fence after startup restore recovery")?;
-    if let Err(error) = clear_pending_journal(recovery_dir) {
-        tracing::warn!(
-            "startup recovery finished, but the recovery journal could not be removed; the next start replays it again: {error}"
-        );
-    }
+    // Fail startup closed: serving with the journal still present would let the
+    // next start replay the pre-restore backup over writes accepted meanwhile.
+    clear_pending_journal(recovery_dir).context(
+        "startup recovery finished, but the recovery journal could not be removed; refusing to start",
+    )?;
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
@@ -1626,11 +1644,11 @@ pub async fn recover_interrupted_restore_on_startup(
     )
     .await
     .context("startup recovery from pre-restore backup failed")?;
-    if let Err(error) = clear_pending_journal(recovery_dir) {
-        tracing::warn!(
-            "startup recovery finished, but the recovery journal could not be removed; the next start replays it again: {error}"
-        );
-    }
+    // Fail startup closed: serving with the journal still present would let the
+    // next start replay the pre-restore backup over writes accepted meanwhile.
+    clear_pending_journal(recovery_dir).context(
+        "startup recovery finished, but the recovery journal could not be removed; refusing to start",
+    )?;
     let _ = crate::db::record_backup_audit(
         core,
         crate::db::BackupAuditInsert {

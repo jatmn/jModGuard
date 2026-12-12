@@ -1126,12 +1126,14 @@ async fn older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_
 
 #[tokio::test]
 async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply() {
-    // Crash after bootstrap cleared the fence, and crash with `meta` gone.
-    startup_recovery_after_crash(false).await;
-    startup_recovery_after_crash(true).await;
+    // Crash after bootstrap cleared the fence, crash with `meta` gone, and a
+    // recovery whose journal cannot be removed at first.
+    startup_recovery_after_crash(false, false).await;
+    startup_recovery_after_crash(true, false).await;
+    startup_recovery_after_crash(false, true).await;
 }
 
-async fn startup_recovery_after_crash(drop_meta: bool) {
+async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
     let dir = TempFixtureDir::new("startup-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, true);
     let ev_root = dir.join("evidence");
@@ -1237,6 +1239,30 @@ async fn startup_recovery_after_crash(drop_meta: bool) {
         storage_id,
         ..EvidenceConfig::default()
     };
+    if journal_fails {
+        // Startup fails closed and keeps the journal; the next start retries.
+        let hooks = super::engine::RestoreTestHooks {
+            fail_journal_clear: true,
+            ..super::engine::RestoreTestHooks::default()
+        };
+        let error = super::engine::RESTORE_TEST_HOOKS
+            .scope(
+                hooks,
+                recover_interrupted_restore_before_open(
+                    &db_cfg,
+                    &GuildStoresConfig::default(),
+                    &ev_cfg,
+                    &recovery_dir,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("recovery journal could not be removed"),
+            "{error:#}"
+        );
+        assert!(recovery_dir.join("pending-restore.json").exists());
+    }
     let hooks = super::engine::RestoreTestHooks::default();
     let recovered = super::engine::RESTORE_TEST_HOOKS
         .scope(
@@ -1492,7 +1518,7 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
 async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    for rearm_fails in [false, true] {
+    for (rearm_fails, journal_fails) in [(false, false), (true, false), (false, true)] {
         let dir = TempFixtureDir::new("rollback-fence");
         let (core, tenant) = open_fixture_deployment(&dir, false);
         let journal_path = dir.join("pending-restore.json");
@@ -1506,6 +1532,7 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
 
         let hooks = RestoreTestHooks {
             fail_rollback_rearm: rearm_fails,
+            fail_journal_clear: journal_fails,
             ..RestoreTestHooks::default()
         };
         hooks
@@ -1545,6 +1572,18 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                     .unwrap()
             );
             assert!(!journal_path.exists());
+        } else if journal_fails {
+            // Rolled back, but a kept journal would replay over later writes.
+            assert!(
+                matches!(
+                    error,
+                    RestoreApplyError::JournalNotCleared { cause: Some(_), .. }
+                ),
+                "{error}"
+            );
+            assert!(error.requires_manual_recovery());
+            assert_eq!(*hooks.fence_at_rollback.lock(), Some(true));
+            assert!(journal_path.exists());
         } else {
             assert!(
                 matches!(error, RestoreApplyError::RolledBack { .. }),

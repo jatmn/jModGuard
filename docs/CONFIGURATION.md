@@ -321,9 +321,11 @@ deployment backups from **Administration → Database backups** (`/administratio
   marked `recovery_required`. The bot stays in maintenance and the next start
   arms the fence and replays the pre-restore backup from the journal. If the
   fence still cannot be armed, the restore job's error says so, because other
-  processes can write until that restart. A restore whose journal cannot be
-  removed afterwards is not reported as a success: the next start would
-  replay the pre-restore backup over it, so it also stays in maintenance.
+  processes can write until that restart. If the journal cannot be removed
+  after a restore or a rollback, the job is not reported as a success and
+  stays in maintenance, because the next start would replay the pre-restore
+  backup over any later write. Startup recovery that cannot remove the
+  journal refuses to start.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.
