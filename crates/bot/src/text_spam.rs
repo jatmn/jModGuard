@@ -1,6 +1,8 @@
 //! Bounded exact-text observations. Punishment uses `spam_actions`, not automod.
 use crate::spam_actions::{self, Kind, MatchPolicy};
+use crate::spam_detector::{AdmitSubject, KEEP, Key, ReportWindow, remove_indexed_post};
 use crate::state::{BotState, CachedGuildConfig};
+use jmodguard::custom_rules::spam_scope_admits as may_admit;
 use jmodguard::db::guild_data::TextEvidence;
 use jmodguard::text_spam::{self, Policy};
 use parking_lot::Mutex;
@@ -17,14 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const KEEP: Duration = Duration::from_secs(660);
 const MAX_AUTHORS: usize = 512;
 const MAX_AUTHORS_PER_GUILD: usize = 64;
 const MAX_POSTS: usize = 16;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BYTES_GUILD: usize = 1024 * 1024;
 const MAX_TEXT: usize = 4000;
-type Key = (u64, u64, u64);
 
 /// Admission result for a single observe/consider call. Wrappers map this to
 /// invalidate / report / no-op; do not overload `Option` for multiple meanings.
@@ -98,11 +98,6 @@ impl ReportCooldown {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ReportWindow {
-    token: (u64, u64),
-    until: Instant,
-}
 struct Guild {
     bytes: usize,
     authors: HashMap<u64, Bucket>,
@@ -120,11 +115,6 @@ struct State {
     index: HashMap<Key, u64>,
     authors: usize,
     bytes: usize,
-}
-#[derive(Clone, Copy)]
-struct AdmitSubject {
-    guild: u64,
-    author: u64,
 }
 
 pub struct Detector {
@@ -301,8 +291,7 @@ impl Detector {
             .guilds
             .get_mut(&guild)
             .and_then(|g| g.authors.get_mut(&author))
-            && b.token == reservation.token
-            && b.report.until() == reservation.until
+            && reservation.matches(b.token, b.report.until())
         {
             b.report = ReportCooldown::ReadyAt(now);
         }
@@ -672,9 +661,7 @@ fn retire(
             return true;
         }
         bucket.retired_before = bucket.retired_before.max(p.id);
-        index.remove(&(guild, p.channel, p.id));
-        *bytes -= p.cost;
-        *guild_bytes -= p.cost;
+        remove_indexed_post(index, (guild, p.channel, p.id), p.cost, bytes, guild_bytes);
         false
     });
 }
@@ -767,16 +754,6 @@ fn finish_report_window(
     if disposition == spam_actions::ReportDisposition::Retryable {
         detector.abort_report_window(guild, author, reservation, now);
     }
-}
-
-fn may_admit(
-    rule: &crate::types::RuleDef,
-    author: u64,
-    channel: u64,
-    roles: Option<&[u64]>,
-    is_moderator: bool,
-) -> bool {
-    jmodguard::custom_rules::spam_scope_admits(rule, author, channel, roles, is_moderator)
 }
 
 pub fn observe(
@@ -1036,6 +1013,7 @@ fn consider(app: &Arc<BotState>, ctx: &Context, cfg: &CachedGuildConfig, obs: Te
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spam_detector::TEST_SUBJECT;
 
     async fn gateway_text_app(rule: crate::types::RuleDef) -> (std::path::PathBuf, Arc<BotState>) {
         let directory =
@@ -1337,10 +1315,7 @@ mod tests {
         let p = policy();
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -1351,10 +1326,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(2, 11, now, "spam"),
                 (0, 0),
                 &p,
@@ -1364,10 +1336,7 @@ mod tests {
             AdmitOutcome::Admitted
         );
         let hit = matched(d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(3, 12, now, "spam"),
             (0, 0),
             &p,
@@ -1378,10 +1347,7 @@ mod tests {
         let d = Detector::default();
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -1392,10 +1358,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(2, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -1406,10 +1369,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(3, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -1427,34 +1387,14 @@ mod tests {
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
         assert_eq!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                first.clone(),
-                (0, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, first.clone(), (0, 0), &p, now, false),
             AdmitOutcome::Admitted
         );
         let mut same = first.clone();
         same.edited_ms = 5;
         same.at = now + Duration::from_secs(1);
         assert_eq!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                same,
-                (0, 0),
-                &p,
-                now,
-                true
-            ),
+            d.admit(TEST_SUBJECT, same, (0, 0), &p, now, true),
             AdmitOutcome::Unchanged
         );
         assert_eq!(d.state.lock().guilds[&1].authors[&2].posts[0].at, now);
@@ -1463,17 +1403,7 @@ mod tests {
         changed.edited_ms = 9;
         changed.revision = d.revision();
         assert_eq!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                changed,
-                (0, 0),
-                &p,
-                now,
-                true
-            ),
+            d.admit(TEST_SUBJECT, changed, (0, 0), &p, now, true),
             AdmitOutcome::Admitted
         );
         assert_eq!(d.state.lock().guilds[&1].authors[&2].posts[0].text, "else");
@@ -1628,17 +1558,7 @@ mod tests {
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
         assert_eq!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                first,
-                (0, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, first, (0, 0), &p, now, false),
             AdmitOutcome::Admitted
         );
         assert!(apply_admit_outcome(&d, AdmitOutcome::Unchanged, 1, 10, 1, true).is_none());
@@ -1654,34 +1574,14 @@ mod tests {
             let mut item = post(id, channel, now, "spam");
             item.revision = d.revision();
             assert_eq!(
-                d.admit(
-                    AdmitSubject {
-                        guild: 1,
-                        author: 2
-                    },
-                    item,
-                    token,
-                    &p,
-                    now,
-                    false
-                ),
+                d.admit(TEST_SUBJECT, item, token, &p, now, false),
                 AdmitOutcome::Admitted
             );
         }
         let mut third = post(12, 3, now, "spam");
         third.revision = d.revision();
         assert!(matches!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                third,
-                token,
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, third, token, &p, now, false),
             AdmitOutcome::Matched(_)
         ));
         d.begin_report_window(1, 2, p.window_secs, now)
@@ -1766,34 +1666,14 @@ mod tests {
             let mut item = post(id, channel, now, "spam");
             item.revision = d.revision();
             assert_eq!(
-                d.admit(
-                    AdmitSubject {
-                        guild: 1,
-                        author: 2
-                    },
-                    item,
-                    token,
-                    &p,
-                    now,
-                    false
-                ),
+                d.admit(TEST_SUBJECT, item, token, &p, now, false),
                 AdmitOutcome::Admitted
             );
         }
         let mut third = post(12, 3, now, "spam");
         third.revision = d.revision();
-        let matched_messages = matched(d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
-            third,
-            token,
-            &p,
-            now,
-            false,
-        ))
-        .unwrap();
+        let matched_messages =
+            matched(d.admit(TEST_SUBJECT, third, token, &p, now, false)).unwrap();
         assert!(d.match_still_proving((1, 2), token, &matched_messages, &p, now, &[]));
         d.invalidate(1, 2, 11);
         assert!(!d.match_still_proving((1, 2), token, &matched_messages, &p, now, &[]));
@@ -1803,49 +1683,19 @@ mod tests {
             let mut item = post(id, channel, now, "spam");
             item.revision = fresh.revision();
             assert_eq!(
-                fresh.admit(
-                    AdmitSubject {
-                        guild: 1,
-                        author: 2
-                    },
-                    item,
-                    token,
-                    &p,
-                    now,
-                    false
-                ),
+                fresh.admit(TEST_SUBJECT, item, token, &p, now, false),
                 AdmitOutcome::Admitted
             );
         }
         let mut third = post(12, 3, now, "spam");
         third.revision = fresh.revision();
-        let matched_messages = matched(fresh.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
-            third,
-            token,
-            &p,
-            now,
-            false,
-        ))
-        .unwrap();
+        let matched_messages =
+            matched(fresh.admit(TEST_SUBJECT, third, token, &p, now, false)).unwrap();
         let mut changed = post(11, 2, now + Duration::from_secs(1), "other");
         changed.edited_ms = 9;
         changed.revision = fresh.revision();
         assert_eq!(
-            fresh.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                changed,
-                token,
-                &p,
-                now,
-                true
-            ),
+            fresh.admit(TEST_SUBJECT, changed, token, &p, now, true),
             AdmitOutcome::Admitted
         );
         assert!(!fresh.match_still_proving((1, 2), token, &matched_messages, &p, now, &[]));
@@ -1953,10 +1803,7 @@ mod tests {
         let p = policy();
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -1967,10 +1814,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(2, 11, now, "spam"),
                 (0, 0),
                 &p,
@@ -1981,10 +1825,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(3, 12, now, "hello"),
                 (0, 0),
                 &p,
@@ -1994,10 +1835,7 @@ mod tests {
             AdmitOutcome::Admitted
         );
         let hit = matched(d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(4, 13, now, "spam"),
             (0, 0),
             &p,
@@ -2016,10 +1854,7 @@ mod tests {
         let early = now - Duration::from_secs(2);
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, early, "spam"),
                 (0, 0),
                 &p,
@@ -2031,10 +1866,7 @@ mod tests {
         d.prune();
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -2082,17 +1914,7 @@ mod tests {
         let mut first = post(1, 10, now, "spam");
         first.revision = d.revision();
         assert_eq!(
-            d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
-                first,
-                (0, 0),
-                &p,
-                now,
-                false
-            ),
+            d.admit(TEST_SUBJECT, first, (0, 0), &p, now, false),
             AdmitOutcome::Admitted
         );
         assert!(d.state.lock().index.contains_key(&(1, 10, 1)));
@@ -2109,10 +1931,7 @@ mod tests {
         let p = policy();
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(1, 10, now, "spam"),
                 (0, 0),
                 &p,
@@ -2123,10 +1942,7 @@ mod tests {
         );
         assert_eq!(
             d.admit(
-                AdmitSubject {
-                    guild: 1,
-                    author: 2
-                },
+                TEST_SUBJECT,
                 post(2, 11, now, "spam"),
                 (0, 0),
                 &p,
@@ -2136,10 +1952,7 @@ mod tests {
             AdmitOutcome::Admitted
         );
         let hit = matched(d.admit(
-            AdmitSubject {
-                guild: 1,
-                author: 2,
-            },
+            TEST_SUBJECT,
             post(3, 12, now, "spam"),
             (0, 0),
             &p,

@@ -98,18 +98,7 @@ impl Policy {
                 false
             }
             ENFORCE_MODE => {
-                let actions: std::collections::BTreeSet<_> =
-                    rule.actions.iter().map(|a| a.action.as_str()).collect();
-                ensure!(
-                    actions.contains("delete") && actions.contains("ban"),
-                    "image enforcement requires delete and ban"
-                );
-                ensure!(
-                    actions
-                        .iter()
-                        .all(|a| matches!(*a, "delete" | "ban" | "log")),
-                    "image enforcement cannot use the generic punishment table"
-                );
+                crate::custom_rules::validate_spam_enforcement(rule, "image")?;
                 true
             }
             _ => bail!("unsupported exact-image mode"),

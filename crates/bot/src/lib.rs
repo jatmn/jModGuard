@@ -33,6 +33,7 @@ pub mod resources;
 pub(crate) mod server_names;
 pub(crate) mod snapshot_capture;
 pub(crate) mod spam_actions;
+mod spam_detector;
 pub mod startup;
 pub mod state;
 pub(crate) mod text_spam;

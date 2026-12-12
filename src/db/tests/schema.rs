@@ -1,23 +1,9 @@
 use super::migration_fixtures::{CoreMigrationFile, schema_dump, user_version};
 use super::*;
 
-fn options(path: &Path, migrate: bool) -> DbOpenOptions {
-    DbOpenOptions {
-        read_only: false,
-        path: path.to_owned(),
-        url: String::new(),
-        token: String::new(),
-        pool_size: 2,
-        migrate,
-        default_prefix: "!".into(),
-        retention_days: 7,
-    }
-}
-
 #[test]
 fn fresh_schema_has_no_retired_history_and_preserves_retained_records_on_reopen() {
-    let path = tmp_db_path("fresh_schema");
-    let db = Db::open(&path, 2).unwrap();
+    let (path, db) = open_tmp_db("fresh_schema");
     db.with_conn_sync(|conn| {
         let retired: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('messages','members','users','mutes')",
@@ -30,7 +16,7 @@ fn fresh_schema_has_no_retired_history_and_preserves_retained_records_on_reopen(
     let warn = tokio_test_block_on(add_warn(&db, 42, 100, 200, "retained audit")).unwrap();
     tokio_test_block_on(record_ban(&db, 42, 100, Some(200), "retained audit")).unwrap();
     drop(db);
-    let api = Db::open_with(options(&path, false)).unwrap();
+    let api = Db::open_with(db_options(&path, false)).unwrap();
     assert_eq!(
         tokio_test_block_on(list_warns(&api, 42, 100)).unwrap()[0].id,
         warn
@@ -76,7 +62,7 @@ fn old_or_foreign_databases_are_rejected_without_changing_their_rows() {
             )
             .unwrap();
         for migrate in [true, false] {
-            let error = Db::open_with(options(&path, migrate))
+            let error = Db::open_with(db_options(&path, migrate))
                 .err()
                 .expect("must refuse adoption");
             assert!(
@@ -122,7 +108,7 @@ fn supported_versions_require_the_core_family_before_bootstrap_writes() {
     ] {
         let path = tmp_db_path("schema_family_refusal");
         if version == CORE_SCHEMA_VERSION {
-            drop(Db::open_with(options(&path, true)).unwrap());
+            drop(Db::open_with(db_options(&path, true)).unwrap());
         }
         let conn = Connection::open(&path).unwrap();
         let ready = version.to_string();
@@ -147,7 +133,7 @@ fn supported_versions_require_the_core_family_before_bootstrap_writes() {
         for migrate in [true, false] {
             let error = Db::open_with(DbOpenOptions {
                 read_only: !migrate,
-                ..options(&path, migrate)
+                ..db_options(&path, migrate)
             })
             .err()
             .expect("supported version must not bypass the schema family check");
@@ -182,12 +168,11 @@ fn supported_versions_require_the_core_family_before_bootstrap_writes() {
 #[test]
 fn newer_or_invalid_versions_refuse_before_bootstrap_changes() {
     for version in [0, -1, CORE_SCHEMA_VERSION + 1] {
-        let path = tmp_db_path("schema_version_refusal");
-        let db = Db::open(&path, 2).unwrap();
+        let (path, db) = open_tmp_db("schema_version_refusal");
         db.with_conn_sync(move |conn| conn.pragma_update(None, "user_version", version))
             .unwrap();
         for migrate in [true, false] {
-            let error = Db::open_with(options(&path, migrate))
+            let error = Db::open_with(db_options(&path, migrate))
                 .err()
                 .expect("must refuse version");
             assert!(
@@ -251,12 +236,12 @@ fn bot_resumes_each_committed_schema_step_before_api_opens() {
         drop(conn);
         let case = prefix.copy_closed("partial_schema_bootstrap");
         let path = case.path();
-        let error = Db::open_with(options(path, false))
+        let error = Db::open_with(db_options(path, false))
             .err()
             .expect("API must wait for completed bot bootstrap");
         assert!(is_schema_not_ready(&error), "{error:#}");
-        drop(Db::open_with(options(path, true)).unwrap());
-        let api = Db::open_with(options(path, false)).unwrap();
+        drop(Db::open_with(db_options(path, true)).unwrap());
+        let api = Db::open_with(db_options(path, false)).unwrap();
         let parts = tokio_test_block_on(load_config_parts(&api, 42)).unwrap();
         assert_eq!(parts.rules.len(), crate::types::RULE_IDS.len());
         assert_eq!(parts.templates.len(), crate::types::EVENT_TYPES.len());
@@ -382,7 +367,7 @@ fn startup_defers_global_repair_for_a_fenced_guild_without_an_override() {
     .unwrap();
     let inherited = effective_settings_conn(&conn, 10, &GuildSettings::default()).unwrap();
     assert_eq!(inherited.bot_name, "legacy");
-    let mut changed_defaults = options(file.path(), true);
+    let mut changed_defaults = db_options(file.path(), true);
     changed_defaults.default_prefix = "?".into();
     changed_defaults.retention_days = 21;
     let db = Db::open_with(changed_defaults.clone()).unwrap();
@@ -578,7 +563,7 @@ async fn dashboard_approval_migration_preserves_only_previous_active_memberships
 #[test]
 fn fresh_core_matches_the_v0_2_1_replay_and_later_steps() {
     let fresh = tmp_db_path("core_baseline_fresh");
-    drop(Db::open_with(options(&fresh, true)).unwrap());
+    drop(Db::open_with(db_options(&fresh, true)).unwrap());
     let replay = tmp_db_path("core_full_replay");
     let conn = Connection::open(&replay).unwrap();
     replay_released_core(&conn, V0_2_1_CORE_VERSION);
@@ -595,7 +580,7 @@ fn fresh_core_matches_the_v0_2_1_replay_and_later_steps() {
 #[test]
 fn released_core_databases_upgrade_with_data_and_reopen() {
     let fresh = tmp_db_path("core_baseline_comparison");
-    drop(Db::open_with(options(&fresh, true)).unwrap());
+    drop(Db::open_with(db_options(&fresh, true)).unwrap());
     let expected = schema_dump(&Connection::open(&fresh).unwrap());
     cleanup_db(&fresh);
     for released in [
@@ -604,7 +589,7 @@ fn released_core_databases_upgrade_with_data_and_reopen() {
         V0_2_3_CORE_VERSION,
     ] {
         let path = tmp_db_path("released_core_upgrade");
-        let opts = options(&path, true);
+        let opts = db_options(&path, true);
         let conn = Connection::open(&path).unwrap();
         replay_released_core(&conn, released);
         write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, &released.to_string()).unwrap();
@@ -627,7 +612,7 @@ fn released_core_databases_upgrade_with_data_and_reopen() {
         drop(control);
         let api_opts = DbOpenOptions {
             read_only: true,
-            ..options(&path, false)
+            ..db_options(&path, false)
         };
         assert!(is_schema_not_ready(
             &Db::open_with(api_opts.clone()).err().unwrap()
@@ -668,7 +653,7 @@ fn pre_v0_2_0_core_is_refused_without_schema_or_data_changes() {
     write_meta_string_conn(&conn, META_BOOTSTRAP_COMPLETE, &released.to_string()).unwrap();
     let before = schema_dump(&conn);
     for migrate in [true, false] {
-        let error = Db::open_with(options(&path, migrate)).err().unwrap();
+        let error = Db::open_with(db_options(&path, migrate)).err().unwrap();
         assert!(error.is::<UnsupportedSchema>(), "{error:#}");
         assert!(
             format!("{error:#}").contains("upgrade to v0.2.0 first"),
@@ -832,10 +817,10 @@ fn action_schema_upgrade_preserves_version_five_configuration_and_audits() {
     apply_historical_core(&conn, 5, CORE_BASELINE_VERSION);
     drop(conn);
     assert!(is_schema_not_ready(
-        &Db::open_with(options(&path, false)).err().unwrap()
+        &Db::open_with(db_options(&path, false)).err().unwrap()
     ));
-    drop(Db::open_with(options(&path, true)).unwrap());
-    let api = Db::open_with(options(&path, false)).unwrap();
+    drop(Db::open_with(db_options(&path, true)).unwrap());
+    let api = Db::open_with(db_options(&path, false)).unwrap();
     assert_eq!(
         tokio_test_block_on(list_log_channels(&api, 42)).unwrap()[0].1,
         123
@@ -1163,11 +1148,11 @@ fn check_system_log_migration(origin: i64, fresh: &Connection) {
 
     if origin < CORE_SCHEMA_VERSION {
         assert!(is_schema_not_ready(
-            &Db::open_with(options(path, false)).err().unwrap()
+            &Db::open_with(db_options(path, false)).err().unwrap()
         ));
     }
-    drop(Db::open_with(options(path, true)).unwrap());
-    let db = Db::open_with(options(path, false)).unwrap();
+    drop(Db::open_with(db_options(path, true)).unwrap());
+    let db = Db::open_with(db_options(path, false)).unwrap();
     let rows = tokio_test_block_on(system_log_destinations(&db)).unwrap();
     assert_eq!(
         rows.iter()

@@ -2314,20 +2314,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unknown_moderator_deletes_spam_message_without_kick_or_ban() {
-        use std::io::Write;
+        use crate::logging::persistence_log_tests::CapturedLog;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tracing::instrument::WithSubscriber;
-
-        #[derive(Clone)]
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-        impl Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().write(bytes)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         let lines = Arc::new(Mutex::new(Vec::new()));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2413,15 +2402,7 @@ pub(crate) mod tests {
             .ratelimiter_disabled(true)
             .build();
         let cache = serenity::cache::Cache::new();
-        let log = CapturedLog(Arc::new(Mutex::new(Vec::new())));
-        let writer = log.clone();
-        let subscriber = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let log = CapturedLog::default();
         let disposition = enforce(
             &app,
             Arc::new(http),
@@ -2430,7 +2411,7 @@ pub(crate) mod tests {
             "repeat_text",
             "Repeated text",
         )
-        .with_subscriber(subscriber)
+        .with_subscriber(log.dispatch())
         .await;
         drop(stop_guard);
         let _ = server.join();
@@ -2450,7 +2431,7 @@ pub(crate) mod tests {
                 .all(|line| !(line.starts_with("DELETE ") && line.contains("/members/"))),
             "unknown moderator status must not kick: {seen:?}"
         );
-        let output = String::from_utf8(log.0.lock().clone()).unwrap();
+        let output = log.text();
         assert!(
             output.contains("WARN")
                 && output.contains(jmodguard::custom_rules::UNKNOWN_MODERATOR_WARNING),

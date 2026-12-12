@@ -1,26 +1,9 @@
 use super::*;
 
-struct Fixture {
-    db: Db,
-    path: PathBuf,
+fn fixture() -> DbFixture {
+    DbFixture::new("configuration_reads")
 }
-impl Fixture {
-    fn new() -> Self {
-        let path = tmp_db_path("configuration_reads");
-        Self {
-            db: Db::open(&path, 2).unwrap(),
-            path,
-        }
-    }
-    async fn scope(&self) -> ConfigurationScope {
-        ConfigurationScope::Guild(enroll_guild(&self.db, 10, 100).await.unwrap().unwrap())
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
-    }
-}
+
 async fn reads(db: &Db, scope: ConfigurationScope) -> Vec<Result<()>> {
     vec![
         get_enrolled_rule(db, scope.clone(), "absent")
@@ -47,8 +30,8 @@ fn same_json(a: impl serde::Serialize, b: impl serde::Serialize) {
 
 #[tokio::test]
 async fn configuration_reads_reject_stale_and_forged_scopes_even_for_missing_rows() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     let ConfigurationScope::Guild(original) = &scope else {
         unreachable!()
     };
@@ -92,8 +75,8 @@ async fn configuration_reads_reject_stale_and_forged_scopes_even_for_missing_row
 
 #[tokio::test]
 async fn configuration_layers_preserve_global_guild_order_and_exact_key_semantics() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     for (guild, label) in [(0, "global"), (10, "guild"), (20, "foreign")] {
         let mut rule = crate::defaults::default_rules()[0].clone();
         rule.enabled = guild != 0;
@@ -196,8 +179,8 @@ async fn configuration_layers_preserve_global_guild_order_and_exact_key_semantic
 
 #[tokio::test]
 async fn configuration_reads_preserve_versions_and_refuse_unavailable_membership_or_low_floor() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     let before = get_primary_versions(&f.db).await.unwrap();
     f.db.with_conn(|conn| conn.execute_batch_bounded("CREATE TRIGGER reject_config_read_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'read wrote receipt'); END", 64 * 1024 * 1024)).await.unwrap();
     for captured in [scope.clone(), ConfigurationScope::Global] {
@@ -230,8 +213,8 @@ async fn configuration_reads_preserve_versions_and_refuse_unavailable_membership
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configuration_read_keeps_prior_membership_without_waiting_for_the_writer() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     let writer_db = f.db.clone();
     let (locked, ready) = tokio::sync::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
@@ -265,8 +248,8 @@ async fn configuration_read_keeps_prior_membership_without_waiting_for_the_write
 
 #[tokio::test]
 async fn configuration_layers_are_coherent_during_concurrent_updates() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     for g in [0, 10] {
         upsert_template(&f.db, g, "paired", "0").await.unwrap();
     }
@@ -295,8 +278,8 @@ async fn configuration_layers_are_coherent_during_concurrent_updates() {
 
 #[tokio::test]
 async fn web_config_snapshot_matches_layer_helpers_without_receipts() {
-    let f = Fixture::new();
-    let scope = f.scope().await;
+    let f = fixture();
+    let scope = f.scope(10).await;
     f.db.with_conn(|conn| {
         conn.execute_batch_bounded(
             "CREATE TRIGGER reject_config_read_receipt BEFORE INSERT ON mutation_receipts BEGIN SELECT RAISE(ABORT,'read wrote receipt'); END", 64 * 1024 * 1024,

@@ -1,28 +1,13 @@
 use super::*;
 use crate::db::guild_stores::*;
 
-struct Fixture {
-    db: Db,
-    path: PathBuf,
-}
-impl Fixture {
-    fn new() -> Self {
-        let path = tmp_db_path("guild_stores");
-        Self {
-            db: Db::open(&path, 2).unwrap(),
-            path,
-        }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        cleanup_db(&self.path);
-    }
+fn fixture() -> DbFixture {
+    DbFixture::new("guild_stores")
 }
 
 #[tokio::test]
 async fn catalog_is_empty_and_does_not_adopt_settings_or_memberships() {
-    let f = Fixture::new();
+    let f = fixture();
     patch_settings(&f.db, 10, Some(Some("?".into())), None, None)
         .await
         .unwrap();
@@ -49,7 +34,7 @@ async fn catalog_is_empty_and_does_not_adopt_settings_or_memberships() {
 
 #[tokio::test]
 async fn shared_and_dedicated_placements_persist_without_rerouting_or_rebinding() {
-    let f = Fixture::new();
+    let f = fixture();
     let shared = StoreId::new();
     let dedicated = StoreId::new();
     register_store(&f.db, shared.clone(), StorePolicy::Shared)
@@ -130,7 +115,7 @@ async fn shared_and_dedicated_placements_persist_without_rerouting_or_rebinding(
 
 #[tokio::test]
 async fn catalog_policy_lookups_return_matching_shared_or_dedicated_rows() {
-    let f = Fixture::new();
+    let f = fixture();
     assert!(shared_store_registration(&f.db).await.unwrap().is_none());
     assert!(
         dedicated_store_registration(&f.db, 20)
@@ -176,7 +161,7 @@ async fn catalog_policy_lookups_return_matching_shared_or_dedicated_rows() {
 
 #[tokio::test]
 async fn catalog_retries_and_reads_are_receipt_free_and_preserve_versions() {
-    let f = Fixture::new();
+    let f = fixture();
     let id = StoreId::new();
     let before = get_primary_versions(&f.db).await.unwrap();
     let registration = register_store(&f.db, id.clone(), StorePolicy::Shared)
@@ -232,7 +217,7 @@ async fn catalog_retries_and_reads_are_receipt_free_and_preserve_versions() {
 
 #[tokio::test]
 async fn concurrent_initial_placements_choose_one_store_and_matching_retries_agree() {
-    let f = Fixture::new();
+    let f = fixture();
     let a = StoreId::new();
     let b = StoreId::new();
     for id in [&a, &b] {
@@ -271,7 +256,7 @@ async fn catalog_rejects_invalid_ids_missing_stores_and_broken_references() {
     ] {
         assert!(StoreId::parse(text).is_err());
     }
-    let f = Fixture::new();
+    let f = fixture();
     let id = StoreId::new();
     assert_eq!(StoreId::parse(id.as_str()).unwrap(), id);
     assert!(matches!(
@@ -318,7 +303,7 @@ async fn catalog_rejects_invalid_ids_missing_stores_and_broken_references() {
 
 #[tokio::test]
 async fn catalog_sql_constraints_do_not_depend_on_foreign_key_pragmas() {
-    let f = Fixture::new();
+    let f = fixture();
     let id = StoreId::parse("11111111111111111111111111111111").unwrap();
     register_store(&f.db, id.clone(), StorePolicy::Dedicated { guild_id: 10 })
         .await
@@ -437,7 +422,7 @@ async fn guild_move_migration_starts_with_empty_fences() {
 
 #[tokio::test]
 async fn guild_configuration_writers_fail_inside_the_move_fence_transaction() {
-    let f = Fixture::new();
+    let f = fixture();
     upsert_template(&f.db, 10, "ban", "before").await.unwrap();
     upsert_log_channel(&f.db, 10, "automod", 55).await.unwrap();
     let destination = StoreId::new();
@@ -477,7 +462,7 @@ async fn guild_configuration_writers_fail_inside_the_move_fence_transaction() {
 async fn cached_guild_fences_use_one_read_without_reserving_the_writer() {
     let probe = Arc::new(crate::db_compat::StartupProbe::default());
     let _guard = crate::db_compat::enter_startup_probe(Some(probe.clone()));
-    let f = Fixture::new();
+    let f = fixture();
     let destination = StoreId::parse(&format!("{:032x}", 9u128)).unwrap();
     register_store(&f.db, destination, StorePolicy::Shared)
         .await
@@ -516,7 +501,7 @@ async fn cached_guild_fences_use_one_read_without_reserving_the_writer() {
 
 #[tokio::test]
 async fn unfenced_guild_capabilities_refuse_fenced_and_cross_guild_writes() {
-    let f = Fixture::new();
+    let f = fixture();
     let store = StoreId::parse(&format!("{:032x}", 12u128)).unwrap();
     register_store(&f.db, store.clone(), StorePolicy::Shared)
         .await

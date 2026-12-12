@@ -115,14 +115,7 @@ async fn onboarding_case_uses_the_legacy_payload_and_survives_legacy_backfill() 
             evidence: data.evidence.clone(),
         }
     );
-    let reader = GuildDataStore::open(
-        GuildStoreOptions {
-            read_only: true,
-            ..f.options()
-        },
-        reg,
-    )
-    .unwrap();
+    let reader = f.open_reader(reg);
     assert_eq!(
         reader.case(scope.clone(), id, limits).await.unwrap(),
         Some(data.clone())

@@ -24,6 +24,16 @@ impl Fixture {
     fn options(&self) -> GuildStoreOptions {
         options(&self.store_path)
     }
+    fn open_reader(&self, registration: StoreRegistration) -> GuildDataStore {
+        GuildDataStore::open(
+            GuildStoreOptions {
+                read_only: true,
+                ..self.options()
+            },
+            registration,
+        )
+        .unwrap()
+    }
     async fn registration(&self, id: StoreId, policy: StorePolicy) -> StoreRegistration {
         register_store(&self.catalog, id, policy).await.unwrap()
     }
@@ -151,14 +161,7 @@ async fn writable_store_queues_for_the_writer_lock_like_the_bot_core() {
         core,
         "concurrent bot writes to one guild store must wait for each other like core writes"
     );
-    let reader = GuildDataStore::open(
-        GuildStoreOptions {
-            read_only: true,
-            ..f.options()
-        },
-        reg,
-    )
-    .unwrap();
+    let reader = f.open_reader(reg);
     assert!(
         busy_timeout_ms(reader.test_db()).await < core,
         "a read-only store keeps the short API wait"
