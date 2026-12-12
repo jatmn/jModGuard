@@ -629,6 +629,8 @@ if should_run contracts; then
   node scripts/ci-workflow-test.mjs
   run_node_test scripts/check-test-flakes.test.mjs || exit $?
   node scripts/check-test-flakes.mjs contracts
+  node tools/agent-evals/run.mjs
+  run_node_test tools/agent-evals/run.test.mjs || exit $?
 fi
 
 if should_run contracts; then

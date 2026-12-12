@@ -1684,10 +1684,20 @@ try {
   const record = name => `printf '%s\\n' ${name} >>"$AFFECTED_CALLS"\n`;
   const contractGates = ["select-checks-test.sh", "check-pinned-facts.sh", "check-smt-models.sh", "check-shellcheck.sh", "public-install-acceptance-test.sh", "dependabot-config-test.sh"];
   for (const gate of contractGates) fs.writeFileSync(path.join(repo, "scripts", gate), record(gate));
-  const nodeContractGates = ["ci-workflow-test.mjs", "check-test-flakes.test.mjs", "check-test-flakes.mjs"];
+  const nodeContractGates = [
+    "scripts/ci-workflow-test.mjs",
+    "scripts/check-test-flakes.test.mjs",
+    "scripts/check-test-flakes.mjs",
+    "tools/agent-evals/run.mjs",
+    "tools/agent-evals/run.test.mjs",
+  ];
   for (const gate of nodeContractGates) {
-    fs.writeFileSync(path.join(repo, "scripts", gate),
-      `import fs from "node:fs";\nfs.appendFileSync(process.env.AFFECTED_CALLS, ${JSON.stringify(gate + "\n")});\n`);
+    const abs = path.join(repo, gate);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(
+      abs,
+      `import fs from "node:fs";\nfs.appendFileSync(process.env.AFFECTED_CALLS, ${JSON.stringify(gate + "\n")});\n`,
+    );
   }
   // The first browser gate stops the run once the selection has been reported.
   fs.writeFileSync(path.join(repo, "scripts/require-host-eslint-node.sh"), record("require-host-eslint-node.sh") + "exit 7\n");

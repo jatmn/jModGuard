@@ -1,4 +1,4 @@
-.PHONY: help verify-fast check-fmt check-core check-runtime check-bot check-api check-updater check-frontend check-contracts check-boundaries check-dylint check-smt check-supply-chain check-affected
+.PHONY: help verify-fast check-fmt check-core check-runtime check-bot check-api check-updater check-frontend check-contracts check-boundaries check-dylint check-smt check-supply-chain check-affected eval-agent
 
 help:
 	@printf '%s\n' \
@@ -10,12 +10,13 @@ help:
 	  '  make check-api         webui build + clippy (both feature modes) + api tests + doctests' \
 	  '  make check-updater     clippy + tests + doctests for jmodguard-updater' \
 	  '  make check-frontend    ESLint + TypeScript check + frontend test suites' \
-	  '  make check-contracts   contracts lane (workflow, flakes, select-checks, facts, smt, shellcheck)' \
+	  '  make check-contracts   contracts lane (workflow, flakes, select-checks, facts, smt, shellcheck, evals)' \
 	  '  make check-boundaries  service/dependency boundary checks' \
 	  '  make check-dylint      repo-owned + upstream Dylint lints (includes scalar_clip, untyped_web_json)' \
 	  '  make check-smt         Z3 SMT-LIB2 formal model verification' \
 	  '  make check-supply-chain cargo-deny (--workspace) + cargo-audit' \
-	  '  make check-affected    run all CI-selected groups for current checkout'
+	  '  make check-affected    run all CI-selected groups for current checkout' \
+	  '  make eval-agent        deterministic offline governance evals and canary tests'
 
 verify-fast: check-fmt check-boundaries
 	bash scripts/check-pinned-facts.sh
@@ -60,3 +61,7 @@ check-supply-chain:
 
 check-affected:
 	bash scripts/ci-preflight.sh --affected
+
+eval-agent:
+	node tools/agent-evals/run.mjs
+	node --test tools/agent-evals/run.test.mjs
