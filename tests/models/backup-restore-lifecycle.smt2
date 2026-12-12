@@ -1,0 +1,166 @@
+(set-logic QF_LIA)
+; Formal verification of the destructive restore lifecycle in
+; src/backup/engine.rs (apply_restore_to_deployment, apply_archive_contents,
+; recover_interrupted_restore_before_open / _on_startup) and the durable
+; `meta.restore_fence` barrier armed by the bot job
+; (crates/bot/src/backup_control.rs) and the direct API path
+; (crates/api/src/web/backups.rs).
+;
+; Each step is an instant on one timeline. Success path order:
+;   arm fence -> confirm fence -> verify pre-restore backup -> write journal
+;   -> first destructive write .. last replay write -> bootstrap clears fence
+;   -> all post-restore steps done -> clear journal.
+; Live content: 0 = original, 1 = partial, 2 = restored archive.
+
+(declare-const arm_ok Bool)
+(declare-const t_arm Int)
+(declare-const t_check Int)
+(declare-const t_verify Int)
+(declare-const t_journal Int)
+(declare-const t_first Int)
+(declare-const t_last Int)
+(declare-const t_clear_fence Int)
+(declare-const t_done Int)
+(declare-const t_clear_journal Int)
+
+(assert (and (< t_arm t_check)
+             (< t_check t_verify)
+             (< t_verify t_journal)
+             (< t_journal t_first)
+             (<= t_first t_last)
+             (< t_last t_clear_fence)
+             (< t_clear_fence t_done)))
+
+; restore_fence is '1' from a successful arm until bootstrap deletes it.
+(define-fun fenced ((t Int)) Bool
+  (and arm_ok (<= t_arm t) (< t t_clear_fence)))
+
+; The engine confirms the fence (is_restore_fenced) before any live mutation.
+(define-fun engine_confirms () Bool (fenced t_check))
+
+; A receipt-gated writer in another process (mutation receipts and the lease
+; CAS both read `restore_fence`) lands its write only while unfenced.
+(declare-const t_write Int)
+(define-fun lands ((t Int)) Bool (not (fenced t)))
+(define-fun mid_replay ((t Int)) Bool (and (<= t_first t) (<= t t_last)))
+
+; 1. With the engine's fence check, no outside write lands between the first
+;    and last replay write (unsat).
+(push)
+(assert engine_confirms)
+(assert (mid_replay t_write))
+(assert (lands t_write))
+(check-sat)
+(pop)
+
+; 2. Counterexample when the arm fails and the failure is ignored (sat): the
+;    callers discard set_restore_fence errors, so without the engine check a
+;    replay can run with an outside writer mixing rows into it.
+(push)
+(assert (not arm_ok))
+(assert (mid_replay t_write))
+(assert (lands t_write))
+(check-sat)
+(get-value (arm_ok t_first t_write t_last))
+(pop)
+
+; Crash consistency. A crash at `t_crash` stops the process. On the next start
+; a present journal makes recovery replay the verified pre-restore backup
+; (original content) or fail startup closed; it never serves live content.
+; Without a journal the process serves whatever is live.
+(declare-const t_crash Int)
+(define-fun content_at ((t Int)) Int
+  (ite (< t t_first) 0 (ite (< t t_done) 1 2)))
+(define-fun journal_at ((t Int) (cleared Int)) Bool
+  (and (<= t_journal t) (< t cleared)))
+(define-fun serves_partial ((cleared Int)) Bool
+  (and (not (journal_at t_crash cleared))
+       (= (content_at t_crash) 1)))
+
+; 3. Clearing the journal only after every post-restore step means a restart
+;    never serves partial content (unsat).
+(push)
+(assert (> t_clear_journal t_done))
+(assert (serves_partial t_clear_journal))
+(check-sat)
+(pop)
+
+; 4. Counterexample to clearing the journal before the post-restore steps
+;    finish (sat): a crash in between restarts on partial content.
+(push)
+(assert (and (> t_clear_journal t_last) (< t_clear_journal t_done)))
+(assert (serves_partial t_clear_journal))
+(check-sat)
+(get-value (t_first t_last t_clear_journal t_crash t_done))
+(pop)
+
+; 5. Rollback (unsat). A failure at `t_fail` after the first destructive write
+;    replays the pre-restore backup, which ends at `t_rb_done` with original
+;    content. On success the journal is cleared after that; when the rollback
+;    fails the journal is rewritten (tmp file + rename, never absent) with
+;    status recovery_required and kept. A crash anywhere still never serves
+;    partial content.
+(push)
+(declare-const t_fail Int)
+(declare-const t_rb_done Int)
+(declare-const rb_ok Bool)
+(declare-const t_rb_clear Int)
+(assert (and (<= t_first t_fail) (< t_fail t_done) (< t_fail t_rb_done)))
+(assert (=> rb_ok (> t_rb_clear t_rb_done)))
+(define-fun rb_content ((t Int)) Int
+  (ite (< t t_first) 0 (ite (and rb_ok (>= t t_rb_done)) 0 1)))
+(define-fun rb_journal ((t Int)) Bool
+  (and (<= t_journal t) (or (not rb_ok) (< t t_rb_clear))))
+(assert (not (rb_journal t_crash)))
+(assert (= (rb_content t_crash) 1))
+(check-sat)
+(pop)
+
+; 6. Evidence cleanup never deletes a key it must keep (unsat). Rollback deletes
+;    keys this restore wrote that did not exist before; a successful restore of
+;    an archive with evidence deletes keys that existed before and are absent
+;    from every restored journal.
+(push)
+(declare-const pre_existing Bool)
+(declare-const written Bool)
+(declare-const restored Bool)
+(declare-const rolled_back Bool)
+(define-fun deleted () Bool
+  (ite rolled_back
+       (and written (not pre_existing))
+       (and pre_existing (not restored))))
+(define-fun must_keep () Bool
+  (ite rolled_back pre_existing restored))
+(assert deleted)
+(assert must_keep)
+(check-sat)
+(pop)
+
+; Guild writer epoch across a restore. Replay skips archived
+; `guild_writer_epoch` rows (src/backup/sql.rs) and the core lease meta keys are
+; preserved, so the store is stamped with the live generation afterwards. A
+; guild commit needs epoch == the generation it captured at checkout. Work
+; from the live generation itself was drained before the fence went up
+; (bot pause + drain); this part covers writers from older generations.
+(declare-const g_live Int)
+(declare-const g_old Int)
+(declare-const g_archived Int)
+(assert (and (>= g_old 1) (> g_live g_old) (>= g_archived 0)))
+
+; 7. After restore the epoch is the live generation, so an older-generation
+;    writer cannot commit (unsat).
+(push)
+(define-fun epoch_after_restore () Int g_live)
+(assert (= epoch_after_restore g_old))
+(check-sat)
+(pop)
+
+; 8. Counterexample to replaying the archived epoch (sat): an archive taken
+;    under the old generation rewinds the epoch and readmits that writer.
+(push)
+(define-fun epoch_if_replayed () Int g_archived)
+(assert (= g_archived g_old))
+(assert (= epoch_if_replayed g_old))
+(check-sat)
+(get-value (g_live g_old g_archived))
+(pop)

@@ -935,6 +935,23 @@ where
         )));
     }
 
+    // Replay runs only behind the durable fence. It blocks receipt-gated writes
+    // and the lease renewal CAS in every process until bootstrap clears it.
+    // Callers arm it when they enter maintenance; refuse if that did not land.
+    match core.is_restore_fenced().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
+                "restore_fence is not armed; refusing to replay outside maintenance"
+            )));
+        }
+        Err(error) => {
+            return Err(RestoreApplyError::RejectedBeforeMutation(
+                error.context("failed to confirm restore_fence before restore"),
+            ));
+        }
+    }
+
     // Preserve FULL live backup/restore audit history (including the preview entry
     // for this restore) and fail closed if the snapshot read fails.
     let preserved_audit = crate::db::list_all_backup_audit(core)

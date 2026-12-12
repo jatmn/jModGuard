@@ -308,7 +308,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   stores, and evidence are consistent without blocking ordinary read traffic.
   Restores validate checksums and schema compatibility, require a dry-run
   preview and exact typed confirmation, enter a maintenance window (pausing bot
-  writes/action queue and returning `503` on non-backup API routes), create and
+  writes/action queue and returning `503` on non-backup API routes), confirm the
+  durable restore fence is armed (a restore that cannot confirm it is refused
+  before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure.
