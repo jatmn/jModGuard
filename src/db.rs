@@ -178,6 +178,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0037_ban_moderator_names.sql"),
     ),
     (38, include_str!("../migrations/0038_ban_subject_date.sql")),
+    (
+        39,
+        include_str!("../migrations/0039_settings_move_fences.sql"),
+    ),
 ];
 
 /// Completed core schema required by service startup and release observations.
@@ -805,11 +809,11 @@ impl Db {
                 clear_bootstrap_complete(bootstrap)?;
             }
             migrate_conn(bootstrap).context("post-restore core migration")?;
-            write_terminal_defaults_meta(bootstrap, &opts_defaults)
+            let active = write_terminal_defaults_meta(bootstrap, &opts_defaults)
                 .context("post-restore terminal defaults")?;
-            seed_globals_conn(bootstrap, &default_prefix, retention_days, &opts_defaults)
+            seed_globals_conn(bootstrap)
                 .context("post-restore seed globals")?;
-            heal_default_guild_settings_conn(bootstrap, &opts_defaults)
+            heal_default_guild_settings_conn(bootstrap, &active)
                 .context("post-restore heal guild settings")?;
             {
                 let tx = bootstrap.transaction_immediate()?;
@@ -1212,17 +1216,11 @@ impl Db {
                     // Bot is authority for terminal defaults: sync from config every
                     // migrate-open so both processes resolve empty global fields from
                     // the same durable meta row (not each process's config.toml).
-                    write_terminal_defaults_meta(bootstrap, &opts_defaults)
+                    let active = write_terminal_defaults_meta(bootstrap, &opts_defaults)
                         .context("terminal defaults")?;
-                    seed_globals_conn(
-                        bootstrap,
-                        &opts.default_prefix,
-                        opts.retention_days,
-                        &opts_defaults,
-                    )
-                    .context("seed_globals")?;
+                    seed_globals_conn(bootstrap).context("seed_globals")?;
                     // Idempotent when guild_settings changed; skipped via checksum when not.
-                    heal_default_guild_settings_conn(bootstrap, &opts_defaults)
+                    heal_default_guild_settings_conn(bootstrap, &active)
                         .context("heal_guild_settings")?;
                 } else {
                     // One primary-routed snapshot is the API readiness barrier.

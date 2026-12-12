@@ -1003,7 +1003,11 @@ async fn pending_ban_fences_cleanup_until_verified_or_failed() {
     );
 }
 
-fn observed(user_id: i64, joined_at_ms: Option<i64>, observed_at_ms: i64) -> MemberObservation {
+pub(super) fn observed(
+    user_id: i64,
+    joined_at_ms: Option<i64>,
+    observed_at_ms: i64,
+) -> MemberObservation {
     MemberObservation {
         user_id,
         username: None,
