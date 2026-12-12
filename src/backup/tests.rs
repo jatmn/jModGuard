@@ -1152,11 +1152,20 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     startup_recovery_after_crash(false, true).await;
 }
 
-/// Before-open recovery whose final fence clear reports an error (possibly
-/// after it committed) puts the fence back and keeps the journal.
+/// Before-open recovery removes its journal while still fenced, so a fence
+/// clear that then reports an error (possibly after it committed) strands no
+/// replay: startup refuses once and the next start has nothing to recover.
 #[tokio::test]
-async fn startup_recovery_rearms_the_fence_when_its_clear_fails() {
-    startup_recovery_after_crash_with(false, false, true).await;
+async fn startup_recovery_removes_the_journal_before_clearing_the_fence() {
+    startup_recovery_after_crash_with(false, false, true, false).await;
+}
+
+/// Recreating a missing core `meta` and arming its fence is one transaction:
+/// when the fence insert fails, `meta` stays absent, so fence-gated writers
+/// keep failing instead of reading a missing fence row as clear.
+#[tokio::test]
+async fn startup_recovery_recreates_meta_and_its_fence_together() {
+    startup_recovery_after_crash_with(true, false, false, true).await;
 }
 
 /// The core restore_fence value read straight from the database file.
@@ -1174,13 +1183,14 @@ async fn raw_restore_fence(core_path: &std::path::Path) -> Option<String> {
 }
 
 async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
-    startup_recovery_after_crash_with(drop_meta, journal_fails, false).await;
+    startup_recovery_after_crash_with(drop_meta, journal_fails, false, false).await;
 }
 
 async fn startup_recovery_after_crash_with(
     drop_meta: bool,
     journal_fails: bool,
     clear_fails: bool,
+    meta_arm_fails: bool,
 ) {
     let dir = TempFixtureDir::new("startup-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, true);
@@ -1332,8 +1342,64 @@ async fn startup_recovery_after_crash_with(
             format!("{error:#}").contains("injected restore_fence clear failure"),
             "{error:#}"
         );
+        // The journal went first, while the fence was armed; the clear itself
+        // committed before the reported failure.
+        assert!(!recovery_dir.join("pending-restore.json").exists());
+        assert_eq!(raw_restore_fence(&core_path).await, None);
+        assert!(
+            !recover_interrupted_restore_before_open(
+                &db_cfg,
+                &GuildStoresConfig::default(),
+                &ev_cfg,
+                &recovery_dir,
+            )
+            .await
+            .unwrap()
+        );
+        return;
+    }
+    if meta_arm_fails {
+        let hooks = super::engine::RestoreTestHooks {
+            fail_meta_fence_insert: true,
+            ..super::engine::RestoreTestHooks::default()
+        };
+        let error = super::engine::RESTORE_TEST_HOOKS
+            .scope(
+                hooks,
+                recover_interrupted_restore_before_open(
+                    &db_cfg,
+                    &GuildStoresConfig::default(),
+                    &ev_cfg,
+                    &recovery_dir,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed to recreate core meta"),
+            "{error:#}"
+        );
+        let raw = libsql::Builder::new_local(&core_path)
+            .build()
+            .await
+            .unwrap();
+        let meta_tables: i64 = raw
+            .connect()
+            .unwrap()
+            .query(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(meta_tables, 0, "meta must not exist without its fence row");
         assert!(recovery_dir.join("pending-restore.json").exists());
-        assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
     }
     if journal_fails {
         // Startup fails closed and keeps the journal; the next start retries.
@@ -1388,6 +1454,11 @@ async fn startup_recovery_after_crash_with(
         hooks.fence_at_core_prepare.lock().as_deref(),
         Some("1"),
         "the core database must be prepared fenced"
+    );
+    assert_eq!(
+        hooks.fence_at_journal_clear.lock().as_deref(),
+        Some("1"),
+        "the journal must be removed while fenced"
     );
     assert_eq!(
         hooks.fence_at_core_rows.lock().as_deref(),
@@ -1755,6 +1826,10 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 format!("{stuck:#}").contains("could not be removed"),
                 "{stuck:#}"
             );
+            assert_eq!(
+                recovery_hooks.fence_at_journal_clear.lock().as_deref(),
+                Some("1")
+            );
             // Recovery armed the fence before its first core row.
             assert_eq!(
                 recovery_hooks.fence_at_core_rows.lock().as_deref(),
@@ -1791,6 +1866,8 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 Some(true),
                 "the rollback replay must start fenced"
             );
+            assert_eq!(hooks.fence_at_journal_clear.lock().as_deref(), Some("1"));
+            assert!(!core.is_restore_fenced().await.unwrap());
             assert!(!journal_path.exists());
         }
         assert_eq!(event_data(&core).await, "archived,live-only");
@@ -2040,6 +2117,9 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
     // The journal stays until bootstrap, the audit merge and every guild
     // store migration have finished.
     assert_eq!(*hooks.journal_at_finalize.lock(), Some(true));
+    // Bootstrap cleared the fence for finalization; it is back on for the
+    // journal removal and cleared afterwards.
+    assert_eq!(hooks.fence_at_journal_clear.lock().as_deref(), Some("1"));
     assert!(observed.contains(&RestorePhase::Bootstrapping));
     assert_eq!(observed.last(), Some(&RestorePhase::Complete));
     assert!(!journal_path.exists());

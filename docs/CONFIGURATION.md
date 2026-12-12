@@ -333,7 +333,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   stays in maintenance, because the next start would replay the pre-restore
   backup over any later write. Startup recovery arms the fence before it
   verifies the pre-restore backup, keeps it armed if the recovery fails, and
-  refuses to start if it cannot remove the journal. After a successful restore of an archive that includes
+  refuses to start if it cannot remove the journal. Restores, rollbacks and
+  startup recovery remove the journal with the fence armed and clear the fence
+  only after the removal, so a failed removal leaves the fence on. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are
   removed. If any store's restored evidence cannot be listed at that point,
   that cleanup is skipped and logged, and the objects are left in place.
