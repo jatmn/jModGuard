@@ -2012,9 +2012,19 @@ async fn run_restore_directly(
                 rec
             });
             if recovery_required {
-                let _ = app.db.set_restore_fence(true).await;
+                let message = match app.db.set_restore_fence(true).await {
+                    Ok(()) => msg,
+                    Err(error) => {
+                        tracing::error!(
+                            "restore needs recovery and restore_fence could not be armed: {error:#}"
+                        );
+                        format!(
+                            "{msg} The restore fence could not be armed, so other processes can still write until the bot restarts and recovers."
+                        )
+                    }
+                };
                 RestoreJobOutcome::RecoveryRequired {
-                    message: msg,
+                    message,
                     pre_restore: pre_record,
                 }
             } else {

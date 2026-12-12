@@ -1109,8 +1109,11 @@ where
             // Bootstrap deletes restore_fence before the audit merge and guild
             // store migration, so a late failure can arrive unfenced. Re-arm
             // before any rollback database write. If that fails, replay
-            // nothing: the journal stays and startup recovery replays before
-            // any writer starts.
+            // nothing: the journal stays as recovery_required and the live
+            // database keeps the restored content. Until the next start
+            // recovers from the journal, a fence-gated writer in another
+            // process can still land (the recovery replay then discards it);
+            // the callers try to arm the fence again and report a failure.
             let rearmed = core.set_restore_fence(true).await;
             #[cfg(test)]
             let rearmed = if RESTORE_TEST_HOOKS

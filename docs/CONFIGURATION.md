@@ -314,9 +314,13 @@ deployment backups from **Administration → Database backups** (`/administratio
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure. The
-  rollback re-arms the restore fence first; if it cannot, it changes nothing
-  and leaves the restore journal for startup recovery to replay the
-  pre-restore backup.
+  rollback re-arms the restore fence first. If it cannot, it does not replay
+  the pre-restore backup: evidence objects the restore added are still
+  removed, the live database keeps the restored content, and the restore
+  journal is marked `recovery_required`. The bot stays in maintenance and the
+  next start replays the pre-restore backup from the journal. If the fence
+  still cannot be armed, the restore job's error says so, because other
+  processes can write until that restart.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.
