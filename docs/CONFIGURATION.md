@@ -311,17 +311,17 @@ deployment backups from **Administration → Database backups** (`/administratio
   writes/action queue and returning `503` on non-backup API routes), confirm the
   durable restore fence is armed (a restore that cannot confirm it is refused
   before any change), list the evidence every configured guild store already
-  holds (a store that cannot be opened or listed, including a briefly
-  unreachable remote store the archive does not touch, refuses the restore
-  before any change), create and
+  holds when the archive includes evidence (a store that cannot be opened or
+  listed, including a briefly unreachable remote store the archive does not
+  touch, refuses the restore before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure. The
   rollback re-arms the restore fence first. If it cannot, it does not replay
   the pre-restore backup: it still tries to remove evidence objects the
   restore added (a failed removal is logged and the object is left behind),
-  the live database keeps the restored content, and the restore journal is
-  marked `recovery_required`. The bot stays in maintenance. For a restore the
+  the live database stays as the failed restore left it, which may be only
+  part of the archive, and the restore journal is marked `recovery_required`. The bot stays in maintenance. For a restore the
   bot ran, the next bot start arms the fence and replays the pre-restore
   backup from the journal. A restore the API ran directly (no bot link) keeps
   its journal in the API's temporary backup directory, which startup does not
@@ -330,8 +330,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   processes can write until that restart. If the journal cannot be removed
   after a restore or a rollback, the job is not reported as a success and
   stays in maintenance, because the next start would replay the pre-restore
-  backup over any later write. Startup recovery that cannot remove the
-  journal refuses to start. After a successful restore of an archive that includes
+  backup over any later write. Startup recovery arms the fence before it
+  verifies the pre-restore backup, keeps it armed if the recovery fails, and
+  refuses to start if it cannot remove the journal. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are
   removed. If any store's restored evidence cannot be listed at that point,
   that cleanup is skipped and logged, and the objects are left in place.

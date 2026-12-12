@@ -43,6 +43,11 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fence_at_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
+    /// Make the directory sync after the pre-apply journal rename fail.
+    pub(crate) fail_journal_write_sync: bool,
+    /// The core restore_fence value when before-open recovery is about to
+    /// prepare the core database.
+    pub(crate) fence_at_core_prepare: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     /// Make listing a store's evidence after a successful restore fail.
     pub(crate) fail_post_restore_evidence_listing: bool,
     /// The core restore_fence value when startup recovery began replaying.
@@ -819,6 +824,13 @@ fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<
     file.sync_all()?;
     drop(file);
     std::fs::rename(&tmp, &final_path)?;
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_journal_write_sync)
+        .unwrap_or(false)
+    {
+        anyhow::bail!("injected journal directory sync failure");
+    }
     sync_dir(dir)?;
     Ok(())
 }
@@ -830,6 +842,15 @@ async fn probe_fence_at_core_rows(conn: &libsql::Connection) {
     let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_core_rows.clone()) else {
         return;
     };
+    probe_fence_into(conn, slot).await;
+}
+
+/// Test-only: record the core restore_fence value into `slot` once.
+#[cfg(test)]
+async fn probe_fence_into(
+    conn: &libsql::Connection,
+    slot: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+) {
     if slot.lock().is_some() {
         return;
     }
@@ -875,11 +896,27 @@ fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("injected journal removal failure"));
     }
     match std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Already gone, possibly by an earlier unlink whose sync failed: sync
+        // now so that removal is durable too.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         other => other?,
     }
     // Make the unlink durable, so the journal cannot reappear after power loss.
     sync_dir(dir)
+}
+
+/// Startup found no journal: make sure that absence is durable, since an
+/// earlier removal may have failed to sync, before serving.
+fn confirm_no_pending_journal(recovery_dir: &Path) -> Result<()> {
+    if recovery_dir.is_dir() {
+        sync_dir(recovery_dir).with_context(|| {
+            format!(
+                "failed to sync restore recovery directory {}",
+                recovery_dir.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Flush a directory entry change (create, rename, unlink) to disk.
@@ -970,7 +1007,7 @@ impl std::fmt::Display for RestoreApplyError {
                     None => write!(f, "restore was applied")?,
                     Some(cause) => write!(
                         f,
-                        "restore failed ({cause}) and automatic rollback succeeded"
+                        "restore failed ({cause}) and the live deployment has its pre-restore content"
                     )?,
                 }
                 write!(
@@ -1101,7 +1138,14 @@ where
     let mut pre_existing_evidence_keys: HashSet<String> = HashSet::new();
     // A store whose existing keys cannot be listed refuses the restore: a
     // rollback would otherwise treat its pre-existing objects as new and delete them.
-    for reg in tenant.configured_stores() {
+    // Without evidence in the archive nothing is written or cleaned up, so
+    // the snapshot is not needed.
+    let evidence_stores = if preview.evidence.included {
+        tenant.configured_stores()
+    } else {
+        Vec::new()
+    };
+    for reg in evidence_stores {
         let journal = async {
             let (db, _) = tenant.open_store_raw_for_backup(reg.id(), true).await?;
             let conn = db.connect()?;
@@ -1159,9 +1203,22 @@ where
         pre_restore_sha256: pre_restore.archive_sha256.clone(),
         status: "applying".to_owned(),
     };
-    write_pending_journal(journal_dir, &journal)
-        .context("failed to persist restore recovery journal before apply")
-        .map_err(RestoreApplyError::RejectedBeforeMutation)?;
+    if let Err(error) = write_pending_journal(journal_dir, &journal) {
+        let error = error.context("failed to persist restore recovery journal before apply");
+        // The journal may be in place even though the write failed (the rename
+        // landed, its sync did not). Left there, the next start would replay the
+        // pre-restore backup over writes accepted after this refusal.
+        if let Err(journal_error) = clear_pending_journal(journal_dir) {
+            return Err(RestoreApplyError::JournalNotCleared {
+                cause: Some(format!(
+                    "{error:#}; the restore was refused before any change"
+                )),
+                journal_error: journal_error.to_string(),
+                pre_restore_backup: Box::new(pre_restore),
+            });
+        }
+        return Err(RestoreApplyError::RejectedBeforeMutation(error));
+    }
 
     // 3. Apply archive to core, guild stores, and evidence, then migrate/bootstrap.
     let mut written_evidence_keys: Vec<String> = Vec::new();
@@ -1375,6 +1432,7 @@ pub async fn recover_interrupted_restore_before_open(
 ) -> Result<bool> {
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
     if !journal_path.exists() {
+        confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }
     let raw = std::fs::read(&journal_path)
@@ -1385,15 +1443,6 @@ pub async fn recover_interrupted_restore_before_open(
         restore_id = %journal.id,
         status = %journal.status,
         "detected interrupted database restore before DB open; replaying verified pre-restore snapshot"
-    );
-    let pre_path = journal.pre_restore_path.clone();
-    let expected_sha = journal.pre_restore_sha256.clone();
-    let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
-        .await?
-        .context("persisted pre-restore backup failed verification during startup recovery")?;
-    ensure!(
-        verified.archive_sha256 == expected_sha,
-        "persisted pre-restore backup checksum mismatch during startup recovery"
     );
 
     let core_remote = !db_cfg.url.trim().is_empty();
@@ -1409,10 +1458,13 @@ pub async fn recover_interrupted_restore_before_open(
             .await
             .context("failed opening local core DB for startup restore recovery")?
     };
-    // Fence other processes before the first recovery write. Replay keeps the
-    // live restore_fence row, so it stays armed until recovery clears it. A
-    // restore never drops `meta`; if it is missing anyway there is nothing to
-    // arm yet, and the fence is armed as soon as the core replay recreates it.
+    // Fence other processes before verifying and replaying: any write they
+    // made from here on would be replaced by the replay. Replay keeps the live
+    // restore_fence row, so it stays armed until recovery clears it. A restore
+    // never drops `meta`; if it is missing anyway (nothing can pass the fence
+    // check then either), the core replay creates it and arms the fence before
+    // preparing the rest of the core database.
+    let mut core_meta_missing = false;
     if let Err(error) = arm_raw_restore_fence(&core_raw.connect()?).await {
         if !error.to_string().contains("no such table: meta") {
             return Err(
@@ -1420,8 +1472,9 @@ pub async fn recover_interrupted_restore_before_open(
             );
         }
         tracing::warn!(
-            "core meta table is missing; startup recovery arms restore_fence once the core replay recreates it"
+            "core meta table is missing; startup recovery recreates it and arms restore_fence before the core replay"
         );
+        core_meta_missing = true;
     }
     #[cfg(test)]
     if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_recovery.clone()) {
@@ -1441,6 +1494,16 @@ pub async fn recover_interrupted_restore_before_open(
         };
         *slot.lock() = fence;
     }
+
+    let pre_path = journal.pre_restore_path.clone();
+    let expected_sha = journal.pre_restore_sha256.clone();
+    let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
+        .await?
+        .context("persisted pre-restore backup failed verification during startup recovery")?;
+    ensure!(
+        verified.archive_sha256 == expected_sha,
+        "persisted pre-restore backup checksum mismatch during startup recovery"
+    );
 
     // Resolve configured guild stores (including those whose ID is discovered from
     // their on-disk/remote `store_identity` row) and validate every archive target
@@ -1594,14 +1657,34 @@ pub async fn recover_interrupted_restore_before_open(
                         }
                     }
                 };
-                prepare_database_for_restore(&conn, remote, &schema).await?;
-                // `meta` exists now even if it was missing before; arm before
-                // the first restored core row.
-                if schema.target == DbTarget::Core {
+                if schema.target == DbTarget::Core && core_meta_missing {
+                    // Recreate `meta` from the archive's own definition and arm
+                    // the fence before any destructive preparation. Prepare
+                    // keeps an existing `meta` and its restore_fence row.
+                    let meta = schema
+                        .tables
+                        .iter()
+                        .find(|table| table.name == "meta")
+                        .context("core recovery archive has no meta table")?;
+                    tokio::time::timeout(
+                        super::sql::BACKUP_OP_TIMEOUT,
+                        conn.execute(meta.sql.as_str(), ()),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("recreating core meta timed out"))?
+                    .context("failed to recreate core meta before startup restore recovery")?;
                     arm_raw_restore_fence(&conn)
                         .await
                         .context("failed to arm restore_fence before the core recovery replay")?;
                 }
+                #[cfg(test)]
+                if schema.target == DbTarget::Core
+                    && let Ok(slot) =
+                        RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_core_prepare.clone())
+                {
+                    probe_fence_into(&conn, slot).await;
+                }
+                prepare_database_for_restore(&conn, remote, &schema).await?;
                 active = Some(RawRestoreTarget {
                     schema,
                     _db: guild_db,
@@ -1723,6 +1806,7 @@ pub async fn recover_interrupted_restore_on_startup(
 ) -> Result<bool> {
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
     if !journal_path.exists() {
+        confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }
     let raw = std::fs::read(&journal_path)
@@ -1734,6 +1818,11 @@ pub async fn recover_interrupted_restore_on_startup(
         status = %journal.status,
         "detected interrupted database restore on startup; recovering from verified pre-restore backup"
     );
+    // Fence other processes before verifying and replaying: any write they
+    // made from here on would be replaced by the replay.
+    core.set_restore_fence(true)
+        .await
+        .context("failed to arm restore_fence before startup restore recovery")?;
     let pre_path = journal.pre_restore_path.clone();
     let expected_sha = journal.pre_restore_sha256.clone();
     let verified = tokio::task::spawn_blocking(move || verify_archive_file(&pre_path, None))
@@ -1743,12 +1832,8 @@ pub async fn recover_interrupted_restore_on_startup(
         verified.archive_sha256 == expected_sha,
         "persisted pre-restore backup checksum mismatch during startup recovery"
     );
-    // Fence other processes before the first recovery write.
-    core.set_restore_fence(true)
-        .await
-        .context("failed to arm restore_fence before startup restore recovery")?;
     let mut written = Vec::new();
-    apply_archive_contents(
+    let applied = apply_archive_contents(
         core,
         tenant,
         ArchiveApplyConfig {
@@ -1761,8 +1846,17 @@ pub async fn recover_interrupted_restore_on_startup(
         &mut written,
         &mut |_, _| {},
     )
-    .await
-    .context("startup recovery from pre-restore backup failed")?;
+    .await;
+    if let Err(error) = applied {
+        // Bootstrap may have cleared the fence before the failure. The journal
+        // stays for the next start, so keep other writers out until then.
+        if let Err(arm_error) = core.set_restore_fence(true).await {
+            tracing::error!(
+                "could not re-arm restore_fence after a failed startup recovery: {arm_error:#}"
+            );
+        }
+        return Err(error.context("startup recovery from pre-restore backup failed"));
+    }
     // Fail startup closed: serving with the journal still present would let the
     // next start replay the pre-restore backup over writes accepted meanwhile.
     // Put the fence back first so nothing writes before that retry.
