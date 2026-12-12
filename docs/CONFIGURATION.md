@@ -335,7 +335,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   verifies the pre-restore backup, keeps it armed if the recovery fails, and
   refuses to start if it cannot remove the journal. Restores, rollbacks and
   startup recovery remove the journal with the fence armed and clear the fence
-  only after the removal, so a failed removal leaves the fence on. The
+  only after the removal, so a failed removal leaves the fence on as long as
+  it can be armed (an arm that still fails is retried and then reported in the
+  restore job's error). The
   journal's creation and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are

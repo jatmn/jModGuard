@@ -1727,36 +1727,50 @@ async fn core_archive_without_meta_is_refused_at_verification() {
 async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    let dir = TempFixtureDir::new("stuck-journal");
-    let (core, tenant) = open_fixture_deployment(&dir, false);
-    let journal_path = dir.join("pending-restore.json");
-    insert_event(&core, "archived").await;
-    let archive = dir.join("stuck-journal.jmgbak");
-    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
-        .await
-        .unwrap();
-    insert_event(&core, "live-only").await;
-    let pre = dir.join("pre-stuck-journal.jmgbak");
-    core.set_restore_fence(true).await.unwrap();
-    let hooks = RestoreTestHooks {
-        fail_journal_clear: true,
-        ..RestoreTestHooks::default()
-    };
-    let error = RESTORE_TEST_HOOKS
-        .scope(
-            hooks,
-            apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {}),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, RestoreApplyError::JournalNotCleared { .. }),
-        "{error}"
-    );
-    assert!(error.requires_manual_recovery());
-    assert!(error.pre_restore_backup().is_some());
-    assert!(journal_path.exists());
-    assert_eq!(event_data(&core).await, "archived");
+    // The second run also fails the fence arm before the removal: the engine
+    // retries it after the failed removal, so the fence still ends up armed.
+    for first_arm_fails in [false, true] {
+        let dir = TempFixtureDir::new("stuck-journal");
+        let (core, tenant) = open_fixture_deployment(&dir, false);
+        let journal_path = dir.join("pending-restore.json");
+        insert_event(&core, "archived").await;
+        let archive = dir.join("stuck-journal.jmgbak");
+        export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+            .await
+            .unwrap();
+        insert_event(&core, "live-only").await;
+        let pre = dir.join("pre-stuck-journal.jmgbak");
+        core.set_restore_fence(true).await.unwrap();
+        let hooks = RestoreTestHooks {
+            fail_journal_clear: true,
+            ..RestoreTestHooks::default()
+        };
+        hooks
+            .fail_first_journal_arm
+            .store(first_arm_fails, std::sync::atomic::Ordering::SeqCst);
+        let error = RESTORE_TEST_HOOKS
+            .scope(
+                hooks,
+                apply_restore_to_deployment(
+                    &core,
+                    &tenant,
+                    restore_options(&archive, &pre),
+                    |_, _| {},
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+            "{error}"
+        );
+        assert!(error.requires_manual_recovery());
+        assert!(error.pre_restore_backup().is_some());
+        assert!(journal_path.exists());
+        // The kept journal is guarded: the fence is on.
+        assert!(core.is_restore_fenced().await.unwrap());
+        assert_eq!(event_data(&core).await, "archived");
+    }
 }
 
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 items 5 and 6:

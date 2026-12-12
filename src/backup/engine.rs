@@ -51,6 +51,8 @@ pub(crate) struct RestoreTestHooks {
     /// Make before-open recovery's fence clear report an error after it
     /// committed, like a timeout that fires after the write landed.
     pub(crate) fail_fence_clear_after_commit: bool,
+    /// One-shot: make the first fence arm before a journal removal fail.
+    pub(crate) fail_first_journal_arm: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The core restore_fence value right before the journal is removed.
     pub(crate) fence_at_journal_clear: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     /// Make the fence insert that follows recreating a missing core `meta` fail.
@@ -894,10 +896,29 @@ async fn arm_restore_fence(core: &Db) -> Result<()> {
 /// Remove the pending-restore journal with restore_fence armed, then clear the
 /// fence. Bootstrap cleared the fence for guild finalization; re-arming it
 /// first means that if the removal fails no write lands between the failure
-/// and the next start's replay. On failure the fence stays armed. Returns
-/// whether the fence was cleared afterwards.
+/// and the next start's replay. If the arm fails the removal still runs (a
+/// removed journal strands no replay); if the removal then fails too, the arm
+/// is retried once, and a still-failed arm is logged for the callers' own
+/// re-arm. Returns whether the fence was cleared afterwards.
 async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
-    if let Err(error) = arm_restore_fence(core).await {
+    let armed = arm_restore_fence(core).await;
+    #[cfg(test)]
+    let armed = if RESTORE_TEST_HOOKS
+        .try_with(|hooks| {
+            hooks
+                .fail_first_journal_arm
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap_or(false)
+    {
+        core.set_restore_fence(false)
+            .await
+            .map_err(std::io::Error::other)?;
+        Err(anyhow::anyhow!("injected restore_fence arm failure"))
+    } else {
+        armed
+    };
+    if let Err(error) = &armed {
         tracing::error!(
             "could not arm restore_fence before removing the restore journal: {error:#}"
         );
@@ -908,7 +929,16 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
     {
         probe_fence_into(&conn, slot).await;
     }
-    clear_pending_journal(dir)?;
+    if let Err(error) = clear_pending_journal(dir) {
+        if armed.is_err()
+            && let Err(arm_error) = arm_restore_fence(core).await
+        {
+            tracing::error!(
+                "could not arm restore_fence after a failed journal removal: {arm_error:#}"
+            );
+        }
+        return Err(error);
+    }
     let cleared =
         match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
             .await
