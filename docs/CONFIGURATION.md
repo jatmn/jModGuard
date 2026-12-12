@@ -318,8 +318,11 @@ deployment backups from **Administration → Database backups** (`/administratio
   the pre-restore backup: it still tries to remove evidence objects the
   restore added (a failed removal is logged and the object is left behind),
   the live database keeps the restored content, and the restore journal is
-  marked `recovery_required`. The bot stays in maintenance and the next start
-  arms the fence and replays the pre-restore backup from the journal. If the
+  marked `recovery_required`. The bot stays in maintenance. For a restore the
+  bot ran, the next bot start arms the fence and replays the pre-restore
+  backup from the journal. A restore the API ran directly (no bot link) keeps
+  its journal in the API's temporary backup directory, which startup does not
+  scan, so recover it from the downloadable pre-restore backup. If the
   fence still cannot be armed, the restore job's error says so, because other
   processes can write until that restart. If the journal cannot be removed
   after a restore or a rollback, the job is not reported as a success and

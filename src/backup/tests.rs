@@ -1284,6 +1284,12 @@ async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
         expected_fence,
         "startup recovery must arm restore_fence before replaying"
     );
+    // Even when `meta` was missing, no core row is restored unfenced.
+    assert_eq!(
+        hooks.fence_at_core_rows.lock().as_deref(),
+        Some("1"),
+        "the first restored core row must be written fenced"
+    );
     assert!(!recovery_dir.join("pending-restore.json").exists());
 
     // Normal Db::open + TenantRuntime::open succeed and core, guild store, and evidence are intact!
@@ -1470,6 +1476,46 @@ async fn restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_ge
     );
 }
 
+/// A core part without `meta` would make replay drop the live fence, writer
+/// lease and generation, so verification refuses it before any change.
+#[tokio::test]
+async fn core_archive_without_meta_is_refused_at_verification() {
+    let dir = TempFixtureDir::new("no-core-meta");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let base = dir.join("base.jmgbak");
+    export_deployment_to_file(&core, &tenant, &base, ExportOptions::default())
+        .await
+        .unwrap();
+    verify_archive_file(&base, None).unwrap();
+    let stripped = dir.join("no-meta.jmgbak");
+    {
+        let mut reader =
+            ArchiveFrameReader::open(BufReader::new(File::open(&base).unwrap()), None).unwrap();
+        let mut writer =
+            ArchiveFrameWriter::new(BufWriter::new(File::create(&stripped).unwrap()), None)
+                .unwrap();
+        while let Some((tag, payload)) = reader.next_frame().unwrap() {
+            if tag == TAG_DB_SCHEMA {
+                let mut schema: DbSchemaPart = serde_json::from_slice(&payload).unwrap();
+                if schema.target == DbTarget::Core {
+                    schema.tables.retain(|table| table.name != "meta");
+                }
+                let _ = writer.write_json_frame(tag, &schema, true).unwrap();
+            } else {
+                writer.write_frame(tag, &payload, true).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+    }
+    let Err(error) = verify_archive_file(&stripped, None) else {
+        panic!("a core part without meta must be refused");
+    };
+    assert!(
+        format!("{error:#}").contains("core database part has no meta table"),
+        "{error:#}"
+    );
+}
+
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 item 3: a
 /// restore whose recovery journal cannot be removed is not reported as a
 /// success, because the next start would replay the pre-restore backup over it.
@@ -1562,6 +1608,8 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 "{error}"
             );
             assert_eq!(*hooks.fence_at_rollback.lock(), None, "no rollback replay");
+            // Bootstrap cleared the fence and the re-arm failed, so it is down.
+            assert!(!core.is_restore_fenced().await.unwrap());
             let journal: PendingRestoreJournal =
                 serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
             assert_eq!(journal.status, "recovery_required");

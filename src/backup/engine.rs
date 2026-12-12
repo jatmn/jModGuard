@@ -45,6 +45,9 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_journal_clear: bool,
     /// The core restore_fence value when startup recovery began replaying.
     pub(crate) fence_at_recovery: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// The core restore_fence value when startup recovery wrote its first
+    /// core row batch.
+    pub(crate) fence_at_core_rows: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 #[cfg(test)]
@@ -358,6 +361,13 @@ pub fn verify_archive_file(archive_path: &Path, password: Option<&str>) -> Resul
                     validate_ddl_statement("table", &t.name, &t.sql)?;
                     declared_tables.insert(t.name.clone());
                 }
+                // Replay keeps the live core `meta` (restore_fence, writer lease
+                // and generation) only when the archive declares it; a core part
+                // without it would drop those rows.
+                ensure!(
+                    schema.target != DbTarget::Core || declared_tables.contains("meta"),
+                    "core database part has no meta table"
+                );
                 for idx in &schema.indexes {
                     validate_ddl_statement("index", &idx.name, &idx.sql)?;
                 }
@@ -808,12 +818,16 @@ fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<
 
 /// Arm `meta.restore_fence` through a raw libSQL connection.
 async fn arm_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (),
+    tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (),
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| anyhow::anyhow!("arming restore_fence timed out"))??;
     Ok(())
 }
 
@@ -1184,7 +1198,6 @@ where
             // recovers from the journal, a fence-gated writer in another
             // process can still land (the recovery replay then discards it);
             // the callers try to arm the fence again and report a failure.
-            let rearmed = core.set_restore_fence(true).await;
             #[cfg(test)]
             let rearmed = if RESTORE_TEST_HOOKS
                 .try_with(|hooks| hooks.fail_rollback_rearm)
@@ -1192,8 +1205,10 @@ where
             {
                 Err(anyhow::anyhow!("injected restore_fence re-arm failure"))
             } else {
-                rearmed
+                core.set_restore_fence(true).await
             };
+            #[cfg(not(test))]
+            let rearmed = core.set_restore_fence(true).await;
             if let Err(rearm_error) = rearmed {
                 let mut failed_journal = journal;
                 failed_journal.status = "recovery_required".to_owned();
@@ -1315,7 +1330,7 @@ pub async fn recover_interrupted_restore_before_open(
     // Fence other processes before the first recovery write. Replay keeps the
     // live restore_fence row, so it stays armed until recovery clears it. A
     // restore never drops `meta`; if it is missing anyway there is nothing to
-    // arm yet, and the fence is armed once the core part has been replayed.
+    // arm yet, and the fence is armed as soon as the core replay recreates it.
     if let Err(error) = arm_raw_restore_fence(&core_raw.connect()?).await {
         if !error.to_string().contains("no such table: meta") {
             return Err(
@@ -1323,7 +1338,7 @@ pub async fn recover_interrupted_restore_before_open(
             );
         }
         tracing::warn!(
-            "core meta table is missing; startup recovery arms restore_fence after the core replay"
+            "core meta table is missing; startup recovery arms restore_fence once the core replay recreates it"
         );
     }
     #[cfg(test)]
@@ -1498,6 +1513,13 @@ pub async fn recover_interrupted_restore_before_open(
                     }
                 };
                 prepare_database_for_restore(&conn, remote, &schema).await?;
+                // `meta` exists now even if it was missing before; arm before
+                // the first restored core row.
+                if schema.target == DbTarget::Core {
+                    arm_raw_restore_fence(&conn)
+                        .await
+                        .context("failed to arm restore_fence before the core recovery replay")?;
+                }
                 active = Some(RawRestoreTarget {
                     schema,
                     _db: guild_db,
@@ -1510,6 +1532,27 @@ pub async fn recover_interrupted_restore_before_open(
                 let a = active
                     .as_ref()
                     .context("row batch without active startup recovery target")?;
+                #[cfg(test)]
+                if a.schema.target == DbTarget::Core
+                    && let Ok(slot) =
+                        RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_core_rows.clone())
+                    && slot.lock().is_none()
+                {
+                    let fence = match a
+                        .conn
+                        .query("SELECT value FROM meta WHERE key = 'restore_fence'", ())
+                        .await
+                    {
+                        Ok(mut rows) => rows
+                            .next()
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.get::<String>(0).ok()),
+                        Err(_) => None,
+                    };
+                    *slot.lock() = Some(fence.unwrap_or_default());
+                }
                 let batch: DbRowBatch = serde_json::from_slice(&payload)?;
                 restore_row_batch(&a.conn, a.remote, &batch).await?;
             }
@@ -1525,11 +1568,6 @@ pub async fn recover_interrupted_restore_before_open(
                     .take()
                     .context("db part end without active startup recovery target")?;
                 finalize_database_restore(&a.conn, a.remote, &a.schema, &a.sequences).await?;
-                if a.schema.target == DbTarget::Core {
-                    arm_raw_restore_fence(&a.conn)
-                        .await
-                        .context("failed to arm restore_fence after the core recovery replay")?;
-                }
             }
             TAG_EVIDENCE_META => {
                 let meta: EvidenceObjectHeader = serde_json::from_slice(&payload)?;
@@ -1580,9 +1618,13 @@ pub async fn recover_interrupted_restore_before_open(
     // Clear restore_fence in recovered core DB so normal startup bootstrap can open it.
     // If that fails, keep the journal so the next start retries recovery.
     let conn = core_raw.connect()?;
-    conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
-        .await
-        .context("failed to clear restore_fence after startup restore recovery")?;
+    tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("clearing restore_fence timed out"))?
+    .context("failed to clear restore_fence after startup restore recovery")?;
     // Fail startup closed: serving with the journal still present would let the
     // next start replay the pre-restore backup over writes accepted meanwhile.
     clear_pending_journal(recovery_dir).context(
