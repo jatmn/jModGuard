@@ -1152,6 +1152,13 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     startup_recovery_after_crash(false, true).await;
 }
 
+/// Before-open recovery whose final fence clear reports an error (possibly
+/// after it committed) puts the fence back and keeps the journal.
+#[tokio::test]
+async fn startup_recovery_rearms_the_fence_when_its_clear_fails() {
+    startup_recovery_after_crash_with(false, false, true).await;
+}
+
 /// The core restore_fence value read straight from the database file.
 async fn raw_restore_fence(core_path: &std::path::Path) -> Option<String> {
     let raw = libsql::Builder::new_local(core_path).build().await.unwrap();
@@ -1167,6 +1174,14 @@ async fn raw_restore_fence(core_path: &std::path::Path) -> Option<String> {
 }
 
 async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
+    startup_recovery_after_crash_with(drop_meta, journal_fails, false).await;
+}
+
+async fn startup_recovery_after_crash_with(
+    drop_meta: bool,
+    journal_fails: bool,
+    clear_fails: bool,
+) {
     let dir = TempFixtureDir::new("startup-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, true);
     let ev_root = dir.join("evidence");
@@ -1295,6 +1310,30 @@ async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
         );
         assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
         std::fs::write(&journal_file, serde_json::to_vec(&journal).unwrap()).unwrap();
+    }
+    if clear_fails {
+        let hooks = super::engine::RestoreTestHooks {
+            fail_fence_clear_after_commit: true,
+            ..super::engine::RestoreTestHooks::default()
+        };
+        let error = super::engine::RESTORE_TEST_HOOKS
+            .scope(
+                hooks,
+                recover_interrupted_restore_before_open(
+                    &db_cfg,
+                    &GuildStoresConfig::default(),
+                    &ev_cfg,
+                    &recovery_dir,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected restore_fence clear failure"),
+            "{error:#}"
+        );
+        assert!(recovery_dir.join("pending-restore.json").exists());
+        assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
     }
     if journal_fails {
         // Startup fails closed and keeps the journal; the next start retries.

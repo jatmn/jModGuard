@@ -2019,7 +2019,7 @@ async fn run_restore_directly(
                             "restore needs recovery and restore_fence could not be armed: {error:#}"
                         );
                         format!(
-                            "{msg} The restore fence could not be armed, so other processes can still write until the bot restarts and recovers."
+                            "{msg} The restore fence could not be armed, so other processes can still write. This restore's recovery journal is in the API's temporary backup directory, which startup recovery does not scan, so a restart does not recover it: restore the downloadable pre-restore backup."
                         )
                     }
                 };

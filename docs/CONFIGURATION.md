@@ -327,7 +327,8 @@ deployment backups from **Administration → Database backups** (`/administratio
   its journal in the API's temporary backup directory, which startup does not
   scan, so recover it from the downloadable pre-restore backup. If the
   fence still cannot be armed, the restore job's error says so, because other
-  processes can write until that restart. If the journal cannot be removed
+  processes can write until the deployment is recovered (by that restart for
+  a bot-run restore, or from the pre-restore backup for a direct API restore). If the journal cannot be removed
   after a restore or a rollback, the job is not reported as a success and
   stays in maintenance, because the next start would replay the pre-restore
   backup over any later write. Startup recovery arms the fence before it
