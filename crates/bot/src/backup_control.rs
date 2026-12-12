@@ -630,10 +630,29 @@ async fn run_bot_restore_job(
                 }
             } else {
                 // Validation/pre-backup refused OR rollback confirmed live DB intact.
-                let _ = app.db.set_restore_fence(false).await;
+                let fence_cleared = app.db.set_restore_fence(false).await;
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
+                if let Err(fence_err) = fence_cleared {
+                    // Live data is intact, but ordinary writes stay blocked.
+                    tracing::error!(
+                        "restore did not apply and restore_fence could not be cleared: {fence_err:#}"
+                    );
+                    guard.keep_maintenance = true;
+                    let mut jobs = state.jobs.lock();
+                    if let Some(job) = jobs.get_mut(&job_id) {
+                        job.state = "recovery_required".to_owned();
+                        job.phase = "recovery_required".to_owned();
+                        job.message =
+                            "Restore did not apply, but the restore fence could not be cleared, so writes stay blocked; bot stays in maintenance."
+                                .to_owned();
+                        job.error = Some(format!("{msg}; {fence_err:#}"));
+                        job.pre_restore_artifact_id = pre_id;
+                        job.pre_restore_summary = pre_summary;
+                    }
+                    return;
+                }
                 if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
                     guard.keep_maintenance = true;
                     let mut jobs = state.jobs.lock();

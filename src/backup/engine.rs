@@ -1045,15 +1045,38 @@ fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
 /// Startup found no journal: make sure that absence is durable, since an
 /// earlier removal may have failed to sync, before serving.
 fn confirm_no_pending_journal(recovery_dir: &Path) -> Result<()> {
-    if recovery_dir.is_dir() {
-        sync_dir(recovery_dir).with_context(|| {
-            format!(
-                "failed to sync restore recovery directory {}",
+    match std::fs::metadata(recovery_dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => anyhow::bail!(
+            "restore recovery path {} is not a directory; refusing to start",
+            recovery_dir.display()
+        ),
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!(
+                "cannot inspect restore recovery directory {}; refusing to start",
                 recovery_dir.display()
-            )
-        })?;
+            )));
+        }
     }
-    Ok(())
+    sync_dir(recovery_dir).with_context(|| {
+        format!(
+            "failed to sync restore recovery directory {}",
+            recovery_dir.display()
+        )
+    })
+}
+
+/// Whether a pending-restore journal exists. An error checking (for example
+/// a permission change) fails startup closed rather than reading as "none",
+/// which would serve a partially restored database.
+fn pending_journal_exists(journal_path: &Path) -> Result<bool> {
+    journal_path.try_exists().with_context(|| {
+        format!(
+            "cannot check for restore recovery journal {}; refusing to start",
+            journal_path.display()
+        )
+    })
 }
 
 /// Flush a directory entry change (create, rename, unlink) to disk.
@@ -1077,8 +1100,10 @@ pub enum RestoreApplyError {
         cause: String,
         pre_restore_backup: Box<ExportArtifactSummary>,
     },
-    /// Replay failed AND automatic rollback also failed; the deployment must
-    /// remain in maintenance mode until the owner recovers manually.
+    /// Replay failed and automatic rollback could not complete: either the
+    /// rollback replay failed, or the fence could not be re-armed so the
+    /// rollback was not started. The deployment must remain in maintenance
+    /// mode until startup recovery or the owner restores it.
     RollbackFailed {
         cause: String,
         rollback_error: String,
@@ -1133,7 +1158,7 @@ impl std::fmt::Display for RestoreApplyError {
                 ..
             } => write!(
                 f,
-                "restore failed ({cause}) and automatic rollback also failed ({rollback_error}); deployment remains in maintenance mode — download the pre-restore backup for manual recovery"
+                "restore failed ({cause}) and automatic rollback could not complete ({rollback_error}); deployment remains in maintenance mode — download the pre-restore backup for manual recovery"
             ),
             Self::JournalNotCleared {
                 cause,
@@ -1194,7 +1219,15 @@ struct ArchiveApplyConfig<'a> {
     retention_days: u32,
 }
 
-/// Apply a verified archive to the live deployment during maintenance:
+/// Apply a verified archive to the live deployment during maintenance.
+///
+/// The caller must arm `restore_fence` first (`Db::set_restore_fence(true)`,
+/// as the bot and API restore jobs do) and, after the call, clear it on
+/// success or a plain refusal, or keep it armed when the error
+/// `requires_manual_recovery()`. A restore that cannot confirm the fence is
+/// refused with `RejectedBeforeMutation`. On success the engine has already
+/// tried to clear the fence; the caller's clear is the one that decides.
+///
 /// 1. Re-validates the archive and compatibility before any live mutation.
 /// 2. Snapshots live `backup_audit_log` rows and live evidence keys.
 /// 3. Takes and verifies an automatic pre-restore backup to `pre_restore_path`
@@ -1203,9 +1236,11 @@ struct ArchiveApplyConfig<'a> {
 /// 5. Runs the normal core & guild migrate/bootstrap paths, merges preserved
 ///    audit history, and cleans up orphaned live-only evidence objects when
 ///    restoring an archive that includes evidence.
-/// 6. On ANY failure after the pre-restore backup, automatically replays the
-///    verified pre-restore backup and re-bootstraps, returning typed status
-///    that always preserves the verified pre-restore backup summary.
+/// 6. On any failure after the pre-restore backup, re-arms the fence and
+///    replays the verified pre-restore backup, returning typed status that
+///    always preserves the verified pre-restore backup summary. If the fence
+///    cannot be re-armed the replay is not started (`RollbackFailed`), and
+///    startup recovery replays it from the journal.
 pub async fn apply_restore_to_deployment<F>(
     core: &Db,
     tenant: &TenantRuntime,
@@ -1571,7 +1606,7 @@ pub async fn recover_interrupted_restore_before_open(
     recovery_dir: &Path,
 ) -> Result<bool> {
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
-    if !journal_path.exists() {
+    if !pending_journal_exists(&journal_path)? {
         confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }
@@ -1983,7 +2018,7 @@ pub async fn recover_interrupted_restore_on_startup(
     retention_days: u32,
 ) -> Result<bool> {
     let journal_path = recovery_dir.join(PENDING_RESTORE_JOURNAL_FILE);
-    if !journal_path.exists() {
+    if !pending_journal_exists(&journal_path)? {
         confirm_no_pending_journal(recovery_dir)?;
         return Ok(false);
     }

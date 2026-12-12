@@ -32,6 +32,11 @@
              (< t_clear_fence t_done)))
 
 ; restore_fence is '1' from a successful arm until bootstrap deletes it.
+; Scope: the fence is modelled as owned by this restore. Nothing else clears
+; it before bootstrap. Restore/export exclusion is per process (`active_job`
+; in the API, `active_restore` in the bot); an export in another process that
+; resumes mid-restore can still clear it, since the fence carries no owner.
+; Items 1-2 hold under that single-owner assumption only.
 (define-fun fenced ((t Int)) Bool
   (and arm_ok (<= t_arm t) (< t t_clear_fence)))
 

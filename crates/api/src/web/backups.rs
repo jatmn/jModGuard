@@ -1990,16 +1990,32 @@ async fn run_restore_directly(
                 BackupAuditInsert {
                     created_at: chrono::Utc::now().timestamp(),
                     actor_user_id: actor_i64,
-                    action: BackupAuditAction::RestoreSucceeded,
+                    // A restore whose writes could not be resumed did not finish.
+                    action: if resume_errors.is_empty() {
+                        BackupAuditAction::RestoreSucceeded
+                    } else {
+                        BackupAuditAction::RestoreFailed
+                    },
                     core_schema_version: Some(outcome.restored_core_version),
                     guild_schema_versions: outcome.restored_guild_versions.clone(),
                     archive_checksum: Some(outcome.archive_sha256),
-                    outcome: BackupAuditOutcome::Success,
-                    detail: Some(format!(
-                        "restored core, {} store(s), {} evidence object(s)",
-                        outcome.restored_guild_versions.len(),
-                        outcome.evidence_restored
-                    )),
+                    outcome: if resume_errors.is_empty() {
+                        BackupAuditOutcome::Success
+                    } else {
+                        BackupAuditOutcome::Failed
+                    },
+                    detail: Some(if resume_errors.is_empty() {
+                        format!(
+                            "restored core, {} store(s), {} evidence object(s)",
+                            outcome.restored_guild_versions.len(),
+                            outcome.evidence_restored
+                        )
+                    } else {
+                        format!(
+                            "restore applied, but writes could not be resumed: {}",
+                            resume_errors.join("; ")
+                        )
+                    }),
                 },
             )
             .await;
@@ -2046,16 +2062,22 @@ async fn run_restore_directly(
                     pre_restore: pre_record,
                 }
             } else {
-                let _ = app.db.set_restore_fence(false).await;
-                if paused_bot {
-                    let _ = app
+                let mut resume_errors = Vec::new();
+                if let Err(error) = app.db.set_restore_fence(false).await {
+                    resume_errors
+                        .push(format!("the restore fence could not be cleared: {error:#}"));
+                }
+                if paused_bot
+                    && let Err(error) = app
                         .commit_actor(
                             actor_i64,
                             ControlOp::BackupResumeWrites {
                                 reload_after_restore: true,
                             },
                         )
-                        .await;
+                        .await
+                {
+                    resume_errors.push(format!("the bot did not resume writes: {error:#}"));
                 }
                 write_audit(
                     app,
@@ -2072,6 +2094,19 @@ async fn run_restore_directly(
                     },
                 )
                 .await;
+                if !resume_errors.is_empty() {
+                    // Live data is intact, but writes stay blocked: keep
+                    // maintenance and say why instead of a plain failure.
+                    let message = format!(
+                        "{msg} Writes could not be resumed afterwards: {}.",
+                        resume_errors.join("; ")
+                    );
+                    tracing::error!("{message}");
+                    return RestoreJobOutcome::RecoveryRequired {
+                        message,
+                        pre_restore: pre_record,
+                    };
+                }
                 RestoreJobOutcome::RolledBack {
                     message: msg,
                     pre_restore: pre_record,

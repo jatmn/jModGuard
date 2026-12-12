@@ -2459,3 +2459,30 @@ async fn corrupt_journal_is_refused_with_the_fence_armed() {
     assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
     assert!(journal_path.exists());
 }
+
+/// A recovery directory whose journal cannot be checked (for example after a
+/// permission change) fails startup closed instead of reading as "no journal".
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_recovery_directory_fails_startup_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempFixtureDir::new("unreadable-recovery");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    let recovery = dir.join("recovery");
+    std::fs::create_dir_all(&recovery).unwrap();
+    std::fs::write(recovery.join("pending-restore.json"), b"{}").unwrap();
+    std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores directory permissions; nothing to check then.
+    let blocked = std::fs::metadata(recovery.join("pending-restore.json")).is_err();
+    let result = recover_interrupted_restore_on_startup(&core, &tenant, &recovery, "!", 30).await;
+    std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !blocked {
+        return;
+    }
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot check for restore recovery journal"),
+        "{error:#}"
+    );
+}
