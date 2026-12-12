@@ -360,6 +360,52 @@ mod tests {
     }
 
     #[test]
+    fn matches_badword_tries_the_spaced_normalized_form() {
+        // Only the lenient form matches: the raw text keeps its digits and the
+        // compact form loses the space the pattern needs.
+        let re = regex::Regex::new(r"free nitro").unwrap();
+        let raw = "FR33 N1TR0";
+        assert!(!re.is_match(raw));
+        assert!(!re.is_match(&normalize_compact(raw)));
+        assert!(matches_badword(raw, &normalize_lenient(raw), &re));
+    }
+
+    #[test]
+    fn leetspeak_ground_truth_for_every_substitution() {
+        // ASCII digits and symbols, through both the ASCII and Unicode paths.
+        let ascii = "0123456789@$!|+";
+        assert_eq!(normalize_lenient(ascii), "oizeasgtbgasilt");
+        assert_eq!(
+            normalize_lenient(&format!("\u{200b}{ascii}")),
+            "oizeasgtbgasilt"
+        );
+        // Currency signs only exist on the Unicode path.
+        assert_eq!(normalize_lenient("\u{20ac}\u{a3}\u{a2}"), "eec");
+        assert_eq!(
+            normalize_lenient("fr\u{20ac}\u{20ac} \u{a2}oin"),
+            "free coin"
+        );
+    }
+
+    #[test]
+    fn combining_marks_outside_the_basic_block_are_stripped() {
+        // U+1AB0 (extended), U+1DC0 (supplement) and U+20D0 (for symbols)
+        // ranges, plus the basic U+0300 block.
+        for mark in [
+            '\u{0301}', '\u{1AB0}', '\u{1AFF}', '\u{1DC0}', '\u{1DFF}', '\u{20D0}', '\u{20FF}',
+        ] {
+            assert_eq!(
+                normalize_lenient(&format!("sc{mark}am")),
+                "scam",
+                "U+{:04X}",
+                u32::from(mark)
+            );
+        }
+        // The next codepoint past each range is kept.
+        assert_eq!(normalize_lenient("a\u{1B00}").chars().count(), 2);
+    }
+
+    #[test]
     fn compile_user_regex_rejects_empty_and_oversized() {
         assert!(compile_user_regex("").is_err());
         let huge = "a".repeat(USER_REGEX_MAX_PATTERN_BYTES + 1);

@@ -223,7 +223,7 @@ source matches but the image digest is unverified or differs, ❓ unknown. The W
 line shows **Storage drift** when that state is recorded. A mismatch can clear the
 observation while preserving a queued or failed install state, so the line can also
 show `unknown`.
-A component with no cached release row is `❓` and has no SHA or age. Container use is
+A component with no cached release row shows `not checked`, with no icon, SHA or age. Container use is
 this bot process's own cgroup. Memory is real program use (`memory.current` minus
 `inactive_file`) shown against `memory.max` (`max` means no limit). A cgroup v1
 `memory.limit_in_bytes` at the unlimited sentinel, or at least the host's total
