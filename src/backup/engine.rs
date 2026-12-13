@@ -970,8 +970,8 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
     Ok(cleared)
 }
 
-/// Before-open recovery recreated a missing core `meta`, so there is no live
-/// writer generation to keep. Take the one recorded in the pre-restore backup
+/// Before-open recovery found no live writer generation to keep (it recreated
+/// a missing core `meta`, now or in an earlier attempt that stopped early). Take the one recorded in the pre-restore backup
 /// (the live value just before the restore): guild stores keep their writer
 /// epochs, and a bot that claimed generation 1 on an empty `meta` would be
 /// refused by any store already past it.
@@ -1006,6 +1006,18 @@ async fn restore_archived_writer_generation(
         }
     }
     Ok(())
+}
+
+/// Whether core `meta` holds an `active_bot_generation` row.
+async fn raw_has_writer_generation(conn: &libsql::Connection) -> Result<bool> {
+    let mut rows = tokio::time::timeout(
+        super::sql::BACKUP_OP_TIMEOUT,
+        conn.query("SELECT 1 FROM meta WHERE key = 'active_bot_generation'", ()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("reading active_bot_generation timed out"))?
+    .context("failed to read active_bot_generation before startup restore recovery")?;
+    Ok(rows.next().await?.is_some())
 }
 
 /// Arm `meta.restore_fence` through a raw libSQL connection.
@@ -1120,12 +1132,18 @@ pub enum RestoreApplyError {
         journal_error: String,
         pre_restore_backup: Box<ExportArtifactSummary>,
     },
+    /// Refused before any change because an earlier restore's journal is
+    /// still pending (or its presence could not be checked). That restore
+    /// still needs recovery: the deployment stays in maintenance with the
+    /// fence armed, or the next start would replay its pre-restore backup
+    /// over writes accepted meanwhile.
+    EarlierRestorePending(anyhow::Error),
 }
 
 impl RestoreApplyError {
     pub fn pre_restore_backup(&self) -> Option<&ExportArtifactSummary> {
         match self {
-            Self::RejectedBeforeMutation(_) => None,
+            Self::RejectedBeforeMutation(_) | Self::EarlierRestorePending(_) => None,
             Self::RolledBack {
                 pre_restore_backup, ..
             }
@@ -1141,7 +1159,9 @@ impl RestoreApplyError {
     pub fn requires_manual_recovery(&self) -> bool {
         matches!(
             self,
-            Self::RollbackFailed { .. } | Self::JournalNotCleared { .. }
+            Self::RollbackFailed { .. }
+                | Self::JournalNotCleared { .. }
+                | Self::EarlierRestorePending(_)
         )
     }
 }
@@ -1150,6 +1170,10 @@ impl std::fmt::Display for RestoreApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RejectedBeforeMutation(err) => write!(f, "{err:#}"),
+            Self::EarlierRestorePending(err) => write!(
+                f,
+                "{err:#}; this restore changed nothing, and the deployment remains in maintenance mode"
+            ),
             Self::RolledBack { cause, .. } => write!(
                 f,
                 "restore failed ({cause}); automatic rollback from pre-restore backup succeeded and live data was restored"
@@ -1274,12 +1298,12 @@ where
     match pending_journal_exists(&pending_journal) {
         Ok(false) => {}
         Ok(true) => {
-            return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
+            return Err(RestoreApplyError::EarlierRestorePending(anyhow::anyhow!(
                 "an earlier restore still needs recovery (journal {}); restart to run startup recovery or restore its pre-restore backup first",
                 pending_journal.display()
             )));
         }
-        Err(error) => return Err(RestoreApplyError::RejectedBeforeMutation(error)),
+        Err(error) => return Err(RestoreApplyError::EarlierRestorePending(error)),
     }
 
     // 1. Validate archive + compatibility BEFORE any live mutation.
@@ -1332,9 +1356,10 @@ where
     let mut pre_existing_evidence_keys: HashSet<String> = HashSet::new();
     // A store whose existing keys cannot be listed refuses the restore: a
     // rollback would otherwise treat its pre-existing objects as new and delete them.
-    // Without evidence in the archive nothing is written or cleaned up, so
-    // the snapshot is not needed.
-    let evidence_stores = if preview.evidence.included {
+    // Without evidence in the archive, or with evidence disabled here (the
+    // preview refuses an archive with evidence objects then), nothing is
+    // written or cleaned up, so the snapshot is not needed.
+    let evidence_stores = if preview.evidence.included && tenant.evidence_enabled() {
         tenant.configured_stores()
     } else {
         Vec::new()
@@ -1667,6 +1692,11 @@ pub async fn recover_interrupted_restore_before_open(
         );
         core_meta_missing = true;
     }
+    // A missing writer generation is restored from the archive: with `meta`
+    // recreated, or left behind by an earlier attempt that recreated `meta`
+    // and stopped before restoring the generation.
+    let restore_generation =
+        core_meta_missing || !raw_has_writer_generation(&core_raw.connect()?).await?;
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal: PendingRestoreJournal =
@@ -1919,7 +1949,8 @@ pub async fn recover_interrupted_restore_before_open(
                 }
                 let batch: DbRowBatch = serde_json::from_slice(&payload)?;
                 restore_row_batch(&a.conn, a.remote, &batch).await?;
-                if core_meta_missing && a.schema.target == DbTarget::Core && batch.table == "meta" {
+                if restore_generation && a.schema.target == DbTarget::Core && batch.table == "meta"
+                {
                     restore_archived_writer_generation(&a.conn, &batch).await?;
                 }
             }

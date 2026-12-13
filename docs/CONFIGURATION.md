@@ -331,7 +331,10 @@ deployment backups from **Administration → Database backups** (`/administratio
   a bot-run restore, or from the pre-restore backup for a direct API restore). If the journal cannot be removed
   after a restore or a rollback, the job is not reported as a success and
   stays in maintenance, because the next start would replay the pre-restore
-  backup over any later write. Startup recovery arms the fence before it
+  backup over any later write. Likewise, if the restore fence cannot be cleared or the
+  bot cannot resume writes after a restore that was applied, refused or
+  rolled back, the job ends as `recovery_required` and stays in maintenance
+  (the API audit log records the restore as failed). Startup recovery arms the fence before it
   verifies the pre-restore backup, keeps it armed if the recovery fails, and
   refuses to start if it cannot remove the journal. Restores, rollbacks and
   startup recovery remove the journal with the fence armed and clear the fence
@@ -339,7 +342,8 @@ deployment backups from **Administration → Database backups** (`/administratio
   it can be armed (an arm that still fails is retried and then reported in the
   restore job's error). While a journal is pending, a new restore is
   refused before it changes anything, so it cannot replace the earlier
-  restore's recovery point. The
+  restore's recovery point; the refusal keeps maintenance and the fence on,
+  because that earlier restore still needs recovery. The
   journal's creation and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are

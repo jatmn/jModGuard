@@ -1892,15 +1892,15 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
     }
 }
 
-/// Clear `restore_fence` and resume a paused bot once a direct restore has
-/// left the database consistent (applied, refused or rolled back). Returns
-/// why writes stay blocked, if they do. The bot's resume clears the fence
-/// itself before it leaves its pause, so a successful resume settles an
-/// earlier clear error here.
+/// Clear `restore_fence` and resume the bot once a direct restore has left
+/// the database consistent (applied, refused or rolled back). Returns why
+/// writes stay blocked, if they do. The bot's resume clears the fence itself
+/// before it leaves its pause, so only a `Saved` resume settles an earlier
+/// clear error here; any other reply leaves the bot paused.
 async fn resume_writes_after_restore(
     app: &Arc<ApiState>,
     actor_i64: i64,
-    paused_bot: bool,
+    pause_sent: bool,
 ) -> Vec<String> {
     let mut fence_error = app
         .db
@@ -1909,7 +1909,7 @@ async fn resume_writes_after_restore(
         .err()
         .map(|error| format!("the restore fence could not be cleared: {error:#}"));
     let mut resume_error = None;
-    if paused_bot {
+    if pause_sent {
         match app
             .commit_actor(
                 actor_i64,
@@ -1919,7 +1919,10 @@ async fn resume_writes_after_restore(
             )
             .await
         {
-            Ok(_) => fence_error = None,
+            Ok(ControlReply::Saved { .. }) => fence_error = None,
+            Ok(reply) => {
+                resume_error = Some(format!("the bot did not resume writes: {reply:?}"));
+            }
             Err(error) => {
                 resume_error = Some(format!("the bot did not resume writes: {error:#}"));
             }
@@ -1939,19 +1942,25 @@ async fn run_restore_directly(
     let pre_id = format!("pre-{:016x}", rand::random::<u64>());
     let pre_path = app.backups.root.join(format!("{pre_id}.jmgbak"));
 
-    // Pause bot writer if connected, and arm durable restore_fence.
-    let paused_bot = if app.has_writer() {
-        matches!(
-            app.commit_actor(
+    // Pause bot writer if connected, and arm durable restore_fence. A pause
+    // whose reply is lost or not `Saved` may still have landed, so the bot
+    // is resumed afterwards whenever a pause was sent.
+    let pause_sent = app.has_writer();
+    if pause_sent {
+        match app
+            .commit_actor(
                 actor_i64,
-                ControlOp::BackupPauseWrites { for_restore: true }
+                ControlOp::BackupPauseWrites { for_restore: true },
             )
-            .await,
-            Ok(ControlReply::Saved { .. })
-        )
-    } else {
-        false
-    };
+            .await
+        {
+            Ok(ControlReply::Saved { .. }) => {}
+            Ok(reply) => tracing::warn!("bot pause before a direct restore replied {reply:?}"),
+            Err(error) => {
+                tracing::warn!("bot pause before a direct restore failed: {error:#}");
+            }
+        }
+    }
     let _ = app.db.set_restore_fence(true).await;
 
     let terminal_defaults = app.db.read_terminal_defaults().unwrap_or_default();
@@ -1985,7 +1994,7 @@ async fn run_restore_directly(
 
     match res {
         Ok(outcome) => {
-            let resume_errors = resume_writes_after_restore(app, actor_i64, paused_bot).await;
+            let resume_errors = resume_writes_after_restore(app, actor_i64, pause_sent).await;
             let pre_record =
                 format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
             app.backups
@@ -2083,7 +2092,7 @@ async fn run_restore_directly(
                     pre_restore: pre_record,
                 }
             } else {
-                let resume_errors = resume_writes_after_restore(app, actor_i64, paused_bot).await;
+                let resume_errors = resume_writes_after_restore(app, actor_i64, pause_sent).await;
                 write_audit(
                     app,
                     actor,

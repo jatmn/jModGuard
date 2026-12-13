@@ -1157,7 +1157,7 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
 /// replay: startup refuses once and the next start has nothing to recover.
 #[tokio::test]
 async fn startup_recovery_removes_the_journal_before_clearing_the_fence() {
-    startup_recovery_after_crash_with(false, false, true, false).await;
+    startup_recovery_after_crash_with(false, false, true, false, false).await;
 }
 
 /// Recreating a missing core `meta` and arming its fence is one transaction:
@@ -1165,7 +1165,7 @@ async fn startup_recovery_removes_the_journal_before_clearing_the_fence() {
 /// keep failing instead of reading a missing fence row as clear.
 #[tokio::test]
 async fn startup_recovery_recreates_meta_and_its_fence_together() {
-    startup_recovery_after_crash_with(true, false, false, true).await;
+    startup_recovery_after_crash_with(true, false, false, true, false).await;
 }
 
 /// The core restore_fence value read straight from the database file.
@@ -1183,7 +1183,15 @@ async fn raw_restore_fence(core_path: &std::path::Path) -> Option<String> {
 }
 
 async fn startup_recovery_after_crash(drop_meta: bool, journal_fails: bool) {
-    startup_recovery_after_crash_with(drop_meta, journal_fails, false, false).await;
+    startup_recovery_after_crash_with(drop_meta, journal_fails, false, false, false).await;
+}
+
+/// An earlier attempt recreated `meta` and stopped before restoring the
+/// writer generation: the retry finds `meta` present without it and still
+/// restores the archived generation.
+#[tokio::test]
+async fn startup_recovery_restores_a_writer_generation_an_earlier_attempt_lost() {
+    startup_recovery_after_crash_with(false, false, false, false, true).await;
 }
 
 async fn startup_recovery_after_crash_with(
@@ -1191,6 +1199,7 @@ async fn startup_recovery_after_crash_with(
     journal_fails: bool,
     clear_fails: bool,
     meta_arm_fails: bool,
+    drop_generation: bool,
 ) {
     let dir = TempFixtureDir::new("startup-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, true);
@@ -1283,6 +1292,11 @@ async fn startup_recovery_after_crash_with(
             conn.execute("DROP TABLE meta", ()).await.unwrap();
         } else {
             conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ())
+                .await
+                .unwrap();
+        }
+        if drop_generation {
+            conn.execute("DELETE FROM meta WHERE key = 'active_bot_generation'", ())
                 .await
                 .unwrap();
         }
@@ -1947,9 +1961,13 @@ async fn restore_refuses_while_an_earlier_restore_needs_recovery() {
             .await
             .unwrap_err();
     assert!(
-        matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
+        matches!(error, RestoreApplyError::EarlierRestorePending(_)),
         "{error}"
     );
+    // Callers keep maintenance and the fence for a manual-recovery error;
+    // an ordinary refusal would resume writes with the journal pending.
+    assert!(error.requires_manual_recovery());
+    assert!(error.pre_restore_backup().is_none());
     assert!(
         format!("{error}").contains("an earlier restore still needs recovery"),
         "{error}"
@@ -2240,19 +2258,39 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
 async fn restore_refuses_when_existing_evidence_cannot_be_listed() {
     // An archive without evidence writes and cleans up no evidence, so it
     // restores without the listing.
-    evidence_listing_fails(true).await;
-    evidence_listing_fails(false).await;
+    evidence_listing_fails(true, true).await;
+    evidence_listing_fails(false, false).await;
+    // Neither does an archive whose evidence set is empty, restored where
+    // evidence is disabled: nothing is written or cleaned up there either.
+    evidence_listing_fails(true, false).await;
 }
 
-async fn evidence_listing_fails(archive_has_evidence: bool) {
+async fn evidence_listing_fails(archive_has_evidence: bool, evidence_here: bool) {
     let dir = TempFixtureDir::new("evidence-list-fails");
     let (core, tenant) = open_fixture_deployment(&dir, archive_has_evidence);
     insert_event(&core, "archived").await;
     let archive = dir.join("evidence-list-fails.jmgbak");
-    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+    let exported = export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
         .await
         .unwrap();
+    assert_eq!(exported.evidence_included, archive_has_evidence);
     insert_event(&core, "live-only").await;
+    let tenant = if archive_has_evidence && !evidence_here {
+        drop(tenant);
+        let db_cfg = DbConfig {
+            path: dir.join("core.db"),
+            url: String::new(),
+            token: String::new(),
+            pool_size: 4,
+        };
+        let evidence_cfg = EvidenceConfig {
+            backend: "none".to_owned(),
+            ..EvidenceConfig::default()
+        };
+        TenantRuntime::open(&core, &db_cfg, &GuildStoresConfig::default(), &evidence_cfg).unwrap()
+    } else {
+        tenant
+    };
 
     let store_id = tenant.configured_stores()[0].id().clone();
     let (store_raw, _) = tenant
@@ -2274,7 +2312,7 @@ async fn evidence_listing_fails(archive_has_evidence: bool) {
     let result =
         apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
             .await;
-    if !archive_has_evidence {
+    if !(archive_has_evidence && evidence_here) {
         result.unwrap();
         assert_eq!(event_data(&core).await, "archived");
         return;
