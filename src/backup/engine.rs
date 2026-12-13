@@ -1010,14 +1010,17 @@ async fn restore_archived_writer_generation(
 
 /// Whether core `meta` holds an `active_bot_generation` row.
 async fn raw_has_writer_generation(conn: &libsql::Connection) -> Result<bool> {
-    let mut rows = tokio::time::timeout(
-        super::sql::BACKUP_OP_TIMEOUT,
-        conn.query("SELECT 1 FROM meta WHERE key = 'active_bot_generation'", ()),
-    )
+    // One bound covers the query and the row fetch: a remote row read can
+    // stall as well as the statement.
+    tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, async {
+        let mut rows = conn
+            .query("SELECT 1 FROM meta WHERE key = 'active_bot_generation'", ())
+            .await?;
+        Ok::<bool, libsql::Error>(rows.next().await?.is_some())
+    })
     .await
     .map_err(|_| anyhow::anyhow!("reading active_bot_generation timed out"))?
-    .context("failed to read active_bot_generation before startup restore recovery")?;
-    Ok(rows.next().await?.is_some())
+    .context("failed to read active_bot_generation before startup restore recovery")
 }
 
 /// Arm `meta.restore_fence` through a raw libSQL connection.
