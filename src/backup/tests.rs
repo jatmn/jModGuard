@@ -2764,27 +2764,19 @@ async fn corrupt_journal_is_refused_with_the_fence_armed() {
     assert!(journal_path.exists());
 }
 
-/// A recovery directory whose journal cannot be checked (for example after a
-/// permission change) fails startup closed instead of reading as "no journal".
-#[cfg(unix)]
+/// A recovery path whose journal cannot be checked fails startup closed
+/// instead of reading as "no journal". The path is a regular file, so the
+/// check fails with `NotADirectory` (not `NotFound`) for every user; a
+/// permission change would not stop root.
 #[tokio::test]
-async fn unreadable_recovery_directory_fails_startup_closed() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = TempFixtureDir::new("unreadable-recovery");
+async fn uncheckable_recovery_journal_fails_startup_closed() {
+    let dir = TempFixtureDir::new("uncheckable-recovery");
     let (core, tenant) = open_fixture_deployment(&dir, false);
     let recovery = dir.join("recovery");
-    std::fs::create_dir_all(&recovery).unwrap();
-    std::fs::write(recovery.join("pending-restore.json"), b"{}").unwrap();
-    std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // Root ignores directory permissions; nothing to check then.
-    let blocked = std::fs::metadata(recovery.join("pending-restore.json")).is_err();
-    let result = recover_interrupted_restore_on_startup(&core, &tenant, &recovery, "!", 30).await;
-    std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700)).unwrap();
-    if !blocked {
-        return;
-    }
-    let error = result.unwrap_err();
+    std::fs::write(&recovery, b"not a directory").unwrap();
+    let error = recover_interrupted_restore_on_startup(&core, &tenant, &recovery, "!", 30)
+        .await
+        .unwrap_err();
     assert!(
         format!("{error:#}").contains("cannot check for restore recovery journal"),
         "{error:#}"
