@@ -1372,7 +1372,7 @@ async fn startup_recovery_after_crash_with(
         // The journal was marked finished while the fence was armed, and it
         // stays until the fence is clear (here the clear itself committed
         // before the reported failure).
-        let finished: PendingRestoreJournal = serde_json::from_slice(
+        let finished = super::engine::parse_journal_file(
             &std::fs::read(recovery_dir.join("pending-restore.json")).unwrap(),
         )
         .unwrap();
@@ -1836,8 +1836,8 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         assert!(error.requires_manual_recovery());
         assert!(error.pre_restore_backup().is_some());
         assert!(journal_path.exists());
-        let kept: PendingRestoreJournal =
-            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+        let kept =
+            super::engine::parse_journal_file(&std::fs::read(&journal_path).unwrap()).unwrap();
         assert_eq!(event_data(&core).await, "archived");
         if mark_fails {
             // The unfinished journal is guarded: the fence is on.
@@ -1848,6 +1848,13 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         // Marked finished and the fence cleared; only the removal failed. A
         // later write survives the next start, which removes the journal.
         assert_eq!(kept.status, "finished");
+        // A binary from before the finish step parses the journal as a bare
+        // PendingRestoreJournal and would replay it; the finished shape must
+        // fail that parse so a downgrade refuses to start instead.
+        assert!(
+            serde_json::from_slice::<PendingRestoreJournal>(&std::fs::read(&journal_path).unwrap())
+                .is_err()
+        );
         assert!(!core.is_restore_fenced().await.unwrap());
         insert_event(&core, "after").await;
         assert!(
@@ -1916,8 +1923,8 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
             assert_eq!(*hooks.fence_at_evidence_rollback.lock(), Some(false));
             // Bootstrap cleared the fence and the re-arm failed, so it is down.
             assert!(!core.is_restore_fenced().await.unwrap());
-            let journal: PendingRestoreJournal =
-                serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+            let journal =
+                super::engine::parse_journal_file(&std::fs::read(&journal_path).unwrap()).unwrap();
             assert_eq!(journal.status, "recovery_required");
             assert_eq!(event_data(&core).await, "archived");
             // A recovery that fails after its bootstrap cleared the fence puts
@@ -2291,8 +2298,10 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
                         phase,
                         RestorePhase::ApplyingDatabases | RestorePhase::Bootstrapping
                     ) {
-                        let journal: PendingRestoreJournal =
-                            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+                        let journal = super::engine::parse_journal_file(
+                            &std::fs::read(&journal_path).unwrap(),
+                        )
+                        .unwrap();
                         assert_eq!(journal.status, "applying");
                         assert_eq!(journal.pre_restore_path, pre);
                         assert_eq!(
@@ -2518,8 +2527,7 @@ async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
         format!("{error:#}").contains("restore_fence could not be cleared"),
         "{error:#}"
     );
-    let kept: PendingRestoreJournal =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    let kept = super::engine::parse_journal_file(&std::fs::read(&journal_path).unwrap()).unwrap();
     assert_eq!(kept.status, "finished");
     assert_eq!(event_data(&core).await, "archived");
     insert_event(&core, "after").await;

@@ -805,6 +805,27 @@ pub struct PendingRestoreJournal {
 
 const PENDING_RESTORE_JOURNAL_FILE: &str = "pending-restore.json";
 
+/// On-disk shape of a finished journal: the journal wrapped in a `finished`
+/// object. Binaries from before the finish step parse the journal file as a
+/// bare `PendingRestoreJournal` and would replay it; this shape fails that
+/// parse, so a downgraded binary refuses to start ("corrupt journal") instead
+/// of replaying a completed restore over later writes.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishedJournalFile {
+    finished: PendingRestoreJournal,
+}
+
+/// Parse a journal file in either shape. A finished journal comes back with
+/// status `finished`.
+pub(crate) fn parse_journal_file(raw: &[u8]) -> Result<PendingRestoreJournal> {
+    if let Ok(FinishedJournalFile { mut finished }) = serde_json::from_slice(raw) {
+        finished.status = JOURNAL_FINISHED.to_owned();
+        return Ok(finished);
+    }
+    serde_json::from_slice(raw).context("corrupt pending restore recovery journal")
+}
+
 /// Persistent directory for verified pre-restore recovery snapshots and the
 /// durable restore journal so an interrupted restore survives process restart.
 pub fn persistent_recovery_dir(db_path: &Path, log_dir: &Path) -> std::path::PathBuf {
@@ -829,6 +850,11 @@ pub fn persistent_recovery_dir(db_path: &Path, log_dir: &Path) -> std::path::Pat
 }
 
 fn write_pending_journal(dir: &Path, journal: &PendingRestoreJournal) -> Result<()> {
+    write_journal_file(dir, journal)
+}
+
+/// Write a journal file (tmp file, rename, sync) in the given on-disk shape.
+fn write_journal_file(dir: &Path, journal: &impl serde::Serialize) -> Result<()> {
     use std::io::Write as _;
     let tmp = dir.join("pending-restore.json.tmp");
     let final_path = dir.join(PENDING_RESTORE_JOURNAL_FILE);
@@ -912,11 +938,13 @@ fn mark_journal_finished(dir: &Path, journal: &PendingRestoreJournal) -> Result<
     {
         anyhow::bail!("injected failure marking the restore journal finished");
     }
-    let finished = PendingRestoreJournal {
-        status: JOURNAL_FINISHED.to_owned(),
-        ..journal.clone()
+    let finished = FinishedJournalFile {
+        finished: PendingRestoreJournal {
+            status: JOURNAL_FINISHED.to_owned(),
+            ..journal.clone()
+        },
     };
-    write_pending_journal(dir, &finished)
+    write_journal_file(dir, &finished)
 }
 
 /// Clear restore_fence through the core handle, retried once.
@@ -1814,8 +1842,7 @@ pub async fn recover_interrupted_restore_before_open(
         core_meta_missing || !raw_has_writer_generation(&core_raw.connect()?).await?;
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
-    let journal: PendingRestoreJournal =
-        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    let journal = parse_journal_file(&raw)?;
     if journal.status == JOURNAL_FINISHED {
         // The restore (or an earlier recovery) completed; only its fence clear
         // or journal removal failed. Replaying would discard writes accepted
@@ -2199,8 +2226,7 @@ pub async fn recover_interrupted_restore_on_startup(
         .context("failed to arm restore_fence before startup restore recovery")?;
     let raw = std::fs::read(&journal_path)
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
-    let journal: PendingRestoreJournal =
-        serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    let journal = parse_journal_file(&raw)?;
     if journal.status == JOURNAL_FINISHED {
         tracing::warn!(
             restore_id = %journal.id,

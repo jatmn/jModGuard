@@ -339,7 +339,11 @@ deployment backups from **Administration → Database backups** (`/administratio
   The next start replays a journal that is not marked finished (the fence is
   still on, so no later write is lost), and only clears the fence and removes
   a finished one, so writes accepted after the clear are kept and a failed
-  clear never leaves a fence without a journal to clear it. An arm that fails
+  clear never leaves a fence without a journal to clear it. A finished journal
+  is stored in a shape that releases without this step cannot parse, so
+  downgrading while one is pending makes the older bot refuse to start
+  instead of replaying a completed restore; start the newer release once to
+  complete it. An arm that fails
   before the mark is retried if the mark fails too, and then reported in the
   restore job's error. While a journal is pending, a new restore is
   refused before it changes anything, so it cannot replace the earlier
