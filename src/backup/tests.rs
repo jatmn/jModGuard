@@ -1900,6 +1900,114 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
     }
 }
 
+/// A rollback that cannot re-arm the fence rolls nothing back, evidence
+/// included: the restored rows still reference the evidence the failed
+/// restore wrote, so that evidence must survive.
+#[tokio::test]
+async fn rollback_without_the_fence_keeps_the_evidence_the_restore_wrote() {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
+    let dir = TempFixtureDir::new("rollback-no-fence-evidence");
+    let (core, tenant) = open_fixture_deployment(&dir, true);
+    let enrollment = crate::db::enroll_guild(&core, 929, 1_733_220_000_000)
+        .await
+        .unwrap()
+        .expect("enrolled");
+    let scope = tenant.activate(enrollment.clone()).await.unwrap().unwrap();
+    let RecordCase::Created(case_id) = tenant
+        .record_selected_case(enrollment.clone(), sample_case(56, "archived evidence"))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Created case");
+    };
+    let bytes = b"evidence-the-failed-restore-wrote".to_vec();
+    let src = dir.join("archived-ev.bin");
+    std::fs::write(&src, &bytes).unwrap();
+    let origin = EvidenceOrigin {
+        channel_id: 601,
+        message_id: 602,
+        attachment_id: 603,
+    };
+    let ev_id = crate::tenant::attachment_evidence_id(&origin).unwrap();
+    tenant
+        .capture_selected_attachment(
+            enrollment.clone(),
+            case_id.clone(),
+            origin,
+            bytes.len() as u64,
+            src,
+        )
+        .await
+        .unwrap();
+    let key = format!(
+        "evidence/{}/{}/{}/{}",
+        scope.guild_id(),
+        scope.enrollment().id,
+        case_id.as_str(),
+        ev_id.as_str()
+    );
+    let archive = dir.join("rollback-no-fence-evidence.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+    // Make the object one the restore writes rather than one that already
+    // existed: drop it from the live store and its journal.
+    tenant.delete_evidence_for_rollback(&key).await.unwrap();
+    let store_id = tenant.configured_stores()[0].id().clone();
+    let (store_raw, _) = tenant
+        .open_store_raw_for_backup(&store_id, false)
+        .await
+        .unwrap();
+    store_raw
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS guild_evidence_delete; DELETE FROM guild_case_evidence;",
+        )
+        .await
+        .unwrap();
+    let stored = |tenant: &TenantRuntime| {
+        let key = key.clone();
+        let sha = sha256_hex(&bytes);
+        let len = bytes.len() as u64;
+        let tenant = tenant.clone();
+        async move {
+            tenant
+                .read_evidence_for_backup(&key, len, &sha)
+                .await
+                .is_ok()
+        }
+    };
+    assert!(!stored(&tenant).await);
+
+    let hooks = RestoreTestHooks {
+        fail_rollback_rearm: true,
+        ..RestoreTestHooks::default()
+    };
+    hooks
+        .fail_after_bootstrap
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    core.set_restore_fence(true).await.unwrap();
+    let pre = dir.join("pre-rollback-no-fence-evidence.jmgbak");
+    let error = RESTORE_TEST_HOOKS
+        .scope(
+            hooks,
+            apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RestoreApplyError::RollbackFailed { .. }),
+        "{error}"
+    );
+    assert!(
+        stored(&tenant).await,
+        "the evidence the failed restore wrote must survive a rollback that could not re-arm the fence"
+    );
+}
+
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 items 5 and 6:
 /// a failure after bootstrap has cleared restore_fence re-arms it before the
 /// rollback replay. When the re-arm fails nothing is replayed; the journal is
@@ -2643,6 +2751,66 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
         }
         assert_eq!(event_data(&core).await, "archived,live-only");
     }
+}
+
+/// A refused restore that cannot remove or replace an earlier restore's
+/// leftover finished journal says the next start only clears the fence for
+/// it, not that it replays this restore's pre-restore backup.
+#[tokio::test]
+async fn refused_restore_reports_a_leftover_finished_journal() {
+    use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
+
+    let dir = TempFixtureDir::new("leftover-finished");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    insert_event(&core, "archived").await;
+    let archive = dir.join("leftover-finished.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+    insert_event(&core, "live-only").await;
+    let journal_path = dir.join("pending-restore.json");
+    let earlier = serde_json::to_vec(&serde_json::json!({ "finished": PendingRestoreJournal {
+        id: "rst-earlier-finished".to_owned(),
+        started_at: 1_733_220_000,
+        pre_restore_path: dir.join("pre-earlier.jmgbak"),
+        pre_restore_sha256: "00".repeat(32),
+        status: "finished".to_owned(),
+    } }))
+    .unwrap();
+    std::fs::write(&journal_path, &earlier).unwrap();
+    let hooks = RestoreTestHooks {
+        fail_journal_write_before_rename: true,
+        fail_journal_clear: true,
+        ..RestoreTestHooks::default()
+    };
+    core.set_restore_fence(true).await.unwrap();
+    let pre = dir.join("pre-leftover-finished.jmgbak");
+    let error = RESTORE_TEST_HOOKS
+        .scope(
+            hooks,
+            apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {}),
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{error}");
+    assert!(
+        matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+        "{message}"
+    );
+    assert!(
+        message.contains("an earlier restore's finished journal"),
+        "{message}"
+    );
+    assert!(!message.contains("next start replays"), "{message}");
+    assert_eq!(std::fs::read(&journal_path).unwrap(), earlier);
+    // The next start clears the fence and removes the journal, replaying
+    // nothing.
+    recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+        .await
+        .unwrap();
+    assert!(!core.is_restore_fenced().await.unwrap());
+    assert!(!journal_path.exists());
+    assert_eq!(event_data(&core).await, "archived,live-only");
 }
 
 /// On-startup recovery that could not clear the fence refuses to start

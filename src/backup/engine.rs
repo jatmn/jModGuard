@@ -55,6 +55,8 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_journal_finish: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
     pub(crate) fail_journal_write_sync: bool,
+    /// Make every journal write fail before its rename.
+    pub(crate) fail_journal_write_before_rename: bool,
     /// One-shot: make only the next journal write's directory sync fail.
     pub(crate) fail_journal_write_sync_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Make the existence check after a refused restore's journal put-back
@@ -892,6 +894,14 @@ fn write_journal_file(dir: &Path, journal: &impl serde::Serialize) -> Result<()>
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_journal_write_before_rename)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("injected journal write failure before rename");
+    }
     std::fs::rename(&tmp, &final_path)?;
     #[cfg(test)]
     if RESTORE_TEST_HOOKS
@@ -1684,10 +1694,26 @@ where
                         recheck
                     };
                     match recheck {
-                        Ok(true) => format!(
-                            "the journal {} is on disk but could not be synced, so the next start replays the pre-restore backup and clears restore_fence unless a power loss removes it; if the journal is gone, nothing was changed, so clear restore_fence by hand",
-                            pending_journal.display()
-                        ),
+                        // Say what the next start does with the journal that
+                        // is there: this restore's, or a finished one an
+                        // earlier restore could not remove.
+                        Ok(true) => match std::fs::read(&pending_journal)
+                            .map_err(anyhow::Error::new)
+                            .and_then(|raw| parse_journal_file(&raw))
+                        {
+                            Ok(found) if found.id == journal.id => format!(
+                                "the journal {} is on disk but could not be synced, so the next start replays the pre-restore backup and clears restore_fence unless a power loss removes it; if the journal is gone, nothing was changed, so clear restore_fence by hand",
+                                pending_journal.display()
+                            ),
+                            Ok(found) if found.status == JOURNAL_FINISHED => format!(
+                                "the journal {} on disk is an earlier restore's finished journal, so the next start clears restore_fence and removes it without a replay; nothing was changed",
+                                pending_journal.display()
+                            ),
+                            _ => format!(
+                                "the journal {} on disk is not this restore's or cannot be read; the next start acts on it (and refuses to start if it is corrupt), so check it before clearing restore_fence by hand; nothing was changed",
+                                pending_journal.display()
+                            ),
+                        },
                         Ok(false) => "the journal could not be written back either, so no start can clear restore_fence; nothing was changed, so clear restore_fence by hand".to_owned(),
                         Err(check_error) => format!(
                             "whether the journal {} is on disk could not be checked ({check_error:#}); if it is, the next start replays the pre-restore backup and clears restore_fence; clear restore_fence by hand only if it is not",

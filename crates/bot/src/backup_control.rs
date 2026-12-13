@@ -4,8 +4,9 @@
 use crate::state::BotState;
 use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
-    ExportArtifactSummary, RestoreOptions, RestorePhase, apply_restore_to_deployment,
-    base64_decode, base64_encode, deployment_archive_size_cap, persistent_recovery_dir,
+    ExportArtifactSummary, RestoreApplyError, RestoreOptions, RestorePhase,
+    apply_restore_to_deployment, base64_decode, base64_encode, deployment_archive_size_cap,
+    persistent_recovery_dir,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -620,7 +621,16 @@ async fn run_bot_restore_job(
                 }
             } else {
                 // Validation/pre-backup refused OR rollback confirmed live DB intact.
-                let fence_cleared = app.db.set_restore_fence(false).await;
+                // A rollback reports `RolledBack` only once the engine has
+                // cleared restore_fence (a failed clear is JournalNotCleared),
+                // so only a refusal leaves the fence for this caller to clear.
+                // Clearing it again could only fail spuriously and strand
+                // maintenance, as on the success path.
+                let fence_cleared = if matches!(error, RestoreApplyError::RolledBack { .. }) {
+                    Ok(())
+                } else {
+                    app.db.set_restore_fence(false).await
+                };
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
