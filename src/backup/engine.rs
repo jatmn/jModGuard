@@ -55,6 +55,11 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_journal_finish: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
     pub(crate) fail_journal_write_sync: bool,
+    /// One-shot: make only the next journal write's directory sync fail.
+    pub(crate) fail_journal_write_sync_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Make the existence check after a refused restore's journal put-back
+    /// fail.
+    pub(crate) fail_journal_recheck: bool,
     /// The core restore_fence value when before-open recovery is about to
     /// prepare the core database.
     pub(crate) fence_at_core_prepare: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -839,7 +844,15 @@ pub(crate) fn parse_journal_file(raw: &[u8]) -> Result<PendingRestoreJournal> {
         );
         return Ok(finished);
     }
-    serde_json::from_slice(raw).context("corrupt pending restore recovery journal")
+    let journal: PendingRestoreJournal =
+        serde_json::from_slice(raw).context("corrupt pending restore recovery journal")?;
+    // A finished journal is always wrapped; a bare one that says `finished`
+    // is corrupt, and reading it as finished would skip a needed replay.
+    ensure!(
+        journal.status != JOURNAL_FINISHED,
+        "corrupt pending restore recovery journal: a bare journal cannot be finished"
+    );
+    Ok(journal)
 }
 
 /// Persistent directory for verified pre-restore recovery snapshots and the
@@ -882,7 +895,12 @@ fn write_journal_file(dir: &Path, journal: &impl serde::Serialize) -> Result<()>
     std::fs::rename(&tmp, &final_path)?;
     #[cfg(test)]
     if RESTORE_TEST_HOOKS
-        .try_with(|hooks| hooks.fail_journal_write_sync)
+        .try_with(|hooks| {
+            hooks.fail_journal_write_sync
+                || hooks
+                    .fail_journal_write_sync_once
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+        })
         .unwrap_or(false)
     {
         anyhow::bail!("injected journal directory sync failure");
@@ -1633,35 +1651,50 @@ where
         if let Err(journal_error) = clear_pending_journal(journal_dir) {
             // The unlink may have landed with only its sync failing. The
             // fence stays armed for manual recovery, and with no journal the
-            // next start would have nothing to clear it with, so put the
-            // journal back: that start replays this untouched pre-restore
+            // next start would have nothing to clear it with, so write the
+            // journal back (whether or not it is still there, so its entry
+            // is synced): that start replays this untouched pre-restore
             // backup (nothing was written since, the fence was armed) and
-            // clears the fence.
-            let journal_kept = matches!(pending_journal_exists(&pending_journal), Ok(true))
-                || {
-                    let put_back = write_pending_journal(journal_dir, &journal);
+            // clears the fence. The job error says what is on disk.
+            let put_back = write_pending_journal(journal_dir, &journal);
+            #[cfg(test)]
+            let put_back = if RESTORE_TEST_HOOKS
+                .try_with(|hooks| hooks.fail_journal_put_back)
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&pending_journal);
+                Err(anyhow::anyhow!("injected journal put-back failure"))
+            } else {
+                put_back
+            };
+            let next_start = match put_back {
+                Ok(()) => "the journal was written back, so the next start replays the pre-restore backup and clears restore_fence".to_owned(),
+                Err(rewrite_error) => {
+                    tracing::warn!(
+                        "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
+                    );
+                    let recheck = pending_journal_exists(&pending_journal);
                     #[cfg(test)]
-                    let put_back = if RESTORE_TEST_HOOKS
-                        .try_with(|hooks| hooks.fail_journal_put_back)
+                    let recheck = if RESTORE_TEST_HOOKS
+                        .try_with(|hooks| hooks.fail_journal_recheck)
                         .unwrap_or(false)
                     {
-                        let _ = std::fs::remove_file(&pending_journal);
-                        Err(anyhow::anyhow!("injected journal put-back failure"))
+                        Err(anyhow::anyhow!("injected journal check failure"))
                     } else {
-                        put_back
+                        recheck
                     };
-                    if let Err(rewrite_error) = put_back {
-                        tracing::warn!(
-                            "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
-                        );
+                    match recheck {
+                        Ok(true) => format!(
+                            "the journal {} is on disk but could not be synced, so the next start replays the pre-restore backup and clears restore_fence unless a power loss removes it; if the journal is gone, nothing was changed, so clear restore_fence by hand",
+                            pending_journal.display()
+                        ),
+                        Ok(false) => "the journal could not be written back either, so no start can clear restore_fence; nothing was changed, so clear restore_fence by hand".to_owned(),
+                        Err(check_error) => format!(
+                            "whether the journal {} is on disk could not be checked ({check_error:#}); if it is, the next start replays the pre-restore backup and clears restore_fence; clear restore_fence by hand only if it is not",
+                            pending_journal.display()
+                        ),
                     }
-                    // A put-back whose rename landed counts even if its sync failed.
-                    matches!(pending_journal_exists(&pending_journal), Ok(true))
-                };
-            let next_start = if journal_kept {
-                "the next start replays the pre-restore backup"
-            } else {
-                "the journal could not be written back either, so no start can clear restore_fence; nothing was changed, so clear restore_fence by hand"
+                }
             };
             return Err(RestoreApplyError::JournalNotCleared {
                 cause: Some(format!(
@@ -1773,9 +1806,10 @@ where
             );
             // Bootstrap deletes restore_fence before the audit merge and guild
             // store migration, so a late failure can arrive unfenced. Re-arm
-            // before any rollback write, evidence cleanup included. If that fails, replay
-            // nothing: the journal stays as recovery_required and the live
-            // database keeps the restored content. Until the next start
+            // before any rollback write, evidence cleanup included. If that
+            // fails, roll back nothing (evidence included): the journal stays
+            // as recovery_required and the live database keeps the restored
+            // content. Until the next start
             // recovers from the journal, a fence-gated writer in another
             // process can still land (the recovery replay then discards it);
             // the callers try to arm the fence again and report a failure.
@@ -1790,25 +1824,16 @@ where
             };
             #[cfg(not(test))]
             let rearmed = arm_restore_fence(core).await;
-            #[cfg(test)]
-            if let Ok(slot) =
-                RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_evidence_rollback.clone())
-            {
-                *slot.lock() = Some(core.is_restore_fenced().await.unwrap_or(false));
-            }
-            // Delete any newly written evidence keys that did not exist before restore.
-            // Evidence objects are not fenced database rows, so this runs
-            // whether or not the database rollback below can proceed.
-            for key in &written_evidence_keys {
-                if !pre_existing_evidence_keys.contains(key)
-                    && let Err(error) = tenant.delete_evidence_for_rollback(key).await
-                {
+            if let Err(rearm_error) = rearmed {
+                // Nothing is rolled back, evidence included: the live database
+                // keeps the restored rows, which reference the evidence the
+                // failed restore wrote, and the fence is down.
+                if !written_evidence_keys.is_empty() {
                     tracing::warn!(
-                        "rollback could not remove evidence object {key} written by the failed restore: {error:#}"
+                        count = written_evidence_keys.len(),
+                        "rollback left the evidence objects written by the failed restore in place: restore_fence could not be re-armed"
                     );
                 }
-            }
-            if let Err(rearm_error) = rearmed {
                 let mut failed_journal = journal;
                 failed_journal.status = "recovery_required".to_owned();
                 let _ = write_pending_journal(journal_dir, &failed_journal);
@@ -1820,6 +1845,22 @@ where
                     ),
                     pre_restore_backup: Box::new(pre_restore),
                 });
+            }
+            #[cfg(test)]
+            if let Ok(slot) =
+                RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_evidence_rollback.clone())
+            {
+                *slot.lock() = Some(core.is_restore_fenced().await.unwrap_or(false));
+            }
+            // Delete any newly written evidence keys that did not exist before restore.
+            for key in &written_evidence_keys {
+                if !pre_existing_evidence_keys.contains(key)
+                    && let Err(error) = tenant.delete_evidence_for_rollback(key).await
+                {
+                    tracing::warn!(
+                        "rollback could not remove evidence object {key} written by the failed restore: {error:#}"
+                    );
+                }
             }
             #[cfg(test)]
             if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_rollback.clone()) {

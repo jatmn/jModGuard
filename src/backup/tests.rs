@@ -1953,7 +1953,11 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 "{error}"
             );
             assert_eq!(*hooks.fence_at_rollback.lock(), None, "no rollback replay");
-            assert_eq!(*hooks.fence_at_evidence_rollback.lock(), Some(false));
+            assert_eq!(
+                *hooks.fence_at_evidence_rollback.lock(),
+                None,
+                "no evidence cleanup without the fence"
+            );
             // Bootstrap cleared the fence and the re-arm failed, so it is down.
             assert!(!core.is_restore_fenced().await.unwrap());
             let journal =
@@ -2085,6 +2089,12 @@ fn wrapped_journal_must_say_finished() {
             .unwrap()
             .status,
         "applying"
+    );
+    // Only the wrapped shape can be finished: a bare `finished` is corrupt.
+    let error = parse_journal_file(&serde_json::to_vec(&journal("finished")).unwrap()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("a bare journal cannot be finished"),
+        "{error:#}"
     );
 }
 
@@ -2524,11 +2534,29 @@ async fn evidence_listing_fails(archive_has_evidence: bool, evidence_here: bool)
 async fn unsynced_pre_apply_journal_is_not_left_behind() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    for (removal_fails, removal_sync_fails, put_back_fails) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, true, true),
+    // What the job error must say about the journal when its removal fails.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Left {
+        /// Removed and synced: a plain refusal.
+        Nothing,
+        /// Written back and synced: the next start replays it.
+        WrittenBack,
+        /// On disk, its sync failed: the next start replays it.
+        Unsynced,
+        /// Gone: the fence must be cleared by hand.
+        Gone,
+        /// Could not be checked (it is gone here).
+        Unknown,
+    }
+    // (sync fails once only, removal fails, removal sync fails,
+    //  put-back fails, re-check fails, expected)
+    for (sync_once, removal_fails, removal_sync_fails, put_back_fails, recheck_fails, left) in [
+        (false, false, false, false, false, Left::Nothing),
+        (true, true, false, false, false, Left::WrittenBack),
+        (false, true, false, false, false, Left::Unsynced),
+        (false, false, true, false, false, Left::Unsynced),
+        (false, false, true, true, false, Left::Gone),
+        (false, false, true, true, true, Left::Unknown),
     ] {
         let dir = TempFixtureDir::new("unsynced-journal");
         let (core, tenant) = open_fixture_deployment(&dir, false);
@@ -2541,12 +2569,16 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
         let pre = dir.join("pre-unsynced-journal.jmgbak");
         let journal_path = dir.join("pending-restore.json");
         let hooks = RestoreTestHooks {
-            fail_journal_write_sync: true,
+            fail_journal_write_sync: !sync_once,
             fail_journal_clear: removal_fails,
             fail_journal_clear_sync: removal_sync_fails,
             fail_journal_put_back: put_back_fails,
+            fail_journal_recheck: recheck_fails,
             ..RestoreTestHooks::default()
         };
+        hooks
+            .fail_journal_write_sync_once
+            .store(sync_once, std::sync::atomic::Ordering::SeqCst);
         core.set_restore_fence(true).await.unwrap();
         let error = RESTORE_TEST_HOOKS
             .scope(
@@ -2560,42 +2592,53 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
             )
             .await
             .unwrap_err();
+        let message = format!("{error}");
         assert!(
-            format!("{error}").contains("injected journal directory sync failure"),
-            "{error}"
+            message.contains("injected journal directory sync failure"),
+            "{message}"
         );
-        if put_back_fails {
-            // No journal is left to clear the fence: the error must say so
-            // instead of promising a replay.
+        if left == Left::Nothing {
             assert!(
-                matches!(error, RestoreApplyError::JournalNotCleared { .. }),
-                "{error}"
+                matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
+                "{message}"
             );
             assert!(!journal_path.exists());
-            assert!(core.is_restore_fenced().await.unwrap());
-            let message = format!("{error}");
-            assert!(message.contains("clear restore_fence by hand"), "{message}");
-            assert!(!message.contains("next start replays"), "{message}");
-        } else if removal_fails || removal_sync_fails {
-            assert!(
-                matches!(error, RestoreApplyError::JournalNotCleared { .. }),
-                "{error}"
-            );
-            assert!(error.requires_manual_recovery());
+            assert_eq!(event_data(&core).await, "archived,live-only");
+            continue;
+        }
+        assert!(
+            matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+            "{message}"
+        );
+        assert!(error.requires_manual_recovery());
+        assert!(core.is_restore_fenced().await.unwrap());
+        let expected = match left {
+            Left::WrittenBack => "the journal was written back",
+            Left::Unsynced => "is on disk but could not be synced",
+            Left::Gone => "could not be written back either",
+            Left::Unknown => "could not be checked",
+            Left::Nothing => unreachable!(),
+        };
+        assert!(message.contains(expected), "{message}");
+        if matches!(left, Left::Gone | Left::Unknown) {
+            // No journal is left to clear the fence: no replay is promised,
+            // and an unchecked journal is not reported as gone.
+            assert!(!journal_path.exists());
+            if left == Left::Gone {
+                assert!(!message.contains("next start replays"), "{message}");
+            } else {
+                assert!(message.contains("only if it is not"), "{message}");
+            }
+        } else {
+            // The next start finds the journal, replays the untouched
+            // pre-restore state and clears the fence.
             assert!(journal_path.exists());
-            assert!(core.is_restore_fenced().await.unwrap());
             assert!(
                 recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
                     .await
                     .unwrap()
             );
             assert!(!core.is_restore_fenced().await.unwrap());
-            assert!(!journal_path.exists());
-        } else {
-            assert!(
-                matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
-                "{error}"
-            );
             assert!(!journal_path.exists());
         }
         assert_eq!(event_data(&core).await, "archived,live-only");

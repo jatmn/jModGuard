@@ -318,10 +318,10 @@ deployment backups from **Administration → Database backups** (`/administratio
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure. The
   rollback re-arms the restore fence first, before it removes evidence
-  objects the restore added. If it cannot, it does not replay
-  the pre-restore backup: it still tries to remove those evidence objects (a failed removal is logged and the object is left behind),
-  the live database stays as the failed restore left it, which may be only
-  part of the archive, and the restore journal is marked `recovery_required`. The bot stays in maintenance. The API process
+  objects the restore added. If it cannot, it rolls back nothing: it
+  neither replays the pre-restore backup nor removes those evidence objects
+  (the restored rows still reference them), the live database stays as the
+  failed restore left it, which may be only part of the archive, and the restore journal is marked `recovery_required`. The bot stays in maintenance. The API process
   opens the database read-only and hands every restore to the bot, so the
   journal is in the bot's persistent recovery directory and the next bot
   start arms the fence and replays the pre-restore backup from it. If the
@@ -354,10 +354,13 @@ deployment backups from **Administration → Database backups** (`/administratio
   because that earlier restore still needs recovery. If a restore's
   journal cannot be written durably before it changes anything, the journal
   is removed and the restore refused; if that removal cannot be made durable
-  either, the journal is kept (or written again), the job needs recovery, and
-  the next start replays the unchanged pre-restore backup and clears the
-  fence. If it cannot be written again, the job error says so: nothing was
-  changed, but no start can clear the fence, so clear it by hand. The
+  either, the journal is written again, the job needs recovery, and the
+  next start replays the unchanged pre-restore backup and clears the fence.
+  The job error says what is on disk: a journal written back, one on disk
+  that could not be synced (a power loss may remove it), none (nothing was
+  changed, but no start can clear the fence, so clear it by hand), or that
+  it could not be checked (clear the fence by hand only once the journal is
+  confirmed gone). The
   journal's creation, finishing and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are
