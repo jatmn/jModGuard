@@ -1710,6 +1710,8 @@ mod rolling_upgrade_tests {
         custom.aliases = vec![];
         custom.name = "yeet".into();
         assert!(command_persist_error("yeet", &custom, 10).is_some());
+        // The command's own name is checked, not only its storage name.
+        assert!(command_persist_error("greet", &custom, 10).is_some());
         custom.name = "greet".into();
         assert!(command_persist_error("yeet", &custom, 10).is_some());
         assert_eq!(command_persist_error("greet", &custom, 10), None);

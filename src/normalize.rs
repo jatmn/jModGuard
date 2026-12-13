@@ -406,8 +406,8 @@ mod tests {
         // mark, so it cannot probe that boundary.)
         for kept in ['\u{1B00}', '\u{2100}'] {
             assert_eq!(
-                normalize_lenient(&format!("a{kept}")).chars().count(),
-                2,
+                normalize_lenient(&format!("a{kept}")),
+                format!("a{kept}"),
                 "U+{:04X}",
                 u32::from(kept)
             );
