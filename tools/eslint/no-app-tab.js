@@ -40,6 +40,12 @@ export default {
                 if (node.init.type !== "FunctionExpression" && node.init.type !== "ArrowFunctionExpression") return;
                 report(context, node.id, node.id.name);
             },
+            AssignmentExpression(node) {
+                if (node.left.type !== "Identifier" || !isTabScreen(node.left.name)) return;
+                const value = node.right;
+                if (!value || (value.type !== "FunctionExpression" && value.type !== "ArrowFunctionExpression")) return;
+                report(context, node.left, node.left.name);
+            },
         };
     },
 };

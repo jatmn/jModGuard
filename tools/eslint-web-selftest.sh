@@ -91,6 +91,25 @@ if [ "$tab_hits" -ne 2 ]; then
     printf '%s\n' "$tab_probe_out" >&2
     exit 1
 fi
+for tab_name in tabCommands tabRules; do
+    name_hits="$(printf '%s\n' "$tab_probe_out" | grep -c "$tab_name" || true)"
+    if [ "$name_hits" -ne 1 ]; then
+        echo "FAIL: expected one diagnostic for ${tab_name}, got ${name_hits}" >&2
+        printf '%s\n' "$tab_probe_out" >&2
+        exit 1
+    fi
+done
+assign_probe_status=0
+assign_probe_out="$(printf '%s\n' \
+    'let tabAudit;' \
+    'tabAudit = () => null;' \
+    'void tabAudit;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/app.js 2>&1)" || assign_probe_status=$?
+if [ "$assign_probe_status" -ne 1 ] || ! printf '%s\n' "$assign_probe_out" | grep -q 'tabAudit'; then
+    echo "FAIL: ESLint did not reject a later tab screen assignment in frontend/app.js (exit ${assign_probe_status})" >&2
+    printf '%s\n' "$assign_probe_out" >&2
+    exit 1
+fi
 if ! printf '%s\n' \
     'function tabAllowed(tab) { return Boolean(tab); }' \
     'function tabNeedsGuildConfig() { return false; }' \
