@@ -484,6 +484,43 @@ fn smt_manifest_couples_every_model_to_executable_rust_conformance_tests() {
             )],
         ),
         (
+            "tests/models/backup-restore-lifecycle.smt2",
+            &[
+                (
+                    "src/backup/tests.rs",
+                    "smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "smt_backup_restore_lifecycle_stuck_journal_is_not_success",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "startup_recovery_replays_verified_pre_restore_after_interrupted_destructive_apply",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "mid_apply_failure_rolls_back_and_leaves_live_db_and_evidence_untouched",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "older_restore_preserves_audit_history_and_cleans_up_orphaned_live_only_evidence",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "restore_succeeds_when_archive_guild_writer_epoch_exceeds_destination_generation",
+                ),
+                (
+                    "src/backup/tests.rs",
+                    "restore_keeps_the_live_writer_generation_over_an_older_archive",
+                ),
+            ],
+        ),
+        (
             "tests/models/case-pagination.smt2",
             &[(
                 "tests/smt_conformance.rs",

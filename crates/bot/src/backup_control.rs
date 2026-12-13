@@ -4,8 +4,9 @@
 use crate::state::BotState;
 use anyhow::{Context, Result, bail, ensure};
 use jmodguard::backup::{
-    ExportArtifactSummary, RestoreOptions, RestorePhase, apply_restore_to_deployment,
-    base64_decode, base64_encode, deployment_archive_size_cap, persistent_recovery_dir,
+    ExportArtifactSummary, RestoreApplyError, RestoreOptions, RestorePhase,
+    apply_restore_to_deployment, base64_decode, base64_encode, deployment_archive_size_cap,
+    persistent_recovery_dir,
 };
 use jmodguard::db::{
     self, BackupAuditAction, BackupAuditInsert, BackupAuditOutcome, ControlOp, ControlReply,
@@ -506,7 +507,10 @@ async fn run_bot_restore_job(
 
     match result {
         Ok(outcome) => {
-            let _ = app.db.set_restore_fence(false).await;
+            // The engine reports success only once it has cleared
+            // restore_fence and removed the journal; a failed clear comes back
+            // as JournalNotCleared. Clearing it again here could only fail
+            // spuriously and strand maintenance.
             app.tenant.clear_handle_cache().await;
             let _ = app.tenant.raise_held_writer_epoch().await;
             app.invalidate_configs();
@@ -590,22 +594,65 @@ async fn run_bot_restore_job(
             if recovery_required {
                 // Keep bot in maintenance / unready / restore_fence armed!
                 guard.keep_maintenance = true;
-                let _ = app.db.set_restore_fence(true).await;
+                let fence_note = match app.db.set_restore_fence(true).await {
+                    Ok(()) => "",
+                    Err(error) => {
+                        tracing::error!(
+                            "restore needs recovery and restore_fence could not be armed: {error:#}"
+                        );
+                        " The restore fence could not be armed, so other processes can still write until the bot restarts and recovers."
+                    }
+                };
                 let mut jobs = state.jobs.lock();
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
-                    job.message = "Restore and automatic rollback failed. Bot remains in maintenance mode; download the pre-restore backup for manual recovery.".to_owned();
-                    job.error = Some(msg);
+                    job.message = if pre_id.is_some() {
+                        "Restore needs manual recovery (see the error). Bot remains in maintenance mode; download the pre-restore backup for manual recovery."
+                    } else {
+                        // Refused for an earlier restore's pending journal:
+                        // this job took no pre-restore backup.
+                        "Restore needs manual recovery (see the error). Bot remains in maintenance mode; this job made no pre-restore backup, so recover the earlier restore as the error describes."
+                    }
+                    .to_owned();
+                    job.error = Some(format!("{msg}{fence_note}"));
                     job.pre_restore_artifact_id = pre_id;
                     job.pre_restore_summary = pre_summary;
                 }
             } else {
                 // Validation/pre-backup refused OR rollback confirmed live DB intact.
-                let _ = app.db.set_restore_fence(false).await;
+                // A rollback reports `RolledBack` only once the engine has
+                // cleared restore_fence (a failed clear is JournalNotCleared),
+                // so only a refusal leaves the fence for this caller to clear.
+                // Clearing it again could only fail spuriously and strand
+                // maintenance, as on the success path.
+                let fence_cleared = if matches!(error, RestoreApplyError::RolledBack { .. }) {
+                    Ok(())
+                } else {
+                    app.db.set_restore_fence(false).await
+                };
                 app.tenant.clear_handle_cache().await;
                 let _ = app.tenant.raise_held_writer_epoch().await;
                 app.invalidate_configs();
+                if let Err(fence_err) = fence_cleared {
+                    // Live data is intact, but ordinary writes stay blocked.
+                    tracing::error!(
+                        "restore did not apply and restore_fence could not be cleared: {fence_err:#}"
+                    );
+                    guard.keep_maintenance = true;
+                    let mut jobs = state.jobs.lock();
+                    if let Some(job) = jobs.get_mut(&job_id) {
+                        job.state = "recovery_required".to_owned();
+                        job.phase = "recovery_required".to_owned();
+                        job.message =
+                            "Restore did not apply, but the restore fence could not be cleared, so writes stay blocked; bot stays in maintenance."
+                                .to_owned();
+                        job.error = Some(format!("{msg}; {fence_err:#}"));
+                        job.pre_restore_artifact_id = pre_id;
+                        job.pre_restore_summary = pre_summary;
+                    }
+                    return;
+                }
                 if let Err(lease_err) = confirm_writer_lease_after_resume(&app).await {
                     guard.keep_maintenance = true;
                     let mut jobs = state.jobs.lock();

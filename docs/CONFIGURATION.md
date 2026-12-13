@@ -308,10 +308,64 @@ deployment backups from **Administration → Database backups** (`/administratio
   stores, and evidence are consistent without blocking ordinary read traffic.
   Restores validate checksums and schema compatibility, require a dry-run
   preview and exact typed confirmation, enter a maintenance window (pausing bot
-  writes/action queue and returning `503` on non-backup API routes), create and
+  writes/action queue and returning `503` on non-backup API routes), confirm the
+  durable restore fence is armed (a restore that cannot confirm it is refused
+  before any change), list the evidence every configured guild store already
+  holds when the archive includes evidence (a store that cannot be opened or
+  listed, including a briefly unreachable remote store the archive does not
+  touch, refuses the restore before any change), create and
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
-  automatically roll back to the pre-restore backup on any failure.
+  automatically roll back to the pre-restore backup on any failure. The
+  rollback re-arms the restore fence first, before it removes evidence
+  objects the restore added. If it cannot, it rolls back nothing: it
+  neither replays the pre-restore backup nor removes those evidence objects
+  (the restored rows still reference them), the live database stays as the
+  failed restore left it, which may be only part of the archive, and the restore journal is marked `recovery_required`. The bot stays in maintenance. The API process
+  opens the database read-only and hands every restore to the bot, so the
+  journal is in the bot's persistent recovery directory and the next bot
+  start arms the fence and replays the pre-restore backup from it. If the
+  fence still cannot be armed, the restore job's error says so, because other
+  processes can write until that restart recovers the deployment. If the journal cannot be
+  marked finished, or the fence cannot be cleared afterwards, the restore or
+  rollback is not reported as a success and stays in maintenance until the
+  next start completes it. Likewise, if the restore fence cannot be cleared or the
+  bot cannot resume writes after a restore that was applied, refused or
+  rolled back, the job ends as `recovery_required` and stays in maintenance
+  (the API audit log records the restore as failed). Startup recovery arms the fence before it
+  verifies the pre-restore backup, keeps it armed if the recovery fails, and
+  refuses to start until its journal is completed. Restores, rollbacks and
+  startup recovery complete a journal in three steps: with the fence armed
+  they mark it `finished`, then clear the fence, then remove the journal.
+  The next start replays a journal that is not marked finished (the fence is
+  still on, so no later write is lost), and only clears the fence and removes
+  a finished one, so writes accepted after the clear are kept and a failed
+  clear never leaves a fence without a journal to clear it. Once the fence
+  is clear, a finished journal that cannot be removed is only logged: the
+  next start or the next restore removes or replaces it. A finished journal
+  is stored in a shape that releases without this step cannot parse, so
+  downgrading while one is pending makes the older bot refuse to start
+  instead of replaying a completed restore; start the newer release once to
+  complete it. An arm that fails
+  before the mark is retried if the mark fails too, and then reported in the
+  restore job's error. While an unfinished journal is pending, a new restore is
+  refused before it changes anything, so it cannot replace the earlier
+  restore's recovery point; the refusal keeps maintenance and the fence on,
+  because that earlier restore still needs recovery. If a restore's
+  journal cannot be written durably before it changes anything, the journal
+  is removed and the restore refused; if that removal cannot be made durable
+  either, the journal is written again, the job needs recovery, and the
+  next start replays the unchanged pre-restore backup and clears the fence.
+  The job error says what is on disk: a journal written back, one on disk
+  that could not be synced (a power loss may remove it), none (nothing was
+  changed, but no start can clear the fence, so clear it by hand), or that
+  it could not be checked (clear the fence by hand only once the journal is
+  confirmed gone). The
+  journal's creation, finishing and removal are synced to disk (directory fsync) on
+  Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
+  evidence, live-only evidence objects the archive does not reference are
+  removed. If any store's restored evidence cannot be listed at that point,
+  that cleanup is skipped and logged, and the objects are left in place.
 - **Schema compatibility and rollback warnings:** an older supported same-family
   backup restores and migrates forward through normal bootstrap. Newer-than-binary
   or foreign-family archives are refused without rewriting schema markers.
