@@ -45,6 +45,9 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fence_at_evidence_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
+    /// Make the directory sync after a journal removal fail (the unlink
+    /// itself lands).
+    pub(crate) fail_journal_clear_sync: bool,
     /// Make marking the pending-restore journal finished fail.
     pub(crate) fail_journal_finish: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
@@ -57,6 +60,9 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_fence_clear_after_commit: bool,
     /// One-shot: make the first fence arm before a journal removal fail.
     pub(crate) fail_first_journal_arm: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The order of the journal finish steps as they happened: `finished`
+    /// (journal marked finished), `fence cleared`, `removed`.
+    pub(crate) journal_steps: std::sync::Arc<parking_lot::Mutex<Vec<&'static str>>>,
     /// The core restore_fence value right before the journal is removed.
     pub(crate) fence_at_journal_clear: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     /// Make the fence insert that follows recreating a missing core `meta` fail.
@@ -924,6 +930,12 @@ async fn probe_fence_into(
 
 /// Arm `meta.restore_fence` through the core handle, bounded like every other
 /// backup statement so a stalled database cannot hang a rollback or recovery.
+/// Record one journal finish step for tests that check their order.
+#[cfg(test)]
+fn record_journal_step(step: &'static str) {
+    let _ = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.journal_steps.lock().push(step));
+}
+
 async fn arm_restore_fence(core: &Db) -> Result<()> {
     tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(true))
         .await
@@ -951,7 +963,10 @@ fn mark_journal_finished(dir: &Path, journal: &PendingRestoreJournal) -> Result<
             ..journal.clone()
         },
     };
-    write_journal_file(dir, &finished)
+    write_journal_file(dir, &finished)?;
+    #[cfg(test)]
+    record_journal_step("finished");
+    Ok(())
 }
 
 /// Clear restore_fence through the core handle, retried once.
@@ -985,7 +1000,11 @@ async fn clear_restore_fence(core: &Db) -> Result<()> {
         ));
     }
     match last {
-        None => Ok(()),
+        None => {
+            #[cfg(test)]
+            record_journal_step("fence cleared");
+            Ok(())
+        }
         Some(error) => Err(error),
     }
 }
@@ -1175,7 +1194,11 @@ async fn clear_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
         ));
     }
     match last {
-        None => Ok(()),
+        None => {
+            #[cfg(test)]
+            record_journal_step("fence cleared");
+            Ok(())
+        }
         Some(error) => Err(error),
     }
 }
@@ -1191,11 +1214,22 @@ fn clear_pending_journal(dir: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::Error::other("injected journal removal failure"));
     }
+    #[cfg(test)]
+    record_journal_step("removed");
     match std::fs::remove_file(dir.join(PENDING_RESTORE_JOURNAL_FILE)) {
         // Already gone, possibly by an earlier unlink whose sync failed: sync
         // now so that removal is durable too.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         other => other?,
+    }
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_journal_clear_sync)
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::other(
+            "injected journal removal sync failure",
+        ));
     }
     // Make the unlink durable, so the journal cannot reappear after power loss.
     sync_dir(dir)
@@ -1593,6 +1627,19 @@ where
         // landed, its sync did not). Left there, the next start would replay the
         // pre-restore backup over writes accepted after this refusal.
         if let Err(journal_error) = clear_pending_journal(journal_dir) {
+            // The unlink may have landed with only its sync failing. The
+            // fence stays armed for manual recovery, and with no journal the
+            // next start would have nothing to clear it with, so put the
+            // journal back: that start replays this untouched pre-restore
+            // backup (nothing was written since, the fence was armed) and
+            // clears the fence.
+            if !matches!(pending_journal_exists(&pending_journal), Ok(true))
+                && let Err(rewrite_error) = write_pending_journal(journal_dir, &journal)
+            {
+                tracing::warn!(
+                    "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
+                );
+            }
             return Err(RestoreApplyError::JournalNotCleared {
                 cause: Some(format!(
                     "{error:#}; the restore was refused before any change"

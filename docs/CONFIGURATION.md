@@ -348,10 +348,15 @@ deployment backups from **Administration → Database backups** (`/administratio
   instead of replaying a completed restore; start the newer release once to
   complete it. An arm that fails
   before the mark is retried if the mark fails too, and then reported in the
-  restore job's error. While a journal is pending, a new restore is
+  restore job's error. While an unfinished journal is pending, a new restore is
   refused before it changes anything, so it cannot replace the earlier
   restore's recovery point; the refusal keeps maintenance and the fence on,
-  because that earlier restore still needs recovery. The
+  because that earlier restore still needs recovery. If a restore's
+  journal cannot be written durably before it changes anything, the journal
+  is removed and the restore refused; if that removal cannot be made durable
+  either, the journal is kept (or written again), the job needs recovery, and
+  the next start replays the unchanged pre-restore backup and clears the
+  fence. The
   journal's creation, finishing and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are

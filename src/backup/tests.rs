@@ -1537,6 +1537,11 @@ async fn startup_recovery_after_crash_with(
         Some("1"),
         "the journal must be removed while fenced"
     );
+    assert_eq!(
+        *hooks.journal_steps.lock(),
+        ["finished", "fence cleared", "removed"],
+        "the journal is marked finished, then the fence cleared, then the journal removed"
+    );
     // The writer generation survives, even when `meta` had to be recreated.
     let generation: Option<String> = libsql::Builder::new_local(&core_path)
         .build()
@@ -2038,6 +2043,11 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 "rollback evidence cleanup must start fenced"
             );
             assert_eq!(hooks.fence_at_journal_clear.lock().as_deref(), Some("1"));
+            assert_eq!(
+                *hooks.journal_steps.lock(),
+                ["finished", "fence cleared", "removed"],
+                "the journal is marked finished, then the fence cleared, then the journal removed"
+            );
             assert!(!core.is_restore_fenced().await.unwrap());
             assert!(!journal_path.exists());
         }
@@ -2108,9 +2118,17 @@ async fn restore_refuses_while_an_earlier_restore_needs_recovery() {
         .unwrap();
     insert_event(&core, "live-only").await;
     let journal_path = dir.join("pending-restore.json");
-    let earlier = b"{\"earlier\":\"journal\"}".to_vec();
-    std::fs::write(&journal_path, &earlier).unwrap();
     let pre = dir.join("pre-pending-journal.jmgbak");
+    // A valid journal of an earlier restore that is still applying.
+    let earlier = serde_json::to_vec(&PendingRestoreJournal {
+        id: "rst-earlier".to_owned(),
+        started_at: 1_733_220_000,
+        pre_restore_path: dir.join("pre-earlier.jmgbak"),
+        pre_restore_sha256: "00".repeat(32),
+        status: "applying".to_owned(),
+    })
+    .unwrap();
+    std::fs::write(&journal_path, &earlier).unwrap();
     core.set_restore_fence(true).await.unwrap();
 
     let error =
@@ -2382,6 +2400,11 @@ async fn smt_backup_restore_lifecycle_fence_journal_and_recovery_conformance() {
     // Bootstrap cleared the fence for finalization; it is back on for the
     // journal removal and cleared afterwards.
     assert_eq!(hooks.fence_at_journal_clear.lock().as_deref(), Some("1"));
+    assert_eq!(
+        *hooks.journal_steps.lock(),
+        ["finished", "fence cleared", "removed"],
+        "the journal is marked finished, then the fence cleared, then the journal removed"
+    );
     assert!(observed.contains(&RestorePhase::Bootstrapping));
     assert_eq!(observed.last(), Some(&RestorePhase::Complete));
     assert!(!journal_path.exists());
@@ -2493,12 +2516,15 @@ async fn evidence_listing_fails(archive_has_evidence: bool, evidence_here: bool)
 /// A pre-apply journal whose directory sync fails is removed again before the
 /// refusal, so the next start cannot replay the pre-restore backup over
 /// writes accepted after it. If it cannot be removed, the restore needs
-/// manual recovery instead of a plain refusal.
+/// manual recovery instead of a plain refusal, and the journal stays (or is
+/// put back after an unlink whose sync failed), so the next start replays the
+/// untouched state and clears the fence rather than finding a fence with
+/// nothing to clear it.
 #[tokio::test]
 async fn unsynced_pre_apply_journal_is_not_left_behind() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    for removal_fails in [false, true] {
+    for (removal_fails, removal_sync_fails) in [(false, false), (true, false), (false, true)] {
         let dir = TempFixtureDir::new("unsynced-journal");
         let (core, tenant) = open_fixture_deployment(&dir, false);
         insert_event(&core, "archived").await;
@@ -2512,6 +2538,7 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
         let hooks = RestoreTestHooks {
             fail_journal_write_sync: true,
             fail_journal_clear: removal_fails,
+            fail_journal_clear_sync: removal_sync_fails,
             ..RestoreTestHooks::default()
         };
         core.set_restore_fence(true).await.unwrap();
@@ -2531,13 +2558,21 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
             format!("{error}").contains("injected journal directory sync failure"),
             "{error}"
         );
-        if removal_fails {
+        if removal_fails || removal_sync_fails {
             assert!(
                 matches!(error, RestoreApplyError::JournalNotCleared { .. }),
                 "{error}"
             );
             assert!(error.requires_manual_recovery());
             assert!(journal_path.exists());
+            assert!(core.is_restore_fenced().await.unwrap());
+            assert!(
+                recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+                    .await
+                    .unwrap()
+            );
+            assert!(!core.is_restore_fenced().await.unwrap());
+            assert!(!journal_path.exists());
         } else {
             assert!(
                 matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
