@@ -93,9 +93,16 @@ if [ "$api_error_probe_status" -ne 1 ] || ! printf '%s\n' "$api_error_probe_out"
     printf '%s\n' "$api_error_probe_out" >&2
     exit 1
 fi
-for reader in apiErrorCode apiErrorStatus apiErrorRetryAfterMs apiErrorMessage; do
-    if ! printf '%s\n' "$api_error_probe_out" | grep -q "$reader"; then
-        echo "FAIL: API error probe error does not name ${reader}" >&2
+for pair in \
+    'code apiErrorCode' \
+    'status apiErrorStatus' \
+    'retryAfterMs apiErrorRetryAfterMs' \
+    'message apiErrorMessage'
+do
+    field="${pair%% *}"
+    reader="${pair#* }"
+    if ! printf '%s\n' "$api_error_probe_out" | grep -q "Read ${field} with ${reader}"; then
+        echo "FAIL: API error probe for ${field} does not name ${reader}" >&2
         printf '%s\n' "$api_error_probe_out" >&2
         exit 1
     fi
