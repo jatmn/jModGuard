@@ -2,6 +2,7 @@
  * Guild and operator data-erasure request tabs (Deletions & Deletions (all servers)).
  */
 import React, { useState } from "react";
+import { apiErrorCode } from "./api-client.js";
 import { Badge, Button, Table } from "../tools/webui/mantine.js";
 import {
   DELETION_ATTENTION,
@@ -413,14 +414,9 @@ function aggregateOwnerPreview(guilds, covered, subjectId) {
 }
 
 /** @param {unknown} error */
-function errorCodeOf(error) {
-  return error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : null;
-}
-
-/** @param {unknown} error */
 function isDeletionConflict(error) {
   if (!error || typeof error !== "object") return false;
-  if (errorCodeOf(error) === "deletion_conflict") return true;
+  if (apiErrorCode(error) === "deletion_conflict") return true;
   return "codes" in error && Array.isArray(error.codes) && error.codes.includes("deletion_conflict");
 }
 
@@ -462,7 +458,7 @@ export function createDeletionTabs(deps) {
       try {
         await send(`/api/guilds/${guildId}/deletions/${newDeletionRequestId()}`, "PUT", { subject_id: id });
       } catch (error) {
-        if (errorCodeOf(error) === "deletion_duplicate") {
+        if (apiErrorCode(error) === "deletion_duplicate") {
           throw new Error("This account already has an unfinished request below.");
         }
         throw error;

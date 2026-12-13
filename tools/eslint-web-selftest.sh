@@ -129,6 +129,58 @@ then
 fi
 echo "PASS: ESLint rejects tab screens in frontend/app.js"
 
+# #1315, #1318, #1321, #1326, and #1328 copied this probe into each extracted UI module.
+api_error_probe_status=0
+api_error_probe_out="$(printf '%s\n' \
+    'function errorCodeOf(error) {' \
+    '  return error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : null;' \
+    '}' \
+    'function errorStatusOf(error) {' \
+    '  return error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : null;' \
+    '}' \
+    'function retryAfterMsOf(error) {' \
+    '  return error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;' \
+    '}' \
+    'function messageOf(e) {' \
+    '  return e && typeof e === "object" && "message" in e && e.message ? String(e.message) : String(e);' \
+    '}' \
+    'function resultMessage(result) {' \
+    '  return result.error && typeof result.error === "object" && "message" in result.error ? result.error.message : "";' \
+    '}' \
+    'void errorCodeOf; void errorStatusOf; void retryAfterMsOf; void messageOf; void resultMessage;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/members-ui.js 2>&1)" || api_error_probe_status=$?
+if [ "$api_error_probe_status" -ne 1 ] || ! printf '%s\n' "$api_error_probe_out" | grep -q 'no-ad-hoc-api-error'; then
+    echo "FAIL: ESLint did not reject an ad hoc API error probe (exit ${api_error_probe_status})" >&2
+    printf '%s\n' "$api_error_probe_out" >&2
+    exit 1
+fi
+for pair in \
+    'code apiErrorCode' \
+    'status apiErrorStatus' \
+    'retryAfterMs apiErrorRetryAfterMs' \
+    'message apiErrorMessage'
+do
+    field="${pair%% *}"
+    reader="${pair#* }"
+    if ! printf '%s\n' "$api_error_probe_out" | grep -q "Read ${field} with ${reader}"; then
+        echo "FAIL: API error probe for ${field} does not name ${reader}" >&2
+        printf '%s\n' "$api_error_probe_out" >&2
+        exit 1
+    fi
+done
+if ! printf '%s\n' \
+    'function readCode(data) {' \
+    '  const code = data && typeof data === "object" && "code" in data ? data.code : undefined;' \
+    '  return code;' \
+    '}' \
+    'void readCode;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/app.js
+then
+    echo "FAIL: ESLint rejected a response-body code probe" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects ad hoc API error field probes"
+
 regex_probe_status=0
 regex_probe_out="$(printf '%s\n' \
     'function isUnauthenticated(err) {' \

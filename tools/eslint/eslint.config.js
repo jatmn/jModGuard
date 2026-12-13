@@ -5,6 +5,7 @@
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
 import globals from "globals";
+import noAdHocApiError from "./no-ad-hoc-api-error.js";
 import noAppTab from "./no-app-tab.js";
 import noAuthStatusSubstring from "./no-auth-status-substring.js";
 import testFlake from "./test-flake.js";
@@ -48,6 +49,7 @@ export default defineConfig([
         plugins: {
             jmodguard: {
                 rules: {
+                    "no-ad-hoc-api-error": noAdHocApiError,
                     "no-app-tab": noAppTab,
                     "no-auth-status-substring": noAuthStatusSubstring,
                 },
@@ -55,6 +57,7 @@ export default defineConfig([
         },
         rules: {
             ...sharedRules,
+            "jmodguard/no-ad-hoc-api-error": "error",
             "jmodguard/no-app-tab": "error",
             "jmodguard/no-auth-status-substring": "error",
             "no-restricted-properties": ["error",

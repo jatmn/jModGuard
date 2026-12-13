@@ -2,7 +2,7 @@
  * Settings tab (tabSettings) and Web UI access-role editor (AccessRolesCard).
  */
 import React, { useEffect, useRef, useState } from "react";
-import { isUnauthenticated } from "./api-client.js";
+import { apiErrorStatus, isUnauthenticated } from "./api-client.js";
 import { ACCESS_LEVELS, advanceRoleRevision } from "./enrollment-model.js";
 import { readAccessFailed } from "./read-cache.js";
 import { parseSnowflake, splitIds } from "./snowflake.js";
@@ -605,10 +605,7 @@ export function createSettingsTab(deps) {
         try {
           loaded = /** @type {AccessRolesResponseWire} */ (await apiRead(readPath));
         } catch (error) {
-          const status =
-            error && typeof error === "object" && "status" in error && typeof error.status === "number"
-              ? error.status
-              : undefined;
+          const status = apiErrorStatus(error);
           if (!canEditCaseRemoval || readAccessFailed(error, enrollment) ||
             (status && status !== 408 && status !== 429 && status < 500)) throw error;
           if (isCurrent()) reportApiError(error);

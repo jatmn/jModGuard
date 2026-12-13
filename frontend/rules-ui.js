@@ -5,6 +5,7 @@
  * BanOptions, RuleAction), plus quick-switch and toggle save helpers.
  */
 import React, { useEffect, useRef, useState } from "react";
+import { apiErrorMessage } from "./api-client.js";
 import { Badge, Paper, Table, UnstyledButton } from "../tools/webui/mantine.js";
 import { roleShown } from "./command-model.js";
 import { ruleNamesHint } from "./id-picker-ui.js";
@@ -1526,7 +1527,7 @@ export function createRulesTab(deps) {
                     rule.params = params;
                   }
                 } catch (e) {
-                  const message = e && typeof e === "object" && "message" in e && e.message ? String(e.message) : String(e);
+                  const message = apiErrorMessage(e) || String(e);
                   toast("Invalid detection settings: " + message, "error");
                   return;
                 }

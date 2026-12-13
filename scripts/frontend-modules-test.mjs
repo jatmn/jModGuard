@@ -16,6 +16,10 @@ import {
 import {
   apiBase,
   apiError,
+  apiErrorCode,
+  apiErrorMessage,
+  apiErrorRetryAfterMs,
+  apiErrorStatus,
   apiUrl,
   authUrl,
   botActionPhase,
@@ -213,6 +217,16 @@ test("api-client classifies auth, rate-limit, warmup, and origin failures determ
   assert.equal(isUnauthenticated(apiError("deletion reference 401 failed", 500)), false);
   assert.equal(isUnauthenticated(null), false);
 
+  assert.equal(apiErrorStatus(apiError("conflict", 409)), 409);
+  assert.equal(apiErrorStatus(apiError("no status")), null);
+  assert.equal(apiErrorStatus("nope"), null);
+  assert.equal(apiErrorCode(Object.assign(apiError("dup", 409), { code: "deletion_duplicate" })), "deletion_duplicate");
+  assert.equal(apiErrorCode(apiError("plain", 400)), null);
+  assert.equal(apiErrorRetryAfterMs(apiError("slow", 429, 1500)), 1500);
+  assert.equal(apiErrorRetryAfterMs(apiError("slow", 500)), 0);
+  assert.equal(apiErrorMessage(apiError("session expired", 401)), "session expired");
+  assert.equal(apiErrorMessage(apiError("", 500)), "");
+  assert.equal(apiErrorMessage(null), null);
   assert.equal(isDiscordRateLimited(apiError("slow down", 429)), true);
   assert.equal(isDiscordRateLimited(Object.assign(apiError("slow down", 503), { code: "discord_rate_limited" })), true);
   assert.equal(isDiscordRateLimited(apiError("slow down", 503)), false);

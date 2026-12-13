@@ -1,4 +1,5 @@
 import { createState, useStore } from "./state.js";
+import { apiErrorCode, apiErrorMessage, apiErrorStatus } from "./api-client.js";
 import { Appearance, useAppearance, WebuiTheme } from "./appearance.js";
 import { ACTION_ICONS, Icon } from "./icons.js";
 import { noAutofill } from "./no-autofill.js";
@@ -97,18 +98,7 @@ let backupPollTimer;
 
 /** @param {unknown} error */
 function errorMessage(error) {
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
-    return error.message;
-  }
-  return String(error);
-}
-
-/**
- * @param {unknown} error
- * @returns {error is ApiError}
- */
-function isApiError(error) {
-  return Boolean(error && typeof error === "object" && ("status" in error || "code" in error));
+  return apiErrorMessage(error) ?? String(error);
 }
 
 /**
@@ -884,7 +874,7 @@ function refresh() {
       ui.set({ freshness: "fresh", signIn: "optional" });
       notice(ui.getSnapshot().actionMessage || "Status refreshed. Release availability reflects the last successful release check.");
     } catch (error) {
-      if (isApiError(error) && error.status === 503 && error.code === "restore_maintenance") {
+      if (apiErrorStatus(error) === 503 && apiErrorCode(error) === "restore_maintenance") {
         // Reloading Administration during restore maintenance: let the
         // maintenance-safe owner backup endpoint establish access directly.
         try {

@@ -3,6 +3,7 @@
  * viewer tab.
  */
 import React, { useEffect, useRef, useState } from "react";
+import { apiErrorCode, apiErrorRetryAfterMs, apiErrorStatus } from "./api-client.js";
 import { Badge, Box, Table } from "../tools/webui/mantine.js";
 import {
   ListControls,
@@ -161,27 +162,6 @@ const HISTORY_SOURCE_LABELS = {
   state_reconciliation: "Verified from current Discord state; transition time unknown",
   application: "Bot action",
 };
-
-/** @param {unknown} error */
-function errorStatusOf(error) {
-  return error && typeof error === "object" && "status" in error && typeof error.status === "number"
-    ? error.status
-    : null;
-}
-
-/** @param {unknown} error */
-function errorCodeOf(error) {
-  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
-    ? error.code
-    : null;
-}
-
-/** @param {unknown} error */
-function retryAfterMsOf(error) {
-  return error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number"
-    ? error.retryAfterMs
-    : 0;
-}
 
 /**
  * @param {{ store: import("./state.js").StateStore<SyncViewSnapshot> }} props
@@ -356,7 +336,7 @@ export function createMembersTab(deps) {
             const elapsed = Date.now() - latestStatusReceivedAt;
             delay = Math.max(delay, Math.min(...attempts) - statusNow - elapsed);
           }
-          delay = Math.max(delay, retryAfterMsOf(lastStatusError));
+          delay = Math.max(delay, apiErrorRetryAfterMs(lastStatusError));
           pollDueAt = Date.now() + delay;
         }
         if (document.visibilityState !== "visible") return;
@@ -621,8 +601,8 @@ export function createMembersTab(deps) {
                     operation,
                   });
                 } catch (error) {
-                  const status = errorStatusOf(error);
-                  const code = errorCodeOf(error);
+                  const status = apiErrorStatus(error);
+                  const code = apiErrorCode(error);
                   if (
                     status !== 409 ||
                     code === null ||
