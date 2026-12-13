@@ -1217,6 +1217,7 @@ mod tests {
             assert!(!compiled.matches(text), "{text}");
         }
     }
+
     #[test]
     fn known_spam_root_only_path_matches_just_the_root() {
         let entry = Entry::new("url", "example.com/", None).unwrap();

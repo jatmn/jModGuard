@@ -401,8 +401,17 @@ mod tests {
                 u32::from(mark)
             );
         }
-        // The next codepoint past each range is kept.
-        assert_eq!(normalize_lenient("a\u{1B00}").chars().count(), 2);
+        // The codepoint just past the U+1AFF and U+20FF ranges is kept.
+        // (Past U+1DFF, NFD splits U+1E00 into A + U+0325, a basic-block
+        // mark, so it cannot probe that boundary.)
+        for kept in ['\u{1B00}', '\u{2100}'] {
+            assert_eq!(
+                normalize_lenient(&format!("a{kept}")).chars().count(),
+                2,
+                "U+{:04X}",
+                u32::from(kept)
+            );
+        }
     }
 
     #[test]
