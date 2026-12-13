@@ -326,23 +326,26 @@ deployment backups from **Administration → Database backups** (`/administratio
   journal is in the bot's persistent recovery directory and the next bot
   start arms the fence and replays the pre-restore backup from it. If the
   fence still cannot be armed, the restore job's error says so, because other
-  processes can write until that restart recovers the deployment. If the journal cannot be removed
-  after a restore or a rollback, the job is not reported as a success and
-  stays in maintenance, because the next start would replay the pre-restore
-  backup over any later write. Likewise, if the restore fence cannot be cleared or the
+  processes can write until that restart recovers the deployment. If the journal cannot be
+  completed after a restore or a rollback, the job is not reported as a
+  success and stays in maintenance until the next start completes it. Likewise, if the restore fence cannot be cleared or the
   bot cannot resume writes after a restore that was applied, refused or
   rolled back, the job ends as `recovery_required` and stays in maintenance
   (the API audit log records the restore as failed). Startup recovery arms the fence before it
   verifies the pre-restore backup, keeps it armed if the recovery fails, and
-  refuses to start if it cannot remove the journal. Restores, rollbacks and
-  startup recovery remove the journal with the fence armed and clear the fence
-  only after the removal, so a failed removal leaves the fence on as long as
-  it can be armed (an arm that still fails is retried and then reported in the
-  restore job's error). While a journal is pending, a new restore is
+  refuses to start until its journal is completed. Restores, rollbacks and
+  startup recovery complete a journal in three steps: with the fence armed
+  they mark it `finished`, then clear the fence, then remove the journal.
+  The next start replays a journal that is not marked finished (the fence is
+  still on, so no later write is lost), and only clears the fence and removes
+  a finished one, so writes accepted after the clear are kept and a failed
+  clear never leaves a fence without a journal to clear it. An arm that fails
+  before the mark is retried if the mark fails too, and then reported in the
+  restore job's error. While a journal is pending, a new restore is
   refused before it changes anything, so it cannot replace the earlier
   restore's recovery point; the refusal keeps maintenance and the fence on,
   because that earlier restore still needs recovery. The
-  journal's creation and removal are synced to disk (directory fsync) on
+  journal's creation, finishing and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are
   removed. If any store's restored evidence cannot be listed at that point,

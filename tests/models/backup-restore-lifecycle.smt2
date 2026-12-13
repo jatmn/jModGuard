@@ -10,6 +10,9 @@
 ;   arm fence -> confirm fence -> verify pre-restore backup -> write journal
 ;   -> first destructive write .. last replay write -> bootstrap clears fence
 ;   -> all post-restore steps done -> clear journal.
+; "Clear journal" is the point after which a crash no longer replays: the
+; engine marks the journal `finished` (startup only clears the fence and
+; removes a finished journal), then clears the fence, then removes it.
 ; Live content: 0 = original, 1 = partial, 2 = restored archive.
 
 (declare-const arm_ok Bool)

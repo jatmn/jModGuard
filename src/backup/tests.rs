@@ -1152,11 +1152,13 @@ async fn startup_recovery_replays_verified_pre_restore_after_interrupted_destruc
     startup_recovery_after_crash(false, true).await;
 }
 
-/// Before-open recovery removes its journal while still fenced, so a fence
-/// clear that then reports an error (possibly after it committed) strands no
-/// replay: startup refuses once and the next start has nothing to recover.
+/// Before-open recovery marks its journal finished while still fenced and
+/// keeps it until the fence is clear. A failed fence clear refuses startup
+/// once; the next start clears the fence and removes the journal without
+/// replaying it, so writes accepted in between survive and the bot is not
+/// left behind a fence with no journal to clear it.
 #[tokio::test]
-async fn startup_recovery_removes_the_journal_before_clearing_the_fence() {
+async fn startup_recovery_finishes_its_journal_before_clearing_the_fence() {
     startup_recovery_after_crash_with(false, false, true, false, false).await;
 }
 
@@ -1367,10 +1369,38 @@ async fn startup_recovery_after_crash_with(
             format!("{error:#}").contains("injected restore_fence clear failure"),
             "{error:#}"
         );
-        // The journal went first, while the fence was armed; the clear itself
-        // committed before the reported failure.
-        assert!(!recovery_dir.join("pending-restore.json").exists());
+        // The journal was marked finished while the fence was armed, and it
+        // stays until the fence is clear (here the clear itself committed
+        // before the reported failure).
+        let finished: PendingRestoreJournal = serde_json::from_slice(
+            &std::fs::read(recovery_dir.join("pending-restore.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(finished.status, "finished");
         assert_eq!(raw_restore_fence(&core_path).await, None);
+        // A write accepted after the clear must survive the next start, and a
+        // fence whose clear did not commit must not outlive it: the finished
+        // journal is completed, never replayed.
+        {
+            let raw = libsql::Builder::new_local(&core_path)
+                .build()
+                .await
+                .unwrap();
+            let conn = raw.connect().unwrap();
+            conn.execute(
+                "INSERT INTO events (guild_id, event_type, data, created_at)
+                 VALUES (4343, 'warn', 'after-finish', '2026-12-03 11:00:00')",
+                (),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('restore_fence', '1')",
+                (),
+            )
+            .await
+            .unwrap();
+        }
         assert!(
             !recover_interrupted_restore_before_open(
                 &db_cfg,
@@ -1381,6 +1411,27 @@ async fn startup_recovery_after_crash_with(
             .await
             .unwrap()
         );
+        assert!(!recovery_dir.join("pending-restore.json").exists());
+        assert_eq!(raw_restore_fence(&core_path).await, None);
+        let after: i64 = libsql::Builder::new_local(&core_path)
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap()
+            .query(
+                "SELECT COUNT(*) FROM events WHERE data = 'after-finish'",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(after, 1, "a finished journal must not be replayed");
         return;
     }
     if meta_arm_fails {
@@ -1427,9 +1478,10 @@ async fn startup_recovery_after_crash_with(
         assert!(recovery_dir.join("pending-restore.json").exists());
     }
     if journal_fails {
-        // Startup fails closed and keeps the journal; the next start retries.
+        // Startup fails closed and keeps the unfinished journal; the next
+        // start replays again.
         let hooks = super::engine::RestoreTestHooks {
-            fail_journal_clear: true,
+            fail_journal_finish: true,
             ..super::engine::RestoreTestHooks::default()
         };
         let error = super::engine::RESTORE_TEST_HOOKS
@@ -1445,11 +1497,11 @@ async fn startup_recovery_after_crash_with(
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("recovery journal could not be removed"),
+            format!("{error:#}").contains("could not be marked finished"),
             "{error:#}"
         );
         assert!(recovery_dir.join("pending-restore.json").exists());
-        // The fence is back on, so nothing writes before the retry.
+        // The fence is still on, so nothing writes before the retry.
         assert_eq!(raw_restore_fence(&core_path).await.as_deref(), Some("1"));
     }
     let hooks = super::engine::RestoreTestHooks::default();
@@ -1735,15 +1787,17 @@ async fn core_archive_without_meta_is_refused_at_verification() {
 }
 
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 item 3: a
-/// restore whose recovery journal cannot be removed is not reported as a
-/// success, because the next start would replay the pre-restore backup over it.
+/// restore whose recovery journal cannot be finished is not reported as a
+/// success. A journal that could not be marked finished keeps the fence on,
+/// because the next start replays the pre-restore backup. A finished journal
+/// that could not be removed is completed by the next start without a replay.
 #[tokio::test]
 async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    // The second run also fails the fence arm before the removal: the engine
-    // retries it after the failed removal, so the fence still ends up armed.
-    for first_arm_fails in [false, true] {
+    // The second run also fails the fence arm before the mark: the engine
+    // retries it after the failed mark, so the fence still ends up armed.
+    for (first_arm_fails, mark_fails) in [(false, true), (true, true), (false, false)] {
         let dir = TempFixtureDir::new("stuck-journal");
         let (core, tenant) = open_fixture_deployment(&dir, false);
         let journal_path = dir.join("pending-restore.json");
@@ -1756,7 +1810,8 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         let pre = dir.join("pre-stuck-journal.jmgbak");
         core.set_restore_fence(true).await.unwrap();
         let hooks = RestoreTestHooks {
-            fail_journal_clear: true,
+            fail_journal_finish: mark_fails,
+            fail_journal_clear: !mark_fails,
             ..RestoreTestHooks::default()
         };
         hooks
@@ -1781,9 +1836,27 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         assert!(error.requires_manual_recovery());
         assert!(error.pre_restore_backup().is_some());
         assert!(journal_path.exists());
-        // The kept journal is guarded: the fence is on.
-        assert!(core.is_restore_fenced().await.unwrap());
+        let kept: PendingRestoreJournal =
+            serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
         assert_eq!(event_data(&core).await, "archived");
+        if mark_fails {
+            // The unfinished journal is guarded: the fence is on.
+            assert_eq!(kept.status, "applying");
+            assert!(core.is_restore_fenced().await.unwrap());
+            continue;
+        }
+        // Marked finished and the fence cleared; only the removal failed. A
+        // later write survives the next start, which removes the journal.
+        assert_eq!(kept.status, "finished");
+        assert!(!core.is_restore_fenced().await.unwrap());
+        insert_event(&core, "after").await;
+        assert!(
+            !recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+                .await
+                .unwrap()
+        );
+        assert!(!journal_path.exists());
+        assert_eq!(event_data(&core).await, "archived,after");
     }
 }
 
@@ -1867,10 +1940,10 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
             );
             assert!(core.is_restore_fenced().await.unwrap());
             assert!(journal_path.exists());
-            // The next attempt cannot remove its journal: it must refuse to
-            // start and leave the fence armed for the retry.
+            // The next attempt cannot mark its journal finished: it must
+            // refuse to start and leave the fence armed for the retry.
             let recovery_hooks = RestoreTestHooks {
-                fail_journal_clear: true,
+                fail_journal_finish: true,
                 ..RestoreTestHooks::default()
             };
             let stuck = RESTORE_TEST_HOOKS
@@ -1881,7 +1954,7 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 .await
                 .unwrap_err();
             assert!(
-                format!("{stuck:#}").contains("could not be removed"),
+                format!("{stuck:#}").contains("could not be marked finished"),
                 "{stuck:#}"
             );
             assert_eq!(
@@ -2406,9 +2479,10 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
     }
 }
 
-/// On-startup recovery that removed its journal but could not clear the
-/// fence refuses to start instead of reporting a usable start with ordinary
-/// writes still blocked.
+/// On-startup recovery that could not clear the fence refuses to start
+/// instead of reporting a usable start with ordinary writes still blocked. It
+/// keeps its journal, marked finished, so the next start clears the fence
+/// (here one whose clear never committed) without replaying.
 #[tokio::test]
 async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
@@ -2441,11 +2515,23 @@ async fn on_startup_recovery_refuses_when_it_cannot_clear_the_fence() {
         .await
         .unwrap_err();
     assert!(
-        format!("{error:#}").contains("could not clear restore_fence"),
+        format!("{error:#}").contains("restore_fence could not be cleared"),
         "{error:#}"
     );
-    assert!(!journal_path.exists());
+    let kept: PendingRestoreJournal =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(kept.status, "finished");
     assert_eq!(event_data(&core).await, "archived");
+    insert_event(&core, "after").await;
+    core.set_restore_fence(true).await.unwrap();
+    assert!(
+        !recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
+            .await
+            .unwrap()
+    );
+    assert!(!core.is_restore_fenced().await.unwrap());
+    assert!(!journal_path.exists());
+    assert_eq!(event_data(&core).await, "archived,after");
 }
 
 /// An archived evidence key with a control character is refused at

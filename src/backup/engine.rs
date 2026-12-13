@@ -45,6 +45,8 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fence_at_evidence_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
+    /// Make marking the pending-restore journal finished fail.
+    pub(crate) fail_journal_finish: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
     pub(crate) fail_journal_write_sync: bool,
     /// The core restore_fence value when before-open recovery is about to
@@ -895,14 +897,78 @@ async fn arm_restore_fence(core: &Db) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("arming restore_fence timed out"))?
 }
 
-/// Remove the pending-restore journal with restore_fence armed, then clear the
-/// fence. Bootstrap cleared the fence for guild finalization; re-arming it
-/// first means that if the removal fails no write lands between the failure
-/// and the next start's replay. If the arm fails the removal still runs (a
-/// removed journal strands no replay); if the removal then fails too, the arm
-/// is retried once, and a still-failed arm is logged for the callers' own
-/// re-arm. Returns whether the fence was cleared afterwards.
-async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
+/// Status of a journal whose restore, rollback or startup recovery finished.
+/// Startup never replays a finished journal: it only clears restore_fence and
+/// removes the journal, because writes accepted after the fence clear must
+/// survive.
+const JOURNAL_FINISHED: &str = "finished";
+
+/// Rewrite the journal with status `finished` (tmp file, rename, sync).
+fn mark_journal_finished(dir: &Path, journal: &PendingRestoreJournal) -> Result<()> {
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_journal_finish)
+        .unwrap_or(false)
+    {
+        anyhow::bail!("injected failure marking the restore journal finished");
+    }
+    let finished = PendingRestoreJournal {
+        status: JOURNAL_FINISHED.to_owned(),
+        ..journal.clone()
+    };
+    write_pending_journal(dir, &finished)
+}
+
+/// Clear restore_fence through the core handle, retried once.
+async fn clear_restore_fence(core: &Db) -> Result<()> {
+    let mut last = None;
+    for attempt in 1..=2 {
+        match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
+            .await
+        {
+            Ok(Ok(())) => {
+                last = None;
+                break;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(attempt, "could not clear restore_fence: {error:#}");
+                last = Some(error);
+            }
+            Err(_) => {
+                tracing::warn!(attempt, "clearing restore_fence timed out");
+                last = Some(anyhow::anyhow!("clearing restore_fence timed out"));
+            }
+        }
+    }
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_fence_clear_after_commit)
+        .unwrap_or(false)
+    {
+        last = Some(anyhow::anyhow!(
+            "injected restore_fence clear failure after commit"
+        ));
+    }
+    match last {
+        None => Ok(()),
+        Some(error) => Err(error),
+    }
+}
+
+/// Finish a journal once its restore, rollback or startup recovery is done:
+/// arm restore_fence, mark the journal finished, clear the fence, remove the
+/// journal. Bootstrap cleared the fence for guild finalization; re-arming it
+/// first means no write lands while the journal still calls for a replay.
+/// Once the journal is marked finished nothing replays it, and it stays until
+/// the fence is cleared, so a failed clear or removal leaves the next start a
+/// journal to finish instead of a fence with no journal. If the arm fails the
+/// mark still runs (a finished journal strands no replay); if the mark then
+/// fails too, the arm is retried once.
+async fn finish_journal_fenced(
+    core: &Db,
+    dir: &Path,
+    journal: &PendingRestoreJournal,
+) -> Result<()> {
     let armed = arm_restore_fence(core).await;
     #[cfg(test)]
     let armed = if RESTORE_TEST_HOOKS
@@ -913,16 +979,14 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
         })
         .unwrap_or(false)
     {
-        core.set_restore_fence(false)
-            .await
-            .map_err(std::io::Error::other)?;
+        core.set_restore_fence(false).await?;
         Err(anyhow::anyhow!("injected restore_fence arm failure"))
     } else {
         armed
     };
     if let Err(error) = &armed {
         tracing::error!(
-            "could not arm restore_fence before removing the restore journal: {error:#}"
+            "could not arm restore_fence before finishing the restore journal: {error:#}"
         );
     }
     #[cfg(test)]
@@ -931,43 +995,38 @@ async fn remove_journal_fenced(core: &Db, dir: &Path) -> std::io::Result<bool> {
     {
         probe_fence_into(&conn, slot).await;
     }
-    if let Err(error) = clear_pending_journal(dir) {
+    if let Err(error) = mark_journal_finished(dir, journal) {
         if armed.is_err()
             && let Err(arm_error) = arm_restore_fence(core).await
         {
             tracing::error!(
-                "could not arm restore_fence after a failed journal removal: {arm_error:#}"
+                "could not arm restore_fence after failing to finish the restore journal: {arm_error:#}"
             );
         }
-        return Err(error);
+        return Err(error.context(
+            "the recovery journal could not be marked finished, so the next start replays the pre-restore backup",
+        ));
     }
-    // One retry: a transient failure here would otherwise leave ordinary
-    // writes blocked with no journal left to drive another attempt.
-    let mut cleared = false;
-    for attempt in 1..=2 {
-        match tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(false))
-            .await
-        {
-            Ok(Ok(())) => {
-                cleared = true;
-                break;
-            }
-            Ok(Err(error)) => tracing::warn!(
-                attempt,
-                "could not clear restore_fence after removing the restore journal: {error:#}"
-            ),
-            Err(_) => tracing::warn!(
-                attempt,
-                "clearing restore_fence after removing the restore journal timed out"
-            ),
-        }
-    }
-    #[cfg(test)]
-    let cleared = cleared
-        && !RESTORE_TEST_HOOKS
-            .try_with(|hooks| hooks.fail_fence_clear_after_commit)
-            .unwrap_or(false);
-    Ok(cleared)
+    clear_restore_fence(core).await.context(
+        "the recovery journal is marked finished, but restore_fence could not be cleared; the next start clears it",
+    )?;
+    clear_pending_journal(dir).map_err(|error| {
+        anyhow::Error::new(error).context(
+            "the finished recovery journal could not be removed; the next start removes it",
+        )
+    })
+}
+
+/// Startup found a finished journal: its restore is complete, so clear the
+/// fence a failed finish left armed, then remove the journal.
+async fn complete_finished_journal(core: &Db, dir: &Path) -> Result<()> {
+    clear_restore_fence(core).await.context(
+        "could not clear restore_fence for a finished restore journal; refusing to start",
+    )?;
+    clear_pending_journal(dir).map_err(|error| {
+        anyhow::Error::new(error)
+            .context("could not remove a finished restore journal; refusing to start")
+    })
 }
 
 /// Before-open recovery found no live writer generation to keep (it recreated
@@ -1036,6 +1095,45 @@ async fn arm_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
     .await
     .map_err(|_| anyhow::anyhow!("arming restore_fence timed out"))??;
     Ok(())
+}
+
+/// Clear `meta.restore_fence` through a raw libSQL connection, retried once.
+async fn clear_raw_restore_fence(conn: &libsql::Connection) -> Result<()> {
+    let mut last = None;
+    for attempt in 1..=2 {
+        match tokio::time::timeout(
+            super::sql::BACKUP_OP_TIMEOUT,
+            conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                last = None;
+                break;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(attempt, "could not clear restore_fence: {error:#}");
+                last = Some(anyhow::Error::new(error));
+            }
+            Err(_) => {
+                tracing::warn!(attempt, "clearing restore_fence timed out");
+                last = Some(anyhow::anyhow!("clearing restore_fence timed out"));
+            }
+        }
+    }
+    #[cfg(test)]
+    if RESTORE_TEST_HOOKS
+        .try_with(|hooks| hooks.fail_fence_clear_after_commit)
+        .unwrap_or(false)
+    {
+        last = Some(anyhow::anyhow!(
+            "injected restore_fence clear failure after commit"
+        ));
+    }
+    match last {
+        None => Ok(()),
+        Some(error) => Err(error),
+    }
 }
 
 /// Remove the pending-restore journal. A journal that is already gone is fine;
@@ -1138,8 +1236,10 @@ pub enum RestoreApplyError {
     },
     /// The restore was applied (`cause` is `None`) or failed and was rolled
     /// back (`cause` is `Some`), but its pending-restore journal could not be
-    /// removed. The next start would replay the pre-restore backup over any
-    /// later write, so the deployment stays in maintenance.
+    /// finished (or, for a refused restore, removed). `journal_error` says
+    /// what the next start does with it: replay the pre-restore backup, or
+    /// only clear the fence and remove a finished journal. Until then the
+    /// deployment stays in maintenance.
     JournalNotCleared {
         cause: Option<String>,
         journal_error: String,
@@ -1213,7 +1313,7 @@ impl std::fmt::Display for RestoreApplyError {
                 }
                 write!(
                     f,
-                    ", but its recovery journal could not be removed ({journal_error}); the next start would replay the pre-restore backup over any later write, so the deployment remains in maintenance mode"
+                    ", but its recovery journal could not be completed ({journal_error}); the deployment remains in maintenance mode until the next start completes it"
                 )
             }
         }
@@ -1444,7 +1544,9 @@ where
                 cause: Some(format!(
                     "{error:#}; the restore was refused before any change"
                 )),
-                journal_error: journal_error.to_string(),
+                journal_error: format!(
+                    "{journal_error}; the next start replays the pre-restore backup"
+                ),
                 pre_restore_backup: Box::new(pre_restore),
             });
         }
@@ -1522,10 +1624,10 @@ where
                     }
                 }
             }
-            if let Err(error) = remove_journal_fenced(core, journal_dir).await {
+            if let Err(error) = finish_journal_fenced(core, journal_dir, &journal).await {
                 return Err(RestoreApplyError::JournalNotCleared {
                     cause: None,
-                    journal_error: error.to_string(),
+                    journal_error: format!("{error:#}"),
                     pre_restore_backup: Box::new(pre_restore),
                 });
             }
@@ -1621,10 +1723,10 @@ where
                 Ok(_) => {
                     // A journal left behind would make the next start replay the
                     // pre-restore backup over writes accepted after this.
-                    if let Err(error) = remove_journal_fenced(core, journal_dir).await {
+                    if let Err(error) = finish_journal_fenced(core, journal_dir, &journal).await {
                         return Err(RestoreApplyError::JournalNotCleared {
                             cause: Some(cause),
-                            journal_error: error.to_string(),
+                            journal_error: format!("{error:#}"),
                             pre_restore_backup: Box::new(pre_restore),
                         });
                     }
@@ -1714,6 +1816,25 @@ pub async fn recover_interrupted_restore_before_open(
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal: PendingRestoreJournal =
         serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    if journal.status == JOURNAL_FINISHED {
+        // The restore (or an earlier recovery) completed; only its fence clear
+        // or journal removal failed. Replaying would discard writes accepted
+        // after it, so finish it instead.
+        tracing::warn!(
+            restore_id = %journal.id,
+            "completing a finished restore journal before DB open"
+        );
+        clear_raw_restore_fence(&core_raw.connect()?)
+            .await
+            .context(
+                "could not clear restore_fence for a finished restore journal; refusing to start",
+            )?;
+        clear_pending_journal(recovery_dir).map_err(|error| {
+            anyhow::Error::new(error)
+                .context("could not remove a finished restore journal; refusing to start")
+        })?;
+        return Ok(false);
+    }
     tracing::warn!(
         restore_id = %journal.id,
         status = %journal.status,
@@ -2026,47 +2147,27 @@ pub async fn recover_interrupted_restore_before_open(
         }
     }
 
-    // Remove the journal while the fence is still armed, so a failed removal
-    // leaves no unfenced gap before the next start's replay. Fail startup
-    // closed: serving with the journal present would let the next start
-    // replay the pre-restore backup over writes accepted meanwhile.
+    // Finish the journal while the fence is still armed: mark it finished
+    // (from then on nothing replays it), clear the fence, remove it. Each
+    // failure refuses startup and leaves the next start a journal to act on:
+    // an unfinished one is replayed again with the fence armed, a finished one
+    // only has its fence cleared and is removed.
     let conn = core_raw.connect()?;
     #[cfg(test)]
     if let Ok(slot) = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_journal_clear.clone()) {
         probe_fence_into(&conn, slot).await;
     }
+    mark_journal_finished(recovery_dir, &journal).context(
+        "startup recovery finished, but its journal could not be marked finished; refusing to start (the next start replays it again)",
+    )?;
+    clear_raw_restore_fence(&conn).await.context(
+        "startup recovery finished, but failed to clear restore_fence; refusing to start (the next start clears it)",
+    )?;
     clear_pending_journal(recovery_dir).map_err(|error| {
         anyhow::Error::new(error).context(
-            "startup recovery finished, but the recovery journal could not be removed; refusing to start",
+            "startup recovery finished, but its finished journal could not be removed; refusing to start (the next start removes it)",
         )
     })?;
-    // Then clear restore_fence so normal startup can open the database. The
-    // journal is gone, so a failure here strands no replay; startup still
-    // refuses rather than run with ordinary writes blocked.
-    let cleared = match tokio::time::timeout(
-        super::sql::BACKUP_OP_TIMEOUT,
-        conn.execute("DELETE FROM meta WHERE key = 'restore_fence'", ()),
-    )
-    .await
-    {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(anyhow::Error::new(error)),
-        Err(_) => Err(anyhow::anyhow!("clearing restore_fence timed out")),
-    };
-    #[cfg(test)]
-    let cleared = cleared.and_then(|()| {
-        if RESTORE_TEST_HOOKS
-            .try_with(|hooks| hooks.fail_fence_clear_after_commit)
-            .unwrap_or(false)
-        {
-            anyhow::bail!("injected restore_fence clear failure after commit");
-        }
-        Ok(())
-    });
-    cleared.context(
-        "startup recovery finished and removed its journal, but failed to clear restore_fence; \
-         ordinary writes stay blocked until it is cleared (a backup's pause and resume clears it)",
-    )?;
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
@@ -2100,6 +2201,14 @@ pub async fn recover_interrupted_restore_on_startup(
         .with_context(|| format!("failed to read {}", journal_path.display()))?;
     let journal: PendingRestoreJournal =
         serde_json::from_slice(&raw).context("corrupt pending restore recovery journal")?;
+    if journal.status == JOURNAL_FINISHED {
+        tracing::warn!(
+            restore_id = %journal.id,
+            "completing a finished restore journal on startup"
+        );
+        complete_finished_journal(core, recovery_dir).await?;
+        return Ok(false);
+    }
     tracing::warn!(
         restore_id = %journal.id,
         status = %journal.status,
@@ -2139,22 +2248,13 @@ pub async fn recover_interrupted_restore_on_startup(
         }
         return Err(error.context("startup recovery from pre-restore backup failed"));
     }
-    // Fail startup closed: serving with the journal still present would let the
-    // next start replay the pre-restore backup over writes accepted meanwhile.
-    // The fence is armed for the removal and stays armed if it fails.
-    let cleared = remove_journal_fenced(core, recovery_dir).await;
-    if let Ok(false) = cleared {
-        // Recovered and journal gone, but ordinary writes are still blocked:
-        // refuse rather than report a usable start.
-        anyhow::bail!(
-            "startup recovery finished and removed its journal, but could not clear restore_fence; refusing to start with writes blocked until it is cleared (a backup's pause and resume clears it)"
-        );
-    }
-    if let Err(error) = cleared {
-        return Err(anyhow::Error::new(error).context(
-            "startup recovery finished, but the recovery journal could not be removed; refusing to start",
-        ));
-    }
+    // Fail startup closed until the journal is finished: an unfinished one is
+    // replayed again next start, a finished one only has its fence cleared.
+    finish_journal_fenced(core, recovery_dir, &journal)
+        .await
+        .context(
+            "startup recovery finished, but its journal could not be completed; refusing to start",
+        )?;
     let _ = crate::db::record_backup_audit(
         core,
         crate::db::BackupAuditInsert {
