@@ -623,7 +623,14 @@ async fn run_bot_restore_job(
                 if let Some(job) = jobs.get_mut(&job_id) {
                     job.state = "recovery_required".to_owned();
                     job.phase = "recovery_required".to_owned();
-                    job.message = "Restore needs manual recovery (see the error). Bot remains in maintenance mode; download the pre-restore backup for manual recovery.".to_owned();
+                    job.message = if pre_id.is_some() {
+                        "Restore needs manual recovery (see the error). Bot remains in maintenance mode; download the pre-restore backup for manual recovery."
+                    } else {
+                        // Refused for an earlier restore's pending journal:
+                        // this job took no pre-restore backup.
+                        "Restore needs manual recovery (see the error). Bot remains in maintenance mode; this job made no pre-restore backup, so recover the earlier restore as the error describes."
+                    }
+                    .to_owned();
                     job.error = Some(format!("{msg}{fence_note}"));
                     job.pre_restore_artifact_id = pre_id;
                     job.pre_restore_summary = pre_summary;

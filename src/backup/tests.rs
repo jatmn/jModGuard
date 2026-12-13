@@ -1937,6 +1937,22 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
     }
 }
 
+/// A bare pre-restore file name keeps its journal in the current directory,
+/// which can be opened and synced; its empty parent cannot.
+#[test]
+fn journal_dir_of_a_bare_file_name_is_the_current_directory() {
+    use super::engine::journal_dir_of;
+    use std::path::Path;
+
+    assert_eq!(journal_dir_of(Path::new("pre.jmgbak")), Path::new("."));
+    assert_eq!(journal_dir_of(Path::new("/")), Path::new("."));
+    assert_eq!(
+        journal_dir_of(Path::new("backups/pre.jmgbak")),
+        Path::new("backups")
+    );
+    assert!(std::fs::File::open(journal_dir_of(Path::new("pre.jmgbak"))).is_ok());
+}
+
 /// A restore that still needs recovery keeps its journal. A second restore
 /// must refuse before it takes a pre-restore backup of the partial state and
 /// replaces that journal, which would lose the original recovery point.

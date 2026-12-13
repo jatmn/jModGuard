@@ -1093,6 +1093,16 @@ fn pending_journal_exists(journal_path: &Path) -> Result<bool> {
     })
 }
 
+/// The directory holding a restore's journal: the pre-restore backup's own
+/// directory. A bare file name has an empty parent, which names no directory
+/// to open or sync, so it means the current directory.
+pub(crate) fn journal_dir_of(pre_restore_path: &Path) -> &Path {
+    match pre_restore_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// Flush a directory entry change (create, rename, unlink) to disk.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -1293,7 +1303,7 @@ where
     // recovery. A new restore would take its pre-restore backup of the
     // partially restored state and replace that journal, losing the original
     // recovery point.
-    let journal_dir = pre_restore_path.parent().unwrap_or_else(|| Path::new("."));
+    let journal_dir = journal_dir_of(pre_restore_path);
     let pending_journal = journal_dir.join(PENDING_RESTORE_JOURNAL_FILE);
     match pending_journal_exists(&pending_journal) {
         Ok(false) => {}
