@@ -1882,6 +1882,89 @@ mod presentation_tests {
     }
 
     #[test]
+    fn release_check_failure_classifies_status_codes_and_signature_errors() {
+        for (error, shown) in [
+            (
+                "HTTP status client error (404 Not Found)",
+                "check failed (HTTP 404)",
+            ),
+            (
+                "registry returned HTTP 401 Unauthorized",
+                "check failed (HTTP 401)",
+            ),
+            ("registry returned HTTP 100", "check failed (HTTP 100)"),
+            ("registry returned HTTP 599", "check failed (HTTP 599)"),
+            (
+                "registry returned HTTP 099",
+                "check failed (release source error)",
+            ),
+            (
+                "registry returned HTTP 600",
+                "check failed (release source error)",
+            ),
+            ("unsigned image", "check failed (unsigned image)"),
+            (
+                "verifying release: bad image signature",
+                "check failed (bad image signature)",
+            ),
+            (
+                "expired image signature",
+                "check failed (expired image signature)",
+            ),
+            (
+                "image signature used an untrusted key",
+                "check failed (image signature used an untrusted key)",
+            ),
+            (
+                "bad image signature from 192.0.2.1",
+                "check failed (release source error)",
+            ),
+        ] {
+            assert_eq!(release_check_failure(error), shown, "{error}");
+        }
+    }
+
+    #[test]
+    fn format_bytes_rounds_to_one_decimal_and_carries() {
+        const KIB: u64 = 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(format_bytes(KIB - 1), "1023 B");
+        assert_eq!(format_bytes(KIB), "1.0 KiB");
+        // 2047 B rounds to 2.0 KiB, not 1.10 KiB.
+        assert_eq!(format_bytes(2 * KIB - 1), "2.0 KiB");
+        assert_eq!(format_bytes(GIB), "1.0 GiB");
+        assert_eq!(format_bytes(GIB + GIB / 2), "1.5 GiB");
+        assert_eq!(format_bytes(2 * GIB - 1), "2.0 GiB");
+        assert_eq!(format_bytes(40 * GIB + GIB / 10), "40.1 GiB");
+    }
+
+    #[test]
+    fn plain_text_stats_render_counts_and_release_lines() {
+        assert_eq!(
+            stats_response(3_661, Some(7), 2, 1),
+            "**📊 Stats (this server)**\n\n**⏱️ Uptime:** `1h 1m 1s`\n**📋 Cases:** `7`\n**⚠️ Warns:** `2`\n**🔨 Bans:** `1`"
+        );
+        assert!(stats_response(0, None, 0, 0).contains("**📋 Cases:** `unavailable`"));
+        let failed = stats_response_with_update_availability(5, Some(1), 0, 0, None, 1_000);
+        assert!(
+            failed.starts_with(&stats_response(5, Some(1), 0, 0)),
+            "{failed}"
+        );
+        assert!(
+            failed.ends_with("\n\n**Release status**\nunavailable"),
+            "{failed}"
+        );
+        let unchecked = stats_response_with_update_availability(5, Some(1), 0, 0, Some(&[]), 1_000);
+        assert!(
+            unchecked.ends_with(
+                "**Release status**\n**bot:** not checked\n**api:** not checked\n**webui:** not checked"
+            ),
+            "{unchecked}"
+        );
+        assert!(!unchecked.contains('\u{2753}'), "{unchecked}");
+    }
+
+    #[test]
     fn status_shows_only_a_safe_reason_when_a_release_check_fails() {
         let source = "abcdef0123456789abcdef0123456789abcdef01";
         for (error, reason) in [

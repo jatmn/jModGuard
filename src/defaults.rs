@@ -1691,6 +1691,83 @@ mod rolling_upgrade_tests {
         assert!(command_persist_error("myplugin", &alias_hijack, 10).is_some());
     }
 
+    fn shipped_ban() -> CommandDef {
+        default_commands()
+            .into_iter()
+            .find(|cmd| cmd.name == "ban")
+            .expect("shipped ban command")
+    }
+
+    #[test]
+    fn custom_command_cannot_take_the_ban_alias_yeet() {
+        let mut custom = shipped_ban();
+        custom.name = "greet".into();
+        custom.behavior = Behavior::Help;
+        custom.aliases = vec!["yeet".into()];
+        assert!(command_persist_error("greet", &custom, 10).is_some());
+        custom.aliases = vec!["YEET".into()];
+        assert!(command_persist_error("greet", &custom, 10).is_some());
+        custom.aliases = vec![];
+        custom.name = "yeet".into();
+        assert!(command_persist_error("yeet", &custom, 10).is_some());
+        // The command's own name is checked, not only its storage name.
+        assert!(command_persist_error("greet", &custom, 10).is_some());
+        custom.name = "greet".into();
+        assert!(command_persist_error("yeet", &custom, 10).is_some());
+        assert_eq!(command_persist_error("greet", &custom, 10), None);
+        // The built-in that owns the alias may keep it.
+        let ban = shipped_ban();
+        assert!(ban.aliases.iter().any(|alias| alias == "yeet"));
+        assert_eq!(command_persist_error("ban", &ban, 10), None);
+    }
+
+    #[test]
+    fn command_row_for_storage_marks_only_builtin_primaries() {
+        let ban = shipped_ban();
+        let stored = command_row_for_storage("Ban", &ban);
+        assert!(stored.builtin_override);
+        assert_eq!(stored.name, "ban");
+        // An alias is not a primary, and a custom row is never marked.
+        let mut custom = ban.clone();
+        custom.name = "Greet".into();
+        custom.builtin_override = true;
+        for storage in ["yeet", "Greet"] {
+            let row = command_row_for_storage(storage, &custom);
+            assert!(!row.builtin_override, "{storage}");
+            assert_eq!(row.name, "Greet", "{storage}");
+        }
+    }
+
+    #[test]
+    fn builtin_override_prefers_a_marked_case_variant_over_an_unmarked_seed() {
+        let mut seed = shipped_ban();
+        seed.builtin_override = false;
+        let mut marked = shipped_ban();
+        marked.builtin_override = true;
+        marked.cooldown_secs = 30;
+        let mut other = marked.clone();
+        other.cooldown_secs = 60;
+        let rows = std::collections::HashMap::from([
+            ("ban".to_owned(), seed.clone()),
+            ("Ban".to_owned(), marked.clone()),
+        ]);
+        let chosen = builtin_command_override(&rows, "ban").expect("marked override");
+        assert_eq!(chosen.cooldown_secs, 30);
+        // Several marked variants resolve in stable key order.
+        let rows = std::collections::HashMap::from([
+            ("ban".to_owned(), seed.clone()),
+            ("bAn".to_owned(), other),
+            ("Ban".to_owned(), marked),
+        ]);
+        assert_eq!(
+            builtin_command_override(&rows, "ban").map(|cmd| cmd.cooldown_secs),
+            Some(30)
+        );
+        // An unmarked seed alone is not an override.
+        let rows = std::collections::HashMap::from([("ban".to_owned(), seed)]);
+        assert!(builtin_command_override(&rows, "ban").is_none());
+    }
+
     #[test]
     fn system_admin_commands_ignore_old_overrides_and_reject_reconfiguration() {
         let stats = shipped_command("stats").unwrap();

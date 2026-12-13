@@ -1217,6 +1217,60 @@ mod tests {
             assert!(!compiled.matches(text), "{text}");
         }
     }
+
+    #[test]
+    fn known_spam_root_only_path_matches_just_the_root() {
+        let entry = Entry::new("url", "example.com/", None).unwrap();
+        assert_eq!(entry.value, "example.com/");
+        let root = list("url", "example.com/");
+        for text in ["https://example.com/", "example.com", "http://EXAMPLE.com/"] {
+            assert!(root.matches(text), "{text}");
+        }
+        for text in ["https://example.com/a", "example.com/promo"] {
+            assert!(!root.matches(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn known_spam_url_paths_keep_percent_escapes_literal() {
+        let entry = Entry::new("url", "example.com/a%20b/*", None).unwrap();
+        assert_eq!(entry.value, "example.com/a%20b/*");
+        let escaped = list("url", "example.com/a%20b/*");
+        assert!(escaped.matches("https://example.com/a%20b/c"));
+        assert!(!escaped.matches("https://example.com/a%2520b/c"));
+        assert!(!escaped.matches("https://example.com/a%2fb/c"));
+    }
+
+    #[test]
+    fn known_spam_punycode_patterns_match_unicode_hosts() {
+        // Patterns are ASCII. Links are parsed, so an IDN host compares as punycode.
+        assert!(Entry::new("url", "b\u{fc}cher.example/*", None).is_err());
+        let idn = list("url", "xn--bcher-kva.example/*");
+        assert!(idn.matches("https://b\u{fc}cher.example/x"));
+        assert!(idn.matches("B\u{dc}CHER.example/x"));
+        assert!(idn.matches("https://xn--bcher-kva.example/x"));
+        assert!(!idn.matches("https://bucher.example/x"));
+    }
+
+    #[test]
+    fn known_spam_notes_reject_control_characters() {
+        for note in ["bad\u{7}note", "line\nbreak", "tab\tinside", "del\u{7f}"] {
+            assert!(Entry::new("sample", AI, Some(note)).is_err(), "{note:?}");
+        }
+        assert!(Entry::new("sample", AI, Some("caf\u{e9} \u{1f4c8}")).is_ok());
+    }
+
+    #[test]
+    fn compiled_list_reads_at_most_twice_max_entries_rows() {
+        let rows: Vec<Entry> = (0..=MAX_ENTRIES * 2)
+            .map(|i| Entry::new("sample", &format!("spam sample {i}"), None).unwrap())
+            .collect();
+        let compiled = CompiledList::new(&rows);
+        assert!(compiled.matches("spam sample 0"));
+        assert!(compiled.matches(&format!("spam sample {}", MAX_ENTRIES * 2 - 1)));
+        assert!(!compiled.matches(&format!("spam sample {}", MAX_ENTRIES * 2)));
+    }
+
     #[test]
     fn known_spam_validation_bounds_and_notes() {
         for value in ["", " \n\t", "\u{200b}"] {
