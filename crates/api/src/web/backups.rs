@@ -1892,14 +1892,15 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
     }
 }
 
-/// The job message for a restore that needs manual recovery. A restore
-/// refused for an earlier restore's pending journal took no pre-restore
-/// backup, so it must not point at one.
+/// The job message for a restore that needs manual recovery. A job without a
+/// pre-restore backup (refused for an earlier restore's pending journal, or
+/// refused and then unable to resume writes) must not point at one; the
+/// error says what to recover.
 fn recovery_required_message(has_pre_restore: bool) -> &'static str {
     if has_pre_restore {
         "Restore needs manual recovery (see the error). Maintenance mode remains active; download the pre-restore backup for manual recovery."
     } else {
-        "Restore needs manual recovery (see the error). Maintenance mode remains active; this job made no pre-restore backup, so recover the earlier restore as the error describes."
+        "Restore needs manual recovery (see the error). Maintenance mode remains active; this job made no pre-restore backup, so follow the error to recover."
     }
 }
 
