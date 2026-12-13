@@ -327,8 +327,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   start arms the fence and replays the pre-restore backup from it. If the
   fence still cannot be armed, the restore job's error says so, because other
   processes can write until that restart recovers the deployment. If the journal cannot be
-  completed after a restore or a rollback, the job is not reported as a
-  success and stays in maintenance until the next start completes it. Likewise, if the restore fence cannot be cleared or the
+  marked finished, or the fence cannot be cleared afterwards, the restore or
+  rollback is not reported as a success and stays in maintenance until the
+  next start completes it. Likewise, if the restore fence cannot be cleared or the
   bot cannot resume writes after a restore that was applied, refused or
   rolled back, the job ends as `recovery_required` and stays in maintenance
   (the API audit log records the restore as failed). Startup recovery arms the fence before it
@@ -339,7 +340,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   The next start replays a journal that is not marked finished (the fence is
   still on, so no later write is lost), and only clears the fence and removes
   a finished one, so writes accepted after the clear are kept and a failed
-  clear never leaves a fence without a journal to clear it. A finished journal
+  clear never leaves a fence without a journal to clear it. Once the fence
+  is clear, a finished journal that cannot be removed is only logged: the
+  next start or the next restore removes or replaces it. A finished journal
   is stored in a shape that releases without this step cannot parse, so
   downgrading while one is pending makes the older bot refuse to start
   instead of replaying a completed restore; start the newer release once to

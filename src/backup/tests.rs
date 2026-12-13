@@ -1787,17 +1787,24 @@ async fn core_archive_without_meta_is_refused_at_verification() {
 }
 
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 item 3: a
-/// restore whose recovery journal cannot be finished is not reported as a
-/// success. A journal that could not be marked finished keeps the fence on,
-/// because the next start replays the pre-restore backup. A finished journal
-/// that could not be removed is completed by the next start without a replay.
+/// restore whose recovery journal cannot be marked finished is not reported
+/// as a success and keeps the fence on, because the next start replays the
+/// pre-restore backup. Once the journal is finished and the fence clear, a
+/// failed removal is harmless: the restore succeeds, the next start removes
+/// the journal without a replay, and a new restore is not blocked by it.
 #[tokio::test]
 async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
     // The second run also fails the fence arm before the mark: the engine
     // retries it after the failed mark, so the fence still ends up armed.
-    for (first_arm_fails, mark_fails) in [(false, true), (true, true), (false, false)] {
+    // (first arm fails, mark fails, what follows a failed removal)
+    for (first_arm_fails, mark_fails, then_restore) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
         let dir = TempFixtureDir::new("stuck-journal");
         let (core, tenant) = open_fixture_deployment(&dir, false);
         let journal_path = dir.join("pending-restore.json");
@@ -1817,7 +1824,7 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         hooks
             .fail_first_journal_arm
             .store(first_arm_fails, std::sync::atomic::Ordering::SeqCst);
-        let error = RESTORE_TEST_HOOKS
+        let result = RESTORE_TEST_HOOKS
             .scope(
                 hooks,
                 apply_restore_to_deployment(
@@ -1827,14 +1834,20 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
                     |_, _| {},
                 ),
             )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, RestoreApplyError::JournalNotCleared { .. }),
-            "{error}"
-        );
-        assert!(error.requires_manual_recovery());
-        assert!(error.pre_restore_backup().is_some());
+            .await;
+        if mark_fails {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+                "{error}"
+            );
+            assert!(error.requires_manual_recovery());
+            assert!(error.pre_restore_backup().is_some());
+        } else {
+            // Finished and fenced off cleanly; the leftover journal is not
+            // reported, so callers don't re-arm a fence no journal would clear.
+            result.unwrap();
+        }
         assert!(journal_path.exists());
         let kept =
             super::engine::parse_journal_file(&std::fs::read(&journal_path).unwrap()).unwrap();
@@ -1857,6 +1870,21 @@ async fn smt_backup_restore_lifecycle_stuck_journal_is_not_success() {
         );
         assert!(!core.is_restore_fenced().await.unwrap());
         insert_event(&core, "after").await;
+        if then_restore {
+            // A new restore treats the finished journal as done and replaces it.
+            core.set_restore_fence(true).await.unwrap();
+            apply_restore_to_deployment(
+                &core,
+                &tenant,
+                restore_options(&archive, &dir.join("pre-stuck-journal-2.jmgbak")),
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+            assert!(!journal_path.exists());
+            assert_eq!(event_data(&core).await, "archived");
+            continue;
+        }
         assert!(
             !recover_interrupted_restore_on_startup(&core, &tenant, &dir.path, "!", 30)
                 .await
@@ -1890,7 +1918,7 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
 
         let hooks = RestoreTestHooks {
             fail_rollback_rearm: rearm_fails,
-            fail_journal_clear: journal_fails,
+            fail_journal_finish: journal_fails,
             ..RestoreTestHooks::default()
         };
         hooks
@@ -2015,6 +2043,39 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
         }
         assert_eq!(event_data(&core).await, "archived,live-only");
     }
+}
+
+/// The finished wrapper is accepted only around a `finished` journal; a
+/// wrapped journal with any other status is corrupt, not finished, so startup
+/// fails closed instead of skipping a replay.
+#[test]
+fn wrapped_journal_must_say_finished() {
+    use super::engine::parse_journal_file;
+
+    let journal = |status: &str| PendingRestoreJournal {
+        id: "rst-wrapped".to_owned(),
+        started_at: 1,
+        pre_restore_path: "pre.jmgbak".into(),
+        pre_restore_sha256: "0".repeat(64),
+        status: status.to_owned(),
+    };
+    let wrapped =
+        |status: &str| serde_json::to_vec(&serde_json::json!({ "finished": journal(status) }));
+    assert_eq!(
+        parse_journal_file(&wrapped("finished").unwrap())
+            .unwrap()
+            .status,
+        "finished"
+    );
+    let error = parse_journal_file(&wrapped("applying").unwrap()).unwrap_err();
+    assert!(format!("{error:#}").contains("corrupt"), "{error:#}");
+    // The bare shape still reads as written.
+    assert_eq!(
+        parse_journal_file(&serde_json::to_vec(&journal("applying")).unwrap())
+            .unwrap()
+            .status,
+        "applying"
+    );
 }
 
 /// A bare pre-restore file name keeps its journal in the current directory,

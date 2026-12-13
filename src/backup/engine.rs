@@ -819,8 +819,15 @@ struct FinishedJournalFile {
 /// Parse a journal file in either shape. A finished journal comes back with
 /// status `finished`.
 pub(crate) fn parse_journal_file(raw: &[u8]) -> Result<PendingRestoreJournal> {
-    if let Ok(FinishedJournalFile { mut finished }) = serde_json::from_slice(raw) {
-        finished.status = JOURNAL_FINISHED.to_owned();
+    if let Ok(FinishedJournalFile { finished }) = serde_json::from_slice(raw) {
+        // Only the finish step writes this shape, always with status
+        // `finished`. Anything else is corrupt: reading it as finished would
+        // skip a replay the deployment may need.
+        ensure!(
+            finished.status == JOURNAL_FINISHED,
+            "corrupt pending restore recovery journal: wrapped journal has status {:?}",
+            finished.status
+        );
         return Ok(finished);
     }
     serde_json::from_slice(raw).context("corrupt pending restore recovery journal")
@@ -1038,11 +1045,22 @@ async fn finish_journal_fenced(
     clear_restore_fence(core).await.context(
         "the recovery journal is marked finished, but restore_fence could not be cleared; the next start clears it",
     )?;
-    clear_pending_journal(dir).map_err(|error| {
-        anyhow::Error::new(error).context(
-            "the finished recovery journal could not be removed; the next start removes it",
-        )
-    })
+    remove_finished_journal(dir);
+    Ok(())
+}
+
+/// Remove a finished journal once the fence is clear. The deployment is
+/// consistent and nothing replays a finished journal, so a failed removal (or
+/// a removal whose sync failed) is only logged. Reporting it would make
+/// callers re-arm the fence, and if the unlink did land the next start would
+/// find no journal to clear that fence. The next start or restore removes or
+/// replaces a finished journal left behind.
+fn remove_finished_journal(dir: &Path) {
+    if let Err(error) = clear_pending_journal(dir) {
+        tracing::warn!(
+            "the finished restore journal could not be removed; the next start or restore removes it: {error:#}"
+        );
+    }
 }
 
 /// Startup found a finished journal: its restore is complete, so clear the
@@ -1051,10 +1069,8 @@ async fn complete_finished_journal(core: &Db, dir: &Path) -> Result<()> {
     clear_restore_fence(core).await.context(
         "could not clear restore_fence for a finished restore journal; refusing to start",
     )?;
-    clear_pending_journal(dir).map_err(|error| {
-        anyhow::Error::new(error)
-            .context("could not remove a finished restore journal; refusing to start")
-    })
+    remove_finished_journal(dir);
+    Ok(())
 }
 
 /// Before-open recovery found no live writer generation to keep (it recreated
@@ -1439,10 +1455,19 @@ where
     match pending_journal_exists(&pending_journal) {
         Ok(false) => {}
         Ok(true) => {
-            return Err(RestoreApplyError::EarlierRestorePending(anyhow::anyhow!(
-                "an earlier restore still needs recovery (journal {}); restart to run startup recovery or restore its pre-restore backup first",
-                pending_journal.display()
-            )));
+            // A finished journal (its fence clear succeeded, only the removal
+            // failed) needs no recovery: nothing replays it, and this
+            // restore's own journal replaces it.
+            let finished = std::fs::read(&pending_journal)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| parse_journal_file(&raw))
+                .is_ok_and(|journal| journal.status == JOURNAL_FINISHED);
+            if !finished {
+                return Err(RestoreApplyError::EarlierRestorePending(anyhow::anyhow!(
+                    "an earlier restore still needs recovery (journal {}); restart to run startup recovery or restore its pre-restore backup first",
+                    pending_journal.display()
+                )));
+            }
         }
         Err(error) => return Err(RestoreApplyError::EarlierRestorePending(error)),
     }
@@ -1856,10 +1881,7 @@ pub async fn recover_interrupted_restore_before_open(
             .context(
                 "could not clear restore_fence for a finished restore journal; refusing to start",
             )?;
-        clear_pending_journal(recovery_dir).map_err(|error| {
-            anyhow::Error::new(error)
-                .context("could not remove a finished restore journal; refusing to start")
-        })?;
+        remove_finished_journal(recovery_dir);
         return Ok(false);
     }
     tracing::warn!(
@@ -2190,11 +2212,7 @@ pub async fn recover_interrupted_restore_before_open(
     clear_raw_restore_fence(&conn).await.context(
         "startup recovery finished, but failed to clear restore_fence; refusing to start (the next start clears it)",
     )?;
-    clear_pending_journal(recovery_dir).map_err(|error| {
-        anyhow::Error::new(error).context(
-            "startup recovery finished, but its finished journal could not be removed; refusing to start (the next start removes it)",
-        )
-    })?;
+    remove_finished_journal(recovery_dir);
     tracing::info!(
         restore_id = %journal.id,
         "startup recovery from verified pre-restore snapshot completed"
