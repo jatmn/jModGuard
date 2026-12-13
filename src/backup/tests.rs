@@ -1826,6 +1826,7 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 "{error}"
             );
             assert_eq!(*hooks.fence_at_rollback.lock(), None, "no rollback replay");
+            assert_eq!(*hooks.fence_at_evidence_rollback.lock(), Some(false));
             // Bootstrap cleared the fence and the re-arm failed, so it is down.
             assert!(!core.is_restore_fenced().await.unwrap());
             let journal: PendingRestoreJournal =
@@ -1909,12 +1910,53 @@ async fn smt_backup_restore_lifecycle_rollback_rearms_the_fence_after_bootstrap(
                 Some(true),
                 "the rollback replay must start fenced"
             );
+            assert_eq!(
+                *hooks.fence_at_evidence_rollback.lock(),
+                Some(true),
+                "rollback evidence cleanup must start fenced"
+            );
             assert_eq!(hooks.fence_at_journal_clear.lock().as_deref(), Some("1"));
             assert!(!core.is_restore_fenced().await.unwrap());
             assert!(!journal_path.exists());
         }
         assert_eq!(event_data(&core).await, "archived,live-only");
     }
+}
+
+/// A restore that still needs recovery keeps its journal. A second restore
+/// must refuse before it takes a pre-restore backup of the partial state and
+/// replaces that journal, which would lose the original recovery point.
+#[tokio::test]
+async fn restore_refuses_while_an_earlier_restore_needs_recovery() {
+    let dir = TempFixtureDir::new("pending-journal");
+    let (core, tenant) = open_fixture_deployment(&dir, false);
+    insert_event(&core, "archived").await;
+    let archive = dir.join("pending-journal.jmgbak");
+    export_deployment_to_file(&core, &tenant, &archive, ExportOptions::default())
+        .await
+        .unwrap();
+    insert_event(&core, "live-only").await;
+    let journal_path = dir.join("pending-restore.json");
+    let earlier = b"{\"earlier\":\"journal\"}".to_vec();
+    std::fs::write(&journal_path, &earlier).unwrap();
+    let pre = dir.join("pre-pending-journal.jmgbak");
+    core.set_restore_fence(true).await.unwrap();
+
+    let error =
+        apply_restore_to_deployment(&core, &tenant, restore_options(&archive, &pre), |_, _| {})
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(error, RestoreApplyError::RejectedBeforeMutation(_)),
+        "{error}"
+    );
+    assert!(
+        format!("{error}").contains("an earlier restore still needs recovery"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&journal_path).unwrap(), earlier);
+    assert!(!pre.exists(), "no pre-restore backup of the partial state");
+    assert_eq!(event_data(&core).await, "archived,live-only");
 }
 
 /// Conformance with tests/models/backup-restore-lifecycle.smt2 items 8 and 10:

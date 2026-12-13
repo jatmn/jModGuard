@@ -317,9 +317,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   verify an automatic downloadable pre-restore backup first, apply chunked
   transactional restores, run normal post-restore migration/bootstrap, and
   automatically roll back to the pre-restore backup on any failure. The
-  rollback re-arms the restore fence first. If it cannot, it does not replay
-  the pre-restore backup: it still tries to remove evidence objects the
-  restore added (a failed removal is logged and the object is left behind),
+  rollback re-arms the restore fence first, before it removes evidence
+  objects the restore added. If it cannot, it does not replay
+  the pre-restore backup: it still tries to remove those evidence objects (a failed removal is logged and the object is left behind),
   the live database stays as the failed restore left it, which may be only
   part of the archive, and the restore journal is marked `recovery_required`. The bot stays in maintenance. For a restore the
   bot ran, the next bot start arms the fence and replays the pre-restore
@@ -337,7 +337,9 @@ deployment backups from **Administration → Database backups** (`/administratio
   startup recovery remove the journal with the fence armed and clear the fence
   only after the removal, so a failed removal leaves the fence on as long as
   it can be armed (an arm that still fails is retried and then reported in the
-  restore job's error). The
+  restore job's error). While a journal is pending, a new restore is
+  refused before it changes anything, so it cannot replace the earlier
+  restore's recovery point. The
   journal's creation and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are

@@ -1892,6 +1892,42 @@ async fn run_restore_job(app: Arc<ApiState>, job_id: String, actor: u64, staged:
     }
 }
 
+/// Clear `restore_fence` and resume a paused bot once a direct restore has
+/// left the database consistent (applied, refused or rolled back). Returns
+/// why writes stay blocked, if they do. The bot's resume clears the fence
+/// itself before it leaves its pause, so a successful resume settles an
+/// earlier clear error here.
+async fn resume_writes_after_restore(
+    app: &Arc<ApiState>,
+    actor_i64: i64,
+    paused_bot: bool,
+) -> Vec<String> {
+    let mut fence_error = app
+        .db
+        .set_restore_fence(false)
+        .await
+        .err()
+        .map(|error| format!("the restore fence could not be cleared: {error:#}"));
+    let mut resume_error = None;
+    if paused_bot {
+        match app
+            .commit_actor(
+                actor_i64,
+                ControlOp::BackupResumeWrites {
+                    reload_after_restore: true,
+                },
+            )
+            .await
+        {
+            Ok(_) => fence_error = None,
+            Err(error) => {
+                resume_error = Some(format!("the bot did not resume writes: {error:#}"));
+            }
+        }
+    }
+    fence_error.into_iter().chain(resume_error).collect()
+}
+
 async fn run_restore_directly(
     app: &Arc<ApiState>,
     job_id: &str,
@@ -1949,22 +1985,7 @@ async fn run_restore_directly(
 
     match res {
         Ok(outcome) => {
-            let mut resume_errors = Vec::new();
-            if let Err(error) = app.db.set_restore_fence(false).await {
-                resume_errors.push(format!("the restore fence could not be cleared: {error:#}"));
-            }
-            if paused_bot
-                && let Err(error) = app
-                    .commit_actor(
-                        actor_i64,
-                        ControlOp::BackupResumeWrites {
-                            reload_after_restore: true,
-                        },
-                    )
-                    .await
-            {
-                resume_errors.push(format!("the bot did not resume writes: {error:#}"));
-            }
+            let resume_errors = resume_writes_after_restore(app, actor_i64, paused_bot).await;
             let pre_record =
                 format_artifact_record(pre_id, "pre_restore", &outcome.pre_restore_backup);
             app.backups
@@ -2062,23 +2083,7 @@ async fn run_restore_directly(
                     pre_restore: pre_record,
                 }
             } else {
-                let mut resume_errors = Vec::new();
-                if let Err(error) = app.db.set_restore_fence(false).await {
-                    resume_errors
-                        .push(format!("the restore fence could not be cleared: {error:#}"));
-                }
-                if paused_bot
-                    && let Err(error) = app
-                        .commit_actor(
-                            actor_i64,
-                            ControlOp::BackupResumeWrites {
-                                reload_after_restore: true,
-                            },
-                        )
-                        .await
-                {
-                    resume_errors.push(format!("the bot did not resume writes: {error:#}"));
-                }
+                let resume_errors = resume_writes_after_restore(app, actor_i64, paused_bot).await;
                 write_audit(
                     app,
                     actor,

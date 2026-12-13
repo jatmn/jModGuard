@@ -41,6 +41,8 @@ pub(crate) struct RestoreTestHooks {
     pub(crate) fail_rollback_rearm: bool,
     /// Whether restore_fence was armed when the rollback replay started.
     pub(crate) fence_at_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
+    /// Whether restore_fence was armed when rollback evidence cleanup started.
+    pub(crate) fence_at_evidence_rollback: std::sync::Arc<parking_lot::Mutex<Option<bool>>>,
     /// Make removing the pending-restore journal fail.
     pub(crate) fail_journal_clear: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
@@ -1263,6 +1265,23 @@ where
         )));
     }
 
+    // A pending journal belongs to an earlier restore that still needs
+    // recovery. A new restore would take its pre-restore backup of the
+    // partially restored state and replace that journal, losing the original
+    // recovery point.
+    let journal_dir = pre_restore_path.parent().unwrap_or_else(|| Path::new("."));
+    let pending_journal = journal_dir.join(PENDING_RESTORE_JOURNAL_FILE);
+    match pending_journal_exists(&pending_journal) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err(RestoreApplyError::RejectedBeforeMutation(anyhow::anyhow!(
+                "an earlier restore still needs recovery (journal {}); restart to run startup recovery or restore its pre-restore backup first",
+                pending_journal.display()
+            )));
+        }
+        Err(error) => return Err(RestoreApplyError::RejectedBeforeMutation(error)),
+    }
+
     // 1. Validate archive + compatibility BEFORE any live mutation.
     on_phase(
         RestorePhase::Validating,
@@ -1370,7 +1389,6 @@ where
 
     // Persist durable recovery journal outside the replayed database before the
     // first destructive DDL commit so a crash/restart recovers cleanly.
-    let journal_dir = pre_restore_path.parent().unwrap_or_else(|| Path::new("."));
     let journal = PendingRestoreJournal {
         id: format!("rst-{:016x}", rand::random::<u64>()),
         started_at: chrono::Utc::now().timestamp(),
@@ -1492,21 +1510,9 @@ where
                 RestorePhase::RollingBack,
                 "Restore failed; rolling back from verified pre-restore backup",
             );
-            // Delete any newly written evidence keys that did not exist before restore.
-            // Evidence objects are not fenced database rows, so this runs
-            // whether or not the database rollback below can proceed.
-            for key in &written_evidence_keys {
-                if !pre_existing_evidence_keys.contains(key)
-                    && let Err(error) = tenant.delete_evidence_for_rollback(key).await
-                {
-                    tracing::warn!(
-                        "rollback could not remove evidence object {key} written by the failed restore: {error:#}"
-                    );
-                }
-            }
             // Bootstrap deletes restore_fence before the audit merge and guild
             // store migration, so a late failure can arrive unfenced. Re-arm
-            // before any rollback database write. If that fails, replay
+            // before any rollback write, evidence cleanup included. If that fails, replay
             // nothing: the journal stays as recovery_required and the live
             // database keeps the restored content. Until the next start
             // recovers from the journal, a fence-gated writer in another
@@ -1523,6 +1529,24 @@ where
             };
             #[cfg(not(test))]
             let rearmed = arm_restore_fence(core).await;
+            #[cfg(test)]
+            if let Ok(slot) =
+                RESTORE_TEST_HOOKS.try_with(|hooks| hooks.fence_at_evidence_rollback.clone())
+            {
+                *slot.lock() = Some(core.is_restore_fenced().await.unwrap_or(false));
+            }
+            // Delete any newly written evidence keys that did not exist before restore.
+            // Evidence objects are not fenced database rows, so this runs
+            // whether or not the database rollback below can proceed.
+            for key in &written_evidence_keys {
+                if !pre_existing_evidence_keys.contains(key)
+                    && let Err(error) = tenant.delete_evidence_for_rollback(key).await
+                {
+                    tracing::warn!(
+                        "rollback could not remove evidence object {key} written by the failed restore: {error:#}"
+                    );
+                }
+            }
             if let Err(rearm_error) = rearmed {
                 let mut failed_journal = journal;
                 failed_journal.status = "recovery_required".to_owned();
