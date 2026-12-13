@@ -3,3 +3,7 @@
 Discord moderation bot (`crates/bot`) and dashboard API (`crates/api`) on the shared `jmodguard` library.
 
 Match the existing types and tests. Run focused verification via `Makefile` targets (`make verify-fast`, `make check-core`, `make check-bot`, `make check-api`, `make check-runtime`, `make check-updater`, `make check-frontend`, `make check-contracts`). CI is the merge gate.
+
+| Rule | Enforced by |
+| --- | --- |
+| `"code" in error` probes, and the same probe for `status`, `retryAfterMs`, and `message` | `apiErrorCode`, `apiErrorStatus`, `apiErrorRetryAfterMs`, `apiErrorMessage` in `frontend/api-client.js`; `tools/eslint/no-ad-hoc-api-error.js` |

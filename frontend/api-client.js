@@ -88,10 +88,42 @@ export function parseRetryAfterMs(header, capSeconds = 30) {
 
 /**
  * @param {unknown} err
- * @returns {err is { status?: unknown, code?: unknown, message?: unknown }}
+ * @returns {err is { status?: unknown, code?: unknown, message?: unknown, retryAfterMs?: unknown }}
  */
 function isErrorLike(err) {
   return Boolean(err && typeof err === "object");
+}
+
+/**
+ * @param {unknown} error
+ * @returns {number | null}
+ */
+export function apiErrorStatus(error) {
+  return isErrorLike(error) && typeof error.status === "number" ? error.status : null;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string | null}
+ */
+export function apiErrorCode(error) {
+  return isErrorLike(error) && typeof error.code === "string" ? error.code : null;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {number}
+ */
+export function apiErrorRetryAfterMs(error) {
+  return isErrorLike(error) && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string | null}
+ */
+export function apiErrorMessage(error) {
+  return isErrorLike(error) && typeof error.message === "string" ? error.message : null;
 }
 
 /** @param {unknown} err */

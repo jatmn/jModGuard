@@ -3,6 +3,7 @@
  * reusable ID/name picker (IdPicker, ruleNamesHint, flushPendingIds).
  */
 import React, { useEffect, useRef, useState } from "react";
+import { apiErrorMessage } from "./api-client.js";
 import { UnstyledButton } from "../tools/webui/mantine.js";
 import { Icon } from "./icons.js";
 import { SEARCH_DELAY_MS } from "./list-controls.js";
@@ -397,10 +398,7 @@ export function createIdPicker(deps) {
       } catch (err) {
         // A failed search is not an empty one: say why, so an ID can be pasted instead.
         if (searchAbort.current === controller && !controller.signal.aborted) {
-          const detail =
-            err && typeof err === "object" && "message" in err && err.message
-              ? err.message
-              : err;
+          const detail = apiErrorMessage(err) || err;
           setFound({ query: q, members: [], error: String(detail).replace(/[.\s]+$/, "") });
         }
       }

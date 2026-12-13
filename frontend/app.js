@@ -5,6 +5,7 @@ import {
   ORIGIN_REACHABILITY_BUDGET_MS,
   apiBase,
   apiError,
+  apiErrorRetryAfterMs,
   apiUrl,
   authUrl,
   botActionPhase,
@@ -3118,13 +3119,13 @@ async function reconcileQueuedLogChannel(original) {
         } catch (error) {
           if (isUnauthenticated(error)) throw error;
           // One unavailable mapping must not strand other terminal receipts.
-          const retryMs = error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;
+          const retryMs = apiErrorRetryAfterMs(error);
           retryUntil = Math.max(retryUntil, Date.now() + retryMs);
         }
       }
     } catch (error) {
       if (isUnauthenticated(error)) return;
-      const retryMs = error && typeof error === "object" && "retryAfterMs" in error && typeof error.retryAfterMs === "number" ? error.retryAfterMs : 0;
+      const retryMs = apiErrorRetryAfterMs(error);
       retryUntil = Math.max(retryUntil, Date.now() + retryMs);
     } finally {
       poll.flight = { kind: "idle" };
