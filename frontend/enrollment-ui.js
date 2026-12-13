@@ -4,7 +4,7 @@
  */
 import React, { useEffect, useRef, useState } from "react";
 import { Badge, Button, NativeSelect, Table, TextInput } from "../tools/webui/mantine.js";
-import { botActionPhase } from "./api-client.js";
+import { apiErrorCode, apiErrorStatus, botActionPhase } from "./api-client.js";
 import {
   MANAGED_SERVER_STATUS,
   MANAGED_SERVER_STATUS_TONE,
@@ -130,26 +130,6 @@ const h = React.createElement;
  */
 
 /** @typedef {Record<string, BotActionRecord>} RemovalReceiptMap */
-
-/**
- * @param {unknown} error
- * @returns {number | null}
- */
-function errorStatusOf(error) {
-  return error && typeof error === "object" && "status" in error && typeof error.status === "number"
-    ? error.status
-    : null;
-}
-
-/**
- * @param {unknown} error
- * @returns {string | null}
- */
-function errorCodeOf(error) {
-  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
-    ? error.code
-    : null;
-}
 
 /**
  * @param {OwnerServerRowWire} server
@@ -318,7 +298,7 @@ export function createEnrollmentTabs(deps) {
           // Once the bot departs, the enrollment retirement hides the row from
           // enrollment-bound receipt reads; the refreshed directory tells the
           // truth.
-          const status = errorStatusOf(error);
+          const status = apiErrorStatus(error);
           if (status === 404 || status === 409) {
             clearReceipt(server.guild_id);
             clearOwnerLeaveRequest(server);
@@ -373,8 +353,8 @@ export function createEnrollmentTabs(deps) {
         // An ambiguous failure (lost response, timeout, server error) keeps the
         // saved identity so the next attempt recovers the same request. A
         // definitive refusal can never succeed with that key, so it is released.
-        const status = errorStatusOf(error);
-        const code = errorCodeOf(error);
+        const status = apiErrorStatus(error);
+        const code = apiErrorCode(error);
         if (
           (status === 410 && code === "action_request_expired") ||
           (status === 400 && code === "action_request_invalid") ||
@@ -719,7 +699,7 @@ export function createEnrollmentTabs(deps) {
           channel_id: destination,
         });
       } catch (error) {
-        const status = errorStatusOf(error);
+        const status = apiErrorStatus(error);
         if (status === 403 || status === 409) refresh();
         throw error;
       }
@@ -1188,7 +1168,7 @@ export function createEnrollmentTabs(deps) {
       try {
         await api(path + suffix, method, { grant_id: admin.grant_id, ...body });
       } catch (error) {
-        if (errorStatusOf(error) === 409) refresh();
+        if (apiErrorStatus(error) === 409) refresh();
         throw error;
       }
       if (suffix === "") setLimitDraft(null);

@@ -4,6 +4,7 @@
  * CommandBehaviorField, CommandStep).
  */
 import React, { useEffect, useRef, useState } from "react";
+import { apiErrorMessage } from "./api-client.js";
 import { Badge, Table } from "../tools/webui/mantine.js";
 import {
   COMMAND_BEHAVIORS,
@@ -316,10 +317,7 @@ export function createCommandsTab(deps) {
                 ),
               );
             } catch (err) {
-              const message =
-                err && typeof err === "object" && "message" in err && err.message
-                  ? String(err.message)
-                  : String(err);
+              const message = apiErrorMessage(err) || String(err);
               setError(message);
             } finally {
               setPending(null);

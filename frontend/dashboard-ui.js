@@ -4,7 +4,7 @@
  */
 import React, { useEffect, useRef, useState } from "react";
 import { Badge, NativeSelect, Paper, UnstyledButton } from "../tools/webui/mantine.js";
-import { apiError } from "./api-client.js";
+import { apiError, apiErrorMessage } from "./api-client.js";
 import {
   ActivityHeatmap,
   ENFORCEMENT_METRICS,
@@ -688,10 +688,7 @@ export function createDashboardTabs(deps) {
       data: [{ value: "all", label: "All metrics" }, ...ENFORCEMENT_METRICS.map(([value, label]) => ({ value, label }))],
       onChange: (/** @type {React.ChangeEvent<HTMLSelectElement>} */ event) => setEnforcementMetric(event.currentTarget.value),
     }));
-    const errorMessage =
-      (result.error && typeof result.error === "object" && "message" in result.error && result.error.message
-        ? String(result.error.message)
-        : "") || "Refresh to try again.";
+    const errorMessage = apiErrorMessage(result.error) || "Refresh to try again.";
     return h(
       "div",
       { className: "contents chart-page analytics-page" },
