@@ -2524,7 +2524,12 @@ async fn evidence_listing_fails(archive_has_evidence: bool, evidence_here: bool)
 async fn unsynced_pre_apply_journal_is_not_left_behind() {
     use super::engine::{RESTORE_TEST_HOOKS, RestoreTestHooks};
 
-    for (removal_fails, removal_sync_fails) in [(false, false), (true, false), (false, true)] {
+    for (removal_fails, removal_sync_fails, put_back_fails) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let dir = TempFixtureDir::new("unsynced-journal");
         let (core, tenant) = open_fixture_deployment(&dir, false);
         insert_event(&core, "archived").await;
@@ -2539,6 +2544,7 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
             fail_journal_write_sync: true,
             fail_journal_clear: removal_fails,
             fail_journal_clear_sync: removal_sync_fails,
+            fail_journal_put_back: put_back_fails,
             ..RestoreTestHooks::default()
         };
         core.set_restore_fence(true).await.unwrap();
@@ -2558,7 +2564,19 @@ async fn unsynced_pre_apply_journal_is_not_left_behind() {
             format!("{error}").contains("injected journal directory sync failure"),
             "{error}"
         );
-        if removal_fails || removal_sync_fails {
+        if put_back_fails {
+            // No journal is left to clear the fence: the error must say so
+            // instead of promising a replay.
+            assert!(
+                matches!(error, RestoreApplyError::JournalNotCleared { .. }),
+                "{error}"
+            );
+            assert!(!journal_path.exists());
+            assert!(core.is_restore_fenced().await.unwrap());
+            let message = format!("{error}");
+            assert!(message.contains("clear restore_fence by hand"), "{message}");
+            assert!(!message.contains("next start replays"), "{message}");
+        } else if removal_fails || removal_sync_fails {
             assert!(
                 matches!(error, RestoreApplyError::JournalNotCleared { .. }),
                 "{error}"

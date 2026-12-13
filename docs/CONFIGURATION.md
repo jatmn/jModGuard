@@ -356,7 +356,8 @@ deployment backups from **Administration → Database backups** (`/administratio
   is removed and the restore refused; if that removal cannot be made durable
   either, the journal is kept (or written again), the job needs recovery, and
   the next start replays the unchanged pre-restore backup and clears the
-  fence. The
+  fence. If it cannot be written again, the job error says so: nothing was
+  changed, but no start can clear the fence, so clear it by hand. The
   journal's creation, finishing and removal are synced to disk (directory fsync) on
   Linux, the supported platform; other platforms get no directory sync. After a successful restore of an archive that includes
   evidence, live-only evidence objects the archive does not reference are

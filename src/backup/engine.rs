@@ -48,6 +48,9 @@ pub(crate) struct RestoreTestHooks {
     /// Make the directory sync after a journal removal fail (the unlink
     /// itself lands).
     pub(crate) fail_journal_clear_sync: bool,
+    /// Make putting back a refused restore's pre-apply journal fail before
+    /// its rename.
+    pub(crate) fail_journal_put_back: bool,
     /// Make marking the pending-restore journal finished fail.
     pub(crate) fail_journal_finish: bool,
     /// Make the directory sync after the pre-apply journal rename fail.
@@ -928,14 +931,14 @@ async fn probe_fence_into(
     *slot.lock() = Some(fence.unwrap_or_default());
 }
 
-/// Arm `meta.restore_fence` through the core handle, bounded like every other
-/// backup statement so a stalled database cannot hang a rollback or recovery.
 /// Record one journal finish step for tests that check their order.
 #[cfg(test)]
 fn record_journal_step(step: &'static str) {
     let _ = RESTORE_TEST_HOOKS.try_with(|hooks| hooks.journal_steps.lock().push(step));
 }
 
+/// Arm `meta.restore_fence` through the core handle, bounded like every other
+/// backup statement so a stalled database cannot hang a rollback or recovery.
 async fn arm_restore_fence(core: &Db) -> Result<()> {
     tokio::time::timeout(super::sql::BACKUP_OP_TIMEOUT, core.set_restore_fence(true))
         .await
@@ -1316,8 +1319,9 @@ pub enum RestoreApplyError {
     /// back (`cause` is `Some`), but its pending-restore journal could not be
     /// finished (or, for a refused restore, removed). `journal_error` says
     /// what the next start does with it: replay the pre-restore backup, or
-    /// only clear the fence and remove a finished journal. Until then the
-    /// deployment stays in maintenance.
+    /// only clear the fence and remove a finished journal (or, for a refused
+    /// restore whose journal could not be written back, that the fence must
+    /// be cleared by hand). Until then the deployment stays in maintenance.
     JournalNotCleared {
         cause: Option<String>,
         journal_error: String,
@@ -1391,7 +1395,7 @@ impl std::fmt::Display for RestoreApplyError {
                 }
                 write!(
                     f,
-                    ", but its recovery journal could not be completed ({journal_error}); the deployment remains in maintenance mode until the next start completes it"
+                    ", but its recovery journal could not be completed ({journal_error}); the deployment remains in maintenance mode"
                 )
             }
         }
@@ -1633,20 +1637,37 @@ where
             // journal back: that start replays this untouched pre-restore
             // backup (nothing was written since, the fence was armed) and
             // clears the fence.
-            if !matches!(pending_journal_exists(&pending_journal), Ok(true))
-                && let Err(rewrite_error) = write_pending_journal(journal_dir, &journal)
-            {
-                tracing::warn!(
-                    "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
-                );
-            }
+            let journal_kept = matches!(pending_journal_exists(&pending_journal), Ok(true))
+                || {
+                    let put_back = write_pending_journal(journal_dir, &journal);
+                    #[cfg(test)]
+                    let put_back = if RESTORE_TEST_HOOKS
+                        .try_with(|hooks| hooks.fail_journal_put_back)
+                        .unwrap_or(false)
+                    {
+                        let _ = std::fs::remove_file(&pending_journal);
+                        Err(anyhow::anyhow!("injected journal put-back failure"))
+                    } else {
+                        put_back
+                    };
+                    if let Err(rewrite_error) = put_back {
+                        tracing::warn!(
+                            "could not put back the recovery journal of a refused restore: {rewrite_error:#}"
+                        );
+                    }
+                    // A put-back whose rename landed counts even if its sync failed.
+                    matches!(pending_journal_exists(&pending_journal), Ok(true))
+                };
+            let next_start = if journal_kept {
+                "the next start replays the pre-restore backup"
+            } else {
+                "the journal could not be written back either, so no start can clear restore_fence; nothing was changed, so clear restore_fence by hand"
+            };
             return Err(RestoreApplyError::JournalNotCleared {
                 cause: Some(format!(
                     "{error:#}; the restore was refused before any change"
                 )),
-                journal_error: format!(
-                    "{journal_error}; the next start replays the pre-restore backup"
-                ),
+                journal_error: format!("{journal_error}; {next_start}"),
                 pre_restore_backup: Box::new(pre_restore),
             });
         }
