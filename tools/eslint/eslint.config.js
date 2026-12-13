@@ -5,6 +5,7 @@
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
 import globals from "globals";
+import noAppTab from "./no-app-tab.js";
 import noAuthStatusSubstring from "./no-auth-status-substring.js";
 import testFlake from "./test-flake.js";
 
@@ -45,10 +46,16 @@ export default defineConfig([
             },
         },
         plugins: {
-            jmodguard: { rules: { "no-auth-status-substring": noAuthStatusSubstring } },
+            jmodguard: {
+                rules: {
+                    "no-app-tab": noAppTab,
+                    "no-auth-status-substring": noAuthStatusSubstring,
+                },
+            },
         },
         rules: {
             ...sharedRules,
+            "jmodguard/no-app-tab": "error",
             "jmodguard/no-auth-status-substring": "error",
             "no-restricted-properties": ["error",
                 {
