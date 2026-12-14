@@ -68,6 +68,67 @@ if ! printf '%s\n' "$auth_probe_out" | grep -q 'err.status === 401'; then
 fi
 echo "PASS: ESLint rejects a message search for 401"
 
+# #1322-#1328 removed function tabDashboard, tabRules, tabCommands, and the other tab screens from app.js.
+tab_probe_status=0
+tab_probe_out="$(printf '%s\n' \
+    'function tabCommands() { return null; }' \
+    'const tabRules = () => null;' \
+    'void tabCommands; void tabRules;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/app.js 2>&1)" || tab_probe_status=$?
+if [ "$tab_probe_status" -ne 1 ] || ! printf '%s\n' "$tab_probe_out" | grep -q 'no-app-tab'; then
+    echo "FAIL: ESLint did not reject a tab screen in frontend/app.js (exit ${tab_probe_status})" >&2
+    printf '%s\n' "$tab_probe_out" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$tab_probe_out" | grep -q 'frontend/\*-ui.js'; then
+    echo "FAIL: tab screen error does not name frontend/*-ui.js" >&2
+    printf '%s\n' "$tab_probe_out" >&2
+    exit 1
+fi
+tab_hits="$(printf '%s\n' "$tab_probe_out" | grep -c 'no-app-tab' || true)"
+if [ "$tab_hits" -ne 2 ]; then
+    echo "FAIL: expected 2 tab screen errors, got ${tab_hits}" >&2
+    printf '%s\n' "$tab_probe_out" >&2
+    exit 1
+fi
+for tab_name in tabCommands tabRules; do
+    name_hits="$(printf '%s\n' "$tab_probe_out" | grep -c "$tab_name" || true)"
+    if [ "$name_hits" -ne 1 ]; then
+        echo "FAIL: expected one diagnostic for ${tab_name}, got ${name_hits}" >&2
+        printf '%s\n' "$tab_probe_out" >&2
+        exit 1
+    fi
+done
+assign_probe_status=0
+assign_probe_out="$(printf '%s\n' \
+    'let tabAudit;' \
+    'tabAudit = () => null;' \
+    'void tabAudit;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/app.js 2>&1)" || assign_probe_status=$?
+if [ "$assign_probe_status" -ne 1 ] || ! printf '%s\n' "$assign_probe_out" | grep -q 'tabAudit'; then
+    echo "FAIL: ESLint did not reject a later tab screen assignment in frontend/app.js (exit ${assign_probe_status})" >&2
+    printf '%s\n' "$assign_probe_out" >&2
+    exit 1
+fi
+if ! printf '%s\n' \
+    'function tabAllowed(tab) { return Boolean(tab); }' \
+    'function tabNeedsGuildConfig() { return false; }' \
+    'void tabAllowed; void tabNeedsGuildConfig;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/app.js
+then
+    echo "FAIL: ESLint rejected tabAllowed or tabNeedsGuildConfig in frontend/app.js" >&2
+    exit 1
+fi
+if ! printf '%s\n' \
+    'function tabCommands() { return null; }' \
+    'void tabCommands;' \
+    | "$ESLINT" -c "$CONFIG" --stdin --stdin-filename frontend/commands-ui.js
+then
+    echo "FAIL: ESLint rejected tabCommands outside frontend/app.js" >&2
+    exit 1
+fi
+echo "PASS: ESLint rejects tab screens in frontend/app.js"
+
 # #1315, #1318, #1321, #1326, and #1328 copied this probe into each extracted UI module.
 api_error_probe_status=0
 api_error_probe_out="$(printf '%s\n' \
