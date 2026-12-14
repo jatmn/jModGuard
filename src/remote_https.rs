@@ -81,7 +81,7 @@ fn client_config() -> Result<ClientConfig> {
     }
 
     let mut config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()
             .context("invalid rustls protocol versions")?
             .with_root_certificates(roots)

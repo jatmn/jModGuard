@@ -187,7 +187,7 @@ fn tls_connector() -> &'static TlsConnector {
         // Match the bot's reqwest client trust roots. The direct transport
         // speaks HTTP/1.1 and never enables TLS early data.
         let mut config = ClientConfig::builder_with_provider(
-            tokio_rustls::rustls::crypto::ring::default_provider().into(),
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_safe_default_protocol_versions()
         .expect("default TLS versions")
