@@ -881,6 +881,185 @@ extract_persistence receive_ban | awk '
 # type resolution by the repo-owned Dylint `untyped_web_json` lint
 # (`-F untyped_web_json` in `scripts/dylint.sh`).
 
+# Every #[tokio::test] in the remote smoke file must call shared_remote() in
+# the test's own block. A call inside a nested block drops the guard before
+# the rest of the test. This file's CI selection is the boundaries scan: the
+# remote-database lane runs only ignored tests.
+check_remote_smoke_lock() {
+  local file="$1"
+  local rel="${file#"$root"/}"
+  local missing
+  missing="$(awk -v rel="$rel" '
+    BEGIN {
+      depth = 0
+      mode = "scan"
+      await_step = 0
+      want_paren = 0
+      tests = 0
+      in_str = 0
+      in_char = 0
+      in_line = 0
+      in_block = 0
+      in_raw = 0
+      raw_need = 0
+      escape = 0
+      match_i = 1
+      needle = "#[tokio::test"
+      needle_len = length(needle)
+      apos = sprintf("%c", 39)
+    }
+    function is_ident(c) { return c ~ /[A-Za-z0-9_]/ }
+    function is_space(c) { return c == " " || c == "\t" || c == "\r" }
+    function flush_ident(    tok) {
+      if (ident == "") return
+      tok = ident
+      ident = ""
+      if (mode == "await_fn") {
+        if (await_step == 0 && tok == "async") await_step = 1
+        else if (await_step == 1 && tok == "fn") await_step = 2
+        else if (await_step == 2) {
+          test_name = tok
+          test_line = NR
+          mode = "await_brace"
+          await_step = 0
+          want_paren = 0
+          return
+        } else if (tok == "async") await_step = 1
+        else await_step = 0
+      }
+      if (mode == "in_body" && depth == body_depth && tok == "shared_remote") want_paren = 1
+      else want_paren = 0
+    }
+    function emit_missing() {
+      missing = missing rel ":" test_line ": " test_name " must call shared_remote()\n"
+    }
+    {
+      n = length($0)
+      i = 1
+      while (i <= n) {
+        c = substr($0, i, 1)
+        c2 = substr($0, i, 2)
+        if (in_line) { i++; continue }
+        if (in_block) {
+          if (c2 == "*/") { in_block = 0; i += 2; continue }
+          i++
+          continue
+        }
+        if (in_raw) {
+          if (c == "\"") {
+            ok = 1
+            for (h = 0; h < raw_need; h++) if (substr($0, i + 1 + h, 1) != "#") ok = 0
+            if (ok) { in_raw = 0; i += 1 + raw_need; continue }
+          }
+          i++
+          continue
+        }
+        if (in_str) {
+          if (escape) { escape = 0; i++; continue }
+          if (c == "\\") { escape = 1; i++; continue }
+          if (c == "\"") in_str = 0
+          i++
+          continue
+        }
+        if (in_char) {
+          if (escape) { escape = 0; i++; continue }
+          if (c == "\\") { escape = 1; i++; continue }
+          if (c == apos) in_char = 0
+          i++
+          continue
+        }
+        if (c2 == "//") { in_line = 1; i += 2; continue }
+        if (c2 == "/*") { in_block = 1; i += 2; continue }
+        if (ident == "" && c == "r") {
+          hashes = 0
+          j = i + 1
+          while (substr($0, j, 1) == "#") { hashes++; j++ }
+          if (substr($0, j, 1) == "\"") {
+            in_raw = 1
+            raw_need = hashes
+            i = j + 1
+            want_paren = 0
+            continue
+          }
+        }
+        if (is_ident(c)) {
+          ident = ident c
+          if (c == substr(needle, match_i, 1)) {
+            match_i++
+            if (match_i > needle_len) {
+              if (depth == 0 && mode == "scan") { mode = "await_fn"; await_step = 0 }
+              match_i = 1
+            }
+          } else match_i = (c == substr(needle, 1, 1)) ? 2 : 1
+          i++
+          continue
+        }
+        flush_ident()
+        if (c == substr(needle, match_i, 1)) {
+          match_i++
+          if (match_i > needle_len) {
+            if (depth == 0 && mode == "scan") { mode = "await_fn"; await_step = 0 }
+            match_i = 1
+          }
+        } else match_i = (c == substr(needle, 1, 1)) ? 2 : 1
+        if (c == "\"") { in_str = 1; want_paren = 0; i++; continue }
+        if (c == apos) {
+          nxt = substr($0, i + 1, 1)
+          if (nxt ~ /[A-Za-z0-9_]/) {
+            i++
+            while (i <= n && substr($0, i, 1) ~ /[A-Za-z0-9_]/) i++
+            want_paren = 0
+            continue
+          }
+          in_char = 1
+          want_paren = 0
+          i++
+          continue
+        }
+        if (c == "{") {
+          depth++
+          if (mode == "await_brace") {
+            mode = "in_body"
+            body_depth = depth
+            saw_call = 0
+            tests++
+            want_paren = 0
+          }
+          i++
+          continue
+        }
+        if (c == "}") {
+          depth--
+          if (mode == "in_body" && depth < body_depth) {
+            if (!saw_call) emit_missing()
+            mode = "scan"
+            want_paren = 0
+          }
+          i++
+          continue
+        }
+        if (c == "(" && want_paren) { saw_call = 1; want_paren = 0 }
+        else if (!is_space(c)) want_paren = 0
+        i++
+      }
+      flush_ident()
+      in_line = 0
+      if (!(in_str && escape)) escape = 0
+    }
+    END {
+      if (tests == 0) {
+        print rel ": found no #[tokio::test] for the shared_remote() lock check"
+        exit 0
+      }
+      printf "%s", missing
+    }
+  ' "$file")"
+  if [[ -n "$missing" ]]; then
+    fail "$missing"
+  fi
+  echo "Every #[tokio::test] in ${rel} calls shared_remote()"
+}
+
 check_tree() {
   local package="$1"
   shift
@@ -922,6 +1101,11 @@ check_tree() {
   count="$(printf '%s\n' "$names" | grep -c . || true)"
   echo "$package ${flags[*]}: dependency boundary passes ($count package names)"
 }
+
+smoke_lock="$root/crates/integration-tests/tests/remote_database_smoke.rs"
+if [[ -f "$smoke_lock" ]]; then
+  check_remote_smoke_lock "$smoke_lock"
+fi
 
 services=(jmodguard-bot jmodguard-api jmodguard-integration-tests)
 bot_stack=(serenity tokio-tungstenite tungstenite)

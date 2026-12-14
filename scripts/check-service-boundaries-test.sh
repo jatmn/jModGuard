@@ -2,8 +2,8 @@
 # End-to-end negative canary suite for scripts/check-service-boundaries.sh.
 # Proves every boundary guard (inner-allow scanner, bot/API state separation,
 # crate Clippy configs, suppression scanner, Cargo lint manifests, captured
-# configuration scope, and dependency tree boundaries) rejects real violations
-# instead of passing vacuously.
+# configuration scope, dependency tree boundaries, and the remote smoke
+# shared_remote() lock) rejects real violations instead of passing vacuously.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -226,4 +226,54 @@ seed_project
 printf '#[expect(clippy::disallowed_types, reason = "bypass")]\npub fn bypass() {}\n' >"$project/src/lib.rs"
 expect_reject 'disallowed_types suppression in core src' 'Unexpected Clippy boundary-lint suppression (disallowed_types) in src/lib.rs:1'
 
-echo 'check-service-boundaries-test: 18 negative canaries and clean baseline verified'
+# 19. The real remote smoke tests call shared_remote() in each #[tokio::test].
+seed_project
+mkdir -p "$project/crates/integration-tests/tests"
+cp "$root/crates/integration-tests/tests/remote_database_smoke.rs" \
+  "$project/crates/integration-tests/tests/remote_database_smoke.rs"
+if ! real_out="$(run_boundary_check 2>&1)"; then
+  printf '%s\n' "$real_out" >&2
+  fail 'real remote_database_smoke.rs must pass the shared_remote() lock check'
+fi
+if ! grep -Fq 'calls shared_remote()' <<<"$real_out"; then
+  printf '%s\n' "$real_out" >&2
+  fail 'real remote_database_smoke.rs was not checked for shared_remote()'
+fi
+
+# 20. The approval tests from the remote smoke file must be named when their
+# shared_remote() calls are removed and the other tests still hold the lock.
+seed_project
+mkdir -p "$project/crates/integration-tests/tests"
+awk '
+  /^async fn server_approval_binds_an_unapproved_remote_membership\(/ { drop = 1 }
+  /^async fn server_approval_requires_application_on_the_remote_writer\(/ { drop = 1 }
+  /^#\[tokio::test/ { drop = 0 }
+  /^async fn / && $0 !~ /^async fn server_approval_(binds_an_unapproved_remote_membership|requires_application_on_the_remote_writer)\(/ { drop = 0 }
+  /^fn / { drop = 0 }
+  drop && /shared_remote\(\)/ { next }
+  { print }
+' "$root/crates/integration-tests/tests/remote_database_smoke.rs" \
+  >"$project/crates/integration-tests/tests/remote_database_smoke.rs"
+set +e
+stripped_out="$(run_boundary_check 2>&1)"
+stripped_rc=$?
+set -e
+if [[ "$stripped_rc" -eq 0 ]]; then
+  printf '%s\n' "$stripped_out" >&2
+  fail 'approval tests without shared_remote() must fail the lock check'
+fi
+for name in \
+  server_approval_binds_an_unapproved_remote_membership \
+  server_approval_requires_application_on_the_remote_writer
+do
+  if ! grep -Fq "$name must call shared_remote()" <<<"$stripped_out"; then
+    printf '%s\n' "$stripped_out" >&2
+    fail "lock check missed $name"
+  fi
+done
+if grep -Fq 'system_admin_revocation_is_visible_across_remote_connections must call shared_remote()' <<<"$stripped_out"; then
+  printf '%s\n' "$stripped_out" >&2
+  fail 'lock check flagged a test that still calls shared_remote()'
+fi
+
+echo 'check-service-boundaries-test: 19 negative canaries, real remote smoke lock, and clean baseline verified'
