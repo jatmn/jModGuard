@@ -1818,10 +1818,17 @@ async fn run_batch_write(
     store
         .test_db()
         .with_conn(move |conn| {
-            let tx = conn.transaction_immediate()?;
-            let params = params![10, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", data];
-            // Dropping the transaction rolls the write back.
-            tx.execute_bounded(sql, params, 64 << 20)
+            // Run alone, a write can break a foreign key that its batch order
+            // keeps (notes go before their stays), so foreign keys are off for
+            // this one rolled-back write. Other constraints still apply.
+            conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+            let changed = (|| {
+                let tx = conn.transaction_immediate()?;
+                let params = params![10, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", data];
+                tx.execute_bounded(sql, params, 64 << 20)
+            })();
+            conn.execute_batch("PRAGMA foreign_keys=ON")?;
+            changed
         })
         .await
 }
@@ -1886,14 +1893,13 @@ async fn member_batch_write_filters_match_their_skip_predicates() {
             let changed = serde_json::json!([member]);
             let selected = rows.selects(changed.as_array().unwrap());
             let result = run_batch_write(&store, sql, &changed).await;
-            // A write the predicate skips must change nothing. A selected
-            // write must act on this state; run alone it may instead hit a
-            // constraint its batch order satisfies, which also reaches rows.
+            // A write the predicate skips must change nothing; a write it
+            // selects must change rows of this state.
             match (selected, result) {
                 (false, Ok(0)) | (true, Ok(1..)) => {}
-                (true, Err(error)) if error.to_string().contains("constraint failed") => {}
-                (false, other) => panic!("{field}={value:?} skipped a write: {other:?}"),
-                (true, other) => panic!("{field}={value:?} selected but did not act: {other:?}"),
+                (selected, other) => {
+                    panic!("{field}={value:?} selected={selected}: {other:?}: {sql}")
+                }
             }
         }
     }
