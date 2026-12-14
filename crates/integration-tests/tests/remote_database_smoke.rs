@@ -1,13 +1,76 @@
 #![cfg(test)]
 use jmodguard::db::{
     Db, DbOpenOptions, access_epoch, access_mark, add_badword, add_warn, bump_config_version,
-    get_config_version, get_settings_primary, insert_event, list_badwords, list_warns,
-    load_config_parts_with_version, maintain_access_marks, patch_settings, query_events,
-    record_access_marks, test_drop_next_commit_response,
+    get_config_version, get_settings_primary, insert_event, is_schema_not_ready, list_badwords,
+    list_warns, load_config_parts_with_version, maintain_access_marks, patch_settings,
+    query_events, record_access_marks, test_drop_next_commit_response,
 };
 use jmodguard_bot::state::ConfigCache;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Every test here shares one remote database, and some change it for
+/// everyone while they run: database-wide `mutation_receipts` triggers that
+/// reject receipts, the process-wide `test_drop_next_commit_response` hook,
+/// and the active-bot lease. Each test holds this lock for its whole run, so
+/// they run one at a time.
+static SHARED_REMOTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Set when a test fails while holding [`SHARED_REMOTE`]. It may have left a
+/// trigger or an armed hook behind, so later tests stop and point to it.
+static SHARED_REMOTE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct SharedRemote {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SharedRemote {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            SHARED_REMOTE_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Set once the first holder of [`SHARED_REMOTE`] has bootstrapped the
+/// fresh database; see [`bootstrap_fresh_remote`].
+static SHARED_REMOTE_BOOTSTRAPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Wait for the shared remote database. Refuses after an earlier test failed
+/// while holding it, so its failure is not reported as this test's. The first
+/// holder bootstraps the fresh database, whichever test that is.
+async fn shared_remote() -> SharedRemote {
+    let guard = SHARED_REMOTE.lock().await;
+    assert!(
+        !SHARED_REMOTE_DIRTY.load(std::sync::atomic::Ordering::SeqCst),
+        "an earlier remote smoke test failed and may have left a receipt trigger \
+         or the commit-drop hook behind; see that failure first"
+    );
+    let shared = SharedRemote { _guard: guard };
+    if !SHARED_REMOTE_BOOTSTRAPPED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        bootstrap_fresh_remote();
+    }
+    shared
+}
+
+/// Bootstrap has no mutation-receipt table before its migrations run. A lost
+/// response for its first primary transaction must be verified from a fresh
+/// primary snapshot rather than making the bot exit. This needs a database no
+/// bot has migrated yet, so it runs before any test opens one.
+fn bootstrap_fresh_remote() {
+    let error = Db::open_with(remote_options(false)).map(|_| ()).expect_err(
+        "the remote smoke tests need a fresh disposable database; \
+             scripts/ci-remote-database.sh starts one",
+    );
+    assert!(
+        is_schema_not_ready(&error) && error.to_string().contains("user_version=0,"),
+        "API open on a database no bot has migrated must wait for the bot: {error:#}"
+    );
+    test_drop_next_commit_response();
+    Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
+}
 
 fn remote_options(migrate: bool) -> DbOpenOptions {
     DbOpenOptions {
@@ -31,6 +94,7 @@ async fn system_admin_revocation_is_visible_across_remote_connections() {
     use jmodguard::db::{
         ControlOp, ControlReply, apply_control, has_system_admin_grant, list_system_admins,
     };
+    let _shared = shared_remote().await;
     let writer = Db::open_with(remote_options(true)).unwrap();
     let reader = Db::open_with(remote_options(false)).unwrap();
     let user_id = 41_002;
@@ -71,6 +135,7 @@ async fn server_approval_binds_an_unapproved_remote_membership() {
         finish_server_enrollment, grant_server_admin, request_server_enrollment,
         revoke_server_admin, server_admin_enrollments,
     };
+    let _shared = shared_remote().await;
     let db = Db::open_with(remote_options(true)).unwrap();
     let guild = 88_441;
     let user = 41_001;
@@ -125,6 +190,7 @@ async fn server_approval_requires_application_on_the_remote_writer() {
         apply_control_as, dashboard_guild_enrollment, dashboard_profile_access, enroll_guild,
         finish_server_enrollment, query_events, server_enrollment_profile,
     };
+    let _shared = shared_remote().await;
     let writer = Db::open_with(remote_options(true)).unwrap();
     let reader = Db::open_with(remote_options(false)).unwrap();
     let guild_id = 88_442;
@@ -239,11 +305,8 @@ async fn server_approval_requires_application_on_the_remote_writer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable remote libSQL server"]
 async fn bot_bootstrap_and_api_share_remote_database() {
-    // Bootstrap has no mutation-receipt table before its migrations run. A
-    // lost response for its first primary transaction must be verified from a
-    // fresh primary snapshot rather than making the bot exit.
-    test_drop_next_commit_response();
-    let bot = Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
+    let _shared = shared_remote().await;
+    let bot = Db::open_with(remote_options(true)).expect("bot should open remote database");
     let before = get_config_version(&bot)
         .await
         .expect("bot should read config version");
@@ -1545,6 +1608,7 @@ async fn exercise_system_log_destinations(writer: &Db, reader: &Db) {
 #[ignore = "requires a disposable remote libSQL server"]
 async fn leased_commit_checks_rerun_after_a_failed_guard() {
     use jmodguard::db::{claim_active_bot, meta_string_conn, write_meta_string_conn};
+    let _shared = shared_remote().await;
 
     let bot = Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
     let writer = Db::open_with(remote_options(false)).expect("second writer should open");
