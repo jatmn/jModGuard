@@ -987,7 +987,7 @@ check_remote_smoke_lock() {
           if (c == substr(needle, match_i, 1)) {
             match_i++
             if (match_i > needle_len) {
-              if (depth == 0 && mode == "scan") { mode = "await_fn"; await_step = 0 }
+              if (mode == "scan") { mode = "await_fn"; await_step = 0 }
               match_i = 1
             }
           } else match_i = (c == substr(needle, 1, 1)) ? 2 : 1
@@ -998,13 +998,21 @@ check_remote_smoke_lock() {
         if (c == substr(needle, match_i, 1)) {
           match_i++
           if (match_i > needle_len) {
-            if (depth == 0 && mode == "scan") { mode = "await_fn"; await_step = 0 }
+            if (mode == "scan") { mode = "await_fn"; await_step = 0 }
             match_i = 1
           }
         } else match_i = (c == substr(needle, 1, 1)) ? 2 : 1
         if (c == "\"") { in_str = 1; want_paren = 0; i++; continue }
         if (c == apos) {
           nxt = substr($0, i + 1, 1)
+          nxt2 = substr($0, i + 2, 1)
+          # One identifier character and a closing quote is a char literal.
+          # A longer identifier is a lifetime.
+          if (nxt ~ /[A-Za-z0-9_]/ && nxt2 == apos) {
+            i += 3
+            want_paren = 0
+            continue
+          }
           if (nxt ~ /[A-Za-z0-9_]/) {
             i++
             while (i <= n && substr($0, i, 1) ~ /[A-Za-z0-9_]/) i++

@@ -276,4 +276,68 @@ if grep -Fq 'system_admin_revocation_is_visible_across_remote_connections must c
   fail 'lock check flagged a test that still calls shared_remote()'
 fi
 
-echo 'check-service-boundaries-test: 19 negative canaries, real remote smoke lock, and clean baseline verified'
+write_smoke() {
+  mkdir -p "$project/crates/integration-tests/tests"
+  cat >"$project/crates/integration-tests/tests/remote_database_smoke.rs"
+}
+
+expect_named_lock_miss() {
+  local label="$1"
+  local absent="$2"
+  shift 2
+  local output rc name
+  set +e
+  output="$(run_boundary_check 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    printf '%s\n' "$output" >&2
+    fail "$label: lock check passed"
+  fi
+  for name in "$@"; do
+    if ! grep -Fq "$name must call shared_remote()" <<<"$output"; then
+      printf '%s\n' "$output" >&2
+      fail "$label: lock check missed $name"
+    fi
+  done
+  if grep -Fq "$absent must call shared_remote()" <<<"$output"; then
+    printf '%s\n' "$output" >&2
+    fail "$label: lock check flagged $absent"
+  fi
+}
+
+# 21. A one-character char literal must not hide a later test that skips the lock.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn holds_before_char() {
+    let _shared = shared_remote().await;
+}
+fn punctuation() {
+    let _c = 'x';
+    let _n = '0';
+}
+#[tokio::test]
+async fn unlocked_after_char_literal() {
+    let _x = 1;
+}
+RS
+expect_named_lock_miss 'char literal hides a later test' holds_before_char unlocked_after_char_literal
+
+# 22. A #[tokio::test] inside a module must take the lock too.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn holds_at_top() {
+    let _shared = shared_remote().await;
+}
+mod nested {
+    #[tokio::test]
+    async fn unlocked_inside_module() {
+        let _x = 1;
+    }
+}
+RS
+expect_named_lock_miss 'module test skips the lock' holds_at_top unlocked_inside_module
+
+echo 'check-service-boundaries-test: 21 negative canaries, real remote smoke lock, and clean baseline verified'
