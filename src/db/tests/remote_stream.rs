@@ -29,6 +29,8 @@ struct HranaState {
     fail_next_meta_probe: bool,
     reset_next_request: bool,
     fail_next_request: Option<&'static str>,
+    /// Rejects the next pipeline request that carries a multi-step batch.
+    reject_next_multi_step_batch: Option<&'static str>,
     /// Fails step 0 of the next multi-step batch with `(code, message)`; the
     /// flag also ends the transaction, as SQLite does after some errors.
     fail_next_batch_step: Option<(&'static str, &'static str, bool)>,
@@ -79,6 +81,7 @@ impl HranaState {
             fail_next_meta_probe: false,
             reset_next_request: false,
             fail_next_request: None,
+            reject_next_multi_step_batch: None,
             fail_next_batch_step: None,
             fail_next_status: None,
             commit_timeouts: 0,
@@ -946,6 +949,16 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
         std::future::pending::<()>().await;
     }
     if let Some(message) = state.lock().fail_next_request.take() {
+        return body(StatusCode::BAD_REQUEST, message.to_owned());
+    }
+    let multi_step_batch = input["requests"].as_array().is_some_and(|requests| {
+        requests.iter().any(|request| {
+            request["batch"]["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.len() > 1)
+        })
+    });
+    if multi_step_batch && let Some(message) = state.lock().reject_next_multi_step_batch.take() {
         return body(StatusCode::BAD_REQUEST, message.to_owned());
     }
     let supplied_baton = input["baton"].as_str();
@@ -5161,6 +5174,10 @@ async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
         let (path, local, fixture) =
             pipelined_commit_fixture("pipelined_commit_checks", &lease, stored_generation).await;
         let remote = fixture.db();
+        // Every lease above is relative to `now`; freeze the lease clock there.
+        remote
+            .runtime
+            .install_manual_clock(Some(ManualClock::with_epoch(Some(now))));
         let (outcome, requests) = pipelined_commit(&remote, &fixture.state, 7);
         if commits {
             outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
@@ -5252,21 +5269,31 @@ async fn rejected_commit_check_request_fails_the_commit() {
                 (),
                 4096,
             )?;
-            state.lock().fail_next_request = Some("fixture rejected the batch");
+            state.lock().reject_next_multi_step_batch = Some("fixture rejected the batch");
             tx.commit()
         })
         .expect_err("a rejected request must fail the commit");
+    assert!(
+        fixture.state.lock().reject_next_multi_step_batch.is_none(),
+        "the commit-check batch must be the rejected request"
+    );
     assert!(
         format!("{error:#}").contains("fixture rejected the batch"),
         "{error:#}"
     );
     assert!(!pipelined_write_landed(&local));
-    let statements = fixture.take_data_statements();
+    let statements = fixture.take_statements();
     assert!(
         !statements.iter().any(
             |sql| sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
         ),
         "no one-by-one rerun: {statements:#?}"
+    );
+    assert!(
+        !statements
+            .iter()
+            .any(|sql| sql.trim().to_ascii_uppercase().starts_with("COMMIT")),
+        "COMMIT is never sent: {statements:#?}"
     );
     drop(remote);
     drop(fixture);
