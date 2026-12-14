@@ -1706,6 +1706,108 @@ async fn live_and_page_rejoins_use_new_stays_without_old_join_reuse() {
     assert_eq!(stay, 5_500);
 }
 
+/// Rows a member page keeps for `user_id`: stays as (joined, ended_unknown),
+/// rejoin note stay ids, and state observation kinds.
+async fn member_history(
+    store: &GuildDataStore,
+    user_id: i64,
+) -> (Vec<(Option<i64>, bool)>, Vec<String>, Vec<String>) {
+    store
+        .test_db()
+        .with_conn(move |conn| {
+            let mut stays = conn.prepare("SELECT joined_at_ms,ended_unknown FROM guild_member_stays WHERE guild_id=10 AND user_id=?1 ORDER BY joined_at_ms")?;
+            let stays = stays
+                .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>>>()?;
+            let mut notes = conn.prepare("SELECT stay_id FROM guild_member_pending_rejoin_notes WHERE guild_id=10 AND user_id=?1")?;
+            let notes = notes
+                .query_map(params![user_id], |r| Ok(r.get(0)?))?
+                .collect::<Result<Vec<_>>>()?;
+            let mut kinds = conn.prepare("SELECT kind FROM guild_member_state_observations WHERE guild_id=10 AND user_id=?1 ORDER BY observed_at_ms")?;
+            let kinds = kinds
+                .query_map(params![user_id], |r| Ok(r.get(0)?))?
+                .collect::<Result<Vec<_>>>()?;
+            Ok((stays, notes, kinds))
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn member_page_rejoin_purges_the_prior_ordinary_history() {
+    const USER: i64 = 30;
+    let (_f, store, scope) = initialized().await;
+    store
+        .observe_member(scope.clone(), observed(USER, Some(500), 1_000))
+        .await
+        .unwrap();
+    store
+        .depart_member(scope.clone(), USER, 2_000)
+        .await
+        .unwrap();
+    // Leftovers of the prior stay: a rejoin note and a state observation.
+    store
+        .test_db()
+        .with_conn(|conn| {
+            conn.execute_bounded("INSERT INTO guild_member_pending_rejoin_notes(guild_id,enrollment_id,user_id,stay_id,joined_at_ms) SELECT guild_id,enrollment_id,user_id,stay_id,joined_at_ms FROM guild_member_stays WHERE guild_id=10 AND user_id=?1", params![USER], 1 << 20)?;
+            conn.execute_bounded("INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','prior',?1,'membership_changed',2000)", params![USER], 1 << 20)
+        })
+        .await
+        .unwrap();
+    let (stays, notes, kinds) = member_history(&store, USER).await;
+    assert_eq!(stays, vec![(Some(500), false)]);
+    assert_eq!((notes.len(), kinds.len()), (1, 1));
+
+    let claim = claim_sync(&store, &scope, 2_500).await;
+    let mut p = page(MemberSyncPhase::Members, None, false);
+    p.members.push(observed(USER, Some(2_600), 3_000));
+    store
+        .commit_member_page(scope.clone(), claim, p, 3_000)
+        .await
+        .unwrap();
+    let stay = store
+        .current_member_stay_id(scope.clone(), USER)
+        .await
+        .unwrap()
+        .expect("rejoin starts a stay");
+    let (stays, notes, kinds) = member_history(&store, USER).await;
+    assert_eq!(stays, vec![(Some(2_600), false)], "prior stay purged");
+    assert_eq!(notes, vec![stay], "rejoin note names the new stay");
+    assert!(kinds.is_empty(), "prior observations purged: {kinds:?}");
+}
+
+#[tokio::test]
+async fn member_page_join_change_ends_a_ban_history_stay_as_unknown() {
+    const USER: i64 = 31;
+    let (_f, store, scope) = initialized().await;
+    store
+        .observe_member(scope.clone(), observed(USER, Some(500), 1_000))
+        .await
+        .unwrap();
+    store.observe_ban(scope.clone(), USER, 1_100).await.unwrap();
+    store
+        .observe_member(scope.clone(), observed(USER, Some(2_000), 2_100))
+        .await
+        .unwrap();
+    let (stays, _, before) = member_history(&store, USER).await;
+    assert_eq!(stays.last(), Some(&(Some(2_000), false)));
+
+    let claim = claim_sync(&store, &scope, 2_500).await;
+    let mut p = page(MemberSyncPhase::Members, None, false);
+    p.members.push(observed(USER, Some(3_000), 3_100));
+    store
+        .commit_member_page(scope.clone(), claim, p, 3_100)
+        .await
+        .unwrap();
+    let (after, _, kinds) = member_history(&store, USER).await;
+    let mut expected = stays;
+    *expected.last_mut().unwrap() = (Some(2_000), true);
+    expected.push((Some(3_000), false));
+    assert_eq!(after, expected, "the replaced stay ends as unknown");
+    assert_eq!(&kinds[..before.len()], &before[..]);
+    assert_eq!(&kinds[before.len()..], ["membership_changed"]);
+}
+
 #[tokio::test]
 async fn changed_join_and_delayed_leave_preserve_new_stay() {
     let (_f, store, scope) = initialized().await;
@@ -8486,6 +8588,12 @@ async fn member_page_statements_scale_by_batch_not_by_member() {
             commit_roster(&store, &scope, &imported, 2_000).await;
         assert_eq!(import_status.inserted, members as i64);
         assert_member_statement_bound("import", members as u64, import_queries);
+        if members == 10 {
+            // One fresh batch sends its lookup and only the stay, rejoin-note
+            // and directory inserts; statements selecting no rows are not sent
+            // or counted. The rest is the claim and page bookkeeping.
+            assert_eq!(import_queries, 11, "one fresh batch");
+        }
 
         let refreshed: Vec<_> = (1..=members as i64)
             .map(|user_id| observed(user_id, Some(500), 100_000 + user_id))
@@ -8505,6 +8613,103 @@ async fn member_page_statements_scale_by_batch_not_by_member() {
         assert_eq!(first.revision, 1);
         assert_eq!(last.revision, 1);
     }
+}
+
+/// One member page committed through a remote store: Hrana requests and the
+/// data statements the commit sent.
+async fn remote_member_page(
+    fixture: &crate::db::tests::remote_stream::HranaFixture,
+    store: &GuildDataStore,
+    scope: &GuildDataScope,
+    members: Vec<MemberObservation>,
+    now_ms: i64,
+) -> (usize, Vec<String>, MemberSyncStatus) {
+    let claim = claim_sync(store, scope, now_ms).await;
+    let mut page = page(MemberSyncPhase::Members, claim.cursor.clone(), false);
+    page.next_cursor = Some(format!("{}", members.last().unwrap().user_id));
+    page.members = members;
+    fixture.take_statements();
+    let before = fixture.requests();
+    let status = store
+        .commit_member_page(scope.clone(), claim, page, now_ms)
+        .await
+        .unwrap();
+    (
+        fixture.requests() - before,
+        fixture.take_data_statements(),
+        status,
+    )
+}
+
+#[tokio::test]
+async fn remote_member_pages_send_only_statements_that_select_rows() {
+    use crate::db::tests::remote_stream::HranaFixture;
+    use std::time::Duration;
+
+    const MEMBERS: i64 = 64;
+    let (f, local, scope) = initialized().await;
+    // A 20 ms modeled round trip charges latency per request without sleeping.
+    let elapsed = std::sync::Arc::new(parking_lot::Mutex::new(Duration::ZERO));
+    let (fixture, db) = HranaFixture::modeled_latency_database(
+        &f.store_path,
+        Duration::from_millis(20),
+        Duration::from_secs(30),
+        elapsed.clone(),
+    )
+    .await;
+    let remote = GuildDataStore::from_parts_for_test(db, local.expected.clone(), None);
+    let named = |user_id: i64, observed_at_ms: i64, name: &str| MemberObservation {
+        username: Some(Some(format!("{name}{user_id}"))),
+        ..observed(user_id, Some(500), observed_at_ms)
+    };
+
+    let fresh = (1..=MEMBERS).map(|id| named(id, 2_000, "user")).collect();
+    let (fresh_requests, fresh_sql, status) =
+        remote_member_page(&fixture, &remote, &scope, fresh, 2_000).await;
+    assert_eq!(status.inserted, MEMBERS);
+    let refresh = (1..=MEMBERS)
+        .map(|id| named(id, 30_000 + id, "user"))
+        .collect();
+    let (refresh_requests, refresh_sql, status) =
+        remote_member_page(&fixture, &remote, &scope, refresh, 30_000).await;
+    assert_eq!(status.unchanged, MEMBERS);
+    let renamed = (1..=MEMBERS)
+        .map(|id| named(id, 60_000 + id, "renamed"))
+        .collect();
+    let (rename_requests, rename_sql, status) =
+        remote_member_page(&fixture, &remote, &scope, renamed, 60_000).await;
+    assert_eq!(status.updated, MEMBERS);
+    // Four 16-member write batches per page. Before statements that select no
+    // rows were skipped, fresh and rename pages each took 151 requests.
+    assert_eq!(
+        (fresh_requests, refresh_requests, rename_requests),
+        (95, 91, 87),
+        "modeled provider time {:?}",
+        *elapsed.lock()
+    );
+    let sent = |statements: &[String], prefix: &str| {
+        statements
+            .iter()
+            .filter(|sql| sql.starts_with(prefix))
+            .count()
+    };
+    for (prefix, fresh, rename) in [
+        ("DELETE FROM guild_member_pending_rejoin_notes", 0, 0),
+        ("UPDATE guild_member_stays SET ended_unknown", 0, 0),
+        ("INSERT INTO guild_member_state_observations", 0, 0),
+        ("INSERT INTO guild_member_stays", 4, 0),
+        ("INSERT INTO guild_member_pending_rejoin_notes", 4, 0),
+        ("UPDATE guild_member_stays SET joined_at_ms", 0, 0),
+        ("INSERT INTO guild_member_directory", 4, 4),
+        ("UPDATE guild_member_directory SET is_banned=0", 0, 0),
+        ("INSERT INTO guild_member_target_checks", 0, 0),
+    ] {
+        assert_eq!(sent(&fresh_sql, prefix), fresh, "fresh {prefix}");
+        assert_eq!(sent(&rename_sql, prefix), rename, "rename {prefix}");
+    }
+    assert_eq!(sent(&refresh_sql, "INSERT INTO guild_member_directory"), 0);
+    let member = local.get_member(scope, MEMBERS).await.unwrap().unwrap();
+    assert_eq!(member.username.as_deref(), Some("renamed64"));
 }
 
 #[tokio::test]
