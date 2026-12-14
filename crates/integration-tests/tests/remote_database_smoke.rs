@@ -1,9 +1,9 @@
 #![cfg(test)]
 use jmodguard::db::{
     Db, DbOpenOptions, access_epoch, access_mark, add_badword, add_warn, bump_config_version,
-    get_config_version, get_settings_primary, insert_event, list_badwords, list_warns,
-    load_config_parts_with_version, maintain_access_marks, patch_settings, query_events,
-    record_access_marks, test_drop_next_commit_response,
+    get_config_version, get_settings_primary, insert_event, is_schema_not_ready, list_badwords,
+    list_warns, load_config_parts_with_version, maintain_access_marks, patch_settings,
+    query_events, record_access_marks, test_drop_next_commit_response,
 };
 use jmodguard_bot::state::ConfigCache;
 use std::path::PathBuf;
@@ -33,8 +33,14 @@ impl Drop for SharedRemote {
     }
 }
 
+/// Set once the first holder of [`SHARED_REMOTE`] has bootstrapped the
+/// fresh database; see [`bootstrap_fresh_remote`].
+static SHARED_REMOTE_BOOTSTRAPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Wait for the shared remote database. Refuses after an earlier test failed
-/// while holding it, so its failure is not reported as this test's.
+/// while holding it, so its failure is not reported as this test's. The first
+/// holder bootstraps the fresh database, whichever test that is.
 async fn shared_remote() -> SharedRemote {
     let guard = SHARED_REMOTE.lock().await;
     assert!(
@@ -42,7 +48,28 @@ async fn shared_remote() -> SharedRemote {
         "an earlier remote smoke test failed and may have left a receipt trigger \
          or the commit-drop hook behind; see that failure first"
     );
-    SharedRemote { _guard: guard }
+    let shared = SharedRemote { _guard: guard };
+    if !SHARED_REMOTE_BOOTSTRAPPED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        bootstrap_fresh_remote();
+    }
+    shared
+}
+
+/// Bootstrap has no mutation-receipt table before its migrations run. A lost
+/// response for its first primary transaction must be verified from a fresh
+/// primary snapshot rather than making the bot exit. This needs a database no
+/// bot has migrated yet, so it runs before any test opens one.
+fn bootstrap_fresh_remote() {
+    let error = Db::open_with(remote_options(false)).map(|_| ()).expect_err(
+        "the remote smoke tests need a fresh disposable database; \
+             scripts/ci-remote-database.sh starts one",
+    );
+    assert!(
+        is_schema_not_ready(&error) && error.to_string().contains("user_version=0,"),
+        "API open on a database no bot has migrated must wait for the bot: {error:#}"
+    );
+    test_drop_next_commit_response();
+    Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
 }
 
 fn remote_options(migrate: bool) -> DbOpenOptions {
@@ -279,11 +306,7 @@ async fn server_approval_requires_application_on_the_remote_writer() {
 #[ignore = "requires a disposable remote libSQL server"]
 async fn bot_bootstrap_and_api_share_remote_database() {
     let _shared = shared_remote().await;
-    // Bootstrap has no mutation-receipt table before its migrations run. A
-    // lost response for its first primary transaction must be verified from a
-    // fresh primary snapshot rather than making the bot exit.
-    test_drop_next_commit_response();
-    let bot = Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
+    let bot = Db::open_with(remote_options(true)).expect("bot should open remote database");
     let before = get_config_version(&bot)
         .await
         .expect("bot should read config version");
