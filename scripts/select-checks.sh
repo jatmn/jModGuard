@@ -506,35 +506,211 @@ if [ "$dylint_full" -eq 0 ]; then
   done
 fi
 
-# Balance the measured Rust work by step across runners so no lane exceeds ~5-6m
-# while keeping related clippy metadata and service smoke builds together.
-SELECTED="$selected" LINT_PACKAGES="$dylint_packages" node --input-type=module - <<'JS'
+# Balance the measured Rust, frontend, and remote-database work across runners
+# while keeping total concurrent jobs within GitHub's 20-job public limit.
+SELECTED="$selected" LINT_PACKAGES="$dylint_packages" DYLINT_FULL="$dylint_full" node --input-type=module - <<'JS'
 const selected = new Set(process.env.SELECTED.trim().split(/\s+/));
-const lanes = {
-  quick: ["contracts", "fmt", "publish-tests", "bootstrap", "pullfrog", "runner-tests"],
-  frontend: ["frontend"],
-  "rust-clippy": [
-    "api-clippy", "api-embed-clippy", "bot-clippy",
-    "runtime-clippy", "updater-clippy", "core-clippy",
-    "integration-clippy", "boundaries",
-  ],
-  "rust-api": ["api-test"],
-  "rust-api-no-default": ["api-no-default"],
-  "rust-bot": ["bot-test"],
-  "rust-integration": ["integration", "api-build", "bot-build"],
-  "rust-updater": ["runtime", "updater"],
-  "rust-core": ["core"],
-  dylint: ["dylint"],
-  "supply-chain": ["supply-chain"],
-  "remote-database": ["remote-database"],
-};
-const include = Object.entries(lanes).flatMap(([lane, candidates]) => {
-  const groups = candidates.filter(group => selected.has(group));
+const dylintPackages = process.env.LINT_PACKAGES || "";
+const dylintFull = process.env.DYLINT_FULL === "1";
+const nonRustGroups = new Set(["contracts", "frontend", "publish-tests", "bootstrap", "pullfrog", "boundaries"]);
+const dylintNeedsWebui = !dylintPackages
+  || dylintPackages.split(/\s+/).some(pkg => pkg === "jmodguard-api" || pkg === "jmodguard-integration-tests");
+
+const laneSpecs = [
+  {
+    lane: "quick",
+    candidates: ["contracts", "fmt", "publish-tests", "bootstrap", "pullfrog", "runner-tests"],
+    needNode: () => true,
+    needNpm: groups => groups.includes("publish-tests") || groups.includes("pullfrog"),
+    fullHistory: true,
+    saveRustCache: false,
+  },
+  {
+    lane: "frontend-lint",
+    candidates: ["frontend"],
+    needNode: () => true,
+    needNpm: () => true,
+    fullHistory: true,
+    saveRustCache: false,
+    frontendMode: "lint",
+  },
+  {
+    lane: "frontend-state-1",
+    candidates: ["frontend"],
+    needNode: () => true,
+    needNpm: () => true,
+    fullHistory: false,
+    saveRustCache: false,
+    frontendMode: "state",
+    frontendStateShards: "1/4,2/4",
+  },
+  {
+    lane: "frontend-state-2",
+    candidates: ["frontend"],
+    needNode: () => true,
+    needNpm: () => true,
+    fullHistory: false,
+    saveRustCache: false,
+    frontendMode: "state",
+    frontendStateShards: "3/4,4/4",
+  },
+  {
+    lane: "rust-clippy-services",
+    candidates: ["api-clippy", "api-embed-clippy", "bot-clippy", "integration-clippy"],
+    needNode: groups => groups.some(g => g === "api-clippy" || g === "api-embed-clippy" || g === "integration-clippy"),
+    needNpm: groups => groups.some(g => g === "api-clippy" || g === "api-embed-clippy" || g === "integration-clippy"),
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-clippy-core",
+    candidates: ["core-clippy", "runtime-clippy", "updater-clippy", "boundaries"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-api",
+    candidates: ["api-test"],
+    needNode: () => true,
+    needNpm: () => true,
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-api-no-default",
+    candidates: ["api-no-default"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-bot-1",
+    candidates: ["bot-test"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+    nextestPartition: "hash:1/2",
+  },
+  {
+    lane: "rust-bot-2",
+    candidates: ["bot-test"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: false,
+    nextestPartition: "hash:2/2",
+    skipDoctests: true,
+  },
+  {
+    lane: "rust-integration",
+    candidates: ["integration", "api-build", "bot-build"],
+    needNode: groups => groups.includes("integration") || groups.includes("api-build"),
+    needNpm: groups => groups.includes("integration") || groups.includes("api-build"),
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-updater",
+    candidates: ["runtime", "updater"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "rust-core-1",
+    candidates: ["core"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+    rustTestScope: "lib",
+    nextestPartition: "hash:1/2",
+    skipDoctests: true,
+  },
+  {
+    lane: "rust-core-2",
+    candidates: ["core"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: false,
+    rustTestScope: "lib",
+    nextestPartition: "hash:2/2",
+    skipDoctests: true,
+  },
+  {
+    lane: "rust-core-tests",
+    candidates: ["core"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: false,
+    rustTestScope: "tests-and-doc",
+  },
+  {
+    lane: "dylint",
+    candidates: ["dylint"],
+    needNode: () => true,
+    needNpm: () => dylintNeedsWebui,
+    fullHistory: true,
+    saveRustCache: true,
+    dylintRunFixtures: dylintFull,
+  },
+  {
+    lane: "supply-chain",
+    candidates: ["supply-chain"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: true,
+  },
+  {
+    lane: "remote-database-integration",
+    candidates: ["remote-database"],
+    needNode: () => true,
+    needNpm: () => true,
+    fullHistory: false,
+    saveRustCache: true,
+    remoteTargets: "remote_database_smoke guild_store_smoke",
+  },
+  {
+    lane: "remote-database-bunny",
+    candidates: ["remote-database"],
+    needNode: () => false,
+    needNpm: () => false,
+    fullHistory: false,
+    saveRustCache: false,
+    remoteTargets: "bunny_evidence",
+  },
+];
+
+const include = laneSpecs.flatMap(spec => {
+  const groups = spec.candidates.filter(group => selected.has(group));
   if (!groups.length) return [];
-  const rust = groups.some(group => !["contracts", "frontend", "publish-tests", "bootstrap", "pullfrog"].includes(group));
-  return [{ lane, groups: groups.join(" "), rust,
-    timeout: lane === "dylint" || lane.startsWith("rust-") ? 90 : lane === "remote-database" ? 45 : 30,
-    dylint_packages: lane === "dylint" ? process.env.LINT_PACKAGES : "" }];
+  const rust = groups.some(group => !nonRustGroups.has(group));
+  return [{
+    lane: spec.lane,
+    groups: groups.join(" "),
+    rust,
+    need_node: spec.needNode(groups),
+    need_npm: spec.needNpm(groups),
+    fetch_depth: spec.fullHistory ? 0 : 1,
+    save_rust_cache: rust && spec.saveRustCache,
+    timeout: spec.lane === "dylint" || spec.lane.startsWith("rust-") ? 90 : spec.lane.startsWith("remote-database") ? 45 : 30,
+    dylint_packages: spec.lane === "dylint" ? dylintPackages : "",
+    dylint_run_fixtures: spec.dylintRunFixtures ? "1" : "0",
+    rust_test_scope: spec.rustTestScope ?? "",
+    nextest_partition: spec.nextestPartition ?? "",
+    skip_doctests: spec.skipDoctests ? "1" : "0",
+    frontend_mode: spec.frontendMode ?? "",
+    frontend_state_shards: spec.frontendStateShards ?? "",
+    remote_targets: spec.remoteTargets ?? "",
+  }];
 });
 console.log(JSON.stringify({ include }));
 JS

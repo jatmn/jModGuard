@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Publish the pinned dylint layout that scripts/dylint.sh consumes into
 # $JMODGUARD_CI_PREFIX, so later runs restored from the CI tool cache skip
-# the per-run tool resolution and the lint-library metadata build:
-#   $JMODGUARD_CI_PREFIX/dylint-<tag>/       cargo-dylint and dylint-link
-#   $JMODGUARD_CI_PREFIX/dylint-libs/<KEY>/  the six prebuilt lint libraries
+# the per-run tool resolution and the lint-library metadata/local builds:
+#   $JMODGUARD_CI_PREFIX/dylint-<tag>/            cargo-dylint and dylint-link
+#   $JMODGUARD_CI_PREFIX/dylint-libs/<KEY>/       the six prebuilt upstream lint libraries
+#   $JMODGUARD_CI_PREFIX/dylint-local-libs/<KEY>/ the prebuilt repo-owned test_flake library
 # The tools come from the install root dylint.sh used ($DYLINT_CARGO_HOME on
 # hosted runners); the libraries come from the metadata build output under
 # $CARGO_TARGET_DIR/dylint/libraries, keyed by the library key dylint.sh
@@ -16,8 +17,8 @@
 # dylint.sh itself never mutates this layout (contract in dylint-test.sh);
 # this script is the only writer.
 # shellcheck disable=SC2154  # version, dylint_pinned_root, dylint_build_key,
-# CARGO_HOME, CARGO_TARGET_DIR and the key/library helpers come from the
-# sourced prefix of scripts/dylint.sh.
+# dylint_local_build_key, CARGO_HOME, CARGO_TARGET_DIR and the key/library
+# helpers come from the sourced prefix of scripts/dylint.sh.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
@@ -91,6 +92,29 @@ else
   done
 fi
 
+publish_local_lib=0
+local_key_file="$dylint_local_build_key"
+local_lib_dir=""
+local_src_file=""
+local_fname=""
+if [ -s "$local_key_file" ]; then
+  local_key="$(dylint_lib_key_digest "$local_key_file")"
+  local_lib_dir="$JMODGUARD_CI_PREFIX/dylint-local-libs/$local_key"
+  if dylint_prebuilt_local_lib_valid "$local_lib_dir" "$local_key_file"; then
+    echo "ci-dylint-libs: prebuilt local lint already published at $local_lib_dir"
+  else
+    if ! local_lib_toolchain="$(dylint_lib_toolchain_from_key "$local_key_file")"; then
+      fail "local lint toolchain unavailable"
+    fi
+    local_fname="libtest_flake@${local_lib_toolchain}.so"
+    local_src_file="$CARGO_TARGET_DIR/dylint/test-flake/debug/$local_fname"
+    if [ ! -s "$local_src_file" ]; then
+      fail "$CARGO_TARGET_DIR/dylint/test-flake/debug has no $local_fname"
+    fi
+    publish_local_lib=1
+  fi
+fi
+
 if [ "$publish_tools" -eq 1 ]; then
   mkdir -p "$pinned/bin"
   cp "$CARGO_HOME/bin/cargo-dylint" "$CARGO_HOME/bin/dylint-link" "$pinned/bin/"
@@ -116,4 +140,14 @@ if [ "$publish_libs" -eq 1 ]; then
   rm -rf "$lib_dir"
   mv "$staged" "$lib_dir"
   echo "ci-dylint-libs: published prebuilt lint libraries to $lib_dir"
+fi
+
+if [ "$publish_local_lib" -eq 1 ]; then
+  mkdir -p "$JMODGUARD_CI_PREFIX/dylint-local-libs"
+  staged_local="$(mktemp -d "$JMODGUARD_CI_PREFIX/dylint-local-libs/.publish.XXXXXX")"
+  cp "$local_src_file" "$staged_local/$local_fname"
+  cp "$local_key_file" "$staged_local/key.txt"
+  rm -rf "$local_lib_dir"
+  mv "$staged_local" "$local_lib_dir"
+  echo "ci-dylint-libs: published prebuilt local lint library to $local_lib_dir"
 fi

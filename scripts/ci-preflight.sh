@@ -565,13 +565,32 @@ source "$root/scripts/ci-frontend-node-timeout.sh"
 run_node_test() {
   local file=$1
   local node_major shards=1
-  local -a test_args=(--test)
+  local -a test_args=(--test) shard_specs=()
   if node_major="$(env NODE_OPTIONS= node -p 'process.versions.node.split(".")[0]' 2>/dev/null)" \
     && [[ "$node_major" =~ ^[1-9][0-9]*$ ]] && (( node_major >= frontend_node_test_timeout_min_major )); then
     test_args+=(--test-timeout=60000)
   fi
   if [ "$file" = scripts/frontend-state-test.mjs ]; then
-    if [ -n "${JMODGUARD_FRONTEND_STATE_SHARDS:-}" ]; then
+    if [ -n "${JMODGUARD_FRONTEND_STATE_SHARD_LIST:-}" ]; then
+      local raw_spec idx total
+      IFS=',' read -r -a shard_specs <<<"${JMODGUARD_FRONTEND_STATE_SHARD_LIST}"
+      if [ "${#shard_specs[@]}" -eq 0 ]; then
+        echo "ci-preflight: invalid JMODGUARD_FRONTEND_STATE_SHARD_LIST=${JMODGUARD_FRONTEND_STATE_SHARD_LIST}" >&2
+        return 2
+      fi
+      for raw_spec in "${shard_specs[@]}"; do
+        if [[ ! "$raw_spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+          echo "ci-preflight: invalid JMODGUARD_FRONTEND_STATE_SHARD_LIST=${JMODGUARD_FRONTEND_STATE_SHARD_LIST}" >&2
+          return 2
+        fi
+        idx="${BASH_REMATCH[1]}"
+        total="${BASH_REMATCH[2]}"
+        if (( idx > total )); then
+          echo "ci-preflight: invalid JMODGUARD_FRONTEND_STATE_SHARD_LIST=${JMODGUARD_FRONTEND_STATE_SHARD_LIST}" >&2
+          return 2
+        fi
+      done
+    elif [ -n "${JMODGUARD_FRONTEND_STATE_SHARDS:-}" ]; then
       if [[ "${JMODGUARD_FRONTEND_STATE_SHARDS}" =~ ^[1-9][0-9]*$ ]]; then
         shards="${JMODGUARD_FRONTEND_STATE_SHARDS}"
       else
@@ -587,32 +606,41 @@ run_node_test() {
         shards="$cpus"
       fi
     fi
+    if [ "${#shard_specs[@]}" -eq 0 ] && (( shards > 1 )); then
+      local shard
+      for (( shard = 1; shard <= shards; shard++ )); do
+        shard_specs+=("${shard}/${shards}")
+      done
+    fi
   fi
-  if (( shards > 1 )); then
-    local shard_dir shard rc=0 shard_rc
+  if [ "${#shard_specs[@]}" -gt 0 ]; then
+    local shard_dir spec rc=0 shard_rc i=0
     local -a pids=() logs=()
     shard_dir="$(mktemp -d)"
-    for (( shard = 1; shard <= shards; shard++ )); do
-      printf 'ci-preflight: JMODGUARD_TEST_SHARD=%s/%s node' "$shard" "$shards"
+    for spec in "${shard_specs[@]}"; do
+      i=$((i + 1))
+      printf 'ci-preflight: JMODGUARD_TEST_SHARD=%s node' "$spec"
       printf ' %q' "${test_args[@]}" "$file"
       printf '\n'
-      logs+=("$shard_dir/shard-${shard}.log")
+      logs+=("$shard_dir/shard-${i}.log")
       (
-        JMODGUARD_TEST_TIMEOUT_SEC=600 run_with_test_timeout "${file} [${shard}/${shards}]" \
-          env JMODGUARD_TEST_SHARD="${shard}/${shards}" \
+        JMODGUARD_TEST_TIMEOUT_SEC=600 run_with_test_timeout "${file} [${spec}]" \
+          env JMODGUARD_TEST_SHARD="${spec}" \
           NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=2048" \
           node "${test_args[@]}" "$file"
-      ) >"$shard_dir/shard-${shard}.log" 2>&1 &
+      ) >"$shard_dir/shard-${i}.log" 2>&1 &
       pids+=("$!")
     done
-    for (( shard = 1; shard <= shards; shard++ )); do
+    i=0
+    for spec in "${shard_specs[@]}"; do
       shard_rc=0
-      wait "${pids[$((shard - 1))]}" || shard_rc=$?
-      echo "ci-preflight: --- ${file} shard ${shard}/${shards} (exit ${shard_rc}) ---"
-      cat "${logs[$((shard - 1))]}"
+      wait "${pids[$i]}" || shard_rc=$?
+      echo "ci-preflight: --- ${file} shard ${spec} (exit ${shard_rc}) ---"
+      cat "${logs[$i]}"
       if [ "$shard_rc" -ne 0 ]; then
         rc="$shard_rc"
       fi
+      i=$((i + 1))
     done
     rm -rf "$shard_dir"
     return "$rc"
@@ -712,7 +740,7 @@ run_timed_cargo_test() {
         case "$arg" in
           --locked) locked=1 ;;
           --workspace) workspace=1 ;;
-          --no-default-features|--lib) ;;
+          --no-default-features|--lib|--tests) ;;
           -p|--test)
             need_val=1
             [ "$arg" = -p ] && has_pkg=1
@@ -729,6 +757,19 @@ run_timed_cargo_test() {
       fi
     fi
   fi
+
+    local nextest_partition="${JMODGUARD_NEXTEST_PARTITION:-}"
+    if [ -n "$nextest_partition" ]; then
+      if [[ ! "$nextest_partition" =~ ^hash:([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+        || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+        echo "ci-preflight: invalid JMODGUARD_NEXTEST_PARTITION=${nextest_partition}" >&2
+        return 2
+      fi
+      if [ "$can_nextest" -ne 1 ]; then
+        echo 'ci-preflight: JMODGUARD_NEXTEST_PARTITION requires cargo-nextest' >&2
+        return 2
+      fi
+    fi
 
   if [ "$can_nextest" -eq 1 ]; then
     local nextest_args=(nextest run --locked --profile default)
@@ -748,6 +789,9 @@ EOF
     # take the same time at any concurrency, so two per core finishes sooner.
     nextest_args+=(--config-file "$cfg" --failure-output immediate
       --test-threads "${NEXTEST_TEST_THREADS:-$(($(nproc) * 2))}")
+    if [ -n "$nextest_partition" ]; then
+      nextest_args+=(--partition "$nextest_partition")
+    fi
     local i=0
     while [ "$i" -lt "${#cargo_args[@]}" ]; do
       arg="${cargo_args[$i]}"
@@ -760,6 +804,7 @@ EOF
           nextest_args+=(-p "${cargo_args[$i]}")
           ;;
         --lib) nextest_args+=(--lib) ;;
+        --tests) nextest_args+=(--tests) ;;
         --test)
           i=$((i + 1))
           nextest_args+=(--test "${cargo_args[$i]}")
@@ -796,10 +841,17 @@ EOF
       set -e
       rm -f "$tmp_cfg"
       [ "$nextest_rc" -eq 0 ] || return "$nextest_rc"
+      if [ "${JMODGUARD_SKIP_DOCTESTS:-0}" = 1 ]; then
+        return 0
+      fi
       run_timed_cargo_test_doctests "${cargo_args[@]}"
       return $?
     fi
     rm -f "$tmp_cfg"
+    if [ -n "$nextest_partition" ]; then
+      echo 'ci-preflight: JMODGUARD_NEXTEST_PARTITION requires a nextest-compatible cargo test invocation' >&2
+      return 2
+    fi
     echo 'ci-preflight: cargo-nextest cannot express this cargo test command; using GNU timeout per test'
   fi
 
@@ -1113,8 +1165,26 @@ else
     cargo clippy --locked -p jmodguard --all-targets -- -D warnings
   fi
   if should_run core; then
-    echo 'ci-preflight: cargo test --locked -p jmodguard'
-    run_timed_cargo_test cargo test --locked -p jmodguard || exit $?
+    case "${JMODGUARD_RUST_TEST_SCOPE:-}" in
+      "")
+        echo 'ci-preflight: cargo test --locked -p jmodguard'
+        run_timed_cargo_test cargo test --locked -p jmodguard || exit $?
+        ;;
+      lib)
+        echo 'ci-preflight: cargo test --locked -p jmodguard --lib'
+        run_timed_cargo_test cargo test --locked -p jmodguard --lib || exit $?
+        ;;
+      tests-and-doc)
+        echo "ci-preflight: cargo test --locked -p jmodguard --test '*'"
+        run_timed_cargo_test cargo test --locked -p jmodguard --test '*' || exit $?
+        echo 'ci-preflight: cargo test --locked -p jmodguard --doc'
+        run_timed_cargo_test_doctests --locked -p jmodguard || exit $?
+        ;;
+      *)
+        echo "ci-preflight: invalid JMODGUARD_RUST_TEST_SCOPE=${JMODGUARD_RUST_TEST_SCOPE}" >&2
+        exit 2
+        ;;
+    esac
   fi
   if should_run integration-clippy; then
     echo 'ci-preflight: cargo clippy --locked -p jmodguard-integration-tests --all-targets -- -D warnings'
@@ -1161,28 +1231,42 @@ if should_run pullfrog; then
 fi
 
 if should_run frontend; then
+  frontend_mode="${JMODGUARD_FRONTEND_MODE:-}"
+  case "$frontend_mode" in
+    ""|lint|state) ;;
+    *)
+      echo "ci-preflight: invalid JMODGUARD_FRONTEND_MODE=${frontend_mode}" >&2
+      exit 2
+      ;;
+  esac
   echo 'ci-preflight: bash scripts/require-host-eslint-node.sh'
   bash scripts/require-host-eslint-node.sh
 
-  ensure_npm_prefix tools/eslint
+  if [ "$frontend_mode" != state ]; then
+    ensure_npm_prefix tools/eslint
 
-  echo 'ci-preflight: bash tools/eslint-web-selftest.sh'
-  bash tools/eslint-web-selftest.sh
-  echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json'
-  "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.json"
-  echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.node.json'
-  "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.node.json"
-  run_node_test tools/eslint/test-flake.test.js || exit $?
-  node scripts/check-test-flakes.mjs eslint
+    echo 'ci-preflight: bash tools/eslint-web-selftest.sh'
+    bash tools/eslint-web-selftest.sh
+    echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.json'
+    "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.json"
+    echo 'ci-preflight: tsc --noEmit -p tools/eslint/tsconfig.node.json'
+    "$root/tools/eslint/node_modules/.bin/tsc" --noEmit -p "$root/tools/eslint/tsconfig.node.json"
+    run_node_test tools/eslint/test-flake.test.js || exit $?
+    node scripts/check-test-flakes.mjs eslint
 
-  run_node_test scripts/frontend-api-contract-test.mjs || exit $?
-  run_node_test scripts/frontend-modules-test.mjs || exit $?
-  run_node_test scripts/frontend-state-test.mjs || exit $?
-  run_node_test scripts/frontend-contrast-test.mjs || exit $?
-  run_node_test scripts/frontend-warmup-test.mjs || exit $?
-  run_node_test scripts/frontend-sr-only-test.mjs || exit $?
-  run_node_test scripts/package-webui-test.mjs || exit $?
-  run_node_test scripts/administration-state-test.mjs || exit $?
+    run_node_test scripts/frontend-api-contract-test.mjs || exit $?
+    run_node_test scripts/frontend-modules-test.mjs || exit $?
+  fi
+  if [ "$frontend_mode" != lint ]; then
+    run_node_test scripts/frontend-state-test.mjs || exit $?
+  fi
+  if [ "$frontend_mode" != state ]; then
+    run_node_test scripts/frontend-contrast-test.mjs || exit $?
+    run_node_test scripts/frontend-warmup-test.mjs || exit $?
+    run_node_test scripts/frontend-sr-only-test.mjs || exit $?
+    run_node_test scripts/package-webui-test.mjs || exit $?
+    run_node_test scripts/administration-state-test.mjs || exit $?
+  fi
 fi
 
 if [ -z "${only_names}" ]; then

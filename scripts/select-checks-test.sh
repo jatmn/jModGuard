@@ -352,40 +352,79 @@ assert.equal(docs[0].groups, "contracts");
 assert.equal(docs[0].rust, false);
 const core = read("core").include;
 assert.deepEqual(rustLanes(core), [
-  ["rust-clippy", "api-clippy bot-clippy updater-clippy core-clippy integration-clippy boundaries"],
+  ["rust-clippy-services", "api-clippy bot-clippy integration-clippy"],
+  ["rust-clippy-core", "core-clippy updater-clippy boundaries"],
   ["rust-api", "api-test"],
   ["rust-api-no-default", "api-no-default"],
-  ["rust-bot", "bot-test"],
+  ["rust-bot-1", "bot-test"],
+  ["rust-bot-2", "bot-test"],
   ["rust-integration", "integration"],
   ["rust-updater", "updater"],
-  ["rust-core", "core"],
+  ["rust-core-1", "core"],
+  ["rust-core-2", "core"],
+  ["rust-core-tests", "core"],
 ]);
-assert.equal(new Set(core.flatMap(j => j.groups.split(" "))).size, core.flatMap(j => j.groups.split(" ")).length);
-assert.deepEqual(rustLanes(read("frontend").include), [
-  ["rust-clippy", "api-embed-clippy"],
+assert.deepEqual(
+  core.filter(j => j.lane.startsWith("remote-database")).map(j => [j.lane, j.remote_targets, j.need_node]),
+  [
+    ["remote-database-integration", "remote_database_smoke guild_store_smoke", true],
+    ["remote-database-bunny", "bunny_evidence", false],
+  ],
+);
+assert.deepEqual(
+  core.filter(j => j.lane.startsWith("rust-core")).map(j => [j.lane, j.rust_test_scope, j.nextest_partition, j.skip_doctests]),
+  [
+    ["rust-core-1", "lib", "hash:1/2", "1"],
+    ["rust-core-2", "lib", "hash:2/2", "1"],
+    ["rust-core-tests", "tests-and-doc", "", "0"],
+  ],
+);
+assert.deepEqual(
+  core.filter(j => j.lane.startsWith("rust-bot")).map(j => [j.lane, j.nextest_partition, j.skip_doctests]),
+  [
+    ["rust-bot-1", "hash:1/2", "0"],
+    ["rust-bot-2", "hash:2/2", "1"],
+  ],
+);
+const frontend = read("frontend").include;
+assert.deepEqual(
+  frontend.filter(j => j.lane.startsWith("frontend-")).map(j => [j.lane, j.frontend_mode, j.frontend_state_shards, j.fetch_depth]),
+  [
+    ["frontend-lint", "lint", "", 0],
+    ["frontend-state-1", "state", "1/4,2/4", 1],
+    ["frontend-state-2", "state", "3/4,4/4", 1],
+  ],
+);
+assert.deepEqual(rustLanes(frontend), [
+  ["rust-clippy-services", "api-embed-clippy"],
   ["rust-api", "api-test"],
   ["rust-integration", "api-build"],
 ]);
 assert.deepEqual(rustLanes(read("updater").include), [
-  ["rust-clippy", "api-clippy bot-clippy updater-clippy boundaries"],
+  ["rust-clippy-services", "api-clippy bot-clippy"],
+  ["rust-clippy-core", "updater-clippy boundaries"],
   ["rust-api", "api-test"],
   ["rust-api-no-default", "api-no-default"],
-  ["rust-bot", "bot-test"],
+  ["rust-bot-1", "bot-test"],
+  ["rust-bot-2", "bot-test"],
   ["rust-integration", "api-build bot-build"],
   ["rust-updater", "updater"],
 ]);
 assert.deepEqual(rustLanes(read("docker-bot").include), [
-  ["rust-clippy", "bot-clippy"],
-  ["rust-bot", "bot-test"],
+  ["rust-clippy-services", "bot-clippy"],
+  ["rust-bot-1", "bot-test"],
+  ["rust-bot-2", "bot-test"],
   ["rust-integration", "bot-build"],
   ["rust-updater", "updater"],
-  ["rust-core", "core"],
+  ["rust-core-1", "core"],
+  ["rust-core-2", "core"],
+  ["rust-core-tests", "core"],
 ]);
 JS
-# Matrix scheduling must neither omit nor duplicate a selected gate, including
-# narrow service changes and the full fallback plan.
+# Matrix scheduling must neither omit any selected gate nor exceed GitHub's
+# 20-job public concurrency cap, while sharded lanes cover disjoint slices.
 for path in docs/INSTALL.md frontend/app.js Dockerfile.bot crates/api/src/lib.rs crates/bot/src/main.rs crates/bot/src/action_worker.rs \
-  crates/runtime/src/lib.rs crates/updater/src/main.rs crates/integration-tests/src/lib.rs src/db.rs src/types.rs Cargo.lock mystery.bin; do
+  crates/runtime/src/lib.rs crates/updater/src/main.rs crates/integration-tests/src/lib.rs src/db.rs src/types.rs scripts/check-service-boundaries.sh Cargo.lock mystery.bin; do
   bash "$selector" plan --files "$path" >"$scratch/plan"
   bash "$selector" matrix --files "$path" >"$scratch/matrix.json"
   node --input-type=module - "$scratch" <<'JS'
@@ -394,10 +433,22 @@ import assert from "node:assert/strict";
 const root = process.argv[2];
 const expected = fs.readFileSync(`${root}/plan`, "utf8").trim().split(/\s+/).sort();
 const jobs = JSON.parse(fs.readFileSync(`${root}/matrix.json`, "utf8")).include;
-assert.deepEqual(jobs.flatMap(job => job.groups.split(" ")).sort(), expected);
+assert.ok(jobs.length <= 20, `matrix exceeds 20 concurrent jobs: ${jobs.length}`);
+const uniqueGroups = [...new Set(jobs.flatMap(job => job.groups.split(" ")))].sort();
+assert.deepEqual(uniqueGroups, expected);
+const shardedGroups = new Set(["frontend", "bot-test", "core", "remote-database"]);
+const counts = new Map();
+for (const job of jobs) {
+  for (const g of job.groups.split(" ")) counts.set(g, (counts.get(g) ?? 0) + 1);
+}
+for (const [g, count] of counts) {
+  if (!shardedGroups.has(g)) assert.equal(count, 1, `non-sharded group ${g} duplicated across lanes`);
+}
 for (const job of jobs.filter(job => job.lane.startsWith("rust-"))) {
-  assert.equal(job.rust, true);
+  const needsRust = job.groups.split(" ").some(g => g !== "boundaries");
+  assert.equal(job.rust, needsRust);
   assert.equal(job.timeout, 90);
+  assert.equal(job.fetch_depth, 1);
 }
 JS
 done

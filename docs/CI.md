@@ -38,25 +38,37 @@ produced by `src/log_embeds.rs` and read `src/types.rs` for command forms and au
 events. Changes to those files select these consumers in addition to their usual
 groups.
 
-Selected groups run in up to twelve jobs: quick contracts/shell checks/formatting,
-frontend, seven Rust jobs, Dylint, supply chain and remote databases. Rust work is
-balanced by step across Clippy/boundaries (`rust-clippy`), default-feature API
-tests (`rust-api`), `--no-default-features` API tests and binary build
-(`rust-api-no-default`), bot tests (`rust-bot`), integration tests plus
-dual-process smoke or standalone service builds (`rust-integration`),
-runtime/updater tests (`rust-updater`), and core tests (`rust-core`). Each
-selected group still runs its existing
-independent package commands and feature variants. When `integration` is
-selected, its `dual_process_smoke` build covers both default-feature service
+Selected groups run in up to nineteen jobs (within GitHub's 20-job public
+concurrency limit): quick contracts/shell checks/formatting, three frontend
+lanes (`frontend-lint` plus two parallel `frontend-state-*` runners covering
+shards `1/4,2/4` and `3/4,4/4`), eleven Rust jobs, Dylint, supply chain and
+two remote-database jobs. Rust work is balanced by step across two independent
+Clippy lanes (`rust-clippy-services` for API/bot/integration and
+`rust-clippy-core` for core/runtime/updater/boundaries, keeping every package's
+`cargo clippy` pass feature-independent), default-feature API tests
+(`rust-api`), `--no-default-features` API tests and binary build
+(`rust-api-no-default`), two hash-partitioned bot test shards (`rust-bot-1`
+and `rust-bot-2`), integration tests plus dual-process smoke or standalone
+service builds (`rust-integration`), runtime/updater tests (`rust-updater`),
+two hash-partitioned core unit-test shards (`rust-core-1` and `rust-core-2`),
+and core integration tests plus doctests (`rust-core-tests`). Remote database
+fixtures split into `remote-database-integration` (`remote_database_smoke` and
+`guild_store_smoke`) and `remote-database-bunny` (`bunny_evidence`, skipping
+`tools/webui`), both backed by `sccache`. Each selected group still runs its
+existing independent package commands and feature variants. When `integration`
+is selected, its `dual_process_smoke` build covers both default-feature service
 binaries so standalone `api-build` and `bot-build` are not repeated; when
 `integration` is omitted, those standalone build groups still run. Explicit
 workspace lockfile verification (`cargo update --workspace --locked`) runs once
 in `supply-chain` (always selected for Rust/publication plans) and once in full
-local preflight, while every Cargo invocation retains `--locked`. `rust-clippy`
-runs only static checks and skips installing `cargo-nextest`; `rust-bot` and
-`rust-api-no-default` skip building `tools/webui`. Each job has its own Cargo
-target directory. The Rust jobs restore the existing shared dependency cache
-and use pinned sccache 0.19.0 to share compiler outputs through GitHub's cache.
+local preflight, while every Cargo invocation retains `--locked`.
+`rust-clippy-*` lanes run only static checks and skip installing `cargo-nextest`;
+non-Node Rust, supply-chain, and `remote-database-bunny` lanes skip
+`actions/setup-node` and npm caching; lanes that do not inspect Git history use
+shallow `fetch-depth: 1` checkouts. Each job has its own Cargo target
+directory. The Rust and remote-database jobs restore their shared dependency
+cache (secondary shards skip saving to avoid cache-save races) and use pinned
+sccache 0.19.0 to share compiler outputs through GitHub's cache.
 Source, feature, compiler and embedded-file changes invalidate compiler entries;
 cache hits never skip tests. Linking and check-only compiler calls still run,
 and simultaneous cold misses can compile the same input before either saves it.
@@ -87,14 +99,19 @@ Rust follows `rust-toolchain.toml` (1.100.0), with clippy and rustfmt. Hosted
 Rust setup installs that pinned toolchain, sets it as the rustup default, and
 removes any other preinstalled runner toolchains before `Swatinem/rust-cache`
 runs so runner image updates do not split the dependency cache key. Dylint uses
-6.4.0 and nightly-2026-08-20 from `dylint.toml`; the script installs source tools
-and their driver in a dedicated cache. After a run, `scripts/ci-dylint-libs.sh`
-publishes the installed tools and the metadata-built lint libraries into the
-pinned `ci-tools-…` cache layout, under the library key `dylint.sh` recorded
-before the build, so later cache hits skip the per-run install and library
-build. It checks every source before writing and fails the job, writing
-nothing, when it cannot publish the complete layout, because a saved primary
-key is never re-saved.
+6.4.0 and nightly-2026-08-20 from `dylint.toml` (installed with `--profile
+minimal` plus `llvm-tools-preview` and `rustc-dev`); the script installs source
+tools and their driver in a dedicated cache. After a run,
+`scripts/ci-dylint-libs.sh` publishes the installed tools, the metadata-built
+upstream lint libraries, and the prebuilt repo-owned `test_flake` library into
+the pinned `ci-tools-…` cache layout so later cache hits skip the per-run
+install and library builds (and scoped PR runs with an unchanged cached
+`test_flake` library skip re-running its `rust-fixture` self-test). It checks
+every source before writing and fails the job, writing nothing, when it cannot
+publish the complete layout, because a saved primary key is never re-saved.
+The `quick` lane caches checksum-pinned prebuilt Z3 4.15.4 in the same
+`ci-tools-…` cache (falling back to `apt-get` if unavailable) and runs
+`shellcheck` across independent script clusters in parallel.
 CI and Publish use Node 26 LTS for both npm projects.
 Both workflows install Cosign 2.6.5 through the SHA-pinned v4 installer. The
 updater reads the v2 simple-signing envelope from the digest's signature tag.
@@ -116,7 +133,7 @@ not as a routine pre-push step. Preflight
 builds without debug info unless the caller sets `CARGO_PROFILE_DEV_DEBUG` or
 `CARGO_PROFILE_TEST_DEBUG`, matching the hosted jobs.
 
-The hosted Rust jobs (other than `rust-clippy`) install checksum-pinned cargo-nextest 0.9.152. Preflight uses
+The hosted Rust test jobs (other than `rust-clippy-*`) install checksum-pinned cargo-nextest 0.9.152. Preflight uses
 it to run tests in parallel, in a separate process per test, without launching
 Cargo for every test. It runs two tests per available CPU, because the slow
 cases wait on timers and deadlines rather than the CPU; set
@@ -316,8 +333,8 @@ Use a Conventional Commit title for PRs targeting `main`, such as
 Title edits and base-branch changes rerun CI. Wait for the new **CI passed**
 result before merging. A description edit keeps any active code run going.
 When CI can verify successful validation for the same PR head, base, and
-tested tree, it runs only the contracts lane and reports a fresh **CI passed**
-result. Without that evidence it runs the normal validation. With this
+tested tree, it skips redundant check jobs and reports a fresh **CI passed**
+result immediately. Without that evidence it runs the normal validation. With this
 repository's squash settings, GitHub uses the commit subject
 for a one-commit squash and the PR title for a multi-commit squash. For a
 one-commit PR, CI checks that the title and subject use the same type and

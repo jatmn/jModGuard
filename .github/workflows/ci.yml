@@ -59,6 +59,7 @@ jobs:
       actions: read
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      reused: ${{ steps.reuse.outputs.reused }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,9 +120,10 @@ jobs:
             fi
           fi
           if [ "${REUSED_PR_VALIDATION:-}" = true ]; then
-            # The verified run covered the diff. Keep the contracts lane in
-            # this suite so GitHub reports a fresh required CI result.
-            JMODGUARD_DIFF_BASE="$JMODGUARD_DIFF_HEAD"
+            # The verified run already covered this exact tree, base, and head.
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            printf '### Selected checks\n\nReused verified PR validation; skipped redundant checks.\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
           matrix="$(bash scripts/select-checks.sh matrix)"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -157,6 +159,7 @@ jobs:
   checks:
     name: Checks / ${{ matrix.lane }}
     needs: plan
+    if: needs.plan.outputs.reused != 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -171,20 +174,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_sha || github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.fetch_depth }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.need_node
         with:
           node-version: '26'
           package-manager-cache: false
-          cache: ${{ matrix.lane != 'quick' && 'npm' || '' }}
+          cache: ${{ matrix.need_npm && 'npm' || '' }}
           cache-dependency-path: |
             tools/webui/package-lock.json
             tools/eslint/package-lock.json
+      - name: Cache pinned lint and audit tools
+        if: matrix.lane == 'quick' || matrix.lane == 'dylint' || matrix.lane == 'supply-chain'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jmodguard-ci
+          # scripts/ci-dylint-libs.sh publishes pinned dylint tools and prebuilt
+          # upstream/local lint libraries here; ci-setup.sh caches pinned z3 here.
+          # Hash every file that decides the cached layout so changes produce a fresh key.
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml', 'scripts/ci-setup.sh', 'scripts/dylint.sh', 'scripts/ci-ensure-cargo-tool.sh', 'scripts/ci-dylint-libs.sh', 'tools/dylint/test-flake/Cargo.toml', 'tools/dylint/test-flake/Cargo.lock', 'tools/dylint/test-flake/src/**') }}
+          restore-keys: |
+            ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-
       - name: Configure runner
         env:
           NEED_RUST: ${{ matrix.rust }}
-          NEED_NEXTEST: ${{ startsWith(matrix.lane, 'rust-') && matrix.lane != 'rust-clippy' }}
+          NEED_NEXTEST: ${{ startsWith(matrix.lane, 'rust-') && !startsWith(matrix.lane, 'rust-clippy') }}
           NEED_Z3: ${{ contains(matrix.groups, 'contracts') }}
         run: bash scripts/ci-setup.sh "$NEED_RUST"
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
@@ -195,24 +210,14 @@ jobs:
         if: matrix.rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ startsWith(matrix.lane, 'rust-') && 'rust' || matrix.lane }}
-          cache-targets: ${{ startsWith(matrix.lane, 'rust-') || matrix.lane == 'dylint' || matrix.lane == 'remote-database' }}
+          shared-key: ${{ startsWith(matrix.lane, 'rust-') && 'rust' || (startsWith(matrix.lane, 'remote-database') && 'remote-database' || matrix.lane) }}
+          cache-targets: ${{ startsWith(matrix.lane, 'rust-') || matrix.lane == 'dylint' || startsWith(matrix.lane, 'remote-database') }}
           cache-bin: false
           # Main pushes that reuse PR validation skip these jobs; Nightly keeps the baseline fresh.
-          save-if: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
-      - name: Cache pinned lint and audit tools
-        if: matrix.lane == 'dylint' || matrix.lane == 'supply-chain'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/jmodguard-ci
-          # scripts/ci-dylint-libs.sh publishes the pinned dylint tools and
-          # prebuilt lint libraries into this cache; hash it so a change to
-          # the published layout produces a fresh key and a new save.
-          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('rust-toolchain.toml', 'dylint.toml', 'scripts/dylint.sh', 'scripts/ci-ensure-cargo-tool.sh', 'scripts/ci-dylint-libs.sh') }}
-          restore-keys: |
-            ci-tools-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-
+          # Secondary shards skip saving so concurrent shards do not race on the same key.
+          save-if: ${{ matrix.save_rust_cache && (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
       - name: Cache Rust compiler outputs
-        if: startsWith(matrix.lane, 'rust-')
+        if: matrix.rust && (startsWith(matrix.lane, 'rust-') || startsWith(matrix.lane, 'remote-database'))
         timeout-minutes: 3
         uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -221,13 +226,20 @@ jobs:
         env:
           # Public Rust and tool lanes have four CPUs. Override only after cache
           # restore so the parallelism setting does not change the dependency cache key.
-          CARGO_BUILD_JOBS: ${{ !github.event.repository.private && (startsWith(matrix.lane, 'rust-') || matrix.lane == 'dylint' || matrix.lane == 'supply-chain' || matrix.lane == 'remote-database') && '4' || '2' }}
+          CARGO_BUILD_JOBS: ${{ !github.event.repository.private && (startsWith(matrix.lane, 'rust-') || matrix.lane == 'dylint' || matrix.lane == 'supply-chain' || startsWith(matrix.lane, 'remote-database')) && '4' || '2' }}
           # Set the wrapper after dependency restoration to preserve its cache key.
-          RUSTC_WRAPPER: ${{ startsWith(matrix.lane, 'rust-') && 'sccache' || '' }}
+          RUSTC_WRAPPER: ${{ matrix.rust && (startsWith(matrix.lane, 'rust-') || startsWith(matrix.lane, 'remote-database')) && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: 'true'
           # PR writes are merge-ref scoped; main cannot restore those entries.
           SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'pull_request' || ((github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
           CHECK_GROUPS: ${{ matrix.groups }}
+          JMODGUARD_DYLINT_RUN_FIXTURES: ${{ matrix.dylint_run_fixtures }}
+          JMODGUARD_RUST_TEST_SCOPE: ${{ matrix.rust_test_scope }}
+          JMODGUARD_NEXTEST_PARTITION: ${{ matrix.nextest_partition }}
+          JMODGUARD_SKIP_DOCTESTS: ${{ matrix.skip_doctests }}
+          JMODGUARD_FRONTEND_MODE: ${{ matrix.frontend_mode }}
+          JMODGUARD_FRONTEND_STATE_SHARD_LIST: ${{ matrix.frontend_state_shards }}
+          JMODGUARD_REMOTE_TARGETS: ${{ matrix.remote_targets }}
           JMODGUARD_DIFF_BASE: ${{ inputs.source_sha == '' && (github.event.pull_request.base.sha || github.event.before) || (inputs.source_sha != '' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && inputs.validated_sha) || '' }}
           JMODGUARD_DIFF_HEAD: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           JMODGUARD_REQUIRE_DESCENDANT: ${{ inputs.source_sha != '' && '1' || '0' }}
@@ -241,7 +253,8 @@ jobs:
             fi
           fi
           if [ "$CHECK_GROUPS" = remote-database ]; then
-            bash scripts/ci-remote-database.sh
+            read -r -a remote_targets <<< "${JMODGUARD_REMOTE_TARGETS:-}"
+            bash scripts/ci-remote-database.sh ${remote_targets[@]+"${remote_targets[@]}"}
           else
             read -r -a groups <<< "$CHECK_GROUPS"
             args=()
@@ -259,5 +272,6 @@ jobs:
       - name: Require every selected job to pass
         env:
           PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_REUSED: ${{ needs.plan.outputs.reused }}
           CHECK_RESULT: ${{ needs.checks.result }}
-        run: test "$PLAN_RESULT" = success && test "$CHECK_RESULT" = success
+        run: test "$PLAN_RESULT" = success && (test "$CHECK_RESULT" = success || (test "$PLAN_REUSED" = true && test "$CHECK_RESULT" = skipped))

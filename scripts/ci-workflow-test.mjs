@@ -30,7 +30,25 @@ assert.match(jobs.get("checks"), /bash scripts\/ci-preflight\.sh "\$\{args\[@\]\
 assert.match(jobs.get("checks"), /bash scripts\/ci-remote-database\.sh/);
 assert.match(jobs.get("ci"), /needs: \[plan, checks\]/);
 assert.match(jobs.get("ci"), /^    if: (?:>-\n      )?always\(\)/m);
-assert.match(jobs.get("ci"), /test "\$PLAN_RESULT" = success && test "\$CHECK_RESULT" = success/);
+assert.match(jobs.get("ci"), /test "\$PLAN_RESULT" = success && \(test "\$CHECK_RESULT" = success \|\| \(test "\$PLAN_REUSED" = true && test "\$CHECK_RESULT" = skipped\)\)/);
+// Verify the CI passed gate evaluates every combination of plan/reused/checks strictly.
+for (const [planResult, planReused, checkResult, expectPass] of [
+  ["success", "", "success", true],
+  ["success", "false", "success", true],
+  ["success", "true", "skipped", true],
+  ["success", "false", "skipped", false],
+  ["success", "", "skipped", false],
+  ["success", "true", "failure", false],
+  ["success", "true", "cancelled", false],
+  ["failure", "true", "skipped", false],
+  ["cancelled", "true", "skipped", false],
+  ["success", "", "failure", false],
+]) {
+  const gate = spawnSync("bash", ["-c", 'test "$PLAN_RESULT" = success && (test "$CHECK_RESULT" = success || (test "$PLAN_REUSED" = true && test "$CHECK_RESULT" = skipped))'], {
+    env: { ...process.env, PLAN_RESULT: planResult, PLAN_REUSED: planReused, CHECK_RESULT: checkResult },
+  });
+  assert.equal(gate.status === 0, expectPass, `CI passed gate (${planResult}/${planReused}/${checkResult})`);
+}
 // Release Please, source pinning and the staging builds run beside Validate;
 // only publish-promote (signing and tag moves) waits for every check.
 function jobNeeds(job) {
@@ -370,7 +388,17 @@ assert.ok(compilerGuard);
 const toolCache = jobs.get("checks").match(/^      - name: Cache pinned lint and audit tools\n([\s\S]*?)(?=^      - |$(?![\s\S]))/m)?.[1];
 assert.ok(toolCache, "missing pinned tool cache");
 const toolKeyFiles = [...(toolCache.match(/hashFiles\(([^)]*)\)/)?.[1] ?? "").matchAll(/'([^']+)'/g)].map(match => match[1]);
-for (const file of ["rust-toolchain.toml", "dylint.toml", "scripts/dylint.sh", "scripts/ci-dylint-libs.sh", "scripts/ci-ensure-cargo-tool.sh"]) {
+for (const file of [
+  "rust-toolchain.toml",
+  "dylint.toml",
+  "scripts/ci-setup.sh",
+  "scripts/dylint.sh",
+  "scripts/ci-dylint-libs.sh",
+  "scripts/ci-ensure-cargo-tool.sh",
+  "tools/dylint/test-flake/Cargo.toml",
+  "tools/dylint/test-flake/Cargo.lock",
+  "tools/dylint/test-flake/src/**",
+]) {
   assert.ok(toolKeyFiles.includes(file), `pinned tool cache key must hash ${file}`);
 }
 assert.match(toolCache, /restore-keys:\s*\|\n\s+ci-tools-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-\$\{\{ matrix\.lane \}\}-/,
@@ -445,36 +473,54 @@ for (const [event, ref, expected] of [
 // refresh the shared dependency baseline that PR CI restores.
 const saveIf = jobs.get("checks").match(/^          save-if: \$\{\{ (.+) \}\}$/m)?.[1];
 assert.ok(saveIf, "missing dependency cache save rule");
-for (const [event, ref, expected] of [
-  ["pull_request", "refs/pull/353/merge", false],
-  ["push", "refs/heads/main", true],
-  ["push", "refs/heads/feature", false],
-  ["push", "refs/tags/v1.0.0", false],
-  ["schedule", "refs/heads/main", true],
-  ["workflow_dispatch", "refs/heads/main", false],
+for (const [saveRustCache, event, ref, expected] of [
+  [true, "pull_request", "refs/pull/353/merge", false],
+  [true, "push", "refs/heads/main", true],
+  [false, "push", "refs/heads/main", false],
+  [true, "push", "refs/heads/feature", false],
+  [true, "push", "refs/tags/v1.0.0", false],
+  [true, "schedule", "refs/heads/main", true],
+  [false, "schedule", "refs/heads/main", false],
+  [true, "workflow_dispatch", "refs/heads/main", false],
 ]) {
-  assert.equal(Function("github", `return (${saveIf});`)({ event_name: event, ref }), expected,
-    `${event} ${ref} dependency cache save`);
+  assert.equal(
+    Function("matrix", "github", `return (${saveIf});`)({ save_rust_cache: saveRustCache }, { event_name: event, ref }),
+    expected,
+    `${event} ${ref} dependency cache save (save_rust_cache=${saveRustCache})`,
+  );
 }
-for (const lane of ["rust-clippy", "rust-api", "rust-api-no-default", "rust-bot", "rust-integration", "rust-updater", "rust-core", "quick", "frontend", "dylint", "supply-chain", "remote-database"]) {
-  const evaluate = (key, block = jobs.get("checks"), github = {}) => {
+for (const lane of [
+  "rust-clippy-services", "rust-clippy-core", "rust-api", "rust-api-no-default",
+  "rust-bot-1", "rust-bot-2", "rust-integration", "rust-updater",
+  "rust-core-1", "rust-core-2", "rust-core-tests",
+  "quick", "frontend-lint", "frontend-state-1", "frontend-state-2",
+  "dylint", "supply-chain", "remote-database-integration", "remote-database-bunny",
+]) {
+  const rust = lane.startsWith("rust-") || ["dylint", "supply-chain"].includes(lane) || lane.startsWith("remote-database");
+  const evaluate = (key, block = jobs.get("checks"), github = {}, extraMatrix = {}) => {
     const match = block.match(new RegExp(`${key}: \\$\\{\\{ (.+) \\}\\}`));
     assert.ok(match, `missing ${key} workflow binding`);
-    return Function("matrix", "startsWith", "github", `return (${match[1]});`)({ lane }, (value, prefix) => value.startsWith(prefix), github);
+    return Function("matrix", "startsWith", "github", `return (${match[1]});`)({ lane, rust, ...extraMatrix }, (value, prefix) => value.startsWith(prefix), github);
   };
   const rustLane = lane.startsWith("rust-");
-  const parallelCargoLane = rustLane || ["dylint", "supply-chain", "remote-database"].includes(lane);
-  const rustTests = rustLane && lane !== "rust-clippy";
-  assert.equal(Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane }, (value, prefix) => value.startsWith(prefix)), rustLane);
-  assert.equal(evaluate("RUSTC_WRAPPER", selectedChecks), rustLane ? "sccache" : "");
+  const remoteLane = lane.startsWith("remote-database");
+  const parallelCargoLane = rustLane || remoteLane || ["dylint", "supply-chain"].includes(lane);
+  const rustTests = rustLane && !lane.startsWith("rust-clippy");
+  assert.equal(Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane, rust }, (value, prefix) => value.startsWith(prefix)), rustLane || remoteLane);
+  assert.equal(evaluate("RUSTC_WRAPPER", selectedChecks), (rustLane || remoteLane) ? "sccache" : "");
   for (const isPrivate of [false, true]) {
     assert.equal(evaluate("CARGO_BUILD_JOBS", selectedChecks, { event: { repository: { private: isPrivate } } }),
       parallelCargoLane && !isPrivate ? "4" : "2", `${lane} Cargo build jobs (private: ${isPrivate})`);
   }
   assert.equal(evaluate("NEED_NEXTEST", configureEnv), rustTests);
-  assert.equal(evaluate("shared-key"), rustLane ? "rust" : lane, "retain the existing dependency cache");
-  assert.equal(evaluate("cache-targets"), rustLane || ["dylint", "remote-database"].includes(lane));
+  assert.equal(evaluate("shared-key"), rustLane ? "rust" : remoteLane ? "remote-database" : lane, "retain the existing dependency cache");
+  assert.equal(evaluate("cache-targets"), rustLane || remoteLane || lane === "dylint");
 }
+// When rust-clippy-core runs only boundaries (rust=false), sccache stays disabled.
+assert.equal(
+  Function("matrix", "startsWith", `return (${compilerGuard});`)({ lane: "rust-clippy-core", rust: false }, (v, p) => v.startsWith(p)),
+  false,
+);
 const socket = fs.readFileSync(path.join(root, ".github/workflows/socket.yml"), "utf8");
 // runs-on takes the label as a scalar, list or labels group, or through a matrix/env
 // expression, so check every YAML value for the moving label. Comments are not values.
@@ -553,6 +599,24 @@ try {
     assert.ok(index >= 0 && seconds > 0 && seconds <= 120, `${option} must bound download delays`);
   }
   assert.ok(!fs.existsSync(githubPath), "failed setup must not publish nextest");
+
+  // Cached pinned z3 must be reused directly without invoking curl or apt-get.
+  const z3CacheDir = path.join(prefix, "tools", "bin");
+  fs.mkdirSync(z3CacheDir, { recursive: true });
+  fs.writeFileSync(path.join(z3CacheDir, "z3"), '#!/bin/sh\necho "Z3 version 4.15.4 - 64 bit"\n', { mode: 0o755 });
+  const z3NoNetBin = path.join(scratch, "z3-nonet-bin");
+  fs.mkdirSync(z3NoNetBin);
+  fs.writeFileSync(path.join(z3NoNetBin, "curl"), '#!/bin/sh\necho "unexpected curl" >&2\nexit 99\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(z3NoNetBin, "sudo"), '#!/bin/sh\necho "unexpected sudo" >&2\nexit 98\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(z3NoNetBin, "shellcheck"), '#!/bin/sh\necho "ShellCheck - shell script analysis tool"\n', { mode: 0o755 });
+  const z3GithubPath = path.join(scratch, "z3-github-path");
+  const z3CachedRun = spawnSync("bash", [setupScript, "false"], { cwd: root, encoding: "utf8", env: {
+    ...process.env, PATH: `${z3NoNetBin}:${process.env.PATH}`,
+    GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted", NEED_Z3: "true",
+    RUNNER_TEMP: scratch, GITHUB_ENV: envFile, GITHUB_PATH: z3GithubPath,
+  } });
+  assert.equal(z3CachedRun.status, 0, z3CachedRun.stderr || z3CachedRun.stdout);
+  assert.match(fs.readFileSync(z3GithubPath, "utf8"), new RegExp(z3CacheDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
   // Rust setup reclaims the Android SDK space only when the runner is short of
   // room, and then before any Rust work, failing with the delete. df, sudo and
@@ -795,9 +859,11 @@ try {
       JMODGUARD_DIFF_BASE: base, JMODGUARD_DIFF_HEAD: release, REUSED_PR_VALIDATION: reused,
     } });
     const lanes = JSON.parse(fs.readFileSync(editOutput, "utf8").trim().slice("matrix=".length)).include;
-    if (reused === "true") assert.deepEqual(lanes.map(({ lane, groups }) => [lane, groups]), [["quick", "contracts"]]);
+    if (reused === "true") assert.deepEqual(lanes, []);
     else assert.ok(lanes.some(({ lane }) => lane === "rust-api"), "without proof, run the affected matrix");
   }
+  assert.match(jobs.get("plan"), /^      reused: \$\{\{ steps\.reuse\.outputs\.reused \}\}$/m);
+  assert.match(jobs.get("checks"), /^    if: needs\.plan\.outputs\.reused != 'true'$/m);
 
   context.needs["release-ci"].result = "failure";
   context.needs["publish-build"] = { result: "success", outputs: {} };
@@ -834,11 +900,11 @@ try {
     const directCtx = { ...nonMainCtx, inputs: { source_sha: releaseMeta, validated_sha: head } };
     assert.equal(binding(jobs.get("plan"), "JMODGUARD_DIFF_BASE", directCtx), "");
     assert.equal(binding(jobs.get("checks"), "JMODGUARD_DIFF_BASE", directCtx), "");
-    assert.equal(matrix(directCtx).include.length, 12, `${event_name} (${ref}) must run all twelve lanes`);
+    assert.equal(matrix(directCtx).include.length, 19, `${event_name} (${ref}) must run all nineteen lanes`);
   }
 
   for (const [source, expectedLanes] of [
-    [release, ["quick", "rust-clippy", "rust-api", "rust-api-no-default", "rust-integration", "dylint", "supply-chain"]],
+    [release, ["quick", "rust-clippy-services", "rust-clippy-core", "rust-api", "rust-api-no-default", "rust-integration", "dylint", "supply-chain"]],
     [releaseMeta, ["quick", "supply-chain"]],
     [releaseUnclassified, null],
     [base, null],
@@ -859,8 +925,8 @@ try {
       assert.deepEqual(planMatrix.include.map(item => item.lane), expectedLanes,
         "descendant release source must select only affected lanes");
     } else {
-      assert.equal(planMatrix.include.length, 12,
-        "non-descendant or unclassified release source must run all twelve lanes");
+      assert.equal(planMatrix.include.length, 19,
+        "non-descendant or unclassified release source must run all nineteen lanes");
     }
     assert.equal(git("rev-parse", "HEAD"), source);
     // The provider gate result is simulated. The staging matrix builds the
@@ -887,7 +953,7 @@ try {
   // Missing or invalid validated_sha with a descendant source must fail closed to all lanes.
   for (const badBase of ["", "not-a-sha", "f".repeat(40)]) {
     const badCtx = { ...context, inputs: { source_sha: releaseMeta, validated_sha: badBase } };
-    assert.equal(matrix(badCtx).include.length, 12, `invalid validated_sha (${badBase}) must run all twelve lanes`);
+    assert.equal(matrix(badCtx).include.length, 19, `invalid validated_sha (${badBase}) must run all nineteen lanes`);
   }
 
   // An older pinned release checkout (predating JMODGUARD_REQUIRE_DESCENDANT)
@@ -1422,6 +1488,7 @@ exit 0
       GHCR_TOKEN: "promote-job-token",
       GITHUB_TOKEN: "not-the-promote-token",
       GH_TOKEN: "ambient-token",
+      JMODGUARD_REGISTRY_RETRY_DELAY: "0",
       TMPDIR: dir,
     },
   });
