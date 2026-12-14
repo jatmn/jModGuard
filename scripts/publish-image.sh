@@ -659,7 +659,7 @@ registry_delete_detached_tag() {
         ;;
     esac
     if [[ "$attempt" != 3 ]]; then
-      sleep 2
+      sleep "${JMODGUARD_REGISTRY_RETRY_DELAY:-2}"
     fi
   done
   case "$decision" in
@@ -753,7 +753,7 @@ registry_delete_tag() {
           return 0
         fi
         if [[ "$attempt" != 3 ]]; then
-          sleep 2
+          sleep "${JMODGUARD_REGISTRY_RETRY_DELAY:-2}"
         fi
       done
       echo "registry tag ${tag} package version ${version_id} could not be deleted" >&2

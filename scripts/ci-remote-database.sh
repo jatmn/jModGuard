@@ -1,10 +1,34 @@
 #!/usr/bin/env bash
 # Disposable local libSQL fixtures; never use operator databases.
 set -euo pipefail
-npm ci --ignore-scripts --prefix tools/webui
-npm run build --prefix tools/webui
+
+if [ "$#" -gt 0 ]; then
+  targets=("$@")
+else
+  targets=(remote_database_smoke guild_store_smoke bunny_evidence)
+fi
+
+need_webui=0
+for TEST_TARGET in "${targets[@]}"; do
+  case "$TEST_TARGET" in
+    remote_database_smoke|guild_store_smoke)
+      need_webui=1
+      ;;
+    bunny_evidence)
+      ;;
+    *)
+      echo "ci-remote-database: unknown target: $TEST_TARGET" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$need_webui" -eq 1 ]; then
+  npm ci --ignore-scripts --prefix tools/webui
+  npm run build --prefix tools/webui
+fi
 cargo fetch --locked
-for TEST_TARGET in remote_database_smoke guild_store_smoke bunny_evidence; do
+for TEST_TARGET in "${targets[@]}"; do
   NAME="jmodguard-ci-${RANDOM}-$$-${TEST_TARGET}"
   trap 'docker rm -f "$NAME"' EXIT
   docker run -d --name "$NAME" -p 127.0.0.1::8080 \

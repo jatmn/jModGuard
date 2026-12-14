@@ -208,7 +208,7 @@ if [[ "${JMODGUARD_REUSE_PR_EDIT:-}" == 1 ]]; then
     run="$(gh_get "repos/$repo/actions/runs/$id")" || fallback "cannot read CI run $id"
     [[ "$(jq -r .status <<<"$run")" != completed ]] || break
     (( SECONDS < deadline )) || fallback "CI run $id is still in progress"
-    sleep 15
+    sleep "${JMODGUARD_REUSE_POLL_DELAY:-5}"
   done
   [[ "$(jq -r .conclusion <<<"$run")" == success ]] || fallback "CI run $id did not pass"
   jobs="$(gh_get "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100")" || fallback "cannot list CI jobs for run $id"

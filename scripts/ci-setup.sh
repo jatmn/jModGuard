@@ -69,6 +69,36 @@ if [[ "${NEED_NEXTEST:-false}" == true ]]; then
   echo "$RUNNER_TEMP/jmodguard/bin" >>"$GITHUB_PATH"
 fi
 if [[ "${NEED_Z3:-false}" == true ]]; then
+  z3_version="4.15.4"
+  z3_archive_sha256="a41b690e89c343931471506cdc6d957b6044a200fd2d240cc017432afdff7d3e"
+  z3_bin_sha256="44c00197fc576e02775a493dad255a20bb41fa5b4c47378a5f9d090cbc1a25c5"
+  z3_dir="$HOME/.cache/jmodguard-ci/tools/bin"
+  z3_bin="$z3_dir/z3"
+  if [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+    # Verify the pinned binary digest before trusting or executing a restored cache hit.
+    if [[ -x "$z3_bin" ]] && echo "${z3_bin_sha256}  ${z3_bin}" | sha256sum --check --status; then
+      echo "$z3_dir" >>"$GITHUB_PATH"
+      export PATH="$z3_dir:$PATH"
+    elif ! command -v z3 >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+      z3_archive="$RUNNER_TEMP/jmodguard/z3-${z3_version}.zip"
+      if curl --fail --silent --show-error --location --retry 3 \
+        --connect-timeout 10 --max-time 60 --retry-max-time 120 \
+        "https://github.com/Z3Prover/z3/releases/download/z3-${z3_version}/z3-${z3_version}-x64-glibc-2.39.zip" \
+        --output "$z3_archive"; then
+        echo "${z3_archive_sha256}  ${z3_archive}" | sha256sum --check
+        mkdir -p "$z3_dir"
+        z3_stage="$RUNNER_TEMP/jmodguard/z3-${z3_version}.bin.$$"
+        python3 -c 'import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1]); open(sys.argv[3], "wb").write(zf.read(sys.argv[2]))' \
+          "$z3_archive" "z3-${z3_version}-x64-glibc-2.39/bin/z3" "$z3_stage"
+        echo "${z3_bin_sha256}  ${z3_stage}" | sha256sum --check
+        chmod +x "$z3_stage"
+        mv -f "$z3_stage" "$z3_bin"
+        rm -f "$z3_archive"
+        echo "$z3_dir" >>"$GITHUB_PATH"
+        export PATH="$z3_dir:$PATH"
+      fi
+    fi
+  fi
   missing_pkgs=()
   command -v z3 >/dev/null 2>&1 || missing_pkgs+=(z3)
   command -v shellcheck >/dev/null 2>&1 || missing_pkgs+=(shellcheck)

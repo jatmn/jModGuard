@@ -118,7 +118,7 @@ ensure_dylint_toolchain() {
   if toolchain_components_installed "$channel" llvm-tools-preview rustc-dev; then
     echo "toolchain-${channel}: already-present"
   else
-    rustup toolchain install "$channel" --component llvm-tools-preview,rustc-dev
+    rustup toolchain install "$channel" --profile minimal --component llvm-tools-preview,rustc-dev
     echo "toolchain-${channel}: installed"
   fi
 }
@@ -177,6 +177,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target-dylint}"
 # sources this prefix and publishes the build output under this key, so it
 # needs no second lookup that could fail, stall, or resolve a moved tag.
 dylint_build_key="$CARGO_TARGET_DIR/dylint/jmodguard-lib-key.txt"
+dylint_local_build_key="$CARGO_TARGET_DIR/dylint/jmodguard-local-lib-key.txt"
 
 # Give lint-tool dependency resolution its own CARGO_HOME so it cannot race
 # ordinary Cargo dependency checkouts during local or hosted checks.
@@ -253,6 +254,41 @@ dylint_prebuilt_lib_dir_valid() {
   done
   so_count=$(find "$lib_dir" -maxdepth 1 -type f -name '*.so' | wc -l)
   [ "$so_count" -eq 6 ]
+}
+
+# Compute a content+toolchain key for the repo-owned test-flake lint crate.
+# Returns 1 when Cargo.toml or the toolchain key is absent.
+jmodguard_dylint_local_lib_key() {
+  local build_key=$1 out_file=$2
+  local toolchain_line hash_input src_sha
+  [ -s "$build_key" ] || return 1
+  [ -f tools/dylint/test-flake/Cargo.toml ] || return 1
+  [ -f tools/dylint/test-flake/Cargo.lock ] || return 1
+  toolchain_line=$(grep '^toolchain=' "$build_key" | head -n 1)
+  [ -n "$toolchain_line" ] || return 1
+  hash_input="$(
+    sha256sum tools/dylint/test-flake/Cargo.toml tools/dylint/test-flake/Cargo.lock
+    if [ -d tools/dylint/test-flake/src ]; then
+      find tools/dylint/test-flake/src -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+    fi
+  )" || return 1
+  src_sha=$(printf '%s\n' "$hash_input" | sha256sum | awk '{print $1}') || return 1
+  printf 'local_test_flake_sha256=%s\n%s\n' "$src_sha" "$toolchain_line" >"$out_file"
+}
+
+dylint_prebuilt_local_lib_valid() {
+  local lib_dir=$1 key_file=$2 lib_toolchain fname so_count
+  if [ ! -f "$lib_dir/key.txt" ]; then
+    return 1
+  fi
+  if ! cmp -s "$lib_dir/key.txt" "$key_file"; then
+    return 1
+  fi
+  lib_toolchain=$(dylint_lib_toolchain_from_key "$key_file")
+  fname="libtest_flake@${lib_toolchain}.so"
+  [ -s "$lib_dir/$fname" ] || return 1
+  so_count=$(find "$lib_dir" -maxdepth 1 -type f -name '*.so' | wc -l)
+  [ "$so_count" -eq 1 ]
 }
 
 pinned_root="$dylint_pinned_root"
@@ -332,21 +368,39 @@ else
   fi
 fi
 
-# Build the repo-owned library from this checkout. The existing published
-# cache continues to contain only the six upstream libraries.
+# Reuse the prebuilt repo-owned test-flake library from the CI tool cache when
+# its sources and pinned nightly toolchain match; otherwise build from source.
 local_lint_target="$(realpath -m "$CARGO_TARGET_DIR/dylint/test-flake")"
 channel=$(printf '%s\n' "$dylint_lib_metadata" | sed -n 's/^toolchain=//p')
-(
-  cd tools/dylint/test-flake
-  env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-    PATH="$PATH:$CARGO_HOME/bin" CARGO_TARGET_DIR="$local_lint_target" \
-    cargo "+$channel" build --locked
-)
 host=$(rustc "+$channel" --print host-tuple)
-local_lint="$local_lint_target/debug/libtest_flake@$channel-$host.so"
+rm -f "$dylint_local_build_key"
+local_lint=""
+local_lint_cached=0
+if jmodguard_dylint_local_lib_key "$dylint_build_key" "$dylint_local_build_key"; then
+  local_key=$(dylint_lib_key_digest "$dylint_local_build_key")
+  local_lib_dir="$JMODGUARD_CI_PREFIX/dylint-local-libs/$local_key"
+  if [ -d "$local_lib_dir" ] && dylint_prebuilt_local_lib_valid "$local_lib_dir" "$dylint_local_build_key"; then
+    local_lint="$local_lib_dir/libtest_flake@$channel-$host.so"
+    local_lint_cached=1
+    echo "dylint: using prebuilt local lint at $local_lib_dir"
+  fi
+fi
+if [ "$local_lint_cached" -eq 0 ]; then
+  (
+    cd tools/dylint/test-flake
+    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+      PATH="$PATH:$CARGO_HOME/bin" CARGO_TARGET_DIR="$local_lint_target" \
+      cargo "+$channel" build --locked
+  )
+  local_lint="$local_lint_target/debug/libtest_flake@$channel-$host.so"
+fi
 [ -s "$local_lint" ] || { echo "dylint: missing repo-owned lint library" >&2; exit 1; }
 
-TMPDIR="$dylint_tmpdir" node scripts/check-test-flakes.mjs rust-fixture "$local_lint"
+if [ "$local_lint_cached" -eq 0 ] || [ "${JMODGUARD_DYLINT_RUN_FIXTURES:-1}" != 0 ]; then
+  TMPDIR="$dylint_tmpdir" node scripts/check-test-flakes.mjs rust-fixture "$local_lint"
+else
+  echo "dylint: skipping rust-fixture self-test (prebuilt local lint unchanged)"
+fi
 
 if [ "$use_prebuilt" -eq 1 ]; then
   echo "dylint: using prebuilt libs at $lib_dir"

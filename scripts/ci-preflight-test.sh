@@ -492,7 +492,7 @@ case "$*" in
     fi
     ;;
   'metadata --no-deps --format-version 1')
-    printf '%s\n' '{"packages":[{"name":"jmodguard-api","targets":[{"kind":["lib"]}]},{"name":"jmodguard-bot","targets":[{"kind":["lib"]}]},{"name":"jmodguard-integration-tests","targets":[{"kind":["lib"]}]}]}'
+    printf '%s\n' '{"packages":[{"name":"jmodguard","targets":[{"kind":["lib"]}]},{"name":"jmodguard-api","targets":[{"kind":["lib"]}]},{"name":"jmodguard-bot","targets":[{"kind":["lib"]}]},{"name":"jmodguard-integration-tests","targets":[{"kind":["lib"]}]}]}'
     ;;
   'build --locked -p jmodguard-'*' --message-format=json-render-diagnostics')
     printf '{"reason":"compiler-artifact","target":{"name":"%s"},"executable":"/fixture/%s"}\n' "$4" "$4"
@@ -613,6 +613,84 @@ int_dylint_rc=0
 preflight_rc=0
 run_fixture_cargo_preflight 101 --only api-no-default || preflight_rc=$?
 [ "$preflight_rc" -eq 101 ] || fail "nextest exit 101 must reach the caller, got $preflight_rc"
-echo 'ci-preflight test: nextest argv, dylint webui gating, ignored-test fallback and failure propagation verified'
+
+# Verify nextest partitioning, doctest skip, and core test scopes.
+: >"$cargo_log"
+if ! (
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+    JMODGUARD_RUST_TEST_SCOPE=lib JMODGUARD_NEXTEST_PARTITION=hash:1/2 JMODGUARD_SKIP_DOCTESTS=1 \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only core
+) >"$fixture/core-lib-shard.log" 2>&1; then
+  cat "$fixture/core-lib-shard.log" >&2
+  fail 'core lib shard must pass'
+fi
+grep -Eq '^cargo nextest run .* --partition hash:1/2 -p jmodguard --lib$' "$cargo_log" \
+  || fail 'core lib shard must pass --partition hash:1/2 and --lib to nextest'
+if grep -Fq -- '--doc' "$cargo_log"; then
+  fail 'JMODGUARD_SKIP_DOCTESTS=1 must skip doctests'
+fi
+
+: >"$cargo_log"
+if ! (
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+    JMODGUARD_RUST_TEST_SCOPE=tests-and-doc \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only core
+) >"$fixture/core-tests-doc.log" 2>&1; then
+  cat "$fixture/core-tests-doc.log" >&2
+  fail 'core tests-and-doc scope must pass'
+fi
+grep -Eq '^cargo nextest run .* -p jmodguard --test \\\*$' "$cargo_log" \
+  || fail "core tests-and-doc scope must pass --test '*' to nextest"
+grep -Fq -- '--doc' "$cargo_log" \
+  || fail 'core tests-and-doc scope must run doctests'
+
+bad_part_rc=0
+(
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+    JMODGUARD_NEXTEST_PARTITION=hash:3/2 \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only bot-test
+) >/dev/null 2>&1 || bad_part_rc=$?
+[ "$bad_part_rc" -eq 2 ] || fail "invalid JMODGUARD_NEXTEST_PARTITION must exit 2, got $bad_part_rc"
+
+bad_scope_rc=0
+(
+  cd "$frontend_root"
+  PATH="$no_npm_bin:$runner_bin:$fixture/bin:$PATH" NEXTEST_TEST_THREADS=2 \
+    JMODGUARD_RUST_TEST_SCOPE=unknown \
+    CI_PREFLIGHT_TEST_CARGO_LOG="$cargo_log" CI_PREFLIGHT_TEST_NEXTEST_RC=0 \
+    /bin/bash "$root/scripts/ci-preflight.sh" --only core
+) >/dev/null 2>&1 || bad_scope_rc=$?
+[ "$bad_scope_rc" -eq 2 ] || fail "invalid JMODGUARD_RUST_TEST_SCOPE must exit 2, got $bad_scope_rc"
+
+# Verify JMODGUARD_FRONTEND_MODE=state with JMODGUARD_FRONTEND_STATE_SHARD_LIST runs only listed shards and skips eslint/tsc.
+: >"$fixture/tsc-argv"
+JMODGUARD_FRONTEND_MODE=state JMODGUARD_FRONTEND_STATE_SHARD_LIST=3/4,4/4 \
+  run_fixture_preflight 26 'frontend state slice' --only frontend
+for shard_idx in 3 4; do
+  grep -Fxq "ci-preflight: JMODGUARD_TEST_SHARD=${shard_idx}/4 node --test --test-timeout=60000 scripts/frontend-state-test.mjs" "$fixture/preflight.log" \
+    || fail "frontend state slice missing shard ${shard_idx}/4"
+done
+if grep -Eq 'JMODGUARD_TEST_SHARD=(1|2)/4 ' "$fixture/preflight.log"; then
+  fail 'frontend state slice 3/4,4/4 must not run shards 1/4 or 2/4'
+fi
+if grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" || [ -s "$fixture/tsc-argv" ]; then
+  fail 'JMODGUARD_FRONTEND_MODE=state must skip eslint, tsc, and non-state frontend suites'
+fi
+
+# Verify JMODGUARD_FRONTEND_MODE=lint runs eslint, tsc, and fast suites while skipping frontend-state-test.mjs.
+JMODGUARD_FRONTEND_MODE=lint run_fixture_preflight 26 'frontend lint mode' --only frontend
+grep -Fq 'frontend-api-contract-test.mjs' "$fixture/preflight.log" \
+  || fail 'JMODGUARD_FRONTEND_MODE=lint must run fast frontend suites'
+if grep -Fq 'frontend-state-test.mjs' "$fixture/preflight.log"; then
+  fail 'JMODGUARD_FRONTEND_MODE=lint must skip frontend-state-test.mjs'
+fi
+
+echo 'ci-preflight test: nextest argv, partitioning, frontend slice, dylint webui gating, ignored-test fallback and failure propagation verified'
 
 bash "$root/scripts/ci-preflight.sh" --audit-expiry-self-check

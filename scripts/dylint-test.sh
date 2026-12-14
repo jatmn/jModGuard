@@ -189,7 +189,7 @@ case "$*" in
       cat "$DYLINT_TEST_LARGE_COMPONENT_LIST"
     fi
     ;;
-  'toolchain install nightly-2026-08-20 --component llvm-tools-preview,rustc-dev')
+  'toolchain install nightly-2026-08-20 --profile minimal --component llvm-tools-preview,rustc-dev')
     if [ "${DYLINT_TEST_RUSTUP_FAIL:-0}" = 1 ]; then
       echo 'dylint test rustup: install failed' >&2
       exit 1
@@ -629,10 +629,42 @@ run_provision "$outage_prefix" "$publish_cargo" "$publish_target" DYLINT_TEST_CU
 cmp -s "$outage_prefix/dylint-libs/$KEY/key.txt" "$key_body_file" \
   || fail 'provisioning must publish under the recorded key'
 
+# Verify prebuilt repo-owned test-flake library publishing, cache hit reuse,
+# and conditional rust-fixture skipping on unchanged scoped PR runs.
+mkdir -p "$fixture/project/tools/dylint/test-flake/src"
+printf '[package]\nname = "test_flake"\n' >"$fixture/project/tools/dylint/test-flake/Cargo.toml"
+printf 'version = 4\n' >"$fixture/project/tools/dylint/test-flake/Cargo.lock"
+printf '// stub\n' >"$fixture/project/tools/dylint/test-flake/src/lib.rs"
+local_cache_prefix="$fixture/local-cache-prefix"
+local_cache_target="$fixture/local-cache-target"
+mkdir -p "$local_cache_target/dylint/libraries/nightly-2026-08-20-x86_64-unknown-linux-gnu/release"
+for name in abs_home_path await_holding_span_guard basic_dead_store crate_wide_allow incorrect_matches_operation wrong_serialize_struct_arg; do
+  printf 'x' >"$local_cache_target/dylint/libraries/nightly-2026-08-20-x86_64-unknown-linux-gnu/release/lib${name}@nightly-2026-08-20-x86_64-unknown-linux-gnu.so"
+done
+run_dylint "$fixture/external" JMODGUARD_CI_PREFIX="$local_cache_prefix" CARGO_TARGET_DIR="$local_cache_target"
+run_provision "$local_cache_prefix" "$publish_cargo" "$local_cache_target"
+grep -Fq "ci-dylint-libs: published prebuilt local lint library to $local_cache_prefix/dylint-local-libs/" "$provision_stdout" \
+  || fail 'provisioning must publish prebuilt local test_flake library'
+cached_phase_log="$fixture/cached-phase.log"
+: >"$cached_phase_log"
+run_dylint "$fixture/external" JMODGUARD_CI_PREFIX="$local_cache_prefix" CARGO_TARGET_DIR="$fixture/clean-local-target" \
+  JMODGUARD_DYLINT_RUN_FIXTURES=0 DYLINT_TEST_PHASE_LOG="$cached_phase_log"
+grep -Fq "dylint: using prebuilt local lint at $local_cache_prefix/dylint-local-libs/" "$stdout_file" \
+  || fail 'dylint must reuse prebuilt local lint library on cache hit'
+grep -Fq 'dylint: skipping rust-fixture self-test (prebuilt local lint unchanged)' "$stdout_file" \
+  || fail 'dylint must skip rust-fixture when prebuilt local lint is cached and JMODGUARD_DYLINT_RUN_FIXTURES=0'
+diff -u <(printf '%s\n' cargo-dylint rust) "$cached_phase_log" \
+  || fail 'cached scoped run must skip rust-fixture and still run cargo-dylint + rust'
+: >"$cached_phase_log"
+run_dylint "$fixture/external" JMODGUARD_CI_PREFIX="$local_cache_prefix" CARGO_TARGET_DIR="$fixture/clean-local-target" \
+  JMODGUARD_DYLINT_RUN_FIXTURES=1 DYLINT_TEST_PHASE_LOG="$cached_phase_log"
+diff -u <(printf '%s\n' rust-fixture cargo-dylint rust) "$cached_phase_log" \
+  || fail 'full dylint run must still run rust-fixture even when local lint is cached'
+
 while IFS= read -r line; do
-  if [[ "$line" == *dylint-libs* ]]; then
+  if [[ "$line" == *dylint-libs* || "$line" == *dylint-local-libs* ]]; then
     if [[ "$line" == *'rm '* ]] || [[ "$line" == *'mv '* ]] || [[ "$line" == *'cp '* ]] || [[ "$line" == *'>'* ]]; then
-      fail "dylint.sh must not mutate dylint-libs: $line"
+      fail "dylint.sh must not mutate dylint-libs/dylint-local-libs: $line"
     fi
   fi
 done <"$fixture/project/scripts/dylint.sh"
