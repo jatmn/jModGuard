@@ -8777,10 +8777,10 @@ async fn remote_member_pages_send_only_statements_that_select_rows() {
         remote_member_page(&fixture, &remote, &scope, renamed, 60_000).await;
     assert_eq!(status.updated, MEMBERS);
     // Four 16-member write batches per page. Before statements that select no
-    // rows were skipped, fresh and rename pages each took 151 requests.
+    // rows were skipped, fresh and rename pages each took 147 requests.
     assert_eq!(
         (fresh_requests, refresh_requests, rename_requests),
-        (95, 91, 87),
+        (91, 87, 83),
         "modeled provider time {:?}",
         *elapsed.lock()
     );
