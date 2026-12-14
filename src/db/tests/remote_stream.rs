@@ -729,6 +729,11 @@ impl HranaFixture {
         assert_eq!(db.permits.available_permits(), 0);
     }
 
+    /// Hrana HTTP requests served so far; one request is one round trip.
+    pub(in crate::db) fn requests(&self) -> usize {
+        self.state.lock().requests
+    }
+
     pub(in crate::db) fn take_statements(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().statements)
     }

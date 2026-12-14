@@ -16,11 +16,18 @@ pub(super) trait BoundedWrites: SqlExecutor {
     /// Count matching rows under the same primary write lock. In particular,
     /// a lifetime total of ban/action rows must not consume a one-row budget.
     fn execute_matching(&self, sql: &str, params: impl IntoParams + Send) -> Result<usize> {
+        let params = params.into_params()?;
+        let count_sql = self.matching_count_sql(sql, &params)?;
+        let rows: i64 = self.query_row(&count_sql, params.clone(), |r| Ok(r.get(0)?))?;
+        self.execute_rows(sql, params, u64::try_from(rows)?)
+    }
+
+    /// The row count query for a simple matching UPDATE.
+    fn matching_count_sql(&self, sql: &str, params: &Params) -> Result<String> {
         anyhow::ensure!(
             self.is_write_transaction(),
             "matching write requires a primary transaction"
         );
-        let params = params.into_params()?;
         let mut parser = Parser::new(sql.as_bytes());
         let Some(Cmd::Stmt(Stmt::Update {
             with: None,
@@ -41,7 +48,7 @@ pub(super) trait BoundedWrites: SqlExecutor {
             .unwrap_or_else(|| "1".into());
         // Preserve bind slots that only occurred in SET. All callers use
         // explicitly numbered parameters, so this does not renumber WHERE.
-        match &params {
+        match params {
             Params::Positional(values) if !values.is_empty() => {
                 let last = values.len();
                 predicate = format!("({predicate}) AND (?{last} IS ?{last})");
@@ -49,12 +56,10 @@ pub(super) trait BoundedWrites: SqlExecutor {
             Params::Named(_) => anyhow::bail!("named parameters require an explicit write bound"),
             _ => {}
         }
-        let rows: i64 = self.query_row(
-            &format!("SELECT COUNT(*) FROM {} WHERE {predicate}", tbl_name.name),
-            params.clone(),
-            |r| Ok(r.get(0)?),
-        )?;
-        self.execute_rows(sql, params, u64::try_from(rows)?)
+        Ok(format!(
+            "SELECT COUNT(*) FROM {} WHERE {predicate}",
+            tbl_name.name
+        ))
     }
 
     fn execute_rows(&self, sql: &str, params: impl IntoParams + Send, rows: u64) -> Result<usize> {
@@ -142,6 +147,27 @@ pub(super) trait BoundedWrites: SqlExecutor {
 
 impl<T: SqlExecutor> BoundedWrites for T {}
 
+/// How a member-directory write bounds its growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberBound {
+    /// A simple UPDATE reserves for the rows it matches.
+    Matching,
+    Rows(u64),
+}
+
+/// `rows` is the caller's bound for an INSERT ... SELECT; other statements
+/// ignore it.
+fn member_bound(sql: &str, rows: Option<u64>) -> MemberBound {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    let insert_select = upper.starts_with("INSERT") && upper.contains("SELECT");
+    match rows {
+        Some(rows) if insert_select => MemberBound::Rows(rows),
+        _ if upper.starts_with("UPDATE") => MemberBound::Matching,
+        _ if insert_select => MemberBound::Rows(64),
+        _ => MemberBound::Rows(1),
+    }
+}
+
 /// Member-directory mutations use the same bounded admission as other guild writes.
 pub(crate) trait MemberSqlWrites: BoundedWrites {
     fn member_execute_rows(
@@ -150,28 +176,50 @@ pub(crate) trait MemberSqlWrites: BoundedWrites {
         params: impl IntoParams + Send,
         rows: u64,
     ) -> Result<usize> {
-        let head = sql.trim_start();
-        let upper = head.to_ascii_uppercase();
         anyhow::ensure!(rows > 0, "member write row bound must be positive");
-        if upper.starts_with("INSERT") && upper.contains("SELECT") {
-            self.execute_rows(sql, params, rows)
-        } else {
-            self.member_execute(sql, params)
-        }
+        self.member_write(sql, params, Some(rows))
     }
 
     fn member_execute(&self, sql: &str, params: impl IntoParams + Send) -> Result<usize> {
-        let head = sql.trim_start();
-        let upper = head.to_ascii_uppercase();
-        if upper.starts_with("UPDATE") {
-            self.execute_matching(sql, params)
-        } else if upper.starts_with("DELETE") {
-            self.execute_rows(sql, params, 1)
-        } else if upper.starts_with("INSERT") && upper.contains("SELECT") {
-            self.execute_rows(sql, params, 64)
-        } else {
-            self.execute_rows(sql, params, 1)
+        self.member_write(sql, params, None)
+    }
+
+    fn member_write(
+        &self,
+        sql: &str,
+        params: impl IntoParams + Send,
+        rows: Option<u64>,
+    ) -> Result<usize> {
+        match member_bound(sql, rows) {
+            MemberBound::Matching => self.execute_matching(sql, params),
+            MemberBound::Rows(rows) => self.execute_rows(sql, params, rows),
         }
+    }
+
+    /// For a statement the caller knows selects no rows: admit exactly the
+    /// growth that sending it through `member_execute` (`rows: None`) or
+    /// `member_execute_rows` would admit, without sending it. A matching
+    /// UPDATE of no rows still reserves one row.
+    fn member_skip_unselected(
+        &self,
+        sql: &str,
+        params: impl IntoParams + Send,
+        rows: Option<u64>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            rows.is_none_or(|rows| rows > 0),
+            "member write row bound must be positive"
+        );
+        let params = params.into_params()?;
+        let rows = match member_bound(sql, rows) {
+            MemberBound::Matching => {
+                self.matching_count_sql(sql, &params)?;
+                0
+            }
+            MemberBound::Rows(rows) => rows,
+        };
+        let growth = core_row_bound(self, sql, &params, rows)?;
+        self.reserve_unsent(sql, growth)
     }
 }
 
@@ -259,6 +307,109 @@ mod tests {
             .collect::<Result<_>>()
             .unwrap();
         assert_eq!(updated, [1]);
+    }
+
+    #[test]
+    fn skipped_member_write_reserves_exactly_what_sending_it_would() {
+        let mut conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch_bounded(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, flag INTEGER, value TEXT);
+             INSERT INTO items(flag, value) VALUES(0, 'old');",
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+        let allocated = crate::capacity::sample(&conn).unwrap().allocated_bytes;
+        let insert = "INSERT INTO items(flag, value) SELECT ?1, ?2 WHERE ?1 = 0";
+        // Every statement selects no rows; `reserved` is the row bound sending
+        // it reserves: one row for UPDATE/DELETE, the caller's or 64 for INSERT.
+        for (sql, rows, reserved) in [
+            ("UPDATE items SET value=?2 WHERE flag=?1", None, 1),
+            ("UPDATE items SET value=?2 WHERE flag=?1", Some(9), 1),
+            ("DELETE FROM items WHERE flag=?1 AND value=?2", None, 1),
+            (insert, Some(5), 5),
+            (insert, None, 64),
+        ] {
+            let params = || params![1, "payload"];
+            let bound =
+                core_row_bound(&conn, sql, &params().into_params().unwrap(), reserved).unwrap();
+            for (limit, admitted) in [(allocated + bound, true), (allocated + bound - 1, false)] {
+                conn.set_test_capacity_limits(limit, limit + bound);
+                for send in [true, false] {
+                    let tx = conn.transaction_immediate().unwrap();
+                    let result = match (send, rows) {
+                        (true, Some(rows)) => tx.member_execute_rows(sql, params(), rows),
+                        (true, None) => tx.member_execute(sql, params()),
+                        (false, rows) => tx.member_skip_unselected(sql, params(), rows).map(|()| 0),
+                    };
+                    tx.commit().unwrap();
+                    match result {
+                        Ok(changed) => {
+                            assert!(admitted, "{sql} send={send} admitted above its bound");
+                            assert_eq!(changed, 0, "{sql} selected a row");
+                        }
+                        Err(error) => assert!(
+                            !admitted && error.to_string().contains("capacity budget exhausted"),
+                            "{sql} send={send} limit={limit}: {error:#}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_member_write_keeps_the_sent_write_checks() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch_bounded(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, flag INTEGER)",
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+        let update = "UPDATE items SET flag=?1 WHERE flag=?1";
+        // Outside a transaction a skip has nothing to reserve against.
+        for (sql, refusal) in [
+            (update, "matching write requires a primary transaction"),
+            (
+                "DELETE FROM items WHERE flag=?1",
+                "reservation requires an immediate transaction",
+            ),
+        ] {
+            let error = conn
+                .member_skip_unselected(sql, params![1], None)
+                .unwrap_err();
+            assert!(error.to_string().contains(refusal), "{sql}: {error:#}");
+        }
+        let tx = conn.transaction_immediate().unwrap();
+        for (sql, rows, refusal) in [
+            ("SELECT flag FROM items WHERE flag=?1", None, "mutation"),
+            (
+                "UPDATE items SET flag=?1 FROM items AS other WHERE items.flag=?1",
+                None,
+                "simple UPDATE",
+            ),
+            ("DELETE FROM items WHERE flag=?1", Some(0), "positive"),
+        ] {
+            let error = tx
+                .member_skip_unselected(sql, params![1], rows)
+                .unwrap_err();
+            assert!(error.to_string().contains(refusal), "{sql}: {error:#}");
+        }
+        tx.member_skip_unselected(update, params![1], None).unwrap();
+        tx.commit().unwrap();
+
+        // A write transaction without its mutation receipt refuses both.
+        let tx = conn.transaction_primary_write().unwrap();
+        let delete = "DELETE FROM items WHERE flag=?1";
+        for result in [
+            tx.member_execute(delete, params![1]).map(drop),
+            tx.member_skip_unselected(delete, params![1], None),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("no mutation receipt"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

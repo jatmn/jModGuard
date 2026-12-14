@@ -1447,6 +1447,16 @@ pub trait SqlExecutor {
         F: FnOnce(&Row) -> Result<T> + Send;
 
     fn reserve_growth(&self, max_growth_bytes: u64) -> Result<()>;
+
+    /// Admit the growth bound of a caller-audited mutation that the caller
+    /// does not send because it selects no rows. In a transaction, checks and
+    /// admission match [`Self::execute_bounded`] and nothing reaches the
+    /// database. A bare connection refuses, as [`Self::reserve_growth`] does:
+    /// a reservation outside a transaction would not outlive the call. An
+    /// executor that cannot reserve keeps this refusing default.
+    fn reserve_unsent(&self, _sql: &str, _max_growth_bytes: u64) -> Result<()> {
+        anyhow::bail!("reservation requires an immediate transaction")
+    }
     fn is_write_transaction(&self) -> bool;
     fn capacity_page_size(&self) -> Result<u64>;
 
@@ -4020,6 +4030,15 @@ impl SqlExecutor for Transaction {
     }
 
     fn reserve_growth(&self, max_growth_bytes: u64) -> Result<()> {
+        Transaction::reserve_growth(self, max_growth_bytes)
+    }
+
+    fn reserve_unsent(&self, sql: &str, max_growth_bytes: u64) -> Result<()> {
+        require_mutation_sql(sql)?;
+        anyhow::ensure!(
+            self.write_state == WriteState::Prepared,
+            "write transaction has no mutation receipt or restore fence check"
+        );
         Transaction::reserve_growth(self, max_growth_bytes)
     }
 
