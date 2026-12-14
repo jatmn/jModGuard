@@ -13,8 +13,37 @@ use std::time::Duration;
 /// everyone while they run: database-wide `mutation_receipts` triggers that
 /// reject receipts, the process-wide `test_drop_next_commit_response` hook,
 /// and the active-bot lease. Each test holds this lock for its whole run, so
-/// they run one at a time. A panicking test still releases it.
+/// they run one at a time.
 static SHARED_REMOTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Set when a test fails while holding [`SHARED_REMOTE`]. It may have left a
+/// trigger or an armed hook behind, so later tests stop and point to it.
+static SHARED_REMOTE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct SharedRemote {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SharedRemote {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            SHARED_REMOTE_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Wait for the shared remote database. Refuses after an earlier test failed
+/// while holding it, so its failure is not reported as this test's.
+async fn shared_remote() -> SharedRemote {
+    let guard = SHARED_REMOTE.lock().await;
+    assert!(
+        !SHARED_REMOTE_DIRTY.load(std::sync::atomic::Ordering::SeqCst),
+        "an earlier remote smoke test failed and may have left a receipt trigger \
+         or the commit-drop hook behind; see that failure first"
+    );
+    SharedRemote { _guard: guard }
+}
 
 fn remote_options(migrate: bool) -> DbOpenOptions {
     DbOpenOptions {
@@ -38,7 +67,7 @@ async fn system_admin_revocation_is_visible_across_remote_connections() {
     use jmodguard::db::{
         ControlOp, ControlReply, apply_control, has_system_admin_grant, list_system_admins,
     };
-    let _shared = SHARED_REMOTE.lock().await;
+    let _shared = shared_remote().await;
     let writer = Db::open_with(remote_options(true)).unwrap();
     let reader = Db::open_with(remote_options(false)).unwrap();
     let user_id = 41_002;
@@ -79,7 +108,7 @@ async fn server_approval_binds_an_unapproved_remote_membership() {
         finish_server_enrollment, grant_server_admin, request_server_enrollment,
         revoke_server_admin, server_admin_enrollments,
     };
-    let _shared = SHARED_REMOTE.lock().await;
+    let _shared = shared_remote().await;
     let db = Db::open_with(remote_options(true)).unwrap();
     let guild = 88_441;
     let user = 41_001;
@@ -134,7 +163,7 @@ async fn server_approval_requires_application_on_the_remote_writer() {
         apply_control_as, dashboard_guild_enrollment, dashboard_profile_access, enroll_guild,
         finish_server_enrollment, query_events, server_enrollment_profile,
     };
-    let _shared = SHARED_REMOTE.lock().await;
+    let _shared = shared_remote().await;
     let writer = Db::open_with(remote_options(true)).unwrap();
     let reader = Db::open_with(remote_options(false)).unwrap();
     let guild_id = 88_442;
@@ -249,7 +278,7 @@ async fn server_approval_requires_application_on_the_remote_writer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a disposable remote libSQL server"]
 async fn bot_bootstrap_and_api_share_remote_database() {
-    let _shared = SHARED_REMOTE.lock().await;
+    let _shared = shared_remote().await;
     // Bootstrap has no mutation-receipt table before its migrations run. A
     // lost response for its first primary transaction must be verified from a
     // fresh primary snapshot rather than making the bot exit.
@@ -1556,7 +1585,7 @@ async fn exercise_system_log_destinations(writer: &Db, reader: &Db) {
 #[ignore = "requires a disposable remote libSQL server"]
 async fn leased_commit_checks_rerun_after_a_failed_guard() {
     use jmodguard::db::{claim_active_bot, meta_string_conn, write_meta_string_conn};
-    let _shared = SHARED_REMOTE.lock().await;
+    let _shared = shared_remote().await;
 
     let bot = Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
     let writer = Db::open_with(remote_options(false)).expect("second writer should open");
