@@ -3430,10 +3430,11 @@ impl Transaction {
         Ok(())
     }
 
-    /// The receipt refresh and SQL guards for the lease, writer epoch, and
-    /// capacity checks, with the number of statements. `None` when a check
-    /// cannot be written as a guard that is at least as strict as its Rust
-    /// version; the caller then runs the statements one by one.
+    /// The statements `checks` selects, with their count: for
+    /// [`CommitChecks::All`] the receipt refresh and the lease guard, then for
+    /// both the writer epoch and capacity guards. `None` when a check cannot be
+    /// written as a guard that is at least as strict as its Rust version; the
+    /// caller then runs the statements one by one.
     fn commit_check_batch(&self, checks: CommitChecks, lease_now: i64) -> Option<(String, u64)> {
         let receipt = self.mutation_receipt.as_deref()?;
         let mut batch = String::new();
