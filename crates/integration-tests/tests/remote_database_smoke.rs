@@ -1537,3 +1537,65 @@ async fn exercise_system_log_destinations(writer: &Db, reader: &Db) {
             .is::<jmodguard::db::EnrollmentChanged>()
     );
 }
+
+/// A leased commit sends its pre-commit checks as one batch. A lease row the
+/// batch guard cannot prove still commits: the failed guard must leave the
+/// provider's transaction open so the checks can rerun one by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable remote libSQL server"]
+async fn leased_commit_checks_rerun_after_a_failed_guard() {
+    use jmodguard::db::{claim_active_bot, meta_string_conn, write_meta_string_conn};
+
+    let bot = Db::open_with(remote_options(true)).expect("bot should bootstrap remote database");
+    let writer = Db::open_with(remote_options(false)).expect("second writer should open");
+    let instance = format!("{:032x}", std::process::id() as u128 + 0xc0ffee);
+    let now = jmodguard::control::now_ms();
+    assert!(
+        claim_active_bot(
+            &bot,
+            &instance,
+            now,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+        .unwrap()
+    );
+    async fn write_meta(db: &Db, key: &'static str, value: String) -> anyhow::Result<()> {
+        db.with_conn(move |conn| {
+            let tx = conn.transaction_immediate()?;
+            write_meta_string_conn(&tx, key, &value)?;
+            tx.commit()
+        })
+        .await
+    }
+    async fn marker(db: &Db) -> Option<String> {
+        db.with_conn(|conn| meta_string_conn(conn, "leased_commit_smoke"))
+            .await
+            .unwrap()
+    }
+
+    // Two spaces: the Rust lease parser accepts it, the batch guard does not.
+    write_meta(
+        &writer,
+        "active_bot_lease",
+        format!("{instance}  {}", now + 60_000),
+    )
+    .await
+    .unwrap();
+    write_meta(&bot, "leased_commit_smoke", "first".into())
+        .await
+        .expect("the one-by-one checks must accept the lease");
+    assert_eq!(marker(&writer).await.as_deref(), Some("first"));
+
+    write_meta(&writer, "active_bot_lease", format!("{instance} 1"))
+        .await
+        .unwrap();
+    let error = write_meta(&bot, "leased_commit_smoke", "second".into())
+        .await
+        .expect_err("an expired lease must refuse the commit");
+    assert!(
+        format!("{error:#}").contains("active bot lease is not held"),
+        "{error:#}"
+    );
+    assert_eq!(marker(&writer).await.as_deref(), Some("first"));
+}

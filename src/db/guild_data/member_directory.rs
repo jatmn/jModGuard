@@ -1406,9 +1406,7 @@ fn random_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
+use crate::db_compat::sql_text_literal as sql_literal;
 
 const COVERAGE_GAP_MARK_GROWTH: u64 = 32 * 1024 * 1024;
 

@@ -1,7 +1,7 @@
 (set-logic QF_LIA)
 ; Formal verification of remote commit reconciliation, StreamState monotonicity,
 ; and prompt write-lock release in src/db_compat.rs (TransactionStream and
-; Transaction::commit_after_lease_probe).
+; Transaction::send_commit, which every commit path ends with).
 
 ; Two independent monotonic bits of StreamState (AtomicU8 with fetch_or):
 ;   Open = (false, false), ClientInterrupted = (true, false),
@@ -100,7 +100,7 @@
 (pop)
 
 ; 4. Indeterminate safety: when no mutation receipt exists or primary receipt
-;    reconciliation fails, commit_after_lease_probe never reports Ok or
+;    reconciliation fails, send_commit never reports Ok or
 ;    definitive rollback (unsat).
 (push)
 (assert (or (not receipt_present) (not reconcile_ok)))

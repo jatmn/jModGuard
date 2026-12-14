@@ -28,15 +28,29 @@ static RECEIPT_PRUNE_COUNTER: AtomicU64 = AtomicU64::new(0);
 // 64 possible 64-KiB pages cover row, both receipt B-trees and split paths.
 // This is independently admitted before creating/refreshing our own receipt.
 const RECEIPT_GROWTH_ALLOWANCE: u64 = 4 * 1024 * 1024;
+// Plain inserts: remote libSQL sends a statement that returns rows as a
+// describe request and a cursor request, but an execute as one request.
 const INSERT_MUTATION_RECEIPT_SQL: &str = "
     INSERT INTO mutation_receipts (receipt_id, created_at)
     SELECT ?1, unixepoch()
-    WHERE COALESCE((SELECT value FROM meta WHERE key='restore_fence'), '0') != '1'
-    RETURNING receipt_id";
+    WHERE COALESCE((SELECT value FROM meta WHERE key='restore_fence'), '0') != '1'";
 const INSERT_UNFENCED_MUTATION_RECEIPT_SQL: &str = "
     INSERT INTO mutation_receipts (receipt_id, created_at)
-    VALUES (?1, unixepoch())
-    RETURNING receipt_id";
+    VALUES (?1, unixepoch())";
+
+/// A failed commit guard evaluates `json_set('{}', <this path>, 1)`. A plain
+/// SELECT has no RAISE() outside a trigger, and remote libSQL forbids
+/// temporary triggers, so the invalid JSON path is the abort. SQLite names
+/// the path in the error, which marks a guard failure.
+const COMMIT_CHECK_MARKER: &str = "jmodguard_commit_check";
+/// The batched lease guard compares the expiry with a clock reading this far
+/// ahead. A response that arrives later rechecks the lease in Rust.
+const COMMIT_CHECK_LEASE_SLACK_MS: i64 = 2_000;
+
+/// A single-quoted SQL text literal.
+pub(crate) fn sql_text_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("query returned no rows")]
@@ -2969,8 +2983,22 @@ impl Transaction {
         T: Send,
         E: Into<anyhow::Error> + Send,
     {
+        self.drive_statements(operation, 1, future)
+    }
+
+    /// [`Self::drive`] for one request that carries `statements` statements.
+    fn drive_statements<T, E>(
+        &self,
+        operation: &'static str,
+        statements: u64,
+        future: impl Future<Output = std::result::Result<T, E>> + Send,
+    ) -> Result<T>
+    where
+        T: Send,
+        E: Into<anyhow::Error> + Send,
+    {
         if let Some(primary) = &self.primary {
-            primary.count(1);
+            primary.count(statements);
         }
         self.runtime.block_on_transaction_statement(
             operation,
@@ -3015,24 +3043,25 @@ impl Transaction {
         }))
     }
 
-    fn insert_remote_mutation_receipt(&mut self, receipt: &str) -> Result<String> {
-        match self.query_row_unchecked(INSERT_MUTATION_RECEIPT_SQL, params![receipt], |row| {
-            Ok(row.get::<String>(0)?)
-        }) {
-            Ok(inserted) => Ok(inserted),
-            Err(error) if self.stream.provider_closed() => Err(error),
+    /// Inserts `receipt`. A restore fence inserts no row, which is reported as
+    /// [`QueryReturnedNoRows`].
+    fn insert_remote_mutation_receipt(&mut self, receipt: &str) -> Result<()> {
+        let inserted = match self.execute_unchecked(INSERT_MUTATION_RECEIPT_SQL, params![receipt]) {
+            Ok(rows) => rows,
+            Err(error) if self.stream.provider_closed() => return Err(error),
             Err(error)
                 if error
                     .chain()
                     .any(|cause| cause.to_string().contains("no such table: meta")) =>
             {
-                self.query_row_unchecked(
-                    INSERT_UNFENCED_MUTATION_RECEIPT_SQL,
-                    params![receipt],
-                    |row| Ok(row.get::<String>(0)?),
-                )
+                self.execute_unchecked(INSERT_UNFENCED_MUTATION_RECEIPT_SQL, params![receipt])?
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        match inserted {
+            0 => Err(QueryReturnedNoRows.into()),
+            1 => Ok(()),
+            rows => anyhow::bail!("mutation receipt insert changed {rows} rows"),
         }
     }
 
@@ -3102,8 +3131,7 @@ impl Transaction {
         // One statement both checks the restore fence and creates the commit
         // receipt. Remote libSQL otherwise pays a network round trip for each.
         match self.insert_remote_mutation_receipt(&receipt) {
-            Ok(inserted) if inserted == receipt => {}
-            Ok(_) => anyhow::bail!("mutation receipt identity changed"),
+            Ok(()) => {}
             Err(error) if error.downcast_ref::<QueryReturnedNoRows>().is_some() => {
                 anyhow::bail!("restore is in progress")
             }
@@ -3255,6 +3283,9 @@ impl Transaction {
             self.capacity_tracking.health() == CapacityHealth::Valid,
             "database growth exceeded the reserved bound; transaction is poisoned"
         );
+        if self.pipelines_commit_checks() {
+            return self.commit_pipelined();
+        }
         if let Some(receipt) = self.mutation_receipt.as_deref() {
             let limit = self
                 .capacity_reservation
@@ -3283,15 +3314,168 @@ impl Transaction {
         self.commit_after_lease_probe()
     }
 
+    /// A remote write with a receipt sends its pre-commit statements as one
+    /// request. The launcher fence is a read-modify-write and keeps the
+    /// statement-by-statement path.
+    fn pipelines_commit_checks(&self) -> bool {
+        self.runtime.is_remote()
+            && self.mutation_receipt.is_some()
+            && self.expected_launcher.is_none()
+    }
+
+    /// `commit` for [`Self::pipelines_commit_checks`]. The receipt refresh and
+    /// every pre-commit read share one request; `COMMIT` stays its own request,
+    /// so a lost response is still resolved only from the receipt.
+    fn commit_pipelined(mut self) -> Result<()> {
+        let limit = self
+            .capacity_reservation
+            .lock()
+            .as_ref()
+            .and_then(|r| r.limit.selected())
+            .unwrap_or(self.capacity_limits.growth);
+        self.reserve_growth_limit(RECEIPT_GROWTH_ALLOWANCE, limit)?;
+        self.capacity_tracking.require_check();
+        if let Some(probe) = self.commit_lease_probe.clone() {
+            return probe(&mut || {
+                self.run_pipelined_commit_checks()?;
+                self.send_commit()
+            });
+        }
+        self.run_pipelined_commit_checks()?;
+        self.send_commit()
+    }
+
+    /// Runs the batch from [`Self::commit_check_batch`]. Each guard only passes
+    /// when the matching Rust check would pass. Any other outcome reruns the
+    /// statements one by one, so callers see exactly the errors the unbatched
+    /// path returns. Every statement is idempotent, so a batch that partly ran
+    /// before failing can be repeated.
+    fn run_pipelined_commit_checks(&self) -> Result<()> {
+        let lease_now = self
+            .runtime
+            .lease_time_ms()
+            .saturating_add(COMMIT_CHECK_LEASE_SLACK_MS);
+        let Some((batch, statements)) = self.commit_check_batch(lease_now) else {
+            return self.unpipelined_commit_checks();
+        };
+        let result = self.map_stream(self.drive_statements(
+            "transaction commit checks",
+            statements,
+            self.inner().execute_batch(&batch),
+        ));
+        match result {
+            Ok(_) => {
+                // The guard compared the lease with `lease_now`. A slower
+                // response rechecks it the way the unbatched path would.
+                if let Some(expected) = self.expected_lease_owner.as_deref()
+                    && self.runtime.lease_time_ms() > lease_now
+                {
+                    self.reject_unless_active_lease(expected)?;
+                }
+                Ok(())
+            }
+            Err(error) if self.commit_check_reruns(&error) => self.unpipelined_commit_checks(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only a failed guard reruns. It is a plain SELECT that leaves the
+    /// transaction open, and the one-by-one checks then report the exact
+    /// outcome. Any other failure, from a rejected request to a receipt
+    /// refresh that ended the transaction, returns the batch error. libSQL
+    /// reports `is_autocommit() == false` for every remote transaction, so
+    /// that cannot tell whether the transaction survived.
+    fn commit_check_reruns(&self, error: &anyhow::Error) -> bool {
+        error
+            .chain()
+            .any(|cause| cause.to_string().contains(COMMIT_CHECK_MARKER))
+    }
+
+    /// The pre-commit statements of the unbatched path, in the same order.
+    fn unpipelined_commit_checks(&self) -> Result<()> {
+        if let Some(receipt) = self.mutation_receipt.as_deref() {
+            self.execute_unchecked(
+                "UPDATE mutation_receipts SET created_at=unixepoch() WHERE receipt_id=?1",
+                params![receipt],
+            )?;
+        }
+        if let Some(expected) = self.expected_lease_owner.as_deref() {
+            self.reject_unless_active_lease(expected)?;
+        }
+        self.check_epoch_and_capacity()
+    }
+
+    /// The receipt refresh and SQL guards for the lease, writer epoch, and
+    /// capacity checks, with the number of statements. `None` when a check
+    /// cannot be written as a guard that is at least as strict as its Rust
+    /// version; the caller then runs the statements one by one.
+    fn commit_check_batch(&self, lease_now: i64) -> Option<(String, u64)> {
+        let receipt = self.mutation_receipt.as_deref()?;
+        let mut batch = format!(
+            "UPDATE mutation_receipts SET created_at=unixepoch() WHERE receipt_id={};",
+            sql_text_literal(receipt)
+        );
+        let mut statements = 1;
+        if let Some(expected) = self.expected_lease_owner.as_deref() {
+            // `reject_active_bot_lease` splits on whitespace. An owner without
+            // whitespace matches only `owner <expiry>`; any other spelling
+            // fails the guard and reaches the Rust parser.
+            if expected.is_empty() || expected.chars().any(|c| c.is_whitespace() || c == '\0') {
+                return None;
+            }
+            let prefix = format!("{expected} ");
+            let expiry_start = prefix.chars().count() + 1;
+            batch.push_str(&format!(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM meta WHERE key='active_bot_lease' AND substr(value,1,{len})={prefix} AND CAST(CAST(substr(value,{expiry_start}) AS INTEGER) AS TEXT)=substr(value,{expiry_start}) AND CAST(substr(value,{expiry_start}) AS INTEGER)>{lease_now}) THEN 1 ELSE json_set('{{}}','{COMMIT_CHECK_MARKER}',1) END;",
+                len = expiry_start - 1,
+                prefix = sql_text_literal(&prefix),
+            ));
+            statements += 1;
+        }
+        if let Some(generation) = self.expected_writer_generation {
+            batch.push_str(&format!(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM guild_writer_epoch WHERE singleton=1 AND typeof(generation)='integer' AND generation={generation}) THEN 1 ELSE json_set('{{}}','{COMMIT_CHECK_MARKER}',1) END;"
+            ));
+            statements += 1;
+        }
+        if self.capacity_tracking.check() == CapacityCheck::Required {
+            let expected = (*self.capacity_reservation.lock())?;
+            if expected.page_size == 0 {
+                return None;
+            }
+            let limit = expected.limit.bytes();
+            let mut bound = expected
+                .initial_bytes
+                .saturating_add(expected.reserved_bytes)
+                .min(limit);
+            if limit == self.capacity_limits.reclaim {
+                bound = bound.min(expected.start_bytes.max(self.capacity_limits.growth));
+            }
+            let max_pages = i64::try_from(bound / expected.page_size).unwrap_or(i64::MAX);
+            batch.push_str(&format!(
+                "SELECT CASE WHEN (SELECT page_size FROM pragma_page_size())={page_size} AND (SELECT page_count FROM pragma_page_count()) BETWEEN 0 AND {max_pages} THEN 1 ELSE json_set('{{}}','{COMMIT_CHECK_MARKER}',1) END;",
+                page_size = expected.page_size,
+            ));
+            statements += 1;
+        }
+        Some((batch, statements))
+    }
+
     /// Capacity check and `COMMIT`. A guild lease probe has already released
     /// its core snapshot. The guild writer lock keeps the checked epoch unchanged
     /// through COMMIT; a later core lease change does not revoke this transaction.
     fn commit_after_lease_probe(&mut self) -> Result<()> {
+        self.check_epoch_and_capacity()?;
+        self.send_commit()
+    }
+
+    /// Writer epoch and capacity checks, the last reads before `COMMIT`.
+    fn check_epoch_and_capacity(&self) -> Result<()> {
         if let Some(generation) = self.expected_writer_generation {
             self.reject_unless_writer_epoch(generation)?;
         }
         if self.capacity_tracking.check() == CapacityCheck::Required {
-            let actual = crate::capacity::sample(&*self)?;
+            let actual = crate::capacity::sample(self)?;
             let expected = self
                 .capacity_reservation
                 .lock()
@@ -3318,6 +3502,11 @@ impl Transaction {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Sends `COMMIT` and resolves a lost response from the mutation receipt.
+    fn send_commit(&mut self) -> Result<()> {
         let mut commit_started = false;
         let inner = self.inner();
         let result = self.runtime.block_on_transaction_statement(
@@ -3574,7 +3763,7 @@ impl Transaction {
             rand::random::<u128>(),
             rand::random::<u128>()
         );
-        let quoted = format!("'{}'", receipt.replace('\'', "''"));
+        let quoted = sql_text_literal(&receipt);
         let admit = if meta_table_present {
             format!(
                 "INSERT INTO mutation_receipts (receipt_id, created_at) SELECT {quoted}, unixepoch() WHERE COALESCE((SELECT value FROM meta WHERE key='restore_fence'), '0') != '1';"
@@ -4353,13 +4542,8 @@ mod tests {
             )
             .unwrap();
 
-        let tx = connection.transaction_primary_write().unwrap();
-        let inserted = tx
-            .query_row_unchecked(INSERT_MUTATION_RECEIPT_SQL, params!["receipt"], |row| {
-                Ok(row.get::<String>(0)?)
-            })
-            .unwrap();
-        assert_eq!(inserted, "receipt");
+        let mut tx = connection.transaction_primary_write().unwrap();
+        tx.insert_remote_mutation_receipt("receipt").unwrap();
         tx.commit().unwrap();
 
         connection
@@ -4368,12 +4552,8 @@ mod tests {
                 4_000_000,
             )
             .unwrap();
-        let tx = connection.transaction_primary_write().unwrap();
-        let error = tx
-            .query_row_unchecked(INSERT_MUTATION_RECEIPT_SQL, params!["blocked"], |row| {
-                Ok(row.get::<String>(0)?)
-            })
-            .unwrap_err();
+        let mut tx = connection.transaction_primary_write().unwrap();
+        let error = tx.insert_remote_mutation_receipt("blocked").unwrap_err();
         assert!(error.downcast_ref::<QueryReturnedNoRows>().is_some());
         tx.finish_read().unwrap();
 
@@ -4381,10 +4561,7 @@ mod tests {
             .execute_batch_bounded("DROP TABLE meta", 4_000_000)
             .unwrap();
         let mut tx = connection.transaction_primary_write().unwrap();
-        assert_eq!(
-            tx.insert_remote_mutation_receipt("guild-receipt").unwrap(),
-            "guild-receipt"
-        );
+        tx.insert_remote_mutation_receipt("guild-receipt").unwrap();
         tx.commit().unwrap();
 
         drop(connection);
