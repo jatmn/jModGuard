@@ -67,7 +67,8 @@ non-Node Rust, supply-chain, and `remote-database-bunny` lanes skip
 `actions/setup-node` and npm caching; lanes that do not inspect Git history use
 shallow `fetch-depth: 1` checkouts. Each job has its own Cargo target
 directory. The Rust and remote-database jobs restore their shared dependency
-cache (secondary shards skip saving to avoid cache-save races) and use pinned
+cache (at most one designated lane per shared cache key saves on `main` pushes
+and scheduled runs to avoid cache-save races) and use pinned
 sccache 0.19.0 to share compiler outputs through GitHub's cache.
 Source, feature, compiler and embedded-file changes invalidate compiler entries;
 cache hits never skip tests. Linking and check-only compiler calls still run,
@@ -110,7 +111,8 @@ install and library builds (and scoped PR runs with an unchanged cached
 every source before writing and fails the job, writing nothing, when it cannot
 publish the complete layout, because a saved primary key is never re-saved.
 The `quick` lane caches checksum-pinned prebuilt Z3 4.15.4 in the same
-`ci-tools-…` cache (falling back to `apt-get` if unavailable) and runs
+`ci-tools-…` cache (re-verifying the pinned binary SHA-256 before execution and
+falling back to `apt-get` if unavailable) and runs
 `shellcheck` across independent script clusters in parallel.
 CI and Publish use Node 26 LTS for both npm projects.
 Both workflows install Cosign 2.6.5 through the SHA-pinned v4 installer. The

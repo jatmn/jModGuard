@@ -450,6 +450,32 @@ for (const job of jobs.filter(job => job.lane.startsWith("rust-"))) {
   assert.equal(job.timeout, 90);
   assert.equal(job.fetch_depth, 1);
 }
+// Every shared-key cache bucket must have at most one saver, and exactly one
+// whenever at least one save-eligible Rust lane in that bucket is selected.
+const bucketOf = lane =>
+  lane.startsWith("rust-") ? "rust" :
+  lane.startsWith("remote-database") ? "remote-database" :
+  lane;
+const saversByBucket = new Map();
+const rustBuckets = new Set();
+for (const job of jobs) {
+  const bucket = bucketOf(job.lane);
+  if (job.rust && job.lane !== "quick") rustBuckets.add(bucket);
+  if (job.save_rust_cache) {
+    assert.equal(job.rust, true, `non-rust lane ${job.lane} must not save rust cache`);
+    saversByBucket.set(bucket, [...(saversByBucket.get(bucket) ?? []), job.lane]);
+  }
+}
+for (const bucket of rustBuckets) {
+  assert.equal((saversByBucket.get(bucket) ?? []).length, 1,
+    `bucket ${bucket} must have exactly one cache saver, got: ${JSON.stringify(saversByBucket.get(bucket) ?? [])}`);
+}
+if (jobs.some(j => j.lane === "rust-integration")) {
+  assert.deepEqual(saversByBucket.get("rust"), ["rust-integration"]);
+}
+if (jobs.some(j => j.lane === "remote-database-integration")) {
+  assert.deepEqual(saversByBucket.get("remote-database"), ["remote-database-integration"]);
+}
 JS
 done
 echo 'select-checks-test: ok'

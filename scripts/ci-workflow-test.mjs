@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Lightweight CI routing/trust contracts; actionlint validates YAML/expression syntax.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -600,17 +601,42 @@ try {
   }
   assert.ok(!fs.existsSync(githubPath), "failed setup must not publish nextest");
 
-  // Cached pinned z3 must be reused directly without invoking curl or apt-get.
+  // Cached pinned z3 must be verified by SHA-256 before execution and reused
+  // without invoking curl or apt-get when the digest matches.
   const z3CacheDir = path.join(prefix, "tools", "bin");
   fs.mkdirSync(z3CacheDir, { recursive: true });
-  fs.writeFileSync(path.join(z3CacheDir, "z3"), '#!/bin/sh\necho "Z3 version 4.15.4 - 64 bit"\n', { mode: 0o755 });
+  const z3PoisonMarker = path.join(scratch, "poisoned-z3-executed");
+  const z3PoisonBin = path.join(z3CacheDir, "z3");
+  fs.writeFileSync(z3PoisonBin, `#!/bin/sh\ntouch "${z3PoisonMarker}"\necho "Z3 version 4.15.4 - 64 bit"\n`, { mode: 0o755 });
+  const z3PoisonFallbackBin = path.join(scratch, "z3-poison-fallback-bin");
+  fs.mkdirSync(z3PoisonFallbackBin);
+  fs.writeFileSync(path.join(z3PoisonFallbackBin, "z3"), '#!/bin/sh\necho "Z3 version 4.15.4 - 64 bit"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(z3PoisonFallbackBin, "shellcheck"), '#!/bin/sh\necho "ShellCheck - shell script analysis tool"\n', { mode: 0o755 });
+  const z3PoisonPath = path.join(scratch, "z3-poison-github-path");
+  fs.writeFileSync(z3PoisonPath, "");
+  run("bash", [setupScript, "false"], { cwd: root, env: {
+    ...process.env, PATH: `${z3PoisonFallbackBin}:${process.env.PATH}`,
+    GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted", NEED_Z3: "true",
+    RUNNER_TEMP: scratch, GITHUB_ENV: envFile, GITHUB_PATH: z3PoisonPath,
+  } });
+  assert.equal(fs.existsSync(z3PoisonMarker), false, "unverified cached z3 binary must never execute");
+  assert.equal(fs.readFileSync(z3PoisonPath, "utf8").trim(), "", "unverified cached z3 dir must not be added to GITHUB_PATH");
+
+  const z3StubContent = '#!/bin/sh\necho "Z3 version 4.15.4 - 64 bit"\n';
+  fs.writeFileSync(z3PoisonBin, z3StubContent, { mode: 0o755 });
+  const z3StubSha = crypto.createHash("sha256").update(z3StubContent).digest("hex");
+  const z3VerifiedSetup = path.join(scratch, "ci-setup-z3-verified.sh");
+  fs.writeFileSync(
+    z3VerifiedSetup,
+    fs.readFileSync(setupScript, "utf8").replace(/z3_bin_sha256="[0-9a-f]{64}"/, `z3_bin_sha256="${z3StubSha}"`),
+  );
   const z3NoNetBin = path.join(scratch, "z3-nonet-bin");
   fs.mkdirSync(z3NoNetBin);
   fs.writeFileSync(path.join(z3NoNetBin, "curl"), '#!/bin/sh\necho "unexpected curl" >&2\nexit 99\n', { mode: 0o755 });
   fs.writeFileSync(path.join(z3NoNetBin, "sudo"), '#!/bin/sh\necho "unexpected sudo" >&2\nexit 98\n', { mode: 0o755 });
   fs.writeFileSync(path.join(z3NoNetBin, "shellcheck"), '#!/bin/sh\necho "ShellCheck - shell script analysis tool"\n', { mode: 0o755 });
   const z3GithubPath = path.join(scratch, "z3-github-path");
-  const z3CachedRun = spawnSync("bash", [setupScript, "false"], { cwd: root, encoding: "utf8", env: {
+  const z3CachedRun = spawnSync("bash", [z3VerifiedSetup, "false"], { cwd: root, encoding: "utf8", env: {
     ...process.env, PATH: `${z3NoNetBin}:${process.env.PATH}`,
     GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted", NEED_Z3: "true",
     RUNNER_TEMP: scratch, GITHUB_ENV: envFile, GITHUB_PATH: z3GithubPath,

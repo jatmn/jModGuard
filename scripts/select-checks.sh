@@ -689,6 +689,30 @@ const laneSpecs = [
   },
 ];
 
+const cacheBucket = lane =>
+  lane.startsWith("rust-") ? "rust" :
+  lane.startsWith("remote-database") ? "remote-database" :
+  lane;
+
+// Designate at most one saver per Swatinem/rust-cache shared-key bucket so
+// concurrent lanes on main pushes/schedules do not race on the same key.
+const cacheSaverPriority = {
+  rust: [
+    "rust-integration",
+    "rust-core-1",
+    "rust-bot-1",
+    "rust-api",
+    "rust-updater",
+    "rust-api-no-default",
+    "rust-clippy-services",
+    "rust-clippy-core",
+  ],
+  "remote-database": [
+    "remote-database-integration",
+    "remote-database-bunny",
+  ],
+};
+
 const include = laneSpecs.flatMap(spec => {
   const groups = spec.candidates.filter(group => selected.has(group));
   if (!groups.length) return [];
@@ -700,7 +724,8 @@ const include = laneSpecs.flatMap(spec => {
     need_node: spec.needNode(groups),
     need_npm: spec.needNpm(groups),
     fetch_depth: spec.fullHistory ? 0 : 1,
-    save_rust_cache: rust && spec.saveRustCache,
+    save_rust_cache: false,
+    _canSave: rust && spec.saveRustCache,
     timeout: spec.lane === "dylint" || spec.lane.startsWith("rust-") ? 90 : spec.lane.startsWith("remote-database") ? 45 : 30,
     dylint_packages: spec.lane === "dylint" ? dylintPackages : "",
     dylint_run_fixtures: spec.dylintRunFixtures ? "1" : "0",
@@ -712,5 +737,22 @@ const include = laneSpecs.flatMap(spec => {
     remote_targets: spec.remoteTargets ?? "",
   }];
 });
+const cacheWinners = new Map();
+for (const entry of include) {
+  if (!entry._canSave) continue;
+  const bucket = cacheBucket(entry.lane);
+  const priority = cacheSaverPriority[bucket];
+  const rank = priority ? priority.indexOf(entry.lane) : 0;
+  const current = cacheWinners.get(bucket);
+  if (!current || (rank !== -1 && (current.rank === -1 || rank < current.rank))) {
+    cacheWinners.set(bucket, { entry, rank });
+  }
+}
+for (const { entry } of cacheWinners.values()) {
+  entry.save_rust_cache = true;
+}
+for (const entry of include) {
+  delete entry._canSave;
+}
 console.log(JSON.stringify({ include }));
 JS
