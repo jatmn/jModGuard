@@ -47,6 +47,14 @@ const COMMIT_CHECK_MARKER: &str = "jmodguard_commit_check";
 /// ahead. A response that arrives later rechecks the lease in Rust.
 const COMMIT_CHECK_LEASE_SLACK_MS: i64 = 2_000;
 
+/// Which pre-commit statements a commit-check batch carries. With a commit
+/// lease probe, the receipt refresh and lease check run before the probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitChecks {
+    All,
+    EpochAndCapacity,
+}
+
 /// A single-quoted SQL text literal.
 pub(crate) fn sql_text_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -3324,8 +3332,10 @@ impl Transaction {
     }
 
     /// `commit` for [`Self::pipelines_commit_checks`]. The receipt refresh and
-    /// every pre-commit read share one request; `COMMIT` stays its own request,
-    /// so a lost response is still resolved only from the receipt.
+    /// every pre-commit read share one request, except that a commit lease
+    /// probe keeps the refresh and lease check before the probe. `COMMIT`
+    /// stays its own request, so a lost response is still resolved only from
+    /// the receipt.
     fn commit_pipelined(mut self) -> Result<()> {
         let limit = self
             .capacity_reservation
@@ -3336,12 +3346,15 @@ impl Transaction {
         self.reserve_growth_limit(RECEIPT_GROWTH_ALLOWANCE, limit)?;
         self.capacity_tracking.require_check();
         if let Some(probe) = self.commit_lease_probe.clone() {
+            // As on the unbatched path, the receipt refresh and lease check run
+            // before the probe; only the epoch and capacity checks share a batch.
+            self.refresh_receipt_and_check_lease()?;
             return probe(&mut || {
-                self.run_pipelined_commit_checks()?;
+                self.run_pipelined_commit_checks(CommitChecks::EpochAndCapacity)?;
                 self.send_commit()
             });
         }
-        self.run_pipelined_commit_checks()?;
+        self.run_pipelined_commit_checks(CommitChecks::All)?;
         self.send_commit()
     }
 
@@ -3350,13 +3363,13 @@ impl Transaction {
     /// statements one by one, so callers see exactly the errors the unbatched
     /// path returns. Every statement is idempotent, so a batch that partly ran
     /// before failing can be repeated.
-    fn run_pipelined_commit_checks(&self) -> Result<()> {
+    fn run_pipelined_commit_checks(&self, checks: CommitChecks) -> Result<()> {
         let lease_now = self
             .runtime
             .lease_time_ms()
             .saturating_add(COMMIT_CHECK_LEASE_SLACK_MS);
-        let Some((batch, statements)) = self.commit_check_batch(lease_now) else {
-            return self.unpipelined_commit_checks();
+        let Some((batch, statements)) = self.commit_check_batch(checks, lease_now) else {
+            return self.unpipelined_commit_checks(checks);
         };
         let result = self.map_stream(self.drive_statements(
             "transaction commit checks",
@@ -3367,14 +3380,17 @@ impl Transaction {
             Ok(_) => {
                 // The guard compared the lease with `lease_now`. A slower
                 // response rechecks it the way the unbatched path would.
-                if let Some(expected) = self.expected_lease_owner.as_deref()
+                if checks == CommitChecks::All
+                    && let Some(expected) = self.expected_lease_owner.as_deref()
                     && self.runtime.lease_time_ms() > lease_now
                 {
                     self.reject_unless_active_lease(expected)?;
                 }
                 Ok(())
             }
-            Err(error) if self.commit_check_reruns(&error) => self.unpipelined_commit_checks(),
+            Err(error) if self.commit_check_reruns(&error) => {
+                self.unpipelined_commit_checks(checks)
+            }
             Err(error) => Err(error),
         }
     }
@@ -3386,13 +3402,22 @@ impl Transaction {
     /// reports `is_autocommit() == false` for every remote transaction, so
     /// that cannot tell whether the transaction survived.
     fn commit_check_reruns(&self, error: &anyhow::Error) -> bool {
+        let guard_failed = format!("bad JSON path: '{COMMIT_CHECK_MARKER}'");
         error
             .chain()
-            .any(|cause| cause.to_string().contains(COMMIT_CHECK_MARKER))
+            .any(|cause| cause.to_string().contains(&guard_failed))
     }
 
     /// The pre-commit statements of the unbatched path, in the same order.
-    fn unpipelined_commit_checks(&self) -> Result<()> {
+    fn unpipelined_commit_checks(&self, checks: CommitChecks) -> Result<()> {
+        if checks == CommitChecks::All {
+            self.refresh_receipt_and_check_lease()?;
+        }
+        self.check_epoch_and_capacity()
+    }
+
+    /// The receipt refresh and lease check, one statement at a time.
+    fn refresh_receipt_and_check_lease(&self) -> Result<()> {
         if let Some(receipt) = self.mutation_receipt.as_deref() {
             self.execute_unchecked(
                 "UPDATE mutation_receipts SET created_at=unixepoch() WHERE receipt_id=?1",
@@ -3402,21 +3427,27 @@ impl Transaction {
         if let Some(expected) = self.expected_lease_owner.as_deref() {
             self.reject_unless_active_lease(expected)?;
         }
-        self.check_epoch_and_capacity()
+        Ok(())
     }
 
     /// The receipt refresh and SQL guards for the lease, writer epoch, and
     /// capacity checks, with the number of statements. `None` when a check
     /// cannot be written as a guard that is at least as strict as its Rust
     /// version; the caller then runs the statements one by one.
-    fn commit_check_batch(&self, lease_now: i64) -> Option<(String, u64)> {
+    fn commit_check_batch(&self, checks: CommitChecks, lease_now: i64) -> Option<(String, u64)> {
         let receipt = self.mutation_receipt.as_deref()?;
-        let mut batch = format!(
-            "UPDATE mutation_receipts SET created_at=unixepoch() WHERE receipt_id={};",
-            sql_text_literal(receipt)
-        );
-        let mut statements = 1;
-        if let Some(expected) = self.expected_lease_owner.as_deref() {
+        let mut batch = String::new();
+        let mut statements = 0;
+        if checks == CommitChecks::All {
+            batch.push_str(&format!(
+                "UPDATE mutation_receipts SET created_at=unixepoch() WHERE receipt_id={};",
+                sql_text_literal(receipt)
+            ));
+            statements += 1;
+        }
+        if checks == CommitChecks::All
+            && let Some(expected) = self.expected_lease_owner.as_deref()
+        {
             // `reject_active_bot_lease` splits on whitespace. An owner without
             // whitespace matches only `owner <expiry>`; any other spelling
             // fails the guard and reaches the Rust parser.
@@ -4515,6 +4546,30 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(crate::capacity::sample(&conn).unwrap().allocated_bytes <= growth);
+    }
+
+    /// The batched commit guards fail only because SQLite raises on this
+    /// path and names it. A SQLite that returned NULL instead would let every
+    /// guard pass, so pin both halves on the bundled version.
+    #[test]
+    fn commit_guard_abort_raises_and_names_its_marker() {
+        let connection = Connection::open(":memory:").unwrap();
+        let guard = |condition: u8| {
+            format!(
+                "SELECT CASE WHEN {condition} THEN 1 ELSE json_set('{{}}','{COMMIT_CHECK_MARKER}',1) END"
+            )
+        };
+        let passed: i64 = connection
+            .query_row(&guard(1), (), |row| Ok(row.get(0)?))
+            .unwrap();
+        assert_eq!(passed, 1);
+        let error = connection
+            .query_row(&guard(0), (), |row| Ok(row.get::<i64>(0)?))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("bad JSON path: '{COMMIT_CHECK_MARKER}'")),
+            "{error:#}"
+        );
     }
 
     #[test]

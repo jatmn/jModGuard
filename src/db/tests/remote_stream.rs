@@ -5274,8 +5274,9 @@ async fn rejected_commit_check_request_fails_the_commit() {
     super::cleanup_db(&path);
 }
 
-/// Only a failed guard reruns the checks. A provider timeout or an error
-/// that ended the transaction returns the batch error without rerunning.
+/// Only a failed guard reruns the checks. A provider timeout, an error that
+/// ended the transaction, or one that merely quotes the guard's path returns
+/// the batch error without rerunning.
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_check_step_errors_other_than_a_guard_do_not_rerun() {
     let now = crate::control::now_ms();
@@ -5283,6 +5284,12 @@ async fn commit_check_step_errors_other_than_a_guard_do_not_rerun() {
     for (code, message, ends_transaction) in [
         ("TRANSACTION_TIMEOUT", "Transaction timed out", false),
         ("SQLITE_FULL", "database or disk is full", true),
+        // Quotes the guard's path but is not the guard's own error.
+        (
+            "SQLITE_ERROR",
+            "near \"'jmodguard_commit_check'\": syntax error",
+            true,
+        ),
     ] {
         let (path, local, fixture) =
             pipelined_commit_fixture("pipelined_commit_step_error", &lease, 7).await;
@@ -5300,6 +5307,75 @@ async fn commit_check_step_errors_other_than_a_guard_do_not_rerun() {
                     && sql.contains("active_bot_lease")),
             "{code}: no one-by-one rerun: {statements:#?}"
         );
+        drop(remote);
+        drop(fixture);
+        drop(local);
+        super::cleanup_db(&path);
+    }
+}
+
+/// With a commit lease probe, the receipt refresh and lease check run before
+/// the probe, as on the unbatched path. Only the epoch and capacity checks
+/// share the batch inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_lease_probe_keeps_the_refresh_and_lease_check_before_it() {
+    let now = crate::control::now_ms();
+    let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
+    for (stored_generation, commits) in [(7, true), (8, false)] {
+        let (path, local, fixture) =
+            pipelined_commit_fixture("pipelined_commit_probe", &lease, stored_generation).await;
+        let remote = fixture.db();
+        let state = Arc::clone(&fixture.state);
+        let seen_before_probe = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&seen_before_probe);
+        let outcome = remote
+            .with_conn_sync(move |conn| {
+                conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
+                conn.set_expected_writer_generation(Some(7));
+                let mut tx = conn.transaction_primary_write()?;
+                tx.ensure_mutation_receipt()?;
+                tx.execute_bounded(
+                    "INSERT INTO meta(key,value) VALUES('pipelined','written')",
+                    (),
+                    4096,
+                )?;
+                let probe_state = Arc::clone(&state);
+                tx.set_commit_lease_probe(Some(Arc::new(move |commit| {
+                    *seen.lock() = probe_state.lock().statements.clone();
+                    commit()
+                })));
+                let before = state.lock().requests;
+                let outcome = tx.commit();
+                Ok((outcome, state.lock().requests - before))
+            })
+            .unwrap();
+        let (outcome, requests) = outcome;
+        assert_eq!(outcome.is_ok(), commits, "{outcome:?}");
+        assert_eq!(pipelined_write_landed(&local), commits);
+        let before_probe = seen_before_probe.lock().clone();
+        assert!(
+            before_probe
+                .iter()
+                .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at")),
+            "{before_probe:#?}"
+        );
+        assert!(
+            before_probe
+                .iter()
+                .any(|sql| sql.starts_with("SELECT value FROM meta")
+                    && sql.contains("active_bot_lease")),
+            "{before_probe:#?}"
+        );
+        assert!(
+            !before_probe
+                .iter()
+                .any(|sql| sql.contains("guild_writer_epoch")),
+            "{before_probe:#?}"
+        );
+        if commits {
+            // Refresh, lease read (describe + cursor), the batch, then COMMIT.
+            assert_eq!(requests, 5);
+        }
         drop(remote);
         drop(fixture);
         drop(local);
