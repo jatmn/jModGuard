@@ -1,6 +1,8 @@
 (set-logic QF_LIA)
 ; Formal verification of CapacityReservation rebasing and reclaim monotonicity
-; in src/db_compat.rs (reserve_growth_limit and commit_after_lease_probe).
+; in src/db_compat.rs (reserve_growth_limit, check_epoch_and_capacity, and the
+; batched capacity guard in commit_check_batch, which bounds the page count by
+; the same minimum).
 
 (declare-const growth_stop Int)
 (declare-const reclaim_stop Int)
@@ -78,7 +80,7 @@
 (check-sat)
 (pop)
 
-; 4. Reclaim transaction monotonicity: commit_after_lease_probe requires BOTH
+; 4. Reclaim transaction monotonicity: the pre-commit check requires BOTH
 ;    `final_bytes <= reclaim_stop` AND `final_bytes <= max(start_bytes, growth_stop)`.
 ;    Prove that when a database starts above `growth_stop`, a committed reclaim
 ;    transaction can never increase allocation above `start_bytes` (unsat).

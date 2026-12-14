@@ -29,6 +29,11 @@ struct HranaState {
     fail_next_meta_probe: bool,
     reset_next_request: bool,
     fail_next_request: Option<&'static str>,
+    /// Rejects the next pipeline request that carries a multi-step batch.
+    reject_next_multi_step_batch: Option<&'static str>,
+    /// Fails step 0 of the next multi-step batch with `(code, message)`; the
+    /// flag also ends the transaction, as SQLite does after some errors.
+    fail_next_batch_step: Option<(&'static str, &'static str, bool)>,
     fail_next_status: Option<StatusCode>,
     commit_timeouts: usize,
     rollback_requests: usize,
@@ -76,6 +81,8 @@ impl HranaState {
             fail_next_meta_probe: false,
             reset_next_request: false,
             fail_next_request: None,
+            reject_next_multi_step_batch: None,
+            fail_next_batch_step: None,
             fail_next_status: None,
             commit_timeouts: 0,
             rollback_requests: 0,
@@ -944,6 +951,16 @@ async fn respond(request: Request<Body>, state: Arc<Mutex<HranaState>>) -> Respo
     if let Some(message) = state.lock().fail_next_request.take() {
         return body(StatusCode::BAD_REQUEST, message.to_owned());
     }
+    let multi_step_batch = input["requests"].as_array().is_some_and(|requests| {
+        requests.iter().any(|request| {
+            request["batch"]["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.len() > 1)
+        })
+    });
+    if multi_step_batch && let Some(message) = state.lock().reject_next_multi_step_batch.take() {
+        return body(StatusCode::BAD_REQUEST, message.to_owned());
+    }
     let supplied_baton = input["baton"].as_str();
     let mut state = state.lock();
     state.requests += 1;
@@ -1084,10 +1101,25 @@ fn statement_sql(request: &Json) -> String {
 }
 
 fn pipeline_batch_response(request: &Json, state: &mut HranaState) -> Json {
+    if let Some(steps) = request["batch"]["steps"].as_array()
+        && steps.len() > 1
+    {
+        return multi_step_batch_response(steps, state);
+    }
     let sql = statement_sql(request);
     if sql.starts_with("UPDATE META") && state.fail_next_cas {
         state.fail_next_cas = false;
         return json!({"type":"batch","result":{"step_results":[null],"step_errors":[{"message":"Transaction timed out","code":"TRANSACTION_TIMEOUT"}]}});
+    }
+    if sql.starts_with("ROLLBACK")
+        && state
+            .backing
+            .as_ref()
+            .is_some_and(|(_, conn)| conn.is_autocommit())
+    {
+        state.rollback_requests += 1;
+        // As the provider does after SQLite already ended the transaction.
+        return json!({"type": "batch", "result": {"step_results": [null], "step_errors": [{"message": "cannot rollback - no transaction is active", "code": "SQLITE_ERROR"}]}});
     }
     if sql.starts_with("ROLLBACK") {
         state.rollback_requests += 1;
@@ -1144,6 +1176,61 @@ fn pipeline_batch_response(request: &Json, state: &mut HranaState) -> Json {
         "type": "batch",
         "result": { "step_results": [result], "step_errors": [null] }
     })
+}
+
+/// Runs every step whose `ok` condition holds, as the provider does: a failed
+/// step skips the steps after it but leaves the transaction open.
+fn multi_step_batch_response(steps: &[Json], state: &mut HranaState) -> Json {
+    if let Some((code, message, ends_transaction)) = state.fail_next_batch_step.take() {
+        if ends_transaction {
+            if let Some((runtime, conn)) = &state.backing {
+                runtime.block_on(conn.execute("ROLLBACK", ())).unwrap();
+            }
+            state.in_transaction = false;
+            state.write_locked = false;
+        }
+        let results = vec![Json::Null; steps.len()];
+        let mut errors = vec![Json::Null; steps.len()];
+        errors[0] = json!({"message": message, "code": code});
+        return json!({"type": "batch", "result": {"step_results": results, "step_errors": errors}});
+    }
+    let mut results: Vec<Json> = Vec::new();
+    let mut errors: Vec<Json> = Vec::new();
+    for step in steps {
+        let runs = match step["condition"]["type"].as_str() {
+            None => true,
+            Some("ok") => {
+                let previous =
+                    usize::try_from(step["condition"]["step"].as_u64().unwrap()).unwrap();
+                !results[previous].is_null()
+            }
+            Some(other) => panic!("unsupported batch condition: {other}"),
+        };
+        if !runs {
+            results.push(Json::Null);
+            errors.push(Json::Null);
+            continue;
+        }
+        if state.backing.is_none() {
+            results.push(
+                json!({"cols": [], "rows": [], "affected_row_count": 0, "last_insert_rowid": null}),
+            );
+            errors.push(Json::Null);
+            continue;
+        }
+        let single = json!({"batch": {"steps": [step]}});
+        match try_backed_statement_result(&single, state) {
+            Ok(result) => {
+                results.push(result);
+                errors.push(Json::Null);
+            }
+            Err(error) => {
+                results.push(Json::Null);
+                errors.push(json!({"message": error.to_string(), "code": "SQLITE_ERROR"}));
+            }
+        }
+    }
+    json!({"type": "batch", "result": {"step_results": results, "step_errors": errors}})
 }
 
 // Use actual SQL for copy tests while retaining synthetic lifecycle fault fixtures.
@@ -1414,9 +1501,9 @@ async fn enqueue_test_action(db: &Db, now: i64, user_id: i64) -> BotAction {
 async fn advised_bot_action_claim_request_budget() {
     let request_delay = Duration::from_millis(50);
     for (name, advised, due, budget) in [
-        ("no hint", false, true, 22),
+        ("no hint", false, true, 19),
         ("stale hint", true, false, 4),
-        ("valid hint", true, true, 22),
+        ("valid hint", true, true, 19),
     ] {
         let (path, local) = super::open_tmp_db("remote_action_claim");
         let now = 100;
@@ -4962,5 +5049,363 @@ async fn remote_runtime_failed_read_cleanup_is_nonfatal_and_discards_connection(
         assert_eq!(value, 1);
         assert_eq!(db.connections.idle.lock().len(), 0);
         assert_eq!(db.with_conn(read_one).await.unwrap(), 1);
+    }
+}
+
+const PIPELINE_OWNER: &str = "pipelined-owner";
+
+/// Remote write whose commit carries a lease owner and writer epoch. Returns
+/// the commit outcome and how many Hrana requests the commit itself sent.
+fn pipelined_commit(
+    remote: &Db,
+    state: &Arc<Mutex<HranaState>>,
+    generation: i64,
+) -> (Result<()>, usize) {
+    let state = Arc::clone(state);
+    remote
+        .with_conn_sync(move |conn| {
+            conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
+            conn.set_expected_writer_generation(Some(generation));
+            let mut tx = conn.transaction_primary_write()?;
+            tx.ensure_mutation_receipt()?;
+            tx.execute_bounded(
+                "INSERT INTO meta(key,value) VALUES('pipelined','written')",
+                (),
+                4096,
+            )?;
+            let before = state.lock().requests;
+            let outcome = tx.commit();
+            Ok((outcome, state.lock().requests - before))
+        })
+        .unwrap()
+}
+
+async fn pipelined_commit_fixture(
+    label: &str,
+    lease: &str,
+    stored_generation: i64,
+) -> (PathBuf, Db, HranaFixture) {
+    let (path, local) = super::open_tmp_db(label);
+    let lease = lease.to_owned();
+    local
+        .with_conn(move |conn| {
+            conn.set_expected_lease_owner(None);
+            conn.execute_batch_bounded(
+                &format!(
+                    "CREATE TABLE guild_writer_epoch(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), generation INTEGER NOT NULL CHECK(generation > 0)); INSERT INTO guild_writer_epoch VALUES(1, {stored_generation});"
+                ),
+                1 << 20,
+            )?;
+            let tx = conn.transaction_immediate()?;
+            write_meta_string_conn(&tx, "active_bot_lease", &lease)?;
+            tx.commit()
+        })
+        .await
+        .unwrap();
+    let fixture = HranaFixture::start().await;
+    let runtime = DbRuntime::new().unwrap();
+    let backing = runtime
+        .block_on(libsql::Builder::new_local(&path).build())
+        .unwrap()
+        .connect()
+        .unwrap();
+    fixture.state.lock().backing = Some((runtime, backing));
+    (path, local, fixture)
+}
+
+fn pipelined_write_landed(local: &Db) -> bool {
+    local
+        .with_conn_sync(|conn| meta_string_conn(conn, "pipelined"))
+        .unwrap()
+        .is_some()
+}
+
+/// The receipt refresh and the lease, epoch, and capacity checks share one
+/// request before `COMMIT`. A guard that fails, including on a lease spelling
+/// only the Rust parser accepts, reruns the checks one by one and so keeps
+/// their exact outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_commit_checks_keep_the_unbatched_outcome() {
+    let now = crate::control::now_ms();
+    for (name, lease, stored_generation, commits, batched) in [
+        (
+            "held lease",
+            format!("{PIPELINE_OWNER} {}", now + 60_000),
+            7,
+            true,
+            true,
+        ),
+        (
+            "expired lease",
+            format!("{PIPELINE_OWNER} {}", now - 1),
+            7,
+            false,
+            false,
+        ),
+        (
+            "foreign lease",
+            format!("other-owner {}", now + 60_000),
+            7,
+            false,
+            false,
+        ),
+        (
+            "lease inside the guard slack",
+            format!("{PIPELINE_OWNER} {}", now + 1_000),
+            7,
+            true,
+            false,
+        ),
+        (
+            "spelling only the Rust parser accepts",
+            format!("{PIPELINE_OWNER}  {} trailing", now + 60_000),
+            7,
+            true,
+            false,
+        ),
+        (
+            "raised writer epoch",
+            format!("{PIPELINE_OWNER} {}", now + 60_000),
+            8,
+            false,
+            false,
+        ),
+    ] {
+        let (path, local, fixture) =
+            pipelined_commit_fixture("pipelined_commit_checks", &lease, stored_generation).await;
+        let remote = fixture.db();
+        // Every lease above is relative to `now`; freeze the lease clock there.
+        remote
+            .runtime
+            .install_manual_clock(Some(ManualClock::with_epoch(Some(now))));
+        let (outcome, requests) = pipelined_commit(&remote, &fixture.state, 7);
+        if commits {
+            outcome.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        } else {
+            let error = outcome.expect_err(name);
+            assert!(
+                error
+                    .downcast_ref::<crate::db_compat::ActiveBotLeaseRejected>()
+                    .is_some(),
+                "{name}: {error:#}"
+            );
+        }
+        assert_eq!(pipelined_write_landed(&local), commits, "{name}");
+        let statements = fixture.take_data_statements();
+        let lease_reads = statements
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
+            })
+            .count();
+        if batched {
+            // One batch, then COMMIT.
+            assert_eq!(requests, 2, "{name}: {statements:#?}");
+            assert_eq!(lease_reads, 0, "{name}");
+            assert!(
+                statements
+                    .iter()
+                    .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at")),
+                "{name}: the batch refreshes the receipt"
+            );
+        } else {
+            assert_eq!(lease_reads, 1, "{name}: the checks rerun one by one");
+        }
+        drop(remote);
+        drop(fixture);
+        drop(local);
+        super::cleanup_db(&path);
+    }
+}
+
+/// The batched lease guard compares the expiry with a clock reading a little
+/// ahead. A response that arrives after that reading checks the lease again.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_pipelined_commit_checks_recheck_the_lease() {
+    let now = crate::control::now_ms();
+    let lease = format!("{PIPELINE_OWNER} {}", now + 2_500);
+    let (path, local, fixture) = pipelined_commit_fixture("pipelined_commit_slow", &lease, 7).await;
+    let remote = fixture.db_with_operation_timeout(Duration::from_secs(30));
+    let clock = ManualClock::with_epoch(Some(now));
+    remote
+        .runtime
+        .install_manual_clock(Some(Arc::clone(&clock)));
+    clock.advance_at_operation("transaction commit checks", Duration::from_secs(3));
+
+    let (outcome, _) = pipelined_commit(&remote, &fixture.state, 7);
+    let error = outcome.expect_err("the lease expired while the checks were in flight");
+    assert!(
+        error
+            .downcast_ref::<crate::db_compat::ActiveBotLeaseRejected>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(!pipelined_write_landed(&local));
+    drop(remote);
+    drop(fixture);
+    drop(local);
+    super::cleanup_db(&path);
+}
+
+/// A batch the provider rejects as a request ran none of its statements. The
+/// commit fails with that error, as the first unbatched statement would have,
+/// instead of rerunning the checks and committing.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_commit_check_request_fails_the_commit() {
+    let now = crate::control::now_ms();
+    let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
+    let (path, local, fixture) =
+        pipelined_commit_fixture("pipelined_commit_rejected", &lease, 7).await;
+    let remote = fixture.db();
+    let state = Arc::clone(&fixture.state);
+    let error = remote
+        .with_conn_sync(move |conn| {
+            conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
+            conn.set_expected_writer_generation(Some(7));
+            let mut tx = conn.transaction_primary_write()?;
+            tx.ensure_mutation_receipt()?;
+            tx.execute_bounded(
+                "INSERT INTO meta(key,value) VALUES('pipelined','written')",
+                (),
+                4096,
+            )?;
+            state.lock().reject_next_multi_step_batch = Some("fixture rejected the batch");
+            tx.commit()
+        })
+        .expect_err("a rejected request must fail the commit");
+    assert!(
+        fixture.state.lock().reject_next_multi_step_batch.is_none(),
+        "the commit-check batch must be the rejected request"
+    );
+    assert!(
+        format!("{error:#}").contains("fixture rejected the batch"),
+        "{error:#}"
+    );
+    assert!(!pipelined_write_landed(&local));
+    let statements = fixture.take_statements();
+    assert!(
+        !statements.iter().any(
+            |sql| sql.starts_with("SELECT value FROM meta") && sql.contains("active_bot_lease")
+        ),
+        "no one-by-one rerun: {statements:#?}"
+    );
+    assert!(
+        !statements
+            .iter()
+            .any(|sql| sql.trim().to_ascii_uppercase().starts_with("COMMIT")),
+        "COMMIT is never sent: {statements:#?}"
+    );
+    drop(remote);
+    drop(fixture);
+    drop(local);
+    super::cleanup_db(&path);
+}
+
+/// Only a failed guard reruns the checks. A provider timeout, an error that
+/// ended the transaction, or one that merely quotes the guard's path returns
+/// the batch error without rerunning.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_check_step_errors_other_than_a_guard_do_not_rerun() {
+    let now = crate::control::now_ms();
+    let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
+    for (code, message, ends_transaction) in [
+        ("TRANSACTION_TIMEOUT", "Transaction timed out", false),
+        ("SQLITE_FULL", "database or disk is full", true),
+        // Quotes the guard's path but is not the guard's own error.
+        (
+            "SQLITE_ERROR",
+            "near \"'jmodguard_commit_check'\": syntax error",
+            true,
+        ),
+    ] {
+        let (path, local, fixture) =
+            pipelined_commit_fixture("pipelined_commit_step_error", &lease, 7).await;
+        let remote = fixture.db();
+        fixture.state.lock().fail_next_batch_step = Some((code, message, ends_transaction));
+        let (outcome, _) = pipelined_commit(&remote, &fixture.state, 7);
+        let error = outcome.expect_err(code);
+        assert!(format!("{error:#}").contains(message), "{code}: {error:#}");
+        assert!(!pipelined_write_landed(&local), "{code}");
+        let statements = fixture.take_data_statements();
+        assert!(
+            !statements
+                .iter()
+                .any(|sql| sql.starts_with("SELECT value FROM meta")
+                    && sql.contains("active_bot_lease")),
+            "{code}: no one-by-one rerun: {statements:#?}"
+        );
+        drop(remote);
+        drop(fixture);
+        drop(local);
+        super::cleanup_db(&path);
+    }
+}
+
+/// With a commit lease probe, the receipt refresh and lease check run before
+/// the probe, as on the unbatched path. Only the epoch and capacity checks
+/// share the batch inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_lease_probe_keeps_the_refresh_and_lease_check_before_it() {
+    let now = crate::control::now_ms();
+    let lease = format!("{PIPELINE_OWNER} {}", now + 60_000);
+    for (stored_generation, commits) in [(7, true), (8, false)] {
+        let (path, local, fixture) =
+            pipelined_commit_fixture("pipelined_commit_probe", &lease, stored_generation).await;
+        let remote = fixture.db();
+        let state = Arc::clone(&fixture.state);
+        let seen_before_probe = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&seen_before_probe);
+        let outcome = remote
+            .with_conn_sync(move |conn| {
+                conn.set_expected_lease_owner(Some(PIPELINE_OWNER.to_owned()));
+                conn.set_expected_writer_generation(Some(7));
+                let mut tx = conn.transaction_primary_write()?;
+                tx.ensure_mutation_receipt()?;
+                tx.execute_bounded(
+                    "INSERT INTO meta(key,value) VALUES('pipelined','written')",
+                    (),
+                    4096,
+                )?;
+                let probe_state = Arc::clone(&state);
+                tx.set_commit_lease_probe(Some(Arc::new(move |commit| {
+                    *seen.lock() = probe_state.lock().statements.clone();
+                    commit()
+                })));
+                let before = state.lock().requests;
+                let outcome = tx.commit();
+                Ok((outcome, state.lock().requests - before))
+            })
+            .unwrap();
+        let (outcome, requests) = outcome;
+        assert_eq!(outcome.is_ok(), commits, "{outcome:?}");
+        assert_eq!(pipelined_write_landed(&local), commits);
+        let before_probe = seen_before_probe.lock().clone();
+        assert!(
+            before_probe
+                .iter()
+                .any(|sql| sql.starts_with("UPDATE mutation_receipts SET created_at")),
+            "{before_probe:#?}"
+        );
+        assert!(
+            before_probe
+                .iter()
+                .any(|sql| sql.starts_with("SELECT value FROM meta")
+                    && sql.contains("active_bot_lease")),
+            "{before_probe:#?}"
+        );
+        assert!(
+            !before_probe
+                .iter()
+                .any(|sql| sql.contains("guild_writer_epoch")),
+            "{before_probe:#?}"
+        );
+        if commits {
+            // Refresh, lease read (describe + cursor), the batch, then COMMIT.
+            assert_eq!(requests, 5);
+        }
+        drop(remote);
+        drop(fixture);
+        drop(local);
+        super::cleanup_db(&path);
     }
 }
