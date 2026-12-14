@@ -8,4 +8,4 @@ Match the existing types and tests. Run focused verification via `Makefile` targ
 | --- | --- |
 | `"code" in error` probes, and the same probe for `status`, `retryAfterMs`, and `message` | `apiErrorCode`, `apiErrorStatus`, `apiErrorRetryAfterMs`, `apiErrorMessage` in `frontend/api-client.js`; `tools/eslint/no-ad-hoc-api-error.js` |
 | Tab screens (`function tabX`) stay out of `frontend/app.js` | `tools/eslint/no-app-tab.js` |
-| Every `#[tokio::test]` in `crates/integration-tests/tests/remote_database_smoke.rs` calls `shared_remote()` | `check_remote_smoke_lock` in `scripts/check-service-boundaries.sh` |
+| Every `#[tokio::test]` in `crates/integration-tests/tests/remote_database_smoke.rs` holds `let name = shared_remote().await` | `check_remote_smoke_lock` in `scripts/check-service-boundaries.sh` |
