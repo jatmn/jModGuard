@@ -4,7 +4,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer, version::TLS13,
+        ServerConfig, crypto::aws_lc_rs::default_provider, pki_types::PrivatePkcs8KeyDer,
+        version::TLS13,
     },
 };
 
