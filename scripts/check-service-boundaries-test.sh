@@ -2,8 +2,9 @@
 # End-to-end negative canary suite for scripts/check-service-boundaries.sh.
 # Proves every boundary guard (inner-allow scanner, bot/API state separation,
 # crate Clippy configs, suppression scanner, Cargo lint manifests, captured
-# configuration scope, and dependency tree boundaries) rejects real violations
-# instead of passing vacuously.
+# configuration scope, dependency tree boundaries, and the remote smoke
+# shared_remote() lock, which must be awaited and held) rejects real
+# violations instead of passing vacuously.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -226,4 +227,215 @@ seed_project
 printf '#[expect(clippy::disallowed_types, reason = "bypass")]\npub fn bypass() {}\n' >"$project/src/lib.rs"
 expect_reject 'disallowed_types suppression in core src' 'Unexpected Clippy boundary-lint suppression (disallowed_types) in src/lib.rs:1'
 
-echo 'check-service-boundaries-test: 18 negative canaries and clean baseline verified'
+# 19. The real remote smoke tests call shared_remote() in each #[tokio::test].
+seed_project
+mkdir -p "$project/crates/integration-tests/tests"
+cp "$root/crates/integration-tests/tests/remote_database_smoke.rs" \
+  "$project/crates/integration-tests/tests/remote_database_smoke.rs"
+if ! real_out="$(run_boundary_check 2>&1)"; then
+  printf '%s\n' "$real_out" >&2
+  fail 'real remote_database_smoke.rs must pass the shared_remote() lock check'
+fi
+if ! grep -Fq 'calls shared_remote()' <<<"$real_out"; then
+  printf '%s\n' "$real_out" >&2
+  fail 'real remote_database_smoke.rs was not checked for shared_remote()'
+fi
+
+# 20. The approval tests from the remote smoke file must be named when their
+# shared_remote() calls are removed and the other tests still hold the lock.
+seed_project
+mkdir -p "$project/crates/integration-tests/tests"
+awk '
+  /^async fn server_approval_binds_an_unapproved_remote_membership\(/ { drop = 1 }
+  /^async fn server_approval_requires_application_on_the_remote_writer\(/ { drop = 1 }
+  /^#\[tokio::test/ { drop = 0 }
+  /^async fn / && $0 !~ /^async fn server_approval_(binds_an_unapproved_remote_membership|requires_application_on_the_remote_writer)\(/ { drop = 0 }
+  /^fn / { drop = 0 }
+  drop && /shared_remote\(\)/ { next }
+  { print }
+' "$root/crates/integration-tests/tests/remote_database_smoke.rs" \
+  >"$project/crates/integration-tests/tests/remote_database_smoke.rs"
+set +e
+stripped_out="$(run_boundary_check 2>&1)"
+stripped_rc=$?
+set -e
+if [[ "$stripped_rc" -eq 0 ]]; then
+  printf '%s\n' "$stripped_out" >&2
+  fail 'approval tests without shared_remote() must fail the lock check'
+fi
+for name in \
+  server_approval_binds_an_unapproved_remote_membership \
+  server_approval_requires_application_on_the_remote_writer
+do
+  if ! grep -Fq "$name must call shared_remote()" <<<"$stripped_out"; then
+    printf '%s\n' "$stripped_out" >&2
+    fail "lock check missed $name"
+  fi
+done
+if grep -Fq 'system_admin_revocation_is_visible_across_remote_connections must call shared_remote()' <<<"$stripped_out"; then
+  printf '%s\n' "$stripped_out" >&2
+  fail 'lock check flagged a test that still calls shared_remote()'
+fi
+
+write_smoke() {
+  mkdir -p "$project/crates/integration-tests/tests"
+  cat >"$project/crates/integration-tests/tests/remote_database_smoke.rs"
+}
+
+expect_named_lock_miss() {
+  local label="$1"
+  local absent_csv="$2"
+  shift 2
+  local output rc name absent rest
+  set +e
+  output="$(run_boundary_check 2>&1)"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    printf '%s\n' "$output" >&2
+    fail "$label: lock check passed"
+  fi
+  for name in "$@"; do
+    if ! grep -Fq "$name must call shared_remote()" <<<"$output"; then
+      printf '%s\n' "$output" >&2
+      fail "$label: lock check missed $name"
+    fi
+  done
+  rest="${absent_csv},"
+  while [[ "$rest" == *,* ]]; do
+    absent="${rest%%,*}"
+    rest="${rest#*,}"
+    if [[ -z "$absent" ]]; then
+      continue
+    fi
+    if grep -Fq "$absent must call shared_remote()" <<<"$output"; then
+      printf '%s\n' "$output" >&2
+      fail "$label: lock check flagged $absent"
+    fi
+  done
+}
+
+# 21. A one-character char literal must not hide a later test that skips the lock.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn holds_before_char() {
+    let _shared = shared_remote().await;
+}
+fn punctuation() {
+    let _c = 'x';
+    let _n = '0';
+    let _byte = b'x';
+}
+#[tokio::test]
+async fn unlocked_after_char_literal() {
+    let _x = 1;
+}
+RS
+expect_named_lock_miss 'char literal hides a later test' holds_before_char unlocked_after_char_literal
+
+# 22. A #[tokio::test] inside a module must take the lock too.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn holds_at_top() {
+    let _shared = shared_remote().await;
+}
+mod nested {
+    #[tokio::test]
+    async fn unlocked_inside_module() {
+        let _x = 1;
+    }
+}
+RS
+expect_named_lock_miss 'module test skips the lock' holds_at_top unlocked_inside_module
+
+# 23. The guard counts only when a named binding awaits it and is not dropped.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn drops_the_guard() {
+    let _shared = shared_remote().await;
+    drop(_shared);
+}
+#[tokio::test]
+async fn await_without_binding() {
+    shared_remote().await;
+}
+#[tokio::test]
+async fn macro_only() {
+    let _s = stringify!(shared_remote());
+}
+#[tokio::test]
+async fn let_underscore() {
+    let _ = shared_remote().await;
+}
+#[tokio::test]
+async fn holds() {
+    let _shared = shared_remote().await;
+}
+RS
+expect_named_lock_miss 'unheld shared_remote() counts as locked' holds \
+  drops_the_guard await_without_binding macro_only let_underscore
+
+# 24. A nested block comment must not hide an unlocked test or invent one.
+seed_project
+write_smoke <<'RS'
+#[tokio::test]
+async fn unlocked_after_nested_comment() {
+    /* outer /* inner */
+    let _shared = shared_remote().await;
+    */
+}
+/* outer /* inner */
+#[tokio::test]
+async fn commented_unlocked() {
+}
+*/
+#[tokio::test]
+async fn holds_after_nested_comment() {
+    let _shared = shared_remote().await;
+}
+RS
+expect_named_lock_miss 'nested comment hides the lock' \
+  holds_after_nested_comment,commented_unlocked \
+  unlocked_after_nested_comment
+
+# 25. A byte raw string must not desynchronize the scan.
+seed_project
+write_smoke <<'RS'
+fn earlier() {
+    let _b = br#" " #[tokio::test] async fn commented_in_bytes() {} shared_remote() "#;
+    let _q = b" \" #[tokio::test] async fn commented_in_bstring() {} ";
+}
+#[tokio::test]
+async fn unlocked_after_byte_raw() {
+    let _x = 1;
+}
+#[tokio::test]
+async fn holds_after_byte_raw() {
+    let _shared = shared_remote().await;
+}
+RS
+expect_named_lock_miss 'byte raw string hides a later test' \
+  holds_after_byte_raw,commented_in_bytes,commented_in_bstring \
+  unlocked_after_byte_raw
+
+# 26. Spaced attributes and cfg_attr still name a tokio test.
+seed_project
+write_smoke <<'RS'
+#[ tokio :: test ]
+async fn unlocked_spaced_attr() {
+}
+#[cfg_attr(all(), tokio::test)]
+async fn unlocked_cfg_attr() {
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn holds_plain_attr() {
+    let _shared = shared_remote().await;
+}
+RS
+expect_named_lock_miss 'alternate tokio test attributes are skipped' holds_plain_attr \
+  unlocked_spaced_attr unlocked_cfg_attr
+
+echo 'check-service-boundaries-test: 25 negative canaries, real remote smoke lock, and clean baseline verified'
