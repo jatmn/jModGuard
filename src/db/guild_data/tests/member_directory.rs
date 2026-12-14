@@ -1808,6 +1808,97 @@ async fn member_page_join_change_ends_a_ban_history_stay_as_unknown() {
     assert_eq!(&kinds[before.len()..], ["membership_changed"]);
 }
 
+/// Runs one page-batch write over `changed` in its own rolled-back write.
+async fn run_batch_write(
+    store: &GuildDataStore,
+    sql: &'static str,
+    changed: &serde_json::Value,
+) -> Result<usize> {
+    let data = changed.to_string();
+    store
+        .test_db()
+        .with_conn(move |conn| {
+            let tx = conn.transaction_immediate()?;
+            let params = params![10, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", data];
+            // Dropping the transaction rolls the write back.
+            tx.execute_bounded(sql, params, 64 << 20)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn member_batch_write_filters_match_their_skip_predicates() {
+    use super::super::member_directory::{MEMBER_BATCH_WRITES, MemberBatchRows};
+    const USER: i64 = 40;
+    let (_f, store, scope) = initialized().await;
+    store
+        .observe_member(scope.clone(), observed(USER, None, 1_000))
+        .await
+        .unwrap();
+    let stay = store
+        .current_member_stay_id(scope.clone(), USER)
+        .await
+        .unwrap()
+        .unwrap();
+    // State every gated write acts on: the join left an open stay without a
+    // join time and a rejoin note; add a state observation.
+    store
+        .test_db()
+        .with_conn(|conn| {
+            conn.execute_bounded("INSERT INTO guild_member_state_observations(guild_id,enrollment_id,observation_id,user_id,kind,observed_at_ms) VALUES(10,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','prior',?1,'membership_changed',900)", params![USER], 1 << 20)
+        })
+        .await
+        .unwrap();
+    // A changed member that selects every gated write.
+    let selecting = serde_json::json!({
+        "id": USER, "username": "user", "global_name": null, "nickname": null,
+        "search_text": "user", "is_current": true, "joined_at_ms": 500,
+        "current_stay_id": stay, "observed_at_ms": 2_000, "revision": 1,
+        "clear_ban": true, "new_stay_id": "new-stay", "new_stay_joined_at_ms": 500,
+        "new_stay_provenance": "imported", "pending_rejoin": true,
+        "purge_prior": true, "old_stay_id": stay,
+        "unknown_observation_id": "new-observation", "fill_stay_id": stay,
+        "fill_joined_at_ms": 500,
+    });
+    for (rows, _, sql) in MEMBER_BATCH_WRITES {
+        let (field, filter) = match rows {
+            MemberBatchRows::All => {
+                assert!(sql.contains("FROM json_each(?3) WHERE true"), "{sql}");
+                continue;
+            }
+            MemberBatchRows::Flagged(field) => (field, "=1"),
+            MemberBatchRows::Present(field) => (field, " IS NOT NULL"),
+        };
+        let set = selecting[field].clone();
+        let filter = format!("FROM json_each(?3) WHERE json_extract(value,'$.{field}'){filter}");
+        assert!(sql.contains(&filter), "{field}: {sql}");
+        let unset = if set == true {
+            serde_json::json!(false)
+        } else {
+            serde_json::Value::Null
+        };
+        for value in [Some(set), Some(unset), None] {
+            let mut member = selecting.clone();
+            match &value {
+                Some(value) => member[field] = value.clone(),
+                None => drop(member.as_object_mut().unwrap().remove(field)),
+            }
+            let changed = serde_json::json!([member]);
+            let selected = rows.selects(changed.as_array().unwrap());
+            let result = run_batch_write(&store, sql, &changed).await;
+            // A write the predicate skips must change nothing. A selected
+            // write must act on this state; run alone it may instead hit a
+            // constraint its batch order satisfies, which also reaches rows.
+            match (selected, result) {
+                (false, Ok(0)) | (true, Ok(1..)) => {}
+                (true, Err(error)) if error.to_string().contains("constraint failed") => {}
+                (false, other) => panic!("{field}={value:?} skipped a write: {other:?}"),
+                (true, other) => panic!("{field}={value:?} selected but did not act: {other:?}"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn changed_join_and_delayed_leave_preserve_new_stay() {
     let (_f, store, scope) = initialized().await;

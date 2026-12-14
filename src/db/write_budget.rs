@@ -366,10 +366,19 @@ mod tests {
         )
         .unwrap();
         let update = "UPDATE items SET flag=?1 WHERE flag=?1";
-        assert!(
-            conn.member_skip_unselected(update, params![1], None)
-                .is_err()
-        );
+        // Outside a transaction a skip has nothing to reserve against.
+        for (sql, refusal) in [
+            (update, "matching write requires a primary transaction"),
+            (
+                "DELETE FROM items WHERE flag=?1",
+                "reservation requires an immediate transaction",
+            ),
+        ] {
+            let error = conn
+                .member_skip_unselected(sql, params![1], None)
+                .unwrap_err();
+            assert!(error.to_string().contains(refusal), "{sql}: {error:#}");
+        }
         let tx = conn.transaction_immediate().unwrap();
         for (sql, rows, refusal) in [
             ("SELECT flag FROM items WHERE flag=?1", None, "mutation"),
