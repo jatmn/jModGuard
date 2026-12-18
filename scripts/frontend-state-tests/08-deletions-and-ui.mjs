@@ -774,7 +774,7 @@ test('an unpinned server rail collapses only after changing workspace pages', as
   assert.equal(pin.getAttribute('aria-pressed'), 'false');
   assert.equal(storage.get('jmodguard.railExpanded'), 'false');
   await fire(h.nodes.get('#tabs [data-tab="settings"]'), 'click');
-  assert.equal(expanded(), 'true', 'refreshing this page leaves the unpinned rail open');
+  assert.equal(expanded(), 'true', 'reselecting the current page leaves the unpinned rail open');
 
   const input = h.nodes.get('#content input[type="text"]');
   input.value = 'new';

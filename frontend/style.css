@@ -942,7 +942,7 @@ svg.icon-neutral { color: var(--icon-neutral); }
   width: 100%;
   max-width: 100%;
   height: auto;
-  min-height: max(2.375rem, var(--target-min));
+  min-height: 2.375rem;
   padding: .125rem .375rem;
   justify-content: flex-start;
   gap: .375rem;

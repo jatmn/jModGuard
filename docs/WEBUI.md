@@ -372,8 +372,10 @@ the directory but cannot request Pause, Resume, Retry or **Reconcile from Discor
 ## Workspace and saved changes
 
 Use the server icons to switch servers. **Expand server rail** shows names and
-setup status and keeps the rail open across pages and reloads. Turn off the
-**Keep open** pin to collapse the rail the next time you change pages.
+setup status and keeps the rail open across pages and reloads. When you turn
+off **Keep open**, the rail stays open in this browser tab until you change
+workspace pages or reload. Switching servers on the same page keeps it open.
+Other browser tabs return to icons as soon as you unpin the rail.
 **Collapse server rail** returns to icons immediately.
 
 The sidebar keeps your server and all moderation sections within reach. It groups

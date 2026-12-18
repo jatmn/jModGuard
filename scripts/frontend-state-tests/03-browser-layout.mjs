@@ -381,11 +381,12 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
     { id: '200000000000000010', name: 'Operations Command', enrollment_status: 'set_up' },
     { id: '200000000000000011', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow East', enrollment_status: 'pending' },
     { id: '200000000000000012', name: 'Super Long Community Server Name Designed To Test Wrapping Without Overflow West', enrollment_status: 'set_up' },
-    ...Array.from({ length: 9 }, (_, i) => ({
+    ...Array.from({ length: 8 }, (_, i) => ({
       id: `2000000000000000${String(i + 13)}`,
       name: `Guild ${i + 4}`,
       enrollment_status: i % 2 === 0 ? 'set_up' : 'pending',
     })),
+    { id: '200000000000000021', name: 'Guild 12' }, // One line without an enrollment status.
   ];
   const session = await withBuiltFirefox(t, () => serveBuiltApp(() => false, guilds, {}, (url, json) => {
     if (!url.pathname.endsWith('/config')) return false;
@@ -435,7 +436,8 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
       ariaExpanded: toggle.getAttribute('aria-expanded'),
       position: getComputedStyle(rail).position,
       railWidth: railRect.width,
-      rowHeight: buttons[0].getBoundingClientRect().height,
+      rootFont: parseFloat(getComputedStyle(document.documentElement).fontSize),
+      rowHeights: buttons.map(b => b.getBoundingClientRect().height),
       pinned: rail.querySelector('.sf-rail-head [aria-pressed]')?.getAttribute('aria-pressed'),
       railBottom: railRect.bottom,
       headerTop: headerRect.top,
@@ -476,7 +478,10 @@ test('server rail enlarges icons, toggles via keyboard, persists across reload, 
   assert.equal(desktopExpanded.ariaExpanded, 'true');
   assert.ok(desktopExpanded.railWidth >= desktopCollapsed.railWidth + 120, `expanded rail widens (${desktopCollapsed.railWidth} -> ${desktopExpanded.railWidth})`);
   assert.ok(desktopExpanded.railWidth <= 13 * 16 * ROOT_UI_SCALE, 'expanded rail fits in 13rem');
-  assert.ok(desktopExpanded.rowHeight >= 24 && desktopExpanded.rowHeight < desktopCollapsed.rowHeight, 'compact rows retain a usable target');
+  for (const [i, height] of desktopExpanded.rowHeights.entries()) {
+    assert.ok(height >= 2.375 * desktopExpanded.rootFont, `server row ${i + 1} must be at least 2.375rem tall (got ${height}px)`);
+    assert.ok(height < desktopCollapsed.rowHeights[i], 'expanded server rows stay shorter than collapsed buttons');
+  }
   assert.equal(desktopExpanded.firstName, 'Operations Command');
   assert.equal(desktopExpanded.firstStatus, 'Set up');
   assert.equal(desktopExpanded.secondStatus, 'Pending');
