@@ -74,18 +74,26 @@ require_absent "$yaml" "package-ecosystem: github-actions"
 require_absent "$yaml" "package-ecosystem: docker"
 require_absent "$yaml" '${{'
 if [ -d "$root/.github/workflows" ]; then
-  for required in pullfrog.yml socket.yml ci.yml publish.yml mutants.yml; do
+  for required in test-cost.yml pullfrog.yml socket.yml ci.yml publish.yml mutants.yml; do
     if [ ! -f "$root/.github/workflows/$required" ]; then
       fail "missing .github/workflows/$required"
     fi
   done
   while IFS= read -r -d '' workflow; do
     case "$workflow" in
-      "$root/.github/workflows/pullfrog.yml"|"$root/.github/workflows/socket.yml"|"$root/.github/workflows/ci.yml"|"$root/.github/workflows/publish.yml"|"$root/.github/workflows/mutants.yml") ;;
-      *) fail "only the reviewed CI, Mutation testing, Pullfrog and Socket Security workflows are allowed under .github/workflows" ;;
+      "$root/.github/workflows/test-cost.yml"|"$root/.github/workflows/pullfrog.yml"|"$root/.github/workflows/socket.yml"|"$root/.github/workflows/ci.yml"|"$root/.github/workflows/publish.yml"|"$root/.github/workflows/mutants.yml") ;;
+      *) fail "unrecognized workflow $workflow" ;;
     esac
   done < <(find "$root/.github/workflows" -mindepth 1 -maxdepth 1 -print0)
 fi
+report=".github/workflows/test-cost.yml"
+require_line "$report" '  pull_request_target:'
+require_line "$report" '    branches: [main]'
+require_line "$report" '  pull-requests: write'
+require_line "$report" '          persist-credentials: false'
+require_line "$report" '        run: node scripts/check-test-flakes-comment.mjs'
+require_absent "$report" 'ref:'
+require_absent "$report" 'secrets.'
 socket_workflow=".github/workflows/socket.yml"
 for needle in \
   "name: socket-security-workflow" \

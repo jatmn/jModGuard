@@ -208,6 +208,37 @@ Moves count as removal and addition. Computed or macro-generated tests can be mi
   Compare like-for-like timings before attributing a slowdown. A timing
   warning alone never fails CI. Existing timeout, sleep and retry checks apply.
 
+### PR test cost comment
+
+On PRs to `main`, GitHub Actions updates one **Test cost** comment when the PR
+opens, reopens, changes commits or gets edited. It skips PRs with no measured
+changes and clears the previous report if those changes are reverted. The
+comment uses the default branch's checker. The PR plan remains the merge gate,
+including on PRs that change the checker itself.
+
+Read the **Added** ratio as added test lines per 100 added production lines.
+**Net** uses net changes and shows `n/a` without positive production growth.
+**Base** and **After merge** use independent inventories, so moving code into
+a test module can reclassify unchanged lines. These estimates describe test
+size. They cannot establish which lines executed or whether a regression
+would fail. Reviewers should check the surviving assertion on cleanup PRs and
+ask which existing test covers production changes with no test edits.
+
+The cleanup gap is test lines above 30% of production lines, rounded up to
+whole lines and floored at zero. A PR gets credit for net test lines removed,
+capped by the decrease in that gap. For example, removing 10 test lines and
+10 production lines closes 7 lines of a 50-line gap (14%). The overall change
+since [#1378](https://github.com/jatmn/jModGuard/issues/1378) uses its initial
+`ede9f5f` snapshot and includes production changes. Neither measure authorizes
+discarding distinct tests.
+
+The separate `test-cost.yml` workflow uses `pull_request_target` with read
+access to contents and write access to PR comments. It runs only the trusted
+default-branch checkout. It fetches the merge ref as Git objects, verifies both
+parents and reads the blobs without checking out or executing proposed code.
+Keep PR text, paths and file contents out of the comment. No new secrets or
+test runs are required.
+
 ### Test flake checks
 
 The Dylint lane builds the repo-owned `test_flake` lint from the checkout.
@@ -231,7 +262,7 @@ lower a row when its test stops needing the exception.
 
 ## Publication and trust
 
-PR jobs use `pull_request`, `contents: read`, and no repository publishing secrets.
+PR validation jobs use `pull_request`, `contents: read`, and no repository publishing secrets.
 They never publish images. Checkout does not persist credentials. A read-only
 workflow token authenticates the repository's Cargo Git patch while private.
 Pullfrog keeps its separate owner identity/command checks.

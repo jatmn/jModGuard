@@ -96,25 +96,29 @@ function checkShrink(before, after) {
     return violations;
 }
 
-function repository(base) {
+function repository(base, head) {
+    // The PR reporter only reads Git objects. Never materialize the proposed tree.
+    const revisions = head ? [base, head] : [base];
     const files = new Map();
     const original = new Set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0"));
-    const changed = git("diff", "--name-only", "-z", "--no-renames", base, "--").split("\0");
-    const untracked = git("ls-files", "--others", "--exclude-standard", "-z").split("\0");
+    const changed = git("diff", "--name-only", "-z", "--no-renames", ...revisions, "--").split("\0");
+    const untracked = head ? [] : git("ls-files", "--others", "--exclude-standard", "-z").split("\0");
     for (const file of [...changed, ...untracked].filter(Boolean)) {
         const hunks = original.has(file) ?
-            [...git("diff", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", file)
+            [...git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", ...revisions, "--", file)
                 .matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)]
                 .map(([, oldStart, oldCount, start, count]) => (
                     { oldStart: +oldStart, oldCount: +(oldCount ?? 1), start: +start, count: +(count ?? 1) }
                 )) : [];
         files.set(file, hunks);
     }
-    const before = (file) => original.has(file) ? git("show", `${base}:${file}`) : "";
+    const current = head && new Set(git("ls-tree", "-r", "--name-only", "-z", head).split("\0"));
+    const before = (file) => original.has(file) ? git("cat-file", "blob", `${base}:${file}`) : "";
     return {
         files,
         before,
-        after: (file) => lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readFileSync(file, "utf8") : "",
+        after: head ? (file) => current.has(file) ? git("cat-file", "blob", `${head}:${file}`) : "" :
+            (file) => lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readFileSync(file, "utf8") : "",
         original,
         baseLine(file, line) {
             let offset = 0;
@@ -137,12 +141,13 @@ function frontendTest(file) {
     return /^scripts\/(?:frontend.*|administration-state-test|package-webui-test)\.mjs$/.test(file);
 }
 
+export const testAllowance = product => Math.floor(3 * Math.max(0, product) / 10);
+
 // The same zero-context Git hunks and Rust test ranges drive timeout checks.
 // Count each side independently so a rewrite cannot hide behind zero net growth.
-function checkCost(inventory) {
-    // Diffing against the empty tree reuses exactly the same classification for the backlog.
-    const repo = repository(inventory ? git("hash-object", "-t", "tree", "--stdin").trim() : baseRevision());
-    let added = 0, removed = 0, product = 0;
+export function testCost(base, head) {
+    const repo = repository(base ?? git("hash-object", "-t", "tree", "--stdin").trim(), head);
+    let added = 0, removed = 0, productAdded = 0, productRemoved = 0;
     const touched = [];
     for (const [file, hunks] of repo.files) {
         const rust = /^(?:src|crates|tests)\/.*\.rs$/.test(file);
@@ -160,7 +165,8 @@ function checkCost(inventory) {
             for (const [index, line] of text.split("\n").entries()) {
                 if (line.trim() && (!repo.original.has(file) || ranges.has(index + 1))) {
                     if (isTest(offset)) tests++;
-                    else product += side;
+                    else if (side === 1) productAdded++;
+                    else productRemoved++;
                 }
                 offset += line.length + 1;
             }
@@ -171,23 +177,31 @@ function checkCost(inventory) {
         removed += minus;
         if (plus + minus) touched.push({ file, churn: plus + minus, plus, minus });
     }
+    const product = productAdded - productRemoved;
+    const growth = added - removed, churn = added + removed;
+    const over = growth >= 30 && growth > testAllowance(product);
+    return { added, removed, growth, churn, productAdded, productRemoved, product, touched, over, warn: over || churn >= 100 };
+}
+
+export const explained = body => /^Test cost:[ \t]+\S/im.test(body ?? "");
+
+function checkCost(inventory) {
+    const { added, removed, growth, churn, product, touched, warn, over } = testCost(inventory ? null : baseRevision());
     if (inventory) {
         const ratio = product ? (100 * added / product).toFixed(1) + "%" : "n/a";
         console.log(`Tests and fixtures: ${added}, product: ${product} nonblank lines. Test/product: ${ratio} (target ~30%).`);
         return;
     }
-    const growth = added - removed, churn = added + removed;
-    const over = growth >= 30 && growth * 10 > 3 * Math.max(0, product);
     const message = `Tests +${added}/-${removed} (net ${growth}, churn ${churn}), product net ${product} nonblank lines.`;
     console.log(message);
     for (const { file, plus, minus } of touched.sort((a, b) => b.churn - a.churn).slice(0, 5)) {
         console.log(`  ${JSON.stringify(file)} +${plus}/-${minus}`);
     }
-    if (!over && churn < 100) return;
+    if (!warn) return;
     console.log(`::warning title=Review test cost::${message} Check fixture reuse, unique failures and timing.`);
     if (over && process.env.GITHUB_EVENT_NAME === "pull_request") {
         const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-        if (!/^Test cost:[ \t]+\S/im.test(pr.body ?? "")) {
+        if (!explained(pr.body)) {
             console.error("::error::Add a Test cost: line to the PR description naming the distinct risk and why existing tests cannot cover it more cheaply.");
             process.exitCode = 1;
         }

@@ -6,7 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import slowTests from "./ci-slow-tests.mjs";
-import { timeoutBudgets } from "./check-test-flakes.mjs";
+import { report, updateComment } from "./check-test-flakes-comment.mjs";
+import { testCost, timeoutBudgets } from "./check-test-flakes.mjs";
 
 const script = fileURLToPath(new URL("./check-test-flakes.mjs", import.meta.url));
 const allowlist = "tools/test-flake-allowlist.tsv";
@@ -315,7 +316,7 @@ test("JMODGUARD_REQUIRE_DESCENDANT=1 accepts an ancestor base and falls back for
 });
 
 test("test cost distinguishes churn, inline tests, production growth and PR justification", t => {
-    const { cwd, write, run } = fixture(t);
+    const { cwd, git, write, run } = fixture(t);
     const file = "scripts/frontend-state-tests/01-cases.mjs";
     const env = { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: join(cwd, "event.json") };
     write(file, "newCase();\n".repeat(50));
@@ -336,6 +337,45 @@ test("test cost distinguishes churn, inline tests, production growth and PR just
     assert.match(over.stderr, /Test cost:/);
     write("event.json", JSON.stringify({ pull_request: { body: "Test cost: exercise restart recovery" } }));
     assert.equal(run("cost", { env }).status, 0);
+
+    git("add", "src", "scripts", "tests");
+    const tree = git("write-tree");
+    write(file, "unrelated checkout edit");
+    const previous = process.cwd();
+    process.chdir(cwd);
+    t.after(() => process.chdir(previous));
+    const diff = testCost("HEAD", tree);
+    const before = testCost(null, "HEAD"), after = testCost(null, tree);
+    const render = body => report(diff, before, after, { head: { sha: tree }, body });
+    assert.match(render(""), /Explanation required/);
+    assert.ok(render("").includes("| Tests and fixtures | 69 | +81 | −50 | +31 | 100 |"));
+    assert.match(render("Test cost: restart"), /Explanation present[\s\S]*31\.00%/);
+});
+
+test("cleanup credits test reductions only up to the gap closed", () => {
+    const before = { added: 80, product: 100 };
+    const render = (removed, product) => report({
+        added: 0, removed, growth: -removed, churn: removed, productAdded: Math.max(0, product),
+        productRemoved: Math.max(0, -product), product,
+    }, before, { added: 80 - removed, product: 100 + product }, { head: { sha: "abc" } });
+    assert.match(render(10, 0), /-10 percentage points .*50 → 40[\s\S]*10 lines \(20.00%\)/);
+    assert.match(render(10, -10), /closes 7 lines/);
+    assert.match(render(60, 0), /closes 50 lines \(100.00%\)/);
+    assert.match(render(0, 100), /no net test reduction[\s\S]*without test edits/);
+});
+
+test("one test cost comment survives edits and a reverted diff", () => {
+    const marker = "<!-- jmodguard-test-cost -->";
+    const comments = Array(100).fill({ user: { login: "author" }, body: marker });
+    const writes = [];
+    const api = (path, flag, verb, field, body) => {
+        if (!verb) return path.endsWith("page=1") ? comments.slice(0, 100) : comments.slice(100);
+        writes.push([verb, path]);
+        comments[100] = { id: 7, user: { login: "github-actions[bot]" }, body: body.slice(5) };
+    };
+    for (const body of [null, marker, marker, marker + " changed", null, null]) updateComment(api, 42, body);
+    assert.deepEqual(writes, [["POST", "issues/42/comments"], ["PATCH", "issues/comments/7"], ["PATCH", "issues/comments/7"]]);
+    assert.match(comments[100].body, /No Rust or Web UI/);
 });
 
 test("only the slowest qualifying frontend result is annotated", async () => {

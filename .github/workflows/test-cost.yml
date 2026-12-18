@@ -1,0 +1,31 @@
+name: Test cost report
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+# Serialize writes. A queued run reads the current PR before posting.
+concurrency:
+  group: test-cost-${{ github.event.number }}
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'jatmn/jModGuard' &&
+      (!github.event.repository.private || vars.JMODGUARD_ENABLE_PRIVATE_CI == 'true')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      # Only trusted default-branch code runs. Never check out the PR or install dependencies.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update test cost comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-test-flakes-comment.mjs
